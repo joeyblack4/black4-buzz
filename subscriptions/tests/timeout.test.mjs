@@ -74,7 +74,7 @@ function setupAcp(applyFn, provider) {
  };
 }
 
-test('subscription plugins register a 60-minute turn timeoutMs', () => {
+test('subscription plugins register a 30-minute turn timeoutMs (Buzz max)', () => {
  for (const [name, applyFn] of [['claude', applyClaude], ['gemini', applyGemini], ['grok', applyGrok]]) {
   let type, cleanup;
   applyFn({
@@ -83,7 +83,7 @@ test('subscription plugins register a 60-minute turn timeoutMs', () => {
    agents: { harness: {}, register: t => { type = t; } },
    host: { resolveDirectory: async p => p, serveMcp: async () => ({ url: '', headers: [], close: async () => {} }), spawn: async () => ({ exited: new Promise(() => {}), kill: async () => {} }) },
   });
-  assert.equal(type.timeoutMs, 3600000, `${name} timeoutMs should be 60 minutes`);
+  assert.equal(type.timeoutMs, 1800000, `${name} timeoutMs should be 30 minutes (Buzz cap)`);
   cleanup();
  }
 });
@@ -170,15 +170,15 @@ for (const [name, applyFn] of [['gemini', applyGemini], ['grok', applyGrok]]) {
   const settled = assert.rejects(h.start(), /session\/prompt timed out \(max\)/);
   await h.promptSent;
 
-  // Keep sending activity every 5 minutes up to 55 minutes (3,300,000 ms).
-  for (let i = 0; i < 11; i++) {
+  // Keep sending activity every 5 minutes up to 25 minutes (1,500,000 ms).
+  for (let i = 0; i < 5; i++) {
    t.mock.timers.tick(300000);
    h.sendUpdate('.');
    await flush();
   }
-  assert.equal(h.closed(), 0, 'still alive at 55 minutes with continuous activity');
+  assert.equal(h.closed(), 0, 'still alive at 25 minutes with continuous activity');
 
-  // 4 more minutes hits the 59-minute (3,540,000 ms) hard ceiling.
+  // 4 more minutes hits the 29-minute (1,740,000 ms) hard ceiling.
   t.mock.timers.tick(240000);
   await settled;
   assert.equal(h.closed(), 1);

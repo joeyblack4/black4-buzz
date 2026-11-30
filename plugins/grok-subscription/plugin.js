@@ -32,8 +32,9 @@ async function command(args, timeout=30000) {
  const timer=setTimeout(()=>void p.kill(),timeout);
  try {await p.end();const code=await p.exited;if(code!==0)throw new Error('Account check failed. Sign in or retry.');return out;}finally{clearTimeout(timer);await p.kill();}
 }
-const TURN_TIMEOUT_MS = 3600000;
-const PROMPT_TIMEOUT = {idleTimeoutMs: 600000, maxTimeoutMs: 3540000};
+// Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
+const TURN_TIMEOUT_MS = 1800000;
+const PROMPT_TIMEOUT = {idleTimeoutMs: 600000, maxTimeoutMs: 1740000};
 async function rpc(args=[], options={}) {
  let proc, buffer='', sequence=0, closed=false; const pending=new Map();
  function fail(error){for(const p of [...pending.values()])p.reject(error);pending.clear();}

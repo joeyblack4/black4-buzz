@@ -4768,8 +4768,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
    * measured bounds, regardless of any DOM overflow clipping. */
-  const Canvas = ({ label, toolbar, fit = false, children }) =>
-    h("figure", { "aria-label": label, style: { ...card, margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: fit ? 0 : "min(34rem, 64vh)" } },
+  const Canvas = ({ label, toolbar, fit = false, compact = false, children }) =>
+    h("figure", { "aria-label": label, style: { ...card, margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
       toolbar ? h("div", { style: { ...cardHeader, justifyContent: "space-between" } }, ...each(toolbar)) : null,
       h("div", { style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)));
   /** Layers in the canvas, each filling it, the last on top (a live page over its capture). */
@@ -4803,6 +4803,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * scrolling frame) with an embedded view inside. */
   const Frame = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "flex", height: "min(28rem, 60vh)", minHeight: "16rem" } }, ...each(children));
+  /** A full-sized, Buzz-native decision card inside a conversation message:
+   * header strip on inset surface, bold work body, and an inline DecisionBar. */
+  const DecisionCard = ({ label, header, footer, children }) =>
+    h("article", { "data-buzz-ui": "", "aria-label": label, style: { minWidth: 0, width: "100%", overflow: "hidden", border: "1px solid var(--border-standard)",
+        borderRadius: "var(--radius-container)", background: "var(--surface-panel)", color: "var(--text-standard)", boxShadow: "var(--shadow-sm)", display: "flex", flexDirection: "column" } },
+      header ? h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
+        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, ...each(header)) : null,
+      h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-3)", padding: "var(--space-4) var(--space-panel-inset)", minWidth: 0 } }, ...each(children)),
+      footer ?? null);
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
@@ -5746,7 +5755,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard,
     StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -6815,7 +6824,7 @@ function reviewScreens(React, store, bridge) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
-    Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, Skeleton, SelectRow, ListGroup, Split, Toolbar,
+    Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
     Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs } = ui;
 
   const CONNECTION_TEXT = {
@@ -7165,6 +7174,139 @@ function reviewScreens(React, store, bridge) {
     return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1) }), fit);
   }
 
+  /** Inline hero preview for a chat DecisionCard. Never mounts a native
+   * browser overlay inside a scrolling message list; shows the platform
+   * capture or media image with Now/After toggle, or native structured diffs. */
+  function InlineWork({ review, item, open }) {
+    const kind = store.pictureKind(review.businessId, review.assetId, item.key);
+    const hasBefore = kind === "capture"
+      ? store.hasBeforeCapture(review.businessId, review.assetId, item.key)
+      : store.hasBefore(review.businessId, review.assetId, item.key);
+    const [which, setWhich] = React.useState("after");
+    const shown = hasBefore ? which : "after";
+    const activeKind = shown === "before" ? (kind === "capture" ? "beforeCapture" : "before") : kind;
+    const queued = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
+    const fetched = usePicture(review, item, activeKind);
+    const src = (shown === "after" && queued ? store.queuePicture(queued) : null) ?? fetched;
+    const show = item.card?.show;
+    const brief = item.brief ?? {};
+    const hasStructured = Boolean(
+      (show?.type === "fields" && show.rows?.length)
+      || show?.type === "text"
+      || (show?.type === "list" && show.rows?.length)
+      || brief.before
+      || brief.after,
+    );
+    const older = item.workFirst === false && show && show.type !== "media";
+    if (!older && (kind || show?.type === "media")) {
+      const toolbar = hasBefore
+        ? [Caption(show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
+          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })]
+        : null;
+      return h(Canvas, { label: `The work: ${item.title}`, toolbar, compact: true },
+        src
+          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` })
+          : h(Column, { gap: 2 },
+              Note(item.capture === "pending" ? "Preparing a preview of the page." : "Preview isn't ready inline yet."),
+              open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null));
+    }
+    if (hasStructured) return h(CANVAS.fallback, { item });
+    const preview = store.preview(review.businessId, review.assetId, item.key);
+    if (preview) {
+      return h(Column, { gap: 2 },
+        Note(item.capture === "pending" ? "Preparing a preview of the page." : "Open the full view to inspect the live page."),
+        open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null);
+    }
+    return h(CANVAS.fallback, { item });
+  }
+
+  /** Full-sized, Buzz-native decision card rendered right inside a chat message. */
+  function InlineReviewCard({ url, open }) {
+    useStore();
+    const link = useConnection();
+    const locator = reviewLocator(url);
+    const [failed, setFailed] = React.useState(null);
+    const [opened, setOpened] = React.useState(null);
+    const [revision, setRevision] = React.useState(0);
+    const [compose, setCompose] = React.useState(null);
+    React.useEffect(() => {
+      let live = true;
+      if (link.status !== "connected" || !locator?.assetId) return () => { live = false; };
+      store.open(locator, { fresh: revision > 0 }).then(
+        (review) => { if (live) { setFailed(null); setOpened({ businessId: review.businessId, assetId: review.assetId }); } },
+        (error) => { if (live) setFailed(error); },
+      );
+      return () => { live = false; };
+    }, [url, link.status, revision]);
+    const businessId = opened?.businessId ?? locator?.businessId ?? reviewOrder(store.queue).find((entry) => entry.assetId === locator?.assetId)?.businessId;
+    const review = locator?.assetId && businessId ? store.cachedReview(businessId, locator.assetId) : null;
+    const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
+    React.useEffect(() => setCompose(null), [id, item?.version]);
+    if (failed && !review) {
+      return h(MessageCard, { label: "Black 4 review" },
+        h(MessageRow, {
+          title: "A Black 4 review",
+          subtitle: failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it",
+          onOpen: open,
+          openLabel: "Open",
+        }));
+    }
+    if (!review || !item) {
+      return h(DecisionCard, {
+        label: "Loading Black 4 decision",
+        header: [
+          Strong("Black 4 review"),
+          open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null,
+        ],
+      }, h(Skeleton, { layout: "item" }));
+    }
+    const card = item.card ?? {};
+    const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
+    const receipt = store.receipt(id);
+    const state = reviewState(item, receipt);
+    const destination = reviewDestination(item);
+    const itemAssignee = reviewAssigneeOf(review, item);
+    const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
+    const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
+    const goals = ownGoals.length ? ownGoals : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
+    const at = review.items.indexOf(item);
+    const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
+    const replaced = reviewReplaces(review);
+    const isPositiveState = state.tone === "done" || state.tone === "approved";
+    const metaChips = [
+      card.stake?.text ? h(Chip, { key: "stake", glyph: STAKE_GLYPH[card.stake?.kind] ?? null, label: card.stake.text }) : null,
+      ...(card.facts ?? []).slice(0, 4).map((fact, index) => h(Chip, { key: `fact-${index}`, label: fact })),
+      card.recommend?.answer ? h(Chip, { key: "recommend", label: `Recommend: ${capital(String(card.recommend.answer))}${card.recommend.why ? ` · ${card.recommend.why}` : ""}` }) : null,
+    ].filter(Boolean);
+    const header = [
+      h(Stack, { key: "context", gap: 2 },
+        h(Actions, null,
+          Strong(review.businessName),
+          ...goals.map((goal) => h(Chip, { key: goal.path, label: `Goal: ${goal.title}` }))),
+        h(Byline, { review, item, size: "tiny" })),
+      h(Actions, { key: "controls" },
+        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
+        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
+          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
+        h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, state.text),
+        open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null),
+    ];
+    return h(DecisionCard, {
+      key: `${id}@${item.version}`,
+      label: headline,
+      header,
+      footer: h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1), autoFocus: false }),
+    },
+      h(Stack, { gap: 2 },
+        replaced ? Caption(replaced) : null,
+        among,
+        Title(headline),
+        metaChips.length ? h(ChipRow, null, ...metaChips) : null),
+      h(InlineWork, { review, item, open }),
+      h(Details, { review, item }));
+  }
+
   // ---- the queue -----------------------------------------------------------------
   /** A row's line: the question, else the title. */
   const questionOf = (entry) => {
@@ -7281,7 +7423,7 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, QueueList, QueueFilters, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
 }
 
 // ---- Reviews: what it gives Buzz -----------------------------------------------
@@ -7346,7 +7488,7 @@ function reviewsPart(ctx, bridge) {
   const businessNames = new Map();
   const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
-  const { ReviewItem, QueueList, QueueFilters, useStore, useConnection, NotConnected, decideTogether } = screens;
+  const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, useStore, useConnection, NotConnected, decideTogether } = screens;
   const disposers = [];
   const own = (dispose) => { if (typeof dispose === "function") disposers.push(dispose); else if (dispose?.dispose) disposers.push(() => dispose.dispose()); };
 
@@ -7617,47 +7759,19 @@ function reviewsPart(ctx, bridge) {
     matches: (url) => Boolean(reviewUrl(url)),
     component: function ReviewLink() { return h(ui.LinkChip, { label: "Black 4 review" }); },
   });
-  /** One row per review link: the question and its live state. */
-  function LinkRow({ url, open }) {
-    useStore();
-    const link = useConnection();
-    const locator = reviewLocator(url);
-    const [failed, setFailed] = React.useState(null);
-    const [opened, setOpened] = React.useState(null); // { businessId, assetId } once read
-    React.useEffect(() => {
-      if (link.status !== "connected" || !locator?.assetId) return;
-      store.open(locator).then((review) => { setFailed(null); setOpened({ businessId: review.businessId, assetId: review.assetId }); }, (error) => setFailed(error));
-    }, [url, link.status]);
-    const businessId = opened?.businessId ?? locator?.businessId ?? reviewOrder(store.queue).find((entry) => entry.assetId === locator?.assetId)?.businessId;
-    const review = locator?.assetId && businessId ? store.cachedReview(businessId, locator.assetId) : null;
-    const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items[0]) : null;
-    const receipt = review && item ? store.receipt(reviewItemId(review.businessId, review.assetId, item.key)) : null;
-    const state = item ? reviewState(item, receipt) : null;
-    const title = item ? reviewHeadline({ question: item.card?.question, title: item.title, reviewTitle: review.title }) : failed?.code === "elsewhere" ? "A Black 4 review" : failed ? "A Black 4 review" : "Loading the review…";
-    const { maker } = item ? reviewByline(review, item) : { maker: null };
-    const profile = maker?.pubkey ? bridge.profile?.(maker.pubkey) : null;
-    const kind = item ? store.pictureKind(review.businessId, review.assetId, item.key) : null;
-    const queued = item ? reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key) : null;
-    React.useEffect(() => { if (kind) store.image(review.businessId, review.assetId, item.key, kind); }, [kind, item?.key]);
-    return h(ui.MessageRow, { title,
-      subtitle: state ? `${review.businessName} · ${screens.bylineWords(review, item)} · ${state.text}` : failed ? (failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it") : "",
-      avatar: maker ? h(ui.Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }) : null,
-      thumbnail: (queued ? store.queuePicture(queued) : null) ?? (kind ? store.picture(review.businessId, review.assetId, item.key, kind) : null),
-      loading: !item && !failed && link.status === "connected", onOpen: open, openLabel: "Open" });
-  }
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
-    return h(ui.MessageCard, { label: "Black 4 review" }, h(LinkRow, { url, open }));
+    return h(InlineReviewCard, { url, open });
   }
-  /** One card per message for every review link in it, under the message. */
+  /** Full-sized, Buzz-native decision cards for every review link in a message. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
     const urls = reviewLinksIn(message?.content);
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    return h(ui.MessageCard, { label }, ...urls.map((url) => h(LinkRow, { key: url, url, open: () => open?.(url) })));
+    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, { key: url, url, open: () => open?.(url) })));
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });

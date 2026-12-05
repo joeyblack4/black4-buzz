@@ -9,6 +9,7 @@
   "plugins": {
     "ai.black4": {
       "title": "Black 4 Core",
+      "$compatibility": "Buzz v1.0.11 supplies settingsContent to the runtime tab. It is rendered when present and optional because newer Buzz renders its own controls.",
       "dir": "plugins/black4",
       "inject": ["react", "host", "agents", "settingsCards", "panels", "browser", "conversation", "pages", "relay"],
       "aliases": {},
@@ -158,7 +159,6 @@
         "agents.register(0).CreateConfiguration(0).onReadyChange",
         "agents.register(0).tabs[].component(0).agent.pubkey",
         "agents.register(0).tabs[].component(0).settingsHost.typeControl",
-        "agents.register(0).tabs[].component(0).settingsContent",
         "agents.register(0).remote.provision(0).name",
         "agents.register(0).remote.provision(0).picture",
         "agents.register(0).remote.provision(0).community",
@@ -318,7 +318,6 @@
         "agents.register(0).tabs[].component(0).agent.config",
         "agents.register(0).tabs[].component(0).agent.key",
         "agents.register(0).tabs[].component(0).save",
-        "agents.register(0).tabs[].component(0).settingsContent",
         "agents.register(0).tabs[].component(0).settingsHost.typeControl",
         "agents.register(0).tabs[].component(0).settingsSection",
         "agents.register(0).summary(0).config",
@@ -753,7 +752,6 @@
         "agents.register(0).tabs[].component(0).agent.config",
         "agents.register(0).tabs[].component(0).agent.key",
         "agents.register(0).tabs[].component(0).save",
-        "agents.register(0).tabs[].component(0).settingsContent",
         "agents.register(0).tabs[].component(0).settingsHost.typeControl",
         "agents.register(0).tabs[].component(0).settingsSection",
         "agents.register(0).summary(0).config",

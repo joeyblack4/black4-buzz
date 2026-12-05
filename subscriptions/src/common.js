@@ -4,7 +4,7 @@ const processes = new Set(), runtimes = new Map(), listeners = new Set();
 let disposed = false, checking = null, loginProcess = null, loginOutput = '';
 const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini',codex:'Codex'}[spec.provider];
 // Windows has neither bash nor npm's shims for Buzz to start, so a provider may install there with PowerShell instead.
-const windows=typeof navigator!=='undefined'&&/^Win/.test(navigator.platform??'');
+const windows=/^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
 let choices = spec.provider === 'claude' ? ['opus','sonnet','fable'].map(id=>({id,label:id,efforts:['low','medium','high','xhigh','max']})) : [];
 // The model the account runs when an agent names none: Antigravity's own pick
@@ -120,7 +120,7 @@ async function checkAccount(){
   }else{
    const client=await rpc();try{
     const init=await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
-    
+
     const result=await client.request('authenticate',{methodId:'cached_token',_meta:{headless:true}});
     if(result._meta?.auth_mode!=='Oidc')throw new Error('Sign in with your Grok subscription.');
     const probe=await client.request('session/new',{cwd:await host.resolveDirectory('~/.buzz/SUB_AGENTS/grok/setup'),mcpServers:[]});
@@ -172,7 +172,7 @@ async function install(){
  if(['installing','checking','signing-in'].includes(account.state))return;
  publish({state:'installing',message:'Installing the official CLI…'});
  let p,timer;try{
-  p=await host.spawn(windows&&spec.windowsInstall?'install-windows':'install',{});processes.add(p);
+  p=await host.spawn(windows && spec.windowsInstall ? (spec.installWindowsId ?? 'install-windows') : (spec.installId ?? 'install'),{});processes.add(p);
   timer=setTimeout(()=>void p.kill(),180000);
   if(await p.exited!==0)throw new Error('Installation failed. Use the official setup guide below, then check connection.');
   // Buzz finds the new program on the PATH it read when it started.

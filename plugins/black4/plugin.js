@@ -6249,6 +6249,8 @@ async function retryReviewRead(run, current, { now = Date.now, setTimer = setTim
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   undoMs = REVIEW_UNDO_MS, timeoutMs = REVIEW_DECIDE_TIMEOUT_MS } = {}) {
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
+  const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
+  const shelfStates = new Map(); // asset key -> { state, action, message }
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
   const captures = new Map(); // item id -> { capture?, beforeCapture? }: the platform's pictures of the page (desktop size)
   const reviews = new Map(); // asset key -> { data, readAt }
@@ -6407,6 +6409,10 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const keep = (data, meta) => {
     const key = reviewAssetKey(data.businessId, data.assetId);
     remember(data.assetId, data.businessId);
+    const mintedVoid = meta?.voidToken;
+    if (data.decideIn === "card" && !data.voided && typeof mintedVoid?.token === "string") {
+      voidTokens.set(key, { token: mintedVoid.token, expiresAt: Date.parse(mintedVoid.expiresAt) || now() + 15 * 60 * 1000 });
+    } else voidTokens.delete(key);
     for (const item of data.items ?? []) {
       const id = reviewItemId(data.businessId, data.assetId, item.key);
       const minted = meta?.decisionTokens?.[item.key];
@@ -6493,6 +6499,79 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const peek = (locator) => { const businessId = locator?.assetId ? businessOf(locator) : null; return businessId ? cachedReview(businessId, locator.assetId) : null; };
   const canDecide = (review, item) => !!review && !!item && review.decideIn === "card" && item.decidable === true
     && tokens.has(reviewItemId(review.businessId, review.assetId, item.key));
+  const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
+    && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
+  const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+
+  /** Shelves or unshelves a review through the app-only tool using its
+   * single-use voidToken. A shelved review leaves the queue with no verdict. */
+  const shelve = async (review, { unshelve = false, note = "" } = {}) => {
+    if (disposed || !review?.businessId || !review?.assetId) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (shelfStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    const action = unshelve ? "unshelve" : "shelve";
+    shelfStates.set(key, { state: "saving", action, message: "" });
+    changed();
+    let token = voidTokens.get(key);
+    try {
+      if (!token || token.expiresAt - now() < REVIEW_TOKEN_RENEW_MS) {
+        await open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true });
+        if (stale()) return null;
+        token = voidTokens.get(key);
+      }
+      if (!token) {
+        shelfStates.set(key, { state: "failed", action, message: "Shelving isn't available on this review right now." });
+        changed();
+        return { ok: false };
+      }
+      voidTokens.delete(key); // single use, whatever the answer
+      const trimmed = String(note ?? "").trim().slice(0, 2000);
+      const args = {
+        businessId: review.businessId,
+        assetId: review.assetId,
+        voidToken: token.token,
+        ...(!unshelve && trimmed ? { note: trimmed } : {}),
+      };
+      const result = await call(unshelve ? "unshelve_review" : "shelve_review", args, { timeoutMs });
+      if (stale()) return null;
+      const { data } = answer(result);
+      const nextShelved = unshelve ? null : (data?.review?.shelved ?? { by: "You" });
+      const cached = reviews.get(key);
+      if (cached) cached.data = { ...cached.data, shelved: nextShelved };
+      if (!unshelve) {
+        const withoutReview = (value) => {
+          if (!value?.reviews?.some((entry) => entry.assetId === review.assetId && entry.businessId === review.businessId)) return value;
+          let removed = 0;
+          const kept = value.reviews.filter((entry) => {
+            if (entry.assetId === review.assetId && entry.businessId === review.businessId) {
+              removed += (entry.items ?? []).length;
+              return false;
+            }
+            return true;
+          });
+          return { ...value, total: Math.max(0, (value.total ?? removed) - removed), reviews: kept };
+        };
+        queue = withoutReview(queue);
+        for (const known of scoped.values()) known.queue = withoutReview(known.queue);
+      }
+      shelfStates.delete(key);
+      changed();
+      open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});
+      return { ok: true, shelved: !unshelve, next: data?.next ?? "" };
+    } catch (error) {
+      if (stale()) return null;
+      shelfStates.set(key, {
+        state: "failed",
+        action,
+        message: plain(error?.message ?? error, 200) || (unshelve ? "Couldn't unshelve this review." : "Couldn't shelve this review."),
+      });
+      changed();
+      open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});
+      return { ok: false, error };
+    }
+  };
 
   /** An image of the item's work as a data URL, read through get_review_file
    * (the MCP origin only): `which` is "after" (the preview) or "before". */
@@ -6771,7 +6850,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -6779,6 +6858,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       changed();
     },
     receipts: () => [...receipts.values()],
+    canShelve, shelfStatus, shelve,
     propose, undo, retry, recheck, clear,
     dispose() {
       disposed = true;
@@ -6786,6 +6866,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       for (const timer of timers.values()) clearTimer(timer);
       timers.clear();
       tokens.clear();
+      voidTokens.clear();
+      shelfStates.clear();
       listeners.clear();
     },
   };
@@ -7030,14 +7112,27 @@ function reviewScreens(React, store, bridge) {
         h(Button, { key: "cancel", variant: "outline", onClick: () => store.clear(id) }, "Cancel"));
     }
     const decision = receipt?.decision ?? item.decision;
+    const shelf = store.shelfStatus?.(review) ?? null;
+    const canShelve = Boolean(store.canShelve?.(review));
+    const shelfLine = review.shelved
+      ? h(QuietLine, { glyph: "inbox" }, `Shelved${review.shelved.by ? ` by ${review.shelved.by}` : ""}${review.shelved.note ? ` · ${review.shelved.note}` : ""}`)
+      : null;
+    const shelfError = shelf?.state === "failed" ? Line(shelf.message, { danger: true, role: "alert" }) : null;
+    const shelfButton = canShelve
+      ? (review.shelved
+        ? h(Button, { key: "unshelve", variant: "outline", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
+        : h(Button, { key: "shelve", variant: "ghost", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
+      : null;
     if (decision || !item.decidable) {
-      return h(DecisionBar, { status: Strong(reviewState(item, receipt).text) },
-        decision?.feedback ? Caption(decision.feedback) : null);
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
+        decision?.feedback ? Caption(decision.feedback) : null,
+        review.shelved ? shelfButton : null);
     }
     if (!store.canDecide(review, item)) {
       // This connection got no decision token: say so quietly; never the website.
-      return h(DecisionBar, { status: Line("Deciding isn't available on this connection yet.") },
-        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"));
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line("Deciding isn't available on this connection yet."), shelfLine, shelfError) },
+        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"),
+        shelfButton);
     }
     if (compose) {
       const words = COMPOSE[compose];
@@ -7053,10 +7148,13 @@ function reviewScreens(React, store, bridge) {
     return h(DecisionBar, { status: h(Stack, { gap: 2 },
         // No stake and no facts: no line (the header already names the business).
         card.stake?.text || card.facts?.length ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
-        item.action ? ui.Permits(item.action) : null) },
+        item.action ? ui.Permits(item.action) : null,
+        shelfLine,
+        shelfError) },
       h(Button, { key: "approve", variant: "prominent", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
       h(Button, { key: "changes", variant: "outline", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
-      h(Button, { key: "reject", variant: "ghost", onClick: () => setCompose("rejected") }, "Reject"));
+      h(Button, { key: "reject", variant: "ghost", onClick: () => setCompose("rejected") }, "Reject"),
+      shelfButton);
   }
 
   // ---- one item --------------------------------------------------------------------

@@ -216,14 +216,27 @@ function reviewScreens(React, store, bridge) {
         h(Button, { key: "cancel", variant: "outline", onClick: () => store.clear(id) }, "Cancel"));
     }
     const decision = receipt?.decision ?? item.decision;
+    const shelf = store.shelfStatus?.(review) ?? null;
+    const canShelve = Boolean(store.canShelve?.(review));
+    const shelfLine = review.shelved
+      ? h(QuietLine, { glyph: "inbox" }, `Shelved${review.shelved.by ? ` by ${review.shelved.by}` : ""}${review.shelved.note ? ` · ${review.shelved.note}` : ""}`)
+      : null;
+    const shelfError = shelf?.state === "failed" ? Line(shelf.message, { danger: true, role: "alert" }) : null;
+    const shelfButton = canShelve
+      ? (review.shelved
+        ? h(Button, { key: "unshelve", variant: "outline", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
+        : h(Button, { key: "shelve", variant: "ghost", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
+      : null;
     if (decision || !item.decidable) {
-      return h(DecisionBar, { status: Strong(reviewState(item, receipt).text) },
-        decision?.feedback ? Caption(decision.feedback) : null);
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
+        decision?.feedback ? Caption(decision.feedback) : null,
+        review.shelved ? shelfButton : null);
     }
     if (!store.canDecide(review, item)) {
       // This connection got no decision token: say so quietly; never the website.
-      return h(DecisionBar, { status: Line("Deciding isn't available on this connection yet.") },
-        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"));
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Line("Deciding isn't available on this connection yet."), shelfLine, shelfError) },
+        h(Button, { key: "retry", variant: "outline", onClick: onReload }, "Retry"),
+        shelfButton);
     }
     if (compose) {
       const words = COMPOSE[compose];
@@ -239,10 +252,13 @@ function reviewScreens(React, store, bridge) {
     return h(DecisionBar, { status: h(Stack, { gap: 2 },
         // No stake and no facts: no line (the header already names the business).
         card.stake?.text || card.facts?.length ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
-        item.action ? ui.Permits(item.action) : null) },
+        item.action ? ui.Permits(item.action) : null,
+        shelfLine,
+        shelfError) },
       h(Button, { key: "approve", variant: "prominent", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
       h(Button, { key: "changes", variant: "outline", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
-      h(Button, { key: "reject", variant: "ghost", onClick: () => setCompose("rejected") }, "Reject"));
+      h(Button, { key: "reject", variant: "ghost", onClick: () => setCompose("rejected") }, "Reject"),
+      shelfButton);
   }
 
   // ---- one item --------------------------------------------------------------------

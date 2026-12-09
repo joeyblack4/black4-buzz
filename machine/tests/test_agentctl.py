@@ -1291,11 +1291,17 @@ class Supervisor(Base):
         shutil.copyfile(AGENTCTL.with_name("reply-styles.json"), policy_file)
         policy = json.loads(policy_file.read_text())
         self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
-        prompt = Path(self.wait_env(d)["BUZZ_ACP_SYSTEM_PROMPT_FILE"])
-        self.assertEqual(prompt.read_text(), policy["styles"][policy["default"]]["instructions"])
+        self.assertNotIn("BUZZ_ACP_SYSTEM_PROMPT_FILE", self.wait_env(d))
 
         host = urlsplit(self.a.read_settings(d)["community"]).netloc
-        (self.a.ROOT / "reply-style.local.json").write_text(json.dumps({"communities": {host: "off"}}))
+        overrides = self.a.ROOT / "reply-style.local.json"
+        overrides.write_text(json.dumps({"communities": {host: "plain"}}))
+        (d / "work" / "env.json").unlink()
+        self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
+        prompt = Path(self.wait_env(d)["BUZZ_ACP_SYSTEM_PROMPT_FILE"])
+        self.assertEqual(prompt.read_text(), policy["styles"]["plain"]["instructions"])
+
+        overrides.write_text(json.dumps({"default": "plain", "communities": {host: "off"}}))
         (d / "work" / "env.json").unlink()
         self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
         self.assertNotIn("BUZZ_ACP_SYSTEM_PROMPT_FILE", self.wait_env(d))

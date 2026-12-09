@@ -45,18 +45,20 @@ test("desktop turns pick up the current community's writing preset without an ag
   const instructionsFor = (host) => entries.filter((entry) => entry.when({ relay: `https://${host}` })).map((entry) => entry.text);
   const meadow = "meadow.example.com";
   const elm = "elm.example.com";
+  assert.deepEqual(instructionsFor(meadow), []);
+  assert.deepEqual(instructionsFor(elm), []);
+  prefs.set(meadow, "plain");
   const plain = instructionsFor(meadow);
   assert.equal(plain.length, 1);
-  assert.deepEqual(instructionsFor(elm), plain);
+  assert.deepEqual(instructionsFor(elm), []);
   prefs.set(meadow, "off");
   assert.deepEqual(instructionsFor(meadow), []);
-  assert.deepEqual(instructionsFor(elm), plain);
   prefs.set(meadow, "detailed");
   assert.equal(replyStylePreferences({ storage: () => store }).effective(meadow), "detailed");
   assert.equal(instructionsFor(meadow).length, 1);
   assert.notDeepEqual(instructionsFor(meadow), plain);
   prefs.set(meadow, "");
-  assert.deepEqual(instructionsFor(meadow), plain);
+  assert.deepEqual(instructionsFor(meadow), []);
 });
 
 function fakeReact(initialStates = []) {

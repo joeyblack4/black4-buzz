@@ -1,5 +1,5 @@
 {
-  "default": "plain",
+  "default": "off",
   "styles": {
     "plain": {
       "label": "Plain English",

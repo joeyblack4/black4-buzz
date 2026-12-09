@@ -9385,7 +9385,7 @@ function agentGuidePage(React, { openReviews, openSettings, openAgent, source, r
 
 // ---- replies: stamped from src/replies/ by `npm run build`; edit it there ----
 const REPLY_STYLES = {
-  "default": "plain",
+  "default": "off",
   "styles": {
     "plain": {
       "label": "Plain English",

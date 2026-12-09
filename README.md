@@ -65,8 +65,8 @@ Terminal, Node, Tailscale or an SSH key.
 
 ### Agent reply style
 
-Black 4 agents default to plain English. They lead with the answer and keep the
-numbers, sources and caveats that matter. In **Settings → Black 4 → Agent
+Black 4's optional writing style is off by default. **Plain English** leads with
+the answer and keeps the numbers, sources and caveats that matter. In **Settings → Black 4 → Agent
 replies**, choose **Default**, **Plain English**, **More detail**, or **Off** for
 local agents in the open community. A change applies to the next turn on this
 computer.
@@ -74,8 +74,8 @@ computer.
 Desktop and hosted agents share the release default in
 [`machine/reply-styles.json`](machine/reply-styles.json). A host operator can set
 a different preset in `<workforce root>/reply-style.local.json`. For example,
-`{"default":"plain","communities":{"example.buzz.xyz":"detailed"}}` sets one
-community to **More detail**. Use the relay host without the scheme. Omit
+`{"communities":{"example.buzz.xyz":"detailed"}}` sets one community to
+**More detail**. Use the relay host without the scheme. Omit
 `default` to inherit the release. Use `off` to turn off this writing preference.
 Write the file by replacing it atomically. The supervisor picks up a change
 when each agent is idle. Desktop choices are saved on the device where you make

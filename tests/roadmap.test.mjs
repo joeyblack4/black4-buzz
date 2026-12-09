@@ -1003,13 +1003,18 @@ test("Customer community opens its business roadmap beside Black 4 public roadma
     conversation: { registerMessageAction() {}, registerAccessory() {} },
     agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
   });
+  const waitForText = async (drawFn, uiInst, pattern) => {
+    let tree = drawFn();
+    for (let i = 0; i < 40 && !pattern.test(uiInst.text(tree)); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      await settle();
+      tree = drawFn();
+    }
+    return tree;
+  };
   const CustomerBoard = customerPages[0].component;
   const drawCustomer = () => ui.expand(ui.React.createElement(CustomerBoard, {}));
-  drawCustomer();
-  await settle();
-  drawCustomer();
-  await settle();
-  const custTree = drawCustomer();
+  const custTree = await waitForText(drawCustomer, ui, /Select CRM with leadership/);
   assert.match(ui.text(custTree), /Meadowlark Roadmap/);
   assert.match(ui.text(custTree), /Meadowlark roadmap/);
   assert.match(ui.text(custTree), /Black 4 public roadmap/);
@@ -1037,11 +1042,7 @@ test("Customer community opens its business roadmap beside Black 4 public roadma
   });
   const StaffBoard = staffPages[0].component;
   const drawStaff = () => ui2.expand(ui2.React.createElement(StaffBoard, {}));
-  drawStaff();
-  await settle();
-  drawStaff();
-  await settle();
-  const staffTree = drawStaff();
+  const staffTree = await waitForText(drawStaff, ui2, /Unblock warehouse sync/);
   assert.match(ui2.text(staffTree), /Customer Roadmaps/);
   assert.match(ui2.text(staffTree), /Select CRM with leadership/);
   assert.match(ui2.text(staffTree), /Unblock warehouse sync/);

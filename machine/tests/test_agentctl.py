@@ -4203,12 +4203,20 @@ class Platform(Base):
         def write_whoami(payload):
             (self.home / "whoami-reply.json").write_text(json.dumps({"ok": True, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}))
 
-        # 0. Fail closed when runner.json lacks businessId/allowedBusinessIds.
+        # 0. A VM provisioned before allowedBusinessIds (runner.json without a business) falls back to the
+        # agent's own business: a customer seated there still starts, a staff identity still does not.
+        write_whoami({"kind": "staff", "businesses": "all"})
+        bad_legacy_staff = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
+                                    auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
+        self.assertFalse(bad_legacy_staff.get("ok"))
+        write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_b", "name": "Business B", "admin": False, "permissions": ["business:view"]}]})
+        bad_legacy_wrong = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
+                                    auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
+        self.assertFalse(bad_legacy_wrong.get("ok"))
         write_whoami({"kind": "customer", "businesses": [{"businessId": "biz_a", "name": "Business A", "admin": False, "permissions": ["business:view"]}]})
-        bad_no_host_biz = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
-                                   auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
-        self.assertFalse(bad_no_host_biz.get("ok"))
-        self.assertIn("allowedBusinessIds", bad_no_host_biz["error"])
+        legacy = self.req(op="activate", pubkey=d.name, community="wss://relay.example.com",
+                          auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
+        self.assertTrue(legacy.get("ok"), legacy)
 
         # Configure host business allowlist for remaining checks.
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz_a", "allowedBusinessIds": ["biz_a"]}))

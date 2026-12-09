@@ -10605,18 +10605,16 @@ function bindingWorksForChoices({ staff = false, admin = false, businessName = "
   return choices;
 }
 
-/** For a team agent: what it uses when someone on the team asks it for something. The open product question (Joey
- * decides from the screens), so both choices are said plainly. A is the default for a dedicated agent (Front Desk, a
- * store agent); a company-wide general helper may want B. Not yet a field of set_agent_binding. A person's own
- * assistant has no choice: when anyone else asks, it only uses what both of them can use. */
+/** For a team agent: what it uses when someone on the team asks it for something. Phase 1 stores the
+ * team-tools mode only (per-asker narrowing returns in Phase 2 once the server persists answers_as
+ * and trusted asker delivery lands). A person's own assistant always intersects with the asker. */
 function bindingAskedByChoices(businessName = "the business") {
   return [
     { id: "team", title: `Use ${businessName}'s tools for anyone on the team`, description: "Anyone who can talk to it can see what those tools can see; changes that matter still need approval in Reviews." },
-    { id: "asker", title: "Use only what that person can use themselves", description: "It answers each person within their own access." },
   ];
 }
 const bindingAskedByLine = (draft, businessName = "the business") => draft.worksFor === "team"
-  ? (draft.askedBy === "asker" ? "When someone on the team asks, it uses only what that person can use themselves." : `When someone on the team asks, it uses ${businessName}'s tools: anyone who can talk to it can see what those tools can see. Changes that matter still need approval in Reviews.`)
+  ? `When someone on the team asks, it uses ${businessName}'s tools: anyone who can talk to it can see what those tools can see. Changes that matter still need approval in Reviews.`
   : draft.worksFor === "person" ? (() => { const who = bindingWho(draft.personEmail, { people: draft.people ?? [], viewerEmail: draft.viewerEmail ?? null });
     return `When anyone other than ${who.name} asks, it only uses what both of ${who.you ? "you" : "them"} can use.`; })() : null;
 
@@ -10976,12 +10974,10 @@ function agentBuilderScreens(React, sourceInput) {
       draft.worksFor === "team" ? h(InfoCard, { glyph: "people", tone: "green", title: "Uses the team's tools", lead: business ? `Everything the team at ${business.name} has connected.` : "Everything the team has connected." },
         h(ChipRow, null, ...(src.seatTools ?? []).map((id) => h(Chip, { key: id, label: names()[id] ?? id })))) : null,
       draft.worksFor === "team" ? h(Stack, { gap: 2 },
-        h(SectionTitle, { title: "Who can ask it, and what it uses for them" }),
+        h(SectionTitle, { title: "Who can ask it" }),
         h(Group, null, h(Row, { title: "Who can ask it", description: "In a shared channel, who may ask it to use those tools.",
           trailing: h(Pill, { label: "Who can ask it", value: draft.audience ?? "", disabled: busy, options: bindingAudienceOptions(business), onChange: (audience) => patch({ audience }) }) })),
-        h(ChoiceCards, { label: "When someone on the team asks it for something", value: draft.askedBy ?? "team", disabled: busy,
-          options: bindingAskedByChoices(business?.name ?? "the business"), onChange: (askedBy) => patch({ askedBy }) }),
-        Caption("A dedicated agent such as Front Desk or a store agent usually wants the first. A company-wide general helper may want the second.")) : null,
+        h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, worksFor: "team" }, business?.name ?? "the business"))) : null,
       draft.worksFor === "person" ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
         h(Group, null,

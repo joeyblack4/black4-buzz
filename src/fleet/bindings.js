@@ -216,18 +216,16 @@ function bindingWorksForChoices({ staff = false, admin = false, businessName = "
   return choices;
 }
 
-/** For a team agent: what it uses when someone on the team asks it for something. The open product question (Joey
- * decides from the screens), so both choices are said plainly. A is the default for a dedicated agent (Front Desk, a
- * store agent); a company-wide general helper may want B. Not yet a field of set_agent_binding. A person's own
- * assistant has no choice: when anyone else asks, it only uses what both of them can use. */
+/** For a team agent: what it uses when someone on the team asks it for something. Phase 1 stores the
+ * team-tools mode only (per-asker narrowing returns in Phase 2 once the server persists answers_as
+ * and trusted asker delivery lands). A person's own assistant always intersects with the asker. */
 function bindingAskedByChoices(businessName = "the business") {
   return [
     { id: "team", title: `Use ${businessName}'s tools for anyone on the team`, description: "Anyone who can talk to it can see what those tools can see; changes that matter still need approval in Reviews." },
-    { id: "asker", title: "Use only what that person can use themselves", description: "It answers each person within their own access." },
   ];
 }
 const bindingAskedByLine = (draft, businessName = "the business") => draft.worksFor === "team"
-  ? (draft.askedBy === "asker" ? "When someone on the team asks, it uses only what that person can use themselves." : `When someone on the team asks, it uses ${businessName}'s tools: anyone who can talk to it can see what those tools can see. Changes that matter still need approval in Reviews.`)
+  ? `When someone on the team asks, it uses ${businessName}'s tools: anyone who can talk to it can see what those tools can see. Changes that matter still need approval in Reviews.`
   : draft.worksFor === "person" ? (() => { const who = bindingWho(draft.personEmail, { people: draft.people ?? [], viewerEmail: draft.viewerEmail ?? null });
     return `When anyone other than ${who.name} asks, it only uses what both of ${who.you ? "you" : "them"} can use.`; })() : null;
 

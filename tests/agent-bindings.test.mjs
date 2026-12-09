@@ -149,7 +149,7 @@ test("a customer Admin never sees the staff choice; the team comes first and is 
   assert.match(admin[1].description, /ends when they leave/);
   assert.deepEqual(bindingWorksForChoices({ staff: true }).map((c) => c.id), ["team", "person", "staff"]);
   const asked = bindingAskedByChoices("Larkfield");
-  assert.equal(asked[0].id, "team");
+  assert.deepEqual(asked.map((c) => c.id), ["team"]);
   assert.match(asked[0].description, /can see what those tools can see/);
 });
 

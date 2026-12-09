@@ -446,13 +446,15 @@ test("agentBuilderScreens with a source getter keeps stable component types acro
   assert.ok(text.includes("Hidden for now. It stays in Team Agents until you accept."), "Not now wording is honest");
 });
 
-test("bindingShouldUpdate keeps Accept on equal revision and takes strictly higher revisions", () => {
+test("bindingShouldUpdate keeps Accept on equal revision, allows personalAccess updates, and takes strictly higher revisions", () => {
   const key = "f".repeat(64);
-  const waiting = { agentKey: key, revision: 2, acceptedAt: null, revokedAt: null };
-  const accepted = { agentKey: key, revision: 2, acceptedAt: "2026-12-09T16:00:00Z", revokedAt: null };
-  const edited = { agentKey: key, revision: 3, acceptedAt: "2026-12-09T16:00:00Z", revokedAt: null };
+  const waiting = { agentKey: key, revision: 2, acceptedAt: null, revokedAt: null, personalAccess: null };
+  const accepted = { agentKey: key, revision: 2, acceptedAt: "2026-12-09T16:00:00Z", revokedAt: null, personalAccess: "pending" };
+  const allowed = { agentKey: key, revision: 2, acceptedAt: "2026-12-09T16:00:00Z", revokedAt: null, personalAccess: "allowed" };
+  const edited = { agentKey: key, revision: 3, acceptedAt: "2026-12-09T16:00:00Z", revokedAt: null, personalAccess: "allowed" };
   assert.equal(bindingShouldUpdate(waiting, accepted), true, "accept on same revision updates local state");
   assert.equal(bindingShouldUpdate(accepted, waiting), false, "stale pre-accept list on same revision never brings Accept back");
+  assert.equal(bindingShouldUpdate(accepted, allowed), true, "personalAccess pending -> allowed at same revision flows through");
   assert.equal(bindingShouldUpdate(accepted, edited), true, "strictly higher revision replaces current");
   assert.equal(bindingShouldUpdate(edited, accepted), false, "lower revision never overwrites current");
 });

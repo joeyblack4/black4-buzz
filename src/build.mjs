@@ -7,13 +7,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 /** Each module: its marker name and its source files, stamped in order. */
-const sharedFleet = ["src/fleet/team.js", "src/fleet/businesses.js", "src/fleet/roster.js", "src/fleet/navigation.js", "src/fleet/bindings.js", "src/fleet/builder.js"];
+const sharedFleet = ["src/fleet/team.js", "src/fleet/businesses.js", "src/fleet/roster.js", "src/fleet/navigation.js"];
 export const MODULES = [
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js", "src/updates/stock.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
   { name: "welcome", files: ["src/welcome/welcome.js"] },
-  { name: "fleet", files: [...sharedFleet, "src/fleet/team-directory.js"] },
+  { name: "fleet", files: [...sharedFleet, "src/fleet/bindings.js", "src/fleet/builder.js", "src/fleet/team-directory.js"] },
 ];
 export const TARGET = "plugins/black4/plugin.js";
 export const begin = (name) => `// ---- ${name}: stamped from src/${name}/ by \`npm run build\`; edit it there ----`;

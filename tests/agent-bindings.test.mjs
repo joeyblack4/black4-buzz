@@ -54,7 +54,8 @@ test("each Larkfield agent reads as the spec says: Working, waiting, after the p
   assert.equal(bindingStatus(by(f, "Front Desk"), c).detail, "In effect.");
   assert.ok(f.people.find((p) => p.name === "Maya Okafor").businessIds.length > 1, "Maya works somewhere besides Larkfield, so 'everywhere Maya works' is true");
   // No copy guesses a pronoun from a name.
-  for (const screenText of [helper.more, ...Object.values(bindingPersonalAccess(by(f, "Dana's assistant"), c))]) assert.doesNotMatch(String(screenText), /\b(her|his|she|he)\b/i);
+  const danaPersonal = bindingPersonalAccess(by(f, "Dana's assistant"), c);
+  for (const screenText of [helper.more, ...(danaPersonal ? Object.values(danaPersonal) : [])]) assert.doesNotMatch(String(screenText), /\b(her|his|she|he)\b/i);
   // A staff agent is recorded but inert until Platform Control enforces the new permissions.
   const coder = bindingStatus(by(f, "Coder"), context(f, f.viewers.dana));
   assert.equal(coder.label, "Starts after the pilot");
@@ -85,15 +86,20 @@ test("works for and can use, in Buzz's words", () => {
   assert.equal(bindingCanUse(by(f, "Maya's helper"), c).line, "Everything Maya can use");
 });
 
-test("accepting is not approving personal accounts: the two stay separate steps", () => {
+test("accepting is not approving personal accounts: the two stay separate steps, and null never reads as 'not approved' to Admins", () => {
   const f = fixture();
   f.viewer = f.viewers.dana;
   const dana = by(f, "Dana's assistant");
-  const before = bindingPersonalAccess(dana, { people: f.people, you: true });
-  assert.equal(before.id, "none");
-  assert.equal(before.line, "Your own accounts: not approved");
-  assert.equal(before.manage, "Manage in your profile");
-  assert.equal(bindingPersonalAccess(dana, { people: f.people, you: false }).line, "Dana's own accounts: not approved");
+  // Platform Control returns personalAccess: null before acceptance (and to anyone other than Dana).
+  assert.equal(bindingPersonalAccess(dana, { people: f.people, you: true }), null);
+  const forAdmin = bindingPersonalAccess(dana, { people: f.people, you: false });
+  assert.equal(forAdmin.id, "private");
+  assert.equal(forAdmin.line, "Dana's own accounts: only Dana sees or approves these");
+  assert.ok(!forAdmin.line.includes("not approved"));
+  // Once Dana has an explicit personalAccess state, her own view shows it accurately.
+  assert.equal(bindingPersonalAccess({ ...dana, personalAccess: "pending" }, { people: f.people, you: true }).line, "Your own accounts: waiting for you to approve");
+  assert.equal(bindingPersonalAccess({ ...dana, personalAccess: "allowed" }, { people: f.people, you: true }).line, "Your own accounts: approved");
+  assert.equal(bindingPersonalAccess({ ...dana, personalAccess: "revoked" }, { people: f.people, you: true }).line, "Your own accounts: closed");
   const calls = [];
   const client = bindingsClient(async (name, args) => { calls.push([name, args]); return fixtureBindingsCall(f)(name, args); });
   return client.accept(dana).then((result) => {
@@ -234,22 +240,31 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   assert.ok(confirm.includes("When anyone other than Dana asks, it only uses what both of them can use."));
 });
 
-test("the fixtures stay out of the shipped plugins", () => {
+test("the fixtures stay out of the shipped plugins, and staff plugin carries no unused bindings code", () => {
   for (const file of ["plugins/black4/plugin.js", "plugins/staff/plugin.js"]) {
     const text = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
     assert.ok(!text.includes("Larkfield"), `${file} carries no fixture`);
     assert.ok(!text.includes("fixtureBindingsCall"), `${file} carries no fixture client`);
   }
+  const staffText = readFileSync(new URL("../plugins/staff/plugin.js", import.meta.url), "utf8");
+  assert.ok(!staffText.includes("function agentBuilderScreens"), "staff plugin should not ship unused bindings/builder code");
   assert.ok(typeof buzzUi === "function");
 });
 
-test("live server shapes: serverCode 409, actor-ref prefixes, builtByName, toolNames, and all-tools cap", () => {
+test("live server shapes: serverCode 409 keying, real black4-mcp actor refs, builtByName, toolLabels, and all-tools cap", () => {
   assert.equal(bindingChanged(Object.assign(new Error("This agent's setup changed."), { serverCode: "agent_binding_changed" })), true);
+  // Other 409 errors (revoked, exists) must NOT be misclassified as agent_binding_changed.
+  assert.equal(bindingChanged(Object.assign(new Error("This agent key's binding was revoked."), { status: 409, serverCode: "agent_binding_revoked" })), false);
+  assert.equal(bindingChanged(Object.assign(new Error("Already bound."), { status: 409, code: "agent_binding_exists" })), false);
   assert.equal(bindingUnavailable(Object.assign(new Error("No such tool"), { code: "unavailable" })), true);
   assert.equal(bindingUnavailable(Object.assign(new Error("Unknown tool"), { serverCode: "unknown_tool" })), true);
-  assert.equal(bindingActorEmail("black4-mcp:maya@northwind.example"), "maya@northwind.example");
+
+  // Real black4McpActorRef format: black4-mcp:<email>|<client>|<agent>
+  assert.equal(bindingActorEmail("black4-mcp:maya@northwind.example|overjoyed-tea-41.authkit.app"), "maya@northwind.example");
+  assert.equal(bindingActorEmail("black4-mcp:dana@northwind.example|overjoyed-tea-41.authkit.app|claude"), "dana@northwind.example");
   assert.equal(bindingActorEmail("agent-host:alex@black4.example"), "alex@black4.example");
 
+  const people = [{ email: "maya@northwind.example", name: "Maya Okafor", staff: false }];
   const live = {
     agentKey: "a".repeat(64),
     worksFor: "person",
@@ -258,9 +273,8 @@ test("live server shapes: serverCode 409, actor-ref prefixes, builtByName, toolN
     businessIds: ["biz_northwind"],
     label: "Dana's helper",
     tools: { all: false, allowed: ["conn_shop_1", "conn_ga_2"], readOnly: ["conn_shop_1"] },
-    toolNames: { conn_shop_1: "Northwind Shopify", conn_ga_2: "GA4" },
-    builtBy: "black4-mcp:maya@northwind.example",
-    builtByName: "Maya Okafor",
+    toolLabels: { conn_shop_1: "Northwind Shopify", conn_ga_2: "GA4" },
+    builtBy: "black4-mcp:maya@northwind.example|overjoyed-tea-41.authkit.app",
     delegated: true,
     acceptedAt: null,
     revokedAt: null,
@@ -268,11 +282,29 @@ test("live server shapes: serverCode 409, actor-ref prefixes, builtByName, toolN
     inEffect: false,
     personalAccess: null,
   };
-  const view = bindingView(live, { businesses: [{ id: "biz_northwind", name: "Northwind" }], viewerEmail: "dana@northwind.example" });
+  const view = bindingView(live, { people, businesses: [{ id: "biz_northwind", name: "Northwind" }], viewerEmail: "dana@northwind.example" });
   assert.equal(view.builtBy, "Built by Maya Okafor");
   assert.equal(view.by, "by Maya");
+  assert.ok(!view.builtBy.includes("|"), "client suffix never leaks into display");
   assert.equal(view.canUse.line, "Within your access: Northwind Shopify (read), GA4");
   assert.equal(view.canUse.readOnly, false);
+
+  // builtByName from PR 4 takes precedence even without a people[] match.
+  const withBuiltByName = bindingView({ ...live, builtByName: "Maya Okafor" }, { businesses: [{ id: "biz_northwind", name: "Northwind" }] });
+  assert.equal(withBuiltByName.builtBy, "Built by Maya Okafor");
+  assert.equal(withBuiltByName.by, "by Maya");
+
+  // Non-Admin builder whose builtBy carries the real actor-ref format can still Stop their own agent.
+  const React = stubReact();
+  const selfBuilt = { ...live, principal: { email: "other@northwind.example" }, builtBy: "black4-mcp:dana@northwind.example|overjoyed-tea-41.authkit.app|claude" };
+  const nonAdminScreens = agentBuilderScreens(React, {
+    client: bindingsClient(async () => ({})),
+    viewer: { email: "dana@northwind.example", name: "Dana", staff: false, admin: false },
+    people, businesses: [{ id: "biz_northwind", name: "Northwind" }], tools: [], seatTools: [],
+  });
+  const cardText = walkText(React.createElement(nonAdminScreens.AgentWorksForCard, { binding: selfBuilt })).join(" ");
+  assert.ok(cardText.includes("Stop this agent"), "non-Admin builder matches black4-mcp:<email>|<client>|<agent> and can stop");
+  assert.ok(!cardText.includes("overjoyed-tea"), "actor-ref host suffix never leaks on screen");
 
   const allCap = bindingDraftToOperation({
     agentKey: "b".repeat(64), label: "My helper", worksFor: "person", businessId: "biz_northwind",
@@ -281,21 +313,28 @@ test("live server shapes: serverCode 409, actor-ref prefixes, builtByName, toolN
   assert.deepEqual(allCap.tools, { all: true });
 });
 
-test("viewer permissions and loadLiveBindings degrade quietly pre-#1924 and enrich live bindings", async () => {
+test("viewer permissions stay scoped to the active business, and loadLiveBindings reads real list_customer_access + discover_business_tools contracts", async () => {
   const viewerStaff = bindingViewerOf({ kind: "staff", email: "alex@black4.example", name: "Alex" });
   assert.deepEqual(viewerStaff, { email: "alex@black4.example", name: "Alex", staff: true, admin: true, canBuild: true });
+
+  // Multi-business customer: Admin in biz_a, Viewer without buildAgents in biz_b.
+  const multiBizAccount = {
+    kind: "customer", email: "maya@northwind.example", name: "Maya",
+    businesses: [
+      { businessId: "biz_a", name: "Northwind A", admin: true, permissions: ["business:view", "users:manage"], buildAgents: true },
+      { businessId: "biz_b", name: "Northwind B", admin: false, permissions: ["business:view"], buildAgents: false },
+    ],
+  };
+  assert.equal(bindingViewerOf(multiBizAccount, "biz_a").admin, true);
+  assert.equal(bindingViewerOf(multiBizAccount, "biz_b").admin, false, "never falls back to Admin in another business");
+  assert.equal(bindingViewerOf(multiBizAccount, "biz_b").canBuild, false);
+  assert.equal(bindingViewerOf(multiBizAccount, "biz_unknown").admin, false, "unknown businessId never inherits Admin");
 
   const viewerBuilder = bindingViewerOf({
     kind: "customer", email: "dana@northwind.example", name: "Dana",
     businesses: [{ businessId: "biz_northwind", name: "Northwind", admin: false, permissions: ["business:view"], buildAgents: true }],
   }, "biz_northwind");
   assert.deepEqual(viewerBuilder, { email: "dana@northwind.example", name: "Dana", staff: false, admin: false, canBuild: true });
-
-  const viewerPlain = bindingViewerOf({
-    kind: "customer", email: "sam@northwind.example",
-    businesses: [{ businessId: "biz_northwind", name: "Northwind", admin: false, permissions: ["business:view"], buildAgents: false }],
-  }, "biz_northwind");
-  assert.equal(viewerPlain.canBuild, false);
 
   // Pre-#1924 server: list_agent_bindings unavailable -> supported: false, no throw.
   const unsupported = await loadLiveBindings(async () => {
@@ -304,23 +343,105 @@ test("viewer permissions and loadLiveBindings degrade quietly pre-#1924 and enri
   assert.equal(unsupported.supported, false);
   assert.deepEqual(unsupported.bindings, []);
 
-  // Live non-Admin caller: list_customer_access is not called; discover_business_tools supplies tool names.
+  // Admin path with EXACT list_customer_access contract: { memberships[], toolAccess: { tools: [{ connectionId, label, provider }] }, staff[] }
+  const adminViewer = bindingViewerOf(multiBizAccount, "biz_a");
+  const adminLive = await loadLiveBindings(async (name) => {
+    if (name === "list_agent_bindings") return { bindings: [] };
+    if (name === "list_customer_access") {
+      return {
+        businessId: "biz_a",
+        binding: null,
+        memberships: [
+          { id: "om_1", workosUserId: "user_maya", email: "maya@northwind.example", roleSlug: "business-admin", name: "Maya Okafor", status: "active" },
+          { id: "om_2", workosUserId: "user_dana", email: "dana@northwind.example", roleSlug: "business-reviewer", name: "Dana Whitlock", status: "active", buildAgents: true },
+          { id: "om_seat", workosUserId: "user_seat", email: "seat@northwind.example", roleSlug: "business-reviewer", name: "Front Desk", status: "active", agent: { agentKey: "d".repeat(64), label: "Front Desk", linkId: "l1", seatedAt: "2026-12-08T00:00:00Z" } },
+        ],
+        invitations: [],
+        toolAccess: {
+          tools: [
+            { connectionId: "conn_shop_live", label: "Northwind Shopify", provider: "shopify" },
+            { connectionId: "conn_qb_live", label: "QuickBooks Online", provider: "quickbooks" },
+          ],
+          people: [],
+        },
+      };
+    }
+    if (name === "discover_business_tools") {
+      return {
+        tools: [
+          { connectionId: "conn_shop_live", connector: "shopify", catalogId: "shopify" },
+          { connectionId: "conn_gm_live", connector: "google-marketing", catalogId: "google-marketing" },
+        ],
+      };
+    }
+    throw new Error(`unexpected call ${name}`);
+  }, { viewer: adminViewer, businessId: "biz_a" });
+  assert.equal(adminLive.supported, true);
+  assert.deepEqual(adminLive.people.map((p) => p.email).sort(), ["dana@northwind.example", "maya@northwind.example"], "agent seats are excluded, real memberships included");
+  assert.equal(adminLive.people.find((p) => p.email === "dana@northwind.example").role, "Reviewer");
+  assert.equal(adminLive.names.conn_shop_live, "Northwind Shopify", "toolAccess.tools[].label wins over connector slug");
+  assert.equal(adminLive.names.conn_qb_live, "QuickBooks Online");
+  assert.equal(adminLive.names.conn_gm_live, "Google Marketing", "discover_business_tools connector slug becomes readable label, never conn_...");
+  assert.ok(adminLive.tools.every((t) => !t.name.startsWith("conn_")), "no tool checkbox ever renders a raw connectionId");
+
+  // Non-Admin path with EXACT discover_business_tools contract: { tools: [{ connectionId, connector, catalogId }] }
   const called = [];
   const delegatedBinding = {
     agentKey: "c".repeat(64), worksFor: "person", principal: { email: "dana@northwind.example" },
-    businessIds: ["biz_northwind"], label: "Stockroom", tools: { all: false, allowed: ["conn_1"], readOnly: ["conn_1"] },
-    builtBy: "black4-mcp:maya@northwind.example", delegated: true, acceptedAt: null, revokedAt: null, revision: 1, inEffect: false,
+    businessIds: ["biz_northwind"], label: "Stockroom", tools: { all: false, allowed: ["conn_shop_9", "conn_gm_9"], readOnly: ["conn_shop_9"] },
+    builtBy: "black4-mcp:maya@northwind.example|overjoyed-tea-41.authkit.app", delegated: true, acceptedAt: null, revokedAt: null, revision: 1, inEffect: false,
   };
   const live = await loadLiveBindings(async (name, args) => {
     called.push([name, args]);
     if (name === "list_agent_bindings") return { bindings: [delegatedBinding] };
-    if (name === "discover_business_tools") return { tools: [{ connectionId: "conn_1", displayName: "Shopify Store", connectorName: "shopify" }] };
+    if (name === "discover_business_tools") {
+      return {
+        tools: [
+          { connectionId: "conn_shop_9", connector: "shopify", catalogId: "shopify" },
+          { connectionId: "conn_gm_9", connector: "google-marketing", catalogId: "google-marketing" },
+        ],
+      };
+    }
     throw new Error(`unexpected call ${name}`);
   }, { viewer: viewerBuilder, businessId: "biz_northwind" });
   assert.equal(live.supported, true);
   assert.equal(live.bindings.length, 1);
-  assert.equal(live.names.conn_1, "Shopify Store");
+  assert.equal(live.names.conn_shop_9, "Shopify");
+  assert.equal(live.names.conn_gm_9, "Google Marketing");
   assert.ok(!called.some(([name]) => name === "list_customer_access"), "non-Admin never calls Admin-only list_customer_access");
+  const cardView = bindingView(delegatedBinding, { businesses: [{ id: "biz_northwind", name: "Northwind" }], names: live.names, viewerEmail: viewerBuilder.email });
+  assert.equal(cardView.canUse.line, "Within your access: Shopify (read), Google Marketing");
+  assert.ok(!cardView.canUse.line.includes("conn_"));
   assert.equal(pendingBindingsFor(live.bindings, viewerBuilder.email).length, 1);
   assert.equal(pendingBindingsFor(live.bindings, "other@northwind.example").length, 0);
+});
+
+test("agentBuilderScreens with a source getter keeps stable component types across source updates", () => {
+  const React = stubReact();
+  const ref = {
+    current: {
+      client: bindingsClient(async () => ({})),
+      viewer: { email: "maya@northwind.example", name: "Maya", staff: false, admin: true },
+      people: [], businesses: [{ id: "biz_a", name: "Northwind" }], tools: [], seatTools: [], names: {},
+    },
+  };
+  const screens = agentBuilderScreens(React, () => ref.current);
+  const firstBuilder = screens.AgentBuilder;
+  const firstRequest = screens.AgentRequestCard;
+  const firstWorksFor = screens.AgentWorksForCard;
+  // Mutating source updates rendered output while keeping exact component identity.
+  ref.current = { ...ref.current, people: [{ email: "dana@northwind.example", name: "Dana Whitlock", staff: false }] };
+  assert.equal(screens.AgentBuilder, firstBuilder);
+  assert.equal(screens.AgentRequestCard, firstRequest);
+  assert.equal(screens.AgentWorksForCard, firstWorksFor);
+  const text = walkText(React.createElement(screens.AgentRequestCard, {
+    binding: {
+      agentKey: "e".repeat(64), worksFor: "person", principal: { email: "maya@northwind.example" },
+      businessIds: ["biz_a"], label: "Helper", tools: { all: true, allowed: [] },
+      builtBy: "black4-mcp:dana@northwind.example|overjoyed-tea-41.authkit.app", delegated: true, acceptedAt: null, revokedAt: null, revision: 1, inEffect: false,
+    },
+    state: "declined",
+  })).join(" ");
+  assert.ok(text.includes("Dana Whitlock"), "reads updated people from live source getter");
+  assert.ok(text.includes("Hidden for now. It stays in Team Agents until you accept."), "Not now wording is honest");
 });

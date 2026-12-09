@@ -51,16 +51,18 @@ function bindingsClient(call) {
 
 const BINDING_CHANGED_MESSAGE = "This assistant changed since you opened it. Review it again.";
 const bindingChanged = (failure) => failure?.code === "agent_binding_changed" || failure?.serverCode === "agent_binding_changed"
-  || failure?.changed === true || failure?.status === 409
-  || failure?.data?.error?.code === "agent_binding_changed" || /agent_binding_changed/.test(String(failure?.message ?? ""));
+  || failure?.changed === true || failure?.data?.error?.code === "agent_binding_changed"
+  || /agent_binding_changed/.test(String(failure?.message ?? ""));
 const bindingUnavailable = (failure) => failure?.code === "unavailable"
   || failure?.serverCode === "unknown_tool" || failure?.serverCode === "tool_not_found"
   || /unknown tool|tool_not_found/i.test(String(failure?.message ?? ""));
 
-/** Strips Platform Control actor-ref prefixes ("black4-mcp:", "agent-host:") so live builtBy matches people and viewer emails. */
+/** Strips Platform Control actor-ref prefixes ("black4-mcp:", "agent-host:") and trailing
+ * "|<client>|<agent>" metadata so live builtBy matches people and viewer emails. */
 function bindingActorEmail(ref) {
   if (!ref) return null;
-  return String(ref).replace(/^(?:black4-mcp|agent-host|platform-control|workos|user):/i, "").trim() || null;
+  const cleaned = String(ref).replace(/^(?:black4-mcp|agent-host|platform-control|workos|user):/i, "").split("|")[0].trim();
+  return cleaned || null;
 }
 
 const bindingFirstName = (person) => {
@@ -154,22 +156,32 @@ function bindingStatus(binding, { people = [], businesses = [], viewerEmail = nu
 }
 
 /** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
- *  `line` is the short status ("Your own accounts: approved"); `manage` says where it is managed (a link when it is you). */
+ *  Platform Control sends `personalAccess: null` to anyone other than the person (and before acceptance), so null
+ *  never means "not approved": for the person themselves it is omitted; for Admins/staff it says only the person sees it. */
 function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
   if (binding.worksFor !== "person") return null;
   const first = bindingFirstName(bindingPerson(binding.principal?.email, people));
   const own = you ? "Your" : `${first}'s`;
+  if (binding.personalAccess == null) {
+    if (you) return null;
+    return { id: "private", status: "private", line: `${own} own accounts: only ${first} sees or approves these`,
+      manage: `${first} manages them in their profile.`, you: false };
+  }
   const status = binding.personalAccess === "allowed" ? "approved"
     : binding.personalAccess === "pending" ? `waiting for ${you ? "you" : first} to approve`
-    : binding.personalAccess === "revoked" ? "closed" : "not approved";
-  const id = binding.personalAccess === "allowed" || binding.personalAccess === "pending" || binding.personalAccess === "revoked" ? binding.personalAccess : "none";
-  return { id, status, line: `${own} own accounts: ${status}`,
+    : binding.personalAccess === "revoked" ? "closed" : null;
+  if (!status) return null;
+  return { id: binding.personalAccess, status, line: `${own} own accounts: ${status}`,
     manage: you ? "Manage in your profile" : `${first} manages them in their profile.`, you };
 }
 
 /** Everything one row or card shows about an agent, from its binding. */
 function bindingView(binding, context = {}) {
-  const names = { ...BINDING_TOOL_NAMES, ...(context.names ?? {}), ...(binding.toolNames && typeof binding.toolNames === "object" ? binding.toolNames : {}) };
+  const names = {
+    ...BINDING_TOOL_NAMES,
+    ...(context.names ?? {}),
+    ...(binding.toolLabels && typeof binding.toolLabels === "object" ? binding.toolLabels : {}),
+  };
   const worksFor = bindingWorksFor(binding, context);
   const status = bindingStatus(binding, context);
   const canUse = bindingCanUse(binding, { ...context, names, seatTools: context.seatToolsOf?.(binding) ?? context.seatTools ?? null });
@@ -311,17 +323,36 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   ];
 }
 
-/** Derives the viewer role and build-agent permission from `whoami` (`account`). */
+/** Human label for a connector slug from discover_business_tools (e.g. "google-marketing" -> "Google Marketing"). */
+function bindingConnectorLabel(slug) {
+  if (!slug) return null;
+  const key = String(slug).trim().toLowerCase();
+  if (!key) return null;
+  if (BINDING_TOOL_NAMES[key]) return BINDING_TOOL_NAMES[key];
+  return key.split(/[-_\s]+/).filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(" ");
+}
+
+const BINDING_ROLE_LABELS = Object.freeze({
+  "business-admin": "Admin",
+  "business-reviewer": "Reviewer",
+  "business-teammate": "Teammate",
+  "business-viewer": "Viewer",
+});
+
+/** Derives the viewer role and build-agent permission from `whoami` (`account`) for one business.
+ * When `businessId` is given and absent from `account.businesses`, never falls back to Admin in another business. */
 function bindingViewerOf(account, businessId = null) {
   if (!account?.kind) return null;
   const staff = account.kind === "staff";
   const rows = Array.isArray(account.businesses) ? account.businesses : [];
-  const active = businessId ? rows.find((b) => b.businessId === businessId) : rows[0];
   const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
   const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
-  const admin = staff || (active ? isAdminRow(active) : rows.some(isAdminRow));
-  const canBuild = staff || admin || (active ? canBuildRow(active) : rows.some(canBuildRow));
-  return { email: account.email ?? null, name: account.name ?? null, staff, admin, canBuild };
+  if (staff) return { email: account.email ?? null, name: account.name ?? null, staff: true, admin: true, canBuild: true };
+  if (businessId) {
+    const active = rows.find((b) => b.businessId === businessId) ?? null;
+    return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: isAdminRow(active), canBuild: canBuildRow(active) };
+  }
+  return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: rows.some(isAdminRow), canBuild: rows.some(canBuildRow) };
 }
 
 /** Delegated assistants waiting on this viewer to accept. */
@@ -361,7 +392,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
 
   const names = {};
   for (const b of bindings) {
-    if (b?.toolNames && typeof b.toolNames === "object") Object.assign(names, b.toolNames);
+    if (b?.toolLabels && typeof b.toolLabels === "object") Object.assign(names, b.toolLabels);
   }
   const peopleByEmail = new Map();
   if (viewer.email) {
@@ -373,37 +404,46 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   if (businessId) {
     const reads = [];
     if (viewer.staff || viewer.admin) {
+      // list_customer_access contract: { memberships[], toolAccess: { tools: [{ connectionId, label, provider }] }, staff[] }.
       reads.push(call("list_customer_access", { businessId }).then((data) => {
-        const members = Array.isArray(data?.people) ? data.people : Array.isArray(data?.members) ? data.members : [];
-        for (const member of members) {
-          if (!member?.email || member.agent) continue;
+        const memberships = Array.isArray(data?.memberships) ? data.memberships : [];
+        for (const member of memberships) {
+          if (!member?.email || member.agent || member.status === "inactive" || member.status === "removal_pending") continue;
           const key = String(member.email).toLowerCase();
           peopleByEmail.set(key, {
             email: member.email,
-            name: member.name || [member.firstName, member.lastName].filter(Boolean).join(" ") || null,
-            role: member.roleName ?? member.roleSlug ?? member.role ?? undefined,
+            name: member.name || null,
+            role: BINDING_ROLE_LABELS[member.roleSlug] ?? member.roleSlug ?? undefined,
             staff: false,
             buildAgents: member.buildAgents === true,
           });
         }
-        const conns = Array.isArray(data?.tools) ? data.tools : Array.isArray(data?.connections) ? data.connections : [];
-        for (const conn of conns) {
-          const id = conn?.connectionId ?? conn?.id;
+        const staffRows = Array.isArray(data?.staff) ? data.staff : [];
+        for (const member of staffRows) {
+          if (!member?.email) continue;
+          const key = String(member.email).toLowerCase();
+          if (!peopleByEmail.has(key)) peopleByEmail.set(key, { email: member.email, name: member.name || null, staff: true });
+        }
+        const accessTools = Array.isArray(data?.toolAccess?.tools) ? data.toolAccess.tools : [];
+        for (const conn of accessTools) {
+          const id = conn?.connectionId;
           if (!id) continue;
-          const label = conn.displayName ?? conn.name ?? conn.connectorName ?? id;
+          const label = conn.label || bindingConnectorLabel(conn.provider) || id;
           names[id] = label;
-          toolsById.set(id, { id, name: label, description: conn.description ?? conn.connectorName ?? undefined });
+          toolsById.set(id, { id, name: label, description: bindingConnectorLabel(conn.provider) ?? undefined });
+          if (!seatTools.includes(id)) seatTools.push(id);
         }
       }, () => {}));
     }
+    // discover_business_tools contract: { tools: [{ connectionId, connector, catalogId, ... }] }.
     reads.push(call("discover_business_tools", { businessId }).then((data) => {
       const discovered = Array.isArray(data?.tools) ? data.tools : [];
       for (const conn of discovered) {
-        const id = conn?.connectionId ?? conn?.id;
+        const id = conn?.connectionId;
         if (!id) continue;
-        const label = conn.displayName ?? conn.name ?? conn.connectorName ?? id;
-        names[id] = label;
-        if (!toolsById.has(id)) toolsById.set(id, { id, name: label, description: conn.connectorName ?? undefined });
+        const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
+        if (!names[id]) names[id] = fallbackLabel;
+        if (!toolsById.has(id)) toolsById.set(id, { id, name: names[id], description: conn.brand ?? undefined });
         if (!seatTools.includes(id)) seatTools.push(id);
       }
     }, () => {}));

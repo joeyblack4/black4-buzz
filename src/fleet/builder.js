@@ -190,7 +190,7 @@ function agentBuilderScreens(React, sourceInput) {
     const src = readSource() ?? {};
     const [current, setCurrent] = React.useState(binding);
     React.useEffect(() => {
-      setCurrent((prev) => (!prev || prev.agentKey !== binding.agentKey || binding.revision >= prev.revision ? binding : prev));
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
     }, [binding]);
     const [declined, setDeclined] = React.useState(given === "declined");
     const [busy, setBusy] = React.useState(false);
@@ -268,7 +268,7 @@ function agentBuilderScreens(React, sourceInput) {
     const src = readSource() ?? {};
     const [current, setCurrent] = React.useState(binding);
     React.useEffect(() => {
-      setCurrent((prev) => (!prev || prev.agentKey !== binding.agentKey || binding.revision >= prev.revision ? binding : prev));
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
     }, [binding]);
     const [busy, setBusy] = React.useState(null);
     const [error, setError] = React.useState(null);

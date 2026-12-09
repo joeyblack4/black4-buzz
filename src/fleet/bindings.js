@@ -460,4 +460,17 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   };
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings };
+/** True when `next` should replace `prev` in a card's local state: different key, strictly higher revision,
+ * or on an equal revision (Accept does not bump revision) gains acceptedAt/revokedAt rather than rolling back. */
+function bindingShouldUpdate(prev, next) {
+  if (!next) return false;
+  if (!prev || prev.agentKey !== next.agentKey) return true;
+  const prevRev = Number(prev.revision ?? 0);
+  const nextRev = Number(next.revision ?? 0);
+  if (nextRev !== prevRev) return nextRev > prevRev;
+  if (prev.acceptedAt && !next.acceptedAt) return false;
+  if (prev.revokedAt && !next.revokedAt) return false;
+  return Boolean((!prev.acceptedAt && next.acceptedAt) || (!prev.revokedAt && next.revokedAt));
+}
+
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };

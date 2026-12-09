@@ -10849,7 +10849,20 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   };
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings };
+/** True when `next` should replace `prev` in a card's local state: different key, strictly higher revision,
+ * or on an equal revision (Accept does not bump revision) gains acceptedAt/revokedAt rather than rolling back. */
+function bindingShouldUpdate(prev, next) {
+  if (!next) return false;
+  if (!prev || prev.agentKey !== next.agentKey) return true;
+  const prevRev = Number(prev.revision ?? 0);
+  const nextRev = Number(next.revision ?? 0);
+  if (nextRev !== prevRev) return nextRev > prevRev;
+  if (prev.acceptedAt && !next.acceptedAt) return false;
+  if (prev.revokedAt && !next.revokedAt) return false;
+  return Boolean((!prev.acceptedAt && next.acceptedAt) || (!prev.revokedAt && next.revokedAt));
+}
+
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
 
 // ---- Who an agent works for: the screens -------------------------------------
 // Drawn only with the Buzz UI kit (kit/buzz-ui.js). Four screens around one
@@ -11043,7 +11056,7 @@ function agentBuilderScreens(React, sourceInput) {
     const src = readSource() ?? {};
     const [current, setCurrent] = React.useState(binding);
     React.useEffect(() => {
-      setCurrent((prev) => (!prev || prev.agentKey !== binding.agentKey || binding.revision >= prev.revision ? binding : prev));
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
     }, [binding]);
     const [declined, setDeclined] = React.useState(given === "declined");
     const [busy, setBusy] = React.useState(false);
@@ -11121,7 +11134,7 @@ function agentBuilderScreens(React, sourceInput) {
     const src = readSource() ?? {};
     const [current, setCurrent] = React.useState(binding);
     React.useEffect(() => {
-      setCurrent((prev) => (!prev || prev.agentKey !== binding.agentKey || binding.revision >= prev.revision ? binding : prev));
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
     }, [binding]);
     const [busy, setBusy] = React.useState(null);
     const [error, setError] = React.useState(null);

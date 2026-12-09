@@ -6,7 +6,7 @@ import {
   BINDING_OPERATIONS, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail,
   bindingStatus, bindingWorksFor, bindingCanUse, bindingPersonalAccess, bindingView, bindingWorksForChoices,
   bindingAskedByChoices, bindingAudienceOptions, bindingRunsOn, bindingDraftToOperation, bindingNextSteps,
-  bindingViewerOf, pendingBindingsFor, loadLiveBindings, agentBuilderScreens, buzzUi,
+  bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate, agentBuilderScreens, buzzUi,
 } from "../plugins/black4/plugin.js";
 import { larkfieldFixture, fixtureBindingsCall } from "../src/fleet/bindings-fixtures.js";
 
@@ -444,4 +444,15 @@ test("agentBuilderScreens with a source getter keeps stable component types acro
   })).join(" ");
   assert.ok(text.includes("Dana Whitlock"), "reads updated people from live source getter");
   assert.ok(text.includes("Hidden for now. It stays in Team Agents until you accept."), "Not now wording is honest");
+});
+
+test("bindingShouldUpdate keeps Accept on equal revision and takes strictly higher revisions", () => {
+  const key = "f".repeat(64);
+  const waiting = { agentKey: key, revision: 2, acceptedAt: null, revokedAt: null };
+  const accepted = { agentKey: key, revision: 2, acceptedAt: "2026-12-09T16:00:00Z", revokedAt: null };
+  const edited = { agentKey: key, revision: 3, acceptedAt: "2026-12-09T16:00:00Z", revokedAt: null };
+  assert.equal(bindingShouldUpdate(waiting, accepted), true, "accept on same revision updates local state");
+  assert.equal(bindingShouldUpdate(accepted, waiting), false, "stale pre-accept list on same revision never brings Accept back");
+  assert.equal(bindingShouldUpdate(accepted, edited), true, "strictly higher revision replaces current");
+  assert.equal(bindingShouldUpdate(edited, accepted), false, "lower revision never overwrites current");
 });

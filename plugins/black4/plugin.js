@@ -11302,7 +11302,7 @@ function apply(ctx) {
     };
   });
 
-  const openBoard = () => navigationService?.open?.({ version: 1, kind: "plugin", pluginId: PLUGIN, pageId: "board" });
+  const openBoard = () => navigationService?.open?.({ version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" });
 
   function Dialog({ title, close, children }) {
     if (HostDialog) return h(HostDialog, {
@@ -11447,7 +11447,7 @@ function apply(ctx) {
           sourceKey: `roadmap-shipped:${item.id}`,
           title: "Shipped on Black 4 Roadmap",
           body: item.title,
-          target: { version: 1, kind: "plugin", pluginId: PLUGIN, pageId: "board" },
+          target: { version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" },
         })).catch(() => {});
       } catch {}
     }
@@ -13871,18 +13871,20 @@ function apply(ctx) {
       && (!message.delivery || ["accepted", "seen"].includes(message.delivery)) && message.audience !== "agents",
     component: CaptureForm,
   });
-  ctx.conversation.registerMessageAction({
-    id: "send-product-feedback", title: "Send to Black 4",
-    matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
-      && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
-    component: FeedbackFromMessage,
-  });
-  ctx.agents.addInstructions({
-    id: "product-feedback",
-    when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
-      && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
-    text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
-  });
+  if (PLUGIN !== "ai.black4") {
+    ctx.conversation.registerMessageAction({
+      id: "send-product-feedback", title: "Send to Black 4",
+      matches: (message, session) => !connection()?.handlesFeedback && runtime?.session === session && !!connection()?.snapshot()
+        && !!message.content.trim() && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+      component: FeedbackFromMessage,
+    });
+    ctx.agents.addInstructions({
+      id: "product-feedback",
+      when: (agent) => !connection()?.handlesFeedback && runtime?.active() && originKey(agent.relay) === originKey(runtime.origin)
+        && originKey(runtime.origin) !== BLACK4_ORIGIN && connection()?.snapshot()?.staff === false,
+      text: "When a person runs into a concrete Black 4 product problem or feature gap, first call roadmap_search_product with their message's Buzz event ID to see if Black 4 already tracks or shipped it. If it is already on the roadmap, tell them its current stage (Now, Next, Later, or Done) and offer to let them +1 or add their context. Otherwise offer a reviewed draft in a separate reply, starting with the plain line Black 4 feedback draft, then a short title on the next line, optional Category: bug|feature|connector and Impact: blocking|annoying|idea lines, a blank line, and a concise description with expected and observed behavior. Omit credentials, private conversation links and unrelated business information. Tell the person they can click Review & send to Black 4 right below the draft (or choose Send to Black 4 from the draft message’s menu). Never send feedback on their behalf.",
+    });
+  }
   ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
   ctx.conversation.registerAccessory({ id: "feedback-draft", title: "Black 4 feedback draft", placement: "message", component: FeedbackDraftCard });
   const currentAgentTarget = (client, context) => {

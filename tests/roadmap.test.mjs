@@ -1049,3 +1049,67 @@ test("Customer community opens its business roadmap beside Black 4 public roadma
   assert.match(ui2.text(staffTree), /Northwind/);
   assert.match(ui2.text(staffTree), /Internal/);
 });
+
+test("Black 4 Core embeds Roadmap without colliding on any messageAction, instruction, page, panel, accessory, or tool ID", async (t) => {
+  const core = await import("../plugins/black4/plugin.js");
+  const ui = createMiniReact();
+  const cleanups = [];
+  t.after(() => {
+    ui.cleanup();
+    for (const stop of cleanups) { try { stop?.(); } catch {} }
+  });
+  const seen = {
+    pages: new Set(),
+    panels: new Set(),
+    messageActions: new Set(),
+    accessories: new Set(),
+    instructions: new Set(),
+    tools: new Set(),
+  };
+  const registerUnique = (bucket, id) => {
+    assert.ok(typeof id === "string" && id.length > 0, `${bucket} id must be non-empty`);
+    assert.equal(seen[bucket].has(id), false, `duplicate ${bucket} id "${id}" in ai.black4`);
+    seen[bucket].add(id);
+    return () => seen[bucket].delete(id);
+  };
+  const provided = new Map();
+  const ctx = {
+    pluginOwner: { id: "ai.black4", revision: "test" },
+    react: ui.React,
+    host: { request: async () => ({ status: 503, headers: {}, body: "" }) },
+    relay: { snapshot: () => ({ status: "idle" }), subscribe: () => () => {} },
+    browser: { available: () => false },
+    settingsCards: { register: () => () => {} },
+    pages: { register: (entry) => registerUnique("pages", entry.id) },
+    panels: { register: (entry) => registerUnique("panels", entry.id) },
+    conversation: {
+      registerMessageAction: (entry) => registerUnique("messageActions", entry.id),
+      registerAccessory: (entry) => registerUnique("accessories", entry.id),
+      registerLink: () => () => {},
+      registerTool: () => () => {},
+    },
+    agents: {
+      addInstructions: (entry) => registerUnique("instructions", entry.id),
+      addTool: (entry) => registerUnique("tools", entry.name),
+      snapshot: () => ({ running: [] }),
+      subscribe: () => () => {},
+    },
+    effect: (setup) => { const stop = setup(); if (typeof stop === "function") cleanups.push(stop); },
+    on: () => () => {},
+    provide: (name, value) => { provided.set(name, value); },
+    reflect: { get: (name) => provided.get(name) },
+    plugin: ({ apply: childApply }) => {
+      childApply(ctx);
+      return { dispose() {} };
+    },
+  };
+  core.apply(ctx);
+  assert.equal(seen.pages.has("board"), true, "ai.black4 should register Roadmap board page");
+  assert.equal(seen.panels.has("board"), true, "ai.black4 should register Roadmap board panel");
+  assert.equal(seen.messageActions.has("save-to-roadmap"), true);
+  assert.equal(seen.messageActions.has("send-product-feedback"), true);
+  assert.equal(seen.instructions.has("product-feedback"), true);
+  assert.equal(seen.instructions.has("roadmap-capture"), true);
+  assert.equal(seen.tools.has("roadmap_search"), true);
+  assert.equal(seen.tools.has("roadmap_capture"), true);
+});

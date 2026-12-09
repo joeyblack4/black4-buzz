@@ -15,6 +15,7 @@ all for a key starting sk-offline.
 import contextlib, io, re, importlib.machinery, importlib.util, json, os, shutil, signal, stat, subprocess, sys, tempfile, textwrap, time, unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlsplit
 
 AGENTCTL = Path(__file__).resolve().parent.parent / "agentctl"
 PY = sys.executable
@@ -1257,6 +1258,48 @@ class SelfChange(Base):
 
 
 class Supervisor(Base):
+    def test_reply_style_applies_to_existing_agents_after_their_turn(self):
+        self.sign_in()
+        d = self.make_agent()
+        pid = self.req(op="start", pubkey=d.name)["pid"]
+        self.assertNotIn("BUZZ_ACP_SYSTEM_PROMPT_FILE", self.wait_env(d))
+        settings = self.a.read_settings(d)
+        settings["instructions"] = "You handle wholesale orders."
+        self.a.write_settings(d, settings)
+        shutil.copyfile(AGENTCTL.with_name("reply-styles.json"), self.a.ROOT / "reply-styles.json")
+        policy = json.loads((self.a.ROOT / "reply-styles.json").read_text())
+        (self.a.ROOT / "reply-style.local.json").write_text('{"default":"detailed"}')
+        with mock.patch.object(self.a, "turns_in_flight", return_value=1):
+            self.a.supervise_pass(now=time.time() + 10)
+        self.assertEqual(self.a.running(d), pid)
+
+        (d / "work" / "env.json").unlink()
+        with mock.patch.object(self.a, "turns_in_flight", return_value=0):
+            self.a.supervise_pass(now=time.time() + 10)
+        self.assertNotEqual(self.a.running(d), pid)
+        env = self.wait_env(d)
+        self.assertEqual(
+            Path(env["BUZZ_ACP_SYSTEM_PROMPT_FILE"]).read_text(),
+            policy["styles"]["detailed"]["instructions"] + "\n\nYou handle wholesale orders.",
+        )
+        self.assertEqual(self.req(op="instructions.get", pubkey=d.name)["instructions"], settings["instructions"])
+
+    def test_community_reply_style_can_turn_off_the_runner_default(self):
+        self.sign_in()
+        d = self.make_agent()
+        policy_file = self.a.ROOT / "reply-styles.json"
+        shutil.copyfile(AGENTCTL.with_name("reply-styles.json"), policy_file)
+        policy = json.loads(policy_file.read_text())
+        self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
+        prompt = Path(self.wait_env(d)["BUZZ_ACP_SYSTEM_PROMPT_FILE"])
+        self.assertEqual(prompt.read_text(), policy["styles"][policy["default"]]["instructions"])
+
+        host = urlsplit(self.a.read_settings(d)["community"]).netloc
+        (self.a.ROOT / "reply-style.local.json").write_text(json.dumps({"communities": {host: "off"}}))
+        (d / "work" / "env.json").unlink()
+        self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
+        self.assertNotIn("BUZZ_ACP_SYSTEM_PROMPT_FILE", self.wait_env(d))
+
     def test_killed_agent_comes_back(self):
         self.sign_in()
         d = self.make_agent()

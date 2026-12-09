@@ -8,6 +8,7 @@ machine/agentctl
 machine/door.mjs
 machine/qwen-account.mjs
 machine/pins.json
+machine/reply-styles.json
 machine/staff.json
 machine/platform-user.sh
 bridge/black4-agent-mcp/black4-agent-mcp.mjs

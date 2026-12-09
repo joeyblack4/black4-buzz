@@ -1,0 +1,20 @@
+{
+  "default": "plain",
+  "styles": {
+    "plain": {
+      "label": "Plain English",
+      "description": "Lead with the takeaway in a few sentences.",
+      "instructions": "Write human-facing Buzz replies like a coworker updating a busy business owner. Lead with what happened or the answer, then say what matters, what happens next, or what you need from the reader. Most updates need just a few sentences. Keep the figures, sources, and uncertainty that could change a decision. Explain unfamiliar terms in everyday language. Use ordinary text for amounts, counts, dates, names, and places. Keep IDs, logs, tables, and implementation details in expandable details when useful, and give the reader more depth when they ask. Use code formatting for actual code and commands. This is a writing preference. Follow the person's requested format and keep required disclosures."
+    },
+    "detailed": {
+      "label": "More detail",
+      "description": "Include the reasoning and technical detail that helps the reader.",
+      "instructions": "Lead human-facing Buzz replies with the answer or outcome. Include relevant reasoning, evidence, caveats, and technical detail that help the reader act. Use descriptive headings, bullets, and tables when they make a longer reply easier to scan. Use ordinary text for amounts, counts, dates, names, and places. Use code formatting for actual code and commands. This is a writing preference. Follow the person's requested format and keep required disclosures."
+    },
+    "off": {
+      "label": "Off",
+      "description": "Use the agent's existing writing instructions.",
+      "instructions": ""
+    }
+  }
+}

@@ -93,6 +93,7 @@ and owner attestation, so there is nothing to sign in to and no per-agent settin
 import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, shutil, signal, socket, statistics, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 CALLER_LABEL = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -3204,6 +3205,28 @@ def checked_choice(harness, model, effort, pays="subscription"):
 
 # ---------------------------------------------------------------- start
 
+def reply_style_instructions(community):
+    """The released default and this runner's optional preset overrides."""
+    policy = read_json(ROOT / "reply-styles.json")
+    if not isinstance(policy, dict) or not isinstance(policy.get("styles"), dict):
+        return ""
+    styles = policy["styles"]
+    overrides = read_json(ROOT / "reply-style.local.json", {})
+    if not isinstance(overrides, dict): overrides = {}
+    communities = overrides.get("communities", {})
+    host = urlsplit(community or "").netloc.lower()
+    selected = communities.get(host) if isinstance(communities, dict) else None
+    for style in (selected, overrides.get("default"), policy.get("default")):
+        preset = styles.get(style) if isinstance(style, str) else None
+        if isinstance(preset, dict) and isinstance(preset.get("instructions"), str):
+            return preset["instructions"]
+    return ""
+
+
+def reply_style_revision(instructions):
+    return hashlib.sha256(instructions.encode()).hexdigest() if instructions else None
+
+
 def start(d):
     with agent_lock(d):
         return _start(d)
@@ -3370,13 +3393,17 @@ def _start(d):
     gate = audience_launch(s, audience)
     env["BUZZ_ACP_RESPOND_TO"] = gate["respondTo"]
     if gate["keys"]: env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"] = ",".join(gate["keys"])
-    if (s.get("instructions") or "").strip():
-        (d / "instructions.md").write_text(s["instructions"])
+    writing = reply_style_instructions(s["community"])
+    instructions = s.get("instructions") or ""
+    prompt = "\n\n".join(part for part in (writing, instructions) if part.strip())
+    if prompt:
+        write_private(d / "instructions.md", prompt)
         env["BUZZ_ACP_SYSTEM_PROMPT_FILE"] = str(d / "instructions.md")
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
                                                  "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "keys": len(gate["keys"])},
+                                                 "replyStyle": reply_style_revision(writing),
                                                  **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into
@@ -4232,6 +4259,28 @@ def recheck_launch(d, s):
 AUDIENCE_SPAWNED = {}  # pubkey -> when this supervisor last started its refresh
 DROPS_SPAWNED = {}     # pubkey -> when this supervisor last started `agentctl dropped`
 PROFILE_SPAWNED = {}   # pubkey -> when this supervisor last started `agentctl profile`
+REPLY_STYLE_ATTEMPTS = {}  # pubkey -> when this supervisor last tried to apply a style
+
+
+def reply_style_changed(d, settings):
+    launched = read_json(d / "launch.json") or {}
+    writing = reply_style_instructions(settings.get("community"))
+    return launched.get("replyStyle") != reply_style_revision(writing)
+
+
+def refresh_reply_style(d, now):
+    """Apply the preset after all turns settle, using the usual replay floor."""
+    with agent_lock(d):
+        if not running(d) or applying(d) or turns_in_flight(d) != 0: return
+        try:
+            if now - (d / "agent.log").stat().st_mtime < TURN_SETTLE: return
+        except OSError:
+            return
+        s = read_settings(d)
+        if not s.get("auth") or not reply_style_changed(d, s): return
+        REPLY_STYLE_ATTEMPTS[d.name] = now
+        try: log_line("supervisor", f"applied reply style to {d.name[:8]}: pid {_start(d)}")
+        except Exception as e: log_line("supervisor", f"reply style update {d.name[:8]} failed: {str(e)[:200]}")
 
 
 def supervise_pass(now=None):
@@ -4257,6 +4306,8 @@ def supervise_pass(now=None):
         if running(d):
             if r and now - r.get("at", now) > HEALTHY_AFTER: (d / "restarts.json").unlink(missing_ok=True)
             recheck_launch(d, s)
+            if now - REPLY_STYLE_ATTEMPTS.get(d.name, 0) >= 60 and reply_style_changed(d, s):
+                refresh_reply_style(d, now)
             # Its name and picture again, when they did not go out, out of band.
             if profile_pending(d) and now - PROFILE_SPAWNED.get(d.name, 0) >= PROFILE_RETRY:
                 PROFILE_SPAWNED[d.name] = now

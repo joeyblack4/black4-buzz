@@ -343,6 +343,12 @@ SH
   mv "$ROOT/mcp/black4.tmp" "$ROOT/mcp/black4"
   echo "Black 4 connector installed at $ROOT/mcp/black4"
 fi
+# Install the reply styles before the supervisor can see the new agentctl.
+if [ -f "$SRC/machine/reply-styles.json" ]; then
+  cp "$SRC/machine/reply-styles.json" "$ROOT/reply-styles.json.tmp"
+  mv "$ROOT/reply-styles.json.tmp" "$ROOT/reply-styles.json"
+fi
+
 if [ -f "$SRC/machine/agentctl" ]; then
   cp "$SRC/machine/agentctl" "$BIN/agentctl.tmp"
   chmod 755 "$BIN/agentctl.tmp"

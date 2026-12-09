@@ -12,6 +12,7 @@ export const MODULES = [
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
+  { name: "replies", files: ["src/replies/preferences.js"] },
   { name: "welcome", files: ["src/welcome/welcome.js"] },
   { name: "fleet", files: [...sharedFleet, "src/fleet/team-directory.js"] },
 ];
@@ -30,7 +31,15 @@ export function stampModule(text, name, body) {
   if (stop < 0) throw new Error(`the ${name} block starts but never ends (${end(name)})`);
   return `${text.slice(0, at)}${begin(name)}\n${body.trimEnd()}\n${text.slice(stop)}`;
 }
-export const moduleBody = (module) => module.files.map((file) => read(file).trimEnd()).join("\n\n");
+export const moduleBody = (module) => {
+  const sources = module.files.map((file) => read(file).trimEnd());
+  if (module.name === "replies") {
+    const policy = JSON.parse(read("machine/reply-styles.json"));
+    if (!Object.hasOwn(policy.styles, policy.default)) throw new Error("Unknown default reply style");
+    sources.unshift(`const REPLY_STYLES = ${JSON.stringify(policy, null, 2)};`);
+  }
+  return sources.join("\n\n");
+};
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const check = process.argv.includes("--check");

@@ -1432,6 +1432,10 @@ export function apply(ctx) {
   let joinOpened = null; // this run's copy, for a webview whose storage is blocked
   const joinOpenedFor = () => { try { return globalThis.localStorage?.getItem(JOIN_OPENED_KEY) ?? joinOpened; } catch { return joinOpened; } };
   const relayOrigin = () => { try { return ctx.relay?.snapshot?.()?.origin ?? ""; } catch { return ""; } };
+  const replyStyles = replyStylePreferences();
+  const subscribeReplyCommunity = (listener) => ctx.relay?.subscribe?.(listener) ?? (() => {});
+  const replyCommunity = () => communityHost(relayOrigin());
+  if (typeof ctx.agents?.addInstructions === "function") registerReplyStyles(ctx.agents, replyStyles);
   const checkBuzzSetup = async () => {
     if (state.status !== "connected" || !listedNames.has("get_buzz_setup")) return update({ buzzSetup: null });
     let setup = null;
@@ -2836,6 +2840,25 @@ export function apply(ctx) {
     };
   };
 
+  function AgentReplyStyle() {
+    const host = React.useSyncExternalStore(subscribeReplyCommunity, replyCommunity, replyCommunity);
+    const getStyle = () => replyStyles.get(host);
+    const value = React.useSyncExternalStore(replyStyles.subscribe, getStyle, getStyle);
+    if (!host) return null;
+    return h("section", { "aria-label": "Agent replies" },
+      h(ui.SectionTitle, { title: "Agent replies" }),
+      h(ui.Group, null, h(ui.Row, {
+        title: "Writing style",
+        description: "For agents this computer runs in the current community.",
+        trailing: h(ui.Pill, {
+          label: "Writing style",
+          value,
+          options: replyStyles.options,
+          onChange: (next) => replyStyles.set(host, next),
+        }),
+      })));
+  }
+
   function Black4Settings() {
     const current = useBridgeState();
     const welcome = useWelcomeView();
@@ -2895,6 +2918,7 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
+        typeof ctx.agents?.addInstructions === "function" ? h(AgentReplyStyle) : null,
         connected && typeof ctx.agents?.create === "function" ? h(FirstAgent, { staff: current.account?.kind === "staff" }) : null,
         connected ? h("section", { "aria-label": "Welcome guide" },
           h(ui.SectionTitle, { title: "Welcome guide" }),
@@ -9358,6 +9382,86 @@ function agentGuidePage(React, { openReviews, openSettings, openAgent, source, r
   };
 }
 // ---- end guide ----
+
+// ---- replies: stamped from src/replies/ by `npm run build`; edit it there ----
+const REPLY_STYLES = {
+  "default": "plain",
+  "styles": {
+    "plain": {
+      "label": "Plain English",
+      "description": "Lead with the takeaway in a few sentences.",
+      "instructions": "Write human-facing Buzz replies like a coworker updating a busy business owner. Lead with what happened or the answer, then say what matters, what happens next, or what you need from the reader. Most updates need just a few sentences. Keep the figures, sources, and uncertainty that could change a decision. Explain unfamiliar terms in everyday language. Use ordinary text for amounts, counts, dates, names, and places. Keep IDs, logs, tables, and implementation details in expandable details when useful, and give the reader more depth when they ask. Use code formatting for actual code and commands. This is a writing preference. Follow the person's requested format and keep required disclosures."
+    },
+    "detailed": {
+      "label": "More detail",
+      "description": "Include the reasoning and technical detail that helps the reader.",
+      "instructions": "Lead human-facing Buzz replies with the answer or outcome. Include relevant reasoning, evidence, caveats, and technical detail that help the reader act. Use descriptive headings, bullets, and tables when they make a longer reply easier to scan. Use ordinary text for amounts, counts, dates, names, and places. Use code formatting for actual code and commands. This is a writing preference. Follow the person's requested format and keep required disclosures."
+    },
+    "off": {
+      "label": "Off",
+      "description": "Use the agent's existing writing instructions.",
+      "instructions": ""
+    }
+  }
+};
+
+const REPLY_STYLE_STORAGE = "ai.black4.reply-style.v1";
+
+function replyStylePreferences({ policy = REPLY_STYLES, storage = () => globalThis.localStorage } = {}) {
+  const listeners = new Set();
+  const fallback = new Map();
+  const options = [
+    { id: "", label: `Default · ${policy.styles[policy.default].label}` },
+    ...Object.entries(policy.styles).map(([id, { label, description }]) => ({
+      id, label, detail: description,
+    })),
+  ];
+  const key = (host) => `${REPLY_STYLE_STORAGE}:${host}`;
+  const get = (host) => {
+    let value = fallback.get(host);
+    if (value === undefined) {
+      try { value = storage()?.getItem(key(host)); } catch {}
+    }
+    return Object.hasOwn(policy.styles, value) ? value : "";
+  };
+  const set = (host, value) => {
+    if (!host || (value !== "" && !Object.hasOwn(policy.styles, value))) return;
+    try {
+      const store = storage();
+      if (!store) throw new Error("Storage unavailable");
+      if (value) store.setItem(key(host), value);
+      else store.removeItem(key(host));
+      fallback.delete(host);
+    } catch { fallback.set(host, value); }
+    for (const listener of listeners) listener();
+  };
+  const subscribe = (listener) => {
+    listeners.add(listener);
+    const onStorage = (event) => {
+      if (event.key === null || event.key.startsWith(REPLY_STYLE_STORAGE + ":")) listener();
+    };
+    globalThis.addEventListener?.("storage", onStorage);
+    return () => {
+      listeners.delete(listener);
+      globalThis.removeEventListener?.("storage", onStorage);
+    };
+  };
+  return { get, set, subscribe, options, effective: (host) => get(host) || policy.default };
+}
+
+function registerReplyStyles(agents, preferences, { policy = REPLY_STYLES, hostOf = communityHost } = {}) {
+  for (const [id, { instructions }] of Object.entries(policy.styles)) {
+    if (!instructions) continue;
+    agents.addInstructions({
+      id: `reply-style-${id}`,
+      text: instructions,
+      when: (agent) => preferences.effective(hostOf(agent.relay)) === id,
+    });
+  }
+}
+
+export { replyStylePreferences, registerReplyStyles };
+// ---- end replies ----
 
 // ---- welcome: stamped from src/welcome/ by `npm run build`; edit it there ----
 // ---- Welcome: post-sign-in Black 4 welcome screen inside Buzz ----------------

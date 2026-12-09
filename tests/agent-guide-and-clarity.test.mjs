@@ -6,6 +6,8 @@ import { freshPlugin, settle } from "./fakes.mjs";
 
 const {
   apply,
+  registerReplyStyles,
+  replyStylePreferences,
   AGENT_GUIDE_PAGE,
   AGENT_GUIDE_STEPS,
   AGENT_GUIDE_QUESTIONS,
@@ -33,6 +35,29 @@ const {
   REVIEW_ASSIGNEE_MINE,
   hardwareDefaults,
 } = await freshPlugin();
+
+test("desktop turns pick up the current community's writing preset without an agent restart", () => {
+  const values = new Map();
+  const store = { getItem: (key) => values.get(key), setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
+  const prefs = replyStylePreferences({ storage: () => store });
+  const entries = [];
+  registerReplyStyles({ addInstructions: (entry) => entries.push(entry) }, prefs);
+  const instructionsFor = (host) => entries.filter((entry) => entry.when({ relay: `https://${host}` })).map((entry) => entry.text);
+  const meadow = "meadow.example.com";
+  const elm = "elm.example.com";
+  const plain = instructionsFor(meadow);
+  assert.equal(plain.length, 1);
+  assert.deepEqual(instructionsFor(elm), plain);
+  prefs.set(meadow, "off");
+  assert.deepEqual(instructionsFor(meadow), []);
+  assert.deepEqual(instructionsFor(elm), plain);
+  prefs.set(meadow, "detailed");
+  assert.equal(replyStylePreferences({ storage: () => store }).effective(meadow), "detailed");
+  assert.equal(instructionsFor(meadow).length, 1);
+  assert.notDeepEqual(instructionsFor(meadow), plain);
+  prefs.set(meadow, "");
+  assert.deepEqual(instructionsFor(meadow), plain);
+});
 
 function fakeReact(initialStates = []) {
   let cursor = 0;

@@ -2916,29 +2916,42 @@ function bindingsClient(call) {
 }
 
 const BINDING_CHANGED_MESSAGE = "This assistant changed since you opened it. Review it again.";
-const bindingChanged = (failure) => failure?.code === "agent_binding_changed" || failure?.changed === true
-  || failure?.status === 409 || failure?.data?.error?.code === "agent_binding_changed" || /agent_binding_changed/.test(String(failure?.message ?? ""));
+const bindingChanged = (failure) => failure?.code === "agent_binding_changed" || failure?.serverCode === "agent_binding_changed"
+  || failure?.changed === true || failure?.status === 409
+  || failure?.data?.error?.code === "agent_binding_changed" || /agent_binding_changed/.test(String(failure?.message ?? ""));
+const bindingUnavailable = (failure) => failure?.code === "unavailable"
+  || failure?.serverCode === "unknown_tool" || failure?.serverCode === "tool_not_found"
+  || /unknown tool|tool_not_found/i.test(String(failure?.message ?? ""));
+
+/** Strips Platform Control actor-ref prefixes ("black4-mcp:", "agent-host:") so live builtBy matches people and viewer emails. */
+function bindingActorEmail(ref) {
+  if (!ref) return null;
+  return String(ref).replace(/^(?:black4-mcp|agent-host|platform-control|workos|user):/i, "").trim() || null;
+}
 
 const bindingFirstName = (person) => {
   const name = person?.name?.trim();
   if (name) return name.split(/\s+/)[0];
-  const email = person?.email ?? "";
+  const email = bindingActorEmail(person?.email) ?? "";
   return email ? email.split("@")[0] : "them";
 };
 
-/** The person behind an email, from the people the screen knows; an email alone otherwise. */
+/** The person behind an email or actor ref, from the people the screen knows; the bare email otherwise. */
 function bindingPerson(email, people = []) {
-  if (!email) return null;
-  const key = String(email).toLowerCase();
-  return people.find((p) => String(p.email ?? "").toLowerCase() === key) ?? { email, name: null };
+  const clean = bindingActorEmail(email);
+  if (!clean) return null;
+  const key = clean.toLowerCase();
+  return people.find((p) => String(p.email ?? "").toLowerCase() === key) ?? { email: clean, name: null };
 }
 
 /** One person as the viewer reads them: "you" / "your" when it is the viewer, else their first name. */
-function bindingWho(email, { people = [], viewerEmail = null } = {}) {
-  const person = bindingPerson(email, people);
-  const you = !!email && !!viewerEmail && String(email).toLowerCase() === String(viewerEmail).toLowerCase();
-  const first = bindingFirstName(person);
-  return { you, person, first, name: you ? "you" : first, Name: you ? "You" : first, poss: you ? "your" : `${first}'s`, Poss: you ? "Your" : `${first}'s`,
+function bindingWho(email, { people = [], viewerEmail = null, displayName = null } = {}) {
+  const clean = bindingActorEmail(email);
+  const person = bindingPerson(clean, people);
+  const resolved = displayName && !person?.name ? { ...(person ?? { email: clean }), name: displayName } : person;
+  const you = !!clean && !!viewerEmail && clean.toLowerCase() === String(viewerEmail).toLowerCase();
+  const first = bindingFirstName(resolved);
+  return { you, person: resolved, first, name: you ? "you" : first, Name: you ? "You" : first, poss: you ? "your" : `${first}'s`, Poss: you ? "Your" : `${first}'s`,
     works: you ? "you work" : `${first} works`, can: you ? "you can" : `${first} can` };
 }
 
@@ -2994,7 +3007,7 @@ function bindingStatus(binding, { people = [], businesses = [], viewerEmail = nu
     return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown" };
   }
   if (binding.inEffect === false) {
-    const builder = bindingWho(binding.builtBy, { people, viewerEmail });
+    const builder = bindingWho(binding.builtBy, { people, viewerEmail, displayName: binding.builtByName ?? null });
     const person = binding.worksFor === "person" ? bindingWho(binding.principal?.email, { people, viewerEmail }) : builder;
     const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
     const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
@@ -3022,18 +3035,21 @@ function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
 
 /** Everything one row or card shows about an agent, from its binding. */
 function bindingView(binding, context = {}) {
+  const names = { ...BINDING_TOOL_NAMES, ...(context.names ?? {}), ...(binding.toolNames && typeof binding.toolNames === "object" ? binding.toolNames : {}) };
   const worksFor = bindingWorksFor(binding, context);
   const status = bindingStatus(binding, context);
-  const canUse = bindingCanUse(binding, { ...context, seatTools: context.seatToolsOf?.(binding) ?? context.seatTools ?? null });
-  const builtBy = bindingPerson(binding.builtBy, context.people);
+  const canUse = bindingCanUse(binding, { ...context, names, seatTools: context.seatToolsOf?.(binding) ?? context.seatTools ?? null });
+  const builtByPerson = bindingPerson(binding.builtBy, context.people);
+  const builtByDisplay = binding.builtByName || builtByPerson?.name || builtByPerson?.email || null;
+  const builtByFirst = binding.builtByName ? bindingFirstName({ name: binding.builtByName }) : builtByPerson ? bindingFirstName(builtByPerson) : null;
   return {
     agentKey: binding.agentKey,
     label: binding.label,
     worksFor,
     status,
     canUse,
-    builtBy: builtBy ? `Built by ${builtBy.name ?? builtBy.email}` : null,
-    by: builtBy ? `by ${bindingFirstName(builtBy)}` : null,
+    builtBy: builtByDisplay ? `Built by ${builtByDisplay}` : null,
+    by: builtByFirst ? `by ${builtByFirst}` : null,
     personal: bindingPersonalAccess(binding, { people: context.people, you: context.viewerEmail && binding.principal?.email && context.viewerEmail.toLowerCase() === binding.principal.email.toLowerCase() }),
     delegated: !!binding.delegated,
     revoked: !!binding.revokedAt,
@@ -3118,10 +3134,16 @@ function bindingDraftToOperation(draft) {
   if (draft.worksFor === "team") return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label };
   if (draft.worksFor === "person") {
     if (!draft.personEmail) throw new Error("Choose who it works for.");
+    if (draft.allTools === true) {
+      return { agentKey: draft.agentKey, worksFor: "person", businessId: draft.businessId, personEmail: draft.personEmail, label, tools: { all: true } };
+    }
     const allowed = [...new Set(draft.tools ?? [])];
     if (!allowed.length) throw new Error("Choose at least one thing it can use.");
+    const readOnlyIds = Array.isArray(draft.readOnlyIds)
+      ? draft.readOnlyIds.filter((id) => allowed.includes(id))
+      : draft.readOnly ? allowed : [];
     return { agentKey: draft.agentKey, worksFor: "person", businessId: draft.businessId, personEmail: draft.personEmail, label,
-      tools: { all: false, allowed, ...(draft.readOnly ? { readOnly: allowed } : {}) } };
+      tools: { all: false, allowed, ...(readOnlyIds.length ? { readOnly: readOnlyIds } : {}) } };
   }
   throw new Error("Choose who it works for.");
 }
@@ -3139,20 +3161,132 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   ];
   const who = bindingWho(draft.personEmail, { people, viewerEmail });
   const first = who.first;
-  const tools = (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly }));
+  const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
+  const tools = draft.allTools === true ? [] : (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: toolNames }));
   if (who.you) return [
     "It's yours: nobody needs to accept it.",
-    tools.length ? `It can use ${tools.join(" and ")} within your access, starting when the new permissions are enabled.` : "It works within your access, starting when the new permissions are enabled.",
+    draft.allTools === true ? "It can use everything you can use, starting when the new permissions are enabled."
+      : tools.length ? `It can use ${tools.join(" and ")} within your access, starting when the new permissions are enabled.` : "It works within your access, starting when the new permissions are enabled.",
     "Your own email and calendar stay closed until you approve them in your profile.",
   ];
   return [
     `${first} gets a request to accept.`,
-    tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
+    draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
+      : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
     `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
   ];
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps };
+/** Derives the viewer role and build-agent permission from `whoami` (`account`). */
+function bindingViewerOf(account, businessId = null) {
+  if (!account?.kind) return null;
+  const staff = account.kind === "staff";
+  const rows = Array.isArray(account.businesses) ? account.businesses : [];
+  const active = businessId ? rows.find((b) => b.businessId === businessId) : rows[0];
+  const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
+  const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
+  const admin = staff || (active ? isAdminRow(active) : rows.some(isAdminRow));
+  const canBuild = staff || admin || (active ? canBuildRow(active) : rows.some(canBuildRow));
+  return { email: account.email ?? null, name: account.name ?? null, staff, admin, canBuild };
+}
+
+/** Delegated assistants waiting on this viewer to accept. */
+function pendingBindingsFor(bindings = [], viewerEmail = null) {
+  if (!viewerEmail || !Array.isArray(bindings)) return [];
+  const me = String(viewerEmail).toLowerCase();
+  return bindings.filter((b) => b && b.worksFor === "person" && b.delegated && !b.acceptedAt && !b.revokedAt
+    && String(b.principal?.email ?? "").toLowerCase() === me);
+}
+
+/** Reads live bindings plus best-effort people & tool labels from Platform Control.
+ * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
+async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
+  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} };
+  if (typeof call !== "function" || !viewer) return empty;
+  const client = bindingsClient(call);
+  let bindings = [];
+  try {
+    if (viewer.staff) {
+      bindings = await client.listAll(businessId ? { businessId } : {});
+    } else {
+      const queries = [client.list({})];
+      if (businessId) queries.push(client.list({ businessId }).catch(() => []));
+      const lists = await Promise.all(queries);
+      const seen = new Map();
+      for (const rows of lists) {
+        for (const row of rows) {
+          if (row?.agentKey) seen.set(String(row.agentKey).toLowerCase(), row);
+        }
+      }
+      bindings = [...seen.values()];
+    }
+  } catch (failure) {
+    if (bindingUnavailable(failure)) return empty;
+    throw failure;
+  }
+
+  const names = {};
+  for (const b of bindings) {
+    if (b?.toolNames && typeof b.toolNames === "object") Object.assign(names, b.toolNames);
+  }
+  const peopleByEmail = new Map();
+  if (viewer.email) {
+    peopleByEmail.set(viewer.email.toLowerCase(), { email: viewer.email, name: viewer.name ?? null, staff: !!viewer.staff });
+  }
+  const toolsById = new Map();
+  const seatTools = [];
+
+  if (businessId) {
+    const reads = [];
+    if (viewer.staff || viewer.admin) {
+      reads.push(call("list_customer_access", { businessId }).then((data) => {
+        const members = Array.isArray(data?.people) ? data.people : Array.isArray(data?.members) ? data.members : [];
+        for (const member of members) {
+          if (!member?.email || member.agent) continue;
+          const key = String(member.email).toLowerCase();
+          peopleByEmail.set(key, {
+            email: member.email,
+            name: member.name || [member.firstName, member.lastName].filter(Boolean).join(" ") || null,
+            role: member.roleName ?? member.roleSlug ?? member.role ?? undefined,
+            staff: false,
+            buildAgents: member.buildAgents === true,
+          });
+        }
+        const conns = Array.isArray(data?.tools) ? data.tools : Array.isArray(data?.connections) ? data.connections : [];
+        for (const conn of conns) {
+          const id = conn?.connectionId ?? conn?.id;
+          if (!id) continue;
+          const label = conn.displayName ?? conn.name ?? conn.connectorName ?? id;
+          names[id] = label;
+          toolsById.set(id, { id, name: label, description: conn.description ?? conn.connectorName ?? undefined });
+        }
+      }, () => {}));
+    }
+    reads.push(call("discover_business_tools", { businessId }).then((data) => {
+      const discovered = Array.isArray(data?.tools) ? data.tools : [];
+      for (const conn of discovered) {
+        const id = conn?.connectionId ?? conn?.id;
+        if (!id) continue;
+        const label = conn.displayName ?? conn.name ?? conn.connectorName ?? id;
+        names[id] = label;
+        if (!toolsById.has(id)) toolsById.set(id, { id, name: label, description: conn.connectorName ?? undefined });
+        if (!seatTools.includes(id)) seatTools.push(id);
+      }
+    }, () => {}));
+    await Promise.all(reads);
+  }
+
+  return {
+    supported: true,
+    bindings,
+    people: [...peopleByEmail.values()],
+    tools: [...toolsById.values()],
+    seatTools,
+    names,
+  };
+}
+
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings };
 
 // ---- Who an agent works for: the screens -------------------------------------
 // Drawn only with the Buzz UI kit (kit/buzz-ui.js). Four screens around one
@@ -3176,13 +3310,13 @@ function agentBuilderScreens(React, source) {
   } = ui;
   const people = () => source.people ?? [];
   const businesses = () => source.businesses ?? [];
-  const context = () => ({ people: people(), businesses: businesses(), seatTools: source.seatTools ?? null, viewerEmail: source.viewer?.email ?? null });
-  const agentOf = (key) => source.agentOf?.(key) ?? { name: "Agent", picture: undefined };
-  const personName = (email) => { const p = bindingPerson(email, people()); return p?.name ?? p?.email ?? "someone"; };
-  const isYou = (email) => !!email && !!source.viewer?.email && email.toLowerCase() === source.viewer.email.toLowerCase();
   const companyTools = () => (source.tools ?? []).filter((t) => !t.personal);
   const personalTools = () => (source.tools ?? []).filter((t) => t.personal);
-  const names = () => Object.fromEntries((source.tools ?? []).map((t) => [t.id, t.name]));
+  const names = () => ({ ...(source.names ?? {}), ...Object.fromEntries((source.tools ?? []).map((t) => [t.id, t.name])) });
+  const context = () => ({ people: people(), businesses: businesses(), seatTools: source.seatTools ?? null, viewerEmail: source.viewer?.email ?? null, names: names() });
+  const agentOf = (key) => source.agentOf?.(key) ?? { name: "Agent", picture: undefined };
+  const personName = (email) => { const p = bindingPerson(email, people()); return p?.name ?? p?.email ?? "someone"; };
+  const isYou = (email) => { const clean = bindingActorEmail(email); return !!clean && !!source.viewer?.email && clean.toLowerCase() === source.viewer.email.toLowerCase(); };
   const whoIs = (email) => bindingWho(email, context());
   /** Platform Control said the record changed underneath the viewer: say so, and read it again. */
   const refetch = async (agentKey) => { try { return await source.client.one(agentKey); } catch { return null; } };
@@ -3205,7 +3339,7 @@ function agentBuilderScreens(React, source) {
     const [step, setStep] = React.useState(initial.step ?? firstStep);
     const [draft, setDraft] = React.useState(() => ({
       agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: canChoose ? null : source.viewer?.email ?? null,
-      tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
+      allTools: companyTools().length === 0, tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
     }));
     const [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState(null);
@@ -3221,7 +3355,7 @@ function agentBuilderScreens(React, source) {
     const stepNumber = step === "done" ? null : `Step ${step - firstStep + 1} of ${4 - firstStep}`;
 
     const ready = step === 1 ? !!draft.worksFor
-      : step === 2 ? (draft.worksFor === "staff" || (!!draft.businessId && (draft.worksFor === "team" || (!!draft.personEmail && draft.tools.length > 0))))
+      : step === 2 ? (draft.worksFor === "staff" || (!!draft.businessId && (draft.worksFor === "team" || (!!draft.personEmail && (draft.allTools === true || draft.tools.length > 0)))))
       : step === 3 ? !runsOn.choice || !!runsOn.chosen
       : true;
 
@@ -3270,14 +3404,25 @@ function agentBuilderScreens(React, source) {
         Caption("A dedicated agent such as Front Desk or a store agent usually wants the first. A company-wide general helper may want the second.")) : null,
       draft.worksFor === "person" ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
-        h(Group, null, ...toolRows,
-          h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) })),
+        h(Group, null,
+          h(SwitchRow, {
+            label: self ? "All of your tools" : `All of ${first ?? "their"}'s tools`,
+            description: self ? "Matches your company tools automatically as your access changes." : `Matches ${first ?? "their"}'s company tools automatically as their access changes.`,
+            checked: draft.allTools === true,
+            disabled: busy || companyTools().length === 0,
+            onCheckedChange: (allTools) => patch({ allTools, ...(!allTools && !draft.tools.length ? { tools: companyTools().map((t) => t.id) } : {}) }),
+          }),
+          ...(draft.allTools === true ? [] : [
+            ...toolRows,
+            h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) }),
+          ])),
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: source.viewer?.email ?? null })),
         h(QuietLine, { glyph: "lock" }, self
           ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
           : `${first ?? "Their"}'s own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. ${first ?? "They"} approves each one in their profile if it ever asks.`)) : null);
 
-    const summaryChips = draft.worksFor === "person" ? draft.tools.map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: names() }))
+    const summaryChips = draft.worksFor === "person"
+      ? (draft.allTools === true ? [] : draft.tools.map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: names() })))
       : draft.worksFor === "team" ? (source.seatTools ?? []).map((id) => names()[id] ?? id) : [];
     const worksForLine = draft.worksFor === "staff" ? "Works for Black 4 staff"
       : draft.worksFor === "person" ? `Works for ${who?.name ?? first}${business ? ` at ${business.name}` : ""}` : `Works for the team${business ? ` at ${business.name}` : ""}`;
@@ -3287,9 +3432,9 @@ function agentBuilderScreens(React, source) {
       Heading("What happens next"),
       h(InfoCard, null,
         h(Identity, { agent, under: worksForLine, badge: delegated ? h(Chip, { label: `Waiting for ${first} to accept`, glyph: "clock" }) : null }),
-        summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(bindingCanUse({ worksFor: draft.worksFor, tools: null }, context()).line),
+        summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(bindingCanUse({ worksFor: draft.worksFor, principal: draft.personEmail ? { email: draft.personEmail } : null, tools: draft.allTools === true ? { all: true } : null }, context()).line),
         Caption(runsOn.line)),
-      h(Stack, { gap: 2 }, ...bindingNextSteps(draft, context()).map((text, i) => Line(text, { key: i })),
+      h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i })),
         audienceLine ? Line(audienceLine, { key: "audience" }) : null,
         askedLine ? Line(askedLine, { key: "asked" }) : null),
       runsOn.choice ? h(Stack, { gap: 2 },
@@ -3305,7 +3450,7 @@ function agentBuilderScreens(React, source) {
       return h(Stack, { gap: 4 },
         h(AgentGrid, { label: "The new agent", rows: true }, h(WorksForRow, { agent, view })),
         view.status.detail ? Caption(view.status.detail) : null,
-        h(Stack, { gap: 2 }, ...bindingNextSteps(draft, context()).map((text, i) => Line(text, { key: i }))),
+        h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i }))),
         h(Actions, null, h(Button, { variant: "prominent", size: "sm", onClick: onClose }, "Done"),
           view.worksFor.kind === "person" && source.openProfile ? h(Button, { variant: "outline", size: "sm", onClick: () => source.openProfile(made.principal?.email) }, view.worksFor.you ? "Open my profile" : `Open ${first}'s profile`) : null));
     })() : null;
@@ -3338,6 +3483,7 @@ function agentBuilderScreens(React, source) {
     const view = bindingView(current, context());
     const state = declined ? "declined" : view.accepted || given === "accepted" ? "accepted" : "waiting";
     const builder = bindingPerson(current.builtBy, people());
+    const builderName = current.builtByName || builder?.name || builder?.email || "Someone";
     const business = view.worksFor.places[0] ?? null;
     const run = async (action) => {
       setBusy(true); setError(null);
@@ -3352,7 +3498,7 @@ function agentBuilderScreens(React, source) {
         if (bindingChanged(failure)) { const fresh = await refetch(current.agentKey); if (fresh) setCurrent(fresh); }
       } finally { setBusy(false); }
     };
-    const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builder?.name ?? "?", picture: builder?.picture, size: "tiny" }), name: builder?.name ?? current.builtBy,
+    const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builderName, picture: builder?.picture, size: "tiny" }), name: builderName,
       detail: state === "accepted" ? "set up an assistant for you · you accepted" : state === "declined" ? "set up an assistant for you · not now" : "set up an assistant for you" })];
     const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately.") },
       h(Button, { variant: "prominent", size: "sm", loading: busy, onClick: () => run("accept") }, "Accept"),
@@ -3425,7 +3571,8 @@ function agentBuilderScreens(React, source) {
       onClick: () => act("accept", () => source.client.accept(current), () => ({ ...current, acceptedAt: new Date().toISOString() })) }, "Accept") : null;
     const stop = canStop ? h(Button, { key: "stop", variant: "outline", size: "sm", loading: busy === "stop", disabled: !!busy && busy !== "stop",
       onClick: () => act("stop", () => source.client.revoke(current.agentKey), () => ({ ...current, revokedAt: new Date().toISOString(), inEffect: false })) }, "Stop this agent") : null;
-    const restore = view.revoked && staff ? h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
+    const canRestore = view.revoked && staff && !(view.worksFor.kind === "team" && current.seatEnded === true);
+    const restore = canRestore ? h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
       onClick: () => act("restore", () => source.client.restore(current.agentKey), () => ({ ...current, revokedAt: null })) }, "Restore") : null;
     const consequence = view.revoked ? (staff ? "Stopped. Restoring lets it answer again from its next request." : "Stopped. Black 4 staff can restore it.")
       : accept ? "Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Stopping refuses it from its next request; Black 4 staff can restore it."

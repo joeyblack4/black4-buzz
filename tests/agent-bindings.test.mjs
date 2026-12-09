@@ -3,8 +3,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  BINDING_OPERATIONS, BINDING_CHANGED_MESSAGE, bindingsClient, bindingStatus, bindingWorksFor, bindingCanUse, bindingPersonalAccess, bindingView, bindingWorksForChoices,
-  bindingAskedByChoices, bindingAudienceOptions, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, agentBuilderScreens, buzzUi,
+  BINDING_OPERATIONS, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail,
+  bindingStatus, bindingWorksFor, bindingCanUse, bindingPersonalAccess, bindingView, bindingWorksForChoices,
+  bindingAskedByChoices, bindingAudienceOptions, bindingRunsOn, bindingDraftToOperation, bindingNextSteps,
+  bindingViewerOf, pendingBindingsFor, loadLiveBindings, agentBuilderScreens, buzzUi,
 } from "../plugins/black4/plugin.js";
 import { larkfieldFixture, fixtureBindingsCall } from "../src/fleet/bindings-fixtures.js";
 
@@ -239,4 +241,86 @@ test("the fixtures stay out of the shipped plugins", () => {
     assert.ok(!text.includes("fixtureBindingsCall"), `${file} carries no fixture client`);
   }
   assert.ok(typeof buzzUi === "function");
+});
+
+test("live server shapes: serverCode 409, actor-ref prefixes, builtByName, toolNames, and all-tools cap", () => {
+  assert.equal(bindingChanged(Object.assign(new Error("This agent's setup changed."), { serverCode: "agent_binding_changed" })), true);
+  assert.equal(bindingUnavailable(Object.assign(new Error("No such tool"), { code: "unavailable" })), true);
+  assert.equal(bindingUnavailable(Object.assign(new Error("Unknown tool"), { serverCode: "unknown_tool" })), true);
+  assert.equal(bindingActorEmail("black4-mcp:maya@northwind.example"), "maya@northwind.example");
+  assert.equal(bindingActorEmail("agent-host:alex@black4.example"), "alex@black4.example");
+
+  const live = {
+    agentKey: "a".repeat(64),
+    worksFor: "person",
+    principal: { workosUserId: "user_dana", email: "dana@northwind.example" },
+    organizationId: "org_northwind",
+    businessIds: ["biz_northwind"],
+    label: "Dana's helper",
+    tools: { all: false, allowed: ["conn_shop_1", "conn_ga_2"], readOnly: ["conn_shop_1"] },
+    toolNames: { conn_shop_1: "Northwind Shopify", conn_ga_2: "GA4" },
+    builtBy: "black4-mcp:maya@northwind.example",
+    builtByName: "Maya Okafor",
+    delegated: true,
+    acceptedAt: null,
+    revokedAt: null,
+    revision: 3,
+    inEffect: false,
+    personalAccess: null,
+  };
+  const view = bindingView(live, { businesses: [{ id: "biz_northwind", name: "Northwind" }], viewerEmail: "dana@northwind.example" });
+  assert.equal(view.builtBy, "Built by Maya Okafor");
+  assert.equal(view.by, "by Maya");
+  assert.equal(view.canUse.line, "Within your access: Northwind Shopify (read), GA4");
+  assert.equal(view.canUse.readOnly, false);
+
+  const allCap = bindingDraftToOperation({
+    agentKey: "b".repeat(64), label: "My helper", worksFor: "person", businessId: "biz_northwind",
+    personEmail: "dana@northwind.example", allTools: true, tools: [],
+  });
+  assert.deepEqual(allCap.tools, { all: true });
+});
+
+test("viewer permissions and loadLiveBindings degrade quietly pre-#1924 and enrich live bindings", async () => {
+  const viewerStaff = bindingViewerOf({ kind: "staff", email: "alex@black4.example", name: "Alex" });
+  assert.deepEqual(viewerStaff, { email: "alex@black4.example", name: "Alex", staff: true, admin: true, canBuild: true });
+
+  const viewerBuilder = bindingViewerOf({
+    kind: "customer", email: "dana@northwind.example", name: "Dana",
+    businesses: [{ businessId: "biz_northwind", name: "Northwind", admin: false, permissions: ["business:view"], buildAgents: true }],
+  }, "biz_northwind");
+  assert.deepEqual(viewerBuilder, { email: "dana@northwind.example", name: "Dana", staff: false, admin: false, canBuild: true });
+
+  const viewerPlain = bindingViewerOf({
+    kind: "customer", email: "sam@northwind.example",
+    businesses: [{ businessId: "biz_northwind", name: "Northwind", admin: false, permissions: ["business:view"], buildAgents: false }],
+  }, "biz_northwind");
+  assert.equal(viewerPlain.canBuild, false);
+
+  // Pre-#1924 server: list_agent_bindings unavailable -> supported: false, no throw.
+  const unsupported = await loadLiveBindings(async () => {
+    throw Object.assign(new Error("Unknown tool"), { code: "unavailable" });
+  }, { viewer: viewerBuilder, businessId: "biz_northwind" });
+  assert.equal(unsupported.supported, false);
+  assert.deepEqual(unsupported.bindings, []);
+
+  // Live non-Admin caller: list_customer_access is not called; discover_business_tools supplies tool names.
+  const called = [];
+  const delegatedBinding = {
+    agentKey: "c".repeat(64), worksFor: "person", principal: { email: "dana@northwind.example" },
+    businessIds: ["biz_northwind"], label: "Stockroom", tools: { all: false, allowed: ["conn_1"], readOnly: ["conn_1"] },
+    builtBy: "black4-mcp:maya@northwind.example", delegated: true, acceptedAt: null, revokedAt: null, revision: 1, inEffect: false,
+  };
+  const live = await loadLiveBindings(async (name, args) => {
+    called.push([name, args]);
+    if (name === "list_agent_bindings") return { bindings: [delegatedBinding] };
+    if (name === "discover_business_tools") return { tools: [{ connectionId: "conn_1", displayName: "Shopify Store", connectorName: "shopify" }] };
+    throw new Error(`unexpected call ${name}`);
+  }, { viewer: viewerBuilder, businessId: "biz_northwind" });
+  assert.equal(live.supported, true);
+  assert.equal(live.bindings.length, 1);
+  assert.equal(live.names.conn_1, "Shopify Store");
+  assert.ok(!called.some(([name]) => name === "list_customer_access"), "non-Admin never calls Admin-only list_customer_access");
+  assert.equal(pendingBindingsFor(live.bindings, viewerBuilder.email).length, 1);
+  assert.equal(pendingBindingsFor(live.bindings, "other@northwind.example").length, 0);
 });

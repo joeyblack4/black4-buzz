@@ -6693,11 +6693,11 @@ function createWorkStarter(store, session, lifetime) {
   };
 }
 
-function createRuntime(ctx, connected) {
+function createRuntime(ctx, connected, relayService = ctx.relay) {
   const { session, origin, viewer } = connected;
   const lifetime = new AbortController();
-  const active = () => !lifetime.signal.aborted && ctx.relay.snapshot().session === session
-    && ctx.relay.snapshot().status === "ready";
+  const active = () => !lifetime.signal.aborted && relayService.snapshot().session === session
+    && relayService.snapshot().status === "ready";
   const store = createStore(session, active, lifetime.signal);
   const startWork = createWorkStarter(store, session, lifetime.signal);
   const origins = privateSources(session.scope);
@@ -6778,6 +6778,8 @@ function apply(ctx) {
   const h = React.createElement;
   const { useEffect, useState, useSyncExternalStore } = React;
   const ui = buzzUi(React, { nativeSelect: true });
+  const relayService = ctx.relay;
+  const agentsService = ctx.agents;
   const HostDialog = ctx.reflect.get("ui")?.Dialog;
   const HostMarkdown = ctx.conversation?.ui?.Markdown;
   const HostThread = ctx.conversation?.ui?.Thread;
@@ -6821,13 +6823,13 @@ function apply(ctx) {
 
   ctx.effect(() => {
     const connect = () => {
-      const snapshot = ctx.relay.snapshot();
+      const snapshot = relayService.snapshot();
       if (runtime?.active()) return;
       runtime?.stop();
       runtime = snapshot.status === "ready" && snapshot.origin && snapshot.viewer
-        ? createRuntime(ctx, snapshot) : undefined;
+        ? createRuntime(ctx, snapshot, relayService) : undefined;
     };
-    const stop = ctx.relay.subscribe(connect);
+    const stop = relayService.subscribe(connect);
     connect();
     return () => {
       stop();
@@ -6849,9 +6851,13 @@ function apply(ctx) {
     try { return ctx.reflect.get("black4Roadmap") ?? null; }
     catch { return null; }
   };
-  const observeBridge = (listener) => ctx.on?.("internal/service", (name) => {
-    if (name === "black4Roadmap") listener();
-  }) ?? idleSubscribe();
+  const observeBridge = (listener) => {
+    try {
+      return ctx.on?.("internal/service", (name) => {
+        if (name === "black4Roadmap") listener();
+      }) ?? idleSubscribe();
+    } catch { return idleSubscribe(); }
+  };
   const noIdentity = () => null;
   const staffBoard = (target, identity) => {
     if (!identity?.staff || !target?.active() || originKey(target.origin) !== BLACK4_ORIGIN) return false;
@@ -9308,7 +9314,7 @@ function apply(ctx) {
   }
 
   function Board({ panel = false }) {
-    const snapshot = useSyncExternalStore(ctx.relay.subscribe, ctx.relay.snapshot, ctx.relay.snapshot);
+    const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
     const bridge = useSyncExternalStore(observeBridge, connection, connection);
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
     const badge = useSyncExternalStore(subscribeFeedbackBadge, () => feedbackBadge, () => feedbackBadge);
@@ -9417,7 +9423,7 @@ function apply(ctx) {
   ctx.conversation.registerAccessory({ id: "feedback-draft", title: "Black 4 feedback draft", placement: "message", component: FeedbackDraftCard });
   const currentAgentTarget = (client, context) => {
     const target = runtime;
-    const agent = ctx.agents.snapshot().running.find((item) => item.key === client.key);
+    const agent = agentsService.snapshot().running.find((item) => item.key === client.key);
     if (!target?.active() || !agent || client.owner !== target.viewer
       || originKey(agent.relay) !== originKey(target.origin) || typeof context.channel !== "string" || !CHANNEL.test(context.channel))
       throw new Error("Use Roadmap in the owner's current Buzz community.");

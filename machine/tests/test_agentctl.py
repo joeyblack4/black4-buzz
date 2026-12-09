@@ -4218,6 +4218,8 @@ class Platform(Base):
                           auth=["auth", "a" * 64, "", "b" * 128], config={"respondTo": "business", "businessId": "biz_a"})
         self.assertTrue(legacy.get("ok"), legacy)
 
+        self.assertIn("runner.json", self.a.customer_vm_principal_problem(d, {"respondTo": "owner-only"}))
+
         # Configure host business allowlist for remaining checks.
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz_a", "allowedBusinessIds": ["biz_a"]}))
 

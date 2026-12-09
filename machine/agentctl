@@ -5681,6 +5681,8 @@ def customer_vm_principal_problem(d, s):
     # A VM provisioned before allowedBusinessIds existed has only {"profile":"customer-vm"}: it falls back to the
     # agent's own business rather than refusing every agent (the staff check below still applies).
     allowed = customer_vm_allowed_businesses() or ([business] if business else [])
+    if not allowed:
+        return "Set the customer VM’s businessId in runner.json before starting this agent."
     status, result = ask_black4(d, s, "whoami")
     if status != "ok":
         return f"Black 4 could not confirm this agent's customer scope ({result}), so it does not start."
@@ -5693,11 +5695,11 @@ def customer_vm_principal_problem(d, s):
                 f"Black 4 staff must bind/seat it in {target} first before starting it.")
     if not businesses:
         return "Black 4 returned no customer businesses for this agent, so it does not start on a customer cloud VM."
-    if allowed and not set(businesses).issubset(set(allowed)):
+    if not set(businesses).issubset(set(allowed)):
         return (f"This agent reaches businesses outside this customer VM's allowlist "
                 f"(whoami: {businesses!r}, host allows: {allowed!r}). Bind/seat it strictly inside {allowed!r} first.")
     if business:
-        if allowed and business not in allowed:
+        if business not in allowed:
             return f"This agent targets {business}, which is outside this customer VM's allowlist ({allowed!r})."
         if businesses != [business]:
             return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "

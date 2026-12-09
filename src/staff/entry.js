@@ -24,7 +24,7 @@ export function apply(ctx) {
     roadmap = null;
     closingRoadmap = Promise.resolve().then(() => scope.dispose()).catch(() => {});
   };
-  const useRoadmap = () => !stopped && bridge?.active() && !lookup("pluginStatus")?.on?.("black4.roadmap");
+  const useRoadmap = () => !stopped && bridge?.active() && !lookup("black4Roadmap")?.inCore && !lookup("pluginStatus")?.on?.("black4.roadmap");
   const refresh = () => {
     if (bridge?.active() && !stopped) {
       fleet?.offer();
@@ -78,7 +78,10 @@ export function apply(ctx) {
     refresh();
   };
   ctx.effect(() => {
-    const off = ctx.on?.("internal/service", (name) => { if (name === "black4Staff") connect(); });
+    const off = ctx.on?.("internal/service", (name) => {
+      if (name === "black4Staff") connect();
+      else if (name === "black4Roadmap") refresh();
+    });
     const offStatus = lookup("pluginStatus")?.subscribe?.(refresh);
     connect();
     return () => {

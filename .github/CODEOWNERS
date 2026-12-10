@@ -1,3 +1,24 @@
-# Default owner for all files in black4-buzz.
-# External plugin PRs always require maintainer review before landing on main.
-* @joeyblack4
+# Public plugins, shared code, and release infrastructure require one
+# approval from a listed maintainer who did not author the pull request.
+* @joeyblack4 @c-schaaf @Rochaway
+
+# Staff-only paths have no code owner. Keep shared fleet source and
+# release workflows covered by the default rule.
+/plugins/staff/
+/src/staff/
+/src/fleet/data.js
+/src/fleet/fixtures.js
+/src/fleet/logos.js
+/src/fleet/model.js
+/src/fleet/part.js
+/src/fleet/quotas.js
+/src/fleet/scout.js
+/src/fleet/subscriptions.js
+/src/fleet/ui.js
+/tests/fleet-data.test.mjs
+/tests/fleet-model.test.mjs
+/tests/fleet-scout.test.mjs
+/tests/fleet-subscriptions.test.mjs
+/tests/fleet-ui.test.mjs
+/tests/fleet-vitals.test.mjs
+/tests/fleet-waiting.test.mjs

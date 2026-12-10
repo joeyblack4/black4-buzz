@@ -49,7 +49,7 @@ lifecycle. Test your change in Buzz before opening a pull request:
 ## Security & design rules
 
 Buzz plugins are **trusted, unsandboxed JavaScript** running inside every user's
-desktop app. Every pull request is reviewed against these rules:
+desktop app. Follow these rules when changing them:
 
 - **Keep new capabilities opt-in.** Do not relax tool allowlists, MCP restrictions,
   file/network access, or unattended-turn safety defaults for all users. Put new
@@ -74,9 +74,14 @@ desktop app. Every pull request is reviewed against these rules:
 ## How merged changes reach users
 
 1. Open a PR against `main` using the PR template.
-2. Maintainers review the diff and approve CI on first-time fork PRs.
+2. Public plugin changes and changes to shared code or release workflows
+   need one approval from a maintainer listed in
+   [CODEOWNERS](.github/CODEOWNERS) on a GitHub account other than the author's.
+   Staff-only changes can merge once required checks pass. Maintainers
+   approve CI on first-time fork PRs.
 3. Once the change reaches `main` with green CI, promote the exact commit to
    `staging` with **promote-stable** and test it in the Black 4 community.
 4. Promote that same commit to `stable` for customers. The
    [managed release guide](docs/managed-plugin-releases.md) covers signing the
    policies that carry each release to managed desktop installations.
+   Staff uses the same release workflow.

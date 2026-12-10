@@ -123,7 +123,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   };
   const qa = createQaTools(policy, host);
   const client = (who = driver) => ({ ...who, plugins: { list: async () => ({ plugins: [] }) },
-    publish: async (event) => { published.push(event); return { id: `event-${published.length}`, created_at: Math.floor(clock / 1000) }; },
+    publish: async (event) => { published.push(event); return { id: `event-${published.length}`, pubkey: state.author ?? who.pubkey, created_at: Math.floor(clock / 1000) }; },
     query: async () => relayEvents });
   const call = async (name, args = {}, who = driver) => {
     const promise = qa.tools.find((tool) => tool.name === name).call(client(who), {}, args);
@@ -252,26 +252,48 @@ test("declared writes with no host resolver are blocked before any event", async
   assert.equal(w.writes.count, 0);
 });
 
-test("pressing Enter in the composer is a chat send: refused for @mentions, DMs, other channels or a missing grant", async () => {
+test("the Buzz composer posts as the signed-in person, so QA never submits it", async () => {
   const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
   const { sessionId, shot } = await chatRun(w);
   const box = w.refOf(shot, "Message");
-  w.els.composer.value = "hello @someone";
-  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "mention_unverified");
-  w.els.composer.value = "hello test agents";
-  w.state.channels[0].viewerMembership = { pubkey: VIEWER, joined: false };
   const before = w.policy.budgets();
-  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "not_granted");
-  assert.deepEqual(w.policy.budgets().chatTriggersRemaining, before.chatTriggersRemaining, "a refused send spends nothing");
-  w.state.channels[0].viewerMembership = { pubkey: VIEWER, joined: true };
-  const sent = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Send"), action: "click" });
-  assert.equal(sent.ok, true);
-  assert.equal(sent.budgets.chatTriggersRemaining, before.chatTriggersRemaining - 1);
+  w.els.composer.value = "hello test agents";
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "composer_sends_as_viewer");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Send"), action: "click" })).denied, "composer_sends_as_viewer");
+  assert.deepEqual(w.policy.budgets(), before, "a refused send spends nothing");
+  assert.equal(w.els.composer.events.length + w.els.sendButton.events.length, 0);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "type", value: "draft only" })).ok, true, "typing a draft is fine");
   w.state.route = { kind: "conversation", channelId: QA_CHANNEL_2 };
-  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "channel_outside_session");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "type", value: "x" })).denied, "channel_outside_session");
   w.state.route = { kind: "conversation", channelId: DM_CHANNEL };
-  assert.ok(["dm_blocked", "channel_outside_session"].includes((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied));
-  assert.equal(w.els.composer.events.filter((type) => type === "keydown").length, 0, "no refused Enter reached the composer");
+  assert.ok(["dm_blocked", "channel_outside_session"].includes((await w.call("b4qa_act", { sessionId, ref: box, action: "type", value: "x" })).denied));
+});
+
+test("chat_send runs as the driver: refused when only the viewer is in the channel, and the event's author is checked", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  w.state.channels[0].members = [VIEWER, TARGET_A, TARGET_B];
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "not_granted");
+  assert.equal(w.published.length, 0);
+  w.state.channels[0].members = [DRIVER, VIEWER, TARGET_A, TARGET_B];
+  const ok = await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] });
+  assert.equal(ok.author, DRIVER);
+  w.state.author = VIEWER;
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "again", mentions: [TARGET_B] })).denied, "author_mismatch");
+});
+
+test("a grant bound to another operation, executor or connection fires nothing", async () => {
+  let exec = { pubkey: TARGET_A, accountId: "acct-a", connectionScope: "business", grant: { ok: true, binding: { operation: "read", executor: TARGET_A, connectionScope: "business" } } };
+  const requests = [];
+  const w = world({ resolveExecution: (request) => { requests.push(request); return exec; } });
+  const { sessionId, shot } = await uiRun(w);
+  const ref = w.refOf(shot, "Create task");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", expect: { operation: "create" } })).denied, "grant_mismatch");
+  exec = { ...exec, grant: { ok: true, binding: { operation: "create", executor: TARGET_B } } };
+  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", expect: { operation: "create" } })).denied, "grant_mismatch");
+  assert.equal(w.els.create.events.length, 0);
+  assert.equal(requests.at(-1).operation, "create");
+  assert.equal(requests.at(-1).control, "Create task", "the resolver is asked about this exact control");
 });
 
 test("chat_send: only approved agents by pubkey, no self, no @ in text, roster-checked", async () => {

@@ -3338,8 +3338,6 @@ function qaActTools(k) {
     || el.getAttribute?.("contenteditable") === "true" || el.getAttribute?.("role") === "textbox");
   const labelOf = (el) => (el.getAttribute?.("aria-label") ?? el.getAttribute?.("title") ?? el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
   const isSend = (el) => el && (el.getAttribute?.("type") === "submit" || QA_SEND_LABEL.test(labelOf(el)));
-  const composerOf = (el) => (isTextbox(el) ? el : el.closest?.("form")?.querySelector?.("textarea,[contenteditable=true],[role=textbox]") ?? null);
-  const composerText = (el) => { const box = composerOf(el); return box ? String(box.value ?? box.textContent ?? "") : ""; };
   const channelOf = (channelId) => {
     try {
       const list = host.relay?.snapshot?.()?.session?.channels?.list?.();
@@ -3356,8 +3354,7 @@ function qaActTools(k) {
     if (!channel) return { ok: false, reason: "channel_unknown" };
     if (channel.archived || channel.readOnly) return { ok: false, reason: "channel_read_only" };
     if (!Array.isArray(channel.members)) return { ok: false, reason: "roster_unknown" };
-    if (sender === "viewer") { if (channel.viewerMembership?.joined !== true) return { ok: false, reason: "viewer_not_member" }; }
-    else if (!channel.members.map((key) => String(key).toLowerCase()).includes(sender)) return { ok: false, reason: "sender_not_member" };
+    if (!channel.members.map((key) => String(key).toLowerCase()).includes(sender)) return { ok: false, reason: "sender_not_member" };
     for (const target of targets) if (!channel.members.map((key) => String(key).toLowerCase()).includes(target)) return { ok: false, reason: "target_not_member" };
     return { ok: true };
   };
@@ -3366,8 +3363,8 @@ function qaActTools(k) {
    * dispatch. `host.resolveExecution` is the only source: a test's own claim
    * never counts. `undefined` means no resolver covers this plugin.
    */
-  const execution = (pluginId) => {
-    try { return host.resolveExecution?.({ pluginId, viewer: viewer() }); } catch { return null; }
+  const execution = (request) => {
+    try { return host.resolveExecution?.(request); } catch { return null; }
   };
   const fire = (el, type, kind, init = {}) => {
     const Ctor = view?.[kind] ?? view?.Event;
@@ -3433,13 +3430,19 @@ function qaActTools(k) {
         const pluginId = place.route.pluginId ?? null;
         const channelId = place.route.channelId ?? null;
         // Writes through a connection: the host names the executor and its grant before the first event, or nothing fires.
-        const exec = pluginId ? execution(pluginId) : undefined;
+        // The grant is bound to this exact control and operation, asked of the host now.
+        const exec = pluginId ? execution({ pluginId, viewer: viewer(), operation: args.expect?.operation ?? null, control: label,
+          accountId: args.expect?.accountId ?? null, connectionScope: args.expect?.connectionScope ?? null }) : undefined;
         const declared = args.writes === true || !!args.expect;
         let grant;
         let executionIdentity;
         if (exec !== undefined || declared) {
           if (!exec?.pubkey) return block(client, "ambiguous_execution_identity", { blocked: true, out: { expect: args.expect ?? null } });
           if (exec.grant?.ok !== true) return block(client, "not_granted", { out: { grantReason: exec.grant?.reason ?? null } });
+          // A grant for another operation, executor or connection is no grant for this one.
+          const bound = exec.grant.binding;
+          if (bound && ((bound.operation ?? null) !== (args.expect?.operation ?? bound.operation ?? null) || (bound.executor && bound.executor !== exec.pubkey)
+            || (bound.connectionScope && exec.connectionScope && bound.connectionScope !== exec.connectionScope))) return block(client, "grant_mismatch");
           for (const field of ["accountId", "connectionScope"]) {
             if (args.expect?.[field] != null && exec[field] !== args.expect[field]) return block(client, "execution_identity_mismatch", { blocked: true, out: { expect: args.expect } });
           }
@@ -3449,8 +3452,9 @@ function qaActTools(k) {
         let check;
         if (channelId) {
           const submits = (args.action === "key" && String(args.value ?? "Enter") === "Enter" && isTextbox(el)) || ((args.action === "click" || args.action === "toggle") && isSend(el));
-          if (submits && /@\S/.test(composerText(el))) return block(client, "mention_unverified", { out: { next: "Send mentions with b4qa_chat_send, which names each agent by pubkey." } });
-          check = { kind: "chat", channelId, channelKind: channelKind(channelId), trigger: submits, grant: submits ? chatGrant(channelId, "viewer") : grant };
+          // The Buzz composer posts as the signed-in person, not the driver: QA never sends as a person.
+          if (submits) return block(client, "composer_sends_as_viewer", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
+          check = { kind: "chat", channelId, channelKind: channelKind(channelId), grant };
         } else check = { kind: "ui", target: { pluginId, label }, grant };
         const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity }, options());
         if (!allowed.ok) return refuse(allowed);
@@ -3500,8 +3504,11 @@ function qaActTools(k) {
         try {
           event = await client.publish({ kind: 9, content: text, tags: [["h", channelId], ...mentions.map((pubkey) => ["p", pubkey])] });
         } catch (error) { policy.recordError("chat_send", error, client); return json({ ok: false, denied: "send_failed" }); }
+        // The event must be the driver's own: anything else is reported, never counted as a pass.
+        const author = String(event?.pubkey ?? "").toLowerCase();
+        if (author !== sender) { policy.recordError("chat_send", `author_mismatch:${author.slice(0, 8) || "unknown"}`, client); return json({ ok: false, denied: "author_mismatch", eventId: event?.id ?? null }); }
         mark("chat", "ran");
-        return json({ ok: true, eventId: event?.id ?? null, sentAt: event?.created_at ?? null, budgets: policy.budgets() });
+        return json({ ok: true, eventId: event?.id ?? null, author, sentAt: event?.created_at ?? null, budgets: policy.budgets() });
       },
     },
     {

@@ -319,7 +319,8 @@ test("the Settings card exists only while Core says staff, and losing staff stop
     reflect: { get: () => ({ snapshot: () => identity, subscribe(listener) { update = listener; return () => { update = undefined; }; } }) },
     on: () => () => {},
     plugin({ apply: activate }) {
-      activate({ settingsCards: { register(card) { cards.set(card.id, card); } }, agents: { addTool() {} }, pages: {}, panels: {}, relay: {}, effect() {} });
+      activate({ settingsCards: { register(card) { cards.set(card.id, card); } }, agents: { addTool() {} }, pages: { register(page) { cards.set(`page:${page.id}`, page); } }, panels: {}, relay: {}, effect() {},
+        plugin({ apply: bar }) { bar({ sidebarSections: { register(card) { cards.set(`sidebar:${card.id}`, card); } } }); } });
       return { async dispose() { cards.clear(); } };
     },
   }, { policy });
@@ -329,7 +330,7 @@ test("the Settings card exists only while Core says staff, and losing staff stop
   await signIn({ staff: false });
   assert.equal(cards.size, 0);
   await signIn({ staff: true });
-  assert.deepEqual([...cards.keys()], [QA_SETTINGS_CARD]);
+  assert.deepEqual([...cards.keys()], [QA_SETTINGS_CARD, "page:plugin-qa", "sidebar:plugin-qa"]);
   assert.equal(cards.get(QA_SETTINGS_CARD).title, "Black 4 Plugin QA");
   policy.saveSettings(open);
   chatSession(policy);

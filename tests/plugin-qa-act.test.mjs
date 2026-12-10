@@ -1,0 +1,362 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createQaPolicy, createQaTools } from "../plugins/plugin-qa/plugin.js";
+
+// Fictional keys, plugins and channels only: this repository is public.
+const DRIVER = "a".repeat(64);
+const TARGET_A = "c".repeat(64);
+const TARGET_B = "d".repeat(64);
+const PROD = "e".repeat(64);
+const VIEWER = "f".repeat(64);
+const OTHER_VIEWER = "9".repeat(64);
+const QA_CHANNEL = "qa-sandbox-1";
+const QA_CHANNEL_2 = "qa-sandbox-2";
+const DM_CHANNEL = "dm-room-1";
+const driver = { pubkey: DRIVER, owner: VIEWER };
+const settings = { enabled: true, allowedDriverAgentPubkeys: [DRIVER], allowedChannelIds: [QA_CHANNEL, QA_CHANNEL_2, DM_CHANNEL], allowedTargetAgentPubkeys: [TARGET_A, TARGET_B], maxChatTriggersPerMinute: 10 };
+
+class El {
+  constructor(tag, attrs = {}, children = [], extra = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = attrs;
+    this.children = children;
+    this.parent = null;
+    this.events = [];
+    for (const child of children) child.parent = this;
+    Object.assign(this, { box: { x: 0, y: 0, width: 40, height: 20 }, scrollWidth: 10, clientWidth: 10 }, extra);
+  }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  hasAttribute(name) { return name in this.attrs; }
+  get parentElement() { return this.parent; }
+  get id() { return this.attrs.id ?? ""; }
+  get textContent() { return (this.text ?? "") + this.children.map((child) => child.textContent).join(" "); }
+  set textContent(value) { this.text = value; this.children = []; }
+  getBoundingClientRect() { return this.box; }
+  all() { return this.children.flatMap((child) => [child, ...child.all()]); }
+  querySelectorAll(selector) { return this.all().filter((el) => el.matches(selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  matches(selector) {
+    return selector.split(",").some((part) => {
+      const simple = part.trim();
+      const owner = /^\[data-plugin-id="([^"]+)"\]$/.exec(simple);
+      if (owner) return this.attrs["data-plugin-id"] === owner[1];
+      if (simple === "[data-plugin-id]") return "data-plugin-id" in this.attrs;
+      const role = /^\[role=([a-z]+)\]$/.exec(simple);
+      if (role) return this.attrs.role === role[1];
+      if (simple === "[contenteditable=true]") return this.attrs.contenteditable === "true";
+      if (simple === "a[href]") return this.tagName === "A" && "href" in this.attrs;
+      if (simple.startsWith("[")) return false;
+      return /^[a-z0-9]+$/.test(simple) && this.tagName === simple.toUpperCase();
+    });
+  }
+  closest(selector) {
+    for (let el = this; el; el = el.parent) {
+      if (selector.includes("aria-hidden") && el.attrs["aria-hidden"] === "true") return el;
+      if (selector.includes("[hidden]") && "hidden" in el.attrs) return el;
+      if (/^[a-z]+$/.test(selector) && el.tagName === selector.toUpperCase()) return el;
+    }
+    return null;
+  }
+  dispatchEvent(event) { this.events.push(event.type); this.on?.(event); return true; }
+  focus() {}
+  scrollBy() { this.scrolled = true; }
+}
+
+function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "home" }, resolveExecution } = {}) {
+  let clock = new Date(2026, 11, 10, 9).getTime();
+  const timers = [];
+  const setTimer = (run, ms) => { const timer = { run, at: clock + ms, live: true }; timers.push(timer); return timer; };
+  const clearTimer = (timer) => { if (timer) timer.live = false; };
+  const advance = (ms) => { clock += ms; for (const timer of timers) if (timer.live && timer.at <= clock) { timer.live = false; timer.run(); } };
+  let ids = 0;
+  const store = new Map();
+  const policy = createQaPolicy({ storage: () => ({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) }), now: () => clock, makeId: () => `session-${++ids}`, setTimer, clearTimer });
+  policy.setStaff(true);
+  policy.saveSettings(settings);
+
+  const writes = { count: 0 };
+  const input = new El("input", { "aria-label": "Task name" }, [], { value: "" });
+  const create = new El("button", { "aria-label": "Create task" }, [], { on: (event) => { if (event.type === "click") writes.count += 1; } });
+  const toggle = new El("button", { role: "switch", "aria-label": "Notifications", "aria-checked": "false" }, [], { on: (event) => { if (event.type === "click") toggle.attrs["aria-checked"] = toggle.attrs["aria-checked"] === "true" ? "false" : "true"; } });
+  const select = new El("select", { "aria-label": "Priority" }, [], { value: "low" });
+  const list = new El("li", { "aria-label": "Tasks list" }, [], { text: "Tasks" });
+  const manage = new El("button", { "aria-label": "Manage plugins" });
+  const surface = new El("div", { "data-plugin-id": "example.plugin" }, [input, create, toggle, select, list, manage]);
+  const composer = new El("textarea", { "aria-label": "Message" }, [], { value: "" });
+  const sendButton = new El("button", { "aria-label": "Send" });
+  const form = new El("form", {}, [composer, sendButton]);
+  const conversation = new El("div", { "data-conversation": "" }, [form]);
+  const workspace = new El("div", { "data-main-workspace": "" }, [route.kind === "conversation" ? conversation : surface]);
+  const html = new El("html", { "data-color-mode": "light" }, [workspace]);
+  const dialogs = [];
+  const valueSets = [];
+  const proto = {};
+  Object.defineProperty(proto, "value", { set(value) { valueSets.push(value); this._value = value; }, get() { return this._value; } });
+  const doc = {
+    documentElement: html,
+    getElementById: () => null,
+    querySelector: (selector) => (selector === "[data-main-workspace]" ? workspace : null),
+    querySelectorAll: (selector) => (selector === "[role=dialog],[role=alertdialog]" ? dialogs : html.querySelectorAll(selector)),
+    defaultView: { getComputedStyle: () => ({ overflowX: "visible", display: "block", visibility: "visible" }), HTMLInputElement: { prototype: proto }, HTMLTextAreaElement: { prototype: proto }, HTMLSelectElement: { prototype: proto } },
+  };
+  for (const el of [html, ...html.all()]) el.ownerDocument = doc;
+  // Elements read their value through the recording prototype setter.
+  for (const el of [input, select, composer]) {
+    const start = el.value;
+    delete el.value;
+    Object.defineProperty(el, "value", { get() { return this._value; }, set(value) { proto.__lookupSetter__?.("value"); this._value = value; }, configurable: true });
+    el._value = start;
+  }
+  const state = { viewer: VIEWER, route, status: "ready", channels: [
+    { id: QA_CHANNEL, channelType: "stream", members: [DRIVER, VIEWER, TARGET_A, TARGET_B], viewerMembership: { pubkey: VIEWER, joined: true } },
+    { id: QA_CHANNEL_2, channelType: "stream", members: [DRIVER, VIEWER, TARGET_A], viewerMembership: { pubkey: VIEWER, joined: true } },
+    { id: DM_CHANNEL, channelType: "dm", members: [DRIVER, VIEWER] },
+  ] };
+  const published = [];
+  const relayEvents = [];
+  const host = {
+    navigation: { snapshot: () => ({ entry: { target: state.route }, status: state.status }), open: async (target) => { state.route = target; return { status: "opened" }; } },
+    relay: { snapshot: () => ({ viewer: state.viewer, scope: { viewer: state.viewer, communityOrigin: "relay.example" }, session: { channels: { list: () => ({ channels: state.channels }) } } }) },
+    pages: { snapshot: () => [] }, panels: { snapshot: () => [] }, settingsCards: { snapshot: () => [] }, sidebarSections: { snapshot: () => [] },
+    agents: { tools: () => [] }, pluginStatus: { isActive: () => true },
+    resolveExecution, doc, setTimer, clearTimer, win: { addEventListener() {}, removeEventListener() {} }, con: { error() {}, warn() {} },
+  };
+  const qa = createQaTools(policy, host);
+  const client = (who = driver) => ({ ...who, plugins: { list: async () => ({ plugins: [] }) },
+    publish: async (event) => { published.push(event); return { id: `event-${published.length}`, created_at: Math.floor(clock / 1000) }; },
+    query: async () => relayEvents });
+  const call = async (name, args = {}, who = driver) => {
+    const promise = qa.tools.find((tool) => tool.name === name).call(client(who), {}, args);
+    for (let i = 0; i < 5; i++) { await Promise.resolve(); advance(0); }
+    advance(5000);
+    return JSON.parse(await promise);
+  };
+  const refOf = (shot, name) => shot.nodes.find((node) => node.name === name)?.ref;
+  return { policy, qa, call, advance, state, dialogs, writes, published, relayEvents, valueSets, refOf, els: { input, create, toggle, select, list, manage, surface, composer, sendButton, workspace } };
+}
+
+async function uiRun(w, start = { targetPluginId: "example.plugin" }) {
+  const { sessionId } = await w.call("b4qa_session_start", start);
+  const shot = await w.call("b4qa_snapshot", { sessionId });
+  assert.equal(shot.ok, true, JSON.stringify(shot));
+  return { sessionId, shot };
+}
+
+async function chatRun(w, channelId = QA_CHANNEL) {
+  w.policy.elevate();
+  const { sessionId } = await w.call("b4qa_session_start", { targetPluginIds: "*", mode: "full", channelId });
+  const shot = await w.call("b4qa_snapshot", { sessionId });
+  assert.equal(shot.ok, true, JSON.stringify(shot));
+  return { sessionId, shot };
+}
+
+test("every action fires the events React listens for and spends one action", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  const ref = (name) => w.refOf(shot, name);
+  const before = w.policy.budgets().actionsRemaining;
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: ref("Task name"), action: "type", value: "Buy milk" })).after.value, "Buy milk");
+  assert.deepEqual(w.els.input.events, ["input", "change"]);
+  await w.call("b4qa_act", { sessionId, ref: ref("Task name"), action: "clear" });
+  assert.equal(w.els.input.value, "");
+  await w.call("b4qa_act", { sessionId, ref: ref("Create task"), action: "click" });
+  assert.deepEqual(w.els.create.events, ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: ref("Notifications"), action: "toggle" })).after.checked, "true");
+  await w.call("b4qa_act", { sessionId, ref: ref("Priority"), action: "select", value: "high" });
+  assert.equal(w.els.select.value, "high");
+  await w.call("b4qa_act", { sessionId, ref: ref("Tasks list"), action: "scroll", value: "300" });
+  assert.equal(w.els.list.scrolled, true);
+  await w.call("b4qa_act", { sessionId, ref: ref("Task name"), action: "key", value: "Escape" });
+  assert.deepEqual(w.els.input.events.slice(-3), ["keydown", "keypress", "keyup"]);
+  await w.call("b4qa_act", { sessionId, ref: ref("Create task"), action: "hover" });
+  assert.ok(w.els.create.events.includes("mouseover"));
+  assert.equal(w.policy.budgets().actionsRemaining, before - 8);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: ref("Create task"), action: "drag" })).denied, "bad_action");
+});
+
+test("a stale, detached or foreign ref fires nothing", async () => {
+  const w = world();
+  const first = await uiRun(w);
+  const ref = w.refOf(first.shot, "Create task");
+  assert.equal((await w.call("b4qa_act", { sessionId: first.sessionId, ref: "e999", action: "click" })).denied, "stale_ref");
+  await w.call("b4qa_session_end", { sessionId: first.sessionId });
+  const second = await w.call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await w.call("b4qa_act", { sessionId: second.sessionId, ref, action: "click" })).denied, "stale_ref", "a ref from an earlier run is dead");
+  const shot = await w.call("b4qa_snapshot", { sessionId: second.sessionId });
+  w.els.create.isConnected = false;
+  assert.equal((await w.call("b4qa_act", { sessionId: second.sessionId, ref: w.refOf(shot, "Create task"), action: "click" })).denied, "stale_ref");
+  assert.equal(w.writes.count, 0);
+  assert.equal(w.els.create.events.length, 0);
+});
+
+test("a dialog that covers the screen after the snapshot, or a foreign surface wrapping the element, stops the action", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  w.dialogs.push(new El("div", { role: "dialog" }));
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click" })).denied, "covered");
+  w.dialogs.length = 0;
+  const wrapper = new El("div", { "data-panel-workspace": "" }, []);
+  const parent = w.els.create.parent;
+  wrapper.parent = parent;
+  w.els.create.parent = wrapper;
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click" })).denied, "outside_scope");
+  assert.equal(w.els.create.events.length, 0);
+});
+
+test("hard-denied controls and a switched account fire nothing", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Manage plugins"), action: "click" })).denied, "hard_denied");
+  w.state.viewer = OTHER_VIEWER;
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click" }, { pubkey: DRIVER, owner: OTHER_VIEWER })).denied, "viewer_changed");
+  assert.equal(w.els.manage.events.length + w.els.create.events.length, 0);
+});
+
+test("writes through a connection: the host names the executor and a live grant before the first event, with or without expect", async () => {
+  // Test connection A is granted when the snapshot is taken.
+  let exec = { pubkey: TARGET_A, accountId: "acct-a", connectionScope: "business", grant: { ok: true } };
+  const w = world({ resolveExecution: () => exec });
+  const { sessionId, shot } = await uiRun(w);
+  const ref = w.refOf(shot, "Create task");
+  const expect = { skill: "example-skill", operation: "create", accountId: "acct-a", connectionScope: "business" };
+  // A is revoked before the click.
+  exec = { ...exec, grant: { ok: false, reason: "revoked" } };
+  for (const args of [{ expect }, {}]) {
+    const result = await w.call("b4qa_act", { sessionId, ref, action: "click", ...args });
+    assert.equal(result.denied, "not_granted", JSON.stringify(args));
+  }
+  // The signed-in account switches before the click.
+  exec = { pubkey: TARGET_B, accountId: "acct-b", connectionScope: "business", grant: { ok: true } };
+  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", expect })).blocked, "execution_identity_mismatch");
+  // The executor is unknown.
+  exec = { pubkey: null, grant: { ok: true } };
+  for (const args of [{ expect }, {}]) assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", ...args })).blocked, "ambiguous_execution_identity");
+  assert.equal(w.els.create.events.length, 0, "not even pointerdown");
+  assert.equal(w.writes.count, 0);
+  assert.equal(w.policy.budgets().actionsRemaining, 40, "refusals spend nothing");
+  // A fresh run under the intended grant writes exactly once.
+  exec = { pubkey: TARGET_A, accountId: "acct-a", connectionScope: "business", grant: { ok: true } };
+  await w.call("b4qa_session_end", { sessionId });
+  const fresh = await uiRun(w);
+  assert.equal((await w.call("b4qa_act", { sessionId: fresh.sessionId, ref: w.refOf(fresh.shot, "Create task"), action: "click", expect })).ok, true);
+  assert.equal(w.writes.count, 1);
+  const audit = w.policy.audit().filter((entry) => entry.tool === "act" && entry.outcome === "allowed").at(-1);
+  assert.deepEqual(audit.targetAgentPubkeys, [TARGET_A], "the audit names who executed");
+});
+
+test("declared writes with no host resolver are blocked before any event", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click", writes: true })).blocked, "ambiguous_execution_identity");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click", expect: { accountId: "acct-a" } })).blocked, "ambiguous_execution_identity");
+  assert.equal(w.writes.count, 0);
+});
+
+test("pressing Enter in the composer is a chat send: refused for @mentions, DMs, other channels or a missing grant", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId, shot } = await chatRun(w);
+  const box = w.refOf(shot, "Message");
+  w.els.composer.value = "hello @someone";
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "mention_unverified");
+  w.els.composer.value = "hello test agents";
+  w.state.channels[0].viewerMembership = { pubkey: VIEWER, joined: false };
+  const before = w.policy.budgets();
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "not_granted");
+  assert.deepEqual(w.policy.budgets().chatTriggersRemaining, before.chatTriggersRemaining, "a refused send spends nothing");
+  w.state.channels[0].viewerMembership = { pubkey: VIEWER, joined: true };
+  const sent = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Send"), action: "click" });
+  assert.equal(sent.ok, true);
+  assert.equal(sent.budgets.chatTriggersRemaining, before.chatTriggersRemaining - 1);
+  w.state.route = { kind: "conversation", channelId: QA_CHANNEL_2 };
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "channel_outside_session");
+  w.state.route = { kind: "conversation", channelId: DM_CHANNEL };
+  assert.ok(["dm_blocked", "channel_outside_session"].includes((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied));
+  assert.equal(w.els.composer.events.filter((type) => type === "keydown").length, 0, "no refused Enter reached the composer");
+});
+
+test("chat_send: only approved agents by pubkey, no self, no @ in text, roster-checked", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [DRIVER] })).denied, "self_mention");
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [PROD] })).denied, "mention_kind_unknown");
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi @prod-agent" })).denied, "mention_in_text");
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: ["not-a-key"] })).denied, "mention_unknown");
+  w.state.channels[0].members = [DRIVER, VIEWER, TARGET_A];
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_B] })).denied, "not_granted", "an approved agent not on the channel roster");
+  w.state.channels[0].members = undefined;
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "not_granted", "an unknown roster refuses");
+  assert.equal(w.published.length, 0);
+  w.state.channels[0].members = [DRIVER, VIEWER, TARGET_A, TARGET_B];
+  const ok = await w.call("b4qa_chat_send", { sessionId, text: "please summarise", mentions: [TARGET_A] });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(w.published[0].tags, [["h", QA_CHANNEL], ["p", TARGET_A]]);
+});
+
+test("fan-out: one message mentioning two agents with one send left is refused whole, counters unchanged", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  w.policy.saveSettings({ maxChatTriggersPerSession: 3 });
+  const { sessionId } = await chatRun(w);
+  await w.call("b4qa_chat_send", { sessionId, text: "one", mentions: [TARGET_A] });
+  await w.call("b4qa_chat_send", { sessionId, text: "two", mentions: [TARGET_B] });
+  const before = w.policy.budgets();
+  assert.equal(before.chatTriggersRemaining, 1);
+  const result = await w.call("b4qa_chat_send", { sessionId, text: "both", mentions: [TARGET_A, TARGET_B] });
+  assert.equal(result.denied, "chat_budget_spent");
+  assert.equal(w.published.length, 2, "nothing sent");
+  assert.deepEqual(w.policy.budgets(), before, "counters unchanged");
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "last", mentions: [TARGET_A, TARGET_A] })).ok, true, "the same agent twice is one notification");
+});
+
+test("fan-out also respects the per-minute and daily limits", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  w.policy.saveSettings({ maxChatTriggersPerMinute: 1 });
+  const { sessionId } = await chatRun(w);
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "both", mentions: [TARGET_A, TARGET_B] })).denied, "rate_limited");
+  w.policy.saveSettings({ maxChatTriggersPerMinute: 10, maxDailyChatTriggers: 1 });
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "both", mentions: [TARGET_A, TARGET_B] })).denied, "daily_budget_spent");
+  assert.equal(w.published.length, 0);
+});
+
+test("chat_read returns only the approved agents' replies in the run's channel", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  w.relayEvents.push(
+    { id: "r1", pubkey: TARGET_A, created_at: 2, content: "done, token sk-ABCDEFGHIJKLMNOPQRSTUV", tags: [["h", QA_CHANNEL]] },
+    { id: "r2", pubkey: VIEWER, created_at: 3, content: "a person's private words", tags: [["h", QA_CHANNEL]] },
+    { id: "r3", pubkey: TARGET_B, created_at: 1, content: "elsewhere", tags: [["h", QA_CHANNEL_2]] },
+  );
+  const read = await w.call("b4qa_chat_read", { sessionId });
+  assert.deepEqual(read.replies.map((reply) => reply.id), ["r1"]);
+  assert.match(read.replies[0].text, /\[REDACTED\]/);
+});
+
+test("Stop & Restore aborts an action's wait at once", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  const pending = w.qa.tools.find((tool) => tool.name === "b4qa_act").call({ ...driver }, {}, { sessionId, ref: w.refOf(shot, "Create task"), action: "click", waitMs: 5000 });
+  await Promise.resolve();
+  w.policy.stop();
+  const result = JSON.parse(await pending);
+  assert.equal(result.ended, true);
+  assert.equal(w.writes.count, 1, "the click fired before Stop");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click" })).denied, "no_session");
+});
+
+test("the sidebar card shows a run, keeps its rows stable for React, opens the dashboard and stops the run", async () => {
+  const { qaSidebarCard, qaFilterAudit, qaAuditLine, QA_SELF_ID } = await import("../plugins/plugin-qa/plugin.js");
+  const w = world();
+  const ui = { glyphImage: () => "icon", Glyph: () => "x" };
+  const card = qaSidebarCard(ui, w.policy, QA_SELF_ID);
+  assert.equal(card.rows.snapshot()[0].label, "No run");
+  assert.equal(card.rows.snapshot(), card.rows.snapshot(), "the same list until something changes");
+  const { sessionId } = await uiRun(w);
+  assert.equal(card.rows.snapshot()[0].status, "Running");
+  assert.deepEqual(card.select(card.rows.snapshot()[0]), { version: 1, kind: "page", pluginId: QA_SELF_ID, pageId: "plugin-qa" });
+  card.actions[0].onSelect();
+  assert.equal(w.policy.session(), null);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: "e1", action: "click" })).denied, "no_session");
+  const entries = w.policy.audit();
+  assert.ok(qaFilterAudit(entries, "denied").every((entry) => entry.outcome === "denied"));
+  assert.equal(qaFilterAudit(entries, "all")[0].seq, entries.at(-1).seq, "newest first");
+  assert.match(qaAuditLine({ driverPubkey: DRIVER, claimedAcceptedBy: TARGET_A, verifiedAcceptedBy: null, targetPluginId: "example.plugin" }), /claimed, unverified/);
+});

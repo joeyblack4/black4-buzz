@@ -53,6 +53,16 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
               sidebarSections: lookup("sidebarSections"), pluginStatus: lookup("pluginStatus"), settingsCards: child.settingsCards,
             });
             for (const tool of qa.tools) child.agents.addTool(tool);
+            child.pages.register({
+              id: QA_PAGE, title: "Plugin QA", primary: false, placement: "dock", layout: "workspace", icon: ui.glyphImage("radar"),
+              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage }),
+            });
+            // The sidebar card is optional: older Buzz builds have no sidebar sections.
+            child.plugin({
+              name: "black4-plugin-qa-sidebar",
+              inject: ["sidebarSections"],
+              apply(bar) { bar.sidebarSections.register(qaSidebarCard(ui, policy, QA_SELF_ID)); },
+            });
             child.effect(() => () => qa.dispose());
           },
         });

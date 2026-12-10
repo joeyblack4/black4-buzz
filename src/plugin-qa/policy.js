@@ -438,8 +438,7 @@ export function createQaPolicy({
         const active = held.session;
         note.targets = (Array.isArray(mentions) ? mentions : []).map((mention) => String(mention?.pubkey ?? "").toLowerCase()).filter(Boolean);
         if (qaIsHardDenied(target)) return deny("hard_denied");
-        // The allowlists only narrow: a refusal from Buzz or Black 4 stands.
-        if (grant !== undefined && grant?.ok !== true) return deny("not_granted", { grantReason: grant?.reason ?? null });
+        if (executionIdentity?.pubkey && kind !== "tool") note.targets = [...note.targets, String(executionIdentity.pubkey).toLowerCase()];
         if (kind === "ui") {
           if (active.mode === "chat") return deny("mode_forbids_ui");
         } else if (kind === "chat") {
@@ -452,6 +451,7 @@ export function createQaPolicy({
           // and so must the account that will run it, or a staff member's wider
           // access could pass a test the customer would fail.
           if (grant === undefined) return deny("grant_unknown");
+          if (grant?.ok !== true) return deny("not_granted", { grantReason: grant?.reason ?? null });
           // M2 derives grant and executionIdentity from the host at dispatch; the test caller never attests to its own access.
           if (!executionIdentity?.pubkey) return { ok: false, blocked: "ambiguous_execution_identity", expect: expect ?? null };
           // The test names the account and connection scope it means; the executor must match each one it names.
@@ -470,6 +470,8 @@ export function createQaPolicy({
           if (mention.agent !== false) return deny("mention_kind_unknown");
           if (!settings.allowHumanMentions) return deny("human_mention_blocked");
         }
+        // The allowlists only narrow: a refusal from Buzz or Black 4 stands.
+        if (grant !== undefined && grant?.ok !== true) return deny("not_granted", { grantReason: grant?.reason ?? null });
         if (active.actions >= settings.maxActionsPerSession) return deny("action_budget_spent");
         const wakes = trigger || (Array.isArray(mentions) && mentions.length > 0 && kind === "chat");
         if (wakes) {
@@ -477,12 +479,15 @@ export function createQaPolicy({
           rollDay();
           const at = now();
           recentTriggers = recentTriggers.filter((time) => time <= at && at - time < 60_000);
-          if (active.triggers.length >= settings.maxChatTriggersPerSession) return deny("chat_budget_spent");
-          if (recentTriggers.length >= settings.maxChatTriggersPerMinute) return deny("rate_limited");
-          if (daily.count >= settings.maxDailyChatTriggers) return deny("daily_budget_spent");
-          active.triggers.push(at);
-          recentTriggers.push(at);
-          daily = { day: daily.day, count: daily.count + 1 };
+          // One send can wake several agents: it costs one trigger per unique
+          // agent it notifies, checked against every limit before anything is spent.
+          const notified = new Set((Array.isArray(mentions) ? mentions : []).map((mention) => String(mention?.pubkey ?? "").toLowerCase()).filter(Boolean));
+          const cost = Math.max(1, notified.size);
+          if (active.triggers.length + cost > settings.maxChatTriggersPerSession) return deny("chat_budget_spent", { cost });
+          if (recentTriggers.length + cost > settings.maxChatTriggersPerMinute) return deny("rate_limited", { cost });
+          if (daily.count + cost > settings.maxDailyChatTriggers) return deny("daily_budget_spent", { cost });
+          for (let i = 0; i < cost; i++) { active.triggers.push(at); recentTriggers.push(at); }
+          daily = { day: daily.day, count: daily.count + cost };
         }
         active.actions += 1;
         return { ok: true, sessionId: active.id, budgets: budgets(), signal: active.controller.signal };

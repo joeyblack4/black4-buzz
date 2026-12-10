@@ -1,0 +1,216 @@
+// Black 4 Plugin QA, Milestone 3: acting on screen and in chat. Every action
+// re-checks, at the moment it fires, everything a snapshot showed: the run,
+// the caller, the screen, the element, the channel, the budgets and, for
+// anything that writes through a connection, who will execute it and with
+// what grant. Nothing is spent and no event fires when any check fails.
+
+export const QA_ACTIONS = Object.freeze(["click", "type", "clear", "toggle", "select", "scroll", "key", "hover"]);
+const QA_SEND_LABEL = /^(send|post|submit)\b/i;
+const QA_HEX = /^[0-9a-f]{64}$/;
+
+function qaActTools(k) {
+  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse, refs } = k;
+  const view = doc?.defaultView ?? globalThis;
+  const upOf = (el) => el?.parentElement ?? el?.parent ?? null;
+  const inside = (outer, el) => { for (let up = el; up; up = upOf(up)) if (up === outer) return true; return false; };
+  const isTextbox = (el) => el && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !/^(checkbox|radio|button|submit|range|color|file)$/i.test(el.getAttribute?.("type") ?? ""))
+    || el.getAttribute?.("contenteditable") === "true" || el.getAttribute?.("role") === "textbox");
+  const labelOf = (el) => (el.getAttribute?.("aria-label") ?? el.getAttribute?.("title") ?? el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+  const isSend = (el) => el && (el.getAttribute?.("type") === "submit" || QA_SEND_LABEL.test(labelOf(el)));
+  const composerOf = (el) => (isTextbox(el) ? el : el.closest?.("form")?.querySelector?.("textarea,[contenteditable=true],[role=textbox]") ?? null);
+  const composerText = (el) => { const box = composerOf(el); return box ? String(box.value ?? box.textContent ?? "") : ""; };
+  const channelOf = (channelId) => {
+    try {
+      const list = host.relay?.snapshot?.()?.session?.channels?.list?.();
+      return (list?.channels ?? list ?? []).find?.((channel) => channel.id === channelId || channel.channelId === channelId) ?? null;
+    } catch { return null; }
+  };
+  /**
+   * The grant for a chat send, from Buzz's own channel record: the sender is a
+   * member who may write, and every agent it mentions is on the roster. An
+   * unknown roster is a refusal, never a pass.
+   */
+  const chatGrant = (channelId, sender, targets = []) => {
+    const channel = channelOf(channelId);
+    if (!channel) return { ok: false, reason: "channel_unknown" };
+    if (channel.archived || channel.readOnly) return { ok: false, reason: "channel_read_only" };
+    if (!Array.isArray(channel.members)) return { ok: false, reason: "roster_unknown" };
+    if (sender === "viewer") { if (channel.viewerMembership?.joined !== true) return { ok: false, reason: "viewer_not_member" }; }
+    else if (!channel.members.map((key) => String(key).toLowerCase()).includes(sender)) return { ok: false, reason: "sender_not_member" };
+    for (const target of targets) if (!channel.members.map((key) => String(key).toLowerCase()).includes(target)) return { ok: false, reason: "target_not_member" };
+    return { ok: true };
+  };
+  /**
+   * Who will execute a write and with what grant, asked of the host at
+   * dispatch. `host.resolveExecution` is the only source: a test's own claim
+   * never counts. `undefined` means no resolver covers this plugin.
+   */
+  const execution = (pluginId) => {
+    try { return host.resolveExecution?.({ pluginId, viewer: viewer() }); } catch { return null; }
+  };
+  const fire = (el, type, kind, init = {}) => {
+    const Ctor = view?.[kind] ?? view?.Event;
+    const event = Ctor ? new Ctor(type, { bubbles: true, cancelable: true, composed: true, ...init }) : { type, bubbles: true, ...init };
+    el.dispatchEvent?.(event);
+  };
+  const setValue = (el, value) => {
+    if (el.getAttribute?.("contenteditable") === "true") { el.textContent = value; return; }
+    const proto = el.tagName === "TEXTAREA" ? view?.HTMLTextAreaElement?.prototype : el.tagName === "SELECT" ? view?.HTMLSelectElement?.prototype : view?.HTMLInputElement?.prototype;
+    // React tracks the value it last wrote: the prototype's setter makes the change visible to it.
+    const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
+    if (setter) setter.call(el, value); else el.value = value;
+  };
+  const dispatch = (el, action, value) => {
+    el.focus?.();
+    switch (action) {
+      case "hover": fire(el, "pointerover", "PointerEvent"); fire(el, "mouseover", "MouseEvent"); fire(el, "mouseenter", "MouseEvent", { bubbles: false }); return;
+      case "click": case "toggle":
+        fire(el, "pointerdown", "PointerEvent"); fire(el, "mousedown", "MouseEvent"); fire(el, "pointerup", "PointerEvent"); fire(el, "mouseup", "MouseEvent"); fire(el, "click", "MouseEvent"); return;
+      case "type": case "clear": setValue(el, action === "clear" ? "" : String(value ?? "")); fire(el, "input", "InputEvent"); fire(el, "change", "Event"); return;
+      case "select":
+        if (el.tagName === "SELECT") { setValue(el, String(value ?? "")); fire(el, "input", "InputEvent"); fire(el, "change", "Event"); }
+        else { fire(el, "pointerdown", "PointerEvent"); fire(el, "click", "MouseEvent"); }
+        return;
+      case "scroll": if (typeof el.scrollBy === "function") el.scrollBy({ top: Number(value) || 200 }); else el.scrollIntoView?.(); fire(el, "scroll", "Event", { bubbles: false }); return;
+      case "key": for (const type of ["keydown", "keypress", "keyup"]) fire(el, type, "KeyboardEvent", { key: String(value ?? "Enter") }); return;
+      default:
+    }
+  };
+  const waitFor = (ms, signal) => new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const handle = setTimer(resolve, ms);
+    signal?.addEventListener?.("abort", () => { clearTimer(handle); resolve(); }, { once: true });
+  });
+  const block = (client, reason, extra = {}) => { policy.recordError("act", reason, client); return json({ ok: false, ...(extra.blocked ? { blocked: reason } : { denied: reason }), ...extra.out }); };
+
+  return [
+    {
+      name: "b4qa_act",
+      description: "Black 4 Plugin QA: act on an element from your latest b4qa_snapshot (ref e1, e2...). action: click, type, clear, toggle, select, scroll, key or hover. Everything is checked again when it fires. Set writes: true, or expect, for anything that writes through a connection: it runs only when Buzz can confirm who executes it with a live grant. Mentions in chat go through b4qa_chat_send.",
+      inputSchema: { type: "object", required: ["sessionId", "ref", "action"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, ref: { type: "string" }, action: { enum: QA_ACTIONS }, value: { type: "string" },
+        waitMs: { type: "integer", minimum: 0, maximum: 5000 }, writes: { type: "boolean" },
+        expect: { type: "object", additionalProperties: false, properties: { skill: { type: "string" }, operation: { type: "string" }, accountId: { type: "string" }, connectionScope: { type: "string" } } },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return block(client, held.denied);
+        if (!QA_ACTIONS.includes(args.action)) return block(client, "bad_action");
+        const taken = refs();
+        const index = /^e(\d+)$/.exec(String(args.ref ?? ""))?.[1];
+        const el = taken.sessionId === sessionId && index ? taken.elements[Number(index) - 1] : null;
+        if (!el) return block(client, "stale_ref");
+        if (taken.viewer !== viewer()) return block(client, "viewer_changed");
+        // The screen as it is now, not as it was at snapshot time.
+        const place = snapshotRoot(sessionId, taken.scope);
+        if (place.denied) return block(client, place.denied);
+        if (el.isConnected === false || !inside(place.root, el)) return block(client, "stale_ref");
+        if (place.exclude(el)) return block(client, "outside_scope");
+        const label = labelOf(el);
+        if (qaIsHardDenied({ label })) return block(client, "hard_denied");
+        const pluginId = place.route.pluginId ?? null;
+        const channelId = place.route.channelId ?? null;
+        // Writes through a connection: the host names the executor and its grant before the first event, or nothing fires.
+        const exec = pluginId ? execution(pluginId) : undefined;
+        const declared = args.writes === true || !!args.expect;
+        let grant;
+        let executionIdentity;
+        if (exec !== undefined || declared) {
+          if (!exec?.pubkey) return block(client, "ambiguous_execution_identity", { blocked: true, out: { expect: args.expect ?? null } });
+          if (exec.grant?.ok !== true) return block(client, "not_granted", { out: { grantReason: exec.grant?.reason ?? null } });
+          for (const field of ["accountId", "connectionScope"]) {
+            if (args.expect?.[field] != null && exec[field] !== args.expect[field]) return block(client, "execution_identity_mismatch", { blocked: true, out: { expect: args.expect } });
+          }
+          grant = exec.grant;
+          executionIdentity = { pubkey: exec.pubkey };
+        }
+        let check;
+        if (channelId) {
+          const submits = (args.action === "key" && String(args.value ?? "Enter") === "Enter" && isTextbox(el)) || ((args.action === "click" || args.action === "toggle") && isSend(el));
+          if (submits && /@\S/.test(composerText(el))) return block(client, "mention_unverified", { out: { next: "Send mentions with b4qa_chat_send, which names each agent by pubkey." } });
+          check = { kind: "chat", channelId, channelKind: channelKind(channelId), trigger: submits, grant: submits ? chatGrant(channelId, "viewer") : grant };
+        } else check = { kind: "ui", target: { pluginId, label }, grant };
+        const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity }, options());
+        if (!allowed.ok) return refuse(allowed);
+        const since = consoleLog.lastSeq;
+        const before = unattributed(sessionId);
+        dispatch(el, args.action, args.value);
+        mark("act", "ran");
+        const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
+        await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
+        if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
+        const secret = (el.getAttribute?.("type") ?? "").toLowerCase() === "password";
+        return json({
+          ok: true, fired: true, action: args.action, ref: args.ref,
+          after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
+            checked: el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) },
+          newErrors: consoleLog.read({ sinceSeq: since, owned: ownedBy(sessionId) }),
+          newUnattributed: unattributed(sessionId) - before,
+          budgets: policy.budgets(),
+        });
+      },
+    },
+    {
+      name: "b4qa_chat_send",
+      description: "Black 4 Plugin QA: post one message as you in your run's QA channel. Mention test agents by pubkey in mentions, never with @ in the text. Each agent mentioned costs one chat send; the whole message is refused if any limit would be passed.",
+      inputSchema: { type: "object", required: ["sessionId", "text"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, text: { type: "string", maxLength: 2000 }, mentions: { type: "array", items: { type: "string" }, maxItems: 10 },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return block(client, held.denied);
+        const active = policy.session();
+        if (active.mode === "ui") return block(client, "mode_forbids_chat");
+        const text = String(args.text ?? "").trim();
+        if (!text) return block(client, "text_required");
+        if (/@\S/.test(text)) return block(client, "mention_in_text");
+        const mentions = [...new Set((Array.isArray(args.mentions) ? args.mentions : []).map((key) => String(key).trim().toLowerCase()))];
+        if (mentions.some((key) => !QA_HEX.test(key))) return block(client, "mention_unknown");
+        const sender = String(client?.pubkey ?? client?.key ?? "").toLowerCase();
+        const channelId = active.channelId;
+        const allowed = policy.checkAction(client, {
+          sessionId, tool: "chat_send", kind: "chat", channelId, channelKind: channelKind(channelId), trigger: true,
+          mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
+        }, options());
+        if (!allowed.ok) return refuse(allowed);
+        let event;
+        try {
+          event = await client.publish({ kind: 9, content: text, tags: [["h", channelId], ...mentions.map((pubkey) => ["p", pubkey])] });
+        } catch (error) { policy.recordError("chat_send", error, client); return json({ ok: false, denied: "send_failed" }); }
+        mark("chat", "ran");
+        return json({ ok: true, eventId: event?.id ?? null, sentAt: event?.created_at ?? null, budgets: policy.budgets() });
+      },
+    },
+    {
+      name: "b4qa_chat_read",
+      description: "Black 4 Plugin QA: replies in your run's QA channel from the allowed test agents only, newest last. Use sinceSeconds (Unix time) to read only what came after your send.",
+      inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, sinceSeconds: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 50 },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return refuse(held);
+        const active = policy.session();
+        if (active.mode === "ui") return refuse({ denied: "mode_forbids_chat" });
+        if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
+        const authors = policy.settings().allowedTargetAgentPubkeys;
+        if (!authors.length) return json({ ok: true, replies: [] });
+        let events = [];
+        try {
+          events = await client.query([{ kinds: [9], "#h": [active.channelId], authors, since: args.sinceSeconds ?? Math.floor(active.startedAt / 1000), limit: Math.min(50, args.limit ?? 20) }]);
+        } catch (error) { policy.recordError("chat_read", error, client); return refuse({ denied: "read_failed" }); }
+        if (!policy.isLive(sessionId)) return refuse({ denied: "session_ended" });
+        // Only the allowed agents' own words leave, whatever the relay sent back.
+        const replies = (Array.isArray(events) ? events : events?.events ?? [])
+          .filter((event) => authors.includes(String(event.pubkey).toLowerCase()) && (event.tags ?? []).some((tag) => tag[0] === "h" && tag[1] === active.channelId))
+          .sort((a, b) => a.created_at - b.created_at)
+          .map((event) => ({ id: event.id, author: event.pubkey, at: event.created_at, text: qaScrub(event.content).slice(0, 2000) }));
+        mark("chat", "ran");
+        return json({ ok: true, replies });
+      },
+    },
+  ];
+}

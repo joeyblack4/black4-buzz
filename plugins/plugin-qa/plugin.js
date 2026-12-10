@@ -2102,6 +2102,16 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
               sidebarSections: lookup("sidebarSections"), pluginStatus: lookup("pluginStatus"), settingsCards: child.settingsCards,
             });
             for (const tool of qa.tools) child.agents.addTool(tool);
+            child.pages.register({
+              id: QA_PAGE, title: "Plugin QA", primary: false, placement: "dock", layout: "workspace", icon: ui.glyphImage("radar"),
+              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage }),
+            });
+            // The sidebar card is optional: older Buzz builds have no sidebar sections.
+            child.plugin({
+              name: "black4-plugin-qa-sidebar",
+              inject: ["sidebarSections"],
+              apply(bar) { bar.sidebarSections.register(qaSidebarCard(ui, policy, QA_SELF_ID)); },
+            });
             child.effect(() => () => qa.dispose());
           },
         });
@@ -2570,8 +2580,7 @@ export function createQaPolicy({
         const active = held.session;
         note.targets = (Array.isArray(mentions) ? mentions : []).map((mention) => String(mention?.pubkey ?? "").toLowerCase()).filter(Boolean);
         if (qaIsHardDenied(target)) return deny("hard_denied");
-        // The allowlists only narrow: a refusal from Buzz or Black 4 stands.
-        if (grant !== undefined && grant?.ok !== true) return deny("not_granted", { grantReason: grant?.reason ?? null });
+        if (executionIdentity?.pubkey && kind !== "tool") note.targets = [...note.targets, String(executionIdentity.pubkey).toLowerCase()];
         if (kind === "ui") {
           if (active.mode === "chat") return deny("mode_forbids_ui");
         } else if (kind === "chat") {
@@ -2584,6 +2593,7 @@ export function createQaPolicy({
           // and so must the account that will run it, or a staff member's wider
           // access could pass a test the customer would fail.
           if (grant === undefined) return deny("grant_unknown");
+          if (grant?.ok !== true) return deny("not_granted", { grantReason: grant?.reason ?? null });
           // M2 derives grant and executionIdentity from the host at dispatch; the test caller never attests to its own access.
           if (!executionIdentity?.pubkey) return { ok: false, blocked: "ambiguous_execution_identity", expect: expect ?? null };
           // The test names the account and connection scope it means; the executor must match each one it names.
@@ -2602,6 +2612,8 @@ export function createQaPolicy({
           if (mention.agent !== false) return deny("mention_kind_unknown");
           if (!settings.allowHumanMentions) return deny("human_mention_blocked");
         }
+        // The allowlists only narrow: a refusal from Buzz or Black 4 stands.
+        if (grant !== undefined && grant?.ok !== true) return deny("not_granted", { grantReason: grant?.reason ?? null });
         if (active.actions >= settings.maxActionsPerSession) return deny("action_budget_spent");
         const wakes = trigger || (Array.isArray(mentions) && mentions.length > 0 && kind === "chat");
         if (wakes) {
@@ -2609,12 +2621,15 @@ export function createQaPolicy({
           rollDay();
           const at = now();
           recentTriggers = recentTriggers.filter((time) => time <= at && at - time < 60_000);
-          if (active.triggers.length >= settings.maxChatTriggersPerSession) return deny("chat_budget_spent");
-          if (recentTriggers.length >= settings.maxChatTriggersPerMinute) return deny("rate_limited");
-          if (daily.count >= settings.maxDailyChatTriggers) return deny("daily_budget_spent");
-          active.triggers.push(at);
-          recentTriggers.push(at);
-          daily = { day: daily.day, count: daily.count + 1 };
+          // One send can wake several agents: it costs one trigger per unique
+          // agent it notifies, checked against every limit before anything is spent.
+          const notified = new Set((Array.isArray(mentions) ? mentions : []).map((mention) => String(mention?.pubkey ?? "").toLowerCase()).filter(Boolean));
+          const cost = Math.max(1, notified.size);
+          if (active.triggers.length + cost > settings.maxChatTriggersPerSession) return deny("chat_budget_spent", { cost });
+          if (recentTriggers.length + cost > settings.maxChatTriggersPerMinute) return deny("rate_limited", { cost });
+          if (daily.count + cost > settings.maxDailyChatTriggers) return deny("daily_budget_spent", { cost });
+          for (let i = 0; i < cost; i++) { active.triggers.push(at); recentTriggers.push(at); }
+          daily = { day: daily.day, count: daily.count + cost };
         }
         active.actions += 1;
         return { ok: true, sessionId: active.id, budgets: budgets(), signal: active.controller.signal };
@@ -2934,18 +2949,19 @@ export function createQaTools(policy, host) {
   } = host;
   const consoleLog = host.consoleLog ?? createQaConsole({ win: host.win ?? globalThis.window, con: host.con ?? globalThis.console });
   // Refs from the last snapshot. Any session change or elevation loss drops them.
-  let refs = { sessionId: null, elements: [] };
+  let refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null };
   // What each part of a run actually did, reported apart so nobody mistakes
   // a run whose screens couldn't be read for a full pass.
   let coverage = null;
-  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run" }; };
+  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run" }; };
   const mark = (part, value) => {
     if (!coverage) return;
     const rank = { not_run: 0, scope_unavailable: 1, refused: 1, failed: 2, ran: 3 };
     if ((rank[value] ?? 0) >= (rank[coverage[part]] ?? 0)) coverage[part] = value;
   };
-  const dropRefs = () => { refs = { sessionId: null, elements: [] }; };
-  const offEnd = policy.onSessionEnd(() => { dropRefs(); consoleLog.stop(); });
+  const dropRefs = () => { refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null }; };
+  let lastCoverage = null;
+  const offEnd = policy.onSessionEnd(() => { if (coverage) lastCoverage = { ...coverage }; dropRefs(); consoleLog.stop(); });
 
   const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
@@ -3124,7 +3140,7 @@ export function createQaTools(policy, host) {
         const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
         if (!result.ok) return refuse(result);
         const { priorRoute: _route, ...summary } = result.summary;
-        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run" };
+        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run" };
         coverage = null;
         return json({ ok: true, summary: { ...summary, consoleErrors: errors, coverage: ran } });
       },
@@ -3251,7 +3267,7 @@ export function createQaTools(policy, host) {
           dropRefs();
           return refuse({ denied: "session_ended" });
         }
-        refs = { sessionId: args.sessionId, elements: shot.elements };
+        refs = { sessionId: args.sessionId, elements: shot.elements, scope: args.scope ?? "auto", viewer: viewer(), channelId: place.route.channelId ?? null };
         mark("snapshot", "ran");
         // Only an alert inside a host-marked target container is the target's.
         if (place.owner) for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert, place.owner);
@@ -3277,6 +3293,10 @@ export function createQaTools(policy, host) {
       },
     },
   ];
+  tools.push(...qaActTools({
+    policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
+    refs: () => refs, dropRefs, current, scopeOfRoute,
+  }));
 
   function viewerScope() {
     try {
@@ -3293,7 +3313,331 @@ export function createQaTools(policy, host) {
       const index = /^e(\d+)$/.exec(String(ref ?? ""))?.[1];
       return index ? refs.elements[Number(index) - 1] ?? null : null;
     },
+    /** What the last finished run covered, for the dashboard. */
+    lastCoverage: () => lastCoverage,
     dispose() { offEnd(); dropRefs(); consoleLog.stop(); },
+  };
+}
+
+// Black 4 Plugin QA, Milestone 3: acting on screen and in chat. Every action
+// re-checks, at the moment it fires, everything a snapshot showed: the run,
+// the caller, the screen, the element, the channel, the budgets and, for
+// anything that writes through a connection, who will execute it and with
+// what grant. Nothing is spent and no event fires when any check fails.
+
+export const QA_ACTIONS = Object.freeze(["click", "type", "clear", "toggle", "select", "scroll", "key", "hover"]);
+const QA_SEND_LABEL = /^(send|post|submit)\b/i;
+const QA_HEX = /^[0-9a-f]{64}$/;
+
+function qaActTools(k) {
+  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse, refs } = k;
+  const view = doc?.defaultView ?? globalThis;
+  const upOf = (el) => el?.parentElement ?? el?.parent ?? null;
+  const inside = (outer, el) => { for (let up = el; up; up = upOf(up)) if (up === outer) return true; return false; };
+  const isTextbox = (el) => el && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !/^(checkbox|radio|button|submit|range|color|file)$/i.test(el.getAttribute?.("type") ?? ""))
+    || el.getAttribute?.("contenteditable") === "true" || el.getAttribute?.("role") === "textbox");
+  const labelOf = (el) => (el.getAttribute?.("aria-label") ?? el.getAttribute?.("title") ?? el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+  const isSend = (el) => el && (el.getAttribute?.("type") === "submit" || QA_SEND_LABEL.test(labelOf(el)));
+  const composerOf = (el) => (isTextbox(el) ? el : el.closest?.("form")?.querySelector?.("textarea,[contenteditable=true],[role=textbox]") ?? null);
+  const composerText = (el) => { const box = composerOf(el); return box ? String(box.value ?? box.textContent ?? "") : ""; };
+  const channelOf = (channelId) => {
+    try {
+      const list = host.relay?.snapshot?.()?.session?.channels?.list?.();
+      return (list?.channels ?? list ?? []).find?.((channel) => channel.id === channelId || channel.channelId === channelId) ?? null;
+    } catch { return null; }
+  };
+  /**
+   * The grant for a chat send, from Buzz's own channel record: the sender is a
+   * member who may write, and every agent it mentions is on the roster. An
+   * unknown roster is a refusal, never a pass.
+   */
+  const chatGrant = (channelId, sender, targets = []) => {
+    const channel = channelOf(channelId);
+    if (!channel) return { ok: false, reason: "channel_unknown" };
+    if (channel.archived || channel.readOnly) return { ok: false, reason: "channel_read_only" };
+    if (!Array.isArray(channel.members)) return { ok: false, reason: "roster_unknown" };
+    if (sender === "viewer") { if (channel.viewerMembership?.joined !== true) return { ok: false, reason: "viewer_not_member" }; }
+    else if (!channel.members.map((key) => String(key).toLowerCase()).includes(sender)) return { ok: false, reason: "sender_not_member" };
+    for (const target of targets) if (!channel.members.map((key) => String(key).toLowerCase()).includes(target)) return { ok: false, reason: "target_not_member" };
+    return { ok: true };
+  };
+  /**
+   * Who will execute a write and with what grant, asked of the host at
+   * dispatch. `host.resolveExecution` is the only source: a test's own claim
+   * never counts. `undefined` means no resolver covers this plugin.
+   */
+  const execution = (pluginId) => {
+    try { return host.resolveExecution?.({ pluginId, viewer: viewer() }); } catch { return null; }
+  };
+  const fire = (el, type, kind, init = {}) => {
+    const Ctor = view?.[kind] ?? view?.Event;
+    const event = Ctor ? new Ctor(type, { bubbles: true, cancelable: true, composed: true, ...init }) : { type, bubbles: true, ...init };
+    el.dispatchEvent?.(event);
+  };
+  const setValue = (el, value) => {
+    if (el.getAttribute?.("contenteditable") === "true") { el.textContent = value; return; }
+    const proto = el.tagName === "TEXTAREA" ? view?.HTMLTextAreaElement?.prototype : el.tagName === "SELECT" ? view?.HTMLSelectElement?.prototype : view?.HTMLInputElement?.prototype;
+    // React tracks the value it last wrote: the prototype's setter makes the change visible to it.
+    const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
+    if (setter) setter.call(el, value); else el.value = value;
+  };
+  const dispatch = (el, action, value) => {
+    el.focus?.();
+    switch (action) {
+      case "hover": fire(el, "pointerover", "PointerEvent"); fire(el, "mouseover", "MouseEvent"); fire(el, "mouseenter", "MouseEvent", { bubbles: false }); return;
+      case "click": case "toggle":
+        fire(el, "pointerdown", "PointerEvent"); fire(el, "mousedown", "MouseEvent"); fire(el, "pointerup", "PointerEvent"); fire(el, "mouseup", "MouseEvent"); fire(el, "click", "MouseEvent"); return;
+      case "type": case "clear": setValue(el, action === "clear" ? "" : String(value ?? "")); fire(el, "input", "InputEvent"); fire(el, "change", "Event"); return;
+      case "select":
+        if (el.tagName === "SELECT") { setValue(el, String(value ?? "")); fire(el, "input", "InputEvent"); fire(el, "change", "Event"); }
+        else { fire(el, "pointerdown", "PointerEvent"); fire(el, "click", "MouseEvent"); }
+        return;
+      case "scroll": if (typeof el.scrollBy === "function") el.scrollBy({ top: Number(value) || 200 }); else el.scrollIntoView?.(); fire(el, "scroll", "Event", { bubbles: false }); return;
+      case "key": for (const type of ["keydown", "keypress", "keyup"]) fire(el, type, "KeyboardEvent", { key: String(value ?? "Enter") }); return;
+      default:
+    }
+  };
+  const waitFor = (ms, signal) => new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const handle = setTimer(resolve, ms);
+    signal?.addEventListener?.("abort", () => { clearTimer(handle); resolve(); }, { once: true });
+  });
+  const block = (client, reason, extra = {}) => { policy.recordError("act", reason, client); return json({ ok: false, ...(extra.blocked ? { blocked: reason } : { denied: reason }), ...extra.out }); };
+
+  return [
+    {
+      name: "b4qa_act",
+      description: "Black 4 Plugin QA: act on an element from your latest b4qa_snapshot (ref e1, e2...). action: click, type, clear, toggle, select, scroll, key or hover. Everything is checked again when it fires. Set writes: true, or expect, for anything that writes through a connection: it runs only when Buzz can confirm who executes it with a live grant. Mentions in chat go through b4qa_chat_send.",
+      inputSchema: { type: "object", required: ["sessionId", "ref", "action"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, ref: { type: "string" }, action: { enum: QA_ACTIONS }, value: { type: "string" },
+        waitMs: { type: "integer", minimum: 0, maximum: 5000 }, writes: { type: "boolean" },
+        expect: { type: "object", additionalProperties: false, properties: { skill: { type: "string" }, operation: { type: "string" }, accountId: { type: "string" }, connectionScope: { type: "string" } } },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return block(client, held.denied);
+        if (!QA_ACTIONS.includes(args.action)) return block(client, "bad_action");
+        const taken = refs();
+        const index = /^e(\d+)$/.exec(String(args.ref ?? ""))?.[1];
+        const el = taken.sessionId === sessionId && index ? taken.elements[Number(index) - 1] : null;
+        if (!el) return block(client, "stale_ref");
+        if (taken.viewer !== viewer()) return block(client, "viewer_changed");
+        // The screen as it is now, not as it was at snapshot time.
+        const place = snapshotRoot(sessionId, taken.scope);
+        if (place.denied) return block(client, place.denied);
+        if (el.isConnected === false || !inside(place.root, el)) return block(client, "stale_ref");
+        if (place.exclude(el)) return block(client, "outside_scope");
+        const label = labelOf(el);
+        if (qaIsHardDenied({ label })) return block(client, "hard_denied");
+        const pluginId = place.route.pluginId ?? null;
+        const channelId = place.route.channelId ?? null;
+        // Writes through a connection: the host names the executor and its grant before the first event, or nothing fires.
+        const exec = pluginId ? execution(pluginId) : undefined;
+        const declared = args.writes === true || !!args.expect;
+        let grant;
+        let executionIdentity;
+        if (exec !== undefined || declared) {
+          if (!exec?.pubkey) return block(client, "ambiguous_execution_identity", { blocked: true, out: { expect: args.expect ?? null } });
+          if (exec.grant?.ok !== true) return block(client, "not_granted", { out: { grantReason: exec.grant?.reason ?? null } });
+          for (const field of ["accountId", "connectionScope"]) {
+            if (args.expect?.[field] != null && exec[field] !== args.expect[field]) return block(client, "execution_identity_mismatch", { blocked: true, out: { expect: args.expect } });
+          }
+          grant = exec.grant;
+          executionIdentity = { pubkey: exec.pubkey };
+        }
+        let check;
+        if (channelId) {
+          const submits = (args.action === "key" && String(args.value ?? "Enter") === "Enter" && isTextbox(el)) || ((args.action === "click" || args.action === "toggle") && isSend(el));
+          if (submits && /@\S/.test(composerText(el))) return block(client, "mention_unverified", { out: { next: "Send mentions with b4qa_chat_send, which names each agent by pubkey." } });
+          check = { kind: "chat", channelId, channelKind: channelKind(channelId), trigger: submits, grant: submits ? chatGrant(channelId, "viewer") : grant };
+        } else check = { kind: "ui", target: { pluginId, label }, grant };
+        const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity }, options());
+        if (!allowed.ok) return refuse(allowed);
+        const since = consoleLog.lastSeq;
+        const before = unattributed(sessionId);
+        dispatch(el, args.action, args.value);
+        mark("act", "ran");
+        const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
+        await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
+        if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
+        const secret = (el.getAttribute?.("type") ?? "").toLowerCase() === "password";
+        return json({
+          ok: true, fired: true, action: args.action, ref: args.ref,
+          after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
+            checked: el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) },
+          newErrors: consoleLog.read({ sinceSeq: since, owned: ownedBy(sessionId) }),
+          newUnattributed: unattributed(sessionId) - before,
+          budgets: policy.budgets(),
+        });
+      },
+    },
+    {
+      name: "b4qa_chat_send",
+      description: "Black 4 Plugin QA: post one message as you in your run's QA channel. Mention test agents by pubkey in mentions, never with @ in the text. Each agent mentioned costs one chat send; the whole message is refused if any limit would be passed.",
+      inputSchema: { type: "object", required: ["sessionId", "text"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, text: { type: "string", maxLength: 2000 }, mentions: { type: "array", items: { type: "string" }, maxItems: 10 },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return block(client, held.denied);
+        const active = policy.session();
+        if (active.mode === "ui") return block(client, "mode_forbids_chat");
+        const text = String(args.text ?? "").trim();
+        if (!text) return block(client, "text_required");
+        if (/@\S/.test(text)) return block(client, "mention_in_text");
+        const mentions = [...new Set((Array.isArray(args.mentions) ? args.mentions : []).map((key) => String(key).trim().toLowerCase()))];
+        if (mentions.some((key) => !QA_HEX.test(key))) return block(client, "mention_unknown");
+        const sender = String(client?.pubkey ?? client?.key ?? "").toLowerCase();
+        const channelId = active.channelId;
+        const allowed = policy.checkAction(client, {
+          sessionId, tool: "chat_send", kind: "chat", channelId, channelKind: channelKind(channelId), trigger: true,
+          mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
+        }, options());
+        if (!allowed.ok) return refuse(allowed);
+        let event;
+        try {
+          event = await client.publish({ kind: 9, content: text, tags: [["h", channelId], ...mentions.map((pubkey) => ["p", pubkey])] });
+        } catch (error) { policy.recordError("chat_send", error, client); return json({ ok: false, denied: "send_failed" }); }
+        mark("chat", "ran");
+        return json({ ok: true, eventId: event?.id ?? null, sentAt: event?.created_at ?? null, budgets: policy.budgets() });
+      },
+    },
+    {
+      name: "b4qa_chat_read",
+      description: "Black 4 Plugin QA: replies in your run's QA channel from the allowed test agents only, newest last. Use sinceSeconds (Unix time) to read only what came after your send.",
+      inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, sinceSeconds: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 50 },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return refuse(held);
+        const active = policy.session();
+        if (active.mode === "ui") return refuse({ denied: "mode_forbids_chat" });
+        if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
+        const authors = policy.settings().allowedTargetAgentPubkeys;
+        if (!authors.length) return json({ ok: true, replies: [] });
+        let events = [];
+        try {
+          events = await client.query([{ kinds: [9], "#h": [active.channelId], authors, since: args.sinceSeconds ?? Math.floor(active.startedAt / 1000), limit: Math.min(50, args.limit ?? 20) }]);
+        } catch (error) { policy.recordError("chat_read", error, client); return refuse({ denied: "read_failed" }); }
+        if (!policy.isLive(sessionId)) return refuse({ denied: "session_ended" });
+        // Only the allowed agents' own words leave, whatever the relay sent back.
+        const replies = (Array.isArray(events) ? events : events?.events ?? [])
+          .filter((event) => authors.includes(String(event.pubkey).toLowerCase()) && (event.tags ?? []).some((tag) => tag[0] === "h" && tag[1] === active.channelId))
+          .sort((a, b) => a.created_at - b.created_at)
+          .map((event) => ({ id: event.id, author: event.pubkey, at: event.created_at, text: qaScrub(event.content).slice(0, 2000) }));
+        mark("chat", "ran");
+        return json({ ok: true, replies });
+      },
+    },
+  ];
+}
+
+// Black 4 Plugin QA dashboard page and the sidebar card that keeps Stop &
+// Restore one click away while a run is going. Drawn only with the kit.
+
+export const QA_PAGE = "plugin-qa";
+const QA_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "denied", label: "Denied" },
+  { value: "blocked", label: "Blocked" },
+  { value: "errors", label: "Errors" },
+  { value: "observed", label: "Observed" },
+];
+const short = (key) => (typeof key === "string" && key ? `${key.slice(0, 8)}…` : "—");
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+
+/** The audit entries a filter shows. "Observed" is the real permission outcomes a test recorded, would_deny kept apart from refused. */
+export function qaFilterAudit(entries, filter) {
+  const pick = {
+    all: () => true,
+    denied: (entry) => entry.outcome === "denied",
+    blocked: (entry) => entry.outcome === "blocked",
+    errors: (entry) => entry.outcome === "error",
+    observed: (entry) => ["allowed", "refused", "would_deny"].includes(entry.outcome) && entry.tool === "observe",
+  }[filter] ?? (() => true);
+  return entries.filter(pick).slice().reverse();
+}
+
+/** One line describing who and what an audit entry involved. */
+export function qaAuditLine(entry) {
+  const parts = [
+    entry.targetPluginId ? `target ${entry.targetPluginId}` : null,
+    entry.channelId ? `channel ${entry.channelId}` : null,
+    `driver ${short(entry.driverPubkey)}`,
+    entry.viewer ? `viewer ${short(entry.viewer)}` : null,
+    entry.executionPubkey ? `executed by ${short(entry.executionPubkey)}` : null,
+    entry.targetAgentPubkeys?.length ? `agents ${entry.targetAgentPubkeys.map(short).join(", ")}` : null,
+    entry.claimedAcceptedBy ? `accepted by ${short(entry.claimedAcceptedBy)} (claimed${entry.verifiedAcceptedBy ? ", verified" : ", unverified"})` : null,
+  ];
+  return parts.filter(Boolean).join(" · ");
+}
+
+export function qaDashboardPage(React, ui, policy, { coverage = () => null } = {}) {
+  const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Button, Badge, Tabs, EmptyState, Note } = ui;
+  const h = React.createElement;
+  return function PluginQaPage() {
+    React.useSyncExternalStore(policy.subscribe, () => policy.version);
+    const [filter, setFilter] = React.useState("all");
+    const session = policy.session();
+    const budgets = policy.budgets();
+    const elevation = policy.elevation();
+    const last = coverage();
+    const entries = qaFilterAudit(policy.audit(), filter).slice(0, 100);
+    const stop = session ? h(Button, { variant: "destructive", size: "sm", onClick: () => policy.stop("stopped") }, "Stop & Restore") : null;
+    return h(Page, { label: "Plugin QA", header: h(PanelHeader, { title: "Plugin QA", glyph: "radar", actions: stop }) },
+      h(PanelBody, null,
+        h(Stack, { gap: "section" },
+          h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Run" }),
+            session
+              ? h(Group, null,
+                  h(Row, { title: "Testing", description: session.targetPluginIds === "*" ? "Every plugin and Buzz screen except QA" : [].concat(session.targetPluginIds ?? session.targetPluginId).join(", "),
+                    trailing: h(Badge, { tone: session.elevated ? "neutral" : "success" }, session.elevated ? "Staff Elevated" : "Standard") }),
+                  h(Row, { title: "Mode", description: session.channelId ? `${session.mode} in ${session.channelId}` : session.mode }),
+                  h(Row, { title: "Left", description: `${budgets.actionsRemaining} actions, ${budgets.chatTriggersRemaining} chat sends, ${budgets.dailyChatTriggersRemaining} sends today` }),
+                  h(Row, { title: "Ends", description: clock(session.expiresAt) }),
+                  h(Row, { title: "Stop", description: "Ends the run now and puts Buzz back where you were.", trailing: stop }))
+              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Staff Elevated Mode is on until ${clock(elevation.until)}.` : "An allowed agent starts a run with b4qa_session_start." })),
+          last ? h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Last run" }),
+            h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),
+              trailing: h(Badge, { tone: value === "ran" ? "success" : "neutral" }, value.replace(/_/g, " ")) })))) : null,
+          h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Audit log", subtitle: "Newest first. Would-deny is a report-only check; refused was enforced." }),
+            h(Tabs, { label: "Audit filter", value: filter, items: QA_FILTERS, onChange: setFilter }),
+            entries.length
+              ? h(Group, null, ...entries.map((entry) => h(Row, { key: entry.seq, title: `${clock(entry.at)} · ${entry.tool} · ${entry.outcome.replace(/_/g, " ")}${entry.reason ? ` · ${entry.reason}` : ""}`,
+                  description: qaAuditLine(entry) })))
+              : Note("Nothing here yet.")))));
+  };
+}
+
+/** The sidebar card: shows a run while it goes, with Stop & Restore, and opens the dashboard. */
+export function qaSidebarCard(ui, policy, pluginId) {
+  // Buzz reads rows through useSyncExternalStore: the same list until something changes.
+  let cached = { version: -1, rows: [] };
+  const rows = () => {
+    if (cached.version === policy.version) return cached.rows;
+    cached = { version: policy.version, rows: build() };
+    return cached.rows;
+  };
+  const build = () => {
+    const session = policy.session();
+    if (!session) return [{ id: "idle", label: "No run", status: policy.elevation() ? "Elevated" : undefined }];
+    return [{ id: "run", label: session.targetPluginIds === "*" ? "Testing all surfaces" : `Testing ${session.targetPluginId}`, status: "Running" }];
+  };
+  return {
+    version: 1,
+    id: "plugin-qa",
+    title: "Plugin QA",
+    icon: ui.glyphImage("radar"),
+    rows: { snapshot: () => rows(), subscribe: (listener) => policy.subscribe(listener) },
+    select: () => ({ version: 1, kind: "page", pluginId, pageId: QA_PAGE }),
+    actions: [{ id: "stop", label: "Stop & Restore", icon: ui.Glyph({ name: "x" }), onSelect: () => { policy.stop("stopped"); } }],
   };
 }
 

@@ -183,18 +183,19 @@ export function createQaTools(policy, host) {
   } = host;
   const consoleLog = host.consoleLog ?? createQaConsole({ win: host.win ?? globalThis.window, con: host.con ?? globalThis.console });
   // Refs from the last snapshot. Any session change or elevation loss drops them.
-  let refs = { sessionId: null, elements: [] };
+  let refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null };
   // What each part of a run actually did, reported apart so nobody mistakes
   // a run whose screens couldn't be read for a full pass.
   let coverage = null;
-  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run" }; };
+  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run" }; };
   const mark = (part, value) => {
     if (!coverage) return;
     const rank = { not_run: 0, scope_unavailable: 1, refused: 1, failed: 2, ran: 3 };
     if ((rank[value] ?? 0) >= (rank[coverage[part]] ?? 0)) coverage[part] = value;
   };
-  const dropRefs = () => { refs = { sessionId: null, elements: [] }; };
-  const offEnd = policy.onSessionEnd(() => { dropRefs(); consoleLog.stop(); });
+  const dropRefs = () => { refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null }; };
+  let lastCoverage = null;
+  const offEnd = policy.onSessionEnd(() => { if (coverage) lastCoverage = { ...coverage }; dropRefs(); consoleLog.stop(); });
 
   const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
@@ -373,7 +374,7 @@ export function createQaTools(policy, host) {
         const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
         if (!result.ok) return refuse(result);
         const { priorRoute: _route, ...summary } = result.summary;
-        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run" };
+        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run" };
         coverage = null;
         return json({ ok: true, summary: { ...summary, consoleErrors: errors, coverage: ran } });
       },
@@ -500,7 +501,7 @@ export function createQaTools(policy, host) {
           dropRefs();
           return refuse({ denied: "session_ended" });
         }
-        refs = { sessionId: args.sessionId, elements: shot.elements };
+        refs = { sessionId: args.sessionId, elements: shot.elements, scope: args.scope ?? "auto", viewer: viewer(), channelId: place.route.channelId ?? null };
         mark("snapshot", "ran");
         // Only an alert inside a host-marked target container is the target's.
         if (place.owner) for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert, place.owner);
@@ -526,6 +527,10 @@ export function createQaTools(policy, host) {
       },
     },
   ];
+  tools.push(...qaActTools({
+    policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
+    refs: () => refs, dropRefs, current, scopeOfRoute,
+  }));
 
   function viewerScope() {
     try {
@@ -542,6 +547,8 @@ export function createQaTools(policy, host) {
       const index = /^e(\d+)$/.exec(String(ref ?? ""))?.[1];
       return index ? refs.elements[Number(index) - 1] ?? null : null;
     },
+    /** What the last finished run covered, for the dashboard. */
+    lastCoverage: () => lastCoverage,
     dispose() { offEnd(); dropRefs(); consoleLog.stop(); },
   };
 }

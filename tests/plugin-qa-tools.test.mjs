@@ -137,7 +137,7 @@ function setup({ settings = open, route = { kind: "page", pluginId: "example.plu
 
 test("every tool is a valid Buzz agent tool with the b4qa_ prefix", () => {
   const { qa } = setup();
-  assert.deepEqual(qa.tools.map((tool) => tool.name), ["b4qa_policy", "b4qa_session_start", "b4qa_session_end", "b4qa_audit_plugin", "b4qa_open", "b4qa_snapshot", "b4qa_console"]);
+  assert.deepEqual(qa.tools.map((tool) => tool.name), ["b4qa_policy", "b4qa_session_start", "b4qa_session_end", "b4qa_audit_plugin", "b4qa_open", "b4qa_snapshot", "b4qa_console", "b4qa_act", "b4qa_chat_send", "b4qa_chat_read"]);
   for (const tool of qa.tools) assert.deepEqual(qaToolProblems(tool), [], tool.name);
 });
 
@@ -474,5 +474,5 @@ test("a run's summary reports audit, navigation, snapshot and console coverage s
   await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin" });
   await call("b4qa_snapshot", { sessionId });
   const ended = await call("b4qa_session_end", { sessionId });
-  assert.deepEqual(ended.summary.coverage, { audit: "ran", navigation: "ran", snapshot: "scope_unavailable", console: "not_run" });
+  assert.deepEqual(ended.summary.coverage, { audit: "ran", navigation: "ran", snapshot: "scope_unavailable", console: "not_run", act: "not_run", chat: "not_run" });
 });

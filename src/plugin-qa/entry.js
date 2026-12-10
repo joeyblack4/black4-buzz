@@ -44,9 +44,16 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
         if (!allowed()) return;
         scope = ctx.plugin({
           name: "black4-plugin-qa",
-          inject: ["settingsCards"],
+          inject: ["settingsCards", "agents", "pages", "panels", "relay"],
           apply(child) {
             child.settingsCards.register({ id: QA_SETTINGS_CARD, title: "Black 4 Plugin QA", component: Settings });
+            const lookup = (name) => { try { return ctx.reflect.get(name); } catch { return undefined; } };
+            const qa = createQaTools(policy, {
+              navigation: ctx.navigation, relay: child.relay, pages: child.pages, panels: child.panels, agents: child.agents,
+              sidebarSections: lookup("sidebarSections"), pluginStatus: lookup("pluginStatus"),
+            });
+            for (const tool of qa.tools) child.agents.addTool(tool);
+            child.effect(() => () => qa.dispose());
           },
         });
       }).catch((error) => console.warn("[Black 4 Plugin QA] Could not start", error));

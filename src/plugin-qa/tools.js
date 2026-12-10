@@ -1,0 +1,405 @@
+// Black 4 Plugin QA agent tools (b4qa_*). Every call goes through the policy
+// first. Who is calling, which channel is in view and what kind it is all
+// come from Buzz at the moment of the call, never from the tool's arguments.
+
+export const QA_TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+const QA_CONSOLE_SIZE = 200;
+const QA_SECRET_FIELD = /pass(word)?|secret|token|private|nsec|api[-_ ]?key|credential|seed|mnemonic/i;
+const QA_SECRET_TEXT = /\b(nsec1[02-9ac-hj-np-z]{20,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abpr]-[A-Za-z0-9-]{10,})\b/g;
+
+/** Text with anything that looks like a secret replaced. */
+export function qaScrub(text) {
+  return String(text ?? "").replace(QA_SECRET_TEXT, "[REDACTED]");
+}
+
+/** Problems with one agent tool definition, as Buzz would see them. */
+export function qaToolProblems(tool) {
+  const problems = [];
+  if (!QA_TOOL_NAME.test(String(tool?.name ?? ""))) problems.push("name must match /^[a-z][a-z0-9_]{0,63}$/");
+  if (typeof tool?.description !== "string" || !tool.description.trim()) problems.push("description is empty");
+  if (tool?.inputSchema?.type !== "object") problems.push('inputSchema.type must be "object"');
+  try { JSON.stringify(tool?.inputSchema); } catch { problems.push("inputSchema is not serializable"); }
+  if (typeof tool?.call !== "function") problems.push("call is not a function");
+  return problems;
+}
+
+/**
+ * Collects page errors and console errors and warnings while a session runs.
+ * It wraps console and listens on window only between start() and stop().
+ */
+export function createQaConsole({ win = globalThis.window, con = globalThis.console, now = () => Date.now() } = {}) {
+  let entries = [];
+  let seq = 0;
+  let undo = null;
+  const push = (level, source, message, stack) => {
+    seq += 1;
+    entries = [...entries, { seq, at: now(), level, source, message: qaScrub(message).slice(0, 500), stack: stack ? qaScrub(stack).slice(0, 800) : null }]
+      .slice(-QA_CONSOLE_SIZE);
+  };
+  const text = (args) => args.map((value) => (value instanceof Error ? value.message : typeof value === "string" ? value : (() => { try { return JSON.stringify(value); } catch { return String(value); } })())).join(" ");
+  return {
+    start() {
+      if (undo) return;
+      entries = [];
+      const original = { error: con?.error, warn: con?.warn };
+      const wrap = (level) => function (...args) {
+        try { push(level, "console", text(args), args.find((value) => value instanceof Error)?.stack); } catch { /* Never break logging. */ }
+        return original[level]?.apply(this, args);
+      };
+      if (con) { con.error = wrap("error"); con.warn = wrap("warn"); }
+      const onError = (event) => push("error", event?.error?.name === "ErrorBoundary" ? "boundary" : "window.error", event?.message ?? String(event?.error ?? "error"), event?.error?.stack);
+      const onRejection = (event) => push("error", "unhandledrejection", event?.reason?.message ?? String(event?.reason ?? "rejection"), event?.reason?.stack);
+      win?.addEventListener?.("error", onError);
+      win?.addEventListener?.("unhandledrejection", onRejection);
+      undo = () => {
+        if (con) { if (con.error !== original.error) con.error = original.error; if (con.warn !== original.warn) con.warn = original.warn; }
+        win?.removeEventListener?.("error", onError);
+        win?.removeEventListener?.("unhandledrejection", onRejection);
+      };
+    },
+    stop() { undo?.(); undo = null; },
+    clear() { entries = []; },
+    /** A boundary or alert seen on screen counts as an error too. */
+    note(level, source, message) { push(level, source, message); },
+    read({ sinceSeq = 0, level = "all" } = {}) {
+      return entries.filter((entry) => entry.seq > sinceSeq && (level === "all" || entry.level === level || (level === "warn" && entry.level === "error")));
+    },
+    get lastSeq() { return seq; },
+  };
+}
+
+const INTERACTIVE = "a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=switch],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[tabindex]:not([tabindex='-1']),[contenteditable=true]";
+const LANDMARK = "h1,h2,h3,h4,[role=heading],[role=alert],[role=status],label,p,li";
+
+/** An element's accessible name, as a person using a screen reader would hear it. */
+function nameOf(el, doc) {
+  const label = el.getAttribute?.("aria-label");
+  if (label) return label.trim();
+  const by = el.getAttribute?.("aria-labelledby");
+  if (by) {
+    const text = by.split(/\s+/).map((id) => doc.getElementById?.(id)?.textContent ?? "").join(" ").trim();
+    if (text) return text;
+  }
+  if (el.id && doc.querySelector) {
+    try { const tied = doc.querySelector(`label[for="${CSS?.escape ? CSS.escape(el.id) : el.id}"]`); if (tied?.textContent?.trim()) return tied.textContent.trim(); } catch { /* Bad id. */ }
+  }
+  const title = el.getAttribute?.("title") ?? el.getAttribute?.("alt") ?? el.getAttribute?.("placeholder");
+  if (title) return title.trim();
+  return (el.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+const isSecretField = (el) => {
+  const type = (el.getAttribute?.("type") ?? "").toLowerCase();
+  if (type === "password") return true;
+  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder"].map((attr) => el.getAttribute?.(attr) ?? "").join(" ");
+  return QA_SECRET_FIELD.test(hints);
+};
+
+/**
+ * A compact view of `root`: interactive elements and headings, each with a
+ * ref (e1, e2...), plus the usability problems a person would hit.
+ */
+export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.document, maxNodes = 150 } = {}) {
+  const limit = Math.max(10, Math.min(400, Number(maxNodes) || 150));
+  const nodes = [];
+  const elements = [];
+  const diagnostics = { overflow: [], zeroArea: [], unnamed: [], alerts: [] };
+  if (!root) return { nodes, elements, diagnostics, truncated: false };
+  const seen = new Set();
+  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK}`)];
+  let truncated = false;
+  for (const el of pick) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    if (el.closest?.("[aria-hidden=true],[hidden]")) continue;
+    const interactive = el.matches?.(INTERACTIVE) ?? false;
+    const role = el.getAttribute?.("role") ?? el.tagName.toLowerCase();
+    const box = el.getBoundingClientRect?.() ?? { x: 0, y: 0, width: 0, height: 0 };
+    const name = qaScrub(nameOf(el, doc)).slice(0, 120);
+    if (role === "alert" || el.matches?.("[role=alert]")) diagnostics.alerts.push(name || "(alert)");
+    if (!interactive && !name) continue;
+    if (nodes.length >= limit) { truncated = true; break; }
+    const ref = `e${nodes.length + 1}`;
+    const node = { ref, role, name };
+    if (interactive) {
+      if (el.disabled || el.getAttribute?.("aria-disabled") === "true") node.disabled = true;
+      const checked = el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" && /checkbox|radio/.test(el.type ?? "") ? String(el.checked) : null);
+      if (checked !== null) node.checked = checked === "true";
+      if ("value" in el && typeof el.value === "string" && el.tagName !== "BUTTON") node.value = isSecretField(el) ? "[REDACTED]" : qaScrub(el.value).slice(0, 120);
+      if (box.width <= 0 || box.height <= 0) diagnostics.zeroArea.push(ref);
+      if (!name) diagnostics.unnamed.push(ref);
+    }
+    node.box = [Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)];
+    nodes.push(node);
+    elements.push(el);
+  }
+  for (const el of [root, ...root.querySelectorAll("*")].slice(0, 2000)) {
+    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+      const style = doc.defaultView?.getComputedStyle?.(el);
+      if (!style || style.overflowX === "hidden" || style.overflowX === "visible" || el === root) {
+        diagnostics.overflow.push({ ref: nodes[elements.indexOf(el)]?.ref ?? null, tag: el.tagName.toLowerCase(), by: el.scrollWidth - el.clientWidth });
+        if (diagnostics.overflow.length >= 20) break;
+      }
+    }
+  }
+  return { nodes, elements, diagnostics, truncated };
+}
+
+const wait = (ms, signal, setTimer, clearTimer) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  const handle = setTimer(resolve, ms);
+  signal?.addEventListener?.("abort", () => { clearTimer(handle); resolve(); }, { once: true });
+});
+
+/**
+ * The b4qa_* tools for one policy. `host` holds Buzz's services as this
+ * plugin sees them, so tests can pass fakes.
+ */
+export function createQaTools(policy, host) {
+  const {
+    navigation, relay, pages, panels, sidebarSections, agents, pluginStatus,
+    doc = globalThis.document, setTimer = (run, ms) => globalThis.setTimeout(run, ms), clearTimer = (h) => globalThis.clearTimeout(h),
+  } = host;
+  const consoleLog = host.consoleLog ?? createQaConsole({ win: host.win ?? globalThis.window, con: host.con ?? globalThis.console });
+  // Refs from the last snapshot. Any session change or elevation loss drops them.
+  let refs = { sessionId: null, elements: [] };
+  const dropRefs = () => { refs = { sessionId: null, elements: [] }; };
+  const offEnd = policy.onSessionEnd(() => { dropRefs(); consoleLog.stop(); });
+
+  const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
+  const options = (extra = {}) => ({ viewer: viewer(), ...extra });
+  const current = () => { try { return navigation?.snapshot?.()?.entry?.target ?? null; } catch { return null; } };
+  /** The channel's kind, from Buzz's own channel list: "channel" for a stream or forum, "dm" for any DM. */
+  const channelKind = (channelId) => {
+    try {
+      const list = relay?.snapshot?.()?.session?.channels?.list?.();
+      const found = (list?.channels ?? list ?? []).find?.((channel) => channel.id === channelId || channel.channelId === channelId);
+      if (!found) return "unknown";
+      if (found.channelType === "dm" || found.channelType === "solo") return "dm";
+      if (found.channelType === "stream" || found.channelType === "forum") return "channel";
+      return "unknown";
+    } catch { return "unknown"; }
+  };
+  const scopeOfRoute = (target) => {
+    if (!target) return { pluginId: null };
+    if (target.kind === "page" || target.kind === "plugin") return { pluginId: target.pluginId ?? null };
+    if (target.kind === "settings") return { pluginId: target.pluginId ?? (typeof target.section === "string" && target.section.includes("/") ? target.section.split("/")[0] : `buzz.settings`), section: target.section };
+    if (target.kind === "conversation") return { channelId: target.channelId };
+    return { pluginId: null };
+  };
+  const json = (value) => JSON.stringify(value);
+  const refuse = (result) => json({ ok: false, ...(result.blocked ? { blocked: result.blocked } : { denied: result.denied }) });
+
+  const listOf = (service) => { try { return service?.snapshot?.() ?? []; } catch { return []; } };
+  const registered = (pluginId) => ({
+    pages: listOf(pages).filter((entry) => entry.pluginId === pluginId).map((entry) => ({ id: entry.id, title: entry.title ?? null, placement: entry.placement ?? null })),
+    panels: listOf(panels).filter((entry) => entry.pluginId === pluginId).map((entry) => ({ id: entry.id, title: entry.title ?? null })),
+    sidebarSections: listOf(sidebarSections).filter((entry) => entry.pluginId === pluginId).map((entry) => ({ id: entry.id, title: entry.title ?? null })),
+    agentTools: (() => { try { return agents?.tools?.() ?? []; } catch { return []; } })().filter((tool) => tool.pluginId === pluginId)
+      .map((tool) => ({ name: tool.name, problems: qaToolProblems(tool) })),
+  });
+
+  /** Where a snapshot may look: the workspace showing an in-scope plugin, or the session's own channel. */
+  const snapshotRoot = (sessionId, scope) => {
+    const route = scopeOfRoute(current());
+    const active = policy.session();
+    if (!active || active.sessionId !== sessionId) return { denied: "no_session" };
+    const wantChannel = scope === "channel" || (scope === "auto" && route.channelId);
+    if (wantChannel) {
+      if (active.mode === "ui") return { denied: "mode_forbids_chat" };
+      if (!route.channelId || route.channelId !== active.channelId) return { denied: "channel_outside_session" };
+      if (channelKind(route.channelId) !== "channel") return { denied: "dm_blocked" };
+    } else {
+      if (active.mode === "chat") return { denied: "mode_forbids_ui" };
+      if (!policy.inScope(sessionId, route.pluginId)) return { denied: "surface_outside_session" };
+      if (qaIsHardDenied({ pluginId: route.pluginId, section: route.section })) return { denied: "hard_denied" };
+    }
+    const root = doc?.querySelector?.("[data-main-workspace]") ?? doc?.querySelector?.("main");
+    return root ? { root, route } : { denied: "nothing_mounted" };
+  };
+
+  const tools = [
+    {
+      name: "b4qa_policy",
+      description: "Black 4 Plugin QA: what QA allows right now. Shows whether QA is on, whether you may drive it, the mode (standard or elevated, with expiry), allowed channels and test agents, limits, budgets left and the running session. Read only.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      async call(client) { return json(policy.describe(client, options())); },
+    },
+    {
+      name: "b4qa_session_start",
+      description: "Black 4 Plugin QA: start a test run. Standard mode tests one installed plugin (targetPluginId). Staff Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {
+        targetPluginId: { type: "string" }, targetPluginIds: { anyOf: [{ type: "array", items: { type: "string" } }, { const: "*" }] },
+        mode: { enum: ["ui", "chat", "full"] }, channelId: { type: "string" }, label: { type: "string" },
+        acceptedBy: { type: "string", description: "Pubkey of the test identity that accepted the assignment being tested, if any." },
+      } },
+      async call(client, _context, args = {}) {
+        const result = policy.startSession(client, {
+          targetPluginId: args.targetPluginId, targetPluginIds: args.targetPluginIds, mode: args.mode ?? "ui",
+          channelId: args.channelId, channelKind: args.channelId ? channelKind(args.channelId) : undefined,
+          label: args.label, acceptedBy: args.acceptedBy, priorRoute: current(),
+        }, options());
+        if (!result.ok) return refuse(result);
+        dropRefs();
+        consoleLog.start();
+        return json(result);
+      },
+    },
+    {
+      name: "b4qa_session_end",
+      description: "Black 4 Plugin QA: end your test run and get its summary. Buzz goes back to where the person was unless restoreRoute is false.",
+      inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: { sessionId: { type: "string" }, restoreRoute: { type: "boolean" } } },
+      async call(client, _context, args = {}) {
+        const errors = consoleLog.read({ level: "error" }).length;
+        const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
+        if (!result.ok) return refuse(result);
+        const { priorRoute: _route, ...summary } = result.summary;
+        return json({ ok: true, summary: { ...summary, consoleErrors: errors } });
+      },
+    },
+    {
+      name: "b4qa_audit_plugin",
+      description: "Black 4 Plugin QA: check any installed plugin. Reports whether it is installed, enabled and active, its revision, the pages, panels, sidebar sections and agent tools it registered, and problems in its tool names and schemas. Read only. To measure a reload, call Buzz's plugin_reload yourself, then audit again.",
+      inputSchema: { type: "object", required: ["pluginId"], additionalProperties: false, properties: { sessionId: { type: "string" }, pluginId: { type: "string" }, reload: { type: "boolean" } } },
+      async call(client, _context, args = {}) {
+        const pluginId = typeof args.pluginId === "string" ? args.pluginId.trim() : "";
+        const allowed = policy.authorize(client, options());
+        if (!allowed.ok) { policy.recordError("audit_plugin", allowed.denied, client); return refuse(allowed); }
+        if (!pluginId) return refuse({ denied: "plugin_required" });
+        if (args.reload === true && pluginId === QA_SELF_ID) { policy.recordError("audit_plugin", "self_reload", client); return refuse({ denied: "self_reload" }); }
+        if (args.sessionId) {
+          const held = policy.holds(client, args.sessionId);
+          if (!held.ok) return refuse(held);
+          if (!policy.inScope(args.sessionId, pluginId)) return refuse({ denied: "surface_outside_session" });
+        }
+        let installed = null;
+        try { installed = (await client?.plugins?.list?.())?.plugins?.find?.((plugin) => plugin.id === pluginId) ?? null; } catch { installed = null; }
+        const revision = installed?.revision ?? null;
+        let active = null;
+        try { active = revision && pluginStatus?.isActive ? pluginStatus.isActive(pluginId, revision) : (pluginStatus?.on?.(pluginId) ?? null); } catch { active = null; }
+        const parts = registered(pluginId);
+        const toolProblems = parts.agentTools.filter((tool) => tool.problems.length);
+        const prefixed = parts.agentTools.filter((tool) => !tool.name.startsWith(pluginId.split(".").pop().replace(/[^a-z0-9]/g, "")));
+        return json({
+          ok: true, pluginId, installed: !!installed, enabled: installed?.enabled ?? null, bundled: installed?.bundled ?? null, revision, active,
+          registered: parts,
+          checks: {
+            registersSomething: parts.pages.length + parts.panels.length + parts.sidebarSections.length + parts.agentTools.length > 0,
+            toolProblems, toolsWithoutPluginPrefix: prefixed.map((tool) => tool.name),
+          },
+          reload: args.reload === true ? { status: "not_available_to_plugins", next: `Call plugin_reload with id ${pluginId}, then call b4qa_audit_plugin and b4qa_console again.` } : undefined,
+          recentErrors: args.sessionId && policy.isLive(args.sessionId) ? consoleLog.read({ level: "error" }).slice(-10) : undefined,
+        });
+      },
+    },
+    {
+      name: "b4qa_open",
+      description: "Black 4 Plugin QA: open a surface inside your test run and wait for it to settle. kind plugin_page (pluginId, pageId), settings_card (pluginId, cardId), panel (panel, channelId) or channel (channelId, an allowed QA channel).",
+      inputSchema: { type: "object", required: ["sessionId", "kind"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, kind: { enum: ["plugin_page", "panel", "settings_card", "channel"] },
+        pluginId: { type: "string" }, pageId: { type: "string" }, cardId: { type: "string" }, panel: { type: "string" }, channelId: { type: "string" },
+        waitMs: { type: "integer", minimum: 0, maximum: 5000 },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        let check;
+        let target;
+        let panelOpen = null;
+        if (args.kind === "channel") {
+          const scope = viewerScope();
+          check = { kind: "chat", channelId: args.channelId, channelKind: channelKind(args.channelId) };
+          target = { version: 1, kind: "conversation", scope, channelId: args.channelId };
+        } else if (args.kind === "plugin_page") {
+          check = { kind: "ui", target: { pluginId: args.pluginId, pageId: args.pageId } };
+          target = { version: 1, kind: "page", pluginId: args.pluginId, pageId: args.pageId };
+        } else if (args.kind === "settings_card") {
+          const section = `${args.pluginId}/${args.cardId}`;
+          check = { kind: "ui", target: { pluginId: args.pluginId, section } };
+          target = { version: 1, kind: "settings", section };
+        } else if (args.kind === "panel") {
+          check = { kind: "ui", target: { pluginId: args.pluginId, panel: args.panel } };
+          panelOpen = { target: args.panel, channelId: args.channelId };
+        } else return refuse({ denied: "bad_kind" });
+        if (check.target && qaIsHardDenied(check.target)) { policy.recordError("open", "hard_denied", client); return refuse({ denied: "hard_denied" }); }
+        if (check.kind === "ui" && !policy.inScope(sessionId, args.pluginId)) {
+          policy.recordError("open", "surface_outside_session", client);
+          return refuse({ denied: policy.isLive(sessionId) ? "surface_outside_session" : "no_session" });
+        }
+        const allowed = policy.checkAction(client, { sessionId, tool: "open", ...check }, options());
+        if (!allowed.ok) return refuse(allowed);
+        dropRefs();
+        const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
+        let opened;
+        try {
+          opened = panelOpen ? { status: panels?.requestOpen?.(panelOpen) ? "opened" : "failed", reason: "unavailable" } : await navigation.open(target);
+        } catch (error) { policy.recordError("open", error, client); return refuse({ denied: "open_failed" }); }
+        await wait(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal, setTimer, clearTimer);
+        // Elevation or the session may have ended while Buzz navigated: return nothing from a surface no longer in reach.
+        if (!policy.isLive(sessionId)) { dropRefs(); return refuse({ denied: "session_ended" }); }
+        if (check.kind === "ui" && !policy.inScope(sessionId, args.pluginId)) { dropRefs(); return refuse({ denied: "surface_outside_session" }); }
+        const status = navigation?.snapshot?.()?.status ?? null;
+        if (opened?.status === "failed") consoleLog.note("error", "open", `Could not open: ${opened.reason ?? "unknown"}`);
+        return json({ ok: opened?.status !== "failed", status: opened?.status ?? null, reason: opened?.reason ?? null, navigation: status, budgets: policy.budgets() });
+      },
+    },
+    {
+      name: "b4qa_snapshot",
+      description: "Black 4 Plugin QA: what is on screen in your test run. Returns interactive elements and headings with refs (e1, e2...), secret values redacted, the theme, and usability problems (overflow, zero-size targets, unnamed controls, visible errors). Refs last until the next open or snapshot.",
+      inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxNodes: { type: "integer", minimum: 10, maximum: 400 },
+      } },
+      async call(client, _context, args = {}) {
+        const allowed = policy.authorize(client, options());
+        if (!allowed.ok) return refuse(allowed);
+        const held = policy.holds(client, args.sessionId);
+        if (!held.ok) { dropRefs(); return refuse(held); }
+        const place = snapshotRoot(args.sessionId, args.scope ?? "auto");
+        if (place.denied) { dropRefs(); policy.recordError("snapshot", place.denied, client); return refuse(place); }
+        const shot = qaSnapshotDom(place.root, { doc, maxNodes: args.maxNodes });
+        // Check again after reading the screen: if the run or its reach ended, nothing leaves.
+        if (!policy.isLive(args.sessionId) || (place.route.pluginId && !policy.inScope(args.sessionId, place.route.pluginId) && !place.route.channelId)) {
+          dropRefs();
+          return refuse({ denied: "session_ended" });
+        }
+        refs = { sessionId: args.sessionId, elements: shot.elements };
+        for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert);
+        const theme = doc?.documentElement?.getAttribute?.("data-color-mode") ?? null;
+        return json({ ok: true, route: place.route, theme, nodes: shot.nodes, truncated: shot.truncated, diagnostics: shot.diagnostics });
+      },
+    },
+    {
+      name: "b4qa_console",
+      description: "Black 4 Plugin QA: errors and warnings collected during your test run: page errors, unhandled rejections, error boundaries and alerts seen on screen, and console.error or console.warn. Use sinceSeq to read only new entries.",
+      inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, sinceSeq: { type: "integer", minimum: 0 }, level: { enum: ["error", "warn", "all"] },
+      } },
+      async call(client, _context, args = {}) {
+        const allowed = policy.authorize(client, options());
+        if (!allowed.ok) return refuse(allowed);
+        const held = policy.holds(client, args.sessionId);
+        if (!held.ok) return refuse(held);
+        const entries = consoleLog.read({ sinceSeq: args.sinceSeq ?? 0, level: args.level ?? "all" });
+        if (!policy.isLive(args.sessionId)) return refuse({ denied: "session_ended" });
+        return json({ ok: true, entries, lastSeq: consoleLog.lastSeq });
+      },
+    },
+  ];
+
+  function viewerScope() {
+    try {
+      const snap = relay?.snapshot?.();
+      return snap?.scope ?? (snap?.viewer && snap?.origin ? { viewer: snap.viewer, communityOrigin: snap.origin } : undefined);
+    } catch { return undefined; }
+  }
+
+  return {
+    tools,
+    /** The element behind a ref, only for the live session that took the snapshot. M3's act uses this. */
+    element(client, sessionId, ref) {
+      if (!policy.holds(client, sessionId).ok || refs.sessionId !== sessionId) return null;
+      const index = /^e(\d+)$/.exec(String(ref ?? ""))?.[1];
+      return index ? refs.elements[Number(index) - 1] ?? null : null;
+    },
+    dispose() { offEnd(); dropRefs(); consoleLog.stop(); },
+  };
+}

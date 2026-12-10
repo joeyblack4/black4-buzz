@@ -118,7 +118,7 @@ test("a session needs a target plugin, a known mode, and an allowed channel for 
   assert.equal(policy.startSession(driver, { targetPluginId: "example.plugin", mode: "ui", channelId: QA_CHANNEL, channelKind: "channel" }).denied, "channel_needs_chat_mode");
   const started = chatSession(policy);
   assert.equal(started.ok, true);
-  assert.deepEqual(started.scope, { targetPluginId: "example.plugin", mode: "full", channelId: QA_CHANNEL });
+  assert.deepEqual(started.scope, { targetPluginId: "example.plugin", targetPluginIds: ["example.plugin"], elevated: false, mode: "full", channelId: QA_CHANNEL });
   assert.equal(chatSession(policy).denied, "session_active", "one session at a time");
 });
 
@@ -147,7 +147,8 @@ test("hard-denied screens and DMs are always blocked", () => {
     { section: "software_updates" }, { label: "Leave community" }, { label: "Remove community" }, { kind: "dm" }, { direct: true }]) {
     assert.equal(qaIsHardDenied(target), true, JSON.stringify(target));
   }
-  assert.equal(qaIsHardDenied({ section: "ai.black4.plugin-qa/plugin-qa" }), false);
+  assert.equal(qaIsHardDenied({ section: "example.plugin/settings" }), false);
+  assert.equal(qaIsHardDenied({ section: "ai.black4.plugin-qa/plugin-qa" }), true, "QA's own card is never reachable");
   assert.equal(qaIsHardDenied(undefined), false);
   const { policy } = harness({ settings: open });
   const { sessionId } = chatSession(policy);
@@ -318,7 +319,7 @@ test("the Settings card exists only while Core says staff, and losing staff stop
     reflect: { get: () => ({ snapshot: () => identity, subscribe(listener) { update = listener; return () => { update = undefined; }; } }) },
     on: () => () => {},
     plugin({ apply: activate }) {
-      activate({ settingsCards: { register(card) { cards.set(card.id, card); } } });
+      activate({ settingsCards: { register(card) { cards.set(card.id, card); } }, agents: { addTool() {} }, pages: {}, panels: {}, relay: {}, effect() {} });
       return { async dispose() { cards.clear(); } };
     },
   }, { policy });

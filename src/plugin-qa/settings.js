@@ -62,6 +62,7 @@ export function qaSettingsCard(React, ui, policy) {
     const set = (name) => (value) => { setSaved(false); setDraft((old) => ({ ...old, [name]: value })); };
     const budgets = policy.budgets();
     const session = policy.session();
+    const elevation = policy.elevation();
     const save = () => {
       if (failing.length) return;
       setDraft(qaDraft(policy.saveSettings(patch)));
@@ -72,6 +73,10 @@ export function qaSettingsCard(React, ui, policy) {
         h(SectionTitle, { title: "Plugin QA", subtitle: "Lets listed agents test plugins and chats inside the limits below. Black 4 staff only." }),
         h(Group, null,
           h(SwitchRow, { label: "Enable Plugin QA", description: "Off means every QA tool refuses.", checked: draft.enabled, onCheckedChange: set("enabled") }),
+          h(SwitchRow, { label: "Staff Elevated Mode",
+            description: elevation ? `On until ${new Date(elevation.until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. A run may test several plugins and Buzz screens.` : "Lets one run test several plugins and Buzz screens. Turns off after 30 minutes.",
+            checked: !!elevation, disabled: !settings.enabled,
+            onCheckedChange: (on) => { if (on) policy.elevate(); else policy.revokeElevation(); } }),
           h(SwitchRow, { label: "Allow human mentions", description: "Off means a QA chat may mention only test agents.", checked: draft.allowHumanMentions, onCheckedChange: set("allowHumanMentions") }))),
       h(Stack, { gap: 4 },
         h(SectionTitle, { title: "Who and where" }),

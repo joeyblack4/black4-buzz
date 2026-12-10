@@ -391,11 +391,17 @@
       "manifest": ["id", "name", "apiVersion", "description", "updates.defaultEnabled"],
       "uses": [
         "react", "effect", "on", "reflect.get", "plugin",
-        "navigation.open",
-        "settingsCards.register"
+        "navigation.open", "navigation.snapshot", "navigation.snapshot=>.entry", "navigation.snapshot=>.status",
+        "settingsCards.register",
+        "agents.addTool", "agents.addTool(0).call(0).pubkey", "agents.addTool(0).call(0).key", "agents.addTool(0).call(0).owner",
+        "agents.addTool(0).call(0).signal", "agents.addTool(0).call(0).plugins", "agents.tools",
+        "pages.snapshot", "panels.snapshot", "panels.requestOpen",
+        "relay.snapshot", "relay.snapshot=>.viewer", "relay.snapshot=>.scope",
+        "relay.snapshot=>.session.channels.list", "relay.snapshot=>.session.channels.list=>.channels"
       ],
       "provides": {
-        "settingsCards.register(0)": ["id", "title", "component"]
+        "settingsCards.register(0)": ["id", "title", "component"],
+        "agents.addTool(0)": ["name", "description", "inputSchema", "call"]
       },
       "accepts": {}
     },

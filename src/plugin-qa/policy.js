@@ -37,10 +37,17 @@ const HEX_KEY = /^[0-9a-f]{64}$/;
 const CHANNEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /** Buzz screens no QA run may open or touch, whatever the allowlists say. */
+/** This plugin's own id. No QA run may open, drive or reload it, so an agent can never change its own limits. */
+export const QA_SELF_ID = "ai.black4.plugin-qa";
+/** How long Staff Elevated Mode lasts before it turns itself off. */
+export const QA_ELEVATION_MS = 30 * 60_000;
+/** Outcomes a test can record about the real permission check it exercised. */
+export const QA_OBSERVATIONS = Object.freeze(["allowed", "refused", "would_deny"]);
+
 export const QA_HARD_DENIED = Object.freeze([
   "identity", "security", "private key", "privatekey", "keychain", "external apps",
   "software updates", "leave community", "remove community", "leave or remove", "copy private key",
-  "membership", "moderation",
+  "membership", "moderation", "black 4 plugin qa",
 ]);
 
 /** Splits pasted text into entries: commas, spaces or new lines. */
@@ -96,6 +103,7 @@ export function qaNormalizeSettings(raw) {
 export function qaIsHardDenied(target) {
   if (!target) return false;
   if (QA_DM_KINDS.includes(target.kind) || target.direct === true) return true;
+  if (target.pluginId === QA_SELF_ID || (typeof target.section === "string" && target.section.startsWith(`${QA_SELF_ID}/`))) return true;
   const names = [target.section, target.label, target.pageId, target.title]
     .filter((value) => typeof value === "string")
     .map((value) => value.toLowerCase().replace(/[-_]+/g, " ").trim());
@@ -129,6 +137,9 @@ export function createQaPolicy({
   // The per-minute window belongs to the computer, not the run: stopping and
   // starting a run does not reset it.
   let recentTriggers = [];
+  // Staff Elevated Mode: only a person turns it on, from Settings; it is never
+  // stored, so a restart turns it off, and it turns itself off after 30 minutes.
+  let elevation = null;
 
   const load = () => {
     try {
@@ -162,7 +173,7 @@ export function createQaPolicy({
       // Who acted, as far as this computer can tell: Black 4 agent bindings
       // only report today, so the log names the identities and never assumes.
       driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
-      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [] }]
+      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], acceptedBy: session?.acceptedBy ?? null }]
       .slice(-QA_AUDIT_SIZE);
     save();
     notify();
@@ -193,7 +204,8 @@ export function createQaPolicy({
     clearTimer(ended.timer);
     ended.controller.abort(reason);
     const summary = {
-      sessionId: ended.id, reason, targetPluginId: ended.targetPluginId, mode: ended.mode, channelId: ended.channelId,
+      sessionId: ended.id, reason, targetPluginId: ended.targetPluginId, targetPluginIds: ended.targets, elevated: ended.elevated,
+      mode: ended.mode, channelId: ended.channelId, acceptedBy: ended.acceptedBy ?? null,
       label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
       denied: ended.denied, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
     };
@@ -202,9 +214,27 @@ export function createQaPolicy({
     return summary;
   };
 
+  const elevated = () => {
+    if (elevation && now() >= elevation.until) {
+      clearTimer(elevation.timer);
+      elevation = null;
+      if (session?.elevated) finish("elevation_expired");
+      notify();
+    }
+    return elevation !== null;
+  };
+
   const live = () => {
     if (session && now() >= session.expiresAt) finish("timeout");
+    if (session?.elevated && !elevated()) finish("elevation_expired");
     return session;
+  };
+
+  /** Whether a plugin or Buzz surface is inside the session's reach. QA itself never is. */
+  const inScope = (active, pluginId) => {
+    if (typeof pluginId !== "string" || !pluginId || pluginId === QA_SELF_ID) return false;
+    if (active.targets === "*") return true;
+    return active.targets.includes(pluginId);
   };
 
   /** Who may call QA tools. `readOnly` (b4qa_policy) answers even while QA is off. */
@@ -258,22 +288,56 @@ export function createQaPolicy({
     budgets,
     session: () => {
       const active = live();
-      return active ? { sessionId: active.id, targetPluginId: active.targetPluginId, mode: active.mode, channelId: active.channelId,
+      return active ? { sessionId: active.id, targetPluginId: active.targetPluginId, targetPluginIds: active.targets, elevated: active.elevated,
+        mode: active.mode, channelId: active.channelId, acceptedBy: active.acceptedBy ?? null,
         label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal } : null;
     },
     staff: () => staff,
+    /** Staff Elevated Mode: `{ until }` while on, or null. */
+    elevation: () => (elevated() ? { until: elevation.until } : null),
+    /** Turns on Staff Elevated Mode for 30 minutes. Only the Settings card calls this; no agent tool can. */
+    elevate() {
+      if (!staff || !settings.enabled) return null;
+      if (elevation) clearTimer(elevation.timer);
+      const until = now() + QA_ELEVATION_MS;
+      elevation = { until, timer: setTimer(() => elevated(), QA_ELEVATION_MS) };
+      record("elevation", "allowed", "on", {});
+      return { until };
+    },
+    /** Turns Staff Elevated Mode off now and ends any elevated session. */
+    revokeElevation(reason = "elevation_revoked") {
+      if (!elevation) return;
+      clearTimer(elevation.timer);
+      elevation = null;
+      if (session?.elevated) finish(reason);
+      record("elevation", "allowed", "off", {});
+    },
+    /** Whether `pluginId` is inside the live session's reach, after expiry checks. */
+    inScope(sessionId, pluginId) {
+      const active = live();
+      return !!active && active.id === sessionId && inScope(active, pluginId);
+    },
+    /** Whether this caller is the driver of that live session (and still allowed to drive). */
+    holds(client, sessionId) {
+      const allowed = authorize(client);
+      if (!allowed.ok) return allowed;
+      return requireSession(sessionId, allowed.driver);
+    },
+    /** True while that exact session is still running. */
+    isLive(sessionId) { const active = live(); return !!active && active.id === sessionId; },
     /** Core's staff sign-in. Losing it ends any session at once. */
     setStaff(next) {
       const value = next === true;
       if (value === staff) return;
       staff = value;
-      if (!staff) finish("staff_signed_out");
+      if (!staff) { finish("staff_signed_out"); if (elevation) { clearTimer(elevation.timer); elevation = null; } }
       notify();
     },
     /** Saves edited settings, clamped to the ceilings. Turning QA off ends the session. */
     saveSettings(patch) {
       settings = qaNormalizeSettings({ ...settings, ...patch });
       save();
+      if (!settings.enabled && elevation) { clearTimer(elevation.timer); elevation = null; }
       if (session && (!settings.enabled || !settings.allowedDriverAgentPubkeys.includes(session.driver)
         || (session.channelId && !settings.allowedChannelIds.includes(session.channelId)))) finish("policy_changed");
       else if (session) {
@@ -298,15 +362,31 @@ export function createQaPolicy({
       return { enabled: settings.enabled, staff, caller: caller.ok ? "allowed" : caller.denied, needs,
         allowedChannelIds: settings.allowedChannelIds.slice(), allowedTargetAgentPubkeys: settings.allowedTargetAgentPubkeys.slice(),
         allowHumanMentions: settings.allowHumanMentions, limits: Object.fromEntries(Object.keys(QA_LIMITS).map((name) => [name, settings[name]])),
+        profile: elevated() ? "elevated" : "standard", elevation: elevation ? { until: elevation.until } : null,
         budgets: budgets(), session: this.session() };
     },
     /** Starts the one QA session. `priorRoute` is handed back to the restore hook when it ends. */
-    startSession(client, { targetPluginId, mode = "ui", channelId, channelKind, label, priorRoute } = {}, options = {}) {
+    startSession(client, { targetPluginId, targetPluginIds, mode = "ui", channelId, channelKind, label, priorRoute, acceptedBy } = {}, options = {}) {
       return gate("session_start", client, options, (driver) => {
         if (live()) return deny("session_active");
         if (!QA_MODES.includes(mode)) return deny("bad_mode");
-        const target = typeof targetPluginId === "string" ? targetPluginId.trim() : "";
-        if (!target) return deny("target_plugin_required");
+        // Standard: one plugin. Elevated: several, or "*" (every surface but QA itself), only while a person has elevated.
+        let targets;
+        if (targetPluginIds !== undefined) {
+          if (!elevated()) return deny("elevation_required");
+          if (targetPluginIds === "*") targets = "*";
+          else if (Array.isArray(targetPluginIds)) targets = [...new Set(targetPluginIds.filter((id) => typeof id === "string").map((id) => id.trim()).filter(Boolean))];
+          else return deny("target_plugin_required");
+          if (targets !== "*" && !targets.length) return deny("target_plugin_required");
+          if (targets !== "*" && targets.length > 20) return deny("too_many_targets");
+          if (targets !== "*" && targets.includes(QA_SELF_ID)) return deny("self_target");
+        } else {
+          const one = typeof targetPluginId === "string" ? targetPluginId.trim() : "";
+          if (!one) return deny("target_plugin_required");
+          if (one === QA_SELF_ID) return deny("self_target");
+          targets = [one];
+        }
+        const target = targets === "*" ? "*" : targets[0];
         if (mode !== "ui") {
           const place = qaChannelCheck(channelId, channelKind);
           if (!place.ok) return place;
@@ -314,14 +394,15 @@ export function createQaPolicy({
         const startedAt = now();
         const id = makeId();
         session = {
-          id, driver, viewer: options.viewer ?? null, targetPluginId: target, mode, channelId: mode === "ui" ? null : channelId,
+          id, driver, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
+          acceptedBy: typeof acceptedBy === "string" && acceptedBy ? acceptedBy.toLowerCase() : null, mode, channelId: mode === "ui" ? null : channelId,
           label: typeof label === "string" ? label.slice(0, 120) : null, priorRoute: priorRoute ?? null,
           startedAt, expiresAt: startedAt + settings.sessionTimeoutMinutes * 60_000,
           actions: 0, triggers: [], denied: 0, controller: new AbortController(), timer: null,
         };
         session.timer = setTimer(() => live(), settings.sessionTimeoutMinutes * 60_000);
         return { ok: true, sessionId: id, expiresAt: session.expiresAt, budgets: budgets(),
-          scope: { targetPluginId: target, mode, channelId: session.channelId } };
+          scope: { targetPluginId: target, targetPluginIds: targets, elevated: session.elevated, mode, channelId: session.channelId } };
       });
     },
     /** Ends the caller's own session and returns its summary. A driver may end its own session even after QA was switched off. */
@@ -401,6 +482,25 @@ export function createQaPolicy({
       });
     },
     /** Records a QA tool error in the audit log. */
+    /**
+     * Records what a real permission check did during a test. "refused" is an
+     * enforced runtime refusal; "would_deny" is a report-only binding that let
+     * the call through but logged it would have refused. They never mix.
+     */
+    recordObservation(client, { sessionId, observed, check, executionIdentity } = {}) {
+      const driver = driverOf(client);
+      const active = live();
+      if (!active || active.id !== sessionId || active.driver !== driver) { record("observe", "denied", "no_session", { driver }); return deny("no_session"); }
+      if (!QA_OBSERVATIONS.includes(observed)) { record("observe", "denied", "bad_observation", { driver }); return deny("bad_observation"); }
+      seq += 1;
+      audit = [...audit, { seq, at: now(), tool: "observe", outcome: observed, reason: typeof check === "string" ? check.slice(0, 120) : null,
+        sessionId: active.id, targetPluginId: active.targetPluginId, channelId: active.channelId, driverPubkey: driver, viewer: active.viewer,
+        acceptedBy: active.acceptedBy ?? null, executionPubkey: executionIdentity?.pubkey ? String(executionIdentity.pubkey).toLowerCase() : null,
+        targetAgentPubkeys: [] }].slice(-QA_AUDIT_SIZE);
+      save();
+      notify();
+      return { ok: true };
+    },
     recordError(tool, error, client) { record(tool, "error", String(error?.message ?? error).slice(0, 200), { driver: driverOf(client) }); },
   };
 }

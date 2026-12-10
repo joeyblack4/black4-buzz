@@ -600,3 +600,25 @@ test("a link opened while the community's business is still being looked up keep
   assert.ok(scoped.includes("business-other"), "the link's business is read");
   assert.ok(!scoped.includes("business-crumb"), "the late answer does not take it over");
 });
+
+test("focus: a link to one decision opens it across the whole page; Show list brings the queue back; a plain visit keeps the queue", async (t) => {
+  const a = await app(t);
+  await settle();
+  let view = a.page(); await settle(); await settle();
+  view = a.page();
+  const list = (node) => a.find(node, (n) => n.props?.role === "region" && n.props["aria-label"] === "Decisions waiting");
+  assert.ok(list(view), "a plain visit shows the queue beside the decision");
+  assert.ok(a.button(view, "Hide list"), "and offers to hide it");
+  // Full view, a sidebar row or a notification: one decision, the whole width.
+  a.expand({ type: a.registered.page.component, props: { navigation: { entryId: "e2", target: { route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero" } } } } }, children: [] });
+  await settle(); await settle();
+  view = a.page();
+  assert.equal(list(view), null, "the queue is hidden");
+  const show = a.find(view, (n) => n.type === "button" && /^Show list/.test(a.label(n)));
+  assert.ok(show, "Show list is offered");
+  assert.equal(show.props["aria-keyshortcuts"], "L");
+  show.props.onClick();
+  await settle();
+  view = a.page();
+  assert.ok(list(view), "Show list brings the queue back");
+});

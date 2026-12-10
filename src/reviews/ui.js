@@ -11,7 +11,7 @@ function reviewScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
     Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
-    Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs } = ui;
+    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs } = ui;
 
   const CONNECTION_TEXT = {
     starting: "Connecting to Black 4…",
@@ -93,20 +93,35 @@ function reviewScreens(React, store, bridge) {
     }, [review.assetId, item.key, item.version, which]);
     return src ?? store.picture(review.businessId, review.assetId, item.key, which ?? "after");
   }
+  /** Now / After above the work: two clear choices, each saying what it shows
+   * (Joey, 2026-12-10: "much more obvious than they are today"). */
+  const nowAfter = (shown, onChange, caption) => [
+    h(ViewSwitch, { key: "switch", label: "Show the work", value: shown, onChange,
+      items: [{ value: "before", label: "Now", detail: "as it is today" }, { value: "after", label: "After", detail: "with this change" }] }),
+    caption ? Caption(caption) : null,
+  ];
   /** Canvas renderers, by kind: the artifact page; an image (Now / After); else
    * the plain fallback for reviews that carry no work to show. */
   const CANVAS = {
     /** The agent's artifact, live: the review's own preview of the work (never
      * the review application), with the platform's capture behind it while it loads. */
     page({ review, item, link }) {
-      const hasBefore = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      const beforeCapture = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      // Now opens live, like After, when the review carries the page as it is today.
+      const beforeLink = bridge.browser ? store.beforePreview(review.businessId, review.assetId, item.key) : null;
+      const hasBefore = beforeCapture || !!beforeLink;
       const [which, setWhich] = React.useState("after");
       const shown = hasBefore ? which : "after";
       const capture = usePicture(review, item, store.pictureKind(review.businessId, review.assetId, item.key) === "capture" ? "capture" : null);
-      const before = usePicture(review, item, hasBefore && shown === "before" ? "beforeCapture" : null);
-      const toolbar = hasBefore ? [Caption(item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-        items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null;
-      if (shown === "before") return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser }, h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      const before = usePicture(review, item, beforeCapture && shown === "before" ? "beforeCapture" : null);
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, item.title) : null;
+      if (shown === "before") {
+        return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser },
+          beforeLink
+            ? h(ui.Layers, { key: beforeLink }, before ? h(CanvasImage, { src: before, alt: `${item.title}: now` }) : null,
+                h(bridge.browser, { url: beforeLink, storage: "black4-review-work", label: `The page now: ${item.title}` }))
+            : h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      }
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser },
         bridge.browser
@@ -122,8 +137,7 @@ function reviewScreens(React, store, bridge) {
       const shown = before ? which : "after";
       const src = usePicture(review, item, shown);
       return h(Canvas, { label: `The work: ${item.title}`,
-        toolbar: before ? [Caption(item.card?.show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null },
+        toolbar: before ? nowAfter(shown, setWhich, item.card?.show?.label ?? item.title) : null },
         h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` }));
     },
     /** Older reviews with no work to show: plain and quiet. */
@@ -417,13 +431,11 @@ function reviewScreens(React, store, bridge) {
     );
     const older = item.workFirst === false && show && show.type !== "media";
     if (!older && (kind || show?.type === "media")) {
-      const toolbar = hasBefore
-        ? [Caption(show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })]
-        : null;
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, null) : null;
+      // A whole page shows from its top at full width and scrolls here; a click opens it big.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, compact: true },
         src
-          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` })
+          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}`, onOpen: open })
           : h(Column, { gap: 2 },
               Note(item.capture === "pending" ? "Preparing a preview of the page." : "Preview isn't ready inline yet."),
               open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null));

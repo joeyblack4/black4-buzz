@@ -5350,7 +5350,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
    * bottom of the queue rail (e.g. keyboard shortcuts). */
-  const Split = ({ label, list, listHeader, listFooter, detail, showing = false }) => {
+  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
     const box = React.useRef(null);
     const [narrow, setNarrow] = React.useState(false);
     React.useLayoutEffect(() => {
@@ -5362,7 +5362,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, []);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
-      narrow && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
+      // `collapsed`: the detail takes the whole width (Reviews' focus on one item).
+      (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
         h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
@@ -5409,10 +5410,40 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
       ...each(children).filter(Boolean).map((child, index) => h("div", { key: index, style: { gridArea: "1 / 1", display: "flex", minHeight: 0, overflow: "hidden" } }, child)));
-  /** A picture of the work filling the canvas (an image, or the platform's capture of a page). */
-  const CanvasImage = ({ src, alt }) => src
-    ? h("img", { src, alt, style: { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } })
-    : h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+  /** A picture of the work in the canvas (an image, or the platform's capture
+   * of a page). A tall one (a whole page) is shown at the canvas's width from
+   * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
+   * makes it a button (open it bigger). */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view" }) => {
+    // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
+    const [measured, setMeasured] = React.useState(null);
+    const tall = !!src && measured?.src === src && measured.tall;
+    const measure = (node) => {
+      if (!node?.naturalWidth) return;
+      const next = node.naturalHeight > node.naturalWidth * 1.4;
+      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next }));
+    };
+    if (!src) return h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+    const picture = h("img", { src, alt, ref: (node) => { if (node?.complete) measure(node); },
+      onLoad: (event) => measure(event.currentTarget),
+      style: tall
+        ? { display: "block", width: "100%", maxWidth: "80rem", height: "auto", margin: "0 auto", alignSelf: "flex-start" }
+        : { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } });
+    if (!onOpen) return picture;
+    return h("button", { type: "button", "aria-label": `${openLabel}: ${alt}`, title: openLabel, onClick: onOpen,
+      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall ? "flex-start" : "stretch" } }, picture);
+  };
+  /** Now / After, as two clear choices above the work (not a small toggle):
+   * each says what it shows. `items`: [{ value, label, detail }]. */
+  const ViewSwitch = ({ label, value, onChange, items }) =>
+    h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap", minWidth: 0 } },
+      ...items.map((item) => {
+        const on = item.value === value;
+        return h("button", { key: item.value, type: "button", role: "radio", "aria-checked": on, "data-buzz-ui": "", className: "buzz-button",
+            "data-variant": on ? "prominent" : "outline", "data-size": "sm", "data-button-shape": "capsule",
+            onClick: () => { if (!on) onChange(item.value); } },
+          h("span", { className: "buzz-button-label" }, item.detail ? `${item.label} · ${item.detail}` : item.label));
+      }));
   /** A quiet line of short values (the stake, the facts), wrapped in full:
    * the mark stays beside its first line. */
   const QuietLine = ({ glyph, children }) =>
@@ -6512,7 +6543,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -7608,6 +7639,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const link = previews.get(reviewItemId(businessId, assetId, key))?.after;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
+    /** The page as it is now, from the review's own bundle (Platform Control's
+     * `beforePreviews`), to open live like the work; null without one. */
+    beforePreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.before;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
     receipt: (id) => receipts.get(id) ?? null,
     /** Forgets everything of the last connection: cancels any decision still in
      * its Undo window (nothing is sent) and drops tokens, reviews and receipts. */
@@ -7675,7 +7712,7 @@ function reviewScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
     Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
-    Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs } = ui;
+    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs } = ui;
 
   const CONNECTION_TEXT = {
     starting: "Connecting to Black 4…",
@@ -7757,20 +7794,35 @@ function reviewScreens(React, store, bridge) {
     }, [review.assetId, item.key, item.version, which]);
     return src ?? store.picture(review.businessId, review.assetId, item.key, which ?? "after");
   }
+  /** Now / After above the work: two clear choices, each saying what it shows
+   * (Joey, 2026-12-10: "much more obvious than they are today"). */
+  const nowAfter = (shown, onChange, caption) => [
+    h(ViewSwitch, { key: "switch", label: "Show the work", value: shown, onChange,
+      items: [{ value: "before", label: "Now", detail: "as it is today" }, { value: "after", label: "After", detail: "with this change" }] }),
+    caption ? Caption(caption) : null,
+  ];
   /** Canvas renderers, by kind: the artifact page; an image (Now / After); else
    * the plain fallback for reviews that carry no work to show. */
   const CANVAS = {
     /** The agent's artifact, live: the review's own preview of the work (never
      * the review application), with the platform's capture behind it while it loads. */
     page({ review, item, link }) {
-      const hasBefore = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      const beforeCapture = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      // Now opens live, like After, when the review carries the page as it is today.
+      const beforeLink = bridge.browser ? store.beforePreview(review.businessId, review.assetId, item.key) : null;
+      const hasBefore = beforeCapture || !!beforeLink;
       const [which, setWhich] = React.useState("after");
       const shown = hasBefore ? which : "after";
       const capture = usePicture(review, item, store.pictureKind(review.businessId, review.assetId, item.key) === "capture" ? "capture" : null);
-      const before = usePicture(review, item, hasBefore && shown === "before" ? "beforeCapture" : null);
-      const toolbar = hasBefore ? [Caption(item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-        items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null;
-      if (shown === "before") return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser }, h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      const before = usePicture(review, item, beforeCapture && shown === "before" ? "beforeCapture" : null);
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, item.title) : null;
+      if (shown === "before") {
+        return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser },
+          beforeLink
+            ? h(ui.Layers, { key: beforeLink }, before ? h(CanvasImage, { src: before, alt: `${item.title}: now` }) : null,
+                h(bridge.browser, { url: beforeLink, storage: "black4-review-work", label: `The page now: ${item.title}` }))
+            : h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      }
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser },
         bridge.browser
@@ -7786,8 +7838,7 @@ function reviewScreens(React, store, bridge) {
       const shown = before ? which : "after";
       const src = usePicture(review, item, shown);
       return h(Canvas, { label: `The work: ${item.title}`,
-        toolbar: before ? [Caption(item.card?.show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null },
+        toolbar: before ? nowAfter(shown, setWhich, item.card?.show?.label ?? item.title) : null },
         h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` }));
     },
     /** Older reviews with no work to show: plain and quiet. */
@@ -8081,13 +8132,11 @@ function reviewScreens(React, store, bridge) {
     );
     const older = item.workFirst === false && show && show.type !== "media";
     if (!older && (kind || show?.type === "media")) {
-      const toolbar = hasBefore
-        ? [Caption(show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })]
-        : null;
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, null) : null;
+      // A whole page shows from its top at full width and scrolls here; a click opens it big.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, compact: true },
         src
-          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` })
+          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}`, onOpen: open })
           : h(Column, { gap: 2 },
               Note(item.capture === "pending" ? "Preparing a preview of the page." : "Preview isn't ready inline yet."),
               open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null));
@@ -8573,7 +8622,9 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
   // `goals`: the goal chosen per business ("" for all of them), for the session.
-  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL };
+  // `focus`: with a decision open, the list hides so the work takes the whole width.
+  // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
+  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL, focus: false };
   const viewListeners = new Set();
   const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
   /** What a person works through with this business filter (null: every
@@ -8651,7 +8702,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
       if (!params || typeof params !== "object") return;
-      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry });
+      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry,
+        ...(params.asset ? { focus: true } : {}) });
     }, [pageNavigation?.entryId]);
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
@@ -8668,7 +8720,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
     const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
-    surface = { next: step.next, previous: step.previous };
+    surface = { kind: "page", next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
     // A new goal: its first decision opens, and picks from the old one drop.
@@ -8751,12 +8803,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listFooter = link.status === "connected" && order.length
       ? ui.Caption("J / K step · A approve · C changes")
       : null;
+    const focused = !!current.entry && current.focus === true;
     return h(ui.Page, { label: "Reviews", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
+      current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
+        onClick: () => setView({ focus: !focused }) }, focused ? `Show list (${waitingCount})` : "Hide list") : null,
       ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail }));
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail, showing: focused, collapsed: focused }));
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
@@ -8856,7 +8911,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         asset,
         ...(itemKey ? { item: itemKey } : {}),
       };
-      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey } });
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey }, focus: true });
       try {
         Promise.resolve(nav.open(pageTarget(params))).then(
           (result) => {
@@ -8946,6 +9001,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   shortcut("next", "Next decision", [{ key: "j" }, { key: "ArrowDown" }], () => surface?.next?.(), () => !!surface?.next);
   shortcut("previous", "Previous decision", [{ key: "k" }, { key: "ArrowUp" }], () => surface?.previous?.(), () => !!surface?.previous);
+  shortcut("list", "Show or hide the list", { key: "l" }, () => setView({ focus: view.focus !== true }), () => !!view.entry && surface?.kind === "page");
   shortcut("approve", "Approve this decision", { key: "a" }, () => commands?.approve?.(), () => !!commands?.approve);
   shortcut("changes", "Ask for changes", { key: "c" }, () => commands?.changes?.(), () => !!commands?.changes);
   shortcut("reject", "Reject", { key: "r" }, () => commands?.reject?.(), () => !!commands?.reject);

@@ -85,3 +85,16 @@ desktop app. Follow these rules when changing them:
    [managed release guide](docs/managed-plugin-releases.md) covers signing the
    policies that carry each release to managed desktop installations.
    Staff uses the same release workflow.
+
+## Credit agent contributions
+
+On an agent-authored PR, fill in the agent's public name and stable handle,
+the human owner, and the work area. Use the same agent handle across PRs so
+contributors can follow its work over time. Keep private customer context
+and internal links out of the PR.
+
+Credit the agent in the commit authorship or with a `Co-authored-by` trailer.
+When an agent writes a review on a maintainer's behalf, name the agent and the
+maintainer in the review. GitHub applies the code-owner rule to the signed-in
+GitHub account. Record release verification in the PR so authorship, review,
+and what happened after shipping are visible together.

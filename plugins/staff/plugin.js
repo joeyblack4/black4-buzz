@@ -4519,6 +4519,69 @@ function fleetScoutLabTemplate() {
   };
 }
 
+/** True when Black 4 refused a reply for exceeding its answer-size cap. */
+function fleetScoutTooLarge(message) {
+  const text = String(message ?? "");
+  return /result_too_large/i.test(text) || (/at most [\d,]+/i.test(text) && /characters/i.test(text));
+}
+
+/** Fold one customer's view of a shared job into the merged job. Business-scoped lists report
+ * per-customer week counters; shared sweeps overlap across customers, so runs/reviews take the
+ * highest seen (a lower bound), while failures add up so no customer's failures are hidden. */
+function fleetScoutMergeJobStats(target, job) {
+  const a = target.week && typeof target.week === "object" ? target.week : null;
+  const b = job?.week && typeof job.week === "object" ? job.week : null;
+  if (b) {
+    const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+    const max = (x, y) => (num(x) == null ? num(y) : num(y) == null ? num(x) : Math.max(x, y));
+    const sum = (x, y) => (num(x) == null && num(y) == null ? null : (num(x) ?? 0) + (num(y) ?? 0));
+    target.week = {
+      ...(a ?? {}),
+      runs: max(a?.runs, b.runs) ?? 0,
+      reviews: max(a?.reviews, b.reviews) ?? 0,
+      costUnreported: max(a?.costUnreported, b.costUnreported) ?? 0,
+      costUsd: max(a?.costUsd, b.costUsd),
+      failed: sum(a?.failed, b.failed) ?? 0,
+    };
+  }
+  const when = (run) => fleetScoutIsoMs(run?.finishedAt) ?? fleetScoutIsoMs(run?.startedAt) ?? -Infinity;
+  if (job?.lastRun && (!target.lastRun || when(job.lastRun) > when(target.lastRun))) target.lastRun = job.lastRun;
+  if (job?.health === "failing") target.health = "failing";
+}
+
+/**
+ * Merge per-customer list_standing_work answers into one fleet list. Each job is kept once,
+ * with the ids of every customer whose list included it, so the fleet view can still label
+ * and filter jobs by customer even though the lean list omits business ids.
+ */
+function fleetScoutMergeBusinessLists(lists = []) {
+  const jobs = new Map();
+  const businesses = new Map();
+  for (const entry of lists) {
+    const bid = fleetScoutText(entry?.businessId);
+    const data = entry?.data;
+    if (!bid || !Array.isArray(data?.jobs)) continue;
+    if (entry?.name) businesses.set(bid, { id: bid, name: fleetScoutText(entry.name) || bid });
+    for (const b of Array.isArray(data.businesses) ? data.businesses : []) {
+      const id = fleetScoutText(b?.id ?? b?.businessId);
+      if (id && !businesses.has(id)) businesses.set(id, { id, name: fleetScoutText(b?.name) || id });
+    }
+    for (const job of data.jobs) {
+      const id = fleetScoutText(job?.id);
+      if (!id) continue;
+      const prev = jobs.get(id);
+      if (prev) {
+        if (!prev.businessIds.includes(bid)) prev.businessIds.push(bid);
+        fleetScoutMergeJobStats(prev, job);
+      } else {
+        const own = Array.isArray(job.businessIds) ? job.businessIds.map((b) => fleetScoutText(b)).filter(Boolean) : [];
+        jobs.set(id, { ...job, week: job.week && typeof job.week === "object" ? { ...job.week } : job.week, businessIds: [...new Set([...own, bid])] });
+      }
+    }
+  }
+  return { jobs: [...jobs.values()], businesses: [...businesses.values()] };
+}
+
 export {
   SCOUT_SLOW_SECONDS,
   SCOUT_CHEAT_SHEET,
@@ -4528,6 +4591,8 @@ export {
   fleetScoutModelOrg,
   fleetScoutInstructionBucket,
   fleetScoutBuildSnapshot,
+  fleetScoutMergeBusinessLists,
+  fleetScoutTooLarge,
   fleetScoutSummarizeReviews,
   fleetScoutSummarize,
   fleetScoutCompareExperiment,
@@ -5921,16 +5986,22 @@ function fleetScreens(React, store, bridge) {
       if (bridge.memory) bridge.memory.scoutBusinessId = id;
       setBusinessId(id);
     };
-    const list = jobList?.businessId === businessId && jobList?.refreshCount === refreshCount ? jobList : null;
+    const businessesRef = React.useRef(businesses);
+    businessesRef.current = businesses;
+    const fanoutKey = businessId === "all"
+      ? [...new Set((businesses ?? []).map((b) => fleetScoutText(b?.id ?? b?.businessId)).filter(Boolean))].sort().join(",")
+      : "";
+    const list = jobList?.businessId === businessId && jobList?.refreshCount === refreshCount && jobList?.fanoutKey === fanoutKey ? jobList : null;
     const standingWork = list?.data ?? null;
-    const loadError = list?.error ?? null;
+    const loadError = list?.error
+      ?? (list?.data?.partialFailures ? `Couldn't load jobs for ${list.data.partialFailures} of ${list.data.partialOf} customers; figures below leave them out. Try again to retry.` : null);
     const loadedAt = list?.loadedAt ?? null;
     const loading = !list;
 
     React.useEffect(() => {
       if (!active || list) return;
       let current = true;
-      const save = (result) => { if (current) setJobList({ businessId, refreshCount, ...result }); };
+      const save = (result) => { if (current) setJobList({ businessId, refreshCount, fanoutKey, ...result }); };
       const updateCore = "Update Black 4 Core to pull live recurring jobs into Scout Room. Recipe Lab works right away.";
       if (typeof callPlatform !== "function") {
         save({ error: updateCore });
@@ -5943,21 +6014,46 @@ function fleetScreens(React, store, bridge) {
           try {
             data = fleetAnswer(await callPlatform("list_standing_work", args));
           } catch (error) {
-            if (!args.grid || !/at most .*characters/i.test(fleetText(error))) throw error;
-            data = fleetAnswer(await callPlatform("list_standing_work", { businessId }));
+            if (!fleetScoutTooLarge(fleetText(error))) throw error;
+            if (businessId !== "all") {
+              if (!args.grid) throw error;
+              data = fleetAnswer(await callPlatform("list_standing_work", { businessId }));
+            } else {
+              // The whole fleet is over Black 4's answer cap: load one customer at a time and merge.
+              const ids = [...new Map((businessesRef.current ?? []).map((b) => [fleetScoutText(b?.id ?? b?.businessId), b])).entries()].filter(([id]) => id);
+              if (!ids.length) throw error;
+              const lists = [];
+              let failures = 0;
+              for (let i = 0; i < ids.length; i += 4) {
+                const batch = await Promise.all(ids.slice(i, i + 4).map(async ([id, b]) => {
+                  try {
+                    const one = fleetAnswer(await callPlatform("list_standing_work", { businessId: id }));
+                    if (!Array.isArray(one?.jobs)) throw new Error("Black 4 did not return a job list.");
+                    return { businessId: id, name: b?.name, data: one };
+                  } catch {
+                    failures += 1;
+                    return null;
+                  }
+                }));
+                if (!current) return;
+                lists.push(...batch.filter(Boolean));
+              }
+              if (!lists.length) throw error;
+              data = { ...fleetScoutMergeBusinessLists(lists), partialFailures: failures, partialOf: ids.length };
+            }
           }
           if (!Array.isArray(data?.jobs)) throw new Error("Black 4 did not return a job list.");
           save({ data, loadedAt: Date.now() });
         } catch (error) {
           const message = fleetText(error);
           save({ error: /unavailable in Command Center/i.test(message) ? updateCore
-            : businessId === "all" && /at most .*characters/i.test(message)
+            : businessId === "all" && fleetScoutTooLarge(message)
               ? "The fleet job list is too large to load at once. Choose a customer to see their recurring jobs."
               : message || "Could not load live standing work from Black 4." });
         }
       })();
       return () => { current = false; };
-    }, [active, businessId, callPlatform, refreshCount, list]);
+    }, [active, businessId, fanoutKey, callPlatform, refreshCount, list]);
 
     React.useEffect(() => {
       if (!active || !selectedJobId || typeof callPlatform !== "function") return;
@@ -6097,7 +6193,7 @@ function fleetScreens(React, store, bridge) {
 
     // 1. Action Plan view (default: Command Center is an action place)
     const actionBody = h(CenteredScroll, { maxWidth: "64rem" },
-      loadError ? h(Notice, { title: "Live job telemetry unavailable" },
+      loadError ? h(Notice, { title: list?.error ? "Live job telemetry unavailable" : "Some customers didn't load" },
         Caption(loadError),
         h(Actions, null,
           h(Button, { size: "sm", variant: "outline", onClick: () => void refreshStanding() }, "Try again"),
@@ -6141,7 +6237,7 @@ function fleetScreens(React, store, bridge) {
 
     // 2. Scoreboard view (scoped Customer x Work Type Scout Cards + honest observational tables)
     const scoreboardBody = h(CenteredScroll, { maxWidth: "64rem" },
-      loadError ? h(Notice, { title: "Live job telemetry unavailable" }, Caption(loadError)) : null,
+      loadError ? h(Notice, { title: list?.error ? "Live job telemetry unavailable" : "Some customers didn't load" }, Caption(loadError)) : null,
       loading ? h(Skeleton, { layout: "list" }) : !scoutSnap.hasStandingWork ? null : h(Stack, { gap: 4 },
         h(Columns, { label: "Scoped Scout Cards", min: "14rem" },
           h(InfoCard, {
@@ -6269,10 +6365,10 @@ function fleetScreens(React, store, bridge) {
       onActivate: (row) => setSelectedJobId(row.id),
       empty: h(EmptyState, {
         glyph: "radar",
-        title: loading ? "Loading recurring jobs…" : scoutSnap.jobs.length ? "No jobs match these filters" : loadError ? "Live jobs unavailable" : "No recurring jobs found",
+        title: loading ? "Loading recurring jobs…" : scoutSnap.jobs.length ? "No jobs match these filters" : list?.error ? "Live jobs unavailable" : "No recurring jobs found",
         description: loading ? undefined : scoutSnap.jobs.length
           ? "Clear a filter above to see more recurring jobs."
-          : (loadError || "Standing work jobs will appear here once Black 4 Core returns them."),
+          : (list?.error || "Standing work jobs will appear here once Black 4 Core returns them."),
         action: loading ? null : scoutSnap.jobs.length
           ? h(Button, { size: "sm", variant: "outline", onClick: () => { selectBusiness("all"); setWorkTypeId("all"); setStatusFilter("all"); setQuery(""); } }, "Clear filters")
           : h(Button, { size: "sm", variant: "outline", onClick: () => void refreshStanding() }, "Refresh"),

@@ -583,3 +583,51 @@ test("screenshot: a webview that will not export the canvas is reported, not fak
   assert.equal(result.denied, "capture_unavailable");
   assert.equal(result.reason, "export_blocked");
 });
+
+test("screenshot: contenteditable and label-named secret fields are redacted, and text scrubs are counted", async () => {
+  const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
+  const w = world();
+  const editable = new El("div", { contenteditable: "true", "aria-label": "API token" }, [], { text: "tok-live-123" });
+  const roleBox = new El("div", { role: "textbox", "aria-labelledby": "lbl" }, [], { text: "seed words here" });
+  const label = new El("label", { for: "plain" }, [], { text: "Secret key" });
+  const plain = new El("input", { id: "plain" }, [], { value: "hidden-by-label" });
+  for (const el of [editable, roleBox, label, plain]) { w.els.surface.appendChild(el); el.ownerDocument = w.hostRef().doc; }
+  const doc = w.hostRef().doc;
+  doc.getElementById = (id) => (id === "lbl" ? { textContent: "Recovery seed" } : null);
+  const origQuery = doc.querySelector;
+  doc.querySelector = (selector) => (selector === 'label[for="plain"]' ? label : origQuery(selector));
+  const drawn = [];
+  const tools = make(w.policy, { ...w.hostRef(), rasterize: async (clone) => { drawn.push(clone); return "iVBORw0KGgo="; } });
+  const call = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const reply = await call("b4qa_screenshot", { sessionId });
+  const text = textOf(drawn[0]);
+  for (const leaked of ["tok-live-123", "seed words here", "hidden-by-label", "sk-ABCDEFGHIJKLMNOPQRSTUV"]) assert.equal(text.includes(leaked), false, leaked);
+  const meta = JSON.parse(reply.text);
+  assert.ok(meta.removed.secrets >= 4, `secrets counted: ${meta.removed.secrets}`);
+  const shot = await call("b4qa_snapshot", { sessionId });
+  assert.equal(shot.nodes.find((node) => node.ref && node.value === "hidden-by-label"), undefined, "snapshot redacts label-named secrets too");
+});
+
+test("screenshot: an empty surface costs nothing, and a refusal after drawing keeps its real reason in the audit", async () => {
+  const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
+  const w = world();
+  w.els.surface.box = { x: 0, y: 0, width: 0, height: 0 };
+  let finish;
+  const tools = make(w.policy, { ...w.hostRef(), rasterize: () => new Promise((resolve) => { finish = () => resolve("iVBORw0KGgo="); }) });
+  const call = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const before = w.policy.budgets().actionsRemaining;
+  const empty = await call("b4qa_screenshot", { sessionId });
+  assert.equal(empty.denied, "capture_unavailable");
+  assert.equal(empty.reason, "empty_surface");
+  assert.equal(w.policy.budgets().actionsRemaining, before, "nothing spent");
+  w.els.surface.box = { x: 0, y: 0, width: 300, height: 120 };
+  const pending = tools.tools.find((tool) => tool.name === "b4qa_screenshot").call({ ...driver }, {}, { sessionId });
+  await Promise.resolve();
+  w.dialogs.push(new El("div", { role: "dialog" }));
+  finish();
+  const result = JSON.parse(await pending);
+  assert.equal(result.denied, "covered", "the real reason, not session_ended");
+  assert.ok(w.policy.audit().some((entry) => entry.tool === "screenshot" && entry.outcome === "denied" && entry.reason === "covered"));
+});

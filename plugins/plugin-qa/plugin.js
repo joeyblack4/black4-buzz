@@ -2894,12 +2894,21 @@ function nameOf(el, doc, exclude = () => false) {
   return textOf(el, exclude).replace(/\s+/g, " ").trim();
 }
 
-const isSecretField = (el) => {
+/** A field holding a secret: a password, or anything its name, id, labels or hints call a key, token or secret. Text boxes built from contenteditable count too. */
+const isSecretField = (el, doc = el?.ownerDocument) => {
   const type = (el.getAttribute?.("type") ?? "").toLowerCase();
   if (type === "password") return true;
-  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder"].map((attr) => el.getAttribute?.(attr) ?? "").join(" ");
-  return QA_SECRET_FIELD.test(hints);
+  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
+  const by = el.getAttribute?.("aria-labelledby");
+  if (by) for (const id of by.split(/\s+/)) hints.push(doc?.getElementById?.(id)?.textContent ?? "");
+  if (el.id && doc?.querySelector) {
+    try { hints.push(doc.querySelector(`label[for="${globalThis.CSS?.escape ? CSS.escape(el.id) : el.id}"]`)?.textContent ?? ""); } catch { /* Bad id. */ }
+  }
+  const wrapping = el.closest?.("label");
+  if (wrapping && wrapping !== el) hints.push(wrapping.getAttribute?.("aria-label") ?? "", String(wrapping.textContent ?? "").slice(0, 80));
+  return QA_SECRET_FIELD.test(hints.join(" "));
 };
+const isTextField = (el) => el?.getAttribute?.("contenteditable") === "true" || el?.getAttribute?.("role") === "textbox";
 
 /**
  * A compact view of `root`: interactive elements and headings, each with a
@@ -3520,7 +3529,7 @@ function qaActTools(k) {
         const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
         await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
         if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
-        const secret = isSecretField(el);
+        const secret = isSecretField(el, doc);
         return json({
           ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution,
           after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
@@ -3544,9 +3553,14 @@ function qaActTools(k) {
         const place = snapshotRoot(sessionId, args.scope ?? "auto");
         if (place.denied) { mark("screenshot", place.denied === "scope_unavailable" ? "scope_unavailable" : "refused"); return block(client, place.denied, {}, "screenshot"); }
         const check = place.route.channelId ? { kind: "chat", channelId: place.route.channelId, channelKind: channelKind(place.route.channelId) } : { kind: "ui", target: { pluginId: place.route.pluginId } };
+        // Nothing to draw costs nothing: a zero-size or broken box is refused before any budget is spent.
+        const box = place.root.getBoundingClientRect?.() ?? { width: 0, height: 0 };
+        if (!Number.isFinite(box.width) || !Number.isFinite(box.height) || box.width <= 0 || box.height <= 0) {
+          mark("screenshot", "failed");
+          return block(client, "capture_unavailable", { out: { reason: "empty_surface" } }, "screenshot");
+        }
         const allowed = policy.checkAction(client, { sessionId, tool: "screenshot", ...check }, options());
         if (!allowed.ok) return refuse(allowed);
-        const box = place.root.getBoundingClientRect?.() ?? { width: 0, height: 0 };
         const { clone, report } = qaPrepareCapture(place.root, { doc, exclude: place.exclude });
         let data;
         try {
@@ -3557,7 +3571,13 @@ function qaActTools(k) {
           return json({ ok: false, denied: "capture_unavailable", reason: String(error?.message ?? error), next: "This webview will not export the picture. Use b4qa_snapshot, or take the screenshot by hand." });
         }
         // Check again after drawing: if the run or its reach ended, the picture stays here.
-        if (!policy.holds(client, sessionId, options()).ok || snapshotRoot(sessionId, args.scope ?? "auto").denied) return refuse({ denied: "session_ended" });
+        const afterHold = policy.holds(client, sessionId, options());
+        const afterPlace = afterHold.ok ? snapshotRoot(sessionId, args.scope ?? "auto") : null;
+        if (!afterHold.ok || afterPlace.denied) {
+          const denied = !afterHold.ok ? (afterHold.denied === "no_session" ? "session_ended" : afterHold.denied) : afterPlace.denied;
+          mark("screenshot", denied === "scope_unavailable" ? "scope_unavailable" : "refused");
+          return block(client, denied, {}, "screenshot");
+        }
         mark("screenshot", "ran");
         return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report, budgets: policy.budgets() }) };
       },
@@ -3684,16 +3704,26 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
   const copyOf = (orig) => {
     report.nodes += 1;
     if (report.nodes > QA_CAPTURE_NODES) { report.truncated = true; return null; }
-    if (orig.nodeType === 3) return doc.createTextNode(qaScrub(orig.data ?? orig.textContent ?? ""));
+    if (orig.nodeType === 3) {
+      const raw = String(orig.data ?? orig.textContent ?? "");
+      const clean = qaScrub(raw);
+      if (clean !== raw) report.secrets += 1;
+      return doc.createTextNode(clean);
+    }
     if (orig.nodeType !== 1) return null;
     const tag = String(orig.tagName).toUpperCase();
     if (QA_DROP.has(tag)) return null;
     const box = orig.getBoundingClientRect?.() ?? { width: 0, height: 0 };
-    if (QA_OPAQUE.has(tag)) {
+    const imageInput = tag === "INPUT" && String(orig.getAttribute?.("type") ?? "").toLowerCase() === "image";
+    if (QA_OPAQUE.has(tag) || imageInput) {
       report.media += 1;
       const stand = doc.createElement("div");
       stand.setAttribute("data-qa-placeholder", tag.toLowerCase());
-      stand.setAttribute("style", `display:inline-block;width:${Math.round(box.width)}px;height:${Math.round(box.height)}px;background:${QA_PLACEHOLDER}`);
+      // Keep where the media sat (position, flex, grid), so the grey box covers the same spot.
+      const computed = view?.getComputedStyle?.(orig);
+      const kept = inlineStyles ? qaInlineStyle(computed).css : "";
+      const display = computed?.display === "inline" || !computed ? "display:inline-block;" : "";
+      stand.setAttribute("style", `${kept}${kept ? ";" : ""}${display}width:${Math.round(box.width)}px;height:${Math.round(box.height)}px;background-image:none;background-color:${QA_PLACEHOLDER}`);
       return stand;
     }
     const copy = doc.createElement(tag.toLowerCase());
@@ -3706,10 +3736,18 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       if (style.media) report.media += 1;
       if (style.css) copy.setAttribute("style", style.css);
     }
+    // A text box built from contenteditable or role=textbox is scrubbed like an input.
+    if (isTextField(orig) && isSecretField(orig, doc)) {
+      report.secrets += 1;
+      copy.appendChild(doc.createTextNode("[REDACTED]"));
+      return copy;
+    }
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      const secret = isSecretField(orig);
-      if (secret) report.secrets += 1;
-      const value = secret ? "[REDACTED]" : qaScrub(String(orig.value ?? ""));
+      const secret = isSecretField(orig, doc);
+      const raw = String(orig.value ?? "");
+      const scrubbed = qaScrub(raw);
+      if (secret || scrubbed !== raw) report.secrets += 1;
+      const value = secret ? "[REDACTED]" : scrubbed;
       if (tag === "TEXTAREA") copy.appendChild(doc.createTextNode(value));
       else copy.setAttribute("value", value);
       return copy;
@@ -3723,6 +3761,8 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
     return copy;
   };
   const clone = root ? copyOf(root) : null;
+  // The root sits at the drawing's origin, whatever offset it had on screen.
+  if (clone && inlineStyles) clone.setAttribute("style", `${clone.getAttribute?.("style") ?? ""};margin:0;position:relative;top:0;left:0;right:auto;bottom:auto;transform:none`);
   return { clone, report };
 }
 

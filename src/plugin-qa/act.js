@@ -173,7 +173,7 @@ function qaActTools(k) {
         const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
         await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
         if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
-        const secret = isSecretField(el);
+        const secret = isSecretField(el, doc);
         return json({
           ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution,
           after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
@@ -197,9 +197,14 @@ function qaActTools(k) {
         const place = snapshotRoot(sessionId, args.scope ?? "auto");
         if (place.denied) { mark("screenshot", place.denied === "scope_unavailable" ? "scope_unavailable" : "refused"); return block(client, place.denied, {}, "screenshot"); }
         const check = place.route.channelId ? { kind: "chat", channelId: place.route.channelId, channelKind: channelKind(place.route.channelId) } : { kind: "ui", target: { pluginId: place.route.pluginId } };
+        // Nothing to draw costs nothing: a zero-size or broken box is refused before any budget is spent.
+        const box = place.root.getBoundingClientRect?.() ?? { width: 0, height: 0 };
+        if (!Number.isFinite(box.width) || !Number.isFinite(box.height) || box.width <= 0 || box.height <= 0) {
+          mark("screenshot", "failed");
+          return block(client, "capture_unavailable", { out: { reason: "empty_surface" } }, "screenshot");
+        }
         const allowed = policy.checkAction(client, { sessionId, tool: "screenshot", ...check }, options());
         if (!allowed.ok) return refuse(allowed);
-        const box = place.root.getBoundingClientRect?.() ?? { width: 0, height: 0 };
         const { clone, report } = qaPrepareCapture(place.root, { doc, exclude: place.exclude });
         let data;
         try {
@@ -210,7 +215,13 @@ function qaActTools(k) {
           return json({ ok: false, denied: "capture_unavailable", reason: String(error?.message ?? error), next: "This webview will not export the picture. Use b4qa_snapshot, or take the screenshot by hand." });
         }
         // Check again after drawing: if the run or its reach ended, the picture stays here.
-        if (!policy.holds(client, sessionId, options()).ok || snapshotRoot(sessionId, args.scope ?? "auto").denied) return refuse({ denied: "session_ended" });
+        const afterHold = policy.holds(client, sessionId, options());
+        const afterPlace = afterHold.ok ? snapshotRoot(sessionId, args.scope ?? "auto") : null;
+        if (!afterHold.ok || afterPlace.denied) {
+          const denied = !afterHold.ok ? (afterHold.denied === "no_session" ? "session_ended" : afterHold.denied) : afterPlace.denied;
+          mark("screenshot", denied === "scope_unavailable" ? "scope_unavailable" : "refused");
+          return block(client, denied, {}, "screenshot");
+        }
         mark("screenshot", "ran");
         return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report, budgets: policy.budgets() }) };
       },

@@ -108,12 +108,21 @@ function nameOf(el, doc, exclude = () => false) {
   return textOf(el, exclude).replace(/\s+/g, " ").trim();
 }
 
-const isSecretField = (el) => {
+/** A field holding a secret: a password, or anything its name, id, labels or hints call a key, token or secret. Text boxes built from contenteditable count too. */
+const isSecretField = (el, doc = el?.ownerDocument) => {
   const type = (el.getAttribute?.("type") ?? "").toLowerCase();
   if (type === "password") return true;
-  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder"].map((attr) => el.getAttribute?.(attr) ?? "").join(" ");
-  return QA_SECRET_FIELD.test(hints);
+  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
+  const by = el.getAttribute?.("aria-labelledby");
+  if (by) for (const id of by.split(/\s+/)) hints.push(doc?.getElementById?.(id)?.textContent ?? "");
+  if (el.id && doc?.querySelector) {
+    try { hints.push(doc.querySelector(`label[for="${globalThis.CSS?.escape ? CSS.escape(el.id) : el.id}"]`)?.textContent ?? ""); } catch { /* Bad id. */ }
+  }
+  const wrapping = el.closest?.("label");
+  if (wrapping && wrapping !== el) hints.push(wrapping.getAttribute?.("aria-label") ?? "", String(wrapping.textContent ?? "").slice(0, 80));
+  return QA_SECRET_FIELD.test(hints.join(" "));
 };
+const isTextField = (el) => el?.getAttribute?.("contenteditable") === "true" || el?.getAttribute?.("role") === "textbox";
 
 /**
  * A compact view of `root`: interactive elements and headings, each with a

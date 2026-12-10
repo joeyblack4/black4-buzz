@@ -73,20 +73,23 @@ function screen() {
   const sidePanel = new El("div", { "data-panel-workspace": "" }, [new El("button", { "aria-label": "SIDE PANEL FIXTURE" })]);
   const sibling = new El("div", { "data-plugin-id": "other.plugin" }, [new El("button", { "aria-label": "SIBLING FIXTURE" })]);
   const settingsRow = new El("button", { "data-plugin-id": "example.plugin", "aria-label": "View Example details" });
-  const root = new El("div", { "data-main-workspace": "" }, [surface, sibling, settingsRow, sidePanel]);
+  const retained = new El("div", { display: "none" }, [new El("button", { "aria-label": "RETAINED FIXTURE" })]);
+  const prompt = new El("div", { role: "dialog", "data-in-main": "" }, [new El("button", { "aria-label": "DIALOG FIXTURE" })]);
+  const root = new El("div", { "data-main-workspace": "" }, [surface, sibling, settingsRow, sidePanel, retained]);
+  root.prompt = prompt;
   const html = new El("html", { "data-color-mode": "dark" }, [root]);
   const doc = {
     documentElement: html,
     getElementById: () => null,
     querySelector: (selector) => (selector === "[data-main-workspace]" ? root : null),
     querySelectorAll: (selector) => html.querySelectorAll(selector),
-    defaultView: { getComputedStyle: () => ({ overflowX: "visible" }) },
+    defaultView: { getComputedStyle: (el) => ({ overflowX: "visible", display: el.attrs?.display ?? "block", visibility: "visible" }) },
   };
   for (const el of [html, ...html.all()]) el.ownerDocument = doc;
   return { doc, root: surface, workspace: root };
 }
 
-function setup({ settings = open, route = { kind: "page", pluginId: "example.plugin", pageId: "home" }, staff = true, unmarked = false } = {}) {
+function setup({ settings = open, route = { kind: "page", pluginId: "example.plugin", pageId: "home" }, staff = true, unmarked = false, dialog = false, navStatus = "ready" } = {}) {
   let clock = new Date(2026, 11, 10, 9).getTime();
   const timers = [];
   const setTimer = (run, ms) => { const timer = { run, at: clock + ms, live: true }; timers.push(timer); return timer; };
@@ -99,7 +102,7 @@ function setup({ settings = open, route = { kind: "page", pluginId: "example.plu
   policy.saveSettings(settings);
   const nav = { target: route, opened: [], pending: null };
   const navigation = {
-    snapshot: () => ({ entry: { target: nav.target }, status: "ready" }),
+    snapshot: () => ({ entry: { target: nav.target }, status: nav.status ?? navStatus }),
     open(target) { nav.opened.push(target); if (nav.pending) return nav.pending.then(() => { nav.target = target; return { status: "opened" }; }); nav.target = target; return Promise.resolve({ status: "opened" }); },
   };
   const relay = { snapshot: () => ({ viewer: VIEWER, scope: { viewer: VIEWER, communityOrigin: "relay.example" },
@@ -117,7 +120,9 @@ function setup({ settings = open, route = { kind: "page", pluginId: "example.plu
     setTimer, clearTimer, win: { addEventListener() {}, removeEventListener() {} }, con: { error() {}, warn() {} },
   };
   const { doc } = screen();
-  host.doc = unmarked ? { ...doc, querySelectorAll: () => [] } : doc;
+  const dialogs = dialog ? [doc.querySelector("[data-main-workspace]").prompt] : [];
+  const pick = (selector) => (selector === "[role=dialog],[role=alertdialog]" ? dialogs : unmarked ? [] : doc.querySelectorAll(selector));
+  host.doc = { ...doc, querySelectorAll: pick };
   const qa = createQaTools(policy, host);
   const tool = (name) => qa.tools.find((entry) => entry.name === name);
   const plugins = { list: async () => ({ plugins: [{ id: "example.plugin", enabled: true, bundled: false, revision: "r7" }] }) };
@@ -436,4 +441,38 @@ test("an error naming the target in its text or stack is still unattributed, eve
   assert.equal(JSON.stringify(log).includes("Example Customer"), false);
   assert.equal(log.unattributedCount, 1);
   qa.dispose();
+});
+
+test("inside a verified boundary, retained pages and dialogs are left out; a covering dialog or unsettled route refuses", async () => {
+  const { policy, call } = setup({ unmarked: true });
+  policy.elevate();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*" });
+  const shot = await call("b4qa_snapshot", { sessionId });
+  assert.equal(JSON.stringify(shot).includes("RETAINED FIXTURE"), false, "a display:none retained page stays out");
+  const covered = setup({ dialog: true });
+  const run = await covered.call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await covered.call("b4qa_snapshot", { sessionId: run.sessionId })).denied, "covered");
+  const opening = setup({ navStatus: "waiting" });
+  const second = await opening.call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await opening.call("b4qa_snapshot", { sessionId: second.sessionId })).denied, "not_settled");
+});
+
+test("Settings never falls back to the workspace behind it", async () => {
+  const { policy, call } = setup({ unmarked: true, route: { kind: "settings", section: "buzz.settings/appearance" } });
+  policy.elevate();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*" });
+  assert.equal((await call("b4qa_snapshot", { sessionId })).denied, "scope_unavailable");
+  const marked = setup({ route: { kind: "settings", section: "example.plugin/connection" } });
+  const run = await marked.call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await marked.call("b4qa_snapshot", { sessionId: run.sessionId })).denied, "scope_unavailable", "a marked card counts only inside the open Settings dialog");
+});
+
+test("a run's summary reports audit, navigation, snapshot and console coverage separately", async () => {
+  const { call } = setup({ unmarked: true });
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  await call("b4qa_audit_plugin", { sessionId, pluginId: "example.plugin" });
+  await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin" });
+  await call("b4qa_snapshot", { sessionId });
+  const ended = await call("b4qa_session_end", { sessionId });
+  assert.deepEqual(ended.summary.coverage, { audit: "ran", navigation: "ran", snapshot: "scope_unavailable", console: "not_run" });
 });

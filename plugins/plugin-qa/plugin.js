@@ -2935,6 +2935,15 @@ export function createQaTools(policy, host) {
   const consoleLog = host.consoleLog ?? createQaConsole({ win: host.win ?? globalThis.window, con: host.con ?? globalThis.console });
   // Refs from the last snapshot. Any session change or elevation loss drops them.
   let refs = { sessionId: null, elements: [] };
+  // What each part of a run actually did, reported apart so nobody mistakes
+  // a run whose screens couldn't be read for a full pass.
+  let coverage = null;
+  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run" }; };
+  const mark = (part, value) => {
+    if (!coverage) return;
+    const rank = { not_run: 0, scope_unavailable: 1, refused: 1, failed: 2, ran: 3 };
+    if ((rank[value] ?? 0) >= (rank[coverage[part]] ?? 0)) coverage[part] = value;
+  };
   const dropRefs = () => { refs = { sessionId: null, elements: [] }; };
   const offEnd = policy.onSessionEnd(() => { dropRefs(); consoleLog.stop(); });
 
@@ -2955,7 +2964,7 @@ export function createQaTools(policy, host) {
   const scopeOfRoute = (target) => {
     if (!target) return { pluginId: null };
     if (target.kind === "page" || target.kind === "plugin") return { pluginId: target.pluginId ?? null };
-    if (target.kind === "settings") return { pluginId: target.pluginId ?? (typeof target.section === "string" && target.section.includes("/") ? target.section.split("/")[0] : `buzz.settings`), section: target.section };
+    if (target.kind === "settings") return { kind: "settings", pluginId: target.pluginId ?? (typeof target.section === "string" && target.section.includes("/") ? target.section.split("/")[0] : `buzz.settings`), section: target.section };
     if (target.kind === "conversation") return { channelId: target.channelId };
     return { pluginId: null };
   };
@@ -2994,14 +3003,40 @@ export function createQaTools(policy, host) {
     // each element under main, so without a host boundary the answer is
     // scope_unavailable, unless the run already covers every surface ("*"),
     // and even then QA's own surfaces and side panels stay out.
+    // Hidden or retained surfaces (Buzz keeps other plugins' pages mounted
+    // under <Activity mode="hidden">, hidden by display: none) and host
+    // dialogs and overlays never count, wherever they sit.
+    const concealed = (el) => {
+      if (el.hasAttribute?.("hidden") || el.hasAttribute?.("inert") || el.getAttribute?.("aria-hidden") === "true") return true;
+      const role = el.getAttribute?.("role");
+      if (role === "dialog" || role === "alertdialog") return true;
+      const style = doc?.defaultView?.getComputedStyle?.(el);
+      return style?.display === "none" || style?.visibility === "hidden";
+    };
     const foreign = (el, owner) => {
       const id = el.getAttribute?.("data-plugin-id");
-      return (id && qaId(id) !== owner) || qaId(id) === QA_SELF_ID || el.hasAttribute?.("data-contribution-body") || el.hasAttribute?.("data-panel-workspace");
+      return concealed(el) || (id && qaId(id) !== owner) || qaId(id) === QA_SELF_ID || el.hasAttribute?.("data-contribution-body") || el.hasAttribute?.("data-panel-workspace");
     };
+    // Only a settled screen, not one Buzz is still opening or failed to open.
+    const status = (() => { try { return navigation?.snapshot?.()?.status ?? null; } catch { return null; } })();
+    if (["failed", "waiting", "pending", "loading", "opening"].includes(status)) return { denied: "not_settled" };
+    const workspace = doc?.querySelector?.("[data-main-workspace]") ?? doc?.querySelector?.("main");
+    // A dialog over the workspace (Settings, an authorization or review
+    // prompt) means the workspace is not what the person sees.
+    const openDialogs = [...(doc?.querySelectorAll?.("[role=dialog],[role=alertdialog]") ?? [])].filter((el) => !concealedSelf(el));
+    function concealedSelf(el) {
+      if (el.hasAttribute?.("hidden")) return true;
+      const style = doc?.defaultView?.getComputedStyle?.(el);
+      return style?.display === "none" || style?.visibility === "hidden";
+    }
     if (!wantChannel) {
       const owner = qaId(route.pluginId);
       const marked = [...(doc?.querySelectorAll?.("[data-plugin-id]") ?? [])]
         .find((el) => qaId(el.getAttribute?.("data-plugin-id")) === owner && el.tagName !== "BUTTON" && el.tagName !== "A");
+      // Settings opens in a dialog outside the workspace: only a marked card inside that dialog counts.
+      if (marked && route.kind === "settings" && !openDialogs.some((dialog) => contains(dialog, marked))) return { denied: "scope_unavailable" };
+      if (marked && route.kind !== "settings" && openDialogs.some((dialog) => !contains(dialog, marked))) return { denied: "covered" };
+      if (marked && concealedUp(marked)) return { denied: "scope_unavailable" };
       if (marked) {
         const exclude = (el) => {
           for (let up = el; up && up !== marked; up = up.parentElement ?? up.parent ?? null) if (foreign(up, owner)) return true;
@@ -3011,17 +3046,32 @@ export function createQaTools(policy, host) {
       }
     }
     if (active.targetPluginIds !== "*") return { denied: "scope_unavailable" };
-    const root = doc?.querySelector?.("[data-main-workspace]") ?? doc?.querySelector?.("main");
+    // The shared workspace is never Settings, and never while a dialog covers it.
+    if (route.kind === "settings") return { denied: "scope_unavailable" };
+    const root = workspace;
     if (!root) return { denied: "nothing_mounted" };
+    if (root.hasAttribute?.("inert") || openDialogs.length) return { denied: "covered" };
     const exclude = (el) => {
       for (let up = el; up && up !== root; up = up.parentElement ?? up.parent ?? null) {
         const id = up.getAttribute?.("data-plugin-id");
-        if (qaId(id) === QA_SELF_ID || up.hasAttribute?.("data-panel-workspace")) return true;
+        if (concealed(up) || qaId(id) === QA_SELF_ID || up.hasAttribute?.("data-panel-workspace")) return true;
       }
       return false;
     };
     return { root, route, owner: null, exclude };
   };
+  function contains(outer, inner) {
+    for (let up = inner; up; up = up.parentElement ?? up.parent ?? null) if (up === outer) return true;
+    return false;
+  }
+  function concealedUp(el) {
+    for (let up = el; up; up = up.parentElement ?? up.parent ?? null) {
+      if (up.hasAttribute?.("hidden") || up.hasAttribute?.("inert") || up.getAttribute?.("aria-hidden") === "true") return true;
+      const style = doc?.defaultView?.getComputedStyle?.(up);
+      if (style?.display === "none" || style?.visibility === "hidden") return true;
+    }
+    return false;
+  }
 
   /**
    * Which collected entries this session may read: only ones Buzz-side facts
@@ -3060,6 +3110,7 @@ export function createQaTools(policy, host) {
         }, options());
         if (!result.ok) return refuse(result);
         dropRefs();
+        resetCoverage();
         consoleLog.start();
         return json(result);
       },
@@ -3073,7 +3124,9 @@ export function createQaTools(policy, host) {
         const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
         if (!result.ok) return refuse(result);
         const { priorRoute: _route, ...summary } = result.summary;
-        return json({ ok: true, summary: { ...summary, consoleErrors: errors } });
+        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run" };
+        coverage = null;
+        return json({ ok: true, summary: { ...summary, consoleErrors: errors, coverage: ran } });
       },
     },
     {
@@ -3097,6 +3150,7 @@ export function createQaTools(policy, host) {
         let active = null;
         try { active = revision && pluginStatus?.isActive ? pluginStatus.isActive(pluginId, revision) : (pluginStatus?.on?.(pluginId) ?? null); } catch { active = null; }
         const parts = registered(pluginId);
+        if (args.sessionId) mark("audit", "ran");
         const toolProblems = parts.agentTools.filter((tool) => tool.problems.length);
         const prefixed = parts.agentTools.filter((tool) => !tool.name.startsWith(pluginId.split(".").pop().replace(/[^a-z0-9]/g, "")));
         return json({
@@ -3173,6 +3227,7 @@ export function createQaTools(policy, host) {
         if (!policy.isLive(sessionId)) { dropRefs(); return refuse({ denied: "session_ended" }); }
         if (check.kind === "ui" && !policy.inScope(sessionId, pluginId)) { dropRefs(); return refuse({ denied: "surface_outside_session" }); }
         const status = navigation?.snapshot?.()?.status ?? null;
+        mark("navigation", opened?.status === "failed" ? "failed" : "ran");
         if (opened?.status === "failed") consoleLog.note("error", "open", `Could not open: ${opened.reason ?? "unknown"}`, check.kind === "ui" ? pluginId : null);
         return json({ ok: opened?.status !== "failed", status: opened?.status ?? null, reason: opened?.reason ?? null, navigation: status, budgets: policy.budgets() });
       },
@@ -3189,7 +3244,7 @@ export function createQaTools(policy, host) {
         const held = policy.holds(client, args.sessionId, options());
         if (!held.ok) { dropRefs(); return refuse(held); }
         const place = snapshotRoot(args.sessionId, args.scope ?? "auto");
-        if (place.denied) { dropRefs(); policy.recordError("snapshot", place.denied, client); return refuse(place); }
+        if (place.denied) { dropRefs(); mark("snapshot", place.denied === "scope_unavailable" ? "scope_unavailable" : "refused"); policy.recordError("snapshot", place.denied, client); return refuse(place); }
         const shot = qaSnapshotDom(place.root, { doc, maxNodes: args.maxNodes, exclude: place.exclude });
         // Check again after reading the screen: if the run or its reach ended, nothing leaves.
         if (!policy.isLive(args.sessionId) || (place.route.pluginId && !policy.inScope(args.sessionId, place.route.pluginId) && !place.route.channelId)) {
@@ -3197,6 +3252,7 @@ export function createQaTools(policy, host) {
           return refuse({ denied: "session_ended" });
         }
         refs = { sessionId: args.sessionId, elements: shot.elements };
+        mark("snapshot", "ran");
         // Only an alert inside a host-marked target container is the target's.
         if (place.owner) for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert, place.owner);
         const theme = doc?.documentElement?.getAttribute?.("data-color-mode") ?? null;
@@ -3216,6 +3272,7 @@ export function createQaTools(policy, host) {
         if (!held.ok) return refuse(held);
         const entries = consoleLog.read({ sinceSeq: args.sinceSeq ?? 0, level: args.level ?? "all", owned: ownedBy(args.sessionId) });
         if (!policy.isLive(args.sessionId)) return refuse({ denied: "session_ended" });
+        mark("console", "ran");
         return json({ ok: true, entries, unattributedCount: unattributed(args.sessionId, args.sinceSeq ?? 0), lastSeq: consoleLog.lastSeq });
       },
     },

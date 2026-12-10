@@ -5597,3 +5597,118 @@ class CloudAgentGovernance(Base):
         self.assertEqual(upd["dmRespondTo"], "nobody")
         env2 = json.loads((d / "work" / "env.json").read_text())
         self.assertEqual(env2.get("BUZZ_ACP_DM_RESPOND_TO"), "nobody")
+
+    def test_person_audience_dm_allowlist_and_visibility(self):
+        self.as_caller("admin@meadowlark.example", "admin")
+        # respondTo=person requires principalEmail and businessId.
+        missing_email = self.req(
+            op="provision",
+            name="Personal Bot Missing Email",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={"harness": "claude", "pays": "key", "respondTo": "person", "businessId": "biz-meadowlark", "billingAccount": "business-pool"},
+        )
+        self.assertFalse(missing_email["ok"])
+        self.assertIn("principalEmail", missing_email["error"])
+
+        # audience_entries filters strictly to the target principal without retaining emails.
+        karen_key = "a" * 64
+        coworker_key = "b" * 64
+        other_biz_key = "c" * 64
+        staff_key = "d" * 64
+        parsed = self.a.audience_entries(
+            {
+                "structuredContent": {
+                    "asOf": "2026-12-10T02:45:00Z",
+                    "keys": [
+                        {"pubkey": karen_key, "email": "Karen@Meadowlark.example", "kind": "customer", "businessId": "biz-meadowlark"},
+                        {"pubkey": coworker_key, "email": "coworker@meadowlark.example", "kind": "customer", "businessId": "biz-meadowlark"},
+                        {"pubkey": other_biz_key, "email": "karen@meadowlark.example", "kind": "customer", "businessId": "biz-other"},
+                        {"pubkey": staff_key, "email": "staff@black4.example", "kind": "staff"},
+                    ],
+                }
+            },
+            match_email="karen@meadowlark.example",
+            match_business="biz-meadowlark",
+        )
+        self.assertIsNotNone(parsed)
+        entries, _ = parsed
+        self.assertEqual(entries, [{"pubkey": karen_key, "kind": "person", "businessId": "biz-meadowlark"}])
+        self.assertNotIn("karen@meadowlark.example", json.dumps(entries), "audience cache never stores emails")
+
+        # Provisioning respondTo=person defaults dmRespondTo to allowlist so the person can DM on Day 1.
+        p = self.req(
+            op="provision",
+            name="Karen Assistant",
+            community="wss://meadowlark.communities.buzz.xyz",
+            config={
+                "harness": "claude",
+                "pays": "key",
+                "respondTo": "person",
+                "businessId": "biz-meadowlark",
+                "principalEmail": "Karen@Meadowlark.example",
+                "billingAccount": "business-pool",
+            },
+        )
+        self.assertTrue(p["ok"], p)
+        pk = p["pubkey"]
+        d = self.a.AGENTS / pk
+        saved = self.a.read_settings(d)
+        self.assertEqual(saved.get("respondTo"), "person")
+        self.assertEqual(saved.get("principalEmail"), "karen@meadowlark.example")
+        self.assertEqual(saved.get("dmRespondTo"), "allowlist")
+
+        # Fail-closed before Karen links her key: owner-only and no BUZZ_ACP_DM_RESPOND_TO=allowlist.
+        (d / "audience.json").write_text(json.dumps({
+            "at": time.time(),
+            "tried": time.time(),
+            "source": "platform",
+            "entries": [],
+        }))
+        act_empty = self.req(
+            op="activate",
+            pubkey=pk,
+            auth=["auth", "1" * 64, "0", "e" * 128],
+            community="wss://meadowlark.communities.buzz.xyz",
+        )
+        self.assertTrue(act_empty["ok"], act_empty)
+        env_empty = json.loads((d / "work" / "env.json").read_text())
+        self.assertEqual(env_empty.get("BUZZ_ACP_RESPOND_TO"), "owner-only")
+        self.assertNotEqual(env_empty.get("BUZZ_ACP_DM_RESPOND_TO"), "allowlist")
+
+        # Once Karen's key is resolved, allowlist contains ONLY Karen's key and enables DMs for her.
+        (d / "audience.json").write_text(json.dumps({
+            "at": time.time(),
+            "tried": time.time(),
+            "source": "platform",
+            "entries": [
+                {"pubkey": karen_key, "kind": "person", "businessId": "biz-meadowlark"},
+                {"pubkey": coworker_key, "kind": "customer", "businessId": "biz-meadowlark"},
+                {"pubkey": staff_key, "kind": "staff"},
+            ],
+        }))
+        restart = self.req(op="settings.set", pubkey=pk, dmRespondTo="allowlist")
+        self.assertTrue(restart["ok"], restart)
+        env_live = json.loads((d / "work" / "env.json").read_text())
+        self.assertEqual(env_live.get("BUZZ_ACP_RESPOND_TO"), "allowlist")
+        self.assertEqual(env_live.get("BUZZ_ACP_RESPOND_TO_ALLOWLIST"), karen_key)
+        self.assertEqual(env_live.get("BUZZ_ACP_DM_RESPOND_TO"), "allowlist")
+
+        # Visibility: Karen sees her personal agent; another non-admin coworker does not.
+        self.as_caller("karen@meadowlark.example", "member")
+        karen_list = self.req(op="list")
+        self.assertTrue(karen_list["ok"], karen_list)
+        self.assertIn(pk, [a["pubkey"] for a in karen_list["agents"]])
+
+        self.as_caller("coworker@meadowlark.example", "member")
+        coworker_list = self.req(op="list")
+        self.assertTrue(coworker_list["ok"], coworker_list)
+        self.assertNotIn(pk, [a["pubkey"] for a in coworker_list["agents"]])
+
+        # Switching respondTo away from person clears principalEmail, businessId, and allowlist DM mode.
+        self.as_caller("admin@meadowlark.example", "admin")
+        downgrade = self.req(op="settings.set", pubkey=pk, respondTo="owner-only")
+        self.assertTrue(downgrade["ok"], downgrade)
+        self.assertEqual(downgrade["respondTo"], "owner-only")
+        self.assertEqual(downgrade["dmRespondTo"], "owner-only")
+        self.assertNotIn("principalEmail", downgrade)
+        self.assertFalse((d / "audience.json").exists())

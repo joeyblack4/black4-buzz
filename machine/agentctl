@@ -2328,9 +2328,9 @@ def heartbeat_view(s):
 # is this agent's owner). Direct messages ignore the list in every mode but
 # nobody: only the owner and siblings get a DM answered. So staff reach a
 # staff agent by @mention in a channel or thread, not by DM, unless they own it.
-RESPOND_TO = ("staff", "business", "owner-only", "anyone")
+RESPOND_TO = ("staff", "business", "person", "owner-only", "anyone")
 DM_RESPOND_TO = ("owner-only", "allowlist", "nobody")
-AUDIENCE_MODES = ("staff", "business")       # the modes that ask Platform Control
+AUDIENCE_MODES = ("staff", "business", "person")  # the modes that ask Platform Control
 NEW_RESPOND_TO = "staff"
 AUDIENCE_TOOL = "get_buzz_audience"
 AUDIENCE_EVERY = 10 * 60      # a running agent's list is asked again this often
@@ -2354,13 +2354,21 @@ def dm_respond_to(s):
 
 
 def checked_dm_respond_to(value, audience):
-    if value in (None, ""): return "owner-only"
+    if value in (None, ""): return "allowlist" if audience == "person" else "owner-only"
     mode = str(value).strip().lower()
     if mode not in DM_RESPOND_TO:
         fail("dmRespondTo is owner-only, allowlist or nobody")
-    if mode == "allowlist" and audience != "business":
-        fail("dmRespondTo allowlist requires a business audience (respondTo business)")
+    if mode == "allowlist" and audience not in ("business", "person"):
+        fail("dmRespondTo allowlist requires a business audience or person audience (respondTo business or person)")
     return mode
+
+
+def checked_principal_email(value, audience):
+    if audience != "person":
+        return None
+    if not isinstance(value, str) or not CALLER_EMAIL.fullmatch(value.strip().lower()):
+        fail("an agent that answers one person needs their email address (principalEmail)")
+    return value.strip().lower()
 
 
 def checked_billing_account(value):
@@ -2396,8 +2404,8 @@ def checked_audience(mode, business_id, explicit_anyone=True):
     activate, where an older plugin sent it as its default)."""
     if mode in (None, ""): mode = NEW_RESPOND_TO
     if mode == "anyone" and not explicit_anyone: mode = NEW_RESPOND_TO
-    if mode not in RESPOND_TO: fail("respondTo is staff, business, owner-only or anyone")
-    if mode == "business":
+    if mode not in RESPOND_TO: fail("respondTo is staff, business, person, owner-only or anyone")
+    if mode in ("business", "person"):
         if not isinstance(business_id, str) or not BUSINESS_ID.fullmatch(business_id):
             fail("an agent that answers a business needs that business's id (businessId)")
         return mode, business_id
@@ -2413,10 +2421,12 @@ def staff_list():
     return keys or None
 
 
-def audience_entries(result):
+def audience_entries(result, match_email=None, match_business=None):
     """The people in a get_buzz_audience result ({keys: [{pubkey, email, kind,
     businessId?}], asOf}), as (entries, asOf). Only what the gate needs is
-    kept: no emails. None when the answer is not that shape."""
+    kept: no emails. When match_email is set (respondTo person), only that
+    person's key(s) in match_business (or staff) are kept as kind 'person'.
+    None when the answer is not that shape."""
     data = result.get("structuredContent") if isinstance(result, dict) else None
     if not isinstance(data, dict) and isinstance(result, dict):
         for part in result.get("content") or []:
@@ -2426,10 +2436,17 @@ def audience_entries(result):
                 break
     if isinstance(data, dict) and isinstance(data.get("data"), dict): data = data["data"]
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list): return None
+    target_email = match_email.strip().lower() if isinstance(match_email, str) and match_email.strip() else None
     entries = []
     for row in data["keys"]:
         if not isinstance(row, dict) or not HEX64.match(str(row.get("pubkey") or "")): continue
         if row.get("kind") not in ("staff", "customer"): continue
+        if target_email is not None:
+            row_email = row.get("email").strip().lower() if isinstance(row.get("email"), str) else ""
+            if row_email != target_email: continue
+            if row["kind"] == "customer" and (not match_business or row.get("businessId") != match_business): continue
+            entries.append({"pubkey": row["pubkey"], "kind": "person", **({"businessId": match_business} if match_business else {})})
+            continue
         entry = {"pubkey": row["pubkey"], "kind": row["kind"]}
         if row["kind"] == "customer":
             if not isinstance(row.get("businessId"), str): continue
@@ -2441,8 +2458,12 @@ def audience_entries(result):
 
 def audience_keys(s, entries):
     """The keys an agent with these settings answers, from a list's entries:
-    staff for staff; staff and that business's people for business."""
+    staff for staff; staff and that business's people for business; only that
+    single person's key(s) for person."""
     mode, business = respond_to(s), s.get("businessId")
+    if mode == "person":
+        if not business: return []
+        return sorted({e["pubkey"] for e in entries if e.get("kind") == "person" and e.get("businessId") == business})
     keys = [e["pubkey"] for e in entries if e.get("kind") == "staff"]
     if mode == "business" and business:
         keys += [e["pubkey"] for e in entries if e.get("kind") == "customer" and e.get("businessId") == business]
@@ -2483,10 +2504,15 @@ def ask_audience(d, s):
     tool yet, ("unseated", None, why) when its business seat ended, or
     ("failed", None, why). Staff entries may come without an email; only the
     public key counts."""
-    args = {"businessId": s["businessId"]} if respond_to(s) == "business" and s.get("businessId") else {}
+    mode = respond_to(s)
+    args = {"businessId": s["businessId"]} if mode in ("business", "person") and s.get("businessId") else {}
     status, value = ask_black4(d, s, AUDIENCE_TOOL, args)
     if status != "ok": return status, None, value
-    parsed = audience_entries(value)
+    parsed = audience_entries(
+        value,
+        match_email=s.get("principalEmail") if mode == "person" else None,
+        match_business=s.get("businessId") if mode == "person" else None,
+    )
     if parsed is None: return "failed", None, "Platform Control's audience was not a list of keys"
     return "ok", parsed[0], parsed[1]
 
@@ -2510,7 +2536,7 @@ def refresh_audience(d, restart=True):
         now = time.time()
         # The static staff list stands in only while Platform Control has never
         # answered this agent: a kept Platform list outranks it.
-        if status == "missing" and staff_list() and state.get("source") != "platform":
+        if status == "missing" and respond_to(s) != "person" and staff_list() and state.get("source") != "platform":
             entries, detail, source = [{"pubkey": k, "kind": "staff"} for k in staff_list()], None, "machine"
             status = "ok"
         else:
@@ -2575,7 +2601,12 @@ def audience_view(d, s):
     """What list and status say about whom an agent answers: its choice, the
     gate it runs (or would start) with, how many keys, from where and when."""
     mode = respond_to(s)
-    view = {"respondTo": mode, "dmRespondTo": dm_respond_to(s), **({"businessId": s.get("businessId")} if mode == "business" else {})}
+    view = {
+        "respondTo": mode,
+        "dmRespondTo": dm_respond_to(s),
+        **({"businessId": s.get("businessId")} if mode in ("business", "person") and s.get("businessId") else {}),
+        **({"principalEmail": s.get("principalEmail")} if mode == "person" and s.get("principalEmail") else {}),
+    }
     state = audience_state(d) if mode in AUDIENCE_MODES else {}
     launched = read_json(d / "launch.json") if running(d) else None
     gate = (launched or {}).get("gate") if isinstance(launched, dict) and launched.get("gate") else audience_launch(s, state)
@@ -2782,7 +2813,7 @@ def handle_dropped(d):
         for (author, dm), p in latest.items():
             served[author] = author in keys
             if author not in keys or author == d.name: continue
-            kind = "dm" if dm else "soon"
+            kind = "dm" if (dm and dm_respond_to(s) != "allowlist") else "soon"
             if f"{author}:{kind}" in signed: continue
             event = dropped_message(d, s, p)
             if not event: continue
@@ -2790,8 +2821,8 @@ def handle_dropped(d):
             # is never sent twice.
             signed[f"{author}:{kind}"] = now
             write_private(d / "signed.json", json.dumps(signed))
-            if runner_buzz(d, s, ["messages", "send", "--channel", p["channel"], "--reply-to", event, "--content", SIGN_DM if dm else SIGN_SOON]) is not None:
-                log_line("supervisor", f"told {author[:8]} that {d.name[:8]} {'answers its owner only by direct message' if dm else 'will hear them after its restart'}")
+            if runner_buzz(d, s, ["messages", "send", "--channel", p["channel"], "--reply-to", event, "--content", SIGN_DM if kind == "dm" else SIGN_SOON]) is not None:
+                log_line("supervisor", f"told {author[:8]} that {d.name[:8]} {'answers its owner only by direct message' if kind == 'dm' else 'will hear them after its restart'}")
         with drops_lock(d):
             state = drops_state(d)  # the supervisor may have added drops meanwhile
             handled = {json.dumps(p, sort_keys=True) for p in done}
@@ -3818,8 +3849,8 @@ def _start(d):
     if access_of(s) == "platform":
         # The customer-facing profile: see "the customer-facing profile".
         if not platform_runner(): fail("A customer-facing agent runs only on this machine's customer-facing runner.")
-        if harness != "claude" or pays != "subscription" or respond_to(s) != "business":
-            fail("A customer-facing agent runs Claude Code on its creator's subscription and answers one business.")
+        if harness != "claude" or pays != "subscription" or respond_to(s) not in ("business", "person"):
+            fail("A customer-facing agent runs Claude Code on its creator's subscription and answers one business or person.")
         problem = seated_problem(d, s)
         if problem: fail(problem)
         env[KEYS["claude"]["home_env"]] = str(platform_home(d))
@@ -5865,12 +5896,13 @@ def model_fields(s, cache=None, d=None):
 def can_view_agent(settings):
     """On staff hardware or for a host admin, every agent is visible.
     On a customer cloud VM, a non-admin member sees their own agents, agents
-    they manage, and shared business agents — never another member's private
-    owner-only agent."""
+    they manage, personal agents bound to them, and shared business agents —
+    never another member's private owner-only or personal agent."""
     if not customer_vm_runner() or is_host_admin(): return True
     if CALLER and settings.get("createdBy") == CALLER: return True
     managers = settings.get("managers") if isinstance(settings.get("managers"), list) else []
     if CALLER and CALLER in managers: return True
+    if CALLER and respond_to(settings) == "person" and (settings.get("principalEmail") or "").lower() == CALLER: return True
     return respond_to(settings) == "business"
 
 
@@ -5968,14 +6000,15 @@ def handle(req):
         # Whom it answers: staff unless it says otherwise ("anyone" here is an
         # older plugin's default, so it is staff too).
         audience, business = checked_audience(config.get("respondTo"), config.get("businessId"), explicit_anyone=False)
+        principal_email = checked_principal_email(config.get("principalEmail"), audience)
         dm_mode = checked_dm_respond_to(config.get("dmRespondTo"), audience)
         managers = checked_managers(config.get("managers"))
         assigned_by = config.get("assignedBy").strip().lower() if isinstance(config.get("assignedBy"), str) and CALLER_EMAIL.fullmatch(config.get("assignedBy").strip().lower()) else None
         access = config.get("access") or "full"
         if access not in ACCESS_PROFILES: fail("access is full or platform")
         if customer_vm_runner():
-            if audience not in ("business", "owner-only"):
-                fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+            if audience not in ("business", "person", "owner-only"):
+                fail("A customer cloud VM agent answers its business, one person, or only its owner (respondTo business, person or owner-only).")
             # Dedicated single-customer VMs run full-capability agents across all
             # harnesses and billing modes (normalizing legacy "platform" requests).
             access = "full"
@@ -5983,10 +6016,10 @@ def handle(req):
             if not platform_runner(): fail("This machine has no customer-facing runner yet. A Black 4 admin sets one up (machine/platform-user.sh).")
             if harness != "claude": fail("A customer-facing agent runs Claude Code: it is the harness whose tools Black 4 locks down.")
             if pays != "subscription": fail("A customer-facing agent pays with its creator's Claude subscription.")
-            if audience != "business": fail("A customer-facing agent answers one business: choose it (respondTo business, businessId).")
+            if audience not in ("business", "person"): fail("A customer-facing agent answers one business or person: choose it (respondTo business or person, businessId).")
         elif platform_runner():
             fail("This runner is for customer-facing agents only (access platform).")
-        elif audience == "business":
+        elif audience in ("business", "person"):
             fail(BUSINESS_NEEDS_PLATFORM)
         definition = checked_definition(config.get("definition"))
         secret = secrets.token_hex(32)
@@ -6002,7 +6035,10 @@ def handle(req):
             "harness": harness, "pays": pays, "model": model, "effort": effort, "compactAt": compact_at,
             "instructions": config.get("instructions") or "",
             **({"definition": definition} if definition else {}),
-            "respondTo": audience, "dmRespondTo": dm_mode, **({"businessId": business} if business else {}), "access": access,
+            "respondTo": audience, "dmRespondTo": dm_mode,
+            **({"businessId": business} if business else {}),
+            **({"principalEmail": principal_email} if principal_email else {}),
+            "access": access,
             **({"billingAccount": billing_account} if billing_account else {}),
             **({"managers": managers} if managers else {}),
             **({"assignedBy": assigned_by} if assigned_by else {}),
@@ -6027,7 +6063,9 @@ def handle(req):
             if not can_view_agent(s): continue
             as_agent(d, s)
             rows.append({"pubkey": d.name, "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s),
-                         "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
+                         "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
+                         **({"principalEmail": s["principalEmail"]} if s.get("principalEmail") else {}),
+                         "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "billingAccount": s.get("billingAccount") or "",
                          "managers": s.get("managers") or [], **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),
                          "heartbeat": heartbeat_minutes(s),
@@ -6080,19 +6118,25 @@ def handle(req):
             else: s.pop("managers", None)
         if isinstance(config.get("assignedBy"), str) and CALLER_EMAIL.fullmatch(config["assignedBy"].strip().lower()):
             s["assignedBy"] = config["assignedBy"].strip().lower()
-        if config.get("respondTo") is not None:
+        if config.get("respondTo") is not None or "principalEmail" in config:
             # As at provision: "anyone" from the Create form is an older plugin's default.
-            s["respondTo"], business = checked_audience(config["respondTo"], config.get("businessId", s.get("businessId")), explicit_anyone=False)
+            prev_audience = respond_to(s)
+            s["respondTo"], business = checked_audience(config.get("respondTo", prev_audience), config.get("businessId", s.get("businessId")), explicit_anyone=False)
+            principal_email = checked_principal_email(config.get("principalEmail", s.get("principalEmail")), s["respondTo"])
             if customer_vm_runner():
-                if s["respondTo"] not in ("business", "owner-only"):
-                    fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
-            elif (s["respondTo"] == "business") != (access_of(s) == "platform"):
-                fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] == "business" else "A customer-facing agent answers one business.")
+                if s["respondTo"] not in ("business", "person", "owner-only"):
+                    fail("A customer cloud VM agent answers its business, one person, or only its owner (respondTo business, person or owner-only).")
+            elif (s["respondTo"] in ("business", "person")) != (access_of(s) == "platform"):
+                fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] in ("business", "person") else "A customer-facing agent answers one business or person.")
             if business: s["businessId"] = business
             else: s.pop("businessId", None)
+            if principal_email: s["principalEmail"] = principal_email
+            else: s.pop("principalEmail", None)
         if config.get("dmRespondTo") is not None:
             s["dmRespondTo"] = checked_dm_respond_to(config["dmRespondTo"], respond_to(s))
-        elif respond_to(s) != "business" and dm_respond_to(s) == "allowlist":
+        elif respond_to(s) == "person" and config.get("respondTo") == "person":
+            s["dmRespondTo"] = "allowlist"
+        elif respond_to(s) not in ("business", "person") and dm_respond_to(s) == "allowlist":
             s["dmRespondTo"] = "owner-only"
         # What each heartbeat does, chosen with the agent ("" keeps Black 4's standard).
         prompt = (req.get("config") or {}).get("heartbeatPrompt")
@@ -6204,7 +6248,7 @@ def handle(req):
         # as it was; a new way of paying drops a model and effort not sent with
         # it, since the other sign-in offers its own. An activated agent
         # restarts on them.
-        audience_change = any(k in req for k in ("respondTo", "businessId", "dmRespondTo", "allow"))
+        audience_change = any(k in req for k in ("respondTo", "businessId", "principalEmail", "dmRespondTo", "allow"))
         if audience_change and CALLER is None and inside_any_agent():
             # Whom an agent answers is a person's choice, never the agent's own
             # (nor another agent's): an agent's shell runs agentctl as the admin.
@@ -6212,19 +6256,27 @@ def handle(req):
         if "allow" in req and (not isinstance(req["allow"], list) or any(not HEX64.match(str(k)) for k in req["allow"])):
             fail("allow is a list of public keys (64 hex characters each)")
         current = read_settings(d)
-        next_audience = respond_to(current)
-        if "respondTo" in req or "businessId" in req:
-            audience, business = checked_audience(req.get("respondTo", respond_to(current)), req.get("businessId", current.get("businessId")))
+        prev_audience = respond_to(current)
+        next_audience = prev_audience
+        audience, business, principal_email = prev_audience, current.get("businessId"), current.get("principalEmail")
+        if "respondTo" in req or "businessId" in req or "principalEmail" in req:
+            audience, business = checked_audience(req.get("respondTo", prev_audience), req.get("businessId", current.get("businessId")))
+            principal_email = checked_principal_email(req.get("principalEmail", current.get("principalEmail")), audience)
             next_audience = audience
             if customer_vm_runner():
-                if audience not in ("business", "owner-only"):
-                    fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
+                if audience not in ("business", "person", "owner-only"):
+                    fail("A customer cloud VM agent answers its business, one person, or only its owner (respondTo business, person or owner-only).")
             else:
-                if access_of(current) == "platform" and audience != "business": fail("A customer-facing agent answers one business.")
-                if access_of(current) != "platform" and audience == "business": fail(BUSINESS_NEEDS_PLATFORM)
-        next_dm = checked_dm_respond_to(req["dmRespondTo"], next_audience) if "dmRespondTo" in req else (
-            "owner-only" if next_audience != "business" and dm_respond_to(current) == "allowlist" else dm_respond_to(current)
-        )
+                if access_of(current) == "platform" and audience not in ("business", "person"): fail("A customer-facing agent answers one business or person.")
+                if access_of(current) != "platform" and audience in ("business", "person"): fail(BUSINESS_NEEDS_PLATFORM)
+        if "dmRespondTo" in req:
+            next_dm = checked_dm_respond_to(req["dmRespondTo"], next_audience)
+        elif next_audience == "person" and prev_audience != "person":
+            next_dm = "allowlist"
+        elif next_audience not in ("business", "person") and dm_respond_to(current) == "allowlist":
+            next_dm = "owner-only"
+        else:
+            next_dm = dm_respond_to(current)
         next_billing = checked_billing_account(req["billingAccount"]) if "billingAccount" in req else (current.get("billingAccount") or "")
         next_managers = checked_managers(req["managers"]) if "managers" in req else None
         if access_of(current) == "platform" and req.get("pays") not in (None, "", "subscription"):
@@ -6252,11 +6304,14 @@ def handle(req):
                 alerts = checked_alerts(req["alerts"])
                 if alerts: s["alerts"] = alerts
                 else: s.pop("alerts", None)
-            if "respondTo" in req or "businessId" in req:
-                if (audience, business) != (respond_to(s), s.get("businessId")): (d / "audience.json").unlink(missing_ok=True)
+            if "respondTo" in req or "businessId" in req or "principalEmail" in req:
+                if (audience, business, principal_email) != (respond_to(s), s.get("businessId"), s.get("principalEmail")):
+                    (d / "audience.json").unlink(missing_ok=True)
                 s["respondTo"] = audience
                 if business: s["businessId"] = business
                 else: s.pop("businessId", None)
+                if principal_email: s["principalEmail"] = principal_email
+                else: s.pop("principalEmail", None)
             if "dmRespondTo" in req or next_dm != dm_respond_to(s):
                 s["dmRespondTo"] = next_dm
             if "allow" in req: s["allow"] = list(dict.fromkeys(str(k) for k in req["allow"]))
@@ -6266,6 +6321,7 @@ def handle(req):
             alerts_only = set(req) <= {"op", "pubkey", "alerts"}
             applied = apply_change(d, me, locked=True) if s.get("auth") and not alerts_only else {}
         return {"ok": True, "pays": pays, "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
+                **({"principalEmail": s["principalEmail"]} if s.get("principalEmail") else {}),
                 "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
                 "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
 
@@ -6303,6 +6359,7 @@ def handle(req):
         r = restarts(d)
         return {"ok": True, "running": bool(running(d)), "activated": bool(s.get("auth")),
                 "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
+                **({"principalEmail": s["principalEmail"]} if s.get("principalEmail") else {}),
                 "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
                 **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),
                 "audience": audience_view(d, s), "allow": s.get("allow") or [],

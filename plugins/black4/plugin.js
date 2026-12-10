@@ -6952,6 +6952,18 @@ function reviewByline(review, item) {
   return { maker, origin };
 }
 
+/** Publish-time artifact checks for one review item, when Black 4 sent them
+ * (staff only). Returns null on older servers or customer views. */
+function reviewChecksSummary(review, item) {
+  const checks = review?.checks;
+  if (!checks || typeof checks !== "object" || !Number.isFinite(checks.score)) return null;
+  const all = Array.isArray(checks.findings) ? checks.findings : [];
+  const findings = all.filter((entry) => entry && typeof entry.message === "string" && (!entry.itemKey || !item?.key || entry.itemKey === item.key));
+  const warnings = findings.filter((entry) => entry.severity === "warning").length;
+  const notes = findings.filter((entry) => entry.severity !== "warning").length;
+  return { score: Math.round(checks.score), warnings, notes, ready: warnings === 0, summary: typeof checks.summary === "string" ? checks.summary : "", findings };
+}
+
 /** What a redo replaces, in words: Platform Control's `supersedes` on a
  * review (Reject is final, so redone work comes back as a new review naming
  * the rejected one). Null when it replaces nothing. */
@@ -7179,12 +7191,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       } else tokens.delete(id);
       const after = meta?.previews?.[item.key];
       const before = meta?.beforePreviews?.[item.key];
-      if (after || before) previews.set(id, { after, before }); else previews.delete(id);
-      // Captures of the item's page (and of its before page), desktop width.
+      const search = meta?.searchPreviews?.[item.key];
+      if (after || before || search) previews.set(id, { after, before, search }); else previews.delete(id);
+      // Captures of the item's page (and of its before/search pages), desktop width.
       const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
-      if (capture || beforeCapture) captures.set(id, { capture, beforeCapture }); else captures.delete(id);
+      const searchCapture = shot(meta?.searchCaptures?.[item.key]);
+      if (capture || beforeCapture || searchCapture) captures.set(id, { capture, beforeCapture, searchCapture }); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
@@ -7372,7 +7386,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   /** The link the server gave now for one of the item's pictures. */
   const mediaLink = (id, which) => {
     const shots = captures.get(id);
-    return which === "capture" ? shots?.capture : which === "beforeCapture" ? shots?.beforeCapture : previews.get(id)?.[which];
+    return which === "capture" ? shots?.capture : which === "beforeCapture" ? shots?.beforeCapture : which === "searchCapture" ? shots?.searchCapture : previews.get(id)?.[which];
   };
   /** Pictures are kept by the exact link they were read from, so a new
    * version's work never shows an older version's picture, even one whose
@@ -7382,7 +7396,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const id = reviewItemId(businessId, assetId, key);
     const link = mediaLink(id, which);
     const version = cachedReview(businessId, assetId)?.items?.find((entry) => entry.key === key)?.version;
-    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: which === "capture" || which === "beforeCapture" });
+    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: which === "capture" || which === "beforeCapture" || which === "searchCapture" });
   };
   /** The capture the queue lists for a review (a later platform slice), once read. */
   const queuePicture = (entry) => {
@@ -7601,11 +7615,20 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     hasBefore: (businessId, assetId, key) => /^image\//.test(String(previews.get(reviewItemId(businessId, assetId, key))?.before?.contentType ?? "")),
     hasBeforeCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.beforeCapture,
+    hasSearchCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.searchCapture,
     queuePicture,
     /** The work's own preview link (a page or file the server shared for
      * showing the work), or null. Never a decision token. */
     preview: (businessId, assetId, key) => {
       const link = previews.get(reviewItemId(businessId, assetId, key))?.after;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
+    beforePreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.before;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
+    searchPreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.search;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
     receipt: (id) => receipts.get(id) ?? null,
@@ -7763,21 +7786,47 @@ function reviewScreens(React, store, bridge) {
     /** The agent's artifact, live: the review's own preview of the work (never
      * the review application), with the platform's capture behind it while it loads. */
     page({ review, item, link }) {
-      const hasBefore = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      const beforeLink = store.beforePreview(review.businessId, review.assetId, item.key);
+      const hasBeforeCapture = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      const hasBefore = !!(beforeLink || hasBeforeCapture);
+      const searchLink = store.searchPreview(review.businessId, review.assetId, item.key);
+      const hasSearchCapture = store.hasSearchCapture(review.businessId, review.assetId, item.key);
+      const hasSearch = !!(searchLink || hasSearchCapture);
       const [which, setWhich] = React.useState("after");
-      const shown = hasBefore ? which : "after";
+      const shown = which === "before" && hasBefore ? "before" : which === "search" && hasSearch ? "search" : "after";
       const capture = usePicture(review, item, store.pictureKind(review.businessId, review.assetId, item.key) === "capture" ? "capture" : null);
-      const before = usePicture(review, item, hasBefore && shown === "before" ? "beforeCapture" : null);
-      const toolbar = hasBefore ? [Caption(item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-        items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null;
-      if (shown === "before") return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser }, h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      const before = usePicture(review, item, hasBeforeCapture && shown === "before" ? "beforeCapture" : null);
+      const searchShot = usePicture(review, item, hasSearchCapture && shown === "search" ? "searchCapture" : null);
+      const checks = reviewChecksSummary(review, item);
+      const tabItems = [
+        ...(hasBefore ? [{ value: "before", label: "Now" }] : []),
+        { value: "after", label: "After" },
+        ...(hasSearch ? [{ value: "search", label: "Search" }] : []),
+      ];
+      const toolbar = tabItems.length > 1 || checks
+        ? [
+          checks
+            ? h(Actions, { key: "meta" },
+                h(Badge, { key: "checks", tone: checks.ready ? "success" : "neutral" },
+                  checks.ready ? `Ready · ${checks.score}` : `${checks.warnings} ${checks.warnings === 1 ? "warning" : "warnings"}`),
+                Caption(item.title))
+            : Caption(item.title),
+          tabItems.length > 1
+            ? h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich, items: tabItems })
+            : null,
+        ].filter(Boolean)
+        : null;
+      const frame = (activeLink, activeShot, label, alt) => (
+        bridge.browser && activeLink
+          ? h(ui.Layers, { key: activeLink }, activeShot ? h(CanvasImage, { src: activeShot, alt }) : null,
+              h(bridge.browser, { url: activeLink, storage: "black4-review-work", label }))
+          : activeShot ? h(CanvasImage, { src: activeShot, alt })
+            : Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here.")
+      );
+      if (shown === "before") return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser }, frame(beforeLink, before, `The page now: ${item.title}`, `${item.title}: now`));
+      if (shown === "search") return h(Canvas, { label: `Search preview: ${item.title}`, toolbar, fit: !!bridge.browser }, frame(searchLink, searchShot, `Search preview: ${item.title}`, `${item.title}: search`));
       // The live page over its capture: the capture shows until the page paints.
-      return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser },
-        bridge.browser
-          ? h(ui.Layers, { key: link }, capture ? h(CanvasImage, { src: capture, alt: item.title }) : null,
-              h(bridge.browser, { url: link, storage: "black4-review-work", label: `The work: ${item.title}` }))
-          : capture ? h(CanvasImage, { src: capture, alt: item.title })
-            : Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
+      return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser }, frame(link, capture, `The work: ${item.title}`, item.title));
     },
     /** An image, large, with Now / After when there is a before. */
     media({ review, item }) {
@@ -7823,8 +7872,23 @@ function reviewScreens(React, store, bridge) {
     const own = reviewGoalsOf(item.goals ?? review.goals);
     const goals = own.length ? own : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const assignee = reviewAssigneeOf(review, item);
+    const checks = reviewChecksSummary(review, item);
     return h(Disclosure, { title: "Details", glyph: "gear" },
       h(Stack, { gap: 4 },
+        checks ? h("div", null, h(SectionTitle, { title: `Publish checks · ${checks.score}/100` }),
+          h(Group, null,
+            ...(checks.findings.length
+              ? checks.findings.map((finding, index) => h(Row, {
+                key: `${finding.id}-${index}`,
+                title: finding.message,
+                description: finding.fix,
+                trailing: h(Badge, { tone: "neutral" }, finding.severity === "warning" ? "Check" : "Note"),
+              }))
+              : [h(Row, { key: "pass", title: "All publish checks passed", description: checks.summary || "Meets the Black 4 review standard.", trailing: h(Badge, { tone: "success" }, "Ready") })]))) : null,
+        brief.before && brief.after && brief.before !== brief.after
+          ? h("div", null, h(SectionTitle, { title: "Before and after" }),
+              h(ChangeTable, { rows: [{ label: "", before: brief.before, after: brief.after, changed: true }] }))
+          : null,
         h(Group, null,
           row("Recommendation", card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : ""),
           row("Stake", card.stake?.text),
@@ -9080,7 +9144,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent };
+export { reviewScreens, reviewReplaces, reviewChecksSummary, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Agents Work: bundled explainer guide & setup summary ----------------

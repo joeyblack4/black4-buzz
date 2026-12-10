@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
-const { reviewData, reviewReplaces, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, wordDiff, REVIEW_UNDO_MS,
+const { reviewData, reviewReplaces, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewChecksSummary, wordDiff, REVIEW_UNDO_MS,
   reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens } = await freshPlugin();
 
 const token = (n) => `b4rd_${String(n).padEnd(43, "x")}`;
@@ -711,4 +711,41 @@ test("shelve and unshelve use the single-use voidToken, update the queue, and re
   assert.deepEqual(calls.filter((call) => call.name.endsWith("_review")).map((call) => call.name), [
     "open_review", "shelve_review", "open_review", "unshelve_review", "open_review",
   ]);
+});
+
+test("live beforePreview, searchPreview, searchCapture and staff publish checks are exposed without leaking tokens", async () => {
+  const checkedReview = {
+    ...bakery({ version: 2 }),
+    checks: {
+      rules: "black4.review-check/2026-12-10.1",
+      score: 90,
+      warnings: 1,
+      notes: 0,
+      summary: "Score 90/100 with 1 warning.",
+      findings: [
+        { id: "placeholder_on_publish", severity: "warning", itemKey: "hero", message: "Placeholder found.", fix: "Bundle the real photo." },
+        { id: "remote_cms_draft", severity: "warning", itemKey: "price", message: "Draft write.", fix: "Publish live." },
+      ],
+    },
+  };
+  const { store } = data({
+    open_review: () => tool(checkedReview, {
+      decisionTokens: {},
+      previews: { hero: { url: "https://content.example.test/v/1/after.html", contentType: "text/html" } },
+      beforePreviews: { hero: { url: "https://content.example.test/v/1/before.html", contentType: "text/html" } },
+      searchPreviews: { hero: { url: "https://content.example.test/v/1/serp.html", contentType: "text/html" } },
+      searchCaptures: { hero: { desktop: { url: "https://content.example.test/v/1/serp.jpg", contentType: "image/jpeg" } } },
+    }),
+  });
+  const review = await store.open({ businessId: "business-crumb", assetId: "rv_bakery" });
+  assert.equal(store.preview("business-crumb", "rv_bakery", "hero"), "https://content.example.test/v/1/after.html");
+  assert.equal(store.beforePreview("business-crumb", "rv_bakery", "hero"), "https://content.example.test/v/1/before.html");
+  assert.equal(store.searchPreview("business-crumb", "rv_bakery", "hero"), "https://content.example.test/v/1/serp.html");
+  assert.equal(store.hasSearchCapture("business-crumb", "rv_bakery", "hero"), true);
+  const heroChecks = reviewChecksSummary(review, review.items[0]);
+  assert.equal(heroChecks.ready, false);
+  assert.equal(heroChecks.warnings, 1);
+  assert.equal(heroChecks.findings.length, 1);
+  assert.equal(heroChecks.findings[0].id, "placeholder_on_publish");
+  assert.equal(reviewChecksSummary(bakery(), review.items[0]), null);
 });

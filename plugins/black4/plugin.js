@@ -1642,6 +1642,15 @@ export function apply(ctx) {
   try { fleetTeamMarks(ctx, teams); } catch (error) { console.warn("[black4] team labels failed:", error); }
   // What Black 4 hosts say about the person's agents, for How Agents Work.
   const guideHosted = hostedAgentsStore();
+  const ensureOwnerKeyLinked = async () => {
+    if (state.agentLink?.status === "linked") return;
+    await checkLink({ link: true });
+    if (state.agentLink?.status === "linked") return;
+    if (state.agentLink?.status === "approval") {
+      throw new Error("Approve the Black 4 prompt first, then try accepting again.");
+    }
+    throw new Error(state.agentLink?.message || "Link your Buzz identity in Settings → Black 4 before accepting this assistant.");
+  };
   const hardware = hardwareSlot(ctx, {
     guide: guideHosted,
     report: (error) => {
@@ -1664,7 +1673,7 @@ export function apply(ctx) {
     assignments: {
       list: (opts = {}) => fetchAgentAssignments({ request: hostRequest, session, ...opts }),
       create: (hostId, assignment) => createAgentAssignment({ request: hostRequest, session, hostId, assignment }),
-      accept: (assignment) => acceptAssignedCloudAgent({ agents: ctx.agents, request: hostRequest, session, assignment }),
+      accept: (assignment) => acceptAssignedCloudAgent({ agents: ctx.agents, request: hostRequest, session, assignment, ensureLinked: ensureOwnerKeyLinked }),
       revoke: (hostId, assignmentId) => revokeAgentAssignment({ request: hostRequest, session, hostId, assignmentId }),
       canCreate: () => typeof ctx.agents?.create === "function",
       openAgent: (pubkey) => { try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: pubkey ? { agent: pubkey } : {} } }); } catch {} },
@@ -2583,6 +2592,7 @@ export function apply(ctx) {
           request: hostRequest,
           session,
           assignment,
+          ensureLinked: ensureOwnerKeyLinked,
         });
         setAccepted((prev) => ({ ...prev, [assignment.assignmentId]: { name: assignment.name, pubkey: result.pubkey } }));
         setAllRows((prev) => prev.filter((item) => item.assignmentId !== assignment.assignmentId));
@@ -3521,49 +3531,93 @@ export async function acceptAgentAssignment({ request, session, hostId, assignme
   return run(false);
 }
 
+const activatedAssignmentPubkeys = new Map();
+
+function existingActivatedPubkey(assignment) {
+  const fromOffer = typeof assignment?.provisionedAgentPubkey === "string" && assignment.activatedAt
+    ? assignment.provisionedAgentPubkey.trim().toLowerCase()
+    : "";
+  if (fromOffer) return fromOffer;
+  const cached = activatedAssignmentPubkeys.get(assignment?.assignmentId);
+  return typeof cached === "string" ? cached : "";
+}
+
 /** Accepts one assigned cloud assistant on behalf of the signed-in person:
- * creates the agent under the person's verified Buzz identity (NIP-OA owner) on
- * their business's cloud host with `assignmentId`, then records acceptance. */
-export async function acceptAssignedCloudAgent({ agents, request, session, assignment, apiOrigin = API_ORIGIN } = {}) {
+ * ensures their Buzz key is linked, creates the agent under their verified Buzz
+ * identity (NIP-OA owner) on their business's cloud host with `assignmentId`,
+ * then records acceptance. When the offer is already activated (e.g. retrying
+ * after a failed final `/accept` POST), resumes `/accept` directly instead of
+ * re-invoking `agents.create` so Buzz Desktop never rejects an existing key. */
+export async function acceptAssignedCloudAgent({ agents, request, session, assignment, ensureLinked, apiOrigin = API_ORIGIN } = {}) {
+  if (!assignment?.assignmentId || !assignment?.hostId) {
+    throw new Error("Assignment details are incomplete.");
+  }
+  const finishAccept = async (pubkey) => {
+    await acceptAgentAssignment({
+      request,
+      session,
+      hostId: assignment.hostId,
+      assignmentId: assignment.assignmentId,
+      agentPubkey: pubkey,
+      apiOrigin,
+    });
+    activatedAssignmentPubkeys.delete(assignment.assignmentId);
+    return { pubkey, assignment };
+  };
+
+  const resumedPubkey = existingActivatedPubkey(assignment);
+  if (resumedPubkey) {
+    return finishAccept(resumedPubkey);
+  }
+
   if (!agents || typeof agents.create !== "function") {
     throw new Error("This Buzz version cannot create cloud agents from settings.");
   }
-  if (!assignment?.assignmentId || !assignment?.hostId) {
-    throw new Error("Assignment details are incomplete.");
+  if (typeof ensureLinked === "function") {
+    await ensureLinked();
   }
   const typeKey = `ai.black4/cloud-${assignment.hostId}`;
   const types = (() => { try { return agents.types?.() ?? []; } catch { return []; } })();
   const matched = types.find((entry) => entry?.key === typeKey || entry?.id === `cloud-${assignment.hostId}`);
   const targetType = matched?.key ?? typeKey;
   const usesPool = assignment.billingMode === "business_pool";
-  const created = await agents.create({
-    type: targetType,
-    name: assignment.name,
-    config: {
-      machine: assignment.hostId,
-      assignmentId: assignment.assignmentId,
-      harness: assignment.harness || "claude",
-      ...(assignment.model ? { model: assignment.model } : {}),
-      ...(assignment.effort ? { effort: assignment.effort } : {}),
-      instructions: assignment.instructions || "",
-      respondTo: assignment.respondTo || "owner-only",
-      dmRespondTo: assignment.dmRespondTo || "owner-only",
-      billingAccount: usesPool ? "business-pool" : "",
-      ...(usesPool ? { pays: "key" } : {}),
-      access: "full",
-    },
-  });
-  const pubkey = created?.pubkey;
+  let pubkey = "";
+  try {
+    const created = await agents.create({
+      type: targetType,
+      name: assignment.name,
+      config: {
+        machine: assignment.hostId,
+        assignmentId: assignment.assignmentId,
+        harness: assignment.harness || "claude",
+        ...(assignment.model ? { model: assignment.model } : {}),
+        ...(assignment.effort ? { effort: assignment.effort } : {}),
+        instructions: assignment.instructions || "",
+        respondTo: assignment.respondTo || "owner-only",
+        dmRespondTo: assignment.dmRespondTo || "owner-only",
+        billingAccount: usesPool ? "business-pool" : "",
+        ...(usesPool ? { pays: "key" } : {}),
+        access: "full",
+      },
+    });
+    pubkey = created?.pubkey ?? "";
+  } catch (createError) {
+    try {
+      const freshRows = await fetchAgentAssignments({ request, session, status: "pending", apiOrigin });
+      const fresh = Array.isArray(freshRows)
+        ? freshRows.find((row) => row?.assignmentId === assignment.assignmentId)
+        : null;
+      const freshPubkey = existingActivatedPubkey(fresh);
+      if (freshPubkey) {
+        activatedAssignmentPubkeys.set(assignment.assignmentId, freshPubkey);
+        return finishAccept(freshPubkey);
+      }
+    } catch {}
+    throw createError;
+  }
   if (!pubkey) throw new Error("Buzz created the assistant without a public key.");
-  await acceptAgentAssignment({
-    request,
-    session,
-    hostId: assignment.hostId,
-    assignmentId: assignment.assignmentId,
-    agentPubkey: pubkey,
-    apiOrigin,
-  });
-  return { pubkey, assignment };
+  activatedAssignmentPubkeys.set(assignment.assignmentId, pubkey);
+  return finishAccept(pubkey);
 }
 // The first `models` after a new Claude sign-in lists its models and proves the
 // default answers, which takes the machine some seconds; then it is cached.

@@ -338,3 +338,92 @@ test("personalAssignmentScreens render errors, other-community offers, back navi
   assert.match(createPersonalText, /own model credentials/);
   assert.match(createPersonalText, /Give the assistant a name\./);
 });
+
+test("acceptAssignedCloudAgent resumes /accept without re-creating after a failed final POST or on a server-activated offer", async () => {
+  const pubkey = "e".repeat(64);
+  let createCalls = 0;
+  let acceptCalls = 0;
+  const agents = {
+    types: () => [{ key: "ai.black4/cloud-meadowlark", id: "cloud-meadowlark" }],
+    async create() {
+      createCalls += 1;
+      if (createCalls > 1) throw new Error("Agent key already exists in Buzz");
+      return { pubkey };
+    },
+  };
+  const session = { accessToken: async () => "tok" };
+  const assignment = {
+    assignmentId: "caa_retry_1",
+    hostId: "meadowlark",
+    name: "Karen's Assistant",
+    harness: "claude",
+    billingMode: "business_pool",
+  };
+  const request = async ({ url, method, body }) => {
+    if (method === "POST" && url.endsWith("/accept")) {
+      acceptCalls += 1;
+      assert.equal(JSON.parse(body).agentPubkey, pubkey);
+      if (acceptCalls === 1) return { status: 503, body: JSON.stringify({ error: "temporary_outage", message: "Try again." }) };
+      return { status: 200, body: JSON.stringify({ assignment: { ...assignment, status: "accepted", agentPubkey: pubkey } }) };
+    }
+    return { status: 404, body: "{}" };
+  };
+
+  // First attempt: agents.create succeeds, final /accept fails with 503.
+  await assert.rejects(() => acceptAssignedCloudAgent({ agents, request, session, assignment }), /Try again/);
+  assert.equal(createCalls, 1);
+  assert.equal(acceptCalls, 1);
+
+  // Immediate retry: skips agents.create and completes /accept with the exact same pubkey.
+  const resumed = await acceptAssignedCloudAgent({ agents, request, session, assignment });
+  assert.equal(resumed.pubkey, pubkey);
+  assert.equal(createCalls, 1);
+  assert.equal(acceptCalls, 2);
+
+  // Cold-start retry with server-recorded provisionedAgentPubkey + activatedAt skips agents.create completely.
+  let coldCreateCalls = 0;
+  let coldAcceptBody = null;
+  const coldResult = await acceptAssignedCloudAgent({
+    agents: { create: async () => { coldCreateCalls += 1; throw new Error("should not call create"); } },
+    session,
+    assignment: { ...assignment, assignmentId: "caa_retry_2", provisionedAgentPubkey: pubkey, activatedAt: "2026-12-10T21:50:00Z" },
+    request: async ({ body }) => { coldAcceptBody = JSON.parse(body); return { status: 200, body: JSON.stringify({ assignment: { status: "accepted" } }) }; },
+  });
+  assert.equal(coldCreateCalls, 0);
+  assert.equal(coldResult.pubkey, pubkey);
+  assert.equal(coldAcceptBody.agentPubkey, pubkey);
+
+  // Stale offer where Buzz Desktop refuses duplicate create falls back to fresh server pending state and completes /accept.
+  let fallbackAcceptBody = null;
+  const staleResult = await acceptAssignedCloudAgent({
+    agents: { types: () => [], create: async () => { throw new Error("Agent key already listed"); } },
+    session,
+    assignment: { ...assignment, assignmentId: "caa_retry_3" },
+    request: async ({ url, method, body }) => {
+      if (method === "GET" && url.includes("/v1/agent-hosts/assignments")) {
+        return { status: 200, body: JSON.stringify({ assignments: [{ ...assignment, assignmentId: "caa_retry_3", provisionedAgentPubkey: pubkey, activatedAt: "2026-12-10T21:51:00Z" }] }) };
+      }
+      if (method === "POST" && url.endsWith("/accept")) {
+        fallbackAcceptBody = JSON.parse(body);
+        return { status: 200, body: JSON.stringify({ assignment: { status: "accepted" } }) };
+      }
+      return { status: 404, body: "{}" };
+    },
+  });
+  assert.equal(staleResult.pubkey, pubkey);
+  assert.equal(fallbackAcceptBody.agentPubkey, pubkey);
+
+  // Unlinked Buzz identity stops before agents.create so no orphaned agent is provisioned.
+  let orphanCreateCalls = 0;
+  await assert.rejects(
+    () => acceptAssignedCloudAgent({
+      agents: { create: async () => { orphanCreateCalls += 1; return { pubkey }; } },
+      session,
+      assignment: { ...assignment, assignmentId: "caa_unlinked" },
+      ensureLinked: async () => { throw new Error("Link your Buzz identity first."); },
+      request,
+    }),
+    /Link your Buzz identity first/,
+  );
+  assert.equal(orphanCreateCalls, 0);
+});

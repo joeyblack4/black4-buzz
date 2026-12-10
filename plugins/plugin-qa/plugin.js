@@ -2250,6 +2250,9 @@ export function createQaPolicy({
   let session = null;
   let seq = 0;
   let version = 0;
+  // The per-minute window belongs to the computer, not the run: stopping and
+  // starting a run does not reset it.
+  let recentTriggers = [];
 
   const load = () => {
     try {
@@ -2294,7 +2297,7 @@ export function createQaPolicy({
   const budgets = () => {
     rollDay();
     const at = now();
-    const minute = session ? session.triggers.filter((time) => at - time < 60_000).length : 0;
+    const minute = recentTriggers.filter((time) => time <= at && at - time < 60_000).length;
     return {
       actionsRemaining: session ? Math.max(0, settings.maxActionsPerSession - session.actions) : settings.maxActionsPerSession,
       chatTriggersRemaining: session ? Math.max(0, settings.maxChatTriggersPerSession - session.triggers.length) : settings.maxChatTriggersPerSession,
@@ -2489,9 +2492,11 @@ export function createQaPolicy({
           const pubkey = String(mention?.pubkey ?? "").toLowerCase();
           if (!pubkey) return deny("mention_unknown");
           if (pubkey === driver) return deny("self_mention");
-          if (mention.agent === true) { if (!settings.allowedTargetAgentPubkeys.includes(pubkey)) return deny("target_not_allowed"); }
-          else if (settings.allowedTargetAgentPubkeys.includes(pubkey)) { /* An allowed target agent. */ }
-          else if (!settings.allowHumanMentions) return deny("human_mention_blocked");
+          if (settings.allowedTargetAgentPubkeys.includes(pubkey)) continue;
+          if (mention.agent === true) return deny("target_not_allowed");
+          // Only a mention known to be a person can pass as one: an unknown kind could be a production agent.
+          if (mention.agent !== false) return deny("mention_kind_unknown");
+          if (!settings.allowHumanMentions) return deny("human_mention_blocked");
         }
         if (active.actions >= settings.maxActionsPerSession) return deny("action_budget_spent");
         const wakes = trigger || (Array.isArray(mentions) && mentions.length > 0 && kind === "chat");
@@ -2499,11 +2504,12 @@ export function createQaPolicy({
           if (kind !== "chat") return deny("trigger_outside_chat");
           rollDay();
           const at = now();
-          active.triggers = active.triggers.filter((time) => time <= at);
+          recentTriggers = recentTriggers.filter((time) => time <= at && at - time < 60_000);
           if (active.triggers.length >= settings.maxChatTriggersPerSession) return deny("chat_budget_spent");
-          if (active.triggers.filter((time) => at - time < 60_000).length >= settings.maxChatTriggersPerMinute) return deny("rate_limited");
+          if (recentTriggers.length >= settings.maxChatTriggersPerMinute) return deny("rate_limited");
           if (daily.count >= settings.maxDailyChatTriggers) return deny("daily_budget_spent");
           active.triggers.push(at);
+          recentTriggers.push(at);
           daily = { day: daily.day, count: daily.count + 1 };
         }
         active.actions += 1;

@@ -161,12 +161,14 @@ test("mentions must name allowed test agents: no production agents, no self, no 
   const mention = (mentions) => policy.checkAction(driver, { sessionId, kind: "chat", channelId: QA_CHANNEL, channelKind: "channel", mentions });
   assert.equal(mention([{ pubkey: PROD_AGENT, agent: true }]).denied, "target_not_allowed");
   assert.equal(mention([{ pubkey: DRIVER, agent: true }]).denied, "self_mention");
-  assert.equal(mention([{ pubkey: HUMAN }]).denied, "human_mention_blocked");
+  assert.equal(mention([{ pubkey: HUMAN, agent: false }]).denied, "human_mention_blocked");
+  assert.equal(mention([{ pubkey: HUMAN }]).denied, "mention_kind_unknown");
   assert.equal(mention([{}]).denied, "mention_unknown");
   assert.equal(mention([{ pubkey: TARGET_AGENT, agent: true }, { pubkey: PROD_AGENT, agent: true }]).denied, "target_not_allowed", "one bad mention blocks the send");
   assert.equal(mention([{ pubkey: TARGET_AGENT, agent: true }]).ok, true);
   policy.saveSettings({ allowHumanMentions: true });
-  assert.equal(mention([{ pubkey: HUMAN }]).ok, true);
+  assert.equal(mention([{ pubkey: HUMAN, agent: false }]).ok, true);
+  assert.equal(mention([{ pubkey: PROD_AGENT }]).denied, "mention_kind_unknown", "an unclassified mention never passes as a person");
   assert.equal(mention([{ pubkey: PROD_AGENT, agent: true }]).denied, "target_not_allowed", "human mentions never open production agents");
 });
 
@@ -395,4 +397,18 @@ test("sessions and audit entries name the driver, the signed-in viewer and the t
   assert.deepEqual(log[2].targetAgentPubkeys, [PROD_AGENT], "a refused target is still named");
   assert.equal(ended[0].driverPubkey, DRIVER);
   assert.equal(ended[0].viewer, viewer);
+});
+
+test("stopping and restarting a run does not reset the per-minute chat limit", () => {
+  const { policy, advance } = harness({ settings: { ...open, maxChatTriggersPerMinute: 2 } });
+  const send = (sessionId) => policy.checkAction(driver, { sessionId, kind: "chat", channelId: QA_CHANNEL, channelKind: "channel", trigger: true });
+  let { sessionId } = chatSession(policy);
+  assert.equal(send(sessionId).ok, true);
+  assert.equal(send(sessionId).ok, true);
+  policy.stop();
+  ({ sessionId } = chatSession(policy));
+  assert.equal(send(sessionId).denied, "rate_limited");
+  assert.equal(policy.budgets().chatTriggersThisMinuteRemaining, 0);
+  advance(60_000);
+  assert.equal(send(sessionId).ok, true);
 });

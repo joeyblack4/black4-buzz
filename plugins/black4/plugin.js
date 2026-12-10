@@ -1661,6 +1661,14 @@ export function apply(ctx) {
     call: callBlack4,
     openProfile: () => openInBrowser(`${BLACK4_APP_URL}/profile`),
     teams,
+    assignments: {
+      list: (opts = {}) => fetchAgentAssignments({ request: hostRequest, session, ...opts }),
+      create: (hostId, assignment) => createAgentAssignment({ request: hostRequest, session, hostId, assignment }),
+      accept: (assignment) => acceptAssignedCloudAgent({ agents: ctx.agents, request: hostRequest, session, assignment }),
+      revoke: (hostId, assignmentId) => revokeAgentAssignment({ request: hostRequest, session, hostId, assignmentId }),
+      canCreate: () => typeof ctx.agents?.create === "function",
+      openAgent: (pubkey) => { try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: pubkey ? { agent: pubkey } : {} } }); } catch {} },
+    },
     // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
     openGuide,
@@ -2539,14 +2547,18 @@ export function apply(ctx) {
     const [accepted, setAccepted] = React.useState({});
     const [busyId, setBusyId] = React.useState("");
     const [error, setError] = React.useState("");
+    const currentViewer = { email: state.account?.email ?? null };
 
     React.useEffect(() => {
       let alive = true;
       void fetchAgentAssignments({ request: hostRequest, session, status: "pending" })
-        .then((rows) => { if (alive && Array.isArray(rows)) setItems(rows); })
+        .then((rows) => {
+          if (!alive || !Array.isArray(rows)) return;
+          setItems(splitPendingAssignments(rows, currentViewer).mine);
+        })
         .catch(() => {});
       return () => { alive = false; };
-    }, []);
+    }, [state.account?.email]);
 
     if (!items.length && !Object.keys(accepted).length) return null;
     const openAgent = (pubkey) => {
@@ -2572,37 +2584,62 @@ export function apply(ctx) {
         setBusyId("");
       }
     };
+    const decline = async (assignment) => {
+      setBusyId(assignment.assignmentId);
+      setError("");
+      try {
+        await revokeAgentAssignment({
+          request: hostRequest,
+          session,
+          hostId: assignment.hostId,
+          assignmentId: assignment.assignmentId,
+        });
+        setItems((prev) => prev.filter((item) => item.assignmentId !== assignment.assignmentId));
+      } catch (failure) {
+        setError(`Couldn't decline ${assignment.name}: ${failure?.message ?? failure}`);
+      } finally {
+        setBusyId("");
+      }
+    };
 
     const acceptedList = Object.entries(accepted);
     return h(ui.Column, null,
-      h(ui.SectionTitle, { title: "Assigned to you" }),
+      h(ui.SectionTitle, { title: "Your personal assistant" }),
       h(ui.Group, null,
         ...items.map((assignment) => {
           const funded = assignment.billingMode === "business_pool" ? "Funded by your company's cloud pool" : "Runs on your credentials";
-          const privacy = assignment.respondTo === "business" ? "Shared with your team" : "Private to you — ready for direct messages";
+          const by = assignment.createdByEmail ? `Set up by ${assignment.createdByEmail} · ` : "";
+          const privacy = assignment.respondTo === "business" ? "Shared with your team" : "Private to you — ready for direct messages and Bestie";
           const working = busyId === assignment.assignmentId;
           return h(ui.Row, {
             key: assignment.assignmentId,
             title: assignment.name,
-            description: `${funded}. ${privacy}.`,
-            trailing: h(ui.Button, {
-              size: "sm",
-              variant: "prominent",
-              disabled: Boolean(busyId),
-              loading: working,
-              onClick: () => void accept(assignment),
-            }, working ? "Accepting…" : "Accept assistant"),
+            description: `${by}${funded}. ${privacy}.`,
+            trailing: h(ui.Actions, null,
+              h(ui.Button, {
+                size: "sm",
+                variant: "subtle",
+                disabled: Boolean(busyId),
+                onClick: () => void decline(assignment),
+              }, "Decline"),
+              h(ui.Button, {
+                size: "sm",
+                variant: "prominent",
+                disabled: Boolean(busyId),
+                loading: working,
+                onClick: () => void accept(assignment),
+              }, working ? "Setting up…" : "Accept assistant")),
           });
         }),
         ...acceptedList.map(([id, entry]) => h(ui.Row, {
           key: `accepted-${id}`,
-          title: entry.name,
-          description: "Ready in Buzz — open to message your assistant.",
+          title: `${entry.name} is ready`,
+          description: "Open it in Buzz to start a direct message, or set it as your Bestie so it keeps you briefed.",
           trailing: h(ui.Button, {
             size: "sm",
             variant: "prominent",
             onClick: () => openAgent(entry.pubkey),
-          }, "Message my assistant"),
+          }, "Open assistant"),
         }))),
       error ? ui.ErrorLine(error) : null);
   }
@@ -3394,6 +3431,55 @@ export async function fetchAgentAssignments({ request, session, apiOrigin = API_
     return Array.isArray(body?.assignments) ? body.assignments : null;
   };
   return ask(false);
+}
+
+/** Creates a pending 1:1 cloud assistant assignment for a teammate
+ * (`POST /v1/agent-hosts/:hostId/assignments`). */
+export async function createAgentAssignment({ request, session, hostId, assignment, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") {
+    throw new Error("Sign in to Black 4 first.");
+  }
+  const run = async (retried = false) => {
+    const token = await session.accessToken({ force: retried });
+    const response = await request({
+      url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(hostId)}/assignments`,
+      method: "POST",
+      timeoutMs: clampTimeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(assignment ?? {}),
+    });
+    if (response.status === 401 && !retried) return run(true);
+    const body = jsonOf(response.body ?? "");
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(body?.message || body?.error || `Could not create personal assistant (HTTP ${response.status}).`);
+    }
+    return body?.assignment ?? body;
+  };
+  return run(false);
+}
+
+/** Cancels or declines a pending cloud assistant assignment
+ * (`DELETE /v1/agent-hosts/:hostId/assignments/:assignmentId`). */
+export async function revokeAgentAssignment({ request, session, hostId, assignmentId, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") {
+    throw new Error("Sign in to Black 4 first.");
+  }
+  const run = async (retried = false) => {
+    const token = await session.accessToken({ force: retried });
+    const response = await request({
+      url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(hostId)}/assignments/${encodeURIComponent(assignmentId)}`,
+      method: "DELETE",
+      timeoutMs: clampTimeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+    });
+    if (response.status === 401 && !retried) return run(true);
+    const body = jsonOf(response.body ?? "");
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(body?.message || body?.error || `Could not cancel assignment (HTTP ${response.status}).`);
+    }
+    return body?.assignment ?? body;
+  };
+  return run(false);
 }
 
 /** Marks a pending cloud agent assignment accepted with the newly created agent's
@@ -10884,6 +10970,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
           const key = String(member.email).toLowerCase();
           peopleByEmail.set(key, {
             email: member.email,
+            workosUserId: member.workosUserId || null,
             name: member.name || null,
             role: BINDING_ROLE_LABELS[member.roleSlug] ?? member.roleSlug ?? undefined,
             staff: false,
@@ -11264,6 +11351,401 @@ function agentBuilderScreens(React, sourceInput) {
 }
 
 export { agentBuilderScreens };
+
+// ---- Personal cloud assistants: assign & accept (stock Buzz DM + Bestie) ----
+// Pure helpers and Buzz UI kit screens (kit/buzz-ui.js only) for the
+// admin-prepared personal assistant handoff:
+// 1. Admin / Black 4 staff creates a pending cloud_agent_assignment for a
+//    teammate on <Company> Cloud (funded by the company cloud pool, optional
+//    tool cap, private owner-only DM/Bestie).
+// 2. Teammate sees "Your personal assistant is ready" at the top of Black 4
+//    Team Agents (and Settings), clicks Accept, and Buzz creates the agent
+//    under their own Buzz key so stock Buzz lets them DM it and set it as
+//    their Bestie immediately.
+
+/** True when a cloud_agent_assignment is addressed to the signed-in viewer. */
+function assignmentForViewer(assignment, viewer) {
+  if (!assignment || !viewer) return false;
+  const viewerEmail = typeof viewer.email === "string" ? viewer.email.trim().toLowerCase() : "";
+  const assigneeEmail = typeof assignment.assigneeEmail === "string" ? assignment.assigneeEmail.trim().toLowerCase() : "";
+  if (viewerEmail && assigneeEmail && viewerEmail === assigneeEmail) return true;
+  if (viewer.workosUserId && assignment.assigneeWorkosUserId && viewer.workosUserId === assignment.assigneeWorkosUserId) return true;
+  return false;
+}
+
+/** Splits pending assignments into those addressed to the signed-in viewer
+ * (ready for them to Accept) and those waiting on other teammates (shown to
+ * admins/staff with a Cancel action). */
+function splitPendingAssignments(assignments = [], viewer = null) {
+  const mine = [];
+  const waiting = [];
+  for (const item of Array.isArray(assignments) ? assignments : []) {
+    if (!item || item.status !== "pending") continue;
+    if (assignmentForViewer(item, viewer)) mine.push(item);
+    else waiting.push(item);
+  }
+  return { mine, waiting };
+}
+
+/** Cloud hosts where the signed-in person is allowed to assign a personal
+ * assistant to a teammate (staff, business admin, or explicit canAssign grant). */
+function assignableCloudHosts(hosts = [], viewer = null) {
+  if (!Array.isArray(hosts)) return [];
+  const staff = viewer?.staff === true;
+  return hosts.filter((host) => {
+    if (!host || host.kind !== "cloud" || !host.businessId) return false;
+    if (staff) return true;
+    if (host.capabilities && typeof host.capabilities.canAssign === "boolean") return host.capabilities.canAssign;
+    return viewer?.admin === true;
+  });
+}
+
+/** Suggested default name for a teammate's personal assistant. */
+function defaultAssistantName(person) {
+  const raw = typeof person?.name === "string" && person.name.trim()
+    ? person.name.trim().split(/\s+/)[0]
+    : typeof person?.email === "string" && person.email.includes("@")
+      ? person.email.split("@")[0].split(/[._-]/)[0]
+      : "";
+  const clean = raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : "";
+  return clean ? `${clean}'s Assistant` : "Personal Assistant";
+}
+
+/** Builds the POST /v1/agent-hosts/:hostId/assignments body from form state.
+ * Throws a plain sentence if required fields are missing. */
+function buildPersonalAssignmentPayload(draft = {}) {
+  const email = typeof draft.assigneeEmail === "string" ? draft.assigneeEmail.trim().toLowerCase() : "";
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("Choose a teammate (or enter a valid work email).");
+  }
+  const name = typeof draft.name === "string" ? draft.name.trim() : "";
+  if (!name) throw new Error("Give the assistant a name.");
+  if (name.length > 80) throw new Error("Keep the assistant name under 80 characters.");
+  const instructions = typeof draft.instructions === "string" ? draft.instructions.trim().slice(0, 20_000) : "";
+  const harness = typeof draft.harness === "string" && draft.harness.trim() ? draft.harness.trim().toLowerCase() : "claude";
+  const billingMode = draft.billingMode === "personal" ? "personal" : "business_pool";
+  const payload = {
+    ...(typeof draft.assigneeWorkosUserId === "string" && draft.assigneeWorkosUserId.trim()
+      ? { assigneeWorkosUserId: draft.assigneeWorkosUserId.trim() }
+      : {}),
+    assigneeEmail: email,
+    name,
+    instructions,
+    harness,
+    billingMode,
+    respondTo: "owner-only",
+    dmRespondTo: "owner-only",
+  };
+  return payload;
+}
+
+/** Buzz UI kit screens for creating, waiting on, and accepting personal cloud
+ * assistants. Drawn strictly with kit/buzz-ui.js components. */
+function personalAssignmentScreens(React) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const {
+    Page, PanelHeader, PanelBody, SectionTitle, Group, Row, Button, Input, TextField,
+    Pill, SwitchRow, Checkbox, Disclosure, InfoCard, Stack, Actions, Caption, Heading,
+    Line, Alert, StatusBadge,
+  } = ui;
+
+  /** Shown prominently to a teammate who has pending (or just-accepted)
+   * personal cloud assistants ready to turn on under their own Buzz key. */
+  const PendingAssignmentsSection = ({
+    items = [],
+    accepted = [],
+    busyId = "",
+    error = "",
+    canCreate = true,
+    onAccept,
+    onDecline,
+    onOpenAgent,
+  }) => {
+    if (!items.length && !accepted.length) return null;
+    return h(Stack, { gap: 2 },
+      h(SectionTitle, { title: "Your personal assistant" }),
+      h(Group, null,
+        ...items.map((assignment) => {
+          const funded = assignment.billingMode === "business_pool"
+            ? "Funded by your company's cloud pool"
+            : "Runs on your credentials";
+          const by = assignment.createdByEmail ? `Set up by ${assignment.createdByEmail} · ` : "";
+          const working = busyId === assignment.assignmentId;
+          return h(Row, {
+            key: assignment.assignmentId,
+            title: assignment.name,
+            description: `${by}${funded}. Private to you — ready for direct messages and Bestie once you accept.`,
+            trailing: h(Actions, null,
+              onDecline ? h(Button, {
+                size: "sm",
+                variant: "subtle",
+                disabled: Boolean(busyId),
+                onClick: () => void onDecline(assignment),
+              }, "Decline") : null,
+              h(Button, {
+                size: "sm",
+                variant: "prominent",
+                disabled: Boolean(busyId) || !canCreate,
+                loading: working,
+                onClick: () => void onAccept?.(assignment),
+              }, working ? "Setting up…" : "Accept assistant")),
+          });
+        }),
+        ...accepted.map((entry) => h(Row, {
+          key: `accepted-${entry.assignmentId || entry.pubkey}`,
+          title: `${entry.name} is ready`,
+          description: "Open it in Buzz to start a direct message, or set it as your Bestie so it keeps you briefed.",
+          trailing: h(Button, {
+            size: "sm",
+            variant: "prominent",
+            onClick: () => onOpenAgent?.(entry.pubkey),
+          }, "Open assistant"),
+        }))),
+      error ? h(Alert, { tone: "danger" }, Line(error)) : null);
+  };
+
+  /** Shown to admins & Black 4 staff when personal assistants are waiting on
+   * teammates to click Accept in Buzz. */
+  const WaitingAssignmentsSection = ({
+    items = [],
+    hosts = [],
+    busyId = "",
+    error = "",
+    onCancel,
+  }) => {
+    if (!items.length) return null;
+    const hostLabelOf = (id) => hosts.find((entry) => entry.id === id)?.label ?? id;
+    return h(Stack, { gap: 2 },
+      h(SectionTitle, { title: "Waiting for teammates to accept" }),
+      h(Group, null,
+        ...items.map((assignment) => {
+          const working = busyId === assignment.assignmentId;
+          return h(Row, {
+            key: assignment.assignmentId,
+            title: assignment.name,
+            description: `For ${assignment.assigneeEmail} · Runs on ${hostLabelOf(assignment.hostId)}`,
+            trailing: h(Actions, null,
+              h(StatusBadge, { tone: "muted" }, "Waiting"),
+              onCancel ? h(Button, {
+                size: "sm",
+                variant: "subtle",
+                disabled: Boolean(busyId),
+                loading: working,
+                onClick: () => void onCancel(assignment),
+              }, "Cancel") : null),
+          });
+        })),
+      error ? h(Alert, { tone: "danger" }, Line(error)) : null);
+  };
+
+  /** Zero-jargon screen for Black 4 staff, Customer Admins, or permitted
+   * builders to prepare a personal cloud assistant for a teammate. */
+  const CreatePersonalAssistant = ({
+    hosts = [],
+    initialHostId = null,
+    viewer = null,
+    loadBusinessContext,
+    onCreate,
+    onClose,
+  }) => {
+    const defaultHost = hosts.find((entry) => entry.id === initialHostId) ?? hosts[0] ?? null;
+    const [hostId, setHostId] = React.useState(defaultHost?.id ?? "");
+    const [people, setPeople] = React.useState([]);
+    const [loadingContext, setLoadingContext] = React.useState(false);
+    const [assigneeEmail, setAssigneeEmail] = React.useState("");
+    const [assigneeWorkosUserId, setAssigneeWorkosUserId] = React.useState("");
+    const [name, setName] = React.useState("");
+    const [nameTouched, setNameTouched] = React.useState(false);
+    const [instructions, setInstructions] = React.useState("");
+    const [harness, setHarness] = React.useState("claude");
+    const [billingMode, setBillingMode] = React.useState("business_pool");
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    const selectedHost = hosts.find((entry) => entry.id === hostId) ?? defaultHost;
+
+    React.useEffect(() => {
+      if (!selectedHost?.businessId || typeof loadBusinessContext !== "function") return undefined;
+      let alive = true;
+      setLoadingContext(true);
+      void loadBusinessContext(selectedHost.businessId).then(
+        (ctxData) => {
+          if (!alive) return;
+          const nextPeople = (Array.isArray(ctxData?.people) ? ctxData.people : [])
+            .filter((p) => p?.email && !p.staff);
+          setPeople(nextPeople);
+          if (nextPeople.length > 0 && !nextPeople.some((p) => p.email.toLowerCase() === assigneeEmail.toLowerCase())) {
+            const first = nextPeople[0];
+            setAssigneeEmail(first.email);
+            setAssigneeWorkosUserId(first.workosUserId ?? "");
+            if (!nameTouched) setName(defaultAssistantName(first));
+          } else if (!nextPeople.length && viewer?.staff && viewer?.email && !assigneeEmail) {
+            setAssigneeEmail(viewer.email);
+          }
+        },
+        () => {},
+      ).finally(() => { if (alive) setLoadingContext(false); });
+      return () => { alive = false; };
+    }, [selectedHost?.businessId]);
+
+    const choosePerson = (email) => {
+      const match = people.find((p) => p.email.toLowerCase() === String(email).toLowerCase()) ?? null;
+      setAssigneeEmail(match?.email ?? String(email));
+      setAssigneeWorkosUserId(match?.workosUserId ?? "");
+      if (!nameTouched) setName(defaultAssistantName(match ?? { email }));
+    };
+
+    const submit = async () => {
+      setError("");
+      if (!selectedHost) { setError("Choose a cloud host first."); return; }
+      let payload;
+      try {
+        payload = buildPersonalAssignmentPayload({
+          assigneeWorkosUserId,
+          assigneeEmail,
+          name,
+          instructions,
+          harness,
+          billingMode,
+        });
+      } catch (validationError) {
+        setError(String(validationError?.message ?? validationError));
+        return;
+      }
+      setBusy(true);
+      try {
+        const created = await onCreate(selectedHost.id, payload);
+        onClose?.(created);
+      } catch (failure) {
+        setError(String(failure?.message ?? failure));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const personOptions = people.map((p) => ({
+      id: p.email,
+      label: p.name ? `${p.name} (${p.email})` : p.email,
+      detail: p.role,
+    }));
+    const hostLabel = selectedHost?.label ?? "Company Cloud";
+    const personLabel = people.find((p) => p.email.toLowerCase() === assigneeEmail.toLowerCase())?.name || assigneeEmail || "your teammate";
+
+    return h(Page, { label: "Set up personal assistant", fill: true },
+      h(PanelHeader, {
+        title: "New personal assistant",
+        onBack: () => onClose?.(null),
+      }),
+      h(PanelBody, null,
+        h(Stack, { gap: 4 },
+          Heading("Create a personal cloud assistant for a teammate"),
+          h(InfoCard, {
+            glyph: "user",
+            tone: "blue",
+            title: `Private to ${personLabel}`,
+            lead: `Runs on ${hostLabel} and is funded by the company cloud pool.`,
+          }, Caption("Once they click Accept in Buzz, it runs under their own Buzz identity so they can DM it and set it as their Bestie immediately.")),
+          h(Group, null,
+            hosts.length > 1 ? h(Row, {
+              title: "Company cloud",
+              description: "Which company's cloud host runs this assistant.",
+              trailing: h(Pill, {
+                label: "Company cloud",
+                value: hostId,
+                disabled: busy,
+                options: hosts.map((entry) => ({ id: entry.id, label: entry.label })),
+                onChange: (next) => { setHostId(next); setAssigneeEmail(""); setAssigneeWorkosUserId(""); if (!nameTouched) setName(""); },
+              }),
+            }) : null,
+            personOptions.length > 0 ? h(Row, {
+              title: "Teammate",
+              description: loadingContext ? "Loading teammates…" : "Only they will see and accept this assistant.",
+              trailing: h(Pill, {
+                label: "Teammate",
+                value: assigneeEmail,
+                disabled: busy,
+                options: personOptions,
+                onChange: choosePerson,
+              }),
+            }) : h(Row, {
+              title: "Teammate email",
+              description: loadingContext ? "Loading teammates…" : "Enter the teammate's work email in this business.",
+              trailing: h(Input, {
+                value: assigneeEmail,
+                placeholder: "teammate@company.com",
+                disabled: busy,
+                onChange: (event) => { setAssigneeEmail(event.target.value); setAssigneeWorkosUserId(""); },
+              }),
+            }),
+            h(Row, {
+              title: "Assistant name",
+              description: "How it appears in their Buzz DMs and Bestie bar.",
+              trailing: h(Input, {
+                value: name,
+                maxLength: 80,
+                placeholder: "Assistant name",
+                disabled: busy,
+                onChange: (event) => { setName(event.target.value); setNameTouched(true); },
+              }),
+            })),
+          h(TextField, {
+            label: "Instructions",
+            optional: true,
+            rows: 4,
+            maxLength: 20_000,
+            placeholder: "Describe their role, daily workflow, or how this assistant should help them…",
+            value: instructions,
+            disabled: busy,
+            onChange: setInstructions,
+          }),
+          h(InfoCard, {
+            glyph: "lock",
+            tone: "green",
+            title: "Works within their Black 4 permissions",
+            lead: "Uses only the company tools they already have access to in Black 4.",
+          }, Caption("Personal Gmail and Calendar stay off until they allow them on My profile.")),
+          h(Disclosure, { title: "Advanced options (harness & funding)" },
+            h(Group, null,
+              h(Row, {
+                title: "Runtime",
+                description: "Defaults to Claude Code on the company cloud.",
+                trailing: h(Pill, {
+                  label: "Runtime",
+                  value: harness,
+                  disabled: busy,
+                  options: [
+                    { id: "claude", label: "Claude Code" },
+                    { id: "codex", label: "Codex" },
+                    { id: "grok", label: "Grok Build" },
+                  ],
+                  onChange: setHarness,
+                }),
+              }),
+              h(Row, {
+                title: "Funding",
+                description: "Who pays for this assistant's model usage.",
+                trailing: h(Pill, {
+                  label: "Funding",
+                  value: billingMode,
+                  disabled: busy,
+                  options: [
+                    { id: "business_pool", label: "Company cloud pool" },
+                    { id: "personal", label: "Teammate's own credentials" },
+                  ],
+                  onChange: setBillingMode,
+                }),
+              }))),
+          error ? h(Alert, { tone: "danger" }, Line(error)) : null,
+          h(Actions, null,
+            h(Button, { variant: "subtle", disabled: busy, onClick: () => onClose?.(null) }, "Cancel"),
+            h(Button, { variant: "prominent", loading: busy, disabled: busy, onClick: () => void submit() }, "Create personal assistant")))));
+  };
+
+  return { PendingAssignmentsSection, WaitingAssignmentsSection, CreatePersonalAssistant };
+}
+
+export { assignmentForViewer, splitPendingAssignments, assignableCloudHosts, defaultAssistantName, buildPersonalAssignmentPayload, personalAssignmentScreens };
 
 // ---- Team directory: the evidence fleetTeam needs, for any signed-in person --------
 // The customer's Agents page, the mention picker and message bylines label agents
@@ -14817,7 +15299,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, call, openProfile, teams = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, call, openProfile, teams = null, assignments = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) ? hosts : account?.kind === "customer" ? [] : MACHINES;
@@ -15592,6 +16074,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   // Built once per hardware mount so AgentBuilder, AgentRequestCard and AgentWorksForCard
   // keep stable React component identity and never remount on refresh or unrelated renders.
   const liveBindingScreens = agentBuilderScreens(React, () => liveBindingSource.current);
+  const assignmentScreens = personalAssignmentScreens(React);
 
   const UnboundWorksForCard = ({ onSetWorksFor }) => h(InfoCard, {
     glyph: "people",
@@ -15706,6 +16189,12 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [liveBindings, setLiveBindings] = React.useState({ supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} });
     const [dismissedRequests, setDismissedRequests] = React.useState(() => new Set());
     const [building, setBuilding] = React.useState(null);
+    const [creatingPersonal, setCreatingPersonal] = React.useState(false);
+    const [pendingAssignments, setPendingAssignments] = React.useState([]);
+    const [acceptedAssignments, setAcceptedAssignments] = React.useState([]);
+    const [assignmentBusyId, setAssignmentBusyId] = React.useState("");
+    const [assignmentError, setAssignmentError] = React.useState("");
+    const [waitingError, setWaitingError] = React.useState("");
     // Whose team each agent is on: re-render as the team directory learns more.
     const [, setTeamTick] = React.useState(0);
     React.useEffect(() => teams?.subscribe?.(() => setTeamTick((n) => n + 1)), []);
@@ -15833,6 +16322,49 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       );
       return () => { live = false; };
     }, [reachable, epoch, revision, activeBusinessId]);
+
+    React.useEffect(() => {
+      if (!reachable || typeof assignments?.list !== "function") return undefined;
+      let live = true;
+      void assignments.list({ status: "pending" }).then(
+        (list) => { if (live && Array.isArray(list)) setPendingAssignments(list); },
+        () => {},
+      );
+      return () => { live = false; };
+    }, [reachable, epoch, revision]);
+
+    const { mine: myPendingAssignments, waiting: waitingAssignments } = splitPendingAssignments(pendingAssignments, viewer);
+    const assignableHosts = assignableCloudHosts(cloudHosts, viewer);
+    const acceptPendingAssignment = async (assignment) => {
+      if (!assignments?.accept) return;
+      setAssignmentBusyId(assignment.assignmentId);
+      setAssignmentError("");
+      try {
+        const result = await assignments.accept(assignment);
+        setAcceptedAssignments((cur) => [{ assignmentId: assignment.assignmentId, name: assignment.name, pubkey: result.pubkey }, ...cur]);
+        setPendingAssignments((cur) => cur.filter((item) => item.assignmentId !== assignment.assignmentId));
+        refresh();
+      } catch (failure) {
+        setAssignmentError(`Couldn't accept ${assignment.name}: ${failure?.message ?? failure}`);
+      } finally {
+        setAssignmentBusyId("");
+      }
+    };
+    const cancelPendingAssignment = async (assignment, { forSelf = false } = {}) => {
+      if (!assignments?.revoke) return;
+      setAssignmentBusyId(assignment.assignmentId);
+      if (forSelf) setAssignmentError(""); else setWaitingError("");
+      try {
+        await assignments.revoke(assignment.hostId, assignment.assignmentId);
+        setPendingAssignments((cur) => cur.filter((item) => item.assignmentId !== assignment.assignmentId));
+        refresh();
+      } catch (failure) {
+        const msg = `Couldn't ${forSelf ? "decline" : "cancel"} ${assignment.name}: ${failure?.message ?? failure}`;
+        if (forSelf) setAssignmentError(msg); else setWaitingError(msg);
+      } finally {
+        setAssignmentBusyId("");
+      }
+    };
 
     const bindingByKey = new Map();
     for (const b of liveBindings.bindings) {
@@ -15987,6 +16519,16 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       : isCustomer && community.status === "unavailable" && !all.length && !failures.length
         ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
       : h(Stack, null,
+        h(assignmentScreens.PendingAssignmentsSection, {
+          items: myPendingAssignments,
+          accepted: acceptedAssignments,
+          busyId: assignmentBusyId,
+          error: assignmentError,
+          canCreate: Boolean(assignments?.canCreate?.()),
+          onAccept: acceptPendingAssignment,
+          onDecline: assignments?.revoke ? (item) => cancelPendingAssignment(item, { forSelf: true }) : undefined,
+          onOpenAgent: (pubkey) => assignments?.openAgent?.(pubkey),
+        }),
         bindingScreens && pendingRequests.length > 0
           ? h(Stack, { gap: 3 }, ...pendingRequests.map((binding) => h(bindingScreens.AgentRequestCard, {
               key: binding.agentKey,
@@ -16027,6 +16569,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
               Caption("These agents run on your cloud. Add them to this community to ask them here."),
               h(AgentGrid, { rows: true, label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
           : null,
+        h(assignmentScreens.WaitingAssignmentsSection, {
+          items: waitingAssignments,
+          hosts: cloudHosts,
+          busyId: assignmentBusyId,
+          error: waitingError,
+          onCancel: assignments?.revoke ? (item) => cancelPendingAssignment(item, { forSelf: false }) : undefined,
+        }),
         bindingScreens && extraBindings.length > 0
           ? h(Stack, { gap: 2 },
               h(SectionTitle, { title: "Other assistants" }),
@@ -16061,12 +16610,33 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
                 h(bindingScreens.AgentWorksForCard, { key: openBinding.agentKey, binding: openBinding, onChanged: refresh })));
           })()
         : null;
+    if (creatingPersonal && assignableHosts.length > 0 && assignments?.create) {
+      return h(assignmentScreens.CreatePersonalAssistant, {
+        hosts: assignableHosts,
+        initialHostId: primaryCloud?.id ?? null,
+        viewer,
+        loadBusinessContext: (bizId) => loadLiveBindings(call, { viewer, businessId: bizId }),
+        onCreate: (targetHostId, payload) => assignments.create(targetHostId, payload),
+        onClose: (created) => {
+          setCreatingPersonal(false);
+          if (created) {
+            setAskNotice(`${created.name} is ready for ${created.assigneeEmail} to accept in Buzz.`);
+            refresh();
+          }
+        },
+      });
+    }
     if (building && bindingScreens) {
       return h(Page, { label, fill: true },
         h(bindingScreens.AgentBuilder, { agent: building, onClose: () => { setBuilding(null); refresh(); }, onDone: () => refresh() }));
     }
+    const headerAction = assignableHosts.length > 0 && assignments?.create
+      ? h(Actions, null,
+          h(Button, { size: "sm", variant: "prominent", onClick: () => setCreatingPersonal(true) }, "New personal assistant"),
+          openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : null)
+      : openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined;
     return h(AgentBrowse, { label, art: Mark(16),
-      action: openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined,
+      action: headerAction,
       side }, body);
   };
 
@@ -16229,7 +16799,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -16243,7 +16813,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
+        register(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
         onChange?.();
         return;
       }
@@ -16251,7 +16821,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, call, openProfile, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
         },
       });
       onChange?.();

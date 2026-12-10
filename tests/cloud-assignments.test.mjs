@@ -380,11 +380,14 @@ test("acceptAssignedCloudAgent resumes /accept without re-creating after a faile
   assert.equal(createCalls, 1);
   assert.equal(acceptCalls, 2);
 
-  // Cold-start retry with server-recorded provisionedAgentPubkey + activatedAt skips agents.create completely.
+  // Cold-start retry with server-recorded provisionedAgentPubkey + activatedAt skips agents.create ONLY when Buzz has listed that exact agent.
   let coldCreateCalls = 0;
   let coldAcceptBody = null;
   const coldResult = await acceptAssignedCloudAgent({
-    agents: { create: async () => { coldCreateCalls += 1; throw new Error("should not call create"); } },
+    agents: {
+      snapshot: () => ({ agents: [{ pubkey, place: "hosted", unfinished: false }] }),
+      create: async () => { coldCreateCalls += 1; throw new Error("should not call create"); },
+    },
     session,
     assignment: { ...assignment, assignmentId: "caa_retry_2", provisionedAgentPubkey: pubkey, activatedAt: "2026-12-10T21:50:00Z" },
     request: async ({ body }) => { coldAcceptBody = JSON.parse(body); return { status: 200, body: JSON.stringify({ assignment: { status: "accepted" } }) }; },
@@ -393,10 +396,61 @@ test("acceptAssignedCloudAgent resumes /accept without re-creating after a faile
   assert.equal(coldResult.pubkey, pubkey);
   assert.equal(coldAcceptBody.agentPubkey, pubkey);
 
-  // Stale offer where Buzz Desktop refuses duplicate create falls back to fresh server pending state and completes /accept.
+  // Interruption after host activation (activatedAt set) and BEFORE Buzz lists the agent (still unfinished):
+  // MUST NOT call /accept prematurely; continues setup via agents.finish (or agents.create) and leaves offer pending if setup fails.
+  let unfinishedAcceptCalls = 0;
+  let finishCalls = 0;
+  const unfinishedAgents = {
+    snapshot: () => ({ agents: [{ pubkey, place: "hosted", unfinished: true }] }),
+    finish: async (key) => {
+      finishCalls += 1;
+      assert.equal(key, pubkey);
+      if (finishCalls === 1) throw new Error("Finish sign-in to start this agent");
+      return { pubkey };
+    },
+    create: async () => { throw new Error("should continue unfinished setup via finish()"); },
+  };
+  const unfinishedRequest = async ({ url, method, body }) => {
+    if (method === "GET" && url.includes("/v1/agent-hosts/assignments")) {
+      return { status: 200, body: JSON.stringify({ assignments: [{ ...assignment, assignmentId: "caa_unfinished", provisionedAgentPubkey: pubkey, activatedAt: "2026-12-10T21:50:30Z" }] }) };
+    }
+    if (method === "POST" && url.endsWith("/accept")) {
+      unfinishedAcceptCalls += 1;
+      return { status: 200, body: JSON.stringify({ assignment: { status: "accepted", agentPubkey: JSON.parse(body).agentPubkey } }) };
+    }
+    return { status: 404, body: "{}" };
+  };
+  await assert.rejects(
+    () => acceptAssignedCloudAgent({
+      agents: unfinishedAgents,
+      session,
+      assignment: { ...assignment, assignmentId: "caa_unfinished", provisionedAgentPubkey: pubkey, activatedAt: "2026-12-10T21:50:30Z" },
+      request: unfinishedRequest,
+    }),
+    /Finish sign-in/,
+  );
+  assert.equal(finishCalls, 1);
+  assert.equal(unfinishedAcceptCalls, 0);
+
+  // Once Buzz finishes setup and returns the listed agent, /accept succeeds.
+  const completedUnfinished = await acceptAssignedCloudAgent({
+    agents: unfinishedAgents,
+    session,
+    assignment: { ...assignment, assignmentId: "caa_unfinished", provisionedAgentPubkey: pubkey, activatedAt: "2026-12-10T21:50:30Z" },
+    request: unfinishedRequest,
+  });
+  assert.equal(finishCalls, 2);
+  assert.equal(unfinishedAcceptCalls, 1);
+  assert.equal(completedUnfinished.pubkey, pubkey);
+
+  // Stale offer where Buzz Desktop ALREADY listed the agent and refuses duplicate create falls back to fresh server pending state and completes /accept.
   let fallbackAcceptBody = null;
   const staleResult = await acceptAssignedCloudAgent({
-    agents: { types: () => [], create: async () => { throw new Error("Agent key already listed"); } },
+    agents: {
+      types: () => [],
+      snapshot: () => ({ agents: [{ pubkey, place: "hosted", unfinished: false }] }),
+      create: async () => { throw new Error("The provider returned a key that is already in use"); },
+    },
     session,
     assignment: { ...assignment, assignmentId: "caa_retry_3" },
     request: async ({ url, method, body }) => {

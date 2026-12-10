@@ -3531,23 +3531,45 @@ export async function acceptAgentAssignment({ request, session, hostId, assignme
   return run(false);
 }
 
-const activatedAssignmentPubkeys = new Map();
+const completedCreatePubkeys = new Map();
 
-function existingActivatedPubkey(assignment) {
+function buzzAgentEntry(agents, pubkey) {
+  const target = typeof pubkey === "string" ? pubkey.trim().toLowerCase() : "";
+  if (!target) return null;
+  let list = [];
+  try { list = agents?.snapshot?.()?.agents ?? []; } catch { return null; }
+  return (Array.isArray(list) ? list : []).find(
+    (entry) => String(entry?.pubkey ?? "").trim().toLowerCase() === target,
+  ) ?? null;
+}
+
+function isListedInBuzz(agents, pubkey) {
+  const entry = buzzAgentEntry(agents, pubkey);
+  return Boolean(entry && !entry.unfinished && !entry.deleting);
+}
+
+function isUnfinishedInBuzz(agents, pubkey) {
+  const entry = buzzAgentEntry(agents, pubkey);
+  return Boolean(entry && entry.unfinished === true);
+}
+
+function resumableListedPubkey(agents, assignment) {
+  const cached = completedCreatePubkeys.get(assignment?.assignmentId);
+  if (typeof cached === "string" && cached) return cached;
   const fromOffer = typeof assignment?.provisionedAgentPubkey === "string" && assignment.activatedAt
     ? assignment.provisionedAgentPubkey.trim().toLowerCase()
     : "";
-  if (fromOffer) return fromOffer;
-  const cached = activatedAssignmentPubkeys.get(assignment?.assignmentId);
-  return typeof cached === "string" ? cached : "";
+  if (fromOffer && isListedInBuzz(agents, fromOffer)) return fromOffer;
+  return "";
 }
 
 /** Accepts one assigned cloud assistant on behalf of the signed-in person:
- * ensures their Buzz key is linked, creates the agent under their verified Buzz
- * identity (NIP-OA owner) on their business's cloud host with `assignmentId`,
- * then records acceptance. When the offer is already activated (e.g. retrying
- * after a failed final `/accept` POST), resumes `/accept` directly instead of
- * re-invoking `agents.create` so Buzz Desktop never rejects an existing key. */
+ * ensures their Buzz key is linked, creates (or finishes unfinished setup for)
+ * the agent under their verified Buzz identity (NIP-OA owner) on their
+ * business's cloud host with `assignmentId`, then records acceptance. Resumes
+ * `/accept` directly ONLY when Buzz has already finished creating and listing
+ * that exact agent key, so an interrupted Builderlab sign-in or unfinished
+ * setup stays pending and can complete cleanly via Finish setup. */
 export async function acceptAssignedCloudAgent({ agents, request, session, assignment, ensureLinked, apiOrigin = API_ORIGIN } = {}) {
   if (!assignment?.assignmentId || !assignment?.hostId) {
     throw new Error("Assignment details are incomplete.");
@@ -3561,11 +3583,11 @@ export async function acceptAssignedCloudAgent({ agents, request, session, assig
       agentPubkey: pubkey,
       apiOrigin,
     });
-    activatedAssignmentPubkeys.delete(assignment.assignmentId);
+    completedCreatePubkeys.delete(assignment.assignmentId);
     return { pubkey, assignment };
   };
 
-  const resumedPubkey = existingActivatedPubkey(assignment);
+  const resumedPubkey = resumableListedPubkey(agents, assignment);
   if (resumedPubkey) {
     return finishAccept(resumedPubkey);
   }
@@ -3576,6 +3598,9 @@ export async function acceptAssignedCloudAgent({ agents, request, session, assig
   if (typeof ensureLinked === "function") {
     await ensureLinked();
   }
+  const provisionedKey = typeof assignment.provisionedAgentPubkey === "string"
+    ? assignment.provisionedAgentPubkey.trim().toLowerCase()
+    : "";
   const typeKey = `ai.black4/cloud-${assignment.hostId}`;
   const types = (() => { try { return agents.types?.() ?? []; } catch { return []; } })();
   const matched = types.find((entry) => entry?.key === typeKey || entry?.id === `cloud-${assignment.hostId}`);
@@ -3583,40 +3608,42 @@ export async function acceptAssignedCloudAgent({ agents, request, session, assig
   const usesPool = assignment.billingMode === "business_pool";
   let pubkey = "";
   try {
-    const created = await agents.create({
-      type: targetType,
-      name: assignment.name,
-      config: {
-        machine: assignment.hostId,
-        assignmentId: assignment.assignmentId,
-        harness: assignment.harness || "claude",
-        ...(assignment.model ? { model: assignment.model } : {}),
-        ...(assignment.effort ? { effort: assignment.effort } : {}),
-        instructions: assignment.instructions || "",
-        respondTo: assignment.respondTo || "owner-only",
-        dmRespondTo: assignment.dmRespondTo || "owner-only",
-        billingAccount: usesPool ? "business-pool" : "",
-        ...(usesPool ? { pays: "key" } : {}),
-        access: "full",
-      },
-    });
-    pubkey = created?.pubkey ?? "";
+    const finished = provisionedKey && isUnfinishedInBuzz(agents, provisionedKey) && typeof agents.finish === "function"
+      ? await agents.finish(provisionedKey)
+      : await agents.create({
+          type: targetType,
+          name: assignment.name,
+          config: {
+            machine: assignment.hostId,
+            assignmentId: assignment.assignmentId,
+            harness: assignment.harness || "claude",
+            ...(assignment.model ? { model: assignment.model } : {}),
+            ...(assignment.effort ? { effort: assignment.effort } : {}),
+            instructions: assignment.instructions || "",
+            respondTo: assignment.respondTo || "owner-only",
+            dmRespondTo: assignment.dmRespondTo || "owner-only",
+            billingAccount: usesPool ? "business-pool" : "",
+            ...(usesPool ? { pays: "key" } : {}),
+            access: "full",
+          },
+        });
+    pubkey = finished?.pubkey ?? provisionedKey ?? "";
   } catch (createError) {
     try {
       const freshRows = await fetchAgentAssignments({ request, session, status: "pending", apiOrigin });
       const fresh = Array.isArray(freshRows)
         ? freshRows.find((row) => row?.assignmentId === assignment.assignmentId)
         : null;
-      const freshPubkey = existingActivatedPubkey(fresh);
+      const freshPubkey = resumableListedPubkey(agents, fresh);
       if (freshPubkey) {
-        activatedAssignmentPubkeys.set(assignment.assignmentId, freshPubkey);
+        completedCreatePubkeys.set(assignment.assignmentId, freshPubkey);
         return finishAccept(freshPubkey);
       }
     } catch {}
     throw createError;
   }
   if (!pubkey) throw new Error("Buzz created the assistant without a public key.");
-  activatedAssignmentPubkeys.set(assignment.assignmentId, pubkey);
+  completedCreatePubkeys.set(assignment.assignmentId, pubkey);
   return finishAccept(pubkey);
 }
 // The first `models` after a new Claude sign-in lists its models and proves the

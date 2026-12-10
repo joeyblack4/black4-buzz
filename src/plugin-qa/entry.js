@@ -55,7 +55,7 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
             for (const tool of qa.tools) child.agents.addTool(tool);
             child.pages.register({
               id: QA_PAGE, title: "Plugin QA", primary: false, placement: "dock", layout: "workspace", icon: ui.glyphImage("radar"),
-              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage }),
+              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage, usability: qa.lastUsability }),
             });
             // The sidebar card is optional: older Buzz builds have no sidebar sections.
             child.plugin({

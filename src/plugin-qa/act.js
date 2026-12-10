@@ -185,6 +185,37 @@ function qaActTools(k) {
       },
     },
     {
+      name: "b4qa_screenshot",
+      description: "Black 4 Plugin QA: a PNG of the verified surface in your run, drawn in-process. Only what b4qa_snapshot may read appears; secrets are scrubbed and images, video, frames and CSS backgrounds become grey placeholders. Costs one action. Where this Buzz cannot export the picture, it says so.",
+      inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxWidth: { type: "integer", minimum: 200, maximum: 1920 },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return block(client, held.denied, {}, "screenshot");
+        const place = snapshotRoot(sessionId, args.scope ?? "auto");
+        if (place.denied) { mark("screenshot", place.denied === "scope_unavailable" ? "scope_unavailable" : "refused"); return block(client, place.denied, {}, "screenshot"); }
+        const check = place.route.channelId ? { kind: "chat", channelId: place.route.channelId, channelKind: channelKind(place.route.channelId) } : { kind: "ui", target: { pluginId: place.route.pluginId } };
+        const allowed = policy.checkAction(client, { sessionId, tool: "screenshot", ...check }, options());
+        if (!allowed.ok) return refuse(allowed);
+        const box = place.root.getBoundingClientRect?.() ?? { width: 0, height: 0 };
+        const { clone, report } = qaPrepareCapture(place.root, { doc, exclude: place.exclude });
+        let data;
+        try {
+          data = await (host.rasterize ?? qaRasterize)(clone, { doc, width: box.width, height: box.height, maxWidth: args.maxWidth ?? 1280 });
+        } catch (error) {
+          mark("screenshot", "failed");
+          policy.recordError("screenshot", error, client);
+          return json({ ok: false, denied: "capture_unavailable", reason: String(error?.message ?? error), next: "This webview will not export the picture. Use b4qa_snapshot, or take the screenshot by hand." });
+        }
+        // Check again after drawing: if the run or its reach ended, the picture stays here.
+        if (!policy.holds(client, sessionId, options()).ok || snapshotRoot(sessionId, args.scope ?? "auto").denied) return refuse({ denied: "session_ended" });
+        mark("screenshot", "ran");
+        return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report, budgets: policy.budgets() }) };
+      },
+    },
+    {
       name: "b4qa_chat_send",
       description: "Black 4 Plugin QA: post one message as you in your run's QA channel. Mention test agents by pubkey in mentions, never with @ in the text. Each agent mentioned costs one chat send; the whole message is refused if any limit would be passed.",
       inputSchema: { type: "object", required: ["sessionId", "text"], additionalProperties: false, properties: {

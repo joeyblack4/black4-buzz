@@ -25,7 +25,11 @@ class El {
     for (const child of children) child.parent = this;
     Object.assign(this, { box: { x: 0, y: 0, width: 40, height: 20 }, scrollWidth: 10, clientWidth: 10 }, extra);
   }
+  get nodeType() { return 1; }
+  get childNodes() { return [...(this.text ? [{ nodeType: 3, data: this.text }] : []), ...this.children]; }
   getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  appendChild(child) { this.children.push(child); child.parent = this; return child; }
   hasAttribute(name) { return name in this.attrs; }
   get parentElement() { return this.parent; }
   get id() { return this.attrs.id ?? ""; }
@@ -83,7 +87,10 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const list = new El("li", { "aria-label": "Tasks list" }, [], { text: "Tasks" });
   const manage = new El("button", { "aria-label": "Manage plugins" });
   const token = new El("input", { name: "api_token", "aria-label": "Workspace key" }, [], { value: "" });
-  const surface = new El("div", { "data-plugin-id": "example.plugin" }, [input, create, toggle, select, list, manage, token]);
+  const qr = new El("img", { src: "https://example.invalid/qr.png", alt: "QR" }, [], { box: { x: 0, y: 0, width: 64, height: 64 } });
+  const secretText = new El("p", {}, [], { text: "key sk-ABCDEFGHIJKLMNOPQRSTUV here" });
+  const hiddenPanel = new El("div", { "data-panel-workspace": "" }, [new El("p", {}, [], { text: "PANEL FIXTURE" })]);
+  const surface = new El("div", { "data-plugin-id": "example.plugin" }, [input, create, toggle, select, list, manage, token, qr, secretText, hiddenPanel]);
   const composer = new El("textarea", { "aria-label": "Message" }, [], { value: "" });
   const sendButton = new El("button", { "aria-label": "Send" });
   const form = new El("form", {}, [composer, sendButton]);
@@ -95,6 +102,8 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const proto = {};
   Object.defineProperty(proto, "value", { set(value) { valueSets.push(value); this._value = value; }, get() { return this._value; } });
   const doc = {
+    createElement: (tag) => new El(tag),
+    createTextNode: (data) => ({ nodeType: 3, data, textContent: data }),
     documentElement: html,
     getElementById: () => null,
     querySelector: (selector) => (selector === "[data-main-workspace]" ? workspace : null),
@@ -124,6 +133,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
     resolveExecution, doc, setTimer, clearTimer, win: { addEventListener() {}, removeEventListener() {} }, con: { error() {}, warn() {} },
   };
   const qa = createQaTools(policy, host);
+  const hostRef = () => host;
   const client = (who = driver) => ({ ...who, plugins: { list: async () => ({ plugins: [] }) },
     publishChecked: state.noGuard ? undefined : async (event, isCurrent) => {
       if (state.beforeSign) state.beforeSign();
@@ -140,7 +150,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
     return JSON.parse(await promise);
   };
   const refOf = (shot, name) => shot.nodes.find((node) => node.name === name)?.ref;
-  return { policy, qa, call, advance, state, dialogs, writes, published, relayEvents, valueSets, refOf, els: { input, create, toggle, select, list, manage, surface, composer, sendButton, workspace } };
+  return { policy, qa, hostRef, call, advance, state, dialogs, writes, published, relayEvents, valueSets, refOf, els: { input, create, toggle, select, list, manage, surface, composer, sendButton, workspace, token } };
 }
 
 async function uiRun(w, start = { targetPluginId: "example.plugin" }) {
@@ -504,4 +514,72 @@ test("chat_read checks the caller, viewer and allowlist again after the query, a
   const switched = await w.call("b4qa_chat_read", { sessionId });
   assert.equal(switched.ok, false);
   assert.equal(JSON.stringify(switched).includes("from"), false);
+});
+
+const walk = (node, out = []) => { out.push(node); for (const child of node.children ?? []) walk(child, out); return out; };
+const textOf = (node) => walk(node).map((item) => (item.nodeType === 3 ? item.data : Object.values(item.attrs ?? {}).join(" "))).join(" ");
+
+test("screenshot: draws only the verified container, scrubbed, with media replaced, as Buzz's inline PNG reply", async () => {
+  const drawn = [];
+  const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
+  const w2 = world();
+  // Swap in a recording rasterizer on a fresh tool set with the same world.
+  const tools = make(w2.policy, { ...w2.hostRef(), rasterize: async (clone, size) => { drawn.push({ clone, size }); return "iVBORw0KGgo="; } });
+  const run = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
+  const { sessionId } = await run("b4qa_session_start", { targetPluginId: "example.plugin" });
+  w2.els.token.value = "my-secret-value";
+  w2.els.input.value = "visible text";
+  const before = w2.policy.budgets().actionsRemaining;
+  const reply = await run("b4qa_screenshot", { sessionId });
+  assert.equal(reply.type, "image/png");
+  assert.equal(reply.data, "iVBORw0KGgo=");
+  const meta = JSON.parse(reply.text);
+  assert.equal(meta.ok, true);
+  assert.equal(w2.policy.budgets().actionsRemaining, before - 1, "one action spent");
+  const clone = drawn[0].clone;
+  const text = textOf(clone);
+  assert.equal(text.includes("my-secret-value"), false, "secret field scrubbed");
+  assert.ok(text.includes("[REDACTED]"));
+  assert.equal(text.includes("sk-ABCDEFGHIJKLMNOPQRSTUV"), false, "secret-looking text scrubbed");
+  assert.equal(text.includes("PANEL FIXTURE"), false, "excluded surfaces cut");
+  assert.equal(text.includes("example.invalid"), false, "no external URL survives");
+  assert.ok(walk(clone).some((node) => node.attrs?.["data-qa-placeholder"] === "img"), "the image became a placeholder");
+  assert.ok(text.includes("visible text"), "permitted content stays");
+  assert.ok(meta.removed.media >= 1 && meta.removed.secrets >= 1 && meta.removed.excluded >= 1);
+});
+
+test("screenshot: Standard mode on an unmarked screen, a covered screen, or a run that ends while drawing returns no picture", async () => {
+  const w = world();
+  const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
+  let finishDraw;
+  const tools = make(w.policy, { ...w.hostRef(), rasterize: () => new Promise((resolve) => { finishDraw = () => resolve("iVBORw0KGgo="); }) });
+  const call = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  w.dialogs.push(new El("div", { role: "dialog" }));
+  assert.equal((await call("b4qa_screenshot", { sessionId })).denied, "covered");
+  w.dialogs.length = 0;
+  const pending = tools.tools.find((tool) => tool.name === "b4qa_screenshot").call({ ...driver }, {}, { sessionId });
+  await Promise.resolve();
+  w.policy.stop();
+  finishDraw();
+  const result = await pending;
+  assert.equal(typeof result, "string", "no image reply");
+  assert.equal(JSON.parse(result).denied, "session_ended");
+  const unmarked = world();
+  unmarked.els.surface.attrs = {};
+  const t2 = make(unmarked.policy, { ...unmarked.hostRef(), rasterize: async () => "x" });
+  const c2 = async (name, args) => JSON.parse(await t2.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args));
+  const s2 = await c2("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await c2("b4qa_screenshot", { sessionId: s2.sessionId })).denied, "scope_unavailable");
+});
+
+test("screenshot: a webview that will not export the canvas is reported, not faked", async () => {
+  const w = world();
+  const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
+  const tools = make(w.policy, { ...w.hostRef(), rasterize: async () => { throw new Error("export_blocked"); } });
+  const call = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const result = await call("b4qa_screenshot", { sessionId });
+  assert.equal(result.denied, "capture_unavailable");
+  assert.equal(result.reason, "export_blocked");
 });

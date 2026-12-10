@@ -2104,7 +2104,7 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
             for (const tool of qa.tools) child.agents.addTool(tool);
             child.pages.register({
               id: QA_PAGE, title: "Plugin QA", primary: false, placement: "dock", layout: "workspace", icon: ui.glyphImage("radar"),
-              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage }),
+              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage, usability: qa.lastUsability }),
             });
             // The sidebar card is optional: older Buzz builds have no sidebar sections.
             child.plugin({
@@ -2973,7 +2973,7 @@ export function createQaTools(policy, host) {
   // What each part of a run actually did, reported apart so nobody mistakes
   // a run whose screens couldn't be read for a full pass.
   let coverage = null;
-  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run" }; };
+  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" }; };
   const mark = (part, value) => {
     if (!coverage) return;
     const rank = { not_run: 0, scope_unavailable: 1, refused: 1, failed: 2, ran: 3 };
@@ -2981,6 +2981,7 @@ export function createQaTools(policy, host) {
   };
   const dropRefs = () => { refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null }; };
   let lastCoverage = null;
+  let lastUsability = null;
   const offEnd = policy.onSessionEnd(() => { if (coverage) lastCoverage = { ...coverage }; dropRefs(); consoleLog.stop(); });
 
   const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
@@ -3160,7 +3161,7 @@ export function createQaTools(policy, host) {
         const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
         if (!result.ok) return refuse(result);
         const { priorRoute: _route, ...summary } = result.summary;
-        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run" };
+        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" };
         coverage = null;
         return json({ ok: true, summary: { ...summary, consoleErrors: errors, coverage: ran } });
       },
@@ -3289,6 +3290,9 @@ export function createQaTools(policy, host) {
         }
         refs = { sessionId: args.sessionId, elements: shot.elements, scope: args.scope ?? "auto", viewer: viewer(), channelId: place.route.channelId ?? null };
         mark("snapshot", "ran");
+        lastUsability = { at: Date.now(), route: place.route, theme: doc?.documentElement?.getAttribute?.("data-color-mode") ?? null,
+          width: Math.round(place.root.getBoundingClientRect?.()?.width ?? 0), nodes: shot.nodes.length, overflow: shot.diagnostics.overflow.length,
+          zeroArea: shot.diagnostics.zeroArea.length, unnamed: shot.diagnostics.unnamed.length, alerts: shot.diagnostics.alerts.length };
         // Only an alert inside a host-marked target container is the target's.
         if (place.owner) for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert, place.owner);
         const theme = doc?.documentElement?.getAttribute?.("data-color-mode") ?? null;
@@ -3335,6 +3339,8 @@ export function createQaTools(policy, host) {
     },
     /** What the last finished run covered, for the dashboard. */
     lastCoverage: () => lastCoverage,
+    /** The latest snapshot's usability figures, for the dashboard scorecard. */
+    lastUsability: () => lastUsability,
     dispose() { offEnd(); dropRefs(); consoleLog.stop(); },
   };
 }
@@ -3526,6 +3532,37 @@ function qaActTools(k) {
       },
     },
     {
+      name: "b4qa_screenshot",
+      description: "Black 4 Plugin QA: a PNG of the verified surface in your run, drawn in-process. Only what b4qa_snapshot may read appears; secrets are scrubbed and images, video, frames and CSS backgrounds become grey placeholders. Costs one action. Where this Buzz cannot export the picture, it says so.",
+      inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxWidth: { type: "integer", minimum: 200, maximum: 1920 },
+      } },
+      async call(client, _context, args = {}) {
+        const sessionId = args.sessionId;
+        const held = policy.holds(client, sessionId, options());
+        if (!held.ok) return block(client, held.denied, {}, "screenshot");
+        const place = snapshotRoot(sessionId, args.scope ?? "auto");
+        if (place.denied) { mark("screenshot", place.denied === "scope_unavailable" ? "scope_unavailable" : "refused"); return block(client, place.denied, {}, "screenshot"); }
+        const check = place.route.channelId ? { kind: "chat", channelId: place.route.channelId, channelKind: channelKind(place.route.channelId) } : { kind: "ui", target: { pluginId: place.route.pluginId } };
+        const allowed = policy.checkAction(client, { sessionId, tool: "screenshot", ...check }, options());
+        if (!allowed.ok) return refuse(allowed);
+        const box = place.root.getBoundingClientRect?.() ?? { width: 0, height: 0 };
+        const { clone, report } = qaPrepareCapture(place.root, { doc, exclude: place.exclude });
+        let data;
+        try {
+          data = await (host.rasterize ?? qaRasterize)(clone, { doc, width: box.width, height: box.height, maxWidth: args.maxWidth ?? 1280 });
+        } catch (error) {
+          mark("screenshot", "failed");
+          policy.recordError("screenshot", error, client);
+          return json({ ok: false, denied: "capture_unavailable", reason: String(error?.message ?? error), next: "This webview will not export the picture. Use b4qa_snapshot, or take the screenshot by hand." });
+        }
+        // Check again after drawing: if the run or its reach ended, the picture stays here.
+        if (!policy.holds(client, sessionId, options()).ok || snapshotRoot(sessionId, args.scope ?? "auto").denied) return refuse({ denied: "session_ended" });
+        mark("screenshot", "ran");
+        return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report, budgets: policy.budgets() }) };
+      },
+    },
+    {
       name: "b4qa_chat_send",
       description: "Black 4 Plugin QA: post one message as you in your run's QA channel. Mention test agents by pubkey in mentions, never with @ in the text. Each agent mentioned costs one chat send; the whole message is refused if any limit would be passed.",
       inputSchema: { type: "object", required: ["sessionId", "text"], additionalProperties: false, properties: {
@@ -3606,6 +3643,115 @@ function qaActTools(k) {
   ];
 }
 
+// Black 4 Plugin QA, Milestone 4: a picture of the verified surface, drawn
+// in-process. The surface is cloned, everything the snapshot would leave out
+// is cut from the clone, secrets are scrubbed, and media whose contents
+// cannot be checked (images, video, canvases, frames, CSS backgrounds) is
+// replaced with a plain placeholder, so the clone never fetches anything
+// and no pixel comes from outside the boundary. Then SVG foreignObject is
+// drawn to a canvas. Where the webview refuses to export that canvas, the
+// tool says so instead of pretending.
+
+const QA_OPAQUE = new Set(["IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "IFRAME", "OBJECT", "EMBED", "SVG", "IMAGE"]);
+const QA_DROP = new Set(["SCRIPT", "LINK", "STYLE", "SOURCE", "TRACK", "META", "NOSCRIPT", "TEMPLATE"]);
+const QA_CAPTURE_NODES = 4000;
+const QA_PLACEHOLDER = "#9ca3af";
+
+/** A computed style written inline, minus every url(): nothing in the clone may load anything. A url() background becomes the placeholder colour. */
+function qaInlineStyle(style) {
+  if (!style) return { css: "", media: false };
+  const out = [];
+  let media = false;
+  for (let i = 0; i < style.length; i++) {
+    const name = style[i];
+    const value = style.getPropertyValue(name);
+    if (/url\(|image-set\(|element\(/i.test(value)) { if (/background|mask|border-image|list-style/i.test(name)) media = true; continue; }
+    if (name === "content" || name === "cursor") continue;
+    out.push(`${name}:${value}`);
+  }
+  if (media) out.push(`background-color:${QA_PLACEHOLDER}`);
+  return { css: out.join(";"), media };
+}
+
+/**
+ * The cleaned clone of `root`: `exclude` subtrees cut, secret fields and
+ * secret-looking text scrubbed, opaque media replaced by sized placeholders,
+ * styles inlined without any url(). `report` counts what was removed.
+ */
+export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis.document, exclude = () => false, inlineStyles = true } = {}) {
+  const report = { excluded: 0, media: 0, secrets: 0, nodes: 0, truncated: false };
+  const view = doc?.defaultView;
+  const copyOf = (orig) => {
+    report.nodes += 1;
+    if (report.nodes > QA_CAPTURE_NODES) { report.truncated = true; return null; }
+    if (orig.nodeType === 3) return doc.createTextNode(qaScrub(orig.data ?? orig.textContent ?? ""));
+    if (orig.nodeType !== 1) return null;
+    const tag = String(orig.tagName).toUpperCase();
+    if (QA_DROP.has(tag)) return null;
+    const box = orig.getBoundingClientRect?.() ?? { width: 0, height: 0 };
+    if (QA_OPAQUE.has(tag)) {
+      report.media += 1;
+      const stand = doc.createElement("div");
+      stand.setAttribute("data-qa-placeholder", tag.toLowerCase());
+      stand.setAttribute("style", `display:inline-block;width:${Math.round(box.width)}px;height:${Math.round(box.height)}px;background:${QA_PLACEHOLDER}`);
+      return stand;
+    }
+    const copy = doc.createElement(tag.toLowerCase());
+    for (const attr of ["role", "aria-label", "aria-checked", "aria-selected", "aria-expanded", "type", "disabled", "colspan", "rowspan"]) {
+      const value = orig.getAttribute?.(attr);
+      if (value != null) copy.setAttribute(attr, value);
+    }
+    if (inlineStyles) {
+      const style = qaInlineStyle(view?.getComputedStyle?.(orig));
+      if (style.media) report.media += 1;
+      if (style.css) copy.setAttribute("style", style.css);
+    }
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      const secret = isSecretField(orig);
+      if (secret) report.secrets += 1;
+      const value = secret ? "[REDACTED]" : qaScrub(String(orig.value ?? ""));
+      if (tag === "TEXTAREA") copy.appendChild(doc.createTextNode(value));
+      else copy.setAttribute("value", value);
+      return copy;
+    }
+    for (const child of [...(orig.childNodes ?? orig.children ?? [])]) {
+      if (child.nodeType === 1 && (exclude(child) || child.getAttribute?.("aria-hidden") === "true" || child.hasAttribute?.("hidden"))) { report.excluded += 1; continue; }
+      const next = copyOf(child);
+      if (next) copy.appendChild(next);
+      if (report.truncated) break;
+    }
+    return copy;
+  };
+  const clone = root ? copyOf(root) : null;
+  return { clone, report };
+}
+
+/** Draws a prepared clone to PNG through SVG foreignObject. Resolves to base64 PNG, or throws with a reason. */
+export async function qaRasterize(clone, { doc = globalThis.document, width, height, maxWidth = 1280 } = {}) {
+  const view = doc?.defaultView ?? globalThis;
+  const w = Math.max(1, Math.min(Math.round(width), maxWidth));
+  const scale = w / Math.max(1, width);
+  const h = Math.max(1, Math.min(Math.round(height * scale), 4000));
+  clone.setAttribute?.("xmlns", "http://www.w3.org/1999/xhtml");
+  const markup = new view.XMLSerializer().serializeToString(clone);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject x="0" y="0" width="${Math.round(width)}" height="${Math.round(height)}" transform="scale(${scale})">${markup}</foreignObject></svg>`;
+  const image = new view.Image();
+  image.decoding = "sync";
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = () => reject(new Error("render_failed"));
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  });
+  const canvas = doc.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  canvas.getContext("2d").drawImage(image, 0, 0, w, h);
+  let url;
+  try { url = canvas.toDataURL("image/png"); } catch { throw new Error("export_blocked"); }
+  if (typeof url !== "string" || !url.startsWith("data:image/png;base64,")) throw new Error("export_blocked");
+  return url.slice("data:image/png;base64,".length);
+}
+
 // Black 4 Plugin QA dashboard page and the sidebar card that keeps Stop &
 // Restore one click away while a run is going. Drawn only with the kit.
 
@@ -3647,7 +3793,7 @@ export function qaAuditLine(entry) {
   return parts.filter(Boolean).join(" · ");
 }
 
-export function qaDashboardPage(React, ui, policy, { coverage = () => null } = {}) {
+export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null } = {}) {
   const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Button, Badge, Tabs, EmptyState, Note } = ui;
   const h = React.createElement;
   return function PluginQaPage() {
@@ -3657,6 +3803,7 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null } = {
     const budgets = policy.budgets();
     const elevation = policy.elevation();
     const last = coverage();
+    const seen = usability();
     const entries = qaFilterAudit(policy.audit(), filter).slice(0, 100);
     const stop = session ? h(Button, { variant: "destructive", size: "sm", onClick: () => policy.stop("stopped") }, "Stop & Restore") : null;
     return h(Page, { label: "Plugin QA", header: h(PanelHeader, { title: "Plugin QA", glyph: "radar", actions: stop }) },
@@ -3677,6 +3824,13 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null } = {
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),
               trailing: h(Badge, { tone: value === "ran" ? "success" : "neutral" }, value.replace(/_/g, " ")) })))) : null,
+          seen ? h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Usability", subtitle: `Last snapshot of ${seen.route?.pluginId ?? seen.route?.channelId ?? "the screen"} at ${clock(seen.at)}` }),
+            h(Group, null,
+              h(Row, { title: "Theme and width", description: `${seen.theme ?? "unknown"}, ${seen.width}px, ${seen.nodes} elements read` }),
+              ...[["Overflow", seen.overflow, "Content wider than its box"], ["Zero-size targets", seen.zeroArea, "Controls you cannot click"],
+                ["Unnamed controls", seen.unnamed, "Controls a screen reader cannot name"], ["Alerts", seen.alerts, "Errors shown on screen"]]
+                .map(([title, count, description]) => h(Row, { key: title, title, description, trailing: h(Badge, { tone: count ? "neutral" : "success" }, String(count)) })))) : null,
           h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Audit log", subtitle: "Newest first. Would-deny is a report-only check; refused was enforced." }),
             h(Tabs, { label: "Audit filter", value: filter, items: QA_FILTERS, onChange: setFilter }),

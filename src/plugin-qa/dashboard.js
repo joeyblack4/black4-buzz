@@ -39,7 +39,7 @@ export function qaAuditLine(entry) {
   return parts.filter(Boolean).join(" · ");
 }
 
-export function qaDashboardPage(React, ui, policy, { coverage = () => null } = {}) {
+export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null } = {}) {
   const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Button, Badge, Tabs, EmptyState, Note } = ui;
   const h = React.createElement;
   return function PluginQaPage() {
@@ -49,6 +49,7 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null } = {
     const budgets = policy.budgets();
     const elevation = policy.elevation();
     const last = coverage();
+    const seen = usability();
     const entries = qaFilterAudit(policy.audit(), filter).slice(0, 100);
     const stop = session ? h(Button, { variant: "destructive", size: "sm", onClick: () => policy.stop("stopped") }, "Stop & Restore") : null;
     return h(Page, { label: "Plugin QA", header: h(PanelHeader, { title: "Plugin QA", glyph: "radar", actions: stop }) },
@@ -69,6 +70,13 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null } = {
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),
               trailing: h(Badge, { tone: value === "ran" ? "success" : "neutral" }, value.replace(/_/g, " ")) })))) : null,
+          seen ? h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Usability", subtitle: `Last snapshot of ${seen.route?.pluginId ?? seen.route?.channelId ?? "the screen"} at ${clock(seen.at)}` }),
+            h(Group, null,
+              h(Row, { title: "Theme and width", description: `${seen.theme ?? "unknown"}, ${seen.width}px, ${seen.nodes} elements read` }),
+              ...[["Overflow", seen.overflow, "Content wider than its box"], ["Zero-size targets", seen.zeroArea, "Controls you cannot click"],
+                ["Unnamed controls", seen.unnamed, "Controls a screen reader cannot name"], ["Alerts", seen.alerts, "Errors shown on screen"]]
+                .map(([title, count, description]) => h(Row, { key: title, title, description, trailing: h(Badge, { tone: count ? "neutral" : "success" }, String(count)) })))) : null,
           h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Audit log", subtitle: "Newest first. Would-deny is a report-only check; refused was enforced." }),
             h(Tabs, { label: "Audit filter", value: filter, items: QA_FILTERS, onChange: setFilter }),

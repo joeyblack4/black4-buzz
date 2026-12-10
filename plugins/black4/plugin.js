@@ -142,11 +142,17 @@ export function agentText(result) {
 // never in UI state, logs, error text or anything an agent receives.
 
 /** WorkOS AuthKit, device authorization (RFC 8628). Platform Control owns the
- * client ("Black 4 for Buzz": public, no secret). `params` go with every
- * request: the access token is for the Black 4 MCP resource. */
+ * client ("Black 4 for Buzz": public, no secret), a first-party app, so
+ * AuthKit shows no consent screen and no "unverified application" warning.
+ * `legacyClientIds`: the plugin's first client (registered anonymously),
+ * which sign-ins kept from before the switch were issued to; a refresh the
+ * current client cannot make is asked of it, so nobody is signed out.
+ * `params` go with every request: the access token is for the Black 4 MCP
+ * resource. */
 export const AUTHKIT = Object.freeze({
   origin: "https://overjoyed-tea-41.authkit.app",
-  clientId: "client_01M7G889K5GQTA4Q38Q6PPJQSN",
+  clientId: "client_01M9F3B3H79Y3R7X52M48EBWPT",
+  legacyClientIds: Object.freeze(["client_01M7G889K5GQTA4Q38Q6PPJQSN"]),
   scope: "openid profile email offline_access",
   params: Object.freeze({ resource: "https://api.black4.ai/mcp" }),
 });
@@ -382,14 +388,29 @@ export function createSession({ request, store = signInStore, now = () => Date.n
     return null;
   };
 
-  const exchange = async (token) => {
-    const { status, body } = await post("/oauth2/token", { grant_type: "refresh_token", client_id: authkit.clientId, refresh_token: token, ...authkit.params });
+  const exchangeWith = async (clientId, token) => {
+    const { status, body } = await post("/oauth2/token", { grant_type: "refresh_token", client_id: clientId, refresh_token: token, ...authkit.params });
     if (status === 200 && body.access_token) return { ok: true, body };
     // Only invalid_grant means this refresh token is dead (expired, revoked,
     // or superseded by a rotation: RFC 6749 §5.2, WorkOS Connect). Anything
     // else (invalid_client, invalid_request, a 5xx) is a failure that keeps
     // the kept sign-in, so a server misconfiguration never deletes it.
     return { ok: false, grant: body.error === "invalid_grant", message: reason(body, `HTTP ${status}`) };
+  };
+  /** A refresh token belongs to the client it was issued to. The current
+   * client is asked first; a refusal is asked again of each legacy client (a
+   * sign-in kept from before the switch). It is dead only when every client
+   * refused the grant itself; otherwise the current client's answer stands. */
+  const exchange = async (token) => {
+    const first = await exchangeWith(authkit.clientId, token);
+    if (first.ok) return first;
+    let dead = first.grant;
+    for (const legacy of authkit.legacyClientIds ?? []) {
+      const result = await exchangeWith(legacy, token);
+      if (result.ok) return result;
+      dead &&= result.grant;
+    }
+    return { ...first, grant: dead };
   };
 
   /** Swaps the refresh token for a new access token. One at a time in this

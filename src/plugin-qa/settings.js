@@ -40,7 +40,8 @@ export function qaReadDraft(draft) {
   };
   for (const [name, title] of QA_LIMIT_ROWS) {
     const limit = QA_LIMITS[name];
-    const value = Number(draft[name]);
+    const text = String(draft[name] ?? "").trim();
+    const value = text === "" ? NaN : Number(text);
     if (!Number.isInteger(value) || value < limit.min || value > limit.max) errors[name] = `${title}: ${limit.min} to ${limit.max}`;
     else patch[name] = value;
   }

@@ -359,7 +359,7 @@ test("the allowlists only narrow: a listed agent, channel or tool still fails wi
   assert.equal(policy.checkAction(driver, { sessionId, kind: "ui", grant: null }).denied, "not_granted");
   assert.equal(policy.checkAction(driver, { sessionId, kind: "tool" }).denied, "grant_unknown", "a tool call needs the real grant answer");
   assert.equal(policy.checkAction(driver, { sessionId, kind: "tool", grant: refused }).denied, "not_granted");
-  assert.equal(policy.checkAction(driver, { sessionId, kind: "tool", grant: { ok: true } }).ok, true);
+  assert.equal(policy.checkAction(driver, { sessionId, kind: "tool", grant: { ok: true }, executionIdentity: { pubkey: TARGET_AGENT } }).ok, true);
   // The revocation pair: the same action passes with a scoped grant and is refused once it is revoked, with the allowlist unchanged.
   const action = (grant) => policy.checkAction(driver, { sessionId, kind: "chat", channelId: QA_CHANNEL, channelKind: "channel", mentions: [{ pubkey: TARGET_AGENT, agent: true }], grant });
   assert.equal(action({ ok: true }).ok, true);
@@ -374,7 +374,7 @@ test("a tool test whose executing account is unknown is blocked before it runs",
   assert.equal(blocked.blocked, "ambiguous_execution_identity");
   assert.deepEqual(blocked.expect, expect);
   assert.equal(policy.budgets().actionsRemaining, open.maxActionsPerSession ?? 40, "a blocked call spends nothing");
-  const ran = policy.checkAction(driver, { sessionId, kind: "tool", grant: { ok: true }, expect, executionIdentity: { pubkey: TARGET_AGENT } });
+  const ran = policy.checkAction(driver, { sessionId, kind: "tool", grant: { ok: true }, expect, executionIdentity: { pubkey: TARGET_AGENT, connectionScope: "business" } });
   assert.equal(ran.ok, true);
   const log = policy.audit();
   assert.deepEqual(log.at(-2).outcome, "blocked");
@@ -411,4 +411,65 @@ test("stopping and restarting a run does not reset the per-minute chat limit", (
   assert.equal(policy.budgets().chatTriggersThisMinuteRemaining, 0);
   advance(60_000);
   assert.equal(send(sessionId).ok, true);
+});
+
+test("a chat action stays in its session's channel even when another QA channel is listed", () => {
+  const { policy } = harness({ settings: { ...open, allowedChannelIds: [QA_CHANNEL, "qa-sandbox-2"] } });
+  const { sessionId } = chatSession(policy);
+  assert.equal(policy.checkAction(driver, { sessionId, kind: "chat", channelId: "qa-sandbox-2", channelKind: "channel" }).denied, "channel_outside_session");
+  assert.equal(policy.checkAction(driver, { sessionId, kind: "chat", channelId: QA_CHANNEL, channelKind: "channel" }).ok, true);
+});
+
+test("every tool call needs a known executing account that matches what the test names, and a refusal spends nothing", () => {
+  const { policy } = harness({ settings: open });
+  const { sessionId } = chatSession(policy);
+  const before = policy.budgets().actionsRemaining;
+  const tool = (extra) => policy.checkAction(driver, { sessionId, kind: "tool", grant: { ok: true }, ...extra });
+  assert.equal(tool({}).blocked, "ambiguous_execution_identity", "no expect is no excuse");
+  const expect = { skill: "example-skill", operation: "read", accountId: "acct-test", connectionScope: "business" };
+  assert.equal(tool({ expect, executionIdentity: { pubkey: TARGET_AGENT, accountId: "acct-staff", connectionScope: "business" } }).blocked, "execution_identity_mismatch");
+  assert.equal(tool({ expect, executionIdentity: { pubkey: TARGET_AGENT, accountId: "acct-test", connectionScope: "personal" } }).blocked, "execution_identity_mismatch");
+  assert.equal(tool({ expect, executionIdentity: { pubkey: TARGET_AGENT } }).blocked, "execution_identity_mismatch", "a missing account is a mismatch");
+  assert.equal(policy.budgets().actionsRemaining, before);
+  assert.equal(tool({ expect, executionIdentity: { pubkey: TARGET_AGENT, accountId: "acct-test", connectionScope: "business" } }).ok, true);
+  assert.equal(tool({ executionIdentity: { pubkey: TARGET_AGENT } }).ok, true);
+});
+
+test("hard-deny covers every DM kind and Buzz's own Settings labels", () => {
+  for (const kind of ["dm", "group_dm", "group-dm", "direct"]) assert.equal(qaIsHardDenied({ kind }), true, kind);
+  for (const label of ["Leave or remove", "Copy private key", "Membership", "Moderation"]) assert.equal(qaIsHardDenied({ label }), true, label);
+});
+
+test("every audit entry names its target plugin and channel", () => {
+  const { policy } = harness({ settings: open });
+  const { sessionId } = chatSession(policy);
+  for (let i = 0; i < QA_AUDIT_SIZE + 5; i++) policy.checkAction(driver, { sessionId, kind: "ui" });
+  const log = policy.audit();
+  assert.ok(!log.some((entry) => entry.tool === "session_start"), "session_start has left the buffer");
+  assert.ok(log.every((entry) => entry.targetPluginId === "example.plugin" && entry.channelId === QA_CHANNEL));
+});
+
+test("a blank cap is an error, never a silent zero", () => {
+  const draft = qaDraft(qaNormalizeSettings(open));
+  for (const name of ["maxChatTriggersPerSession", "maxChatTriggersPerMinute", "maxDailyChatTriggers"]) {
+    for (const blank of ["", "  "]) {
+      const read = qaReadDraft({ ...draft, [name]: blank });
+      assert.ok(read.errors[name], `${name} "${blank}"`);
+      assert.equal(name in read.patch, false);
+    }
+  }
+});
+
+test("ending a session can keep the agent's screen; Stop, timeout and sign-out always restore", () => {
+  const { policy, advance } = harness({ settings: { ...open, sessionTimeoutMinutes: 1 } });
+  const ends = [];
+  policy.onSessionEnd((summary) => ends.push([summary.reason, summary.restoreRoute]));
+  let { sessionId } = chatSession(policy);
+  policy.endSession(driver, sessionId, { restoreRoute: false });
+  ({ sessionId } = chatSession(policy));
+  policy.endSession(driver, sessionId);
+  chatSession(policy); policy.stop();
+  chatSession(policy); advance(60_000);
+  chatSession(policy); policy.setStaff(false);
+  assert.deepEqual(ends, [["ended", false], ["ended", true], ["stopped", true], ["timeout", true], ["staff_signed_out", true]]);
 });

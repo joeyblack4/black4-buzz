@@ -12,7 +12,7 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
 
   // Every session end (Stop, timeout, sign-out) puts the person back where they were.
   ctx.effect(() => policy.onSessionEnd((summary) => {
-    if (!summary.priorRoute) return;
+    if (!summary.priorRoute || summary.restoreRoute === false) return;
     try { void Promise.resolve(ctx.navigation?.open?.(summary.priorRoute)).catch(() => {}); } catch { /* Nowhere to go back to. */ }
   }));
 

@@ -39,7 +39,8 @@ const CHANNEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** Buzz screens no QA run may open or touch, whatever the allowlists say. */
 export const QA_HARD_DENIED = Object.freeze([
   "identity", "security", "private key", "privatekey", "keychain", "external apps",
-  "software updates", "leave community", "remove community",
+  "software updates", "leave community", "remove community", "leave or remove", "copy private key",
+  "membership", "moderation",
 ]);
 
 /** Splits pasted text into entries: commas, spaces or new lines. */
@@ -94,7 +95,7 @@ export function qaNormalizeSettings(raw) {
 /** True when a target (a settings section, page or label) is on the hard deny list, or is a DM. */
 export function qaIsHardDenied(target) {
   if (!target) return false;
-  if (target.kind === "dm" || target.direct === true) return true;
+  if (QA_DM_KINDS.includes(target.kind) || target.direct === true) return true;
   const names = [target.section, target.label, target.pageId, target.title]
     .filter((value) => typeof value === "string")
     .map((value) => value.toLowerCase().replace(/[-_]+/g, " ").trim());
@@ -156,6 +157,8 @@ export function createQaPolicy({
   const record = (tool, outcome, reason, extra = {}) => {
     seq += 1;
     audit = [...audit, { seq, at: now(), tool, outcome, reason: reason ?? null, sessionId: extra.sessionId ?? session?.id ?? null,
+      // Each entry stands alone once its session_start has left the ring buffer.
+      targetPluginId: extra.targetPluginId ?? session?.targetPluginId ?? null, channelId: extra.channelId ?? session?.channelId ?? null,
       // Who acted, as far as this computer can tell: Black 4 agent bindings
       // only report today, so the log names the identities and never assumes.
       driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
@@ -183,7 +186,7 @@ export function createQaPolicy({
     };
   };
 
-  const finish = (reason) => {
+  const finish = (reason, { restoreRoute = true } = {}) => {
     if (!session) return null;
     const ended = session;
     session = null;
@@ -192,7 +195,7 @@ export function createQaPolicy({
     const summary = {
       sessionId: ended.id, reason, targetPluginId: ended.targetPluginId, mode: ended.mode, channelId: ended.channelId,
       label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
-      denied: ended.denied, priorRoute: ended.priorRoute ?? null, driverPubkey: ended.driver, viewer: ended.viewer,
+      denied: ended.denied, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
     };
     for (const hook of [...endHooks]) { try { hook(summary); } catch (error) { console.warn("[Black 4 Plugin QA] restore:", error); } }
     record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer });
@@ -322,14 +325,14 @@ export function createQaPolicy({
       });
     },
     /** Ends the caller's own session and returns its summary. A driver may end its own session even after QA was switched off. */
-    endSession(client, sessionId) {
+    endSession(client, sessionId, { restoreRoute = true } = {}) {
       const driver = driverOf(client);
       const fail = (reason) => { record("session_end", "denied", reason, { driver }); return deny(reason); };
       if (!staff) return fail("staff_required");
       const active = live();
       if (!active || active.id !== sessionId) return fail("no_session");
       if (active.driver !== driver) return fail("session_owner_mismatch");
-      return { ok: true, summary: finish("ended") };
+      return { ok: true, summary: finish("ended", { restoreRoute: restoreRoute !== false }) };
     },
     /** The kill switch: ends any session now and aborts its waits. */
     stop(reason = "stopped") { return finish(reason); },
@@ -355,13 +358,19 @@ export function createQaPolicy({
           if (active.mode === "ui") return deny("mode_forbids_chat");
           const place = qaChannelCheck(channelId, channelKind);
           if (!place.ok) return place;
+          if (channelId !== active.channelId) return deny("channel_outside_session");
         } else if (kind === "tool") {
           // Invoking a tool, skill or connection: the real grant must be known,
           // and so must the account that will run it, or a staff member's wider
           // access could pass a test the customer would fail.
           if (grant === undefined) return deny("grant_unknown");
-          if (expect && !executionIdentity?.pubkey) return { ok: false, blocked: "ambiguous_execution_identity", expect };
-          if (executionIdentity?.pubkey) note.targets = [...note.targets, String(executionIdentity.pubkey).toLowerCase()];
+          // M2 derives grant and executionIdentity from the host at dispatch; the test caller never attests to its own access.
+          if (!executionIdentity?.pubkey) return { ok: false, blocked: "ambiguous_execution_identity", expect: expect ?? null };
+          // The test names the account and connection scope it means; the executor must match each one it names.
+          for (const field of ["accountId", "connectionScope"]) {
+            if (expect?.[field] != null && executionIdentity[field] !== expect[field]) return { ok: false, blocked: "execution_identity_mismatch", expect };
+          }
+          note.targets = [...note.targets, String(executionIdentity.pubkey).toLowerCase()];
         } else return deny("bad_kind");
         for (const mention of Array.isArray(mentions) ? mentions : []) {
           const pubkey = String(mention?.pubkey ?? "").toLowerCase();

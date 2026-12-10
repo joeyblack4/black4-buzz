@@ -294,6 +294,11 @@ test("live server shapes: serverCode 409 keying, real black4-mcp actor refs, bui
   assert.equal(withBuiltByName.builtBy, "Built by Maya Okafor");
   assert.equal(withBuiltByName.by, "by Maya");
 
+  // Masked Black 4 staff builder label stays "Black 4", never clipped to "Black".
+  const maskedStaff = bindingView({ ...live, builtBy: "black4-mcp:staff@black4.ai", builtByName: "Black 4" }, { businesses: [{ id: "biz_northwind", name: "Northwind" }] });
+  assert.equal(maskedStaff.builtBy, "Built by Black 4");
+  assert.equal(maskedStaff.by, "by Black 4");
+
   // Non-Admin builder whose builtBy carries the real actor-ref format can still Stop their own agent.
   const React = stubReact();
   const selfBuilt = { ...live, principal: { email: "other@northwind.example" }, builtBy: "black4-mcp:dana@northwind.example|overjoyed-tea-41.authkit.app|claude" };

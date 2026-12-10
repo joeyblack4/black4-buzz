@@ -67,7 +67,7 @@ function bindingActorEmail(ref) {
 
 const bindingFirstName = (person) => {
   const name = person?.name?.trim();
-  if (name) return name.split(/\s+/)[0];
+  if (name) return /^black\s*4$/i.test(name) ? "Black 4" : name.split(/\s+/)[0];
   const email = bindingActorEmail(person?.email) ?? "";
   return email ? email.split("@")[0] : "them";
 };

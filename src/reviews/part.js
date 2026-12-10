@@ -93,7 +93,9 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
   // `goals`: the goal chosen per business ("" for all of them), for the session.
-  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL };
+  // `focus`: with a decision open, the list hides so the work takes the whole width.
+  // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
+  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL, focus: false };
   const viewListeners = new Set();
   const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
   /** What a person works through with this business filter (null: every
@@ -171,7 +173,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
       if (!params || typeof params !== "object") return;
-      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry });
+      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry,
+        ...(params.asset ? { focus: true } : {}) });
     }, [pageNavigation?.entryId]);
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
@@ -188,7 +191,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
     const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
-    surface = { next: step.next, previous: step.previous };
+    surface = { kind: "page", next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
     // A new goal: its first decision opens, and picks from the old one drop.
@@ -271,12 +274,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listFooter = link.status === "connected" && order.length
       ? ui.Caption("J / K step · A approve · C changes")
       : null;
+    const focused = !!current.entry && current.focus === true;
     return h(ui.Page, { label: "Reviews", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
+      current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
+        onClick: () => setView({ focus: !focused }) }, focused ? `Show list (${waitingCount})` : "Hide list") : null,
       ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail }));
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail, showing: focused, collapsed: focused }));
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
@@ -376,7 +382,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         asset,
         ...(itemKey ? { item: itemKey } : {}),
       };
-      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey } });
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey }, focus: true });
       try {
         Promise.resolve(nav.open(pageTarget(params))).then(
           (result) => {
@@ -466,6 +472,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   shortcut("next", "Next decision", [{ key: "j" }, { key: "ArrowDown" }], () => surface?.next?.(), () => !!surface?.next);
   shortcut("previous", "Previous decision", [{ key: "k" }, { key: "ArrowUp" }], () => surface?.previous?.(), () => !!surface?.previous);
+  shortcut("list", "Show or hide the list", { key: "l" }, () => setView({ focus: view.focus !== true }), () => !!view.entry && surface?.kind === "page");
   shortcut("approve", "Approve this decision", { key: "a" }, () => commands?.approve?.(), () => !!commands?.approve);
   shortcut("changes", "Ask for changes", { key: "c" }, () => commands?.changes?.(), () => !!commands?.changes);
   shortcut("reject", "Reject", { key: "r" }, () => commands?.reject?.(), () => !!commands?.reject);

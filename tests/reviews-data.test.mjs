@@ -712,3 +712,16 @@ test("shelve and unshelve use the single-use voidToken, update the queue, and re
     "open_review", "shelve_review", "open_review", "unshelve_review", "open_review",
   ]);
 });
+
+test("the page as it is now: the review's own before page opens live; an image or a non-https link does not", async () => {
+  const before = (link) => data({ open_review: () => tool(bakery(), { decisionTokens: {}, previews: {}, beforePreviews: { hero: link } }) });
+  const live = before({ url: "https://content.example.test/v/grant/before/index.html", contentType: "text/html" });
+  await live.store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+  assert.equal(live.store.beforePreview("business-crumb", "rv_bakery", "hero"), "https://content.example.test/v/grant/before/index.html");
+  assert.equal(live.store.beforePreview("business-crumb", "rv_bakery", "price"), null);
+  for (const link of [{ url: "https://content.example.test/v/grant/before.png", contentType: "image/png" }, { url: "http://content.example.test/before.html", contentType: "text/html" }]) {
+    const other = before(link);
+    await other.store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+    assert.equal(other.store.beforePreview("business-crumb", "rv_bakery", "hero"), null, link.url);
+  }
+});

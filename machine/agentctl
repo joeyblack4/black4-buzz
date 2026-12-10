@@ -6127,7 +6127,7 @@ def handle(req):
                 if s["respondTo"] not in ("business", "person", "owner-only"):
                     fail("A customer cloud VM agent answers its business, one person, or only its owner (respondTo business, person or owner-only).")
             elif (s["respondTo"] in ("business", "person")) != (access_of(s) == "platform"):
-                fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] in ("business", "person") else "A customer-facing agent answers one business or person.")
+                fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] in ("business", "person") else "A customer-facing agent answers one business.")
             if business: s["businessId"] = business
             else: s.pop("businessId", None)
             if principal_email: s["principalEmail"] = principal_email
@@ -6267,7 +6267,7 @@ def handle(req):
                 if audience not in ("business", "person", "owner-only"):
                     fail("A customer cloud VM agent answers its business, one person, or only its owner (respondTo business, person or owner-only).")
             else:
-                if access_of(current) == "platform" and audience not in ("business", "person"): fail("A customer-facing agent answers one business or person.")
+                if access_of(current) == "platform" and audience not in ("business", "person"): fail("A customer-facing agent answers one business.")
                 if access_of(current) != "platform" and audience in ("business", "person"): fail(BUSINESS_NEEDS_PLATFORM)
         if "dmRespondTo" in req:
             next_dm = checked_dm_respond_to(req["dmRespondTo"], next_audience)

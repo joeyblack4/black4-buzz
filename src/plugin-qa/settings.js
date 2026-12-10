@@ -27,7 +27,7 @@ export function qaReadDraft(draft) {
   const channels = qaParseChannels(draft.allowedChannelIds);
   const targets = qaParseKeys(draft.allowedTargetAgentPubkeys);
   const errors = {};
-  const keyError = (invalid) => `Use 64-character hex pubkeys. Not valid: ${invalid.slice(0, 3).join(", ")}`;
+  const keyError = (invalid) => `Use npub or 64-character hex pubkeys. Not valid: ${invalid.slice(0, 3).join(", ")}`;
   if (drivers.invalid.length) errors.allowedDriverAgentPubkeys = keyError(drivers.invalid);
   if (targets.invalid.length) errors.allowedTargetAgentPubkeys = keyError(targets.invalid);
   if (channels.invalid.length) errors.allowedChannelIds = `Not a channel id: ${channels.invalid.slice(0, 3).join(", ")}`;
@@ -84,11 +84,11 @@ export function qaSettingsCard(React, ui, policy) {
           h(SwitchRow, { label: "Allow human mentions", description: "Off means a QA chat may mention only test agents.", checked: draft.allowHumanMentions, onCheckedChange: set("allowHumanMentions") }))),
       h(Stack, { gap: 4 },
         h(SectionTitle, { title: "Who and where" }),
-        h(TextField, { label: "Allowed driver agents", description: "Agents that may run QA. One hex pubkey per line.", rows: 3,
+        h(TextField, { label: "Allowed driver agents", description: "Agents that may run QA. One npub or hex pubkey per line.", rows: 3,
           value: draft.allowedDriverAgentPubkeys, onChange: set("allowedDriverAgentPubkeys"), error: errors.allowedDriverAgentPubkeys }),
         h(TextField, { label: "Allowed QA channels", description: "The only channels a QA chat may open or post in. One channel id per line.", rows: 3,
           value: draft.allowedChannelIds, onChange: set("allowedChannelIds"), error: errors.allowedChannelIds }),
-        h(TextField, { label: "Allowed test agents", description: "The only agents a QA chat may mention. One hex pubkey per line.", rows: 3,
+        h(TextField, { label: "Allowed test agents", description: "The only agents a QA chat may mention. One npub or hex pubkey per line.", rows: 3,
           value: draft.allowedTargetAgentPubkeys, onChange: set("allowedTargetAgentPubkeys"), error: errors.allowedTargetAgentPubkeys })),
       h(Stack, { gap: 4 },
         h(SectionTitle, { title: "Limits" }),

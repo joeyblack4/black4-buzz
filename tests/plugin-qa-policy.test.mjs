@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  qaNpubToHex,
   apply, createQaPolicy, qaClamp, qaDraft, qaIsHardDenied, qaNormalizeSettings, qaParseKeys, qaReadDraft,
   QA_AUDIT_SIZE, QA_DEFAULTS, QA_LIMITS, QA_SETTINGS_CARD, QA_STORAGE_KEY,
 } from "../plugins/plugin-qa/plugin.js";
@@ -474,4 +475,14 @@ test("ending a session can keep the agent's screen; Stop, timeout and sign-out a
   chatSession(policy); advance(60_000);
   chatSession(policy); policy.setStaff(false);
   assert.deepEqual(ends, [["ended", false], ["ended", true], ["stopped", true], ["timeout", true], ["staff_signed_out", true]]);
+});
+
+test("a pasted npub becomes its hex key; a broken one is refused", () => {
+  // NIP-19's own example key.
+  const npub = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg";
+  const hex = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
+  assert.equal(qaNpubToHex(npub), hex);
+  assert.equal(qaNpubToHex(`nostr:${npub}`), hex);
+  assert.equal(qaNpubToHex(npub.slice(0, -1) + "q"), null, "bad checksum");
+  assert.deepEqual(qaParseKeys(`${npub}\n${"a".repeat(64)}`).values, [hex, "a".repeat(64)]);
 });

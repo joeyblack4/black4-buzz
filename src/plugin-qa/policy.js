@@ -61,11 +61,33 @@ export function qaParseList(text) {
 }
 
 /** `{ values, invalid }`: hex pubkeys lowercased; anything else is invalid. */
+/** The hex key inside an npub (NIP-19 bech32, checksum verified), or null. */
+export function qaNpubToHex(text) {
+  const value = String(text ?? "").trim().toLowerCase().replace(/^nostr:/, "");
+  if (!/^npub1[02-9ac-hj-np-z]{58}$/.test(value)) return null;
+  const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const data = [...value.slice(5)].map((c) => CHARSET.indexOf(c));
+  const polymod = (values) => {
+    const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    let chk = 1;
+    for (const v of values) { const top = chk >> 25; chk = ((chk & 0x1ffffff) << 5) ^ v; for (let i = 0; i < 5; i++) if ((top >> i) & 1) chk ^= GEN[i]; }
+    return chk;
+  };
+  const hrp = [..."npub"].map((c) => c.charCodeAt(0));
+  if (polymod([...hrp.map((c) => c >> 5), 0, ...hrp.map((c) => c & 31), ...data]) !== 1) return null;
+  let acc = 0, bits = 0;
+  const bytes = [];
+  for (const v of data.slice(0, -6)) { acc = (acc << 5) | v; bits += 5; while (bits >= 8) { bits -= 8; bytes.push((acc >> bits) & 0xff); } }
+  if (bytes.length !== 32) return null;
+  return bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export function qaParseKeys(input) {
   const values = [];
   const invalid = [];
   for (const entry of Array.isArray(input) ? input : qaParseList(input)) {
-    const key = String(entry).trim().toLowerCase();
+    // A pasted npub is turned into its hex key, as Buzz shows both.
+    const key = qaNpubToHex(entry) ?? String(entry).trim().toLowerCase();
     if (HEX_KEY.test(key)) { if (!values.includes(key)) values.push(key); } else if (key) invalid.push(String(entry));
   }
   return { values, invalid };

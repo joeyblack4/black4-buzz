@@ -126,16 +126,27 @@ function qaActTools(k) {
         const declared = args.writes === true || !!args.expect;
         // An unclassified control might save through the signed-in person's connection: it never fires a
         // changing action, in Standard or Staff Elevated Mode. Hover and scroll change nothing.
-        if (pluginId && exec === undefined && !declared && QA_MUTATING.includes(args.action)) return block(client, "scope_unavailable", { out: { next: "This control is not classified by the host yet." } });
+        // The one exception is the person's own opt-in during Staff Elevated Mode: the action then runs with
+        // the signed-in person's access and is logged as a UI test under that session, never as a verified agent grant.
+        let unverifiedUi = false;
+        if (pluginId && exec === undefined && !declared && QA_MUTATING.includes(args.action)) {
+          const session = policy.session();
+          if (!(session?.elevated && policy.elevation()?.unclassifiedActions)) return block(client, "scope_unavailable", { out: { next: "This control is not classified by the host yet." } });
+          unverifiedUi = true;
+        }
         let grant;
         let executionIdentity;
         if ((exec !== undefined && exec?.write !== false) || declared) {
           if (!exec?.pubkey) return block(client, "ambiguous_execution_identity", { blocked: true, out: { expect: args.expect ?? null } });
           if (exec.grant?.ok !== true) return block(client, "not_granted", { out: { grantReason: exec.grant?.reason ?? null } });
           // A grant for another operation, executor or connection is no grant for this one.
+          // The grant must name the operation, executor and connection in full, and each must match what the
+          // host itself says this control does, who runs it and through which connection. expect only adds a check.
           const bound = exec.grant.binding;
-          if (bound && ((bound.operation ?? null) !== (args.expect?.operation ?? bound.operation ?? null) || (bound.executor && bound.executor !== exec.pubkey)
-            || (bound.connectionScope && exec.connectionScope && bound.connectionScope !== exec.connectionScope))) return block(client, "grant_mismatch");
+          if (!bound || !bound.operation || !bound.executor || !bound.connectionScope || !exec.operation || !exec.connectionScope) return block(client, "grant_incomplete");
+          if (bound.operation !== exec.operation || bound.executor !== exec.pubkey || bound.connectionScope !== exec.connectionScope
+            || ((bound.connectionId != null || exec.connectionId != null) && bound.connectionId !== exec.connectionId)) return block(client, "grant_mismatch");
+          if (args.expect?.operation != null && args.expect.operation !== exec.operation) return block(client, "execution_identity_mismatch", { blocked: true, out: { expect: args.expect } });
           for (const field of ["accountId", "connectionScope"]) {
             if (args.expect?.[field] != null && exec[field] !== args.expect[field]) return block(client, "execution_identity_mismatch", { blocked: true, out: { expect: args.expect } });
           }
@@ -150,7 +161,10 @@ function qaActTools(k) {
           if (submits) return block(client, "use_b4qa_chat_send", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
           check = { kind: "chat", channelId, channelKind: channelKind(channelId), grant };
         } else check = { kind: "ui", target: { pluginId, label }, grant };
-        const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity }, options());
+        if (unverifiedUi) executionIdentity = { pubkey: viewer() };
+        // Who carried the action out, so a UI check under the person's session never reads as a verified agent grant.
+        const attribution = unverifiedUi ? "staff_viewer_session_unclassified" : grant ? "agent_connection_verified" : "no_write_classified";
+        const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity, attribution }, options());
         if (!allowed.ok) return refuse(allowed);
         const since = consoleLog.lastSeq;
         const before = unattributed(sessionId);
@@ -161,7 +175,7 @@ function qaActTools(k) {
         if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
         const secret = isSecretField(el);
         return json({
-          ok: true, fired: true, action: args.action, ref: args.ref,
+          ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution,
           after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
             checked: el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) },
           newErrors: consoleLog.read({ sinceSeq: since, owned: ownedBy(sessionId) }),
@@ -189,14 +203,14 @@ function qaActTools(k) {
         if (mentions.some((key) => !QA_HEX.test(key))) return block(client, "mention_unknown");
         const sender = String(client?.pubkey ?? client?.key ?? "").toLowerCase();
         const channelId = active.channelId;
+        // Only a guarded publish: the last check, right before signing, re-runs the caller, the run and the
+        // fresh roster. A host without one cannot promise that, so the send is unsupported.
+        if (typeof client.publishChecked !== "function") return block(client, "publish_checked_unsupported", { out: { next: "This Buzz has no guarded publish for agent tools." } }, "chat_send");
         const allowed = policy.checkAction(client, {
           sessionId, tool: "chat_send", kind: "chat", channelId, channelKind: channelKind(channelId), trigger: true,
           mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
         }, options());
         if (!allowed.ok) return refuse(allowed);
-        // Only a guarded publish: the last check, right before signing, re-runs the caller, the run and the
-        // fresh roster. A host without one cannot promise that, so the send is unsupported.
-        if (typeof client.publishChecked !== "function") return block(client, "publish_checked_unsupported", { out: { next: "This Buzz has no guarded publish for agent tools." } }, "chat_send");
         const current = () => policy.holds(client, sessionId, options()).ok && chatGrant(channelId, sender, mentions).ok
           && mentions.every((key) => policy.settings().allowedTargetAgentPubkeys.includes(key))
           && String(client?.pubkey ?? client?.key ?? "").toLowerCase() === sender;

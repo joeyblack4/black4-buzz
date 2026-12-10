@@ -220,9 +220,12 @@ test("hard-denied controls and a switched account fire nothing", async () => {
   assert.equal(w.els.manage.events.length + w.els.create.events.length, 0);
 });
 
+const grantFor = (pubkey, operation = "create", connectionScope = "business", extra = {}) => ({ ok: true, binding: { operation, executor: pubkey, connectionScope }, ...extra });
+const execFor = (pubkey, accountId, extra = {}) => ({ pubkey, accountId, connectionScope: "business", operation: "create", grant: grantFor(pubkey), ...extra });
+
 test("writes through a connection: the host names the executor and a live grant before the first event, with or without expect", async () => {
   // Test connection A is granted when the snapshot is taken.
-  let exec = { pubkey: TARGET_A, accountId: "acct-a", connectionScope: "business", grant: { ok: true } };
+  let exec = execFor(TARGET_A, "acct-a");
   const w = world({ resolveExecution: () => exec });
   const { sessionId, shot } = await uiRun(w);
   const ref = w.refOf(shot, "Create task");
@@ -234,7 +237,7 @@ test("writes through a connection: the host names the executor and a live grant 
     assert.equal(result.denied, "not_granted", JSON.stringify(args));
   }
   // The signed-in account switches before the click.
-  exec = { pubkey: TARGET_B, accountId: "acct-b", connectionScope: "business", grant: { ok: true } };
+  exec = execFor(TARGET_B, "acct-b");
   assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", expect })).blocked, "execution_identity_mismatch");
   // The executor is unknown.
   exec = { pubkey: null, grant: { ok: true } };
@@ -243,13 +246,16 @@ test("writes through a connection: the host names the executor and a live grant 
   assert.equal(w.writes.count, 0);
   assert.equal(w.policy.budgets().actionsRemaining, 40, "refusals spend nothing");
   // A fresh run under the intended grant writes exactly once.
-  exec = { pubkey: TARGET_A, accountId: "acct-a", connectionScope: "business", grant: { ok: true } };
+  exec = execFor(TARGET_A, "acct-a");
   await w.call("b4qa_session_end", { sessionId });
   const fresh = await uiRun(w);
-  assert.equal((await w.call("b4qa_act", { sessionId: fresh.sessionId, ref: w.refOf(fresh.shot, "Create task"), action: "click", expect })).ok, true);
+  const done = await w.call("b4qa_act", { sessionId: fresh.sessionId, ref: w.refOf(fresh.shot, "Create task"), action: "click", expect });
+  assert.equal(done.ok, true);
+  assert.equal(done.executionAttribution, "agent_connection_verified");
   assert.equal(w.writes.count, 1);
   const audit = w.policy.audit().filter((entry) => entry.tool === "act" && entry.outcome === "allowed").at(-1);
   assert.deepEqual(audit.targetAgentPubkeys, [TARGET_A], "the audit names who executed");
+  assert.equal(audit.executionAttribution, "agent_connection_verified");
 });
 
 test("declared writes with no host resolver are blocked before any event", async () => {
@@ -290,18 +296,72 @@ test("chat_send runs as the driver: refused when only the viewer is in the chann
   assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "again", mentions: [TARGET_B] })).denied, "author_mismatch");
 });
 
-test("a grant bound to another operation, executor or connection fires nothing", async () => {
-  let exec = { pubkey: TARGET_A, accountId: "acct-a", connectionScope: "business", grant: { ok: true, binding: { operation: "read", executor: TARGET_A, connectionScope: "business" } } };
-  const requests = [];
-  const w = world({ resolveExecution: (request) => { requests.push(request); return exec; } });
-  const { sessionId, shot } = await uiRun(w);
+test("a write grant must name the host's own operation, executor and connection in full, even with expect omitted and the staff toggle on", async () => {
+  for (const toggle of [false, true]) {
+    let exec;
+    const requests = [];
+    const w = world({ resolveExecution: (request) => { requests.push(request); return exec; } });
+    if (toggle) { w.policy.elevate(); w.policy.allowUnclassifiedActions(true); }
+    const { sessionId, shot } = await uiRun(w, toggle ? { targetPluginIds: "*" } : { targetPluginId: "example.plugin" });
+    const ref = w.refOf(shot, "Create task");
+    const cases = [
+      [{ ...execFor(TARGET_A, "acct-a"), grant: { ok: true } }, "grant_incomplete", "no binding at all"],
+      [{ ...execFor(TARGET_A, "acct-a"), grant: { ok: true, binding: { operation: "create", executor: TARGET_A } } }, "grant_incomplete", "binding without a connection"],
+      [{ ...execFor(TARGET_A, "acct-a"), operation: undefined }, "grant_incomplete", "the host did not say what the control does"],
+      [{ ...execFor(TARGET_A, "acct-a"), grant: grantFor(TARGET_A, "read") }, "grant_mismatch", "a grant for another operation"],
+      [{ ...execFor(TARGET_A, "acct-a"), grant: grantFor(TARGET_B) }, "grant_mismatch", "a grant for another executor"],
+      [{ ...execFor(TARGET_A, "acct-a"), grant: grantFor(TARGET_A, "create", "personal") }, "grant_mismatch", "a grant for another connection"],
+      [{ ...execFor(TARGET_A, "acct-a"), grant: { ok: false, reason: "revoked" } }, "not_granted", "a rejected grant stays rejected"],
+      [{ ...execFor(TARGET_A, "acct-a"), connectionId: "conn-1", grant: { ok: true, binding: { operation: "create", executor: TARGET_A, connectionScope: "business", connectionId: "conn-2" } } }, "grant_mismatch", "a grant for another connection id"],
+    ];
+    for (const [value, reason, why] of cases) {
+      exec = value;
+      assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).denied, reason, `${why} toggle=${toggle}`);
+    }
+    assert.equal(w.els.create.events.length, 0);
+    assert.equal(w.writes.count, 0);
+    assert.equal(w.policy.budgets().actionsRemaining, 40, "nothing spent");
+    assert.equal(requests.at(-1).control, "Create task", "the resolver is asked about this exact control");
+  }
+});
+
+test("the staff toggle: off by default, only inside Elevated, gone when elevation ends, and logged as the person's own session", async () => {
+  const w = world({ resolveExecution: null });
+  assert.equal(w.policy.allowUnclassifiedActions(true), false, "no toggle outside Elevated");
+  w.policy.elevate();
+  assert.equal(w.policy.elevation().unclassifiedActions, false, "off by default");
+  const { sessionId, shot } = await uiRun(w, { targetPluginIds: "*" });
   const ref = w.refOf(shot, "Create task");
-  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", expect: { operation: "create" } })).denied, "grant_mismatch");
-  exec = { ...exec, grant: { ok: true, binding: { operation: "create", executor: TARGET_B } } };
-  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", expect: { operation: "create" } })).denied, "grant_mismatch");
-  assert.equal(w.els.create.events.length, 0);
-  assert.equal(requests.at(-1).operation, "create");
-  assert.equal(requests.at(-1).control, "Create task", "the resolver is asked about this exact control");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).denied, "scope_unavailable");
+  w.policy.allowUnclassifiedActions(true);
+  const done = await w.call("b4qa_act", { sessionId, ref, action: "click" });
+  assert.equal(done.ok, true);
+  assert.equal(done.executionAttribution, "staff_viewer_session_unclassified");
+  assert.equal(w.writes.count, 1);
+  const entry = w.policy.audit().filter((item) => item.tool === "act" && item.outcome === "allowed").at(-1);
+  assert.equal(entry.executionAttribution, "staff_viewer_session_unclassified");
+  assert.deepEqual(entry.targetAgentPubkeys, [VIEWER], "the executor is the signed-in person");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click", writes: true })).blocked, "ambiguous_execution_identity", "declared writes still need a resolver");
+  const summary = await w.call("b4qa_session_end", { sessionId });
+  assert.deepEqual(summary.summary.executionAttributions, { staff_viewer_session_unclassified: 1 });
+  w.advance(30 * 60_000);
+  assert.equal(w.policy.elevation(), null);
+  w.policy.elevate();
+  assert.equal(w.policy.elevation().unclassifiedActions, false, "a new elevation starts with the toggle off");
+  const standard = world({ resolveExecution: null });
+  standard.policy.elevate();
+  standard.policy.allowUnclassifiedActions(true);
+  const run = await uiRun(standard);
+  assert.equal((await standard.call("b4qa_act", { sessionId: run.sessionId, ref: standard.refOf(run.shot, "Create task"), action: "click" })).denied, "scope_unavailable", "a Standard run never uses the toggle");
+});
+
+test("an unsupported host refuses chat_send without spending anything", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  const before = w.policy.budgets();
+  w.state.noGuard = true;
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "publish_checked_unsupported");
+  assert.deepEqual(w.policy.budgets(), before);
 });
 
 test("chat_send: only approved agents by pubkey, no self, no @ in text, roster-checked", async () => {

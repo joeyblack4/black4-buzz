@@ -32,6 +32,7 @@ export function qaAuditLine(entry) {
     `driver ${short(entry.driverPubkey)}`,
     entry.viewer ? `viewer ${short(entry.viewer)}` : null,
     entry.executionPubkey ? `executed by ${short(entry.executionPubkey)}` : null,
+    entry.executionAttribution === "staff_viewer_session_unclassified" ? "UI test under the signed-in person's session" : entry.executionAttribution === "agent_connection_verified" ? "agent connection verified" : null,
     entry.targetAgentPubkeys?.length ? `agents ${entry.targetAgentPubkeys.map(short).join(", ")}` : null,
     entry.claimedAcceptedBy ? `accepted by ${short(entry.claimedAcceptedBy)} (claimed${entry.verifiedAcceptedBy ? ", verified" : ", unverified"})` : null,
   ];

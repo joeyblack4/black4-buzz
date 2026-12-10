@@ -2320,7 +2320,7 @@ export function createQaPolicy({
       // Who acted, as far as this computer can tell: Black 4 agent bindings
       // only report today, so the log names the identities and never assumes.
       driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
-      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], claimedAcceptedBy: session?.claimedAcceptedBy ?? null }]
+      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], executionAttribution: extra.attribution ?? null, claimedAcceptedBy: session?.claimedAcceptedBy ?? null }]
       .slice(-QA_AUDIT_SIZE);
     save();
     notify();
@@ -2354,7 +2354,7 @@ export function createQaPolicy({
       sessionId: ended.id, reason, targetPluginId: ended.targetPluginId, targetPluginIds: ended.targets, elevated: ended.elevated,
       mode: ended.mode, channelId: ended.channelId, claimedAcceptedBy: ended.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
       label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
-      denied: ended.denied, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
+      denied: ended.denied, executionAttributions: { ...ended.attributions }, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
     };
     for (const hook of [...endHooks]) { try { hook(summary); } catch (error) { console.warn("[Black 4 Plugin QA] restore:", error); } }
     record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer });
@@ -2442,7 +2442,19 @@ export function createQaPolicy({
     },
     staff: () => staff,
     /** Staff Elevated Mode: `{ until }` while on, or null. */
-    elevation: () => (elevated() ? { until: elevation.until } : null),
+    elevation: () => (elevated() ? { until: elevation.until, unclassifiedActions: elevation.unclassifiedActions === true } : null),
+    /**
+     * The person's opt-in, inside Staff Elevated Mode only, to let a run click
+     * and type on controls the host has not classified. Off by default, never
+     * stored, and gone when elevation ends. Such actions run with the
+     * signed-in person's own access and are logged that way.
+     */
+    allowUnclassifiedActions(on) {
+      if (!elevated()) return false;
+      elevation.unclassifiedActions = on === true;
+      record("elevation", "allowed", on === true ? "unclassified_actions_on" : "unclassified_actions_off", {});
+      return elevation.unclassifiedActions;
+    },
     /** Turns on Staff Elevated Mode for 30 minutes. Only the Settings card calls this; no agent tool can. */
     elevate() {
       if (!staff || !settings.enabled) return null;
@@ -2547,7 +2559,7 @@ export function createQaPolicy({
           claimedAcceptedBy: typeof claimedAcceptedBy === "string" && claimedAcceptedBy ? claimedAcceptedBy.toLowerCase() : null, verifiedAcceptedBy: null, mode, channelId: mode === "ui" ? null : channelId,
           label: typeof label === "string" ? label.slice(0, 120) : null, priorRoute: priorRoute ?? null,
           startedAt, expiresAt: startedAt + settings.sessionTimeoutMinutes * 60_000,
-          actions: 0, triggers: [], denied: 0, controller: new AbortController(), timer: null,
+          actions: 0, triggers: [], denied: 0, attributions: {}, controller: new AbortController(), timer: null,
         };
         session.timer = setTimer(() => live(), settings.sessionTimeoutMinutes * 60_000);
         return { ok: true, sessionId: id, expiresAt: session.expiresAt, budgets: budgets(),
@@ -2573,8 +2585,9 @@ export function createQaPolicy({
      * `{ pubkey, agent }` the action would mention.
      */
     checkAction(client, { sessionId, tool = "act", kind = "ui", channelId, channelKind, trigger = false, mentions = [], target,
-      grant, expect, executionIdentity } = {}, options = {}) {
+      grant, expect, executionIdentity, attribution } = {}, options = {}) {
       return gate(tool, client, options, (driver, note) => {
+        if (attribution) note.attribution = attribution;
         const held = requireSession(sessionId, driver);
         if (!held.ok) return held;
         const active = held.session;
@@ -2632,6 +2645,7 @@ export function createQaPolicy({
           daily = { day: daily.day, count: daily.count + cost };
         }
         active.actions += 1;
+        if (attribution) active.attributions[attribution] = (active.attributions[attribution] ?? 0) + 1;
         return { ok: true, sessionId: active.id, budgets: budgets(), signal: active.controller.signal };
       });
     },
@@ -2740,6 +2754,10 @@ export function qaSettingsCard(React, ui, policy) {
             description: elevation ? `On until ${new Date(elevation.until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. A run may test several plugins and Buzz screens.` : "Lets one run test several plugins and Buzz screens. Turns off after 30 minutes.",
             checked: !!elevation, disabled: !settings.enabled,
             onCheckedChange: (on) => { if (on) policy.elevate(); else policy.revokeElevation(); } }),
+          h(SwitchRow, { label: "Allow clicking and typing on unclassified screens",
+            description: "During Staff Elevated Mode only. Runs with your own access and is logged that way. Turns off with it.",
+            checked: !!elevation?.unclassifiedActions, disabled: !elevation,
+            onCheckedChange: (on) => policy.allowUnclassifiedActions(on) }),
           h(SwitchRow, { label: "Allow human mentions", description: "Off means a QA chat may mention only test agents.", checked: draft.allowHumanMentions, onCheckedChange: set("allowHumanMentions") }))),
       h(Stack, { gap: 4 },
         h(SectionTitle, { title: "Who and where" }),
@@ -3449,16 +3467,27 @@ function qaActTools(k) {
         const declared = args.writes === true || !!args.expect;
         // An unclassified control might save through the signed-in person's connection: it never fires a
         // changing action, in Standard or Staff Elevated Mode. Hover and scroll change nothing.
-        if (pluginId && exec === undefined && !declared && QA_MUTATING.includes(args.action)) return block(client, "scope_unavailable", { out: { next: "This control is not classified by the host yet." } });
+        // The one exception is the person's own opt-in during Staff Elevated Mode: the action then runs with
+        // the signed-in person's access and is logged as a UI test under that session, never as a verified agent grant.
+        let unverifiedUi = false;
+        if (pluginId && exec === undefined && !declared && QA_MUTATING.includes(args.action)) {
+          const session = policy.session();
+          if (!(session?.elevated && policy.elevation()?.unclassifiedActions)) return block(client, "scope_unavailable", { out: { next: "This control is not classified by the host yet." } });
+          unverifiedUi = true;
+        }
         let grant;
         let executionIdentity;
         if ((exec !== undefined && exec?.write !== false) || declared) {
           if (!exec?.pubkey) return block(client, "ambiguous_execution_identity", { blocked: true, out: { expect: args.expect ?? null } });
           if (exec.grant?.ok !== true) return block(client, "not_granted", { out: { grantReason: exec.grant?.reason ?? null } });
           // A grant for another operation, executor or connection is no grant for this one.
+          // The grant must name the operation, executor and connection in full, and each must match what the
+          // host itself says this control does, who runs it and through which connection. expect only adds a check.
           const bound = exec.grant.binding;
-          if (bound && ((bound.operation ?? null) !== (args.expect?.operation ?? bound.operation ?? null) || (bound.executor && bound.executor !== exec.pubkey)
-            || (bound.connectionScope && exec.connectionScope && bound.connectionScope !== exec.connectionScope))) return block(client, "grant_mismatch");
+          if (!bound || !bound.operation || !bound.executor || !bound.connectionScope || !exec.operation || !exec.connectionScope) return block(client, "grant_incomplete");
+          if (bound.operation !== exec.operation || bound.executor !== exec.pubkey || bound.connectionScope !== exec.connectionScope
+            || ((bound.connectionId != null || exec.connectionId != null) && bound.connectionId !== exec.connectionId)) return block(client, "grant_mismatch");
+          if (args.expect?.operation != null && args.expect.operation !== exec.operation) return block(client, "execution_identity_mismatch", { blocked: true, out: { expect: args.expect } });
           for (const field of ["accountId", "connectionScope"]) {
             if (args.expect?.[field] != null && exec[field] !== args.expect[field]) return block(client, "execution_identity_mismatch", { blocked: true, out: { expect: args.expect } });
           }
@@ -3473,7 +3502,10 @@ function qaActTools(k) {
           if (submits) return block(client, "use_b4qa_chat_send", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
           check = { kind: "chat", channelId, channelKind: channelKind(channelId), grant };
         } else check = { kind: "ui", target: { pluginId, label }, grant };
-        const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity }, options());
+        if (unverifiedUi) executionIdentity = { pubkey: viewer() };
+        // Who carried the action out, so a UI check under the person's session never reads as a verified agent grant.
+        const attribution = unverifiedUi ? "staff_viewer_session_unclassified" : grant ? "agent_connection_verified" : "no_write_classified";
+        const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity, attribution }, options());
         if (!allowed.ok) return refuse(allowed);
         const since = consoleLog.lastSeq;
         const before = unattributed(sessionId);
@@ -3484,7 +3516,7 @@ function qaActTools(k) {
         if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
         const secret = isSecretField(el);
         return json({
-          ok: true, fired: true, action: args.action, ref: args.ref,
+          ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution,
           after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
             checked: el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) },
           newErrors: consoleLog.read({ sinceSeq: since, owned: ownedBy(sessionId) }),
@@ -3512,14 +3544,14 @@ function qaActTools(k) {
         if (mentions.some((key) => !QA_HEX.test(key))) return block(client, "mention_unknown");
         const sender = String(client?.pubkey ?? client?.key ?? "").toLowerCase();
         const channelId = active.channelId;
+        // Only a guarded publish: the last check, right before signing, re-runs the caller, the run and the
+        // fresh roster. A host without one cannot promise that, so the send is unsupported.
+        if (typeof client.publishChecked !== "function") return block(client, "publish_checked_unsupported", { out: { next: "This Buzz has no guarded publish for agent tools." } }, "chat_send");
         const allowed = policy.checkAction(client, {
           sessionId, tool: "chat_send", kind: "chat", channelId, channelKind: channelKind(channelId), trigger: true,
           mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
         }, options());
         if (!allowed.ok) return refuse(allowed);
-        // Only a guarded publish: the last check, right before signing, re-runs the caller, the run and the
-        // fresh roster. A host without one cannot promise that, so the send is unsupported.
-        if (typeof client.publishChecked !== "function") return block(client, "publish_checked_unsupported", { out: { next: "This Buzz has no guarded publish for agent tools." } }, "chat_send");
         const current = () => policy.holds(client, sessionId, options()).ok && chatGrant(channelId, sender, mentions).ok
           && mentions.every((key) => policy.settings().allowedTargetAgentPubkeys.includes(key))
           && String(client?.pubkey ?? client?.key ?? "").toLowerCase() === sender;
@@ -3608,6 +3640,7 @@ export function qaAuditLine(entry) {
     `driver ${short(entry.driverPubkey)}`,
     entry.viewer ? `viewer ${short(entry.viewer)}` : null,
     entry.executionPubkey ? `executed by ${short(entry.executionPubkey)}` : null,
+    entry.executionAttribution === "staff_viewer_session_unclassified" ? "UI test under the signed-in person's session" : entry.executionAttribution === "agent_connection_verified" ? "agent connection verified" : null,
     entry.targetAgentPubkeys?.length ? `agents ${entry.targetAgentPubkeys.map(short).join(", ")}` : null,
     entry.claimedAcceptedBy ? `accepted by ${short(entry.claimedAcceptedBy)} (claimed${entry.verifiedAcceptedBy ? ", verified" : ", unverified"})` : null,
   ];

@@ -33,6 +33,52 @@ function splitPendingAssignments(assignments = [], viewer = null) {
   return { mine, waiting };
 }
 
+/** Keeps assignments whose cloud host is registered in the active Buzz
+ * community separate from offers that belong to another community. */
+function scopeAssignmentsToHosts(assignments = [], hosts = []) {
+  const hostIds = new Set(
+    (Array.isArray(hosts) ? hosts : [])
+      .map((entry) => (typeof entry === "string" ? entry : entry?.id ?? entry?.hostId ?? ""))
+      .map((id) => String(id).trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const inCommunity = [];
+  const otherCommunity = [];
+  for (const item of Array.isArray(assignments) ? assignments : []) {
+    if (!item) continue;
+    const target = typeof item.hostId === "string" ? item.hostId.trim().toLowerCase() : "";
+    if (target && hostIds.has(target)) inCommunity.push(item);
+    else otherCommunity.push(item);
+  }
+  return { inCommunity, otherCommunity };
+}
+
+/** Teammates eligible for the assignment picker (non-staff, excluding the
+ * signed-in viewer so delegated builders with a self-only directory fall back
+ * cleanly to manual email entry). */
+function teammatePickerOptions(people = [], viewerEmail = "") {
+  const self = typeof viewerEmail === "string" ? viewerEmail.trim().toLowerCase() : "";
+  const seen = new Set();
+  const options = [];
+  for (const person of Array.isArray(people) ? people : []) {
+    const email = typeof person?.email === "string" ? person.email.trim() : "";
+    if (!email || person.staff) continue;
+    const key = email.toLowerCase();
+    if (self && key === self) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    options.push({
+      id: email,
+      email,
+      workosUserId: person.workosUserId ?? "",
+      name: person.name ?? "",
+      label: person.name ? `${person.name} (${email})` : email,
+      detail: person.role,
+    });
+  }
+  return options;
+}
+
 /** Cloud hosts where the signed-in person is allowed to assign a personal
  * assistant to a teammate (staff, business admin, or explicit canAssign grant). */
 function assignableCloudHosts(hosts = [], viewer = null) {
@@ -91,15 +137,16 @@ function personalAssignmentScreens(React) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const {
-    Page, PanelHeader, PanelBody, SectionTitle, Group, Row, Button, Input, TextField,
-    Pill, SwitchRow, Checkbox, Disclosure, InfoCard, Stack, Actions, Caption, Heading,
-    Line, Alert, StatusBadge,
+    Page, PanelHeader, PanelBody, SectionTitle, Group, Row, Button, IconButton, Input, TextField,
+    Pill, Disclosure, InfoCard, Stack, Actions, Caption, Heading,
+    ErrorLine, StatusBadge,
   } = ui;
 
   /** Shown prominently to a teammate who has pending (or just-accepted)
    * personal cloud assistants ready to turn on under their own Buzz key. */
   const PendingAssignmentsSection = ({
     items = [],
+    otherCommunity = [],
     accepted = [],
     busyId = "",
     error = "",
@@ -108,7 +155,7 @@ function personalAssignmentScreens(React) {
     onDecline,
     onOpenAgent,
   }) => {
-    if (!items.length && !accepted.length) return null;
+    if (!items.length && !otherCommunity.length && !accepted.length) return null;
     return h(Stack, { gap: 2 },
       h(SectionTitle, { title: "Your personal assistant" }),
       h(Group, null,
@@ -138,17 +185,23 @@ function personalAssignmentScreens(React) {
               }, working ? "Setting up…" : "Accept assistant")),
           });
         }),
+        ...otherCommunity.map((assignment) => h(Row, {
+          key: `other-${assignment.assignmentId}`,
+          title: assignment.name,
+          description: "Ready in another Buzz community — switch to that company's community in Buzz to accept.",
+          trailing: h(StatusBadge, { tone: "unknown" }, "Other community"),
+        })),
         ...accepted.map((entry) => h(Row, {
           key: `accepted-${entry.assignmentId || entry.pubkey}`,
           title: `${entry.name} is ready`,
-          description: "Open it in Buzz to start a direct message, or set it as your Bestie so it keeps you briefed.",
+          description: "Open it in Buzz to start a direct message, or choose Make my bestie in its menu so it keeps you briefed.",
           trailing: h(Button, {
             size: "sm",
             variant: "prominent",
             onClick: () => onOpenAgent?.(entry.pubkey),
           }, "Open assistant"),
         }))),
-      error ? h(Alert, { tone: "danger" }, Line(error)) : null);
+      error ? ErrorLine(error) : null);
   };
 
   /** Shown to admins & Black 4 staff when personal assistants are waiting on
@@ -172,7 +225,7 @@ function personalAssignmentScreens(React) {
             title: assignment.name,
             description: `For ${assignment.assigneeEmail} · Runs on ${hostLabelOf(assignment.hostId)}`,
             trailing: h(Actions, null,
-              h(StatusBadge, { tone: "muted" }, "Waiting"),
+              h(StatusBadge, { tone: "working" }, "Waiting"),
               onCancel ? h(Button, {
                 size: "sm",
                 variant: "subtle",
@@ -182,8 +235,10 @@ function personalAssignmentScreens(React) {
               }, "Cancel") : null),
           });
         })),
-      error ? h(Alert, { tone: "danger" }, Line(error)) : null);
+      error ? ErrorLine(error) : null);
   };
+
+  const CUSTOM_EMAIL_OPTION = "__custom_email__";
 
   /** Zero-jargon screen for Black 4 staff, Customer Admins, or permitted
    * builders to prepare a personal cloud assistant for a teammate. */
@@ -199,6 +254,7 @@ function personalAssignmentScreens(React) {
     const [hostId, setHostId] = React.useState(defaultHost?.id ?? "");
     const [people, setPeople] = React.useState([]);
     const [loadingContext, setLoadingContext] = React.useState(false);
+    const [manualEmail, setManualEmail] = React.useState(false);
     const [assigneeEmail, setAssigneeEmail] = React.useState("");
     const [assigneeWorkosUserId, setAssigneeWorkosUserId] = React.useState("");
     const [name, setName] = React.useState("");
@@ -218,16 +274,13 @@ function personalAssignmentScreens(React) {
       void loadBusinessContext(selectedHost.businessId).then(
         (ctxData) => {
           if (!alive) return;
-          const nextPeople = (Array.isArray(ctxData?.people) ? ctxData.people : [])
-            .filter((p) => p?.email && !p.staff);
+          const nextPeople = teammatePickerOptions(ctxData?.people, viewer?.email);
           setPeople(nextPeople);
-          if (nextPeople.length > 0 && !nextPeople.some((p) => p.email.toLowerCase() === assigneeEmail.toLowerCase())) {
+          if (nextPeople.length > 0 && !manualEmail && !nextPeople.some((p) => p.email.toLowerCase() === assigneeEmail.toLowerCase())) {
             const first = nextPeople[0];
             setAssigneeEmail(first.email);
             setAssigneeWorkosUserId(first.workosUserId ?? "");
             if (!nameTouched) setName(defaultAssistantName(first));
-          } else if (!nextPeople.length && viewer?.staff && viewer?.email && !assigneeEmail) {
-            setAssigneeEmail(viewer.email);
           }
         },
         () => {},
@@ -235,11 +288,18 @@ function personalAssignmentScreens(React) {
       return () => { alive = false; };
     }, [selectedHost?.businessId]);
 
-    const choosePerson = (email) => {
-      const match = people.find((p) => p.email.toLowerCase() === String(email).toLowerCase()) ?? null;
-      setAssigneeEmail(match?.email ?? String(email));
+    const choosePerson = (value) => {
+      if (value === CUSTOM_EMAIL_OPTION) {
+        setManualEmail(true);
+        setAssigneeEmail("");
+        setAssigneeWorkosUserId("");
+        return;
+      }
+      setManualEmail(false);
+      const match = people.find((p) => p.email.toLowerCase() === String(value).toLowerCase()) ?? null;
+      setAssigneeEmail(match?.email ?? String(value));
       setAssigneeWorkosUserId(match?.workosUserId ?? "");
-      if (!nameTouched) setName(defaultAssistantName(match ?? { email }));
+      if (!nameTouched) setName(defaultAssistantName(match ?? { email: value }));
     };
 
     const submit = async () => {
@@ -270,19 +330,27 @@ function personalAssignmentScreens(React) {
       }
     };
 
-    const personOptions = people.map((p) => ({
-      id: p.email,
-      label: p.name ? `${p.name} (${p.email})` : p.email,
-      detail: p.role,
-    }));
+    const personOptions = people.length > 0
+      ? [
+          ...people.map((p) => ({ id: p.email, label: p.label, detail: p.detail })),
+          { id: CUSTOM_EMAIL_OPTION, label: "Enter another email…" },
+        ]
+      : [];
+    const showManualInput = manualEmail || personOptions.length === 0;
     const hostLabel = selectedHost?.label ?? "Company Cloud";
     const personLabel = people.find((p) => p.email.toLowerCase() === assigneeEmail.toLowerCase())?.name || assigneeEmail || "your teammate";
+    const fundingLead = billingMode === "personal"
+      ? `Runs on ${hostLabel} using ${personLabel}'s own model credentials.`
+      : `Runs on ${hostLabel} and is funded by the company cloud pool.`;
 
-    return h(Page, { label: "Set up personal assistant", fill: true },
-      h(PanelHeader, {
+    return h(Page, {
+      label: "Set up personal assistant",
+      fill: true,
+      header: h(PanelHeader, {
         title: "New personal assistant",
-        onBack: () => onClose?.(null),
+        navigation: h(IconButton, { glyph: "back", label: "Back to Team Agents", onClick: () => onClose?.(null) }),
       }),
+    },
       h(PanelBody, null,
         h(Stack, { gap: 4 },
           Heading("Create a personal cloud assistant for a teammate"),
@@ -290,7 +358,7 @@ function personalAssignmentScreens(React) {
             glyph: "user",
             tone: "blue",
             title: `Private to ${personLabel}`,
-            lead: `Runs on ${hostLabel} and is funded by the company cloud pool.`,
+            lead: fundingLead,
           }, Caption("Once they click Accept in Buzz, it runs under their own Buzz identity so they can DM it and set it as their Bestie immediately.")),
           h(Group, null,
             hosts.length > 1 ? h(Row, {
@@ -301,7 +369,7 @@ function personalAssignmentScreens(React) {
                 value: hostId,
                 disabled: busy,
                 options: hosts.map((entry) => ({ id: entry.id, label: entry.label })),
-                onChange: (next) => { setHostId(next); setAssigneeEmail(""); setAssigneeWorkosUserId(""); if (!nameTouched) setName(""); },
+                onChange: (next) => { setHostId(next); setManualEmail(false); setAssigneeEmail(""); setAssigneeWorkosUserId(""); if (!nameTouched) setName(""); },
               }),
             }) : null,
             personOptions.length > 0 ? h(Row, {
@@ -309,21 +377,27 @@ function personalAssignmentScreens(React) {
               description: loadingContext ? "Loading teammates…" : "Only they will see and accept this assistant.",
               trailing: h(Pill, {
                 label: "Teammate",
-                value: assigneeEmail,
+                value: showManualInput ? CUSTOM_EMAIL_OPTION : assigneeEmail,
                 disabled: busy,
                 options: personOptions,
                 onChange: choosePerson,
               }),
-            }) : h(Row, {
+            }) : null,
+            showManualInput ? h(Row, {
               title: "Teammate email",
               description: loadingContext ? "Loading teammates…" : "Enter the teammate's work email in this business.",
               trailing: h(Input, {
                 value: assigneeEmail,
                 placeholder: "teammate@company.com",
                 disabled: busy,
-                onChange: (event) => { setAssigneeEmail(event.target.value); setAssigneeWorkosUserId(""); },
+                onChange: (event) => {
+                  const next = event.target.value;
+                  setAssigneeEmail(next);
+                  setAssigneeWorkosUserId("");
+                  if (!nameTouched && next.includes("@")) setName(defaultAssistantName({ email: next }));
+                },
               }),
-            }),
+            }) : null,
             h(Row, {
               title: "Assistant name",
               description: "How it appears in their Buzz DMs and Bestie bar.",
@@ -348,10 +422,10 @@ function personalAssignmentScreens(React) {
           h(InfoCard, {
             glyph: "lock",
             tone: "green",
-            title: "Works within their Black 4 permissions",
-            lead: "Uses only the company tools they already have access to in Black 4.",
-          }, Caption("Personal Gmail and Calendar stay off until they allow them on My profile.")),
-          h(Disclosure, { title: "Advanced options (harness & funding)" },
+            title: "Uses their Black 4 access",
+            lead: "Runs under their own Buzz identity and uses their existing Black 4 account access once accepted.",
+          }, Caption("Only they can DM it or set it as their Bestie. Personal Gmail and Calendar stay off until they allow them on My profile.")),
+          h(Disclosure, { title: "Advanced options (runtime & funding)" },
             h(Group, null,
               h(Row, {
                 title: "Runtime",
@@ -382,7 +456,7 @@ function personalAssignmentScreens(React) {
                   onChange: setBillingMode,
                 }),
               }))),
-          error ? h(Alert, { tone: "danger" }, Line(error)) : null,
+          error ? ErrorLine(error) : null,
           h(Actions, null,
             h(Button, { variant: "subtle", disabled: busy, onClick: () => onClose?.(null) }, "Cancel"),
             h(Button, { variant: "prominent", loading: busy, disabled: busy, onClick: () => void submit() }, "Create personal assistant")))));
@@ -391,4 +465,4 @@ function personalAssignmentScreens(React) {
   return { PendingAssignmentsSection, WaitingAssignmentsSection, CreatePersonalAssistant };
 }
 
-export { assignmentForViewer, splitPendingAssignments, assignableCloudHosts, defaultAssistantName, buildPersonalAssignmentPayload, personalAssignmentScreens };
+export { assignmentForViewer, splitPendingAssignments, scopeAssignmentsToHosts, teammatePickerOptions, assignableCloudHosts, defaultAssistantName, buildPersonalAssignmentPayload, personalAssignmentScreens };

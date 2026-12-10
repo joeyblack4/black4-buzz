@@ -9,8 +9,11 @@ import {
   fetchAgentAssignments,
   hardwareProvider,
   normalizeAgentHost,
+  personalAssignmentScreens,
   revokeAgentAssignment,
+  scopeAssignmentsToHosts,
   splitPendingAssignments,
+  teammatePickerOptions,
 } from "../plugins/black4/plugin.js";
 
 test("normalizeAgentHost preserves granular capabilities from Platform Control", () => {
@@ -223,4 +226,115 @@ test("defaultAssistantName and buildPersonalAssignmentPayload validate and forma
 
   assert.throws(() => buildPersonalAssignmentPayload({ assigneeEmail: "not-an-email", name: "Bot" }), /valid work email/i);
   assert.throws(() => buildPersonalAssignmentPayload({ assigneeEmail: "sam@meadowlark.example", name: "" }), /name/i);
+});
+
+test("scopeAssignmentsToHosts separates active-community offers from other communities for a two-community member", () => {
+  const offers = [
+    { assignmentId: "caa_ml", hostId: "meadowlark", status: "pending", assigneeEmail: "sam@example.com", name: "Meadowlark Helper" },
+    { assignmentId: "caa_rw", hostId: "ridgeway", status: "pending", assigneeEmail: "sam@example.com", name: "Ridgeway Helper" },
+  ];
+  const inMeadowlark = scopeAssignmentsToHosts(offers, [{ id: "meadowlark", kind: "cloud" }]);
+  assert.deepEqual(inMeadowlark.inCommunity.map((a) => a.assignmentId), ["caa_ml"]);
+  assert.deepEqual(inMeadowlark.otherCommunity.map((a) => a.assignmentId), ["caa_rw"]);
+
+  const inRidgeway = scopeAssignmentsToHosts(offers, [{ id: "ridgeway", kind: "cloud" }]);
+  assert.deepEqual(inRidgeway.inCommunity.map((a) => a.assignmentId), ["caa_rw"]);
+  assert.deepEqual(inRidgeway.otherCommunity.map((a) => a.assignmentId), ["caa_ml"]);
+});
+
+test("teammatePickerOptions excludes self and Black 4 staff so a delegated canAssign builder falls back to manual email entry", () => {
+  // Non-admin with canAssign: shared directory loader only seeds the signed-in user.
+  const selfOnly = [{ email: "builder@meadowlark.example", name: "Alex", staff: false }];
+  assert.deepEqual(teammatePickerOptions(selfOnly, "Builder@Meadowlark.example"), []);
+
+  // Admin / staff directory includes teammates plus self and staff; only non-staff teammates appear.
+  const full = [
+    { email: "admin@meadowlark.example", name: "Admin", staff: false },
+    { email: "ops@black4.ai", name: "Ops", staff: true },
+    { email: "sam@meadowlark.example", name: "Sam Rivera", workosUserId: "user_sam1", role: "Viewer", staff: false },
+  ];
+  const options = teammatePickerOptions(full, "admin@meadowlark.example");
+  assert.deepEqual(options.map((o) => o.email), ["sam@meadowlark.example"]);
+  assert.equal(options[0].workosUserId, "user_sam1");
+});
+
+test("personalAssignmentScreens render errors, other-community offers, back navigation, and dynamic funding copy without invalid React children", () => {
+  const states = [];
+  let cursor = 0;
+  const fakeReact = {
+    Fragment: "fragment",
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
+    useState: (init) => {
+      const idx = cursor++;
+      if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+      return [states[idx], (v) => { states[idx] = typeof v === "function" ? v(states[idx]) : v; }];
+    },
+    useMemo: (fn) => fn(),
+    useRef: (current) => ({ current }),
+    useId: () => "id",
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useCallback: (fn) => fn,
+    Component: class {},
+  };
+  const renderTree = (node, out = []) => {
+    if (node == null || typeof node === "boolean") return out;
+    if (typeof node === "string" || typeof node === "number") { out.push(String(node)); return out; }
+    if (Array.isArray(node)) { for (const c of node) renderTree(c, out); return out; }
+    if (typeof node === "object" && "type" in node) {
+      if (typeof node.type === "function") return renderTree(node.type(node.props ?? {}), out);
+      if (node.props?.children) renderTree(node.props.children, out);
+      return out;
+    }
+    throw new Error(`Invalid React child object: ${JSON.stringify(node)}`);
+  };
+
+  const screens = personalAssignmentScreens(fakeReact);
+
+  const pendingText = renderTree(screens.PendingAssignmentsSection({
+    items: [{ assignmentId: "caa_1", hostId: "meadowlark", name: "Sam's Assistant", billingMode: "business_pool", createdByEmail: "admin@meadowlark.example" }],
+    otherCommunity: [{ assignmentId: "caa_2", hostId: "ridgeway", name: "Ridgeway Helper", billingMode: "business_pool" }],
+    accepted: [{ assignmentId: "caa_3", name: "Ready Bot", pubkey: "a".repeat(64) }],
+    error: "Couldn't accept Sam's Assistant",
+  })).join(" | ");
+  assert.match(pendingText, /Couldn't accept Sam's Assistant/);
+  assert.match(pendingText, /Other community/);
+  assert.match(pendingText, /Make my bestie/);
+
+  const waitingText = renderTree(screens.WaitingAssignmentsSection({
+    items: [{ assignmentId: "caa_w", hostId: "meadowlark", name: "Karen's Assistant", assigneeEmail: "karen@meadowlark.example" }],
+    hosts: [{ id: "meadowlark", label: "Meadowlark Cloud" }],
+    error: "Couldn't cancel Karen's Assistant",
+  })).join(" | ");
+  assert.match(waitingText, /Couldn't cancel Karen's Assistant/);
+  assert.match(waitingText, /Waiting/);
+
+  cursor = 0;
+  states.length = 0;
+  const createPoolTree = screens.CreatePersonalAssistant({
+    hosts: [{ id: "meadowlark", businessId: "biz-ml", label: "Meadowlark Cloud", kind: "cloud" }],
+    viewer: { email: "builder@meadowlark.example", staff: false, admin: false },
+    onCreate: async () => ({}),
+    onClose: () => {},
+  });
+  const createPoolText = renderTree(createPoolTree).join(" | ");
+  assert.match(createPoolText, /funded by the company cloud pool/);
+  assert.match(createPoolText, /uses their existing Black 4 account access/);
+  assert.doesNotMatch(createPoolText, /only the company tools/);
+  assert.doesNotMatch(createPoolText, /harness/i);
+
+  // Switch billingMode state to "personal" and error state to a non-empty message.
+  // States order in CreatePersonalAssistant: hostId(0), people(1), loadingContext(2), manualEmail(3),
+  // assigneeEmail(4), assigneeWorkosUserId(5), name(6), nameTouched(7), instructions(8), harness(9), billingMode(10), busy(11), error(12).
+  states[10] = "personal";
+  states[12] = "Give the assistant a name.";
+  cursor = 0;
+  const createPersonalText = renderTree(screens.CreatePersonalAssistant({
+    hosts: [{ id: "meadowlark", businessId: "biz-ml", label: "Meadowlark Cloud", kind: "cloud" }],
+    viewer: { email: "builder@meadowlark.example", staff: false, admin: false },
+    onCreate: async () => ({}),
+    onClose: () => {},
+  })).join(" | ");
+  assert.match(createPersonalText, /own model credentials/);
+  assert.match(createPersonalText, /Give the assistant a name\./);
 });

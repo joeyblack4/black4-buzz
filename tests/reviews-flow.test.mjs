@@ -600,3 +600,75 @@ test("a link opened while the community's business is still being looked up keep
   assert.ok(scoped.includes("business-other"), "the link's business is read");
   assert.ok(!scoped.includes("business-crumb"), "the late answer does not take it over");
 });
+
+test("reviewer dropdown assigns org members and Black 4 staff across Expanded Review, inline cards, and collapsed strips", async (t) => {
+  const reviewers = [
+    { userId: "user_mira", name: "Mira Patel", email: "mira@crumb.example.test", detail: "Marketing Lead", isStaff: false },
+    { userId: "user_self", name: "Sam Operator", email: "sam@example.test", detail: "Black 4", isStaff: true },
+  ];
+  const a = await app(t, { reviews: { assignableReviewers: reviewers } });
+  await settle(); await settle();
+  const findReviewerListbox = (tree) => a.find(tree, (node) => node.props?.role === "listbox" && node.children?.some((opt) => opt?.props?.["data-value"] === "user_mira"));
+  const pickReviewer = (tree, value) => {
+    const listbox = findReviewerListbox(tree);
+    assert.ok(listbox, "reviewer dropdown listbox is rendered");
+    const option = listbox.children.find((opt) => opt?.props?.["data-value"] === value);
+    assert.ok(option, `option ${value} is present in reviewer dropdown`);
+    option.props.onClick();
+  };
+
+  const renderAccessory = (message) => a.expand({ type: a.registered.accessory.component, props: { message }, children: [] });
+
+  // 1. Expanded Review on the Reviews dock page shows the Reviewer dropdown and updates assignment in place.
+  a.page(); await settle();
+  a.page(); await settle(); await settle();
+  let pageView = a.page();
+  const pageCombo = a.find(pageView, (node) => node.props?.role === "combobox" && node.props["aria-label"] === "Reviewer");
+  assert.ok(pageCombo, "Expanded Review header has a Reviewer dropdown");
+  assert.match(a.label(pageCombo), /Unassigned/);
+  const listbox = findReviewerListbox(pageView);
+  assert.ok(listbox.children.some((opt) => opt?.props?.["data-value"] === "user_self" && /Black 4/.test(a.label(opt))), "staff option shows Black 4 detail");
+  pickReviewer(pageView, "user_mira");
+  await settle(); await settle();
+  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "assign_review").at(-1)?.args, {
+    businessId: "business-crumb", assetId: "rv_bakery", assigneeUserId: "user_mira",
+  });
+  pageView = a.page();
+  assert.match(a.label(a.find(pageView, (node) => node.props?.role === "combobox" && node.props["aria-label"] === "Reviewer")), /Mira Patel/, "Expanded Review updates immediately to assigned org member");
+
+  // 2. Inline expanded review card shows the Reviewer dropdown and can reassign to Black 4 staff.
+  const msg = { id: "m-assign-1", content: "Review this: https://app.black4.ai/r/rv_bakery?v=1&item=hero&card=1" };
+  let inlineView = renderAccessory(msg);
+  await settle(); await settle();
+  inlineView = renderAccessory(msg);
+  const inlineCombo = a.find(inlineView, (node) => node.props?.role === "combobox" && node.props["aria-label"] === "Reviewer");
+  assert.ok(inlineCombo, "expanded inline card has Reviewer dropdown");
+  assert.match(a.label(inlineCombo), /Mira Patel/);
+  pickReviewer(inlineView, "user_self");
+  await settle(); await settle();
+  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "assign_review").at(-1)?.args, {
+    businessId: "business-crumb", assetId: "rv_bakery", assigneeUserId: "user_self",
+  });
+  inlineView = renderAccessory(msg);
+  assert.match(a.label(a.find(inlineView, (node) => node.props?.role === "combobox" && node.props["aria-label"] === "Reviewer")), /Sam Operator/);
+
+  // 3. Collapsed inline review strip (3+ links) also exposes Reviewer dropdown and can clear assignment.
+  const many = { id: "m-assign-3", content: "https://app.black4.ai/r/rv_bakery?v=1&item=hero&card=1 https://app.black4.ai/r/rv_bakery?v=1&item=price&card=1 https://app.black4.ai/r/rv_other?v=1&card=1" };
+  let stripView = renderAccessory(many);
+  await settle(); await settle();
+  stripView = renderAccessory(many);
+  const stripCombo = a.find(stripView, (node) => node.props?.role === "combobox" && node.props["aria-label"] === "Reviewer");
+  assert.ok(stripCombo, "collapsed inline strip has Reviewer dropdown");
+  pickReviewer(stripView, "");
+  await settle(); await settle();
+  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "assign_review").at(-1)?.args, {
+    businessId: "business-crumb", assetId: "rv_bakery", assigneeUserId: null,
+  });
+});
+
+test("assign_review is treated as an app-only tool and blocked from agents", async () => {
+  const mod = await import("../plugins/black4/plugin.js");
+  assert.equal(mod.appOnly({ name: "assign_review" }), true);
+  assert.equal(mod.decides("assign_review", {}), true);
+  assert.equal(mod.decides("call_tool", { name: "assign_review", arguments: { businessId: "b", assetId: "rv_x", assigneeUserId: null } }), true);
+});

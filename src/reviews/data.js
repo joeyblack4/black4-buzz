@@ -443,6 +443,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
+  const assignStates = new Map(); // asset key -> { state, message }
+  const reviewersByBusiness = new Map(); // businessId -> Array<{ userId, name, email?, detail?, isStaff? }>
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
   const captures = new Map(); // item id -> { capture?, beforeCapture? }: the platform's pictures of the page (desktop size)
   const reviews = new Map(); // asset key -> { data, readAt }
@@ -606,6 +608,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (data.decideIn === "card" && !data.voided && typeof mintedVoid?.token === "string") {
       voidTokens.set(key, { token: mintedVoid.token, expiresAt: Date.parse(mintedVoid.expiresAt) || now() + 15 * 60 * 1000 });
     } else voidTokens.delete(key);
+    if (Array.isArray(meta?.assignableReviewers)) {
+      reviewersByBusiness.set(data.businessId, meta.assignableReviewers.filter((entry) => entry && typeof entry.userId === "string"));
+    }
     for (const item of data.items ?? []) {
       const id = reviewItemId(data.businessId, data.assetId, item.key);
       const minted = meta?.decisionTokens?.[item.key];
@@ -695,6 +700,101 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const canAssign = (review) => !!review && review.decideIn === "card" && !review.voided && review.canAssign === true;
+  const assignStatus = (review) => review ? assignStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const assignableReviewers = (businessId, review = null) => {
+    const list = (businessId ? reviewersByBusiness.get(businessId) : null) ?? [];
+    const options = [{ id: "", label: "Unassigned" }];
+    const seen = new Set();
+    for (const person of list) {
+      if (!person?.userId || seen.has(person.userId)) continue;
+      seen.add(person.userId);
+      const label = (typeof person.name === "string" && person.name.trim()) || (typeof person.email === "string" && person.email.trim()) || person.userId;
+      const detail = person.isStaff ? "Black 4" : (typeof person.detail === "string" && person.detail.trim() && person.detail.trim() !== label ? person.detail.trim() : undefined);
+      options.push({ id: person.userId, label, ...(detail ? { detail } : {}) });
+    }
+    const current = review ? reviewAssigneeOf(review, null) : null;
+    if (current?.userId && !seen.has(current.userId)) {
+      options.push({ id: current.userId, label: current.name || current.userId });
+    }
+    return options;
+  };
+  const patchAssigneeInQueue = (value, businessId, assetId, next) => {
+    if (!value?.reviews?.some((entry) => entry.assetId === assetId && entry.businessId === businessId)) return value;
+    let deltaMine = 0;
+    let deltaUnassigned = 0;
+    const nextReviews = value.reviews.map((entry) => {
+      if (entry.assetId !== assetId || entry.businessId !== businessId) return entry;
+      const wasMine = entry.assignedToMe === true;
+      const nowMine = next.assignedToMe === true;
+      const wasUnassigned = !entry.assigneeUserId;
+      const nowUnassigned = !next.assigneeUserId;
+      if (wasMine !== nowMine) deltaMine += nowMine ? 1 : -1;
+      if (wasUnassigned !== nowUnassigned) deltaUnassigned += nowUnassigned ? 1 : -1;
+      return {
+        ...entry,
+        assigneeUserId: next.assigneeUserId ?? null,
+        assigneeName: next.assigneeName ?? null,
+        assigneeEmail: next.assigneeEmail ?? null,
+        assignedToMe: nowMine,
+      };
+    });
+    return {
+      ...value,
+      reviews: nextReviews,
+      ...(Number.isInteger(value.assignedToMeCount) ? { assignedToMeCount: Math.max(0, value.assignedToMeCount + deltaMine) } : {}),
+      ...(Number.isInteger(value.unassignedCount) ? { unassignedCount: Math.max(0, value.unassignedCount + deltaUnassigned) } : {}),
+    };
+  };
+  /** Assigns or clears the reviewer on a review through the app-only assign_review tool. */
+  const assign = async (review, assigneeUserId) => {
+    if (disposed || !review?.businessId || !review?.assetId) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (assignStates.get(key)?.state === "saving") return null;
+    const target = typeof assigneeUserId === "string" && assigneeUserId.trim() ? assigneeUserId.trim() : null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    assignStates.set(key, { state: "saving", message: "" });
+    changed();
+    try {
+      const result = await call("assign_review", {
+        businessId: review.businessId,
+        assetId: review.assetId,
+        assigneeUserId: target,
+      }, { timeoutMs });
+      if (stale()) return null;
+      const { data } = answer(result);
+      const saved = data?.review ?? {
+        assigneeUserId: target,
+        assigneeName: null,
+        assigneeEmail: null,
+        assignedToMe: false,
+      };
+      const cached = reviews.get(key);
+      if (cached) {
+        cached.data = {
+          ...cached.data,
+          assigneeUserId: saved.assigneeUserId ?? null,
+          assigneeName: saved.assigneeName ?? null,
+          assigneeEmail: saved.assigneeEmail ?? null,
+          assignedToMe: saved.assignedToMe === true,
+        };
+      }
+      queue = patchAssigneeInQueue(queue, review.businessId, review.assetId, saved);
+      for (const known of scoped.values()) known.queue = patchAssigneeInQueue(known.queue, review.businessId, review.assetId, saved);
+      assignStates.delete(key);
+      changed();
+      return { ok: true, review: saved };
+    } catch (error) {
+      if (stale()) return null;
+      assignStates.set(key, {
+        state: "failed",
+        message: plain(error?.message ?? error, 200) || "Couldn't update reviewer.",
+      });
+      changed();
+      return { ok: false, error };
+    }
+  };
 
   /** Shelves or unshelves a review through the app-only tool using its
    * single-use voidToken. A shelved review leaves the queue with no verdict. */
@@ -1052,7 +1152,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewersByBusiness, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -1061,6 +1161,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     receipts: () => [...receipts.values()],
     canShelve, shelfStatus, shelve,
+    canAssign, assignStatus, assignableReviewers, assign,
     propose, undo, retry, recheck, clear,
     dispose() {
       disposed = true;
@@ -1070,6 +1171,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       tokens.clear();
       voidTokens.clear();
       shelfStates.clear();
+      assignStates.clear();
+      reviewersByBusiness.clear();
       listeners.clear();
       decisionListeners.clear();
     },

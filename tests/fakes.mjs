@@ -249,7 +249,7 @@ export async function until(ready, { timeoutMs = 2000, what = "the condition" } 
 /** `goals`: the goals each item serves, by key (opt in: an older queue has none). The queue then answers
  * as Platform Control's does: `goal` filters it, and top-level goals and noGoal count every waiting review. */
 /** `businesses`: the queue's per-business counts, passed through as Platform Control sends them (opt in). */
-export function fakeReviews({ decide = ["ok"], cardClient = true, needsBusiness = false, goals = null, businesses = null,
+export function fakeReviews({ decide = ["ok"], cardClient = true, needsBusiness = false, goals = null, businesses = null, assignableReviewers = null, assignError = null,
   preview = { url: "https://content.example.test/v/grant-secret/hero.png", contentType: "image/png" } } = {}) {
   const item = (key, extra = {}) => ({
     key, version: 1, title: `Change ${key}`, workType: "storefront_content", action: "Update the bakery's menu page.", status: "awaiting_decision", decidable: true, decision: null,
@@ -277,6 +277,7 @@ export function fakeReviews({ decide = ["ok"], cardClient = true, needsBusiness 
     return { kind: "black4_review_queue", audience: "staff", total: waiting.length, listed: 2, truncated: false, ...(goals && args.goal ? { goal: args.goal } : {}),
       ...(businesses ? { businesses } : {}),
       reviews: waiting.length ? [{ businessId: self.review.businessId, businessName: self.review.businessName, assetId: self.review.assetId, title: self.review.title, version: 1,
+        ...(self.review.assigneeUserId !== undefined ? { assigneeUserId: self.review.assigneeUserId, assigneeName: self.review.assigneeName ?? null, assigneeEmail: self.review.assigneeEmail ?? null, assignedToMe: self.review.assignedToMe === true } : {}),
         items: waiting.map((entry) => ({ key: entry.key, version: entry.version, title: entry.title, action: entry.action, workType: entry.workType, brief: "The menu changed.", age: "2h",
           ...(goals ? { goals: of(entry) } : {}) })) }] : [],
       ...(goals ? { goals: [...counts.values()], noGoal: decidable.filter((entry) => !of(entry).length).length } : {}),
@@ -295,8 +296,35 @@ export function fakeReviews({ decide = ["ok"], cardClient = true, needsBusiness 
         self.tokens.set(token, { key: entry.key, version: entry.version });
         decisionTokens[entry.key] = { token, version: entry.version, expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString() };
       }
-      return data({ ...self.review, decideIn: cardClient ? "card" : "reviews" }, { decisionTokens,
-        previews: { hero: preview }, beforePreviews: {} });
+      return data({
+        ...self.review,
+        decideIn: cardClient ? "card" : "reviews",
+        ...(assignableReviewers ? { canAssign: cardClient && !self.review.voided } : {}),
+      }, {
+        decisionTokens,
+        ...(assignableReviewers ? { assignableReviewers } : {}),
+        previews: { hero: preview }, beforePreviews: {},
+      });
+    }
+    if (name === "assign_review") {
+      if (assignError) return refusal(assignError.code ?? "assign_failed", assignError.message ?? "Could not assign.");
+      const targetId = args.assigneeUserId || null;
+      const found = targetId ? (assignableReviewers ?? []).find((person) => person.userId === targetId) : null;
+      self.review.assigneeUserId = targetId;
+      self.review.assigneeName = found?.name ?? null;
+      self.review.assigneeEmail = found?.email ?? null;
+      self.review.assignedToMe = targetId === "user_self";
+      return data({
+        review: {
+          businessId: args.businessId,
+          assetId: args.assetId,
+          assigneeUserId: self.review.assigneeUserId,
+          assigneeName: self.review.assigneeName,
+          assigneeEmail: self.review.assigneeEmail,
+          assignedToMe: self.review.assignedToMe,
+        },
+        next: targetId ? `Assigned to ${self.review.assigneeName ?? targetId}.` : "Reviewer cleared.",
+      });
     }
     if (name === "get_review_file") return { result: { content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }] } };
     if (name === "decide_review_item") {

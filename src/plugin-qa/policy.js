@@ -513,6 +513,8 @@ export function createQaPolicy({
       notify();
       return { ok: true };
     },
+    /** Records a refusal the tools decided before reaching checkAction, as denied or blocked, never as an error. */
+    recordRefusal(tool, outcome, reason, client) { record(tool, outcome === "blocked" ? "blocked" : "denied", String(reason).slice(0, 120), { driver: driverOf(client) }); },
     recordError(tool, error, client) { record(tool, "error", String(error?.message ?? error).slice(0, 200), { driver: driverOf(client) }); },
   };
 }

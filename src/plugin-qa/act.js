@@ -5,6 +5,8 @@
 // what grant. Nothing is spent and no event fires when any check fails.
 
 export const QA_ACTIONS = Object.freeze(["click", "type", "clear", "toggle", "select", "scroll", "key", "hover"]);
+/** Actions that can change something. Without a trusted host classification of the control they never fire, in either mode. */
+export const QA_MUTATING = Object.freeze(["click", "type", "clear", "toggle", "select", "key"]);
 const QA_SEND_LABEL = /^(send|post|submit)\b/i;
 const QA_HEX = /^[0-9a-f]{64}$/;
 
@@ -16,7 +18,9 @@ function qaActTools(k) {
   const isTextbox = (el) => el && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !/^(checkbox|radio|button|submit|range|color|file)$/i.test(el.getAttribute?.("type") ?? ""))
     || el.getAttribute?.("contenteditable") === "true" || el.getAttribute?.("role") === "textbox");
   const labelOf = (el) => (el.getAttribute?.("aria-label") ?? el.getAttribute?.("title") ?? el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
-  const isSend = (el) => el && (el.getAttribute?.("type") === "submit" || QA_SEND_LABEL.test(labelOf(el)));
+  // A button in a form with no type is a submit button, as HTML defines it.
+  const isSend = (el) => el && (el.getAttribute?.("type") === "submit" || QA_SEND_LABEL.test(labelOf(el))
+    || (el.tagName === "BUTTON" && el.getAttribute?.("type") == null && !!el.closest?.("form")));
   const channelOf = (channelId) => {
     try {
       const list = host.relay?.snapshot?.()?.session?.channels?.list?.();
@@ -32,6 +36,7 @@ function qaActTools(k) {
     const channel = channelOf(channelId);
     if (!channel) return { ok: false, reason: "channel_unknown" };
     if (channel.archived || channel.readOnly) return { ok: false, reason: "channel_read_only" };
+    if (channel.cached) return { ok: false, reason: "roster_cached" };
     if (!Array.isArray(channel.members)) return { ok: false, reason: "roster_unknown" };
     if (!channel.members.map((key) => String(key).toLowerCase()).includes(sender)) return { ok: false, reason: "sender_not_member" };
     for (const target of targets) if (!channel.members.map((key) => String(key).toLowerCase()).includes(target)) return { ok: false, reason: "target_not_member" };
@@ -78,7 +83,10 @@ function qaActTools(k) {
     const handle = setTimer(resolve, ms);
     signal?.addEventListener?.("abort", () => { clearTimer(handle); resolve(); }, { once: true });
   });
-  const block = (client, reason, extra = {}) => { policy.recordError("act", reason, client); return json({ ok: false, ...(extra.blocked ? { blocked: reason } : { denied: reason }), ...extra.out }); };
+  const block = (client, reason, extra = {}, tool = "act") => {
+    policy.recordRefusal(tool, extra.blocked ? "blocked" : "denied", reason, client);
+    return json({ ok: false, ...(extra.blocked ? { blocked: reason } : { denied: reason }), ...extra.out });
+  };
 
   return [
     {
@@ -110,12 +118,18 @@ function qaActTools(k) {
         const channelId = place.route.channelId ?? null;
         // Writes through a connection: the host names the executor and its grant before the first event, or nothing fires.
         // The grant is bound to this exact control and operation, asked of the host now.
-        const exec = pluginId ? execution({ pluginId, viewer: viewer(), operation: args.expect?.operation ?? null, control: label,
+        // The host classifies the control: undefined means unclassified, { write: false } a control that writes nothing,
+        // anything else a write that needs a named executor and a live grant bound to this operation.
+        const exec = pluginId ? execution({ pluginId, viewer: viewer(), driver: String(client?.pubkey ?? client?.key ?? "").toLowerCase(), action: args.action,
+          ref: args.ref, control: label, element: el, expect: args.expect ?? null, operation: args.expect?.operation ?? null,
           accountId: args.expect?.accountId ?? null, connectionScope: args.expect?.connectionScope ?? null }) : undefined;
         const declared = args.writes === true || !!args.expect;
+        // An unclassified control might save through the signed-in person's connection: it never fires a
+        // changing action, in Standard or Staff Elevated Mode. Hover and scroll change nothing.
+        if (pluginId && exec === undefined && !declared && QA_MUTATING.includes(args.action)) return block(client, "scope_unavailable", { out: { next: "This control is not classified by the host yet." } });
         let grant;
         let executionIdentity;
-        if (exec !== undefined || declared) {
+        if ((exec !== undefined && exec?.write !== false) || declared) {
           if (!exec?.pubkey) return block(client, "ambiguous_execution_identity", { blocked: true, out: { expect: args.expect ?? null } });
           if (exec.grant?.ok !== true) return block(client, "not_granted", { out: { grantReason: exec.grant?.reason ?? null } });
           // A grant for another operation, executor or connection is no grant for this one.
@@ -130,9 +144,10 @@ function qaActTools(k) {
         }
         let check;
         if (channelId) {
-          const submits = (args.action === "key" && String(args.value ?? "Enter") === "Enter" && isTextbox(el)) || ((args.action === "click" || args.action === "toggle") && isSend(el));
+          const enter = args.action === "key" && /^(Enter|NumpadEnter)$/.test(String(args.value ?? "Enter"));
+          const submits = enter || ((args.action === "click" || args.action === "toggle") && isSend(el));
           // The Buzz composer posts as the signed-in person, not the driver: QA never sends as a person.
-          if (submits) return block(client, "composer_sends_as_viewer", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
+          if (submits) return block(client, "use_b4qa_chat_send", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
           check = { kind: "chat", channelId, channelKind: channelKind(channelId), grant };
         } else check = { kind: "ui", target: { pluginId, label }, grant };
         const allowed = policy.checkAction(client, { sessionId, tool: "act", ...check, executionIdentity }, options());
@@ -144,7 +159,7 @@ function qaActTools(k) {
         const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
         await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
         if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
-        const secret = (el.getAttribute?.("type") ?? "").toLowerCase() === "password";
+        const secret = isSecretField(el);
         return json({
           ok: true, fired: true, action: args.action, ref: args.ref,
           after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
@@ -169,7 +184,7 @@ function qaActTools(k) {
         if (active.mode === "ui") return block(client, "mode_forbids_chat");
         const text = String(args.text ?? "").trim();
         if (!text) return block(client, "text_required");
-        if (/@\S/.test(text)) return block(client, "mention_in_text");
+        if (/@\S/.test(text) || /nostr:(npub|nprofile)1/i.test(text)) return block(client, "mention_in_text", {}, "chat_send");
         const mentions = [...new Set((Array.isArray(args.mentions) ? args.mentions : []).map((key) => String(key).trim().toLowerCase()))];
         if (mentions.some((key) => !QA_HEX.test(key))) return block(client, "mention_unknown");
         const sender = String(client?.pubkey ?? client?.key ?? "").toLowerCase();
@@ -179,9 +194,15 @@ function qaActTools(k) {
           mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
         }, options());
         if (!allowed.ok) return refuse(allowed);
+        // Only a guarded publish: the last check, right before signing, re-runs the caller, the run and the
+        // fresh roster. A host without one cannot promise that, so the send is unsupported.
+        if (typeof client.publishChecked !== "function") return block(client, "publish_checked_unsupported", { out: { next: "This Buzz has no guarded publish for agent tools." } }, "chat_send");
+        const current = () => policy.holds(client, sessionId, options()).ok && chatGrant(channelId, sender, mentions).ok
+          && mentions.every((key) => policy.settings().allowedTargetAgentPubkeys.includes(key))
+          && String(client?.pubkey ?? client?.key ?? "").toLowerCase() === sender;
         let event;
         try {
-          event = await client.publish({ kind: 9, content: text, tags: [["h", channelId], ...mentions.map((pubkey) => ["p", pubkey])] });
+          event = await client.publishChecked({ kind: 9, content: text, tags: [["h", channelId], ...mentions.map((pubkey) => ["p", pubkey])] }, current);
         } catch (error) { policy.recordError("chat_send", error, client); return json({ ok: false, denied: "send_failed" }); }
         // The event must be the driver's own: anything else is reported, never counted as a pass.
         const author = String(event?.pubkey ?? "").toLowerCase();
@@ -204,15 +225,23 @@ function qaActTools(k) {
         if (active.mode === "ui") return refuse({ denied: "mode_forbids_chat" });
         if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
         const authors = policy.settings().allowedTargetAgentPubkeys;
+        const viewerBefore = viewer();
+        const signal = AbortSignal.any ? AbortSignal.any([client?.signal, policy.session()?.signal].filter(Boolean)) : policy.session()?.signal;
         if (!authors.length) return json({ ok: true, replies: [] });
         let events = [];
         try {
-          events = await client.query([{ kinds: [9], "#h": [active.channelId], authors, since: args.sinceSeconds ?? Math.floor(active.startedAt / 1000), limit: Math.min(50, args.limit ?? 20) }]);
+          events = await client.query([{ kinds: [9], "#h": [active.channelId], authors, since: args.sinceSeconds ?? Math.floor(active.startedAt / 1000), limit: Math.min(50, args.limit ?? 20) }], { signal });
         } catch (error) { policy.recordError("chat_read", error, client); return refuse({ denied: "read_failed" }); }
         if (!policy.isLive(sessionId)) return refuse({ denied: "session_ended" });
+        // Ask again once the query is back: the caller, the viewer and the allowlist as they are now.
+        const still = policy.holds(client, sessionId, options());
+        if (!still.ok) return refuse(still);
+        if (viewer() !== viewerBefore) return refuse({ denied: "viewer_changed" });
+        if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
+        const nowAuthors = policy.settings().allowedTargetAgentPubkeys;
         // Only the allowed agents' own words leave, whatever the relay sent back.
         const replies = (Array.isArray(events) ? events : events?.events ?? [])
-          .filter((event) => authors.includes(String(event.pubkey).toLowerCase()) && (event.tags ?? []).some((tag) => tag[0] === "h" && tag[1] === active.channelId))
+          .filter((event) => authors.includes(String(event.pubkey).toLowerCase()) && nowAuthors.includes(String(event.pubkey).toLowerCase()) && (event.tags ?? []).some((tag) => tag[0] === "h" && tag[1] === active.channelId))
           .sort((a, b) => a.created_at - b.created_at)
           .map((event) => ({ id: event.id, author: event.pubkey, at: event.created_at, text: qaScrub(event.content).slice(0, 2000) }));
         mark("chat", "ran");

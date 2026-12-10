@@ -62,7 +62,8 @@ class El {
   scrollBy() { this.scrolled = true; }
 }
 
-function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "home" }, resolveExecution } = {}) {
+const classifiedUi = () => ({ write: false });
+function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "home" }, resolveExecution = classifiedUi } = {}) {
   let clock = new Date(2026, 11, 10, 9).getTime();
   const timers = [];
   const setTimer = (run, ms) => { const timer = { run, at: clock + ms, live: true }; timers.push(timer); return timer; };
@@ -81,7 +82,8 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const select = new El("select", { "aria-label": "Priority" }, [], { value: "low" });
   const list = new El("li", { "aria-label": "Tasks list" }, [], { text: "Tasks" });
   const manage = new El("button", { "aria-label": "Manage plugins" });
-  const surface = new El("div", { "data-plugin-id": "example.plugin" }, [input, create, toggle, select, list, manage]);
+  const token = new El("input", { name: "api_token", "aria-label": "Workspace key" }, [], { value: "" });
+  const surface = new El("div", { "data-plugin-id": "example.plugin" }, [input, create, toggle, select, list, manage, token]);
   const composer = new El("textarea", { "aria-label": "Message" }, [], { value: "" });
   const sendButton = new El("button", { "aria-label": "Send" });
   const form = new El("form", {}, [composer, sendButton]);
@@ -101,7 +103,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   };
   for (const el of [html, ...html.all()]) el.ownerDocument = doc;
   // Elements read their value through the recording prototype setter.
-  for (const el of [input, select, composer]) {
+  for (const el of [input, select, composer, token]) {
     const start = el.value;
     delete el.value;
     Object.defineProperty(el, "value", { get() { return this._value; }, set(value) { proto.__lookupSetter__?.("value"); this._value = value; }, configurable: true });
@@ -123,8 +125,14 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   };
   const qa = createQaTools(policy, host);
   const client = (who = driver) => ({ ...who, plugins: { list: async () => ({ plugins: [] }) },
-    publish: async (event) => { published.push(event); return { id: `event-${published.length}`, pubkey: state.author ?? who.pubkey, created_at: Math.floor(clock / 1000) }; },
-    query: async () => relayEvents });
+    publishChecked: state.noGuard ? undefined : async (event, isCurrent) => {
+      if (state.beforeSign) state.beforeSign();
+      if (isCurrent() !== true) throw new Error("refused before signing");
+      published.push(event);
+      return { id: `event-${published.length}`, pubkey: state.author ?? who.pubkey, created_at: Math.floor(clock / 1000) };
+    },
+    publish: async () => { throw new Error("unguarded publish must never be used"); },
+    query: async (_filters, options) => { state.querySignal = options?.signal; if (state.duringQuery) state.duringQuery(); return relayEvents; } });
   const call = async (name, args = {}, who = driver) => {
     const promise = qa.tools.find((tool) => tool.name === name).call(client(who), {}, args);
     for (let i = 0; i < 5; i++) { await Promise.resolve(); advance(0); }
@@ -245,7 +253,7 @@ test("writes through a connection: the host names the executor and a live grant 
 });
 
 test("declared writes with no host resolver are blocked before any event", async () => {
-  const w = world();
+  const w = world({ resolveExecution: null });
   const { sessionId, shot } = await uiRun(w);
   assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click", writes: true })).blocked, "ambiguous_execution_identity");
   assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "click", expect: { accountId: "acct-a" } })).blocked, "ambiguous_execution_identity");
@@ -258,8 +266,8 @@ test("the Buzz composer posts as the signed-in person, so QA never submits it", 
   const box = w.refOf(shot, "Message");
   const before = w.policy.budgets();
   w.els.composer.value = "hello test agents";
-  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "composer_sends_as_viewer");
-  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Send"), action: "click" })).denied, "composer_sends_as_viewer");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "use_b4qa_chat_send");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Send"), action: "click" })).denied, "use_b4qa_chat_send");
   assert.deepEqual(w.policy.budgets(), before, "a refused send spends nothing");
   assert.equal(w.els.composer.events.length + w.els.sendButton.events.length, 0);
   assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "type", value: "draft only" })).ok, true, "typing a draft is fine");
@@ -381,4 +389,59 @@ test("the sidebar card shows a run, keeps its rows stable for React, opens the d
   assert.ok(qaFilterAudit(entries, "denied").every((entry) => entry.outcome === "denied"));
   assert.equal(qaFilterAudit(entries, "all")[0].seq, entries.at(-1).seq, "newest first");
   assert.match(qaAuditLine({ driverPubkey: DRIVER, claimedAcceptedBy: TARGET_A, verifiedAcceptedBy: null, targetPluginId: "example.plugin" }), /claimed, unverified/);
+});
+
+test("with no host classification, a changing action fires nothing in Standard or Elevated mode; hover and scroll still work", async () => {
+  for (const elevated of [false, true]) {
+    const w = world({ resolveExecution: null });
+    if (elevated) w.policy.elevate();
+    const { sessionId, shot } = await uiRun(w, elevated ? { targetPluginIds: "*" } : { targetPluginId: "example.plugin" });
+    const before = w.policy.budgets().actionsRemaining;
+    for (const action of ["click", "toggle", "type", "clear", "key"]) {
+      const result = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action, value: "x" });
+      assert.equal(result.denied, "scope_unavailable", `${action} elevated=${elevated}`);
+    }
+    assert.equal(w.els.create.events.length, 0);
+    assert.equal(w.writes.count, 0);
+    assert.equal(w.policy.budgets().actionsRemaining, before, "nothing spent");
+    assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Create task"), action: "hover" })).ok, true);
+    assert.equal(w.writes.count, 0);
+    assert.ok(w.policy.audit().some((entry) => entry.tool === "act" && entry.outcome === "denied" && entry.reason === "scope_unavailable"), "refusals are audited as denied, not errors");
+  }
+});
+
+test("act never echoes a secret field's value", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  const result = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Workspace key"), action: "type", value: "sk-ABCDEFGHIJKLMNOPQRSTUV" });
+  assert.equal(result.after.value, "[REDACTED]");
+});
+
+test("chat_send needs a guarded publish, refuses a cached roster, and rechecks the allowlist right before signing", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  w.state.noGuard = true;
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "publish_checked_unsupported");
+  w.state.noGuard = false;
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "see nostr:npub1abcdefghij" })).denied, "mention_in_text");
+  w.state.channels[0].cached = true;
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "not_granted");
+  delete w.state.channels[0].cached;
+  w.state.beforeSign = () => w.policy.saveSettings({ allowedTargetAgentPubkeys: [TARGET_B] });
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "send_failed");
+  assert.equal(w.published.length, 0, "an agent removed while the send was pending gets nothing");
+});
+
+test("chat_read checks the caller, viewer and allowlist again after the query, and passes the abort signal", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  w.relayEvents.push({ id: "r1", pubkey: TARGET_A, created_at: 2, content: "from A", tags: [["h", QA_CHANNEL]] }, { id: "r2", pubkey: TARGET_B, created_at: 3, content: "from B", tags: [["h", QA_CHANNEL]] });
+  w.state.duringQuery = () => w.policy.saveSettings({ allowedTargetAgentPubkeys: [TARGET_B] });
+  const read = await w.call("b4qa_chat_read", { sessionId });
+  assert.deepEqual(read.replies.map((reply) => reply.id), ["r2"], "a revoked author's text is withheld");
+  assert.ok(w.state.querySignal, "the query can be aborted by Stop & Restore");
+  w.state.duringQuery = () => { w.state.viewer = OTHER_VIEWER; };
+  const switched = await w.call("b4qa_chat_read", { sessionId });
+  assert.equal(switched.ok, false);
+  assert.equal(JSON.stringify(switched).includes("from"), false);
 });

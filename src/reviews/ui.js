@@ -11,7 +11,7 @@ function reviewScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
     Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
-    Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs } = ui;
+    Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs, Pill } = ui;
 
   const CONNECTION_TEXT = {
     starting: "Connecting to Black 4…",
@@ -267,6 +267,38 @@ function reviewScreens(React, store, bridge) {
       shelfButton);
   }
 
+  /** Quick reviewer assignment dropdown, falling back to a read-only chip when assigning isn't available. */
+  function ReviewerPicker({ review, item, toneForSelf = false }) {
+    const itemAssignee = review ? reviewAssigneeOf(review, item) : null;
+    const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
+    if (review && store.canAssign(review)) {
+      const options = store.assignableReviewers(review.businessId, review);
+      const assignState = store.assignStatus(review);
+      const saving = assignState?.state === "saving";
+      const currentId = itemAssignee?.userId || "";
+      const title = assignState?.state === "failed"
+        ? assignState.message
+        : (assigneeLabel ? `Reviewer: ${assigneeLabel}` : "Assign reviewer");
+      return h(Pill, {
+        key: "reviewer",
+        label: "Reviewer",
+        value: currentId,
+        options,
+        disabled: saving,
+        title,
+        placeholder: "Unassigned",
+        onChange: (next) => { void store.assign(review, next || null); },
+      });
+    }
+    if (!assigneeLabel) return null;
+    return h(Chip, {
+      key: "assignee",
+      glyph: "people",
+      label: assigneeLabel,
+      tone: toneForSelf && itemAssignee?.assignedToMe ? "blue" : undefined,
+    });
+  }
+
   // ---- one item --------------------------------------------------------------------
   /** One review item, work first, with the decision bar. `entry`: a locator
    * `{ businessId?, assetId, itemKey? }`. `step`: { position, total, next,
@@ -338,12 +370,10 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: top right, beside the position.
     const destination = item ? reviewDestination(item) : null;
-    const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
-    const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
     const header = (title) => h(PanelHeader, { title,
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
-        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
+        review ? h(ReviewerPicker, { key: "reviewer", review, item, toneForSelf: true }) : null,
         destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
           title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
@@ -503,7 +533,8 @@ function reviewScreens(React, store, bridge) {
       const { maker } = reviewByline(review, item);
       const makerProfile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
       const makerName = makerProfile?.name || maker.name;
-      const contextLine = [review.businessName, makerName, destination?.name, assigneeLabel].filter(Boolean).join(" · ");
+      const showInlineReviewer = !alreadyDecided && store.canAssign(review);
+      const contextLine = [review.businessName, makerName, destination?.name, showInlineReviewer ? "" : assigneeLabel].filter(Boolean).join(" · ");
       const pictureKind = store.pictureKind(review.businessId, review.assetId, item.key);
       const queuedEntry = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
       const thumbnail = (queuedEntry ? store.queuePicture(queuedEntry) : null)
@@ -521,6 +552,7 @@ function reviewScreens(React, store, bridge) {
           onActivate: expandInline,
           activateLabel: `Expand ${headline}`,
           actions: [
+            !alreadyDecided && store.canAssign(review) ? h(ReviewerPicker, { key: "reviewer", review, item }) : null,
             h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
             onFullView ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view") : null,
@@ -545,7 +577,7 @@ function reviewScreens(React, store, bridge) {
           ...goals.map((goal) => h(Chip, { key: goal.path, label: `Goal: ${goal.title}` }))),
         h(Byline, { review, item, size: "tiny" })),
       h(Actions, { key: "controls" },
-        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
+        h(ReviewerPicker, { key: "reviewer", review, item }),
         destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
           title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),

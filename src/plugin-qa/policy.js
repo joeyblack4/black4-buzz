@@ -1,0 +1,391 @@
+// Black 4 Plugin QA: the one place every QA tool asks before it acts.
+// Deny by default: QA is off, no agent may drive, no channel or target agent
+// is allowed until a staff member lists them on this computer. Every allowed,
+// denied or failed call lands in a 200-entry audit log.
+
+export const QA_STORAGE_KEY = "black4.pluginQa.v1";
+export const QA_AUDIT_SIZE = 200;
+export const QA_MODES = Object.freeze(["ui", "chat", "full"]);
+/** Conversations QA never enters, even when listed: Buzz answers DMs only for an agent's owner. */
+export const QA_DM_KINDS = Object.freeze(["dm", "group_dm", "group-dm", "direct"]);
+
+// Narrowing only: every allowlist here can only take permissions away. An
+// allowed driver, channel or target agent still needs Buzz's own owner and
+// allowlist gates and Black 4's grants (agent bindings, tool caps, personal
+// app access, approval policy) to pass. A caller that ran those checks passes
+// their answer as `grant`; this policy never stands in for a missing one.
+
+/** Each cap: its default and the hard ceiling no setting can pass. */
+export const QA_LIMITS = Object.freeze({
+  maxActionsPerSession: Object.freeze({ default: 40, min: 1, max: 200 }),
+  maxChatTriggersPerSession: Object.freeze({ default: 10, min: 0, max: 30 }),
+  maxChatTriggersPerMinute: Object.freeze({ default: 3, min: 0, max: 10 }),
+  maxDailyChatTriggers: Object.freeze({ default: 50, min: 0, max: 200 }),
+  sessionTimeoutMinutes: Object.freeze({ default: 10, min: 1, max: 30 }),
+});
+
+export const QA_DEFAULTS = Object.freeze({
+  enabled: false,
+  allowedDriverAgentPubkeys: Object.freeze([]),
+  allowedChannelIds: Object.freeze([]),
+  allowedTargetAgentPubkeys: Object.freeze([]),
+  allowHumanMentions: false,
+  ...Object.fromEntries(Object.entries(QA_LIMITS).map(([name, limit]) => [name, limit.default])),
+});
+
+const HEX_KEY = /^[0-9a-f]{64}$/;
+const CHANNEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/** Buzz screens no QA run may open or touch, whatever the allowlists say. */
+export const QA_HARD_DENIED = Object.freeze([
+  "identity", "security", "private key", "privatekey", "keychain", "external apps",
+  "software updates", "leave community", "remove community",
+]);
+
+/** Splits pasted text into entries: commas, spaces or new lines. */
+export function qaParseList(text) {
+  return [...new Set(String(text ?? "").split(/[\s,]+/).map((entry) => entry.trim()).filter(Boolean))];
+}
+
+/** `{ values, invalid }`: hex pubkeys lowercased; anything else is invalid. */
+export function qaParseKeys(input) {
+  const values = [];
+  const invalid = [];
+  for (const entry of Array.isArray(input) ? input : qaParseList(input)) {
+    const key = String(entry).trim().toLowerCase();
+    if (HEX_KEY.test(key)) { if (!values.includes(key)) values.push(key); } else if (key) invalid.push(String(entry));
+  }
+  return { values, invalid };
+}
+
+/** `{ values, invalid }` for channel ids. */
+export function qaParseChannels(input) {
+  const values = [];
+  const invalid = [];
+  for (const entry of Array.isArray(input) ? input : qaParseList(input)) {
+    const id = String(entry).trim();
+    if (CHANNEL_ID.test(id)) { if (!values.includes(id)) values.push(id); } else if (id) invalid.push(id);
+  }
+  return { values, invalid };
+}
+
+/** A whole number within the cap's floor and hard ceiling; the default otherwise. */
+export function qaClamp(name, value) {
+  const limit = QA_LIMITS[name];
+  const number = typeof value === "string" && value.trim() === "" ? NaN : Number(value);
+  if (!Number.isFinite(number)) return limit.default;
+  return Math.min(limit.max, Math.max(limit.min, Math.floor(number)));
+}
+
+/** Any stored or edited settings, made safe: unknown or broken values fall back to the defaults. */
+export function qaNormalizeSettings(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const settings = {
+    enabled: source.enabled === true,
+    allowedDriverAgentPubkeys: qaParseKeys(source.allowedDriverAgentPubkeys ?? []).values,
+    allowedChannelIds: qaParseChannels(source.allowedChannelIds ?? []).values,
+    allowedTargetAgentPubkeys: qaParseKeys(source.allowedTargetAgentPubkeys ?? []).values,
+    allowHumanMentions: source.allowHumanMentions === true,
+  };
+  for (const name of Object.keys(QA_LIMITS)) settings[name] = qaClamp(name, source[name]);
+  return settings;
+}
+
+/** True when a target (a settings section, page or label) is on the hard deny list, or is a DM. */
+export function qaIsHardDenied(target) {
+  if (!target) return false;
+  if (target.kind === "dm" || target.direct === true) return true;
+  const names = [target.section, target.label, target.pageId, target.title]
+    .filter((value) => typeof value === "string")
+    .map((value) => value.toLowerCase().replace(/[-_]+/g, " ").trim());
+  return names.some((name) => QA_HARD_DENIED.some((denied) => name === denied || name.endsWith(`/${denied}`)));
+}
+
+const localDay = (ms) => {
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+};
+const deny = (reason, extra = {}) => ({ ok: false, denied: reason, ...extra });
+
+/**
+ * The policy store and gate. `storage` is the device's localStorage (or a
+ * fake); `now`, `makeId` and the timer pair are injectable for tests.
+ */
+export function createQaPolicy({
+  storage = () => { try { return globalThis.localStorage; } catch { return undefined; } },
+  now = () => Date.now(),
+  makeId = () => globalThis.crypto?.randomUUID?.() ?? `qa-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+  setTimer = (run, ms) => globalThis.setTimeout(run, ms),
+  clearTimer = (handle) => globalThis.clearTimeout(handle),
+  key = QA_STORAGE_KEY,
+} = {}) {
+  const listeners = new Set();
+  const endHooks = new Set();
+  let staff = false;
+  let session = null;
+  let seq = 0;
+  let version = 0;
+
+  const load = () => {
+    try {
+      const text = storage()?.getItem?.(key);
+      return text ? JSON.parse(text) : {};
+    } catch { return {}; }
+  };
+  const stored = load();
+  let settings = qaNormalizeSettings(stored.settings);
+  let daily = stored.daily && typeof stored.daily.day === "string" && Number.isInteger(stored.daily.count) && stored.daily.count >= 0
+    ? { day: stored.daily.day, count: stored.daily.count } : { day: localDay(now()), count: 0 };
+  let audit = Array.isArray(stored.audit) ? stored.audit.filter((entry) => entry && typeof entry === "object").slice(-QA_AUDIT_SIZE) : [];
+  seq = audit.reduce((max, entry) => Math.max(max, Number(entry.seq) || 0), 0);
+
+  const save = () => {
+    try { storage()?.setItem?.(key, JSON.stringify({ settings, daily, audit })); } catch { /* Settings still apply this session. */ }
+  };
+  const notify = () => {
+    version += 1;
+    for (const listener of [...listeners]) { try { listener(); } catch (error) { console.warn("[Black 4 Plugin QA]", error); } }
+  };
+  const rollDay = () => {
+    const today = localDay(now());
+    if (daily.day !== today) daily = { day: today, count: 0 };
+  };
+  const record = (tool, outcome, reason, extra = {}) => {
+    seq += 1;
+    audit = [...audit, { seq, at: now(), tool, outcome, reason: reason ?? null, sessionId: extra.sessionId ?? session?.id ?? null,
+      // Who acted, as far as this computer can tell: Black 4 agent bindings
+      // only report today, so the log names the identities and never assumes.
+      driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
+      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [] }]
+      .slice(-QA_AUDIT_SIZE);
+    save();
+    notify();
+  };
+  const driverOf = (client) => {
+    const value = client?.pubkey ?? client?.key;
+    return typeof value === "string" ? value.trim().toLowerCase() : null;
+  };
+
+  const budgets = () => {
+    rollDay();
+    const at = now();
+    const minute = session ? session.triggers.filter((time) => at - time < 60_000).length : 0;
+    return {
+      actionsRemaining: session ? Math.max(0, settings.maxActionsPerSession - session.actions) : settings.maxActionsPerSession,
+      chatTriggersRemaining: session ? Math.max(0, settings.maxChatTriggersPerSession - session.triggers.length) : settings.maxChatTriggersPerSession,
+      chatTriggersThisMinuteRemaining: Math.max(0, settings.maxChatTriggersPerMinute - minute),
+      dailyChatTriggersRemaining: Math.max(0, settings.maxDailyChatTriggers - daily.count),
+      dailyChatTriggersUsed: daily.count,
+      expiresAt: session?.expiresAt ?? null,
+    };
+  };
+
+  const finish = (reason) => {
+    if (!session) return null;
+    const ended = session;
+    session = null;
+    clearTimer(ended.timer);
+    ended.controller.abort(reason);
+    const summary = {
+      sessionId: ended.id, reason, targetPluginId: ended.targetPluginId, mode: ended.mode, channelId: ended.channelId,
+      label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
+      denied: ended.denied, priorRoute: ended.priorRoute ?? null, driverPubkey: ended.driver, viewer: ended.viewer,
+    };
+    for (const hook of [...endHooks]) { try { hook(summary); } catch (error) { console.warn("[Black 4 Plugin QA] restore:", error); } }
+    record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer });
+    return summary;
+  };
+
+  const live = () => {
+    if (session && now() >= session.expiresAt) finish("timeout");
+    return session;
+  };
+
+  /** Who may call QA tools. `readOnly` (b4qa_policy) answers even while QA is off. */
+  const authorize = (client, { readOnly = false, viewer } = {}) => {
+    if (!staff) return deny("staff_required");
+    if (readOnly) return { ok: true };
+    if (!settings.enabled) return deny("qa_disabled");
+    const driver = driverOf(client);
+    if (!driver || !settings.allowedDriverAgentPubkeys.includes(driver)) return deny("driver_not_allowed");
+    if (viewer && client?.owner && String(client.owner).toLowerCase() !== String(viewer).toLowerCase()) return deny("owner_mismatch");
+    return { ok: true, driver };
+  };
+
+  const gate = (tool, client, options, check) => {
+    const allowed = authorize(client, options);
+    const driver = driverOf(client);
+    const note = { driver, viewer: options?.viewer ?? null, targets: [] };
+    if (!allowed.ok) { if (session && driver === session.driver) session.denied += 1; record(tool, "denied", allowed.denied, note); return allowed; }
+    const result = check(allowed.driver ?? driver, note);
+    if (!result.ok) {
+      if (session && driver === session.driver) session.denied += 1;
+      record(tool, result.blocked ? "blocked" : "denied", result.blocked ?? result.denied, note);
+      return result;
+    }
+    record(tool, "allowed", null, { ...note, sessionId: result.sessionId });
+    return result;
+  };
+
+  /** A chat place: a listed channel, never a DM or group DM, and its kind must be known. */
+  const qaChannelCheck = (channelId, channelKind) => {
+    if (QA_DM_KINDS.includes(channelKind)) return deny("dm_blocked");
+    if (channelKind !== "channel") return deny("channel_kind_unknown");
+    if (!channelId || !settings.allowedChannelIds.includes(channelId)) return deny("channel_not_allowed");
+    return { ok: true };
+  };
+
+  const requireSession = (sessionId, driver) => {
+    const active = live();
+    if (!active || active.id !== sessionId) return deny("no_session");
+    if (active.driver !== driver) return deny("session_owner_mismatch");
+    return { ok: true, session: active };
+  };
+
+  return {
+    get version() { return version; },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    /** Called on every session end (Stop, timeout, end, staff sign-out) with its summary and prior route. */
+    onSessionEnd(hook) { endHooks.add(hook); return () => endHooks.delete(hook); },
+    settings: () => ({ ...settings }),
+    audit: () => audit.slice(),
+    budgets,
+    session: () => {
+      const active = live();
+      return active ? { sessionId: active.id, targetPluginId: active.targetPluginId, mode: active.mode, channelId: active.channelId,
+        label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal } : null;
+    },
+    staff: () => staff,
+    /** Core's staff sign-in. Losing it ends any session at once. */
+    setStaff(next) {
+      const value = next === true;
+      if (value === staff) return;
+      staff = value;
+      if (!staff) finish("staff_signed_out");
+      notify();
+    },
+    /** Saves edited settings, clamped to the ceilings. Turning QA off ends the session. */
+    saveSettings(patch) {
+      settings = qaNormalizeSettings({ ...settings, ...patch });
+      save();
+      if (session && (!settings.enabled || !settings.allowedDriverAgentPubkeys.includes(session.driver)
+        || (session.channelId && !settings.allowedChannelIds.includes(session.channelId)))) finish("policy_changed");
+      else if (session) {
+        const cap = session.startedAt + settings.sessionTimeoutMinutes * 60_000;
+        if (cap < session.expiresAt) { session.expiresAt = cap; clearTimer(session.timer); session.timer = setTimer(() => live(), Math.max(0, cap - now())); }
+      }
+      notify();
+      return { ...settings };
+    },
+    resetDailyCounters() { daily = { day: localDay(now()), count: 0 }; save(); notify(); },
+    clearAudit() { audit = []; save(); notify(); },
+    authorize,
+    /** Policy read for b4qa_policy: what a caller may do and what still needs enabling. */
+    describe(client, { viewer } = {}) {
+      const caller = authorize(client, { viewer });
+      const needs = [];
+      if (!staff) needs.push("staff_sign_in");
+      if (!settings.enabled) needs.push("enable_plugin_qa");
+      if (!settings.allowedDriverAgentPubkeys.length) needs.push("allowed_driver_agents");
+      if (!settings.allowedChannelIds.length) needs.push("allowed_qa_channels (chat)");
+      if (!settings.allowedTargetAgentPubkeys.length) needs.push("allowed_test_target_agents (chat)");
+      return { enabled: settings.enabled, staff, caller: caller.ok ? "allowed" : caller.denied, needs,
+        allowedChannelIds: settings.allowedChannelIds.slice(), allowedTargetAgentPubkeys: settings.allowedTargetAgentPubkeys.slice(),
+        allowHumanMentions: settings.allowHumanMentions, limits: Object.fromEntries(Object.keys(QA_LIMITS).map((name) => [name, settings[name]])),
+        budgets: budgets(), session: this.session() };
+    },
+    /** Starts the one QA session. `priorRoute` is handed back to the restore hook when it ends. */
+    startSession(client, { targetPluginId, mode = "ui", channelId, channelKind, label, priorRoute } = {}, options = {}) {
+      return gate("session_start", client, options, (driver) => {
+        if (live()) return deny("session_active");
+        if (!QA_MODES.includes(mode)) return deny("bad_mode");
+        const target = typeof targetPluginId === "string" ? targetPluginId.trim() : "";
+        if (!target) return deny("target_plugin_required");
+        if (mode !== "ui") {
+          const place = qaChannelCheck(channelId, channelKind);
+          if (!place.ok) return place;
+        } else if (channelId) return deny("channel_needs_chat_mode");
+        const startedAt = now();
+        const id = makeId();
+        session = {
+          id, driver, viewer: options.viewer ?? null, targetPluginId: target, mode, channelId: mode === "ui" ? null : channelId,
+          label: typeof label === "string" ? label.slice(0, 120) : null, priorRoute: priorRoute ?? null,
+          startedAt, expiresAt: startedAt + settings.sessionTimeoutMinutes * 60_000,
+          actions: 0, triggers: [], denied: 0, controller: new AbortController(), timer: null,
+        };
+        session.timer = setTimer(() => live(), settings.sessionTimeoutMinutes * 60_000);
+        return { ok: true, sessionId: id, expiresAt: session.expiresAt, budgets: budgets(),
+          scope: { targetPluginId: target, mode, channelId: session.channelId } };
+      });
+    },
+    /** Ends the caller's own session and returns its summary. A driver may end its own session even after QA was switched off. */
+    endSession(client, sessionId) {
+      const driver = driverOf(client);
+      const fail = (reason) => { record("session_end", "denied", reason, { driver }); return deny(reason); };
+      if (!staff) return fail("staff_required");
+      const active = live();
+      if (!active || active.id !== sessionId) return fail("no_session");
+      if (active.driver !== driver) return fail("session_owner_mismatch");
+      return { ok: true, summary: finish("ended") };
+    },
+    /** The kill switch: ends any session now and aborts its waits. */
+    stop(reason = "stopped") { return finish(reason); },
+    /**
+     * The gate before every QA action. `kind` "ui" stays in the target
+     * plugin; "chat" must be in an allowed channel. `trigger` marks a send
+     * or anything else that can wake an agent; `mentions` lists
+     * `{ pubkey, agent }` the action would mention.
+     */
+    checkAction(client, { sessionId, tool = "act", kind = "ui", channelId, channelKind, trigger = false, mentions = [], target,
+      grant, expect, executionIdentity } = {}, options = {}) {
+      return gate(tool, client, options, (driver, note) => {
+        const held = requireSession(sessionId, driver);
+        if (!held.ok) return held;
+        const active = held.session;
+        note.targets = (Array.isArray(mentions) ? mentions : []).map((mention) => String(mention?.pubkey ?? "").toLowerCase()).filter(Boolean);
+        if (qaIsHardDenied(target)) return deny("hard_denied");
+        // The allowlists only narrow: a refusal from Buzz or Black 4 stands.
+        if (grant !== undefined && grant?.ok !== true) return deny("not_granted", { grantReason: grant?.reason ?? null });
+        if (kind === "ui") {
+          if (active.mode === "chat") return deny("mode_forbids_ui");
+        } else if (kind === "chat") {
+          if (active.mode === "ui") return deny("mode_forbids_chat");
+          const place = qaChannelCheck(channelId, channelKind);
+          if (!place.ok) return place;
+        } else if (kind === "tool") {
+          // Invoking a tool, skill or connection: the real grant must be known,
+          // and so must the account that will run it, or a staff member's wider
+          // access could pass a test the customer would fail.
+          if (grant === undefined) return deny("grant_unknown");
+          if (expect && !executionIdentity?.pubkey) return { ok: false, blocked: "ambiguous_execution_identity", expect };
+          if (executionIdentity?.pubkey) note.targets = [...note.targets, String(executionIdentity.pubkey).toLowerCase()];
+        } else return deny("bad_kind");
+        for (const mention of Array.isArray(mentions) ? mentions : []) {
+          const pubkey = String(mention?.pubkey ?? "").toLowerCase();
+          if (!pubkey) return deny("mention_unknown");
+          if (pubkey === driver) return deny("self_mention");
+          if (mention.agent === true) { if (!settings.allowedTargetAgentPubkeys.includes(pubkey)) return deny("target_not_allowed"); }
+          else if (settings.allowedTargetAgentPubkeys.includes(pubkey)) { /* An allowed target agent. */ }
+          else if (!settings.allowHumanMentions) return deny("human_mention_blocked");
+        }
+        if (active.actions >= settings.maxActionsPerSession) return deny("action_budget_spent");
+        const wakes = trigger || (Array.isArray(mentions) && mentions.length > 0 && kind === "chat");
+        if (wakes) {
+          if (kind !== "chat") return deny("trigger_outside_chat");
+          rollDay();
+          const at = now();
+          active.triggers = active.triggers.filter((time) => time <= at);
+          if (active.triggers.length >= settings.maxChatTriggersPerSession) return deny("chat_budget_spent");
+          if (active.triggers.filter((time) => at - time < 60_000).length >= settings.maxChatTriggersPerMinute) return deny("rate_limited");
+          if (daily.count >= settings.maxDailyChatTriggers) return deny("daily_budget_spent");
+          active.triggers.push(at);
+          daily = { day: daily.day, count: daily.count + 1 };
+        }
+        active.actions += 1;
+        return { ok: true, sessionId: active.id, budgets: budgets(), signal: active.controller.signal };
+      });
+    },
+    /** Records a QA tool error in the audit log. */
+    recordError(tool, error, client) { record(tool, "error", String(error?.message ?? error).slice(0, 200), { driver: driverOf(client) }); },
+  };
+}

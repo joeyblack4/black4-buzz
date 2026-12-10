@@ -383,6 +383,22 @@
         "agents.register(0).tabs[].role": "settings"
       }
     },
+    "ai.black4.plugin-qa": {
+      "title": "Black 4 Plugin QA",
+      "dir": "plugins/plugin-qa",
+      "inject": ["react", "navigation"],
+      "aliases": {},
+      "manifest": ["id", "name", "apiVersion", "description", "updates.defaultEnabled"],
+      "uses": [
+        "react", "effect", "on", "reflect.get", "plugin",
+        "navigation.open",
+        "settingsCards.register"
+      ],
+      "provides": {
+        "settingsCards.register(0)": ["id", "title", "component"]
+      },
+      "accepts": {}
+    },
     "ai.black4.staff": {
       "title": "Black 4 Staff",
       "dir": "plugins/staff",

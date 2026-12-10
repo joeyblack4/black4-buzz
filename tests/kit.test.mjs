@@ -93,7 +93,7 @@ test("kit: Black 4 hardware, after the kit, draws nothing of its own", () => {
   assert.equal((text.slice(text.indexOf(END)).match(HOMEMADE) ?? []).length, 0);
 });
 
-test("Buzz offers exactly three Black 4 plugins: Core, Staff and Local Subscriptions", () => {
+test("Buzz offers the current Black 4 plugins", () => {
   const plugins = readdirSync(new URL("../plugins", import.meta.url)).map((dir) => [dir, JSON.parse(read(`plugins/${dir}/manifest.json`)).name]).sort();
-  assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
+  assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["plugin-qa", "Black 4 Plugin QA"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
 });

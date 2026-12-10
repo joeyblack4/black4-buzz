@@ -1,0 +1,9 @@
+{
+  "id": "ai.black4.plugin-qa",
+  "name": "Black 4 Plugin QA",
+  "apiVersion": 1,
+  "description": "Black 4 staff only. Lets allowlisted agents test Buzz plugins and chats inside hard limits. Off until a staff member turns it on. Needs Black 4 Core and a staff sign-in.",
+  "updates": {
+    "defaultEnabled": true
+  }
+}

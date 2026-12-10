@@ -395,7 +395,7 @@
         "settingsCards.register",
         "agents.addTool", "agents.addTool(0).call(0).pubkey", "agents.addTool(0).call(0).key", "agents.addTool(0).call(0).owner",
         "agents.addTool(0).call(0).signal", "agents.addTool(0).call(0).plugins", "agents.tools",
-        "pages.snapshot", "panels.snapshot", "panels.requestOpen",
+        "pages.snapshot", "panels.snapshot", "panels.requestOpen", "settingsCards.snapshot",
         "relay.snapshot", "relay.snapshot=>.viewer", "relay.snapshot=>.scope",
         "relay.snapshot=>.session.channels.list", "relay.snapshot=>.session.channels.list=>.channels"
       ],

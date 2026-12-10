@@ -50,7 +50,7 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
             const lookup = (name) => { try { return ctx.reflect.get(name); } catch { return undefined; } };
             const qa = createQaTools(policy, {
               navigation: ctx.navigation, relay: child.relay, pages: child.pages, panels: child.panels, agents: child.agents,
-              sidebarSections: lookup("sidebarSections"), pluginStatus: lookup("pluginStatus"),
+              sidebarSections: lookup("sidebarSections"), pluginStatus: lookup("pluginStatus"), settingsCards: child.settingsCards,
             });
             for (const tool of qa.tools) child.agents.addTool(tool);
             child.effect(() => () => qa.dispose());

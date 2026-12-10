@@ -44,10 +44,15 @@ export const QA_ELEVATION_MS = 30 * 60_000;
 /** Outcomes a test can record about the real permission check it exercised. */
 export const QA_OBSERVATIONS = Object.freeze(["allowed", "refused", "would_deny"]);
 
+/** A plugin id as Buzz compares it: trimmed and lowercased, so case or spaces can't slip past a check. */
+export function qaId(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
 export const QA_HARD_DENIED = Object.freeze([
   "identity", "security", "private key", "privatekey", "keychain", "external apps",
   "software updates", "leave community", "remove community", "leave or remove", "copy private key",
-  "membership", "moderation", "black 4 plugin qa",
+  "membership", "moderation", "black 4 plugin qa", "plugin qa", "manage plugins", "plugins",
 ]);
 
 /** Splits pasted text into entries: commas, spaces or new lines. */
@@ -103,7 +108,7 @@ export function qaNormalizeSettings(raw) {
 export function qaIsHardDenied(target) {
   if (!target) return false;
   if (QA_DM_KINDS.includes(target.kind) || target.direct === true) return true;
-  if (target.pluginId === QA_SELF_ID || (typeof target.section === "string" && target.section.startsWith(`${QA_SELF_ID}/`))) return true;
+  if (qaId(target.pluginId) === QA_SELF_ID || (typeof target.section === "string" && qaId(target.section).startsWith(`${QA_SELF_ID}/`))) return true;
   const names = [target.section, target.label, target.pageId, target.title]
     .filter((value) => typeof value === "string")
     .map((value) => value.toLowerCase().replace(/[-_]+/g, " ").trim());
@@ -173,7 +178,7 @@ export function createQaPolicy({
       // Who acted, as far as this computer can tell: Black 4 agent bindings
       // only report today, so the log names the identities and never assumes.
       driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
-      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], acceptedBy: session?.acceptedBy ?? null }]
+      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], claimedAcceptedBy: session?.claimedAcceptedBy ?? null }]
       .slice(-QA_AUDIT_SIZE);
     save();
     notify();
@@ -205,7 +210,7 @@ export function createQaPolicy({
     ended.controller.abort(reason);
     const summary = {
       sessionId: ended.id, reason, targetPluginId: ended.targetPluginId, targetPluginIds: ended.targets, elevated: ended.elevated,
-      mode: ended.mode, channelId: ended.channelId, acceptedBy: ended.acceptedBy ?? null,
+      mode: ended.mode, channelId: ended.channelId, claimedAcceptedBy: ended.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
       label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
       denied: ended.denied, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
     };
@@ -232,9 +237,10 @@ export function createQaPolicy({
 
   /** Whether a plugin or Buzz surface is inside the session's reach. QA itself never is. */
   const inScope = (active, pluginId) => {
-    if (typeof pluginId !== "string" || !pluginId || pluginId === QA_SELF_ID) return false;
+    const id = qaId(pluginId);
+    if (!id || id === QA_SELF_ID) return false;
     if (active.targets === "*") return true;
-    return active.targets.includes(pluginId);
+    return active.targets.includes(id);
   };
 
   /** Who may call QA tools. `readOnly` (b4qa_policy) answers even while QA is off. */
@@ -289,7 +295,7 @@ export function createQaPolicy({
     session: () => {
       const active = live();
       return active ? { sessionId: active.id, targetPluginId: active.targetPluginId, targetPluginIds: active.targets, elevated: active.elevated,
-        mode: active.mode, channelId: active.channelId, acceptedBy: active.acceptedBy ?? null,
+        mode: active.mode, channelId: active.channelId, claimedAcceptedBy: active.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
         label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal } : null;
     },
     staff: () => staff,
@@ -318,8 +324,8 @@ export function createQaPolicy({
       return !!active && active.id === sessionId && inScope(active, pluginId);
     },
     /** Whether this caller is the driver of that live session (and still allowed to drive). */
-    holds(client, sessionId) {
-      const allowed = authorize(client);
+    holds(client, sessionId, options = {}) {
+      const allowed = authorize(client, options);
       if (!allowed.ok) return allowed;
       return requireSession(sessionId, allowed.driver);
     },
@@ -366,7 +372,7 @@ export function createQaPolicy({
         budgets: budgets(), session: this.session() };
     },
     /** Starts the one QA session. `priorRoute` is handed back to the restore hook when it ends. */
-    startSession(client, { targetPluginId, targetPluginIds, mode = "ui", channelId, channelKind, label, priorRoute, acceptedBy } = {}, options = {}) {
+    startSession(client, { targetPluginId, targetPluginIds, mode = "ui", channelId, channelKind, label, priorRoute, claimedAcceptedBy } = {}, options = {}) {
       return gate("session_start", client, options, (driver) => {
         if (live()) return deny("session_active");
         if (!QA_MODES.includes(mode)) return deny("bad_mode");
@@ -375,13 +381,13 @@ export function createQaPolicy({
         if (targetPluginIds !== undefined) {
           if (!elevated()) return deny("elevation_required");
           if (targetPluginIds === "*") targets = "*";
-          else if (Array.isArray(targetPluginIds)) targets = [...new Set(targetPluginIds.filter((id) => typeof id === "string").map((id) => id.trim()).filter(Boolean))];
+          else if (Array.isArray(targetPluginIds)) targets = [...new Set(targetPluginIds.filter((id) => typeof id === "string").map(qaId).filter(Boolean))];
           else return deny("target_plugin_required");
           if (targets !== "*" && !targets.length) return deny("target_plugin_required");
           if (targets !== "*" && targets.length > 20) return deny("too_many_targets");
           if (targets !== "*" && targets.includes(QA_SELF_ID)) return deny("self_target");
         } else {
-          const one = typeof targetPluginId === "string" ? targetPluginId.trim() : "";
+          const one = qaId(targetPluginId);
           if (!one) return deny("target_plugin_required");
           if (one === QA_SELF_ID) return deny("self_target");
           targets = [one];
@@ -395,7 +401,8 @@ export function createQaPolicy({
         const id = makeId();
         session = {
           id, driver, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
-          acceptedBy: typeof acceptedBy === "string" && acceptedBy ? acceptedBy.toLowerCase() : null, mode, channelId: mode === "ui" ? null : channelId,
+          // What the driver says; Buzz offers no accepted-assignment record to check it against yet.
+          claimedAcceptedBy: typeof claimedAcceptedBy === "string" && claimedAcceptedBy ? claimedAcceptedBy.toLowerCase() : null, verifiedAcceptedBy: null, mode, channelId: mode === "ui" ? null : channelId,
           label: typeof label === "string" ? label.slice(0, 120) : null, priorRoute: priorRoute ?? null,
           startedAt, expiresAt: startedAt + settings.sessionTimeoutMinutes * 60_000,
           actions: 0, triggers: [], denied: 0, controller: new AbortController(), timer: null,
@@ -495,7 +502,7 @@ export function createQaPolicy({
       seq += 1;
       audit = [...audit, { seq, at: now(), tool: "observe", outcome: observed, reason: typeof check === "string" ? check.slice(0, 120) : null,
         sessionId: active.id, targetPluginId: active.targetPluginId, channelId: active.channelId, driverPubkey: driver, viewer: active.viewer,
-        acceptedBy: active.acceptedBy ?? null, executionPubkey: executionIdentity?.pubkey ? String(executionIdentity.pubkey).toLowerCase() : null,
+        claimedAcceptedBy: active.claimedAcceptedBy ?? null, verifiedAcceptedBy: null, executionPubkey: executionIdentity?.pubkey ? String(executionIdentity.pubkey).toLowerCase() : null,
         targetAgentPubkeys: [] }].slice(-QA_AUDIT_SIZE);
       save();
       notify();

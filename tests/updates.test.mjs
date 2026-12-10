@@ -6,7 +6,7 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const HOUR = 60 * 60 * 1000;
-const { createUpdateWatch, stockUpdateChecks, UPDATE_SEEN_KEY, UPDATE_REQUIRED_TEXT } = await freshPlugin();
+const { createUpdateWatch, stockUpdateChecks, fetchStaffPluginRelease, UPDATE_SEEN_KEY, UPDATE_REQUIRED_TEXT } = await freshPlugin();
 
 function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored, pluginId = "ai.black4", label, pauseTools } = {}) {
   let clock = 1_000_000;
@@ -200,4 +200,38 @@ test("optional plugin reminders use their own clock and don't claim Core's tools
   w.later(25 * HOUR);
   assert.equal(w.watch.refusal(), null);
   assert.doesNotMatch(w.shown.at(-1).description, /pause/i);
+});
+
+test("fetchStaffPluginRelease authenticates with WorkOS Bearer, retries once on 401, and rejects query strings or off-origin URLs", async () => {
+  const sha256 = "f".repeat(64);
+  const goodUrl = "https://api.black4.ai/api/v1/agent-hosts/buzz/staff-plugin/download/eyJleHAiOjF9.sig_123/black4-staff.json";
+  let tokens = 0;
+  let calls = 0;
+  const session = { accessToken: async ({ force } = {}) => `tok-${++tokens}-${force ? "refresh" : "cached"}` };
+  const ok = await fetchStaffPluginRelease({
+    session,
+    request: async ({ url, headers }) => {
+      calls += 1;
+      assert.equal(url, "https://api.black4.ai/v1/agent-hosts/buzz/staff-plugin");
+      if (calls === 1) {
+        assert.equal(headers.authorization, "Bearer tok-1-cached");
+        return { status: 401, body: "" };
+      }
+      assert.equal(headers.authorization, "Bearer tok-2-refresh");
+      return { status: 200, body: JSON.stringify({ id: "ai.black4.staff", url: goodUrl, sha256 }) };
+    },
+  });
+  assert.deepEqual(ok, { id: "ai.black4.staff", url: goodUrl, sha256 });
+
+  // Rejects query strings and off-origin URLs.
+  for (const badUrl of [
+    `${goodUrl}?token=abc`,
+    "https://evil.example/api/v1/agent-hosts/buzz/staff-plugin/download/a.b/black4-staff.json",
+  ]) {
+    const rejected = await fetchStaffPluginRelease({
+      session,
+      request: async () => ({ status: 200, body: JSON.stringify({ id: "ai.black4.staff", url: badUrl, sha256 }) }),
+    });
+    assert.equal(rejected, null);
+  }
 });

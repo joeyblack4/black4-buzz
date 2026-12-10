@@ -109,3 +109,9 @@ the PR timeline. It lists the GitHub author, submitted reviews, merger and
 merge commit alongside the declared agent credit. Preview the summary with
 `node scripts/pr-attribution.mjs <merged PR number>`. Record release
 verification in the PR once it ships.
+
+Members with repository write access can push a topic branch and run
+**Open an agent pull request** from Actions on `main`. The Black 4
+Developers app opens the PR and the body records the requester alongside the
+agent's credit. The job uses a short-lived token limited to PR access in this
+repository. The same code-owner review and promotion rules apply.

@@ -234,6 +234,8 @@ test("the Reviews badge hides after a failed refresh and ignores an answer from 
   await settle();
   assert.equal(app.page.badge(), null);
   assert.ok(h_queue(app).length, "the badge asks the queue once connected");
+  // Reviews opens each review itself: the minute-by-minute badge read never asks for reviews opened whole.
+  assert.deepEqual(h_queue(app)[0].params.arguments, { embed: false });
   app.reconnect();
   app.held.release({ result: queueText({ total: 42 }) });
   await settle();

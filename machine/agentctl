@@ -10,8 +10,9 @@ Requests: {"op": ...} with op one of
   provision, activate, profile, instructions.get, instructions.set,
   settings.set (model, effort, pays, compactAt, respondTo and businessId
                (see "whom an agent answers"), buzz-acp's own levers:
-               agents, sessionPolicy, multipleEventHandling, maxTurnsPerSession,
-               maxTurnDuration, contextMessageLimit, and alerts (see "alerts")),
+               memory, agents, sessionPolicy, multipleEventHandling,
+               maxTurnsPerSession, maxTurnDuration, contextMessageLimit, and
+               alerts (see "alerts")),
                remove, start, status, list   (one agent)
   identity                                (each agent's key and the owner it attests)
   machine.status                          (what this machine can run, and each
@@ -2817,7 +2818,8 @@ def unheard_view(d):
     return {"count": len(events), "lastAt": int(last.get("at") or 0), "lastServed": bool(last.get("served")), "waiting": waiting}
 
 
-CONTROLS = {  # setting -> (buzz-acp's environment variable, int bounds or the allowed values, buzz-acp's default)
+CONTROLS = {  # setting -> (buzz-acp's environment variable, int bounds, allowed values, or bool, buzz-acp's default)
+    "memory": ("BUZZ_ACP_NO_MEMORY", bool, True),
     "agents": ("BUZZ_ACP_AGENTS", (1, 8), 1),
     "sessionPolicy": ("BUZZ_ACP_SESSION_POLICY", ("channel", "thread"), "channel"),
     "multipleEventHandling": ("BUZZ_ACP_MULTIPLE_EVENT_HANDLING", ("steer", "queue", "interrupt", "owner-interrupt"), "steer"),
@@ -2829,9 +2831,13 @@ CONTROLS = {  # setting -> (buzz-acp's environment variable, int bounds or the a
 
 def checked_control(name, value):
     """A control from a request: None or "" for buzz-acp's default, else a
-    value within its bounds or among its values."""
+    value within its bounds, among its values, or a bool."""
     if value in (None, ""): return None
     _, allowed, _ = CONTROLS[name]
+    if allowed is bool:
+        if not isinstance(value, bool):
+            fail(f"{name} is true, false, or null for buzz-acp's default")
+        return value
     if isinstance(allowed[0], int):
         if isinstance(value, bool) or not isinstance(value, int) or not allowed[0] <= value <= allowed[1]:
             fail(f"{name} is a whole number from {allowed[0]} to {allowed[1]}, or null for buzz-acp's default")
@@ -2842,16 +2848,23 @@ def checked_control(name, value):
 
 def controls_of(s):
     """{setting: value or None} as saved for this agent."""
-    return {name: (s.get(name) if s.get(name) not in (None, "") else None) for name in CONTROLS}
+    return {name: (s.get(name) if s.get(name) is not None and s.get(name) != "" else None) for name in CONTROLS}
 
 
 def control_env(s):
     """The environment the saved controls set; a heartbeat agent runs at
     least two parallel processes."""
     env = {}
-    for name, (var, _, _) in CONTROLS.items():
+    for name, (var, allowed, _) in CONTROLS.items():
         value = s.get(name)
-        if value not in (None, ""): env[var] = str(value)
+        if value is None or value == "": continue
+        if allowed is bool:
+            if value is False:
+                env[var] = "true"
+                if name == "memory" and (s.get("harness") or "claude") == "claude":
+                    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        else:
+            env[var] = str(value)
     if s.get("harness") == "antigravity" and s.get("maxTurnsPerSession") in (None, ""):
         env["BUZZ_ACP_MAX_TURNS_PER_SESSION"] = str(AGY_TURNS_PER_SESSION)  # see AGY_TURNS_PER_SESSION
     if heartbeat_minutes(s): env["BUZZ_ACP_AGENTS"] = str(max(2, int(env.get("BUZZ_ACP_AGENTS") or 1)))
@@ -2859,8 +2872,15 @@ def control_env(s):
 
 
 def controls_schema():
-    return {name: {**({"min": allowed[0], "max": allowed[1]} if isinstance(allowed[0], int) else {"values": list(allowed)}), "default": default}
-            for name, (_, allowed, default) in CONTROLS.items()}
+    schema = {}
+    for name, (_, allowed, default) in CONTROLS.items():
+        if allowed is bool:
+            schema[name] = {"type": "boolean", "default": default}
+        elif isinstance(allowed[0], int):
+            schema[name] = {"min": allowed[0], "max": allowed[1], "default": default}
+        else:
+            schema[name] = {"values": list(allowed), "default": default}
+    return schema
 
 
 # ---------------------------------------------------------------- alerts
@@ -3282,7 +3302,7 @@ def compact_levers(harness, model, compact_at, work):
 
 DEFAULTS = {  # harness -> (models to try, most capable first; effort, None for a harness with no effort lever)
     "claude": (("claude-fable-5-2", "fable", "opus"), "high"),
-    "codex": (("gpt-6-astra", "gpt-6.1-sol"), "high"),
+    "codex": (("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"), "high"),
     "grok": (("grok-4.7", "grok-4.6"), "high"),
     # Never qwen4-max-preview: it retires on 2026-11-25.
     "qwen": (("qwen4-max", "qwen3.8-max", "qwen3.8-flash"), None),
@@ -3309,6 +3329,69 @@ def effort_sorted(levels):
     rank = {e: i for i, e in enumerate(EFFORT_ORDER)}
     seen = [e for e in dict.fromkeys(levels) if isinstance(e, str) and EFFORT_ID.match(e)]
     return sorted(seen, key=lambda e: rank.get(e, len(rank)))
+
+
+def codex_cache_stale(home=None):
+    """True when the installed Codex CLI is newer than (or different from) the
+    client_version recorded in models_cache.json, or no cache exists yet."""
+    installed_ver = npm_version("@openai", "codex")
+    if not installed_ver: return False
+    cache = read_json((home or HOMES / "codex") / "models_cache.json")
+    return not isinstance(cache, dict) or cache.get("client_version") != installed_ver
+
+
+def refresh_codex_models():
+    """Ask the installed Codex CLI's app-server for `model/list` once after a
+    CLI upgrade (when models_cache.json is missing or from an older
+    client_version) so OpenAI's server refreshes models_cache.json for the new
+    client_version. Locked and backed off on failure so it never loops."""
+    cli = device_cli("codex")
+    installed_ver = npm_version("@openai", "codex")
+    if not cli or not installed_ver or not device_cred("codex"): return False
+    lock = open(private_dir(CRED_RUN) / "codex-models.lock", "a")
+    try:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: return False
+        if not codex_cache_stale(): return True
+        stamp = CRED_RUN / "codex-models-refresh.json"
+        prev = read_json(stamp, {}) or {}
+        if prev.get("version") == installed_ver and time.time() - (prev.get("at") or 0) < CLAUDE_MODELS_FAIL_TTL:
+            return False
+        write_private(stamp, json.dumps({"version": installed_ver, "at": time.time()}))
+        try:
+            proc = subprocess.Popen([cli, "app-server"], cwd=private_dir(RUN / "check"), env=device_env("codex"),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return False
+        import select
+        deadline = time.time() + 15
+
+        def call(i, method, params):
+            proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
+            while time.time() < deadline:
+                r, _, _ = select.select([proc.stdout], [], [], 0.5)
+                if not r: continue
+                line = proc.stdout.readline()
+                if not line: return None
+                try: msg = json.loads(line)
+                except ValueError: continue
+                if msg.get("id") == i: return msg
+            return None
+        try:
+            if not call(0, "initialize", {"clientInfo": {"name": "agentctl", "version": "1"}}): return False
+            proc.stdin.write(json.dumps({"method": "initialized"}) + "\n"); proc.stdin.flush()
+            res = call(1, "model/list", {"cursor": None, "limit": None})
+            return bool(res and "result" in res)
+        except (OSError, ValueError):
+            return False
+        finally:
+            try: proc.kill(); proc.wait(5)
+            except Exception: pass
+            for f in (proc.stdin, proc.stdout):
+                try: f.close()
+                except Exception: pass
+    finally:
+        lock.close()
 
 
 def codex_models(home=None):
@@ -3640,6 +3723,8 @@ def models_reply():
     the plugin asks again soon while a harness is unchecked."""
     def listing(hid, pays):
         slot = slot_of(hid, pays)
+        if slot == "codex" and device_cred("codex") and codex_cache_stale():
+            refresh_codex_models()
         models = offered(slot)
         if model_source(slot) and models is None and model_source(slot)[0]():
             deadline = time.time() + MODELS_WAIT

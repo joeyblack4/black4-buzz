@@ -46,6 +46,8 @@ const START_TIMEOUT_MS = 10 * 60 * 1000; // a first browser sign-in can take a w
 const RETRY_DELAYS_MS = [5000, 15000, 60000, 300000];
 const QUEUE_POLL_MS = 60 * 1000; // the Reviews badge refreshes this often while connected
 const QUEUE_TIMEOUT_MS = 30 * 1000;
+// The badge reads the queue every minute and Reviews opens each review itself: no reviews opened whole.
+const QUEUE_ARGS = Object.freeze({ embed: false });
 const LINK_TIMEOUT_MS = 30 * 1000;
 const LINK_UNAVAILABLE = "This Black 4 server can't link agents yet.";
 const PASS_TOOL = "sign_hardware_request";
@@ -1319,7 +1321,7 @@ export function apply(ctx) {
     if (stopped || state.status !== "connected" || queueFlight) return;
     const attempt = generation;
     const flight = queueFlight = retryReviewRead(
-      () => request("tools/call", { name: "review_queue", arguments: {} }, { timeoutMs: QUEUE_TIMEOUT_MS }),
+      () => request("tools/call", { name: "review_queue", arguments: QUEUE_ARGS }, { timeoutMs: QUEUE_TIMEOUT_MS }),
       () => attempt === generation && !stopped && state.status === "connected",
     );
     let queue = null;
@@ -7486,7 +7488,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}) }));
+        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false }));
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
@@ -7503,7 +7505,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", {}));
+      const data = reviewQueueOf(await read("review_queue", { embed: false }));
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;

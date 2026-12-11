@@ -3282,7 +3282,7 @@ def compact_levers(harness, model, compact_at, work):
 
 DEFAULTS = {  # harness -> (models to try, most capable first; effort, None for a harness with no effort lever)
     "claude": (("claude-fable-5-2", "fable", "opus"), "high"),
-    "codex": (("gpt-6-astra", "gpt-6.1-sol"), "high"),
+    "codex": (("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"), "high"),
     "grok": (("grok-4.7", "grok-4.6"), "high"),
     # Never qwen4-max-preview: it retires on 2026-11-25.
     "qwen": (("qwen4-max", "qwen3.8-max", "qwen3.8-flash"), None),
@@ -3309,6 +3309,69 @@ def effort_sorted(levels):
     rank = {e: i for i, e in enumerate(EFFORT_ORDER)}
     seen = [e for e in dict.fromkeys(levels) if isinstance(e, str) and EFFORT_ID.match(e)]
     return sorted(seen, key=lambda e: rank.get(e, len(rank)))
+
+
+def codex_cache_stale(home=None):
+    """True when the installed Codex CLI is newer than (or different from) the
+    client_version recorded in models_cache.json, or no cache exists yet."""
+    installed_ver = npm_version("@openai", "codex")
+    if not installed_ver: return False
+    cache = read_json((home or HOMES / "codex") / "models_cache.json")
+    return not isinstance(cache, dict) or cache.get("client_version") != installed_ver
+
+
+def refresh_codex_models():
+    """Ask the installed Codex CLI's app-server for `model/list` once after a
+    CLI upgrade (when models_cache.json is missing or from an older
+    client_version) so OpenAI's server refreshes models_cache.json for the new
+    client_version. Locked and backed off on failure so it never loops."""
+    cli = device_cli("codex")
+    installed_ver = npm_version("@openai", "codex")
+    if not cli or not installed_ver or not device_cred("codex"): return False
+    lock = open(private_dir(CRED_RUN) / "codex-models.lock", "a")
+    try:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: return False
+        if not codex_cache_stale(): return True
+        stamp = CRED_RUN / "codex-models-refresh.json"
+        prev = read_json(stamp, {}) or {}
+        if prev.get("version") == installed_ver and time.time() - (prev.get("at") or 0) < CLAUDE_MODELS_FAIL_TTL:
+            return False
+        write_private(stamp, json.dumps({"version": installed_ver, "at": time.time()}))
+        try:
+            proc = subprocess.Popen([cli, "app-server"], cwd=private_dir(RUN / "check"), env=device_env("codex"),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return False
+        import select
+        deadline = time.time() + 15
+
+        def call(i, method, params):
+            proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
+            while time.time() < deadline:
+                r, _, _ = select.select([proc.stdout], [], [], 0.5)
+                if not r: continue
+                line = proc.stdout.readline()
+                if not line: return None
+                try: msg = json.loads(line)
+                except ValueError: continue
+                if msg.get("id") == i: return msg
+            return None
+        try:
+            if not call(0, "initialize", {"clientInfo": {"name": "agentctl", "version": "1"}}): return False
+            proc.stdin.write(json.dumps({"method": "initialized"}) + "\n"); proc.stdin.flush()
+            res = call(1, "model/list", {"cursor": None, "limit": None})
+            return bool(res and "result" in res)
+        except (OSError, ValueError):
+            return False
+        finally:
+            try: proc.kill(); proc.wait(5)
+            except Exception: pass
+            for f in (proc.stdin, proc.stdout):
+                try: f.close()
+                except Exception: pass
+    finally:
+        lock.close()
 
 
 def codex_models(home=None):
@@ -3640,6 +3703,8 @@ def models_reply():
     the plugin asks again soon while a harness is unchecked."""
     def listing(hid, pays):
         slot = slot_of(hid, pays)
+        if slot == "codex" and device_cred("codex") and codex_cache_stale():
+            refresh_codex_models()
         models = offered(slot)
         if model_source(slot) and models is None and model_source(slot)[0]():
             deadline = time.time() + MODELS_WAIT

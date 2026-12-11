@@ -203,6 +203,12 @@ if args[:1] == ["app-server"]:
         elif m == "account/rateLimits/read":
             if "revoked" in cred: r = {{"error": {{"code": -32600, "message": "codex account authentication required to read rate limits"}}}}
             else: r = {{"result": {{"rateLimits": {{}}}}}}
+        elif m == "model/list":
+            fresh = os.path.join(os.environ["HOME"], "codex-fresh-models.json")
+            if os.path.exists(fresh):
+                with open(fresh) as sf, open(os.path.join(os.environ["CODEX_HOME"], "models_cache.json"), "w") as df:
+                    df.write(sf.read())
+            r = {{"result": {{"data": [], "nextCursor": None}}}}
         else: r = {{"error": {{"code": -32601, "message": "unknown"}}}}
         print(json.dumps({{"id": i, **r}}), flush=True)
 """
@@ -319,7 +325,7 @@ SERVICES = {
         {"data": [{"id": "claude-fable-5-2", "display_name": "Fable 5.2"}, {"id": "claude-haiku-5-5", "display_name": "Haiku 5.5"}, {"id": "claude-3-embedding"}]},
         (401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})),
     "https://api.openai.com/v1": (FAKE_OPENAI_KEY, "bearer",
-        {"data": [{"id": "gpt-6.1-sol"}, {"id": "gpt-6-astra"}, {"id": "text-embedding-3-large"}, {"id": "gpt-4o-realtime-preview"}, {"id": "o3"}, {"id": "whisper-1"}]},
+        {"data": [{"id": "gpt-6.2-sol"}, {"id": "gpt-6.2-astra"}, {"id": "gpt-6.1-sol"}, {"id": "gpt-6-astra"}, {"id": "text-embedding-3-large"}, {"id": "gpt-4o-realtime-preview"}, {"id": "o3"}, {"id": "whisper-1"}]},
         (401, {"error": {"message": "Incorrect API key provided: sk-x. You can find your API key at https://platform.openai.com/account/api-keys.", "code": "invalid_api_key"}})),
     "https://api.x.ai/v1": (FAKE_XAI_KEY, "bearer",
         {"data": [{"id": "grok-4.7"}, {"id": "grok-4.5"}, {"id": "grok-2-image-1212"}]},
@@ -2177,10 +2183,10 @@ class HarnessKeys(DeviceBase):
         (self.a.private_dir(self.a.HOMES / "codex") / "models_cache.json").write_text(json.dumps(CODEX_MODELS))
         self.assertTrue(self.sign_in_key(FAKE_OPENAI_KEY, "codex")["signedIn"])
         row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "codex")
-        self.assertEqual([m["id"] for m in row["key"]["models"]], ["gpt-6-astra", "gpt-6.1-sol", "o3"], "the defaults first; no embeddings, realtime or whisper")
+        self.assertEqual([m["id"] for m in row["key"]["models"]], ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "o3"], "the defaults first; no embeddings, realtime or whisper")
         self.assertEqual(row["key"]["models"][0]["efforts"], ["low", "medium", "high", "xhigh", "max", "ultra"])
-        self.assertEqual(row["key"]["models"][2]["efforts"], [], "nothing cached for it")
-        self.assertEqual((row["key"]["model"], row["key"]["effort"]), ("gpt-6-astra", "high"))
+        self.assertEqual(row["key"]["models"][4]["efforts"], [], "nothing cached for it")
+        self.assertEqual((row["key"]["model"], row["key"]["effort"]), ("gpt-6.2-astra", "high"))
 
     def test_grok_key_agents_get_xai_api_key_in_their_own_home(self):
         self.sign_in_device("grok")
@@ -3424,7 +3430,7 @@ class SetupPins(unittest.TestCase):
     def test_adapters_are_the_known_good_versions(self):
         self.assertEqual(self.pins["CLAUDE_ACP_VERSION"], "0.94.0")
         self.assertEqual(self.pins["CODEX_ACP_VERSION"], "2.2.2")
-        self.assertEqual(self.pins["CODEX_CLI_VERSION"], "0.160.1")
+        self.assertEqual(self.pins["CODEX_CLI_VERSION"], "0.177.0")
         self.assertEqual(self.pins["GROK_VERSION"], "1.0.70")
         self.assertEqual(self.pins["QWEN_CODE_VERSION"], "0.27.4")
 
@@ -3492,16 +3498,20 @@ class SetupPins(unittest.TestCase):
         self.assertTrue(curves["integrity"].startswith("sha512-"))
 
 
-# The shapes Codex 0.160.1 and Grok 1.0.70 write to models_cache.json in their
+# The shapes Codex 0.177.0 and Grok 1.0.70 write to models_cache.json in their
 # homes (fields agentctl does not read left out).
-CODEX_MODELS = {"client_version": "0.160.1", "models": [
-    {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1-Sol", "visibility": "list", "priority": 1, "default_reasoning_level": "low",
+CODEX_MODELS = {"client_version": "0.177.0", "models": [
+    {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "priority": 1, "default_reasoning_level": "medium",
      "supported_reasoning_levels": [{"effort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")]},
-    {"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list", "priority": 2, "default_reasoning_level": "medium",
+    {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "visibility": "list", "priority": 2, "default_reasoning_level": "medium",
      "supported_reasoning_levels": [{"effort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")]},
-    {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna", "visibility": "list", "priority": 6,
+    {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1-Sol", "visibility": "list", "priority": 5, "default_reasoning_level": "low",
+     "supported_reasoning_levels": [{"effort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")]},
+    {"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list", "priority": 6, "default_reasoning_level": "medium",
+     "supported_reasoning_levels": [{"effort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")]},
+    {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna", "visibility": "list", "priority": 8,
      "supported_reasoning_levels": [{"effort": e} for e in ("low", "medium", "high", "xhigh", "max")]},
-    {"slug": "codex-auto-review", "display_name": "Codex Auto Review", "visibility": "hide", "priority": 10,
+    {"slug": "codex-auto-review", "display_name": "Codex Auto Review", "visibility": "hide", "priority": 12,
      "supported_reasoning_levels": [{"effort": "medium"}]},
 ]}
 GROK_MODELS = {"grok_version": "1.0.70", "models": {
@@ -3542,11 +3552,11 @@ class ModelAndEffort(DeviceBase):
         self.assertEqual([m["id"] for m in rows["claude"]["models"]], ["claude-fable-5-2", "sonnet", "fable", "opus", "haiku"])
         self.assertEqual(rows["claude"]["models"][0]["label"], "Fable 5.2")
         self.assertEqual(rows["claude"]["models"][0]["efforts"], ["low", "medium", "high", "xhigh", "max"])
-        self.assertEqual([m["id"] for m in rows["codex"]["models"]], ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"], "hidden rows left out")
-        self.assertEqual(rows["codex"]["models"][2]["efforts"], ["low", "medium", "high", "xhigh", "max"])
+        self.assertEqual([m["id"] for m in rows["codex"]["models"]], ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"], "hidden rows left out")
+        self.assertEqual(rows["codex"]["models"][4]["efforts"], ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual([m["id"] for m in rows["grok"]["models"]], ["grok-4.7", "grok-4.5"])
         self.assertEqual(rows["grok"]["models"][0]["efforts"], ["low", "medium", "high", "xhigh"], "least to most")
-        for hid, model in (("claude", "claude-fable-5-2"), ("codex", "gpt-6-astra"), ("grok", "grok-4.7")):
+        for hid, model in (("claude", "claude-fable-5-2"), ("codex", "gpt-6.2-astra"), ("grok", "grok-4.7")):
             self.assertEqual((rows[hid]["model"], rows[hid]["effort"], rows[hid]["checked"]), (model, "high", True))
             self.assertNotIn("note", rows[hid])
 
@@ -3609,7 +3619,7 @@ class ModelAndEffort(DeviceBase):
         self.assertNotIn("BUZZ_ACP_MODEL", env, "buzz-acp keeps the default model when the adapter refuses it, silently")
         self.assertNotIn("BUZZ_ACP_EFFORT_LEVEL", env)
         env = self.env_of(self.make_agent("codex"))
-        self.assertEqual(json.loads(env["CODEX_CONFIG"]), {"model": "gpt-6-astra", "model_reasoning_effort": "high", "model_auto_compact_token_limit": 150000})
+        self.assertEqual(json.loads(env["CODEX_CONFIG"]), {"model": "gpt-6.2-astra", "model_reasoning_effort": "high", "model_auto_compact_token_limit": 150000})
         self.assertEqual(env["INITIAL_AGENT_MODE"], "agent-full-access")
         env = self.env_of(self.make_agent("grok"))
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "agent,--model,grok-4.7,--reasoning-effort,high,--always-approve,stdio")
@@ -3668,7 +3678,7 @@ class ModelAndEffort(DeviceBase):
         (self.a.HOMES / "codex" / "models_cache.json").unlink()
         agent = self.make_agent("codex")
         env = self.env_of(agent)
-        self.assertEqual(json.loads(env["CODEX_CONFIG"]), {"model": "gpt-6-astra", "model_reasoning_effort": "high", "model_auto_compact_token_limit": 150000})
+        self.assertEqual(json.loads(env["CODEX_CONFIG"]), {"model": "gpt-6.2-astra", "model_reasoning_effort": "high", "model_auto_compact_token_limit": 150000})
         self.assertFalse(json.loads((agent / "launch.json").read_text())["checked"])
         row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "codex")
         self.assertEqual((row["models"], row["checked"]), ([], False))
@@ -3784,7 +3794,28 @@ class ModelAndEffort(DeviceBase):
         self.assertNotIn("model", rows["goose"])
         out = io.StringIO()
         with contextlib.redirect_stdout(out): self.a.print_doctor()
-        self.assertIn("new agents run gpt-6-astra at high effort", out.getvalue())
+        self.assertIn("new agents run gpt-6.2-astra at high effort", out.getvalue())
+
+    def test_stale_codex_models_cache_refreshes_once_after_cli_upgrade(self):
+        pkg = self.a.VENDOR / "acp" / "node_modules" / "@openai" / "codex"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "package.json").write_text(json.dumps({"version": "0.177.0"}))
+        stale = {"client_version": "0.160.1", "models": [
+            {"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list", "priority": 1,
+             "supported_reasoning_levels": [{"effort": "high"}]},
+        ]}
+        (self.a.HOMES / "codex" / "models_cache.json").write_text(json.dumps(stale))
+        (self.home / "codex-fresh-models.json").write_text(json.dumps(CODEX_MODELS))
+        row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "codex")
+        self.assertEqual([m["id"] for m in row["models"]][:2], ["gpt-6.2-sol", "gpt-6.2-astra"])
+        self.assertEqual(row["model"], "gpt-6.2-astra")
+        calls = (self.home / "codex-calls.txt").read_text().splitlines()
+        ml_calls = [c for c in calls if '"model/list"' in c]
+        self.assertEqual(len(ml_calls), 1)
+        # Once client_version matches the installed CLI, models never re-calls app-server.
+        self.req(op="models")
+        calls2 = [c for c in (self.home / "codex-calls.txt").read_text().splitlines() if '"model/list"' in c]
+        self.assertEqual(len(calls2), 1)
 
 
 class ModelLevers(unittest.TestCase):

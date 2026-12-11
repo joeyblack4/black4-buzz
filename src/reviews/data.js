@@ -551,6 +551,29 @@ function reviewState(item, receipt) {
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
+/** Whether a review item has no pending decision left (already approved,
+ * rejected, asked for changes, shelved, or superseded by a newer version).
+ * Settled items do not draw inline cards on the chat surface. */
+function reviewItemGone(review, item) {
+  if (!review || !item) return false;
+  return Boolean(item.decision || review.shelved || item.status === "decided" || item.status === "newer_version");
+}
+
+/** The item an inline chat card targets for `locator`: exact `itemKey` when
+ * named; otherwise the focus item if still pending, else the first pending item,
+ * else the focus/first item (which is then recognized as gone). */
+function reviewInlineItem(review, itemKey) {
+  if (!review?.items?.length) return null;
+  if (itemKey) {
+    return review.items.find((candidate) => candidate.key === itemKey)
+      ?? review.items.find((candidate) => candidate.key === review.focusItemKey)
+      ?? review.items[0];
+  }
+  const focus = review.items.find((candidate) => candidate.key === review.focusItemKey) ?? null;
+  if (focus && !reviewItemGone(review, focus)) return focus;
+  return review.items.find((candidate) => !reviewItemGone(review, candidate)) ?? focus ?? review.items[0];
+}
+
 /** Retry reads refused at admission. Keep interactive waits bounded and
  * stop retrying when the connection that started the read ends. */
 async function retryReviewRead(run, current, { now = Date.now, setTimer = setTimeout } = {}) {

@@ -507,10 +507,13 @@ opens the Black 4 Reviews website. Its source is `src/reviews/`, stamped into
 scope, so a fault there is one line in **Settings → Black 4** and never stops the
 MCP connection or the agent tools.
 
-Every `/r/...` Review link renders an inline decision card by default (1–2
-pending start expanded; 3+ or already-decided start collapsed). Append `card=0`
-to keep a Review link as a clickable chip without rendering an inline card; it
-still opens Reviews on click and wakes the posting agent when decided.
+Every pending `/r/...` Review link renders an inline decision card by default
+(1–2 pending start expanded; 3+ start collapsed). Once a review is approved,
+rejected, asked for changes, shelved, or superseded, its inline card disappears
+from chat while the inline link chip still opens Reviews on click. Append
+`card=0` to keep a pending Review link as a clickable chip without rendering an
+inline card; it still opens Reviews on click and wakes the posting agent when
+decided.
 
 - **Work first.** The question, the stake and facts as chips, then the change
   itself (fields as Now and After, text as a word diff, a list, before and

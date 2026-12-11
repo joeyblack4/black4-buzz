@@ -7334,6 +7334,29 @@ function reviewState(item, receipt) {
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
+/** Whether a review item has no pending decision left (already approved,
+ * rejected, asked for changes, shelved, or superseded by a newer version).
+ * Settled items do not draw inline cards on the chat surface. */
+function reviewItemGone(review, item) {
+  if (!review || !item) return false;
+  return Boolean(item.decision || review.shelved || item.status === "decided" || item.status === "newer_version");
+}
+
+/** The item an inline chat card targets for `locator`: exact `itemKey` when
+ * named; otherwise the focus item if still pending, else the first pending item,
+ * else the focus/first item (which is then recognized as gone). */
+function reviewInlineItem(review, itemKey) {
+  if (!review?.items?.length) return null;
+  if (itemKey) {
+    return review.items.find((candidate) => candidate.key === itemKey)
+      ?? review.items.find((candidate) => candidate.key === review.focusItemKey)
+      ?? review.items[0];
+  }
+  const focus = review.items.find((candidate) => candidate.key === review.focusItemKey) ?? null;
+  if (focus && !reviewItemGone(review, focus)) return focus;
+  return review.items.find((candidate) => !reviewItemGone(review, candidate)) ?? focus ?? review.items[0];
+}
+
 /** Retry reads refused at admission. Keep interactive waits bounded and
  * stop retrying when the connection that started the read ends. */
 async function retryReviewRead(run, current, { now = Date.now, setTimer = setTimeout } = {}) {
@@ -8482,9 +8505,10 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
-  /** Buzz-native decision card rendered inside a chat message: compact ~2-line
-   * strip when collapsed (3+ links in one message, or already decided on load),
-   * expanding inline into the full DecisionCard, with Full view → Reviews page. */
+  /** Buzz-native decision card rendered inside a chat message for pending
+   * decisions only: already-approved, rejected, changes-requested, shelved, or
+   * superseded items render nothing in chat (their inline link chip still opens
+   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed. */
   function InlineReviewCard({ url, open, openFullView, defaultCollapsed = false }) {
     useStore();
     const link = useConnection();
@@ -8507,20 +8531,24 @@ function reviewScreens(React, store, bridge) {
     }, [url, link.status, revision]);
     const businessId = opened?.businessId ?? locator?.businessId ?? reviewOrder(store.queue).find((entry) => entry.assetId === locator?.assetId)?.businessId;
     const review = locator?.assetId && businessId ? store.cachedReview(businessId, locator.assetId) : null;
-    const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    const item = review ? reviewInlineItem(review, locator?.itemKey) : null;
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     React.useEffect(() => setCompose(null), [id, item?.version]);
     const onFullView = openFullView ? () => openFullView(review, item) : open;
     if (failed && !review) {
+      if (failed.code === "elsewhere") return null;
       return h(MessageCard, { label: "Black 4 review" },
         h(MessageRow, {
           title: "A Black 4 review",
-          subtitle: failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it",
+          subtitle: "Couldn't read it",
           onOpen: onFullView,
           openLabel: "Full view",
         }));
     }
     if (!review || !item) {
+      // Avoid flashing a loading skeleton for already-approved links not in the pending queue.
+      const queued = reviewOrder(store.queue).some((entry) => entry.assetId === locator?.assetId && (!locator?.itemKey || entry.key === locator.itemKey));
+      if (!queued) return null;
       return h(MessageCard, { label: "Loading Black 4 decision" },
         h(MessageRow, {
           title: "Black 4 review",
@@ -8528,9 +8556,11 @@ function reviewScreens(React, store, bridge) {
           actions: onFullView ? [h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view")] : undefined,
         }));
     }
+    const receipt = store.receipt(id);
+    // Once decided or shelved (and not mid-save / Undo / error recovery), clear from chat.
+    if (receipt?.state === "saved" || (reviewItemGone(review, item) && !receipt)) return null;
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
-    const receipt = store.receipt(id);
     const decision = receipt?.decision ?? item.decision;
     const state = reviewState(item, receipt);
     const badgeText = !decision && review.shelved ? "Shelved" : state.text;
@@ -8538,10 +8568,7 @@ function reviewScreens(React, store, bridge) {
     const itemAssignee = reviewAssigneeOf(review, item);
     const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
     const isPositiveState = Boolean(decision?.verdict === "approved" && decision?.executionStatus !== "blocked");
-    // Already-decided cards loaded from history start collapsed; cards decided
-    // in-session (with a live receipt) stay expanded so the receipt stays visible.
-    const alreadyDecided = Boolean((item.decision || !item.decidable) && !receipt);
-    const expanded = manualExpanded !== null ? manualExpanded : (!defaultCollapsed && !alreadyDecided);
+    const expanded = manualExpanded !== null ? manualExpanded : !defaultCollapsed;
 
     if (!expanded) {
       const { maker } = reviewByline(review, item);
@@ -9288,10 +9315,11 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for `/r/...` review links (unless opted out with
-   * `card=0`): 1–2 pending cards start expanded, 3+ (and already-decided cards)
-   * start collapsed with inline Expand/Collapse and Full view → Reviews dock page. */
+  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
+   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
+   * Already-decided or shelved reviews are never attached as inline cards. */
   function ReviewMessageCard({ message, open }) {
+    useStore();
     const link = useConnection();
     const allUrls = reviewLinksIn(message?.content);
     const urls = reviewCardLinksIn(message?.content);
@@ -9302,8 +9330,21 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    const defaultCollapsed = urls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
-    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, {
+    const visibleUrls = urls.filter((url) => {
+      const locator = reviewLocator(url);
+      if (!locator?.assetId) return false;
+      const cached = store.peek(locator);
+      if (!cached) return true;
+      const item = reviewInlineItem(cached, locator.itemKey);
+      if (!item) return true;
+      const receipt = store.receipt(reviewItemId(cached.businessId, cached.assetId, item.key));
+      if (receipt?.state === "saved") return false;
+      if (receipt) return true;
+      return !reviewItemGone(cached, item);
+    });
+    if (!visibleUrls.length) return null;
+    const defaultCollapsed = visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
+    return h(ui.Stack, { gap: 2 }, ...visibleUrls.map((url) => h(InlineReviewCard, {
       key: url,
       url,
       defaultCollapsed,

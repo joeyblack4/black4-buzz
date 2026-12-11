@@ -339,7 +339,7 @@ test("the message card: 1-2 review links start expanded with inline Approve, Und
   assert.ok(a.button(card, "Reject"), "inline Reject button");
   assert.equal(a.expand(a.registered.accessory.component({ message: { content: "no links here" }, open: () => true })), null);
 
-  // Inline Approve + Undo + live post-approval status right inside chat (shown once, not duplicated in footer).
+  // Inline Approve + Undo: once saved, the approved card clears from chat while remaining pending cards stay.
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(card, "Approve").props.onClick();
   card = renderCard();
@@ -353,10 +353,12 @@ test("the message card: 1-2 review links start expanded with inline Approve, Und
   t.mock.timers.tick(8100); await settle(); await settle();
   const afterApprove = a.label(renderCard());
   assert.equal(decided(a).length, 1, "inline Approve sends once with token");
-  assert.equal(afterApprove.match(/Approved by Sam Rivera · waiting to run/g)?.length, 1, "live post-approval status shown once in header, not duplicated in footer");
+  assert.doesNotMatch(afterApprove, /Change the hero\?/, "approved review clears from the chat surface once saved");
+  assert.doesNotMatch(afterApprove, /Approved by Sam Rivera/, "approved badge does not linger inline in chat");
+  assert.match(afterApprove, /Change the price\?/, "sibling pending review stays visible in chat");
 });
 
-test("the message card: 3+ links and already-decided reviews start collapsed, expand/collapse inline, and Full view opens the Reviews dock page", async (t) => {
+test("the message card: 3+ pending links start collapsed, while already-decided or shelved reviews render nothing in chat", async (t) => {
   const navCalls = [];
   let navResult = { status: "opened" };
   const a = await app(t, {
@@ -436,25 +438,71 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   view = renderThree();
   assert.ok(a.button(view, "Approve"), "row click expands inline");
 
-  // A single already-decided review in chat history starts collapsed even when alone in a message.
+  // Already-approved (waiting to run or done), rejected, changes-requested, or shelved reviews never draw inline cards in chat.
   const b = await app(t, { stateful: true });
   Object.assign(b.reviews.review.items[0], {
     decidable: false,
     status: "decided",
-    decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "completed", feedback: null },
+    decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "pending", feedback: null },
   });
   const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: LINK }, open: () => true }));
   renderOneDecided();
   await settle();
   await settle();
-  let decidedView = renderOneDecided();
-  assert.equal(b.button(decidedView, "Collapse"), null, "already-decided card starts collapsed");
-  assert.ok(b.button(decidedView, "Expand"), "already-decided card can be expanded inline");
-  assert.match(b.label(decidedView), /Approved by Sam Rivera · done/, "decided status badge shown on collapsed strip");
-  b.button(decidedView, "Expand").props.onClick();
-  decidedView = renderOneDecided();
-  assert.ok(b.button(decidedView, "Collapse"), "already-decided card expands inline on click");
-  assert.equal(b.label(decidedView).match(/Approved by Sam Rivera · done/g)?.length, 1, "decided status shown once in expanded header, not duplicated in footer");
+  assert.equal(renderOneDecided(), null, "already-approved review renders no inline card in chat");
+  assert.equal(b.registered.link.matches(LINK), true, "the inline text link chip still opens Reviews on click");
+
+  // A message mixing 1 pending link + 2 already-decided links renders ONLY the 1 pending review, expanded (not collapsed).
+  const c = await app(t, { stateful: true });
+  const [cHero, cPrice] = c.reviews.review.items;
+  const cFooter = {
+    ...cHero,
+    key: "footer",
+    title: "Change footer",
+    card: { ...cHero.card, question: "Change the footer?" },
+    decidable: false,
+    status: "decided",
+    decision: { id: "dec_footer", verdict: "rejected", reviewer: "Sam Rivera", executionStatus: "not_applicable", feedback: "Keep current footer" },
+    reviewUrl: "https://app.black4.ai/r/rv_bakery?v=1&item=footer",
+  };
+  Object.assign(cHero, {
+    decidable: false,
+    status: "decided",
+    decision: { id: "dec_hero", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "pending", feedback: null },
+  });
+  c.reviews.review.items.push(cFooter);
+  const mixedMessage = {
+    content: `Status: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
+  };
+  const renderMixed = () => c.expand(c.registered.accessory.component({ message: mixedMessage, open: () => true }));
+  renderMixed();
+  await settle();
+  await settle();
+  const mixedView = renderMixed();
+  assert.match(c.label(mixedView), /Change the price\?/, "the one pending review still renders");
+  assert.doesNotMatch(c.label(mixedView), /Change the hero\?/, "approved review is omitted from chat");
+  assert.doesNotMatch(c.label(mixedView), /Change the footer\?/, "rejected review is omitted from chat");
+  assert.ok(c.button(mixedView, "Approve"), "single pending review starts expanded even when paired with 2 decided links");
+
+  // A review-level link (no item param) targets the remaining pending item, then disappears once that last item is approved.
+  const reviewLevel = { content: "Review: https://app.black4.ai/r/rv_bakery?v=1" };
+  const renderReviewLevel = () => c.expand(c.registered.accessory.component({ message: reviewLevel, open: () => true }));
+  const levelView = renderReviewLevel();
+  assert.match(c.label(levelView), /Change the price\?/, "review-level link skips already-decided hero and shows pending price");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  c.button(levelView, "Approve").props.onClick();
+  t.mock.timers.tick(8100); await settle(); await settle();
+  t.mock.timers.reset();
+  assert.equal(renderReviewLevel(), null, "review-level link renders nothing once every item is decided");
+
+  // A shelved review also renders nothing in chat.
+  const d = await app(t, { stateful: true });
+  d.reviews.review.shelved = { by: "Sam Rivera", note: "Later" };
+  const renderShelved = () => d.expand(d.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+  renderShelved();
+  await settle();
+  await settle();
+  assert.equal(renderShelved(), null, "shelved review renders no inline card in chat");
 });
 
 test("the queue the badge polls carries each review's capture into the queue rows, from _meta", async (t) => {

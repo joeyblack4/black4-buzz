@@ -609,13 +609,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
-  const Chip = ({ label, glyph, picture, title, tone }) =>
-    h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
-      // `picture`: a product's own mark (a data URL) in place of a glyph.
-      picture ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true },
-        h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
+  const Chip = ({ label, glyph, picture, pictures, title, tone }) => {
+    const marks = Array.isArray(pictures) && pictures.length ? pictures.filter(Boolean).slice(0, 3) : picture ? [picture] : [];
+    return h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
+      // `picture` / `pictures`: product marks (data URLs) on a crisp light tile so SVGs read clearly in light & dark mode.
+      marks.length ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", gap: "2px" } },
+        ...marks.map((src, idx) => h("span", { key: idx, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "16px", height: "16px", borderRadius: "4px", background: "#fff", padding: "1px", boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
+          h("img", { src, alt: "", width: 14, height: 14, style: { display: "block", width: "100%", height: "100%", objectFit: "contain" } }))))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  };
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
   const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
@@ -851,7 +854,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "0 0 auto" } }, meta) : null),
                 subtitle ? h("span", { className: "text-body-sm text-subtle", style: { maxInlineSize: "64ch", overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, subtitle) : null,
                 chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
-                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, tone: chip.tone }))) : null,
+                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
@@ -1620,10 +1623,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
-  const LogoTile = ({ src, size = 20 }) => h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center",
-    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.3), background: "#fff",
-    boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
-  h("img", { src, alt: "", width: Math.round(size * 0.7), height: Math.round(size * 0.7), style: { display: "block" } }));
+  const LogoTile = ({ src, size = 20, title, accent = false }) => h("span", { "aria-hidden": true, title, style: { display: "inline-flex", alignItems: "center",
+    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.28), background: "#fff",
+    boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
+  h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
 
   /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
    * or its image when `src` is given. */

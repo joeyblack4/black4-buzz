@@ -472,6 +472,33 @@ test("what approving writes to is named from the pinned request only, as Platfor
   assert.deepEqual(reviewDestination({ workType: "paid_media", change: { connector: "shopify", erased: true } }), { name: "Request erased · never runs", state: "erased" });
   assert.deepEqual(reviewDestination({ workType: "document_feedback" }), { name: "Writes nothing", state: "report" });
   assert.equal(reviewDestination({ workType: "paid_media", action: "Raise the Google Ads budget" }), null, "never from the action sentence");
+
+  // Black 4 system objects carry the Black 4 logo and object label.
+  const b4Job = reviewDestination(change("black4", "/standing-work/sw_123", "Black 4 jobs"));
+  assert.deepEqual({ name: b4Job.name, system: b4Job.system, systemObject: b4Job.systemObject, state: b4Job.state }, {
+    name: "Updates Black 4 · Jobs", system: "Black 4 · Jobs", systemObject: true, state: "known",
+  });
+  assert.match(b4Job.logo, /^data:image\/svg\+xml;base64,/);
+  assert.equal(reviewDestination(change("black4", "/meaning/views/revenue", "Meaning")).name, "Updates Black 4 · Meaning");
+  assert.equal(reviewDestination(change("black4", "/skills/seo-operations", "Black 4 skill library")).name, "Updates Black 4 · Skills");
+  assert.equal(reviewDestination(change("black4", "/skills/seo-operations/notes/biz", "Skill notes")).name, "Updates Black 4 · Skill notes");
+
+  // Server-resolved targets (used in queue rows, collapsed cards, and end-result items like WordPress).
+  const wp = reviewDestination({ workType: "seo_content", targets: [{ key: "wordpress", name: "WordPress", detail: "example.com" }] });
+  assert.equal(wp.name, "Updates WordPress");
+  assert.match(wp.logo, /^data:image\/svg\+xml;base64,/);
+
+  // Multi-tool targets preserve every logo.
+  const multi = reviewDestination({ workType: "crm", targets: [{ key: "hubspot", name: "HubSpot" }, { key: "google-tag-manager", name: "Google Tag Manager" }] });
+  assert.equal(multi.name, "Updates HubSpot + Google Tag Manager");
+  assert.equal(multi.logos.length, 2);
+
+  // Unpinned Black 4 system object proposals show Black 4 instead of Writes nothing; pure reports stay Writes nothing.
+  const unpinnedJob = reviewDestination({ workType: "document_feedback", card: { area: "Agent jobs", question: "Update this job's header?" } });
+  assert.equal(unpinnedJob.name, "Updates Black 4 · Jobs");
+  assert.equal(unpinnedJob.systemObject, true);
+  assert.match(unpinnedJob.logo, /^data:image\/svg\+xml;base64,/);
+  assert.deepEqual(reviewDestination({ workType: "document_feedback", brief: { reviewType: "report" }, card: { area: "Agent jobs" } }), { name: "Writes nothing", state: "report" });
 });
 
 test("bulk reject: one reason, sent with each picked item as its own decision; no reason, nothing proposed", async () => {

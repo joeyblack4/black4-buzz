@@ -8880,20 +8880,33 @@ const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
   && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
-/** A link can open Reviews without presenting an inline card. */
+const REVIEW_URL_PATTERN = /https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g;
+/** Every `/r/...` review link in a message's text, in order, once each (including `card=0` references). */
+function reviewLinksIn(text) {
+  const out = [];
+  for (const match of String(text ?? "").matchAll(REVIEW_URL_PATTERN)) {
+    const url = reviewUrl(match[0].replace(/[.,;:!?]+$/, ""));
+    if (url && !out.includes(url)) out.push(url);
+  }
+  return out;
+}
+
+/** Every `/r/...` review link renders an inline card unless it explicitly opts out with `card=0`. */
 function reviewCardLink(target) {
   const safe = reviewUrl(target);
   if (!safe) return null;
   const url = new URL(safe);
-  return url.pathname.startsWith("/r/") && url.searchParams.get("card") === "1" ? safe : null;
+  return url.pathname.startsWith("/r/") && url.searchParams.get("card") !== "0" ? safe : null;
 }
 
-/** Review links explicitly presented as cards, in message order, once each. */
+/** Review links that render inline cards, in message order, once each (all `/r/...` links except `card=0`, up to 12). */
 function reviewCardLinksIn(text) {
   const out = [];
-  for (const match of String(text ?? "").matchAll(/https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g)) {
-    const url = reviewCardLink(match[0].replace(/[.,;:!?]+$/, ""));
-    if (url && !out.includes(url) && out.length < 12) out.push(url);
+  for (const url of reviewLinksIn(text)) {
+    if (reviewCardLink(url)) {
+      out.push(url);
+      if (out.length >= 12) break;
+    }
   }
   return out;
 }
@@ -9273,15 +9286,16 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for links presented as cards: 1–2 pending
-   * cards start expanded, 3+ (and already-decided cards) start collapsed with
-   * inline Expand/Collapse and Full view → Reviews dock page. */
+  /** Buzz-native decision cards for `/r/...` review links (unless opted out with
+   * `card=0`): 1–2 pending cards start expanded, 3+ (and already-decided cards)
+   * start collapsed with inline Expand/Collapse and Full view → Reviews dock page. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
+    const allUrls = reviewLinksIn(message?.content);
     const urls = reviewCardLinksIn(message?.content);
-    // Where each review was posted, so deciding it wakes the agent that posted it.
+    // Where each review was posted (including `card=0` references), so deciding it wakes the agent that posted it.
     React.useEffect(() => {
-      for (const url of urls) waker.note(reviewLocator(url)?.assetId, message);
+      for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;

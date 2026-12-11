@@ -63,7 +63,7 @@ async function app(t, options = {}) {
   };
   apply({
     react: React,
-    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {} },
+    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {}, ...(options.agents ?? {}) },
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
     conversation: {
       registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
@@ -243,29 +243,63 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
-test("Review references stay clickable without rendering a decision card", async (t) => {
-  const a = await app(t);
-  const render = (content) => a.expand(a.registered.accessory.component({ message: { content } }));
+test("Review links render inline decision cards by default, respect card=0 opt-out, and always register wake threads", async (t) => {
+  const OWNER = "a".repeat(64);
+  const AGENT = "b".repeat(64);
+  const wakes = [];
+  const a = await app(t, {
+    stateful: true,
+    agents: {
+      snapshot: () => ({ running: [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" }] }),
+      wake: (key, wake) => wakes.push({ key, ...wake }),
+    },
+    relay: { snapshot: () => ({ status: "ready", viewer: OWNER, origin: "https://crumb.communities.example" }), subscribe: () => () => {} },
+  });
+  const render = (message) => a.expand(a.registered.accessory.component({ message: typeof message === "string" ? { content: message } : message }));
   assert.ok(a.registered.link.matches(LINK));
-  assert.equal(render(`For planning: [previous Review](${LINK}).`), null);
-  assert.equal(render(`Reference: ${LINK}&card=0.`), null);
+  assert.ok(render(`Ready for a decision: ${LINK}.`), "plain /r/... review links render inline cards by default");
+  assert.ok(render(`Ready for a decision: [Open Review](${PRESENTED_LINK}).`), "card=1 remains supported");
+  assert.equal(render(`Reference: ${LINK}&card=0.`), null, "card=0 explicitly opts out of rendering an inline card");
+  assert.equal(render("Reference: https://app.black4.ai/r/rv_bakery?card=0."), null, "?card=0 opts out when it is the only query parameter");
+  assert.equal(render("Queue home: https://app.black4.ai/reviews"), null, "queue home links do not draw an inline card");
   assert.equal(render("https://example.test/r/rv_bakery?card=1"), null);
-  assert.ok(render(`Ready for a decision: [Open Review](${PRESENTED_LINK}).`));
   const quiet = a.registered["review-reference"];
   assert.equal(quiet.matches(LINK), true);
   assert.equal(quiet.matches(PRESENTED_LINK), true, "the message accessory supplies the only card");
+  assert.equal(quiet.matches(`${LINK}&card=0`), true);
   assert.equal(quiet.matches("https://app.black4.ai/settings"), false);
   assert.equal(quiet.status(), "checking", "the host excludes quiet links from the preview fold count");
   assert.equal(quiet.component(), null);
 
   const older = await app(t, { legacyConversation: true });
   const preview = older.registered["review-preview"];
-  assert.equal(preview.matches(LINK), false);
+  assert.equal(preview.matches(LINK), true, "older Buzz previews plain /r/... review links by default");
   assert.equal(preview.matches(PRESENTED_LINK), true);
-  assert.ok(preview.order < older.registered["review-reference"].order, "the explicit card wins over the quiet preview on older Buzz");
+  assert.equal(preview.matches(`${LINK}&card=0`), false, "older Buzz respects card=0 opt-out");
+  assert.equal(preview.matches("https://app.black4.ai/reviews"), false);
+  assert.ok(preview.order < older.registered["review-reference"].order, "the decision card wins over the quiet preview on older Buzz");
+
+  // Even a card=0 reference registers the thread so deciding the review wakes the posting agent.
+  const quietMessage = { id: "e".repeat(64), channelId: "chan-ads", authorId: AGENT, threadRootId: "d".repeat(64), content: `Quiet ref: ${LINK}&card=0` };
+  assert.equal(render(quietMessage), null);
+  const panel = () => a.panel(LINK);
+  panel();
+  await settle();
+  await settle();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(panel(), "Approve").props.onClick();
+  t.mock.timers.tick(8100);
+  await settle();
+  await settle();
+  t.mock.timers.tick(1600);
+  await settle();
+  assert.equal(wakes.length, 1, "deciding a review wakes the posting agent even if its chat link used card=0");
+  assert.equal(wakes[0].key, AGENT);
+  assert.equal(wakes[0].channel, "chan-ads");
+  assert.equal(wakes[0].root, "d".repeat(64));
 });
 
-test("the message card: 1-2 presented review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
+test("the message card: 1-2 review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {
     reviews: {
@@ -277,7 +311,7 @@ test("the message card: 1-2 presented review links start expanded with inline Ap
   const [hero] = a.reviews.review.items;
   Object.assign(hero, { change: { method: "PUT", endpoint: "/admin/api/2025-01/pages/7.json", connector: "shopify", connection: "crumb-shop", lines: [], more: 0 } });
   const opened = [];
-  const message = { content: `Two for you: ${PRESENTED_LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price&card=1, with ${LINK} for reference.` };
+  const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, with ${LINK}&card=0 for reference.` };
   const renderCard = () => a.expand(a.registered.accessory.component({ message, open: (url) => { opened.push(url); return true; } }));
   renderCard();
   await settle();
@@ -299,7 +333,7 @@ test("the message card: 1-2 presented review links start expanded with inline Ap
   assert.ok(a.button(card, "Collapse"), "expanded card offers inline Collapse");
   assert.ok(a.button(card, "Full view"), "Full view button opens full review");
   a.button(card, "Full view").props.onClick();
-  assert.deepEqual(opened, [PRESENTED_LINK], "Full view falls back to side panel when navigation is absent");
+  assert.deepEqual(opened, [LINK], "Full view falls back to side panel when navigation is absent");
   assert.ok(a.button(card, "Approve"), "inline Approve button");
   assert.ok(a.button(card, "Ask for changes"), "inline Ask for changes button");
   assert.ok(a.button(card, "Reject"), "inline Reject button");
@@ -343,7 +377,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   a.reviews.review.items.push(footer);
   const openedFallback = [];
   const threeLinks = {
-    content: `Three reviews: ${PRESENTED_LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price&card=1 https://app.black4.ai/r/rv_bakery?v=1&item=footer&card=1`,
+    content: `Three reviews: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
   };
   const renderThree = () => a.expand(a.registered.accessory.component({ message: threeLinks, open: (url) => { openedFallback.push(url); return true; } }));
   renderThree();
@@ -379,7 +413,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   navResult = { status: "failed", reason: "unavailable" };
   a.button(view, "Full view").props.onClick();
   await settle();
-  assert.deepEqual(openedFallback, [PRESENTED_LINK], "falls back to side panel if navigation.open declines");
+  assert.deepEqual(openedFallback, [LINK], "falls back to side panel if navigation.open declines");
   navResult = { status: "opened" };
 
   // Clicking Expand expands only that card inline into the full DecisionCard.
@@ -409,7 +443,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
     status: "decided",
     decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "completed", feedback: null },
   });
-  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: PRESENTED_LINK }, open: () => true }));
+  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: LINK }, open: () => true }));
   renderOneDecided();
   await settle();
   await settle();

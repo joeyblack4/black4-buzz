@@ -420,10 +420,11 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for `/r/...` review links (unless opted out with
-   * `card=0`): 1–2 pending cards start expanded, 3+ (and already-decided cards)
-   * start collapsed with inline Expand/Collapse and Full view → Reviews dock page. */
+  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
+   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
+   * Already-decided or shelved reviews are never attached as inline cards. */
   function ReviewMessageCard({ message, open }) {
+    useStore();
     const link = useConnection();
     const allUrls = reviewLinksIn(message?.content);
     const urls = reviewCardLinksIn(message?.content);
@@ -434,8 +435,21 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    const defaultCollapsed = urls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
-    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, {
+    const visibleUrls = urls.filter((url) => {
+      const locator = reviewLocator(url);
+      if (!locator?.assetId) return false;
+      const cached = store.peek(locator);
+      if (!cached) return true;
+      const item = reviewInlineItem(cached, locator.itemKey);
+      if (!item) return true;
+      const receipt = store.receipt(reviewItemId(cached.businessId, cached.assetId, item.key));
+      if (receipt?.state === "saved") return false;
+      if (receipt) return true;
+      return !reviewItemGone(cached, item);
+    });
+    if (!visibleUrls.length) return null;
+    const defaultCollapsed = visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
+    return h(ui.Stack, { gap: 2 }, ...visibleUrls.map((url) => h(InlineReviewCard, {
       key: url,
       url,
       defaultCollapsed,

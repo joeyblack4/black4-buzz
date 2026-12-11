@@ -2367,7 +2367,7 @@ class CompactAt(DeviceBase):
         self.assertEqual(self.req(op="settings.set", pubkey=agent.name, sessionPolicy="room")["error"], "sessionPolicy is one of channel, thread, or null for buzz-acp's default")
         done = self.req(op="settings.set", pubkey=agent.name, agents=3, sessionPolicy="thread", multipleEventHandling="queue",
                         maxTurnsPerSession=40, maxTurnDuration=900, contextMessageLimit=0)
-        self.assertEqual(done["controls"], {"agents": 3, "sessionPolicy": "thread", "multipleEventHandling": "queue",
+        self.assertEqual(done["controls"], {"memory": None, "agents": 3, "sessionPolicy": "thread", "multipleEventHandling": "queue",
                                             "maxTurnsPerSession": 40, "maxTurnDuration": 900, "contextMessageLimit": 0})
         env = json.loads((agent / "work" / "env.json").read_text())
         self.assertEqual([env[k] for k in ("BUZZ_ACP_AGENTS", "BUZZ_ACP_SESSION_POLICY", "BUZZ_ACP_MULTIPLE_EVENT_HANDLING", "BUZZ_ACP_MAX_TURNS_PER_SESSION", "BUZZ_ACP_MAX_TURN_DURATION", "BUZZ_ACP_CONTEXT_MESSAGE_LIMIT")],
@@ -2384,8 +2384,48 @@ class CompactAt(DeviceBase):
         self.req(op="settings.set", pubkey=agent.name, agents=1)
         self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["BUZZ_ACP_AGENTS"], "2", "never below two while it has a heartbeat")
         schema = self.req(op="models")["controls"]
+        self.assertEqual(schema["memory"], {"type": "boolean", "default": True})
         self.assertEqual(schema["multipleEventHandling"], {"values": ["steer", "queue", "interrupt", "owner-interrupt"], "default": "steer"})
         self.assertEqual(schema["maxTurnDuration"], {"min": 60, "max": 86400, "default": 7200})
+
+    def test_memory_toggle_controls_buzz_acp_and_claude_auto_memory(self):
+        agent = self.make_agent("claude", activate=False)
+        self.assertEqual(self.req(op="settings.set", pubkey=agent.name, memory="off")["error"],
+                         "memory is true, false, or null for buzz-acp's default")
+        self.assertEqual(self.req(op="settings.set", pubkey=agent.name, memory=0)["error"],
+                         "memory is true, false, or null for buzz-acp's default")
+        done = self.req(op="settings.set", pubkey=agent.name, memory=False)
+        self.assertTrue(done["ok"], done)
+        self.assertIs(done["controls"]["memory"], False)
+        activated = self.req(op="activate", pubkey=agent.name, auth=["auth", "a" * 64, "", "b" * 128],
+                             community="wss://relay.example.com")
+        self.assertTrue(activated["ok"], activated)
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertEqual(env["BUZZ_ACP_NO_MEMORY"], "true")
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
+        self.assertNotIn("BUZZ_ACP_MEMORY", env)
+        self.assertIs(self.req(op="status", pubkey=agent.name)["controls"]["memory"], False)
+
+        # Back to default (None) or explicit True: both re-enable memories and clear both opt-outs.
+        re_enabled = self.req(op="settings.set", pubkey=agent.name, memory=None)
+        self.assertTrue(re_enabled["ok"], re_enabled)
+        self.assertIsNone(re_enabled["controls"]["memory"])
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertNotIn("BUZZ_ACP_NO_MEMORY", env)
+        self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
+
+        explicit_on = self.req(op="settings.set", pubkey=agent.name, memory=True)
+        self.assertTrue(explicit_on["ok"], explicit_on)
+        self.assertIs(explicit_on["controls"]["memory"], True)
+        env = json.loads((agent / "work" / "env.json").read_text())
+        self.assertNotIn("BUZZ_ACP_NO_MEMORY", env)
+        self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
+
+        # Non-Claude harnesses still get BUZZ_ACP_NO_MEMORY=true without the Claude-specific env var.
+        codex_env = self.a.control_env({"harness": "codex", "memory": False})
+        self.assertEqual(codex_env, {"BUZZ_ACP_NO_MEMORY": "true"})
+        self.assertEqual(self.a.control_env({"harness": "codex", "memory": True}), {})
+        self.assertEqual(self.a.control_env({"harness": "codex", "memory": None}), {})
 
     def test_an_antigravity_agent_starts_a_fresh_session_every_few_turns_unless_it_chose(self):
         self.assertEqual(self.a.control_env({"harness": "antigravity"})["BUZZ_ACP_MAX_TURNS_PER_SESSION"], str(self.a.AGY_TURNS_PER_SESSION))

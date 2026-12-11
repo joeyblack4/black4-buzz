@@ -15656,6 +15656,7 @@ export { WELCOME_PAGE, WELCOME_STORAGE_KEY, WELCOME_SUBSCRIPTION_WHY, welcomePla
  * machine's bounds; "" is buzz-acp's default (sent as null). */
 const durationLabel = (seconds) => seconds % 3600 === 0 ? (seconds === 3600 ? "1 hour" : `${seconds / 3600} hours`) : `${Math.round(seconds / 60)} minutes`;
 export const CONVERSATION_ROWS = [
+  { id: "memory", kind: "switch", title: "Memories", description: "Loads its saved memories at the start of each session." },
   { id: "agents", title: "Parallel work", description: "Conversations it works on at once.", presets: [1, 2, 3, 4, 5, 6, 7, 8], label: (n) => String(n) },
   { id: "sessionPolicy", title: "Session per", labels: { channel: "Channel", thread: "Thread" } },
   { id: "multipleEventHandling", title: "New message while working", labels: { steer: "Weave it in", queue: "Wait", interrupt: "Replace the task", "owner-interrupt": "Replace only for me" } },
@@ -15671,6 +15672,10 @@ export const CONVERSATION_ROWS = [
  * picked. A value outside the presets stays offered, so it is never hidden. */
 export function controlOptions(row, schema, value, { heartbeat = false } = {}) {
   if (!schema || typeof schema !== "object") return null;
+  if (schema.type === "boolean" || row.kind === "switch") {
+    const standard = schema.default !== false;
+    return { kind: "switch", checked: typeof value === "boolean" ? value : standard, default: standard };
+  }
   const numeric = !Array.isArray(schema.values);
   const label = (entry) => (row.labels ? row.labels[entry] ?? String(entry) : row.label(entry));
   const within = (n) => (schema.min === undefined || n >= schema.min) && (schema.max === undefined || n <= schema.max);
@@ -15687,7 +15692,13 @@ export function controlOptions(row, schema, value, { heartbeat = false } = {}) {
 }
 
 /** What `settings.set` takes for a conversation row's pick: null for buzz-acp's default. */
-export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArray(schema?.values) ? id : Number(id));
+export const controlValue = (row, schema, id) => {
+  if (schema?.type === "boolean" || row?.kind === "switch") {
+    const standard = schema?.default !== false;
+    return id === standard ? null : !!id;
+  }
+  return id === "" ? null : Array.isArray(schema?.values) ? id : Number(id);
+};
 
 /** Registers the "Black 4 hardware" agent type on `ctx`. `report(error)` hears
  * any failure of its components, so the plugin's Settings card can say so;
@@ -15854,6 +15865,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     h(React.Fragment, null, ...CONVERSATION_ROWS.map((row) => {
       const choice = controlOptions(row, schema[row.id], controls?.[row.id], { heartbeat });
       if (!choice) return null;
+      if (choice.kind === "switch") {
+        return h(SwitchRow, { key: row.id, label: row.title, description: row.description, checked: choice.checked, disabled,
+          onCheckedChange: (checked) => onChange(row.id, controlValue(row, schema[row.id], checked)) });
+      }
       const description = row.id === "agents" && heartbeat ? "At least 2 while its heartbeat is on." : row.description;
       return h(Row, { key: row.id, title: row.title, description,
         trailing: h(Pill, { label: row.title, shape, value: choice.value, options: choice.options, disabled,

@@ -10,8 +10,9 @@ Requests: {"op": ...} with op one of
   provision, activate, profile, instructions.get, instructions.set,
   settings.set (model, effort, pays, compactAt, respondTo and businessId
                (see "whom an agent answers"), buzz-acp's own levers:
-               agents, sessionPolicy, multipleEventHandling, maxTurnsPerSession,
-               maxTurnDuration, contextMessageLimit, and alerts (see "alerts")),
+               memory, agents, sessionPolicy, multipleEventHandling,
+               maxTurnsPerSession, maxTurnDuration, contextMessageLimit, and
+               alerts (see "alerts")),
                remove, start, status, list   (one agent)
   identity                                (each agent's key and the owner it attests)
   machine.status                          (what this machine can run, and each
@@ -2817,7 +2818,8 @@ def unheard_view(d):
     return {"count": len(events), "lastAt": int(last.get("at") or 0), "lastServed": bool(last.get("served")), "waiting": waiting}
 
 
-CONTROLS = {  # setting -> (buzz-acp's environment variable, int bounds or the allowed values, buzz-acp's default)
+CONTROLS = {  # setting -> (buzz-acp's environment variable, int bounds, allowed values, or bool, buzz-acp's default)
+    "memory": ("BUZZ_ACP_NO_MEMORY", bool, True),
     "agents": ("BUZZ_ACP_AGENTS", (1, 8), 1),
     "sessionPolicy": ("BUZZ_ACP_SESSION_POLICY", ("channel", "thread"), "channel"),
     "multipleEventHandling": ("BUZZ_ACP_MULTIPLE_EVENT_HANDLING", ("steer", "queue", "interrupt", "owner-interrupt"), "steer"),
@@ -2829,9 +2831,13 @@ CONTROLS = {  # setting -> (buzz-acp's environment variable, int bounds or the a
 
 def checked_control(name, value):
     """A control from a request: None or "" for buzz-acp's default, else a
-    value within its bounds or among its values."""
+    value within its bounds, among its values, or a bool."""
     if value in (None, ""): return None
     _, allowed, _ = CONTROLS[name]
+    if allowed is bool:
+        if not isinstance(value, bool):
+            fail(f"{name} is true, false, or null for buzz-acp's default")
+        return value
     if isinstance(allowed[0], int):
         if isinstance(value, bool) or not isinstance(value, int) or not allowed[0] <= value <= allowed[1]:
             fail(f"{name} is a whole number from {allowed[0]} to {allowed[1]}, or null for buzz-acp's default")
@@ -2842,16 +2848,23 @@ def checked_control(name, value):
 
 def controls_of(s):
     """{setting: value or None} as saved for this agent."""
-    return {name: (s.get(name) if s.get(name) not in (None, "") else None) for name in CONTROLS}
+    return {name: (s.get(name) if s.get(name) is not None and s.get(name) != "" else None) for name in CONTROLS}
 
 
 def control_env(s):
     """The environment the saved controls set; a heartbeat agent runs at
     least two parallel processes."""
     env = {}
-    for name, (var, _, _) in CONTROLS.items():
+    for name, (var, allowed, _) in CONTROLS.items():
         value = s.get(name)
-        if value not in (None, ""): env[var] = str(value)
+        if value is None or value == "": continue
+        if allowed is bool:
+            if value is False:
+                env[var] = "true"
+                if name == "memory" and (s.get("harness") or "claude") == "claude":
+                    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        else:
+            env[var] = str(value)
     if s.get("harness") == "antigravity" and s.get("maxTurnsPerSession") in (None, ""):
         env["BUZZ_ACP_MAX_TURNS_PER_SESSION"] = str(AGY_TURNS_PER_SESSION)  # see AGY_TURNS_PER_SESSION
     if heartbeat_minutes(s): env["BUZZ_ACP_AGENTS"] = str(max(2, int(env.get("BUZZ_ACP_AGENTS") or 1)))
@@ -2859,8 +2872,15 @@ def control_env(s):
 
 
 def controls_schema():
-    return {name: {**({"min": allowed[0], "max": allowed[1]} if isinstance(allowed[0], int) else {"values": list(allowed)}), "default": default}
-            for name, (_, allowed, default) in CONTROLS.items()}
+    schema = {}
+    for name, (_, allowed, default) in CONTROLS.items():
+        if allowed is bool:
+            schema[name] = {"type": "boolean", "default": default}
+        elif isinstance(allowed[0], int):
+            schema[name] = {"min": allowed[0], "max": allowed[1], "default": default}
+        else:
+            schema[name] = {"values": list(allowed), "default": default}
+    return schema
 
 
 # ---------------------------------------------------------------- alerts

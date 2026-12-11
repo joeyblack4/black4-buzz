@@ -37,6 +37,8 @@ export const AGENT_DIRECT_TOOLS = Object.freeze([
   "resolve_channel_business",
   "list_skills",
   "get_skill",
+  "list_roadmap_items",
+  "save_roadmap_item",
 ]);
 const HOST_TIMEOUT_MAX_MS = 180 * 1000; // ctx.host.request's own 3-minute ceiling
 const CALL_TIMEOUT_MS = HOST_TIMEOUT_MAX_MS;
@@ -86,7 +88,11 @@ export function mintsPass(name, args, depth = 0) {
  * decisions and voids. Platform Control marks them app-only (MCP Apps
  * `_meta.ui.visibility: ["app"]`); these names are refused even if a server
  * ever forgot the mark. People decide; agents never do. */
-export const APP_ONLY_TOOLS = Object.freeze(["decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review"]);
+export const APP_ONLY_TOOLS = Object.freeze([
+  "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review",
+  "list_staff_fleet_devices", "report_staff_fleet_device",
+  "save_staff_subscription_account",
+]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
  * visibility without "model"), or is one of APP_ONLY_TOOLS. */
@@ -136,11 +142,17 @@ export function agentText(result) {
 // never in UI state, logs, error text or anything an agent receives.
 
 /** WorkOS AuthKit, device authorization (RFC 8628). Platform Control owns the
- * client ("Black 4 for Buzz": public, no secret). `params` go with every
- * request: the access token is for the Black 4 MCP resource. */
+ * client ("Black 4 for Buzz": public, no secret), a first-party app, so
+ * AuthKit shows no consent screen and no "unverified application" warning.
+ * `legacyClientIds`: the plugin's first client (registered anonymously),
+ * which sign-ins kept from before the switch were issued to; a refresh the
+ * current client cannot make is asked of it, so nobody is signed out.
+ * `params` go with every request: the access token is for the Black 4 MCP
+ * resource. */
 export const AUTHKIT = Object.freeze({
   origin: "https://overjoyed-tea-41.authkit.app",
-  clientId: "client_01M7G889K5GQTA4Q38Q6PPJQSN",
+  clientId: "client_01M9F3B3H79Y3R7X52M48EBWPT",
+  legacyClientIds: Object.freeze(["client_01M7G889K5GQTA4Q38Q6PPJQSN"]),
   scope: "openid profile email offline_access",
   params: Object.freeze({ resource: "https://api.black4.ai/mcp" }),
 });
@@ -376,14 +388,29 @@ export function createSession({ request, store = signInStore, now = () => Date.n
     return null;
   };
 
-  const exchange = async (token) => {
-    const { status, body } = await post("/oauth2/token", { grant_type: "refresh_token", client_id: authkit.clientId, refresh_token: token, ...authkit.params });
+  const exchangeWith = async (clientId, token) => {
+    const { status, body } = await post("/oauth2/token", { grant_type: "refresh_token", client_id: clientId, refresh_token: token, ...authkit.params });
     if (status === 200 && body.access_token) return { ok: true, body };
     // Only invalid_grant means this refresh token is dead (expired, revoked,
     // or superseded by a rotation: RFC 6749 §5.2, WorkOS Connect). Anything
     // else (invalid_client, invalid_request, a 5xx) is a failure that keeps
     // the kept sign-in, so a server misconfiguration never deletes it.
     return { ok: false, grant: body.error === "invalid_grant", message: reason(body, `HTTP ${status}`) };
+  };
+  /** A refresh token belongs to the client it was issued to. The current
+   * client is asked first; a refusal is asked again of each legacy client (a
+   * sign-in kept from before the switch). It is dead only when every client
+   * refused the grant itself; otherwise the current client's answer stands. */
+  const exchange = async (token) => {
+    const first = await exchangeWith(authkit.clientId, token);
+    if (first.ok) return first;
+    let dead = first.grant;
+    for (const legacy of authkit.legacyClientIds ?? []) {
+      const result = await exchangeWith(legacy, token);
+      if (result.ok) return result;
+      dead &&= result.grant;
+    }
+    return { ...first, grant: dead };
   };
 
   /** Swaps the refresh token for a new access token. One at a time in this
@@ -650,102 +677,6 @@ export function reviewUrl(target) {
   } catch { return null; }
 }
 
-const BLACK4_COMMUNITY_HOST = "black4.communities.buzz.xyz";
-const FEEDBACK_DRAFT_PATTERN = /^Black 4 feedback draft\r?\n([^\r\n]+)\r?\n([\s\S]+)$/;
-const cleanFeedbackTitle = (value) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
-const cleanFeedbackDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 1600);
-/** Only a deliberately formatted agent draft pre-fills the Send to Black 4 form. */
-export function parseFeedbackDraft(content) {
-  const match = String(content ?? "").slice(0, 4096).trim().match(FEEDBACK_DRAFT_PATTERN);
-  if (!match) return undefined;
-  const title = cleanFeedbackTitle(match[1]);
-  let rest = match[2].replace(/^\r?\n/, "");
-  let kind;
-  let impact;
-  for (let i = 0; i < 2; i++) {
-    const kindMatch = rest.match(/^(?:Category|Kind|Type)\s*:\s*(bug|feature|connector)\r?\n+/i);
-    if (kindMatch) { kind = kindMatch[1].toLowerCase(); rest = rest.slice(kindMatch[0].length); continue; }
-    const impactMatch = rest.match(/^(?:Impact|Severity|Priority)\s*:\s*(blocking|annoying|idea)\r?\n+/i);
-    if (impactMatch) { impact = impactMatch[1].toLowerCase(); rest = rest.slice(impactMatch[0].length); continue; }
-    break;
-  }
-  const details = cleanFeedbackDetails(rest);
-  if (!title && !details) return undefined;
-  return { title, details, ...(kind ? { kind } : {}), ...(impact ? { impact } : {}) };
-}
-
-// ---- “Send to Black 4” typed under a draft -----------------------------------
-// The person's own whole-message reply is the same consent as choosing Send to
-// Black 4 on the draft: their Buzz sends the newest draft above it, as written,
-// with their own sign-in. Text that only discusses sending never matches.
-const FEEDBACK_HEX = /^[0-9a-f]{64}$/;
-const FEEDBACK_KINDS = [9, 40002];
-export const FEEDBACK_COMMAND_WINDOW_S = 900;
-const feedbackChannel = (event) => {
-  const tags = (event?.tags ?? []).filter(([name]) => name === "h");
-  return tags.length === 1 && typeof tags[0][1] === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(tags[0][1]) ? tags[0][1] : undefined;
-};
-const feedbackThread = (event) => {
-  const refs = (event?.tags ?? []).filter(([name, id]) => name === "e" && FEEDBACK_HEX.test(id));
-  const root = refs.find((ref) => ref[3] === "root")?.[1];
-  const parent = refs.find((ref) => ref[3] === "reply")?.[1];
-  if (root || parent) return { root: root || parent, parent: parent || root };
-  const unmarked = refs.filter((ref) => !ref[3]);
-  return { root: unmarked[0]?.[1], parent: unmarked.at(-1)?.[1] };
-};
-const feedbackMs = (event) => {
-  const ms = Number((event.tags ?? []).find(([name]) => name === "ms")?.[1]);
-  return Number.isSafeInteger(ms) && Math.floor(ms / 1000) === event.created_at ? ms : event.created_at * 1000;
-};
-export function feedbackEventText(event) {
-  if (event?.kind === 9) return String(event.content ?? "");
-  try {
-    const content = JSON.parse(event?.content)?.content;
-    return typeof content === "string" ? content : "";
-  } catch { return ""; }
-}
-
-export function feedbackCommandOf(event) {
-  if (event?.kind !== 9 || !FEEDBACK_HEX.test(event.id ?? "") || !feedbackChannel(event)
-    || typeof event.content !== "string" || event.content.length > 400) return null;
-  const command = event.content.trim().match(
-    /^(@[^\r\n]{1,160}?(?:[,:]\s*|\s+))?(?:(?:ok(?:ay)?|yes|yep|sure|great|perfect|looks good)[,.!]?\s+)?(?:please\s+)?(?:go\s+ahead\s+(?:and\s+)?)?send\s+(?:(?:it|that|this|the\s+draft|the\s+feedback|my\s+feedback)\s+)?to\s+black\s?4(?:\s+please)?[.!]*$/i,
-  );
-  if (!command) return null;
-  if (command[1] && !event.tags.some(([type, id]) => type === "p" && FEEDBACK_HEX.test(id))) return null;
-  return {};
-}
-
-/** The draft the command answers: the message it replies to when that is a draft,
- * otherwise the newest draft before it in the same thread (or, outside a thread,
- * among the conversation's recent top-level messages). */
-export async function findFeedbackDraft(session, command, signal) {
-  const channel = feedbackChannel(command);
-  const { root, parent } = feedbackThread(command);
-  const filters = [];
-  if (parent && parent !== root) filters.push({ kinds: FEEDBACK_KINDS, ids: [parent], "#h": [channel], limit: 1 });
-  if (root) filters.push({ kinds: FEEDBACK_KINDS, ids: [root], "#h": [channel], limit: 1 });
-  filters.push({ kinds: FEEDBACK_KINDS, "#h": [channel], ...(root ? { "#e": [root] } : { top_level: true }), until: command.created_at, limit: 50 });
-  const drafts = (await session.readRemote(filters, { signal })).filter((event) =>
-    event && event.id !== command.id && FEEDBACK_KINDS.includes(event.kind) && feedbackChannel(event) === channel
-    && feedbackMs(event) <= feedbackMs(command) && parseFeedbackDraft(feedbackEventText(event))?.details);
-  const replied = drafts.find((event) => event.id === parent && parent !== root);
-  if (replied) return replied;
-  return drafts.filter((event) => event.id === root || (root ? feedbackThread(event).root === root : !feedbackThread(event).root))
-    .sort((a, b) => feedbackMs(b) - feedbackMs(a) || a.id.localeCompare(b.id))[0];
-}
-
-/** One report per person and draft: a retry, a second device or the agent's tool
- * all send the same ID, and Black 4 answers a repeated ID with the first receipt. */
-export async function feedbackReportId(viewer, draftId) {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",
-    new TextEncoder().encode(`black4.feedback.v1:${viewer}:${draftId}`)));
-  digest[6] = (digest[6] & 0x0f) | 0x40;
-  digest[8] = (digest[8] & 0x3f) | 0x80;
-  const hex = [...digest.slice(0, 16)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
 // ---- updates: stamped from src/updates/ by `npm run build`; edit it there ----
 // ---- Updates nobody can miss ---------------------------------------------------
 // Everyone works on the released plugin (Joey, 2026-11-28: "We can't have
@@ -917,6 +848,73 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     install,
   };
 }
+
+// The release packer flips this only in stock Buzz's Core download.
+// A managed policy owns its own pins and consent prompts.
+const STOCK_BUZZ_DOWNLOAD = false;
+const STOCK_RELEASE_FEED = "https://api.black4.ai/api/v1/agent-hosts/buzz/plugins";
+const STOCK_SUBSCRIPTIONS_PAGE = "https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/subscriptions";
+const STOCK_PLUGINS = [
+  { key: "core", id: "ai.black4", file: "black4-core.json" },
+  { key: "subscriptions", id: "ai.black4.subscriptions", file: "black4-local-subscriptions.json" },
+];
+
+export function stockUpdateChecks({ installer, request }) {
+  if (!installer?.sources?.includes("url") || typeof installer.getInstallationArtifactHash !== "function"
+    || typeof installer.getInstallationSource !== "function" || typeof installer.requestInstall !== "function") return;
+
+  let release = null;
+  let checking;
+  const listeners = new Set();
+  const reviewing = new Set();
+  const candidates = () => STOCK_PLUGINS.flatMap(({ key, id }) => {
+    if (!release?.[key] || installer.getInstallationSource(id) !== "url") return [];
+    const { status, sha256: installedRevision } = installer.getInstallationArtifactHash(id);
+    const source = release[key];
+    return status === "available" && installedRevision !== source.sha256
+      ? [{ id, installedRevision, candidateRevision: source.sha256, token: `${id}:${source.sha256}`, source }]
+      : [];
+  });
+
+  const refresh = async () => {
+    const response = await request({ url: STOCK_RELEASE_FEED, method: "GET", timeoutMs: 10_000 });
+    if (response.status !== 200 || typeof response.body !== "string" || response.body.length > 4096) return;
+    const payload = JSON.parse(response.body);
+    const pins = {};
+    for (const { key, id, file } of STOCK_PLUGINS) {
+      const source = payload?.[key];
+      if (source?.id !== id || typeof source.url !== "string" || typeof source.sha256 !== "string"
+        || !/^[a-f0-9]{64}$/.test(source.sha256)) return;
+      const url = new URL(source.url);
+      const [, owner, repo, releasePath, download, tag, asset, extra] = url.pathname.split("/");
+      if (url.origin !== "https://github.com" || url.username || url.password || url.search || url.hash
+        || owner !== "joeyblack4" || repo !== "black4-buzz" || releasePath !== "releases" || download !== "download"
+        || !/^stable-\d{4}-\d{2}-\d{2}-[a-f0-9]{7}$/.test(tag) || asset !== file || extra !== undefined) return;
+      pins[key] = { id, url: url.href, sha256: source.sha256 };
+    }
+    release = pins;
+    for (const listener of listeners) listener();
+  };
+
+  return {
+    getSnapshot: () => ({ candidates: candidates().map(({ source: _source, ...candidate }) => candidate) }),
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    refresh() {
+      checking ??= refresh().catch(() => {}).finally(() => { checking = undefined; });
+      return checking;
+    },
+    queueUpdates(tokens) {
+      const candidate = candidates().find(({ token }) => tokens.includes(token));
+      if (!candidate || reviewing.has(candidate.id)) return false;
+      reviewing.add(candidate.id);
+      void Promise.resolve().then(() => installer.requestInstall(candidate.source)).catch(() => {}).finally(() => {
+        reviewing.delete(candidate.id);
+        for (const listener of listeners) listener();
+      });
+      return true;
+    },
+  };
+}
 // ---- end updates ----
 
 export function apply(ctx) {
@@ -971,14 +969,25 @@ export function apply(ctx) {
   // Buzz's own update check finds the new release; the watch keeps serving it
   // until it is installed, and pauses the agent tools once it is overdue.
   const reflected = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
+  const stockInstaller = STOCK_BUZZ_DOWNLOAD ? reflected("pluginInstaller") : undefined;
+  const stockUpdates = stockUpdateChecks({ installer: stockInstaller, request: hostRequest });
+  const isStockInstall = STOCK_BUZZ_DOWNLOAD && stockInstaller?.getInstallationSource?.("ai.black4") === "url";
+  const stockSubscriptions = isStockInstall && stockUpdates ? createUpdateWatch({
+    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions", pauseTools: false,
+    updates: stockUpdates, notices: reflected("notices"),
+  }) : null;
   const updateWatch = createUpdateWatch({
     pluginId: ctx.pluginOwner?.id ?? "ai.black4",
-    updates: (() => { try { return reflected("pluginInstaller")?.updates; } catch { return undefined; } })(),
+    updates: (isStockInstall && stockUpdates) || (() => { try { return reflected("pluginInstaller")?.updates; } catch { return undefined; } })(),
     notices: reflected("notices"),
     storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
     onChange: () => update({ updateNeeded: updateWatch.status() }),
   });
-  ctx.effect(() => { updateWatch.start(); return () => updateWatch.stop(); });
+  ctx.effect(() => {
+    updateWatch.start();
+    stockSubscriptions?.start();
+    return () => { updateWatch.stop(); stockSubscriptions?.stop(); };
+  });
   let retry = 0;
   let retryTimer = null;
   let stopped = false;
@@ -986,7 +995,6 @@ export function apply(ctx) {
   let generation = 0;
   let linkOnConnect = false; // set by an interactive sign-in: link this Buzz's key once connected
   const registered = new Map(); // tool name -> disposer (if the host returns one)
-  let feedbackToolSpec = null; // black4_send_feedback_draft, offered only while feedback can be sent
   const clearTools = () => {
     for (const dispose of registered.values()) {
       try {
@@ -1553,17 +1561,31 @@ export function apply(ctx) {
   let resolvedHosts = [];
   let discoveredHosts = [];
   let signingOut = false;
+  const resolveScopedHost = (machine) => {
+    if (resolvedHosts.includes(machine)) return machine;
+    if (!machine || typeof machine !== "object" || !machine.id) return null;
+    return resolvedHosts.find((entry) =>
+      entry.id === machine.id &&
+      entry.kind === machine.kind &&
+      entry.transport === machine.transport &&
+      entry.door === machine.door &&
+      entry.businessId === machine.businessId &&
+      entry.communityHost === machine.communityHost
+    ) ?? null;
+  };
   const hardwareProxy = typeof ctx.host?.request !== "function" ? undefined : (machine, payload, options) => {
     const account = state.account;
     const attempt = generation;
     const extension = staffExtension;
     const assertScope = () => {
-      if (signingOut || state.status !== "connected" || state.account !== account ||
-          generation !== attempt || !resolvedHosts.includes(machine)) {
+      const current = !signingOut && state.status === "connected" && state.account === account &&
+        generation === attempt ? resolveScopedHost(machine) : null;
+      if (!current) {
         throw new Error("This host is unavailable in the current Black 4 account and community.");
       }
+      return current;
     };
-    assertScope();
+    const current = assertScope();
     const direct = account?.kind === "staff" && extension ? doorTransport({
       request: (input) => {
         assertScope();
@@ -1581,7 +1603,7 @@ export function apply(ctx) {
       onApproval: () => needApproval("hardware"),
       // Only a step the person started opens an approval.
       approve: () => approveFor("hardware"),
-    })(machine, payload, options);
+    })(current, payload, options);
   };
   // A verified staff agent can still be labelled in a customer's community.
   const teams = fleetTeamSession();
@@ -1620,6 +1642,15 @@ export function apply(ctx) {
   try { fleetTeamMarks(ctx, teams); } catch (error) { console.warn("[black4] team labels failed:", error); }
   // What Black 4 hosts say about the person's agents, for How Agents Work.
   const guideHosted = hostedAgentsStore();
+  const ensureOwnerKeyLinked = async () => {
+    if (state.agentLink?.status === "linked") return;
+    await checkLink({ link: true });
+    if (state.agentLink?.status === "linked") return;
+    if (state.agentLink?.status === "approval") {
+      throw new Error("Approve the Black 4 prompt first, then try accepting again.");
+    }
+    throw new Error(state.agentLink?.message || "Link your Buzz identity in Settings → Black 4 before accepting this assistant.");
+  };
   const hardware = hardwareSlot(ctx, {
     guide: guideHosted,
     report: (error) => {
@@ -1636,7 +1667,17 @@ export function apply(ctx) {
     },
     // The businesses an agent can answer (its Audience), as the signed-in person sees them.
     businesses: () => callBlack4("list_businesses", {}),
+    call: callBlack4,
+    openProfile: () => openInBrowser(`${BLACK4_APP_URL}/profile`),
     teams,
+    assignments: {
+      list: (opts = {}) => fetchAgentAssignments({ request: hostRequest, session, ...opts }),
+      create: (hostId, assignment) => createAgentAssignment({ request: hostRequest, session, hostId, assignment }),
+      accept: (assignment) => acceptAssignedCloudAgent({ agents: ctx.agents, request: hostRequest, session, assignment, ensureLinked: ensureOwnerKeyLinked }),
+      revoke: (hostId, assignmentId) => revokeAgentAssignment({ request: hostRequest, session, hostId, assignmentId }),
+      canCreate: () => typeof ctx.agents?.create === "function",
+      openAgent: (pubkey) => { try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: pubkey ? { agent: pubkey } : {} } }); } catch {} },
+    },
     // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
     openGuide,
@@ -1653,7 +1694,10 @@ export function apply(ctx) {
       ? [...discoveredHosts.filter((host) => host.kind === "cloud" || staffExtension),
          ...(staffExtension?.hosts ?? []).filter((host) => !discoveredHosts.some((entry) => entry.id === host.id))]
       : account.kind === "customer" ? customerAgentHosts(discoveredHosts, origin) : [];
-    if (next.length !== resolvedHosts.length || next.some((host, index) => host !== resolvedHosts[index])) resolvedHosts = next;
+    const hostScopeChanged = next.length !== resolvedHosts.length || next.some((host, index) => host !== resolvedHosts[index]);
+    if (hostScopeChanged) resolvedHosts = next;
+    const hostScopeKey = resolvedHosts.map((h) => h.id).sort().join(",");
+    if (state.hostScopeKey !== hostScopeKey) update({ hostScopeKey });
     syncTeams();
     if (eligible && (next.length || account.kind === "customer")) hardware.offer(resolvedHosts, account);
     else hardware.withdraw();
@@ -1664,18 +1708,48 @@ export function apply(ctx) {
     lastHostStatus = state.status;
     if (lastHostStatus !== "connected") applyHostScope();
   });
-  let hostSyncGen = 0;
+  const sameHostValue = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameHostValue(v, b[i]));
+    }
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+      keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameHostValue(a[key], b[key]));
+  };
+  let hostDiscovery = null;
   const syncHardware = () => {
     const account = state.account;
-    const mine = ++hostSyncGen;
+    const attempt = generation;
     applyHostScope();
-    if (state.status !== "connected" || !["staff", "customer"].includes(account?.kind)) return;
-    void fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
-      if (stopped || mine !== hostSyncGen || state.status !== "connected" || state.account !== account) return;
+    if (state.status !== "connected" || !["staff", "customer"].includes(account?.kind)) return Promise.resolve(false);
+    if (hostDiscovery?.account === account && hostDiscovery.attempt === attempt) {
+      if (hostDiscovery.pending) return hostDiscovery.pending;
+      if (Date.now() - hostDiscovery.at < 30_000) return Promise.resolve(hostDiscovery.ok);
+    }
+    const discovery = { account, attempt, pending: null, at: 0, ok: false };
+    hostDiscovery = discovery;
+    discovery.pending = fetchAgentHosts({ request: typeof ctx.host?.request === "function" ? hostRequest : undefined, session }).then((discovered) => {
+      if (stopped || signingOut || hostDiscovery !== discovery || generation !== attempt || state.status !== "connected" || state.account !== account) return false;
+      if (hostAccount !== account) discoveredHosts = [];
       hostAccount = account;
-      discoveredHosts = discovered ?? [];
+      if (discovered) {
+        // Reuse unchanged objects (including nested capabilities) so periodic refreshes do not replace active host refs.
+        const prior = new Map(discoveredHosts.map((host) => [host.id, host]));
+        discoveredHosts = discovered.map((host) => {
+          const existing = prior.get(host.id);
+          return existing && sameHostValue(existing, host) ? existing : host;
+        });
+      }
+      discovery.ok = discovered !== null;
       applyHostScope();
+      return discovery.ok;
+    }).finally(() => {
+      discovery.pending = null;
+      discovery.at = Date.now();
     });
+    return discovery.pending;
   };
   if (ctx.relay?.subscribe) ctx.effect(() => {
     let origin = relayOrigin();
@@ -1724,12 +1798,6 @@ export function apply(ctx) {
       clearTools();
       listedNames = new Set((listed?.tools ?? []).map((tool) => tool.name));
       register(listed?.tools ?? [], init?.instructions ?? "");
-      if (feedbackToolSpec && listedNames.has("submit_product_feedback") && !registered.has(feedbackToolSpec.name)) {
-        try {
-          const handle = ctx.agents.addTool(feedbackToolSpec);
-          registered.set(feedbackToolSpec.name, typeof handle === "function" ? handle : handle?.dispose?.bind(handle) ?? null);
-        } catch (error) { note(`Buzz refused ${feedbackToolSpec.name}: ${error?.message ?? error}`); }
-      }
       let account = null;
       try {
         // whoami answers { data: { kind, email, … } }; older servers answered the fields bare.
@@ -1740,7 +1808,12 @@ export function apply(ctx) {
           : typeof me?.displayName === "string" && me.displayName.trim()
             ? me.displayName.trim()
             : undefined;
-        account = { kind: me?.kind, email: me?.email, ...(whoName ? { name: whoName } : {}) };
+        account = {
+          kind: me?.kind,
+          email: me?.email,
+          ...(whoName ? { name: whoName } : {}),
+          ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
+        };
       } catch {}
       if (attempt !== generation || stopped) return;
       retry = 0;
@@ -2022,7 +2095,8 @@ export function apply(ctx) {
     clearTools();
     signingOut = true;
     hostAccount = null;
-    ++hostSyncGen;
+    hostDiscovery = null;
+    discoveredHosts = [];
     applyHostScope();
     try { await session.signOut(); } finally { signingOut = false; }
     hardware.withdraw();
@@ -2094,168 +2168,6 @@ export function apply(ctx) {
 
   // Every Black 4 screen draws in Buzz's own parts.
   const ui = buzzUi(React);
-  const canSendFeedback = () => state.status === "connected" && listedNames.has("submit_product_feedback");
-
-  function FeedbackModal({ title, close, children }) {
-    let HostDialog;
-    try { HostDialog = ctx.reflect?.get?.("ui")?.Dialog; } catch {}
-    if (HostDialog) return h(HostDialog, {
-      open: true, title, onOpenChange: (open) => { if (!open) close(); }, dismissOnOutsideClick: false,
-    }, children);
-    return h(ui.Notice, { title }, children, h(ui.Button, { onClick: close }, "Close"));
-  }
-
-  function FeedbackDialog({ close, initial = { title: "", details: "" } }) {
-    const current = useBridgeState();
-    const available = current.status === "connected" && listedNames.has("submit_product_feedback");
-    const [title, setTitle] = React.useState(initial.title);
-    const [details, setDetails] = React.useState(initial.details);
-    const [sending, setSending] = React.useState(false);
-    const [error, setError] = React.useState("");
-    const [sent, setSent] = React.useState(null);
-    const pending = React.useRef(null);
-    const busy = React.useRef(false);
-    if (!available && !sent) {
-      return h(FeedbackModal, { title: "Send to Black 4", close },
-        h(ui.Stack, null,
-          ui.Note(current.status === "connected" ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send feedback."),
-          current.status !== "connected" ? h(SignInPrompt) : null));
-    }
-    async function send(event) {
-      event.preventDefault();
-      if (busy.current || sent) return;
-      const fields = { title: cleanFeedbackTitle(title), details: cleanFeedbackDetails(details) };
-      if (!fields.title || !fields.details) { setError("Enter a title and details."); return; }
-      if (!canSendFeedback()) { setError("Reconnect to Black 4 and try again."); return; }
-      busy.current = true;
-      setSending(true);
-      setError("");
-      pending.current ??= {
-        id: crypto.randomUUID(),
-        ...fields,
-        ...(listedNames.has("vote_product_roadmap_card") && initial?.kind ? { kind: initial.kind } : {}),
-        ...(listedNames.has("vote_product_roadmap_card") && initial?.impact ? { impact: initial.impact } : {}),
-      };
-      try {
-        const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: pending.current }, { timeoutMs: CALL_TIMEOUT_MS }));
-        setSent(receipt);
-      } catch (reason) {
-        setError(String(reason?.message ?? reason));
-      } finally {
-        busy.current = false;
-        setSending(false);
-      }
-    }
-    return h(FeedbackModal, { title: "Send to Black 4", close: () => { if (!busy.current) close(); } },
-      sent ? h(ui.Stack, null,
-        ui.Line("Black 4 received your feedback.", { role: "status" }),
-        sent?.id ? ui.Caption(`Report ${sent.id}`) : null,
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: close }, "Done")))
-        : h(ui.Stack, { as: "form", gap: 4, onSubmit: send },
-          ui.Note("Share a roadmap request or product issue. Black 4 staff will receive the title and details shown here."),
-          h(ui.Input, {
-            "aria-label": "Title", placeholder: "Title", value: title, maxLength: 160,
-            disabled: !!pending.current, onChange: (event) => setTitle(event.target.value), autoFocus: true,
-          }),
-          h(ui.TextField, {
-            label: "Details", value: details, maxLength: 1600, rows: 4,
-            disabled: !!pending.current, onChange: setDetails,
-          }),
-          error ? ui.ErrorLine(error) : null,
-          h(ui.Actions, null,
-            h(ui.Button, { variant: "prominent", type: "submit", loading: sending }, pending.current && error ? "Retry send" : "Send to Black 4"),
-            h(ui.Button, { variant: "outline", onClick: close, disabled: sending }, "Close"))));
-  }
-
-  function FeedbackFromMessage({ message, close }) {
-    const initial = parseFeedbackDraft(message?.content);
-    return h(FeedbackDialog, { key: generation, close, initial });
-  }
-
-  // ---- “Send to Black 4” typed under a draft: sent by the person's own Buzz ----
-  const typedFeedback = new Map();
-  const typedSends = new Map();
-  const typedListeners = new Set();
-  const noteTyped = (id, value) => {
-    typedFeedback.set(id, value);
-    if (typedFeedback.size > 100) typedFeedback.delete(typedFeedback.keys().next().value);
-    for (const listener of [...typedListeners]) { try { listener(); } catch {} }
-  };
-  const sendTypedFeedback = (session, viewer, command, signal) => {
-    if (!session || command?.pubkey !== viewer || !feedbackCommandOf(command)) return null;
-    if (typedSends.has(command.id)) return typedSends.get(command.id);
-    noteTyped(command.id, { pending: true });
-    const run = (async () => {
-      if (Math.abs(Date.now() / 1000 - command.created_at) > FEEDBACK_COMMAND_WINDOW_S)
-        throw new Error("This request is too old to send. Choose Send to Black 4 on the draft instead.");
-      const message = await findFeedbackDraft(session, command, signal);
-      const draft = message ? parseFeedbackDraft(feedbackEventText(message)) : undefined;
-      if (!draft?.title || !draft.details) throw new Error("There is no Black 4 feedback draft above this message to send.");
-      if (!canSendFeedback()) throw Object.assign(new Error(state.status === "connected"
-        ? "Sending feedback is unavailable for this account." : "Sign in to Black 4 to send this feedback."), { draft });
-      const engaged = listedNames.has("vote_product_roadmap_card");
-      const receipt = readAnswer(await request("tools/call", { name: "submit_product_feedback", arguments: {
-        id: await feedbackReportId(viewer, message.id), title: draft.title, details: draft.details,
-        ...(engaged && draft.kind ? { kind: draft.kind } : {}), ...(engaged && draft.impact ? { impact: draft.impact } : {}),
-      } }, { timeoutMs: CALL_TIMEOUT_MS }));
-      return { receipt, draft };
-    })().then((sent) => {
-      noteTyped(command.id, sent);
-      return sent;
-    }, (error) => {
-      noteTyped(command.id, { error: String(error?.message ?? error), ...(error?.draft ? { draft: error.draft } : {}) });
-      typedSends.delete(command.id);
-      throw error;
-    });
-    typedSends.set(command.id, run);
-    return run;
-  };
-  const relayNow = () => { try { const snap = ctx.relay?.snapshot?.(); return snap?.status === "ready" && snap.session && snap.viewer ? snap : null; } catch { return null; } };
-  if (ctx.relay?.subscribe) ctx.effect(() => {
-    let watched = null;
-    let stopWatching = () => {};
-    const watch = () => {
-      const snap = relayNow();
-      if ((snap?.session ?? null) === watched) return;
-      stopWatching();
-      stopWatching = () => {};
-      watched = snap?.session ?? null;
-      if (!snap) return;
-      const { session, viewer } = snap;
-      // The outbox calls back after the relay accepts the person's message, in any chat.
-      const stopSend = session.outbox?.observeSend?.((event) => feedbackCommandOf(event)
-        ? () => { sendTypedFeedback(session, viewer, event)?.catch(() => {}); } : undefined);
-      // The same person on another of their devices: the shared report ID keeps it one report.
-      const stopLive = session.subscribeLive?.(({ events } = {}) => {
-        for (const event of events ?? []) {
-          if (event?.pubkey === viewer && !typedFeedback.has(event.id) && feedbackCommandOf(event))
-            sendTypedFeedback(session, viewer, event)?.catch(() => {});
-        }
-      });
-      stopWatching = () => { try { stopSend?.(); } catch {} try { stopLive?.(); } catch {} };
-    };
-    const stop = ctx.relay.subscribe(watch);
-    watch();
-    return () => { try { stop?.(); } catch {} stopWatching(); };
-  });
-
-  function TypedFeedbackReceipt({ message }) {
-    const [, setTick] = React.useState(0);
-    const [editing, setEditing] = React.useState(false);
-    React.useEffect(() => {
-      const listener = () => setTick((tick) => tick + 1);
-      typedListeners.add(listener);
-      return () => typedListeners.delete(listener);
-    }, []);
-    const notice = message?.id ? typedFeedback.get(message.id) : undefined;
-    if (!notice) return null;
-    if (notice.pending) return ui.Status("Sending to Black 4");
-    if (notice.receipt) return ui.Line(`Sent to Black 4 · ${notice.draft.title}${notice.receipt?.id ? ` · Report ${String(notice.receipt.id).slice(0, 8)}` : ""}`, { role: "status" });
-    return h(ui.Actions, null,
-      ui.Line(notice.error, { role: "status" }),
-      notice.draft ? h(ui.Button, { size: "sm", onClick: () => setEditing(true) }, "Review & send") : null,
-      editing ? h(FeedbackDialog, { key: generation, close: () => setEditing(false), initial: notice.draft }) : null);
-  }
 
   // ---- One-click Black 4 web app launcher in Buzz's top bar ----------------
   // Always one click away beside the community picker and profile menu; opens
@@ -2325,7 +2237,6 @@ export function apply(ctx) {
     // Every status change: Reviews forgets the last connection's data when it ends.
     status: { subscribe: (listener) => { const each = () => listener(state.status); listeners.add(each); each(); return () => listeners.delete(each); } },
     SignInPrompt,
-    feedback: { available: canSendFeedback, Dialog: FeedbackDialog },
     browser: ctx.browser?.available ? ctx.browser.View : null,
     // A maker's name and picture from the community's profiles, as Buzz shows a member.
     profile: (pubkey) => {
@@ -2367,10 +2278,36 @@ export function apply(ctx) {
         },
         call(name, args) {
           staffOnly();
-          if (!["list_businesses", "list_agent_owner_keys"].includes(name)) throw new Error("That tool is unavailable in Command Center.");
-          return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+          if (!["list_businesses", "list_agent_owner_keys", "list_standing_work", "get_standing_work", "list_reviews", "review_feedback", "list_standing_work_labels"].includes(name))
+            throw new Error("That tool is unavailable in Command Center.");
+          if (listedNames.has(name) || !listedNames.has("call_tool"))
+            return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs: LINK_TIMEOUT_MS });
+        },
+        deviceReportingKey() {
+          const email = state.account?.email;
+          const viewer = viewerKey();
+          return allowed() && viewer && email && listedNames.has("list_staff_fleet_devices") && listedNames.has("report_staff_fleet_device")
+            ? JSON.stringify([viewer, email.toLowerCase()]) : null;
+        },
+        canSaveSubscriptionAccount: () => allowed() && listedNames.has("save_staff_subscription_account"),
+        async deviceReporting(name, args = {}) {
+          staffOnly();
+          if (!["list_staff_fleet_devices", "report_staff_fleet_device", "save_staff_subscription_account"].includes(name) || !listedNames.has(name))
+            throw new Error("Staff device reporting is unavailable.");
+          const started = generation;
+          const result = await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS });
+          staffOnly();
+          if (started !== generation) throw new Error("Black 4 sign-in changed. Try again.");
+          return readAnswer(result);
         },
         hosts: () => allowed() ? resolvedHosts.slice() : [],
+        async refreshHosts() {
+          staffOnly();
+          const ok = await syncHardware();
+          staffOnly();
+          return ok;
+        },
         askMachine(host, req, opts = {}) {
           staffOnly();
           const target = resolvedHosts.find((entry) => entry.id === (typeof host === "string" ? host : host?.id));
@@ -2388,34 +2325,45 @@ export function apply(ctx) {
   // cross this bridge. The OAuth session and generic MCP client stay here.
   const roadmapNames = new Set([
     "read_product_roadmap", "publish_product_roadmap", "vote_product_roadmap_card",
-    "submit_product_feedback", "read_my_product_feedback", "read_product_feedback", "triage_product_feedback",
+    "list_roadmap_items", "save_roadmap_item", "list_businesses",
   ]);
   let roadmapIdentity = null;
-  if (ctx.pluginOwner?.id === "ai.black4") ctx.provide?.("black4Roadmap", Object.freeze({
-    handlesFeedback: true,
-    snapshot() {
-      if (state.status !== "connected" || !listedNames.has("read_product_roadmap")) return null;
-      const staff = state.account?.kind === "staff";
-      if (roadmapIdentity?.generation !== generation || roadmapIdentity.staff !== staff)
-        roadmapIdentity = Object.freeze({ generation, staff });
-      return roadmapIdentity;
-    },
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    supports(name) {
-      return roadmapNames.has(name) && listedNames.has(name);
-    },
-    SignInPrompt: function RoadmapSignIn() {
-      const { status } = useBridgeState();
-      return status === "connected" ? ui.Note("The roadmap service is unavailable for this account.")
-        : status === "starting" ? ui.Status("Connecting to Black 4") : h(SignInPrompt);
-    },
-    async call(identity, name, args = {}) {
-      if (!roadmapNames.has(name) || !listedNames.has(name) || !identity ||
-        identity !== roadmapIdentity || identity.generation !== generation || state.status !== "connected")
-        throw new Error("Reconnect to Black 4 and try again.");
-      return readAnswer(await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS }));
-    },
-  }));
+  if (ctx.pluginOwner?.id === "ai.black4") {
+    ctx.provide?.("black4Roadmap", Object.freeze({
+      inCore: true,
+      snapshot() {
+        if (state.status !== "connected" || (!listedNames.has("read_product_roadmap") && !listedNames.has("list_roadmap_items"))) return null;
+        const staff = state.account?.kind === "staff";
+        if (roadmapIdentity?.generation !== generation || roadmapIdentity.staff !== staff)
+          roadmapIdentity = Object.freeze({ generation, staff });
+        return roadmapIdentity;
+      },
+      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+      supports(name) {
+        return roadmapNames.has(name) && listedNames.has(name);
+      },
+      SignInPrompt: function RoadmapSignIn() {
+        const { status } = useBridgeState();
+        return status === "connected" ? ui.Note("The roadmap service is unavailable for this account.")
+          : status === "starting" ? ui.Status("Connecting to Black 4") : h(SignInPrompt);
+      },
+      async call(identity, name, args = {}) {
+        if (!roadmapNames.has(name) || !listedNames.has(name) || !identity ||
+          identity !== roadmapIdentity || identity.generation !== generation || state.status !== "connected")
+          throw new Error("Reconnect to Black 4 and try again.");
+        return readAnswer(await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS }));
+      },
+    }));
+    try {
+      ctx.plugin?.({
+        name: "black4-core-roadmap",
+        inject: ["react", "relay", "pages", "panels", "conversation", "agents"],
+        apply: applyCoreRoadmap,
+      });
+    } catch (error) {
+      note(`Roadmap did not start: ${error?.message ?? error}`);
+    }
+  }
 
 
   // One prompt, one button. The result stays where the button was.
@@ -2606,6 +2554,120 @@ export function apply(ctx) {
         h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Use a different account")));
   }
 
+  function AssignedAssistants() {
+    const current = useBridgeState();
+    const [allRows, setAllRows] = React.useState([]);
+    const [accepted, setAccepted] = React.useState({});
+    const [busyId, setBusyId] = React.useState("");
+    const [error, setError] = React.useState("");
+    const currentViewer = { email: current.account?.email ?? null };
+
+    React.useEffect(() => {
+      let alive = true;
+      void fetchAgentAssignments({ request: hostRequest, session, status: "pending" })
+        .then((rows) => {
+          if (!alive || !Array.isArray(rows)) return;
+          setAllRows(rows);
+        })
+        .catch(() => {});
+      return () => { alive = false; };
+    }, [current.account?.email, current.hostScopeKey]);
+
+    const scoped = scopeAssignmentsToHosts(allRows, resolvedHosts);
+    const items = splitPendingAssignments(scoped.inCommunity, currentViewer).mine;
+    const otherCommunity = splitPendingAssignments(scoped.otherCommunity, currentViewer).mine;
+
+    if (!items.length && !otherCommunity.length && !Object.keys(accepted).length) return null;
+    const openAgent = (pubkey) => {
+      try {
+        void navigation()?.open?.({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: pubkey ? { agent: pubkey } : {} } });
+      } catch {}
+    };
+    const accept = async (assignment) => {
+      setBusyId(assignment.assignmentId);
+      setError("");
+      try {
+        const result = await acceptAssignedCloudAgent({
+          agents: ctx.agents,
+          request: hostRequest,
+          session,
+          assignment,
+          ensureLinked: ensureOwnerKeyLinked,
+        });
+        setAccepted((prev) => ({ ...prev, [assignment.assignmentId]: { name: assignment.name, pubkey: result.pubkey } }));
+        setAllRows((prev) => prev.filter((item) => item.assignmentId !== assignment.assignmentId));
+      } catch (failure) {
+        setError(`Couldn't accept ${assignment.name}: ${failure?.message ?? failure}`);
+      } finally {
+        setBusyId("");
+      }
+    };
+    const decline = async (assignment) => {
+      setBusyId(assignment.assignmentId);
+      setError("");
+      try {
+        await revokeAgentAssignment({
+          request: hostRequest,
+          session,
+          hostId: assignment.hostId,
+          assignmentId: assignment.assignmentId,
+        });
+        setAllRows((prev) => prev.filter((item) => item.assignmentId !== assignment.assignmentId));
+      } catch (failure) {
+        setError(`Couldn't decline ${assignment.name}: ${failure?.message ?? failure}`);
+      } finally {
+        setBusyId("");
+      }
+    };
+
+    const acceptedList = Object.entries(accepted);
+    return h(ui.Column, null,
+      h(ui.SectionTitle, { title: "Your personal assistant" }),
+      h(ui.Group, null,
+        ...items.map((assignment) => {
+          const funded = assignment.billingMode === "business_pool" ? "Funded by your company's cloud pool" : "Runs on your credentials";
+          const by = assignment.createdByEmail ? `Set up by ${assignment.createdByEmail} · ` : "";
+          const privacy = assignment.respondTo === "business" ? "Shared with your team" : "Private to you — ready for direct messages and Bestie";
+          const working = busyId === assignment.assignmentId;
+          return h(ui.Row, {
+            key: assignment.assignmentId,
+            title: assignment.name,
+            description: `${by}${funded}. ${privacy}.`,
+            trailing: h(ui.Actions, null,
+              h(ui.Button, {
+                size: "sm",
+                variant: "subtle",
+                disabled: Boolean(busyId),
+                onClick: () => void decline(assignment),
+              }, "Decline"),
+              h(ui.Button, {
+                size: "sm",
+                variant: "prominent",
+                disabled: Boolean(busyId),
+                loading: working,
+                onClick: () => void accept(assignment),
+              }, working ? "Setting up…" : "Accept assistant")),
+          });
+        }),
+        ...otherCommunity.map((assignment) => h(ui.Row, {
+          key: `other-${assignment.assignmentId}`,
+          title: assignment.name,
+          description: "Ready in another Buzz community — switch to that company's community in Buzz to accept.",
+          trailing: h(ui.StatusBadge, { tone: "unknown" }, "Other community"),
+        })),
+        ...acceptedList.map(([id, entry]) => h(ui.Row, {
+          key: `accepted-${id}`,
+          title: `${entry.name} is ready`,
+          description: "Open it in Buzz to start a direct message, or choose Make my bestie in its menu so it keeps you briefed.",
+          trailing: h(ui.Button, {
+            size: "sm",
+            variant: "prominent",
+            onClick: () => openAgent(entry.pubkey),
+          }, "Open assistant"),
+        }))),
+      error ? ui.ErrorLine(error) : null);
+  }
+
   function FirstAgent({ staff = false }) {
     const [, setTick] = React.useState(0);
     const [busy, setBusy] = React.useState("");
@@ -2650,6 +2712,7 @@ export function apply(ctx) {
     const route = harnessInstallRoute(installer, ctx.pluginOwner?.id ?? "ai.black4");
     const openPlugins = () => open({ kind: "settings", section: "plugins" });
     const installPlugin = async (entry) => {
+      if (isStockInstall && entry.pluginId === "ai.black4.subscriptions") { openInBrowser(STOCK_SUBSCRIPTIONS_PAGE); return; }
       if (route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId) { openPlugins(); return; }
       setBusy(entry.pluginId); setError("");
       try {
@@ -2680,7 +2743,7 @@ export function apply(ctx) {
         const installed = entry.installStatus === "installed";
         const description = installed
           ? `Turn on ${entry.pluginName} in Settings → Plugins.`
-          : route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId ? `${entry.description} Add it in Settings → Plugins, where Black 4 recommends it as ${entry.pluginName}.`
+          : route === "plugins" && !isStockInstall && entry.pluginId !== STAFF_PLUGIN.pluginId ? `${entry.description} Add it in Settings → Plugins, where Black 4 recommends it as ${entry.pluginName}.`
           : entry.description;
         const action = installed || typeof installer?.requestInstall !== "function"
           ? h(ui.Button, { size: "sm", variant: "outline", onClick: openPlugins }, "Open Plugins")
@@ -2742,6 +2805,7 @@ export function apply(ctx) {
       openSettingsSection("ai.black4.subscriptions/subscriptions");
       return;
     }
+    if (isStockInstall && sub.status !== "installed") { openInBrowser(STOCK_SUBSCRIPTIONS_PAGE); return; }
     const route = harnessInstallRoute(installer, ctx.pluginOwner?.id ?? "ai.black4");
     if (sub.status === "installed" || route === "plugins" || typeof installer?.requestInstall !== "function" || !sub.entry?.source) {
       openSettingsSection("plugins");
@@ -2792,10 +2856,8 @@ export function apply(ctx) {
     const current = useBridgeState();
     const welcome = useWelcomeView();
     const appTarget = useAppLaunchTarget();
-    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const out = ["signed-out", "signing-in", "idle"].includes(current.status);
     const connected = current.status === "connected";
-    const feedbackReady = connected && canSendFeedback();
     const canNavigate = typeof navigation()?.open === "function";
     return h("section", { "aria-labelledby": "b4-settings-title" },
       h(ui.Header, {
@@ -2847,6 +2909,7 @@ export function apply(ctx) {
               // Approve here too. The link step shows its own.
               connected && current.renewal && current.agentLink?.status !== "approval" ? h(SignInPrompt, { renewal: true }) : null)),
         connected ? h(AgentAccess, { link: current.agentLink, connected: true, hardware: current.hardware === "offered", staff: current.account?.kind === "staff" }) : null,
+        connected && typeof ctx.agents?.create === "function" ? h(AssignedAssistants) : null,
         connected && typeof ctx.agents?.create === "function" ? h(FirstAgent, { staff: current.account?.kind === "staff" }) : null,
         connected ? h("section", { "aria-label": "Welcome guide" },
           h(ui.SectionTitle, { title: "Welcome guide" }),
@@ -2869,17 +2932,9 @@ export function apply(ctx) {
             description: "Local vs. cloud agents, who they respond to, linked Black 4 identities, and human Reviews.",
             trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: openGuide }, "Open guide"),
           }))),
-        feedbackReady ? h("section", { "aria-label": "Product feedback" },
-          h(ui.SectionTitle, { title: "Product feedback" }),
-          h(ui.Group, null, h(ui.Row, {
-            title: "Send to Black 4",
-            description: "Request a roadmap item or report a Black 4 product issue.",
-            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setFeedbackOpen(true) }, "Send to Black 4"),
-          }))) : null,
         current.hardwareError ? ui.ErrorLine(current.hardwareError) : null,
         current.reviewsError ? ui.ErrorLine(current.reviewsError) : null,
-        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null),
-      feedbackOpen ? h(FeedbackDialog, { key: "feedback", close: () => setFeedbackOpen(false) }) : null);
+        current.log.length ? h(ui.Disclosure, { title: "Connection log" }, ui.Pre(current.log.join("\n"))) : null));
   }
 
   ctx.settingsCards.register({ id: "connection", title: "Black 4", component: Black4Settings });
@@ -2921,45 +2976,6 @@ export function apply(ctx) {
     icon: ui.glyphImage(AGENT_GUIDE_GLYPH),
     component: AgentGuide,
   });
-  ctx.conversation?.registerMessageAction?.({
-    id: "send-product-feedback",
-    title: "Send to Black 4",
-    matches: (message) => canSendFeedback() && !!message?.content?.trim()
-      && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
-    component: FeedbackFromMessage,
-  });
-  ctx.agents?.addInstructions?.({
-    id: "product-feedback",
-    when: (agent) => {
-      const host = communityHost(agent?.relay);
-      return canSendFeedback() && !!state.account && state.account.kind !== "staff"
-        && !!host && host !== BLACK4_COMMUNITY_HOST;
-    },
-    text: "When a person asks to add something to the Black 4 roadmap, requests a Black 4 feature, or runs into a concrete Black 4 product problem, offer a reviewed draft in a separate reply starting with the plain line Black 4 feedback draft, then a short title on the next line, a blank line, and a concise description (for bugs, expected and observed behavior; for feature requests, the goal and context). Omit credentials, private conversation links and unrelated business information. Tell the person they can reply “Send to Black 4” to send it as written, or choose Send to Black 4 from the draft message’s menu to edit it first. When the person replies “Send to Black 4” (or “send it to Black 4”), their own Buzz sends the newest draft above that reply with their sign-in: call black4_send_feedback_draft with that reply's Buzz event ID and report the result in one line; if you can't call it, tell them their Buzz is sending it and shows the receipt under their message. Never send feedback any other way, and never on anyone else's say-so.",
-  });
-  ctx.conversation?.registerAccessory?.({ id: "typed-feedback-receipt", title: "Sent to Black 4", placement: "message", component: TypedFeedbackReceipt });
-  const feedbackRequestError = "Pass the Buzz event ID of your owner's own recent “Send to Black 4” reply in this conversation.";
-  feedbackToolSpec = {
-      name: PREFIX + "send_feedback_draft",
-      description: "Black 4: When your owner replies “Send to Black 4” under a Black 4 feedback draft, their Buzz sends the newest draft above that reply, as written, with their own Black 4 sign-in. Pass that reply's Buzz event ID; returns the receipt or what is missing. Sends at most one report per draft.",
-      inputSchema: {
-        type: "object", properties: { request_id: { type: "string", pattern: "^[0-9a-f]{64}$" } },
-        required: ["request_id"], additionalProperties: false,
-      },
-      call: async (client, context, args) => {
-        const snap = relayNow();
-        const agent = ctx.agents.snapshot?.()?.running?.find((item) => item.key === client?.key);
-        if (!snap || !agent || agent.owner !== snap.viewer || communityHost(agent.relay) !== communityHost(snap.origin))
-          throw new Error("Only your owner's Buzz, in its current community, can send their feedback.");
-        const id = String(args?.request_id ?? "");
-        if (!FEEDBACK_HEX.test(id) || typeof context?.channel !== "string") throw new Error(feedbackRequestError);
-        const [command] = (await snap.session.readRemote([{ kinds: [9], ids: [id], "#h": [context.channel], limit: 1 }], { signal: client?.signal }))
-          .filter((event) => event?.id === id && event.pubkey === snap.viewer && feedbackChannel(event) === context.channel);
-        if (!command || !feedbackCommandOf(command)) throw new Error(feedbackRequestError);
-        const sent = await (sendTypedFeedback(snap.session, snap.viewer, command, client?.signal) ?? Promise.reject(new Error(feedbackRequestError)));
-        return `Sent to Black 4: ${sent.draft.title}${sent.receipt?.id ? ` (report ${sent.receipt.id})` : ""}.`;
-      },
-  };
   // Who the owner's agents may answer when someone else @mentions them: the
   // linked Buzz keys Black 4 lists for the owner (get_buzz_audience), read at
   // most every 5 minutes. Not connected, the agent has no Black 4 tools, so
@@ -3362,6 +3378,15 @@ export function normalizeAgentHost(row) {
     businessName: typeof row.businessName === "string" && row.businessName.trim() ? row.businessName.trim() : null,
     communityHost: typeof row.communityHost === "string" && row.communityHost.trim() ? row.communityHost.trim().toLowerCase() : null,
     canManage: row.canManage !== false,
+    capabilities: row.capabilities && typeof row.capabilities === "object"
+      ? {
+          canUse: row.capabilities.canUse !== false,
+          canBuildSelf: row.capabilities.canBuildSelf === true,
+          canAssign: row.capabilities.canAssign === true,
+          canPublishTeam: row.capabilities.canPublishTeam === true,
+          canManagePool: row.capabilities.canManagePool === true,
+        }
+      : null,
   };
 }
 
@@ -3405,6 +3430,221 @@ export async function fetchAgentHosts({ request, session, apiOrigin = API_ORIGIN
     return list.map(normalizeAgentHost).filter(Boolean);
   };
   return ask(false);
+}
+
+/** Fetches pending or active 1:1 cloud agent assignments for the signed-in person
+ * (`GET /v1/agent-hosts/assignments`). Returns an array, or null when unsupported. */
+export async function fetchAgentAssignments({ request, session, apiOrigin = API_ORIGIN, status = "pending", timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") return null;
+  const ask = async (retried = false) => {
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch { return null; }
+    const query = status ? `?status=${encodeURIComponent(status)}` : "";
+    let response;
+    try {
+      response = await request({
+        url: `${apiOrigin}/v1/agent-hosts/assignments${query}`,
+        method: "GET",
+        timeoutMs: clampTimeout(timeoutMs),
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      });
+    } catch { return null; }
+    if (response.status === 401 && !retried) return ask(true);
+    if (response.status !== 200) return null;
+    const body = jsonOf(response.body ?? "");
+    return Array.isArray(body?.assignments) ? body.assignments : null;
+  };
+  return ask(false);
+}
+
+/** Creates a pending 1:1 cloud assistant assignment for a teammate
+ * (`POST /v1/agent-hosts/:hostId/assignments`). */
+export async function createAgentAssignment({ request, session, hostId, assignment, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") {
+    throw new Error("Sign in to Black 4 first.");
+  }
+  const run = async (retried = false) => {
+    const token = await session.accessToken({ force: retried });
+    const response = await request({
+      url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(hostId)}/assignments`,
+      method: "POST",
+      timeoutMs: clampTimeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(assignment ?? {}),
+    });
+    if (response.status === 401 && !retried) return run(true);
+    const body = jsonOf(response.body ?? "");
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(body?.message || body?.error || `Could not create personal assistant (HTTP ${response.status}).`);
+    }
+    return body?.assignment ?? body;
+  };
+  return run(false);
+}
+
+/** Cancels or declines a pending cloud assistant assignment
+ * (`DELETE /v1/agent-hosts/:hostId/assignments/:assignmentId`). */
+export async function revokeAgentAssignment({ request, session, hostId, assignmentId, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") {
+    throw new Error("Sign in to Black 4 first.");
+  }
+  const run = async (retried = false) => {
+    const token = await session.accessToken({ force: retried });
+    const response = await request({
+      url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(hostId)}/assignments/${encodeURIComponent(assignmentId)}`,
+      method: "DELETE",
+      timeoutMs: clampTimeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+    });
+    if (response.status === 401 && !retried) return run(true);
+    const body = jsonOf(response.body ?? "");
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(body?.message || body?.error || `Could not cancel assignment (HTTP ${response.status}).`);
+    }
+    return body?.assignment ?? body;
+  };
+  return run(false);
+}
+
+/** Marks a pending cloud agent assignment accepted with the newly created agent's
+ * Buzz pubkey (`POST /v1/agent-hosts/:hostId/assignments/:assignmentId/accept`). */
+export async function acceptAgentAssignment({ request, session, hostId, assignmentId, agentPubkey, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") {
+    throw new Error("Sign in to Black 4 first.");
+  }
+  const run = async (retried = false) => {
+    const token = await session.accessToken({ force: retried });
+    const response = await request({
+      url: `${apiOrigin}/v1/agent-hosts/${encodeURIComponent(hostId)}/assignments/${encodeURIComponent(assignmentId)}/accept`,
+      method: "POST",
+      timeoutMs: clampTimeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ agentPubkey }),
+    });
+    if (response.status === 401 && !retried) return run(true);
+    const body = jsonOf(response.body ?? "");
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(body?.message || body?.error || `Could not accept assignment (HTTP ${response.status}).`);
+    }
+    return body?.assignment ?? body;
+  };
+  return run(false);
+}
+
+const completedCreatePubkeys = new Map();
+
+function buzzAgentEntry(agents, pubkey) {
+  const target = typeof pubkey === "string" ? pubkey.trim().toLowerCase() : "";
+  if (!target) return null;
+  let list = [];
+  try { list = agents?.snapshot?.()?.agents ?? []; } catch { return null; }
+  return (Array.isArray(list) ? list : []).find(
+    (entry) => String(entry?.pubkey ?? "").trim().toLowerCase() === target,
+  ) ?? null;
+}
+
+function isListedInBuzz(agents, pubkey) {
+  const entry = buzzAgentEntry(agents, pubkey);
+  return Boolean(entry && !entry.unfinished && !entry.deleting);
+}
+
+function isUnfinishedInBuzz(agents, pubkey) {
+  const entry = buzzAgentEntry(agents, pubkey);
+  return Boolean(entry && entry.unfinished === true);
+}
+
+function resumableListedPubkey(agents, assignment) {
+  const cached = completedCreatePubkeys.get(assignment?.assignmentId);
+  if (typeof cached === "string" && cached) return cached;
+  const fromOffer = typeof assignment?.provisionedAgentPubkey === "string" && assignment.activatedAt
+    ? assignment.provisionedAgentPubkey.trim().toLowerCase()
+    : "";
+  if (fromOffer && isListedInBuzz(agents, fromOffer)) return fromOffer;
+  return "";
+}
+
+/** Accepts one assigned cloud assistant on behalf of the signed-in person:
+ * ensures their Buzz key is linked, creates (or finishes unfinished setup for)
+ * the agent under their verified Buzz identity (NIP-OA owner) on their
+ * business's cloud host with `assignmentId`, then records acceptance. Resumes
+ * `/accept` directly ONLY when Buzz has already finished creating and listing
+ * that exact agent key, so an interrupted Builderlab sign-in or unfinished
+ * setup stays pending and can complete cleanly via Finish setup. */
+export async function acceptAssignedCloudAgent({ agents, request, session, assignment, ensureLinked, apiOrigin = API_ORIGIN } = {}) {
+  if (!assignment?.assignmentId || !assignment?.hostId) {
+    throw new Error("Assignment details are incomplete.");
+  }
+  const finishAccept = async (pubkey) => {
+    await acceptAgentAssignment({
+      request,
+      session,
+      hostId: assignment.hostId,
+      assignmentId: assignment.assignmentId,
+      agentPubkey: pubkey,
+      apiOrigin,
+    });
+    completedCreatePubkeys.delete(assignment.assignmentId);
+    return { pubkey, assignment };
+  };
+
+  const resumedPubkey = resumableListedPubkey(agents, assignment);
+  if (resumedPubkey) {
+    return finishAccept(resumedPubkey);
+  }
+
+  if (!agents || typeof agents.create !== "function") {
+    throw new Error("This Buzz version cannot create cloud agents from settings.");
+  }
+  if (typeof ensureLinked === "function") {
+    await ensureLinked();
+  }
+  const provisionedKey = typeof assignment.provisionedAgentPubkey === "string"
+    ? assignment.provisionedAgentPubkey.trim().toLowerCase()
+    : "";
+  const typeKey = `ai.black4/cloud-${assignment.hostId}`;
+  const types = (() => { try { return agents.types?.() ?? []; } catch { return []; } })();
+  const matched = types.find((entry) => entry?.key === typeKey || entry?.id === `cloud-${assignment.hostId}`);
+  const targetType = matched?.key ?? typeKey;
+  const usesPool = assignment.billingMode === "business_pool";
+  let pubkey = "";
+  try {
+    const finished = provisionedKey && isUnfinishedInBuzz(agents, provisionedKey) && typeof agents.finish === "function"
+      ? await agents.finish(provisionedKey)
+      : await agents.create({
+          type: targetType,
+          name: assignment.name,
+          config: {
+            machine: assignment.hostId,
+            assignmentId: assignment.assignmentId,
+            harness: assignment.harness || "claude",
+            ...(assignment.model ? { model: assignment.model } : {}),
+            ...(assignment.effort ? { effort: assignment.effort } : {}),
+            instructions: assignment.instructions || "",
+            respondTo: assignment.respondTo || "owner-only",
+            dmRespondTo: assignment.dmRespondTo || "owner-only",
+            billingAccount: usesPool ? "business-pool" : "",
+            ...(usesPool ? { pays: "key" } : {}),
+            access: "full",
+          },
+        });
+    pubkey = finished?.pubkey ?? provisionedKey ?? "";
+  } catch (createError) {
+    try {
+      const freshRows = await fetchAgentAssignments({ request, session, status: "pending", apiOrigin });
+      const fresh = Array.isArray(freshRows)
+        ? freshRows.find((row) => row?.assignmentId === assignment.assignmentId)
+        : null;
+      const freshPubkey = resumableListedPubkey(agents, fresh);
+      if (freshPubkey) {
+        completedCreatePubkeys.set(assignment.assignmentId, freshPubkey);
+        return finishAccept(freshPubkey);
+      }
+    } catch {}
+    throw createError;
+  }
+  if (!pubkey) throw new Error("Buzz created the assistant without a public key.");
+  completedCreatePubkeys.set(assignment.assignmentId, pubkey);
+  return finishAccept(pubkey);
 }
 // The first `models` after a new Claude sign-in lists its models and proves the
 // default answers, which takes the machine some seconds; then it is cached.
@@ -4232,22 +4472,33 @@ export function agentDirectory(ask, hosts = MACHINES) {
     known.set(pubkey, { ...(known.get(pubkey) ?? {}), ...row });
     notify();
   };
+  // Hosts whose last list failed, with why: an agent no host has answered
+  // for is never guessed onto the default machine while one is unheard.
+  const failed = new Map(); // machine id -> error code ("approval", "door", ...)
   const refresh = () => {
     scan ??= Promise.all(list.map((machine) =>
       askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: list })
         .then((reply) => {
+          failed.delete(machine.id);
           for (const row of reply.agents ?? []) {
             if (row?.pubkey) known.set(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId),
               owner: typeof row.owner === "string" ? row.owner : undefined, signin: row.signin && typeof row.signin === "object" ? row.signin : undefined });
           }
         })
-        .catch(() => {})))
+        .catch((error) => { failed.set(machine.id, typeof error?.code === "string" ? error.code : "door"); })))
       .then(() => { notify(); })
       .finally(() => { scan = null; });
     return scan;
   };
+  /** Why some host could not list its agents: "approval" when the person's
+   * Black 4 sign-in needs approving again, else another code; null when all answered. */
+  const unheard = () => {
+    const codes = [...failed.values()];
+    return codes.length ? (codes.includes("approval") ? "approval" : codes[0]) : null;
+  };
   return {
     remember,
+    unheard,
     peek: (pubkey) => known.get(pubkey),
     /** Every agent seen, as [pubkey, { machine, owner, signin, … }]. */
     entries: () => [...known.entries()],
@@ -4256,6 +4507,11 @@ export function agentDirectory(ask, hosts = MACHINES) {
     async machine(pubkey) {
       if (known.has(pubkey)) return machineOf(known.get(pubkey).machine, list);
       if (list.length > 1) await refresh();
+      if (!known.has(pubkey) && list.length > 1) {
+        const why = unheard();
+        if (why === "approval") throw Object.assign(new Error(APPROVAL_TEXT), { code: "approval" });
+        if (why) throw Object.assign(new Error("Black 4 could not find which machine holds this agent: a machine did not answer. Try again shortly."), { code: why });
+      }
       return machineOf(known.get(pubkey)?.machine, list);
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -4263,11 +4519,14 @@ export function agentDirectory(ask, hosts = MACHINES) {
 }
 
 /** One short line under the agent's name: "Claude Code · Commerce Mac". */
-export function summaryOf(agent, directory, hosts = MACHINES) {
+export function summaryOf(agent, directory, hosts = MACHINES, home = null) {
   const seen = directory?.peek?.(agent?.pubkey);
-  const machine = machineOf(agent?.config?.machine ?? seen?.machine, hosts);
+  const named = agent?.config?.machine ?? seen?.machine;
+  // An agent of a cloud host's own type lives on that host, even before any host has listed it.
+  const machine = named === undefined && home ? home : machineOf(named, hosts);
   const harness = harnessLabel(agent?.config?.harness ?? seen?.harness);
   const line = harness ? `${harness} · ${machine.label}` : machine.label;
+  if (!seen && directory?.unheard?.() === "approval") return `${line} · Approve your Black 4 sign-in (Settings → Black 4)`;
   return signinNeed(seen?.signin) === "connect" ? `${line} · Needs Builderlab sign-in` : line;
 }
 
@@ -4284,11 +4543,13 @@ export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), dir
   return {
     async provision({ name, picture, community, config, signal }) {
       const settled = clean(config);
+      const { assignmentId, ...restConfig } = settled;
       if (!pending.has(name)) pending.set(name, requestId());
       const target = machineOf(settled.machine, list);
       const reply = await askMachine(ask, target, {
         op: "provision", name, community, requestId: pending.get(name),
-        ...(picture ? { picture } : {}), config: settled,
+        ...(typeof assignmentId === "string" && assignmentId ? { assignmentId } : {}),
+        ...(picture ? { picture } : {}), config: restConfig,
       }, { signal, hosts: list, approve: true });
       directory.remember(reply.pubkey, { machine: settled.machine, harness: settled.harness, respondTo: audienceValue(settled.respondTo, settled.businessId) });
       // Conversation levers chosen in the form: provision does not take them,
@@ -4299,10 +4560,14 @@ export function hardwareProvider(ask, requestId = () => crypto.randomUUID(), dir
       return { pubkey: reply.pubkey, ...(picture ? { picture } : {}) };
     },
     async activate({ pubkey, name, community, auth, config, signal }) {
-      const machine = config === undefined ? await directory.machine(pubkey) : machineOf(clean(config).machine, list);
+      const cleaned = config === undefined ? undefined : clean(config);
+      const machine = cleaned === undefined ? await directory.machine(pubkey) : machineOf(cleaned.machine, list);
+      const assignmentId = cleaned?.assignmentId;
+      const restConfig = cleaned ? (({ assignmentId: _ignored, ...rest }) => rest)(cleaned) : undefined;
       const reply = await askMachine(ask, machine, {
         op: "activate", pubkey, community, auth: [...auth],
-        ...(config === undefined ? {} : { config: clean(config) }),
+        ...(typeof assignmentId === "string" && assignmentId ? { assignmentId } : {}),
+        ...(restConfig === undefined ? {} : { config: restConfig }),
       }, { signal, hosts: list, approve: true });
       directory.remember(pubkey, { machine: machine.id });
       if (reply?.needsSignin) {
@@ -4421,7 +4686,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     robot: ["M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4", "M12 2v2", "M9 12v9", "M15 12v9", "M5 16l4 -2", "M15 14l4 2", "M9 18h6", "M10 8v.01", "M14 8v.01"],
     link: ["M9 15l6 -6", "M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464", "M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"],
     // chevron-up, chevron-down, currency-dollar, users, alert-triangle, minus
-    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6",
+    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6", right: "M9 6l6 6l-6 6",
     money: ["M16.7 8a3 3 0 0 0 -2.7 -2h-4a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6h-4a3 3 0 0 1 -2.7 -2", "M12 3v3m0 12v3"],
     people: ["M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0", "M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2", "M16 3.13a4 4 0 0 1 0 7.75", "M21 21v-2a4 4 0 0 0 -3 -3.85"],
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
@@ -4770,10 +5035,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A panel's whole surface (a Subview's frame), which knows when it has focus. */
   const Surface = ({ label, onFocus, onBlur, children }) =>
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
-  /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). */
-  const PanelBody = ({ fit = false, children }) =>
+  /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
+   * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
+  const PanelBody = ({ fit = false, narrow = false, children }) =>
     h("div", { "data-buzz-ui": "", style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
-      ...each(children));
+      ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
   const Fill = ({ children }) => h("div", { style: { flex: 1, minHeight: 0, display: "flex" } }, ...each(children));
@@ -5000,13 +5266,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
-  const Chip = ({ label, glyph, picture, title, tone }) =>
-    h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
-      // `picture`: a product's own mark (a data URL) in place of a glyph.
-      picture ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true },
-        h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
+  const Chip = ({ label, glyph, picture, pictures, title, tone }) => {
+    const marks = Array.isArray(pictures) && pictures.length ? pictures.filter(Boolean).slice(0, 3) : picture ? [picture] : [];
+    return h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
+      // `picture` / `pictures`: product marks (data URLs) on a crisp light tile so SVGs read clearly in light & dark mode.
+      marks.length ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", gap: "2px" } },
+        ...marks.map((src, idx) => h("span", { key: idx, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "16px", height: "16px", borderRadius: "4px", background: "#fff", padding: "1px", boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
+          h("img", { src, alt: "", width: 14, height: 14, style: { display: "block", width: "100%", height: "100%", objectFit: "contain" } }))))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  };
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
   const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
@@ -5186,6 +5455,32 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     return h("div", { "data-buzz-ui": "", "aria-busy": true, style: { display: "grid", gap: "var(--space-4)" } }, h("span", { className: "sr-only", role: "status" }, "Loading"), ...rows);
   };
 
+  /** RadioGroup.tsx and Radio (variant "card" or "default"): one choice among
+   * a few. Each option is a card (`title`, one-line `description`); the
+   * chosen one takes Buzz's selected tint. The label activates the radio, as
+   * Buzz's does, so the whole card is the hit target. */
+  const ChoiceCards = ({ label, value, onChange, options = [], disabled = false, variant = "card", size = "md" }) => {
+    const base = React.useId();
+    const kind = variant === "default" ? "default" : "card";
+    const dim = size === "sm" ? "sm" : "md";
+    return h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, className: "buzz-radio-group", "data-size": dim },
+      ...options.map((option, index) => {
+        const checked = option.id === value;
+        const off = disabled || !!option.disabled;
+        const controlId = `${base}-${index}`;
+        return h("label", { key: option.id, className: "buzz-choice", "data-variant": kind, "data-size": dim, htmlFor: controlId },
+          h("button", { type: "button", id: controlId, role: "radio", "aria-checked": checked, "aria-labelledby": `${controlId}-label`,
+              "aria-describedby": option.description ? `${controlId}-description` : undefined, disabled: off,
+              "data-buzz-ui": "", className: "buzz-radio", "data-variant": kind, "data-size": dim,
+              "data-checked": checked ? "" : undefined, "data-disabled": off ? "" : undefined,
+              onClick: () => { if (!off && !checked) onChange?.(option.id); } },
+            checked ? h("span", { className: "buzz-radio-indicator" }) : null),
+          h("span", null,
+            h("span", { id: `${controlId}-label`, className: "buzz-choice-label" }, option.title),
+            option.description ? h("span", { id: `${controlId}-description`, className: "buzz-choice-description" }, option.description) : null));
+      }));
+  };
+
   /** Checkbox.tsx (Base UI Checkbox.Root) without its label: the row names it. */
   const Checkbox = ({ checked, onCheckedChange, label, disabled, size = "md" }) =>
     h("button", { type: "button", role: "checkbox", "aria-checked": !!checked, "aria-label": label, disabled,
@@ -5216,7 +5511,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "0 0 auto" } }, meta) : null),
                 subtitle ? h("span", { className: "text-body-sm text-subtle", style: { maxInlineSize: "64ch", overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, subtitle) : null,
                 chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
-                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, tone: chip.tone }))) : null,
+                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
@@ -5239,7 +5534,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
    * bottom of the queue rail (e.g. keyboard shortcuts). */
-  const Split = ({ label, list, listHeader, listFooter, detail, showing = false }) => {
+  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
     const box = React.useRef(null);
     const [narrow, setNarrow] = React.useState(false);
     React.useLayoutEffect(() => {
@@ -5251,7 +5546,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, []);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
-      narrow && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
+      // `collapsed`: the detail takes the whole width (Reviews' focus on one item).
+      (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
         h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
@@ -5298,10 +5594,40 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
       ...each(children).filter(Boolean).map((child, index) => h("div", { key: index, style: { gridArea: "1 / 1", display: "flex", minHeight: 0, overflow: "hidden" } }, child)));
-  /** A picture of the work filling the canvas (an image, or the platform's capture of a page). */
-  const CanvasImage = ({ src, alt }) => src
-    ? h("img", { src, alt, style: { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } })
-    : h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+  /** A picture of the work in the canvas (an image, or the platform's capture
+   * of a page). A tall one (a whole page) is shown at the canvas's width from
+   * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
+   * makes it a button (open it bigger). */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view" }) => {
+    // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
+    const [measured, setMeasured] = React.useState(null);
+    const tall = !!src && measured?.src === src && measured.tall;
+    const measure = (node) => {
+      if (!node?.naturalWidth) return;
+      const next = node.naturalHeight > node.naturalWidth * 1.4;
+      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next }));
+    };
+    if (!src) return h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+    const picture = h("img", { src, alt, ref: (node) => { if (node?.complete) measure(node); },
+      onLoad: (event) => measure(event.currentTarget),
+      style: tall
+        ? { display: "block", width: "100%", maxWidth: "80rem", height: "auto", margin: "0 auto", alignSelf: "flex-start" }
+        : { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } });
+    if (!onOpen) return picture;
+    return h("button", { type: "button", "aria-label": `${openLabel}: ${alt}`, title: openLabel, onClick: onOpen,
+      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall ? "flex-start" : "stretch" } }, picture);
+  };
+  /** Now / After, as two clear choices above the work (not a small toggle):
+   * each says what it shows. `items`: [{ value, label, detail }]. */
+  const ViewSwitch = ({ label, value, onChange, items }) =>
+    h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap", minWidth: 0 } },
+      ...items.map((item) => {
+        const on = item.value === value;
+        return h("button", { key: item.value, type: "button", role: "radio", "aria-checked": on, "data-buzz-ui": "", className: "buzz-button",
+            "data-variant": on ? "prominent" : "outline", "data-size": "sm", "data-button-shape": "capsule",
+            onClick: () => { if (!on) onChange(item.value); } },
+          h("span", { className: "buzz-button-label" }, item.detail ? `${item.label} · ${item.detail}` : item.label));
+      }));
   /** A quiet line of short values (the stake, the facts), wrapped in full:
    * the mark stays beside its first line. */
   const QuietLine = ({ glyph, children }) =>
@@ -5336,23 +5662,30 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       footer ?? null);
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
-    h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
+    h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, width: "100%", display: "grid" } }, ...each(children));
   /** One row in a message's card: the question, its live state, Open or custom actions. */
   /** A table cell's identity: the avatar held beside its lines (as MessageRow lays out its avatar), never wrapped above them. */
   const AvatarCell = ({ avatar, children }) =>
     h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
       avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
       h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
-  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", actions }) =>
-    h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
-      thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
-        : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
-      h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
-        h("span", { className: "text-label-sm text-standard", style: { overflowWrap: "anywhere" } }, title),
-        loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
-          : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
+  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, actions }) => {
+    const media = thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
+      : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null;
+    const copy = h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+      h("span", { className: "text-label-sm text-standard", style: { overflowWrap: "anywhere" } }, title),
+      loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
+        : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null);
+    const body = onActivate
+      ? h("button", { type: "button", "aria-expanded": false, "aria-label": activateLabel, onClick: onActivate,
+          style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem", padding: 0, border: 0, background: "transparent", color: "inherit", textAlign: "left", cursor: "pointer" } },
+          media, copy)
+      : h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem" } }, media, copy);
+    return h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-2) var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
+      body,
       actions ? h("span", { className: "flex flex-wrap items-center gap-2", style: { flex: "none" } }, ...each(actions))
         : onOpen ? h(Button, { size: "sm", variant: "outline", onClick: onOpen }, openLabel) : null);
+  };
 
   // Text, in the roles Buzz's pages write.
   const Title = (text, props = {}) => h("h2", { ...props, className: "text-heading" }, text);
@@ -5372,7 +5705,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "v1.0.12-preview.5-2-g54aa56bbb";
+  const COPIED_FROM = "v1.0.12-preview.5-98-g8be3bc7c5";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -5394,7 +5727,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".portrait > :is(img, video) {\n  width: 100%;\n  height: 100%;\n  object-fit: contain;\n}",
      ".name {\n  \n  margin-block: calc(-1 * var(--space-2)) var(--space-2);\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}",
      ".identity .name {\n  margin-block: 0;\n}",
-     ".agentCard .portrait:has(> [class~=\"buzz-avatar-status\"]) {\n  width: clamp(3rem, 12cqw, 6rem);\n  height: clamp(3rem, 12cqw, 6rem);\n}",
+     ".agentCard\n.portrait:has(\n  >  [class~=\"buzz-avatar-status\"]\n) {\n  width: clamp(3rem, 12cqw, 6rem);\n  height: clamp(3rem, 12cqw, 6rem);\n}",
      ".agentCard .portrait > [class~=\"buzz-avatar-status\"] {\n  width: 100%;\n  height: 100%;\n}",
      ".detail {\n  display: flex;\n  align-items: center;\n  gap: var(--space-1);\n  max-width: 100%;\n  color: var(--text-secondary);\n  font-size: var(--text-body-sm-size, 0.8125rem);\n}",
      ".agentCard .detail {\n  min-height: var(--space-6);\n}",
@@ -5921,6 +6254,102 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, h(StatusDot, { tone, size: 7 }), children);
   };
 
+  /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
+  const QuotaMeter = ({ label, percent, detail, muted = false, text = null }) => h("div", {
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0 },
+  }, Strong(text ?? `${label} · ${Number(percent.toFixed(1))}% left`),
+  h("div", {
+    role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+    style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
+  }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
+    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-categorical-amber)" : "var(--text-navigation-unread)" } })),
+  Caption(detail));
+
+  /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. `color` is the bar's
+   * color (a provider's brand); it turns red at 15% or less unless `muted`. */
+  const LeftMeter = ({ percent, text, detail, muted = false, label, color = null, width = null }) => {
+    const tone = muted ? "var(--text-secondary)" : percent <= 15 ? "var(--text-danger)" : color ?? "var(--text-navigation-unread)";
+    return h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", maxWidth: "24rem", minWidth: 0, width: width ?? undefined } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)" } },
+        h("div", { role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+          style: { flex: 1, height: 6, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" } },
+        h("div", { style: { width: `${Math.max(0, Math.min(100, percent))}%`, height: "100%", borderRadius: "var(--radius-pill)", background: tone } })),
+        h("span", { className: "text-label-sm tabular-nums", style: { flex: "none", minWidth: "4.5rem", textAlign: "right",
+          color: percent <= 15 && !muted ? "var(--text-danger)" : undefined } }, text)),
+      detail ? Caption(detail) : null);
+  };
+
+  /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
+  const LogoTile = ({ src, size = 20, title, accent = false }) => h("span", { "aria-hidden": true, title, style: { display: "inline-flex", alignItems: "center",
+    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.28), background: "#fff",
+    boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
+  h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
+
+  /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
+   * or its image when `src` is given. */
+  const TILE_TEXT = { blue: "var(--text-categorical-blue)", green: "var(--text-categorical-green)", purple: "var(--text-categorical-purple)", amber: "var(--text-categorical-amber)" };
+  const TILE_SURFACE = { blue: "var(--surface-categorical-blue)", green: "var(--surface-categorical-green)", purple: "var(--surface-categorical-purple)", amber: "var(--surface-categorical-amber)" };
+  const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
+    ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
+    : h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: size, height: size,
+      flex: "none", borderRadius: 4, fontSize: Math.round(size * 0.56), fontWeight: 600,
+      color: TILE_TEXT[color] ?? TILE_TEXT.blue, background: TILE_SURFACE[color] ?? TILE_SURFACE.blue } },
+    ((String(label).match(/[A-Za-z0-9]/g) ?? ["?"])[0]).toUpperCase());
+
+  /** A mark beside a label, as a section heading shows a provider: [logo] Claude. */
+  const IconLabel = ({ icon: mark, children }) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)" } }, mark, children);
+
+  /** A titled list on an overview page: a small heading with a count or note at its end, then hairline-separated rows. */
+  const ListSection = ({ title, meta = null, action = null, children }) => h("section", { "aria-label": title,
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-2)" } },
+    h("div", { className: "flex items-center justify-between gap-2", style: { paddingInline: "var(--space-1)" } },
+      h("h3", { className: "text-label-sm text-subtle", style: { margin: 0 } }, title),
+      h("span", { className: "flex items-center gap-2" }, meta != null ? h("span", { className: "text-caption text-subtle tabular-nums" }, meta) : null, action)),
+    h("div", { role: "list", style: { display: "flex", flexDirection: "column", border: "1px solid var(--border-standard)",
+      borderRadius: "var(--radius-card)", overflow: "hidden", background: "var(--surface-panel)" } }, children));
+
+  /** One row of a ListSection: [leading] title, a muted subtitle beside it, figures at the end, then actions. The whole row
+   * is the button when `onClick` is given; actions stay their own buttons. */
+  const ListRow = ({ leading = null, title, subtitle = null, figures = [], trailing = null, onClick, tone = null }) => h("div", {
+    role: "listitem", "data-buzz-ui": "",
+    style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minHeight: "2.75rem", padding: "var(--space-1) var(--space-3)",
+      borderTop: "1px solid var(--border-standard)", marginTop: -1 },
+  },
+    h("button", { type: "button", onClick, disabled: !onClick,
+      style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "var(--space-3)", background: "transparent", border: 0,
+        padding: "var(--space-1) 0", textAlign: "left", cursor: onClick ? "pointer" : "default", color: "inherit" } },
+      tone ? h(StatusDot, { tone, size: 7 }) : null,
+      leading,
+      h("span", { style: { display: "flex", alignItems: "baseline", gap: "var(--space-2)", minWidth: 0, flex: "1 1 auto" } },
+        h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "none", maxWidth: "60%" } }, title),
+        subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, subtitle) : null),
+      ...figures.filter((f) => f != null && f !== false).map((figure, index) => typeof figure === "string" || typeof figure === "number"
+        ? h("span", { key: index, className: "text-caption text-subtle tabular-nums whitespace-nowrap", style: { flex: "none" } }, figure)
+        : h("span", { key: index, style: { flex: "none", display: "inline-flex", alignItems: "center" } }, figure))),
+    trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
+
+  /** Short text in a tone: "1 down" in red, "3 working" beside a working dot. */
+  const ToneText = ({ tone = "unknown", dot = false, children }) => h("span", { className: "text-caption tabular-nums whitespace-nowrap",
+    style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", color: tone === "down" ? "var(--text-danger)" : "var(--text-secondary)" } },
+  dot ? h(StatusDot, { tone, size: 6 }) : null, children);
+
+  /** A status as Buzz lists draw it: a dot and plain words, no pill. `title` explains it on hover. */
+  const DotLabel = ({ tone = "unknown", title, children }) => h("span", { title, className: "text-label-sm text-standard",
+    style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", minWidth: 0, color: tone === "down" ? "var(--text-danger)" : undefined } },
+  h(StatusDot, { tone, size: 7 }), h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, children));
+
+  /** A scrolling page body whose content sits in a centered column (`maxWidth`), as Buzz's settings and notes pages read. */
+  const CenteredScroll = ({ maxWidth = "64rem", gap = 6, children }) => h("div", { style: { flex: 1, minHeight: 0, overflow: "auto" } },
+    h("div", { style: { maxWidth, margin: "0 auto", padding: "var(--space-5) var(--space-5) var(--space-8)", display: "flex", flexDirection: "column",
+      gap: `var(--space-${gap})` } }, children));
+
+  /** A line of small print where a host card has no row: "Loading…". */
+  const CardNote = ({ children }) => h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)" } }, children);
+
+  const QuotaMeters = ({ children }) => h("div", {
+    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
+  }, children);
+
   /** Keycap hint (⌘K, /, ↵). */
   const Kbd = ({ children }) =>
     h("kbd", {
@@ -5992,43 +6421,35 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     if (!items.length) return null;
     const shown = collapsed ? [] : all ? items : items.slice(0, limit);
     const overflow = items.length - shown.length;
+    // One quiet line per alert, as Buzz lists read: what happened, what to do, then its action. No cards on a tinted band.
     return h("section", {
       "aria-label": title,
-      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
-        borderBottom: "1px solid var(--border-standard)",
-        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", padding: "var(--space-2) var(--space-3)", borderBottom: "1px solid var(--border-standard)" },
     },
       h("div", { className: "flex items-center justify-between gap-2" },
         h("div", { className: "flex items-center gap-2" },
           h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
           h("span", { className: "text-label-sm text-standard" }, title),
           h("span", { className: "text-caption text-subtle tabular-nums" }, countLabel ? countLabel(items.length) : String(items.length))),
-        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
-      !collapsed ? h("div", {
-        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(18rem, 1fr))", gap: "var(--space-2)" },
-      }, ...shown.map((item, idx) => h("div", {
+        h("span", { className: "flex items-center gap-1" },
+          !collapsed && (overflow > 0 || all) && items.length > limit
+            ? h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`) : null,
+          onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null)),
+      ...shown.map((item, idx) => h("div", {
         key: item.id ?? `${item.title}-${idx}`,
-        // What happened, what to do (it may wrap), then the action on its own line: the button never squeezes the words.
-        style: { display: "flex", flexDirection: "column", alignItems: "stretch", gap: "var(--space-2)",
-          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
-          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+        style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, minHeight: "2.25rem",
+          borderTop: idx ? "1px solid var(--border-standard)" : undefined },
       },
         h("button", {
           type: "button", onClick: () => onSelect?.(item),
-          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
-            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+          style: { display: "flex", alignItems: "baseline", gap: "var(--space-2)", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: "var(--space-1) 0", cursor: "pointer", color: "inherit" },
         },
-          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
-            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
-            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
-          item.detail ? h("span", { className: "text-caption text-subtle",
-            style: { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, item.detail) : null),
-        (item.action && onAction) || (item.jump && onJump) ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } },
-          item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
-          item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null) : null))) : null,
-      !collapsed && (overflow > 0 || all) && items.length > limit
-        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
-        : null);
+          h("span", { style: { alignSelf: "center", display: "inline-flex" } }, h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 })),
+          h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "none", maxWidth: "45%" } }, item.title),
+          item.detail ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, item.detail) : null),
+        item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
+        item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null)));
   };
 
   /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
@@ -6193,7 +6614,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Responsive 3-pane Command Center workspace (top strip, attention lane, left community rail, center main, right agent drawer). */
-  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details" }) => {
+  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details", mainMaxWidth = null }) => {
     const box = React.useRef(null);
     const [width, setWidth] = React.useState(1280);
     React.useLayoutEffect(() => {
@@ -6220,7 +6641,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } }, rail)) : null,
         !(narrow && drawer) ? h("div", { style: { ...pane, flex: 1 } },
           mainHeader ? h("div", { style: { flex: "0 0 auto" } }, mainHeader) : null,
-          h("div", { style: { ...pane, flex: 1 } }, main)) : null,
+          h("div", { style: { ...pane, flex: 1, ...(mainMaxWidth ? { width: "100%", maxWidth: mainMaxWidth, margin: "0 auto" } : {}) } }, main)) : null,
         drawer ? h("aside", {
           "aria-label": drawerLabel,
           style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)", borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" },
@@ -6304,11 +6725,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
 
-  return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -6323,6 +6744,7 @@ export { buzzUi };
 // party. Brand marks remain the property of their respective owners.
 /** By Platform Control's provider key (providerLogoKey). */
 const REVIEW_PROVIDER_LOGOS = Object.freeze({
+  "black4": BLACK4_MARK,
   "acumatica": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNzAiIGhlaWdodD0iNzAiIHZpZXdCb3g9IjAgMCA3MCA3MCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZyBmaWx0ZXI9InVybCgjZmlsdGVyMF9kXzMxMjdfMTA3KSI+PHBhdGggZD0iTTU3LjAwMSAzNy4yMTI3VjUyLjk5ODNINDEuMjE1M0MzNi44NDkxIDUyLjk5ODMgMzIuOTMwNyA1MS4yMDcxIDMwLjA3NTggNDguMzUyMkMyNy4yMjEgNDUuNDk3NCAyNS40Mjk3IDQxLjUyMyAyNS40Mjk3IDM3LjIxMjdDMjUuNDI5NyAzNi41OTcgMjUuNDg1NyAzNS45ODEyIDI1LjU0MTYgMzUuMzY1NEMyOC40NTI1IDM5LjAwNCAzMi44NzQ3IDQxLjI5OTEgMzcuODU2NyA0MS4yOTkxSDQ1LjMwMTdWMzMuNzk4MUM0NS4zMDE3IDI4LjgxNjEgNDMuMDA2NiAyNC4zOTM5IDM5LjM2ODEgMjEuNDgzQzM5LjkyNzggMjEuNDI3MSA0MC41NDM2IDIxLjM3MTEgNDEuMTU5MyAyMS4zNzExQzQ5Ljg5MTggMjEuNDI3MSA1Ny4wMDEgMjguNDgwMiA1Ny4wMDEgMzcuMjEyN1oiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8zMTI3XzEwNykiLz48cGF0aCBkPSJNMzAuMDE3MSA0OC4zNTIxQzMyLjg3MiA1MS4yMDcgMzYuODQ2NCA1Mi45OTgyIDQxLjE1NjYgNTIuOTk4MkgzNC45OTkxQzI4Ljk1MzYgNTIuOTk4MiAyMy40MTE4IDUwLjUzNTIgMTkuNDM3NCA0Ni41NjA4QzE1LjQ2MyA0Mi41ODY0IDEzIDM3LjEwMDcgMTMgMzAuOTk5MUMxMyAxOC44NTIgMjIuODUyIDkgMzQuOTk5MSA5QzM4LjU4MTcgOSA0MS45OTYzIDkuODk1NjQgNDUuMDE5MSAxMS40MDdDNDIuODkxOSAxMC4zNDM1IDQwLjM3MyA5LjcyNzcxIDM3Ljg1NCA5LjcyNzcxQzMzLjQ4NzcgOS43Mjc3MSAyOS41NjkzIDExLjUxOSAyNi43MTQ1IDE0LjM3MzhDMjMuODU5NiAxNy4yMjg3IDIyLjA2ODMgMjEuMjAzMSAyMi4wNjgzIDI1LjUxMzNDMjIuMDY4MyAyNy4zNjA2IDIyLjQwNDIgMjkuMTUxOSAyMi45NjQgMzAuODMxMkMyMy41Nzk3IDMyLjUxMDUgMjQuNDE5NCAzNC4wMjE5IDI1LjQ4MyAzNS4zNjU0QzI1LjQyNyAzNS45ODExIDI1LjM3MSAzNi41OTY5IDI1LjM3MSAzNy4yMTI2QzI1LjQyNyA0MS41Nzg5IDI3LjE2MjMgNDUuNDk3MyAzMC4wMTcxIDQ4LjM1MjFaIiBmaWxsPSJ1cmwoI3BhaW50MV9saW5lYXJfMzEyN18xMDcpIi8+PHBhdGggZD0iTTU2Ljk5ODkgMzAuOTk5OVYzNy4yMTM0QzU2Ljk5ODkgMjguNDgxIDQ5Ljk0NTggMjEuNDI3OCA0MS4yMTMzIDIxLjQyNzhDMzMuMDk2NiAyMS40Mjc4IDI2LjQzNTMgMjcuNTI5MyAyNS41Mzk2IDM1LjM2NjJDMjQuNDc2MSAzNC4wMjI3IDIzLjU4MDQgMzIuNTExMyAyMy4wMjA2IDMwLjgzMkMyMi40MDQ5IDI5LjE1MjcgMjIuMTI1IDI3LjQxNzQgMjIuMTI1IDI1LjUxNDFDMjIuMTI1IDIxLjE0NzkgMjMuOTE2MyAxNy4yMjk1IDI2Ljc3MTEgMTQuMzc0NkMyOS42MjYgMTEuNTE5OCAzMy42MDA0IDkuNzI4NTIgMzcuOTEwNiA5LjcyODUyQzQwLjQyOTYgOS43Mjg1MiA0Mi44OTI2IDEwLjM0NDMgNDUuMDc1NyAxMS40MDc4SDQ1LjEzMTdDNTIuMTI4OSAxNS4wNDY0IDU2Ljk5ODkgMjIuNDkxNCA1Ni45OTg5IDMwLjk5OTlaIiBmaWxsPSJ1cmwoI3BhaW50Ml9saW5lYXJfMzEyN18xMDcpIi8+PC9nPjxkZWZzPjxmaWx0ZXIgaWQ9ImZpbHRlcjBfZF8zMTI3XzEwNyIgeD0iMCIgeT0iMCIgd2lkdGg9IjcwIiBoZWlnaHQ9IjcwIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiLz48ZmVDb2xvck1hdHJpeCBpbj0iU291cmNlQWxwaGEiIHR5cGU9Im1hdHJpeCIgdmFsdWVzPSIwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAxMjcgMCIgcmVzdWx0PSJoYXJkQWxwaGEiLz48ZmVPZmZzZXQgZHk9IjQiLz48ZmVHYXVzc2lhbkJsdXIgc3RkRGV2aWF0aW9uPSIyIi8+PGZlQ29tcG9zaXRlIGluMj0iaGFyZEFscGhhIiBvcGVyYXRvcj0ib3V0Ii8+PGZlQ29sb3JNYXRyaXggdHlwZT0ibWF0cml4IiB2YWx1ZXM9IjAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAuMjUgMCIvPjxmZUJsZW5kIG1vZGU9Im5vcm1hbCIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0iZWZmZWN0MV9kcm9wU2hhZG93XzMxMjdfMTA3Ii8+PGZlQmxlbmQgbW9kZT0ibm9ybWFsIiBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJlZmZlY3QxX2Ryb3BTaGFkb3dfMzEyN18xMDciIHJlc3VsdD0ic2hhcGUiLz48L2ZpbHRlcj48bGluZWFyR3JhZGllbnQgaWQ9InBhaW50MF9saW5lYXJfMzEyN18xMDciIHgxPSIyOS43NTg3IiB5MT0iNDguMzc0NyIgeDI9IjUzLjI0MjEiIHkyPSIzNC4yMDciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBzdG9wLWNvbG9yPSIjMDA2NDlDIi8+PHN0b3Agb2Zmc2V0PSIwLjExIiBzdG9wLWNvbG9yPSIjMDg3NUFDIi8+PHN0b3Agb2Zmc2V0PSIwLjM3IiBzdG9wLWNvbG9yPSIjMUE5QUNGIi8+PHN0b3Agb2Zmc2V0PSIwLjYyIiBzdG9wLWNvbG9yPSIjMjhCNUU5Ii8+PHN0b3Agb2Zmc2V0PSIwLjgzIiBzdG9wLWNvbG9yPSIjMzBDNkY5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMzNDQ0ZGIi8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9InBhaW50MV9saW5lYXJfMzEyN18xMDciIHgxPSIzNS4xMTkzIiB5MT0iNi45NzIwNSIgeDI9IjI0LjQ2MzMiIHkyPSI1MS43MjcxIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzAwNjQ5QyIvPjxzdG9wIG9mZnNldD0iMC4xMSIgc3RvcC1jb2xvcj0iIzA4NzVBQyIvPjxzdG9wIG9mZnNldD0iMC4zNyIgc3RvcC1jb2xvcj0iIzFBOUFDRiIvPjxzdG9wIG9mZnNldD0iMC42MiIgc3RvcC1jb2xvcj0iIzI4QjVFOSIvPjxzdG9wIG9mZnNldD0iMC44MyIgc3RvcC1jb2xvcj0iIzMwQzZGOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzMzQ0NGRiIvPjwvbGluZWFyR3JhZGllbnQ+PGxpbmVhckdyYWRpZW50IGlkPSJwYWludDJfbGluZWFyXzMxMjdfMTA3IiB4MT0iNTYuNTE2NyIgeTE9IjMwLjczMyIgeDI9IjIzLjc3MzkiIHkyPSIxOS4zMDIxIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzAwNjQ5QyIvPjxzdG9wIG9mZnNldD0iMC4xMSIgc3RvcC1jb2xvcj0iIzA4NzVBQyIvPjxzdG9wIG9mZnNldD0iMC4zNyIgc3RvcC1jb2xvcj0iIzFBOUFDRiIvPjxzdG9wIG9mZnNldD0iMC42MiIgc3RvcC1jb2xvcj0iIzI4QjVFOSIvPjxzdG9wIG9mZnNldD0iMC44MyIgc3RvcC1jb2xvcj0iIzMwQzZGOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzMzQ0NGRiIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjwvc3ZnPgo=",
   "ahrefs": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjIiIGhlaWdodD0iNjIiIHZpZXdCb3g9IjAgMCA2MiA2MiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNMTYuNzYzMiAxOC41MzE1SDM4LjQ0NFYyNC42MzkzTDMwLjI5MDMgMjUuMjY3N0MxNy4xMjQ2IDI2LjI1MjcgMTMgMjkuNzUxMyAxMyAzOS41Mzg1VjQxLjUxNDJDMTMgNDguNjkyMiAxOC4wMTc1IDUzIDI1LjcyNDYgNTNDMzEuODE1OCA1MyAzNS4yOTIxIDUxLjU2MjIgMzkuNjEzMyA0Ny4xNDI3SDQwLjMwOTZWNTEuODEyNUg0OVY5SDE2Ljc2MzJWMTguNTMxNVpNMzguNDQ0IDM5LjE3NjVDMzUuNzg2MyA0MS44NzA5IDMxLjcyNTQgNDMuNjY1NCAyOC40MDg3IDQzLjY2NTRDMjQuODI2MyA0My42NjU0IDIzLjMwNiA0Mi4zMTgxIDIzLjM5MTIgMzkuMzU3NEMyMy40ODE2IDM1LjIyNTMgMjQuNzU3OSAzNC4yNDAyIDMxLjg5NTUgMzMuNjExOUwzOC40MzMyIDMyLjk4MzZMMzguNDQ0IDM5LjE3NjVaIiBmaWxsPSIjRkY4RDAwIi8+PC9zdmc+",
   "airtable": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2MiIgaGVpZ2h0PSI2MiIgZmlsbD0ibm9uZSIgdmlld0JveD0iMCAwIDYyIDYyIj48ZyBjbGlwLXBhdGg9InVybCgjQSkiPjxwYXRoIGQ9Ik0yOC40MDEgMTMuNDU5bC0xNi4xOTggNi43MDNhMS4wOSAxLjA5IDAgMCAwIC4wMTUgMi4wMTJsMTYuMjY2IDYuNDVjMS40MjkuNTY3IDMuMDIxLjU2NyA0LjQ1IDBMNDkuMiAyMi4xNzNhMS4wOSAxLjA5IDAgMCAwIC4wMTUtMi4wMTFsLTE2LjE5OC02LjcwM2MtMS40NzgtLjYxMS0zLjEzOC0uNjExLTQuNjE2IDAiIGZpbGw9IiNmY2I0MDAiLz48cGF0aCBkPSJNMzIuMTUyIDMyLjE0NlY0OC4yNmMwIC43NjYuNzczIDEuMjkxIDEuNDg1IDEuMDA5bDE4LjEyNS03LjAzNWMuMjAyLS4wOC4zNzUtLjIxOS40OTgtLjM5OXMuMTg4LS4zOTIuMTg3LS42MVYyNS4xMTFjMC0uNzY2LS43NzMtMS4yOTEtMS40ODUtMS4wMDlsLTE4LjEyNSA3LjAzNWMtLjIwMi4wOC0uMzc1LjIxOS0uNDk4LjM5OXMtLjE4Ny4zOTItLjE4Ny42MDl6IiBmaWxsPSIjMThiZmZmIi8+PHBhdGggZD0iTTI3LjkxOSAzMi45NzdsLTUuMzc5IDIuNTk3LS41NDYuMjY0LTExLjM1NSA1LjQ0MWMtLjcyLjM0Ny0xLjYzOS0uMTc3LTEuNjM5LS45NzdWMjUuMTc4YzAtLjI4OS4xNDgtLjUzOS4zNDctLjcyNy4wODItLjA4MS4xNzQtLjE1MS4yNzUtLjIwNi4yNzEtLjE2My42NTgtLjIwNi45ODctLjA3NmwxNy4yMTkgNi44MjNjLjg3NS4zNDcuOTQ0IDEuNTczLjA5IDEuOTg2eiIgZmlsbD0iI2Y4MmI2MCIvPjxwYXRoIGQ9Ik0yNy45MTkgMzIuOTc3bC01LjM3OSAyLjU5N0w5LjM0NyAyNC40NTFjLjA4Mi0uMDgxLjE3NC0uMTUxLjI3NS0uMjA2LjI3MS0uMTYzLjY1OC0uMjA2Ljk4Ny0uMDc2bDE3LjIxOSA2LjgyM2MuODc1LjM0Ny45NDQgMS41NzMuMDkgMS45ODZ6IiBmaWxsPSIjMDAwIiBmaWxsLW9wYWNpdHk9Ii4yNSIvPjwvZz48ZGVmcz48Y2xpcFBhdGggaWQ9IkEiPjxwYXRoIGZpbGw9IiNmZmYiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDkgMTMpIiBkPSJNMCAwaDQ0djM2LjgzOEgweiIvPjwvY2xpcFBhdGg+PC9kZWZzPjwvc3ZnPg==",
@@ -6461,6 +6883,7 @@ function reviewListed(queue) {
       out.push({ id: reviewItemId(review.businessId, review.assetId, item.key), businessId: review.businessId, businessName: review.businessName,
         assetId: review.assetId, reviewTitle: review.title, key: item.key, version: item.version, title: item.title, question: item.question,
         stake: item.stake, age: item.age, brief: item.brief, workType: item.workType, threadId: item.threadId ?? review.threadId ?? null,
+        targets: Array.isArray(item.targets) ? item.targets : null, change: item.change ?? null,
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
         assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
@@ -6629,9 +7052,11 @@ function reviewHeadline({ question, title, reviewTitle } = {}) {
  * `{ name, state: "known" | "erased" | "report" }`, or null when nothing is
  * pinned. `report`: a document's feedback, which writes nothing. */
 const REVIEW_PROVIDER_NAMES = Object.freeze({
+  black4: "Black 4",
   "google-tag-manager": "Google Tag Manager", "google-ads": "Google Ads", "google-analytics": "Google Analytics", "search-console": "Google Search Console",
   "google-workspace": "Google Workspace", "google-marketing": "Google Marketing", "google-calendar": "Google Calendar", "google-drive": "Google Drive",
   "google-docs": "Google Docs", "google-sheets": "Google Sheets", "google-slides": "Google Slides", "microsoft-graph": "Microsoft 365",
+  "microsoft-ads": "Microsoft Advertising", "bing-ads": "Microsoft Advertising", "prismic-mcp": "Prismic",
   "zoho-crm": "Zoho CRM", "zoho-campaigns": "Zoho Campaigns",
   acumatica: "Acumatica", ahrefs: "Ahrefs", airtable: "Airtable", asana: "Asana", canva: "Canva", framer: "Framer",
   github: "GitHub", gitlab: "GitLab", google: "Google", granola: "Granola", hubspot: "HubSpot", klaviyo: "Klaviyo", linear: "Linear",
@@ -6639,47 +7064,175 @@ const REVIEW_PROVIDER_NAMES = Object.freeze({
   slack: "Slack", stripe: "Stripe", trello: "Trello", twitter: "X", x: "X", woocommerce: "WooCommerce", wordpress: "WordPress",
   zoho: "Zoho", linkedin: "LinkedIn",
 });
-function reviewDestination(item) {
-  if (item?.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
-  const change = item?.change;
-  if (!change || typeof change !== "object") return null;
-  if (change.erased) return { name: "Request erased · never runs", state: "erased" };
+const BLACK4_WORK_TYPES = Object.freeze({
+  job_review: "Jobs", standing_work: "Jobs", black4_job: "Jobs",
+  skill_upkeep: "Skills", black4_skill: "Skills", skill_note: "Skill notes",
+  meaning: "Meaning", black4_meaning: "Meaning",
+  context_switch: "Context", black4_context: "Context", managed_app_release: "Apps",
+});
+const BLACK4_AREAS = Object.freeze({
+  "agent jobs": "Jobs", "black 4 jobs": "Jobs", "standing work": "Jobs", jobs: "Jobs",
+  "skill library": "Skills", "black 4 skills": "Skills", skills: "Skills", "skill notes": "Skill notes",
+  meaning: "Meaning", "semantic views": "Meaning",
+  "black 4 context": "Context", "context source": "Context", "managed apps": "Apps",
+});
+function reviewBlack4Detail(endpoint, connection) {
+  const path = String(endpoint ?? "").trim().toLowerCase();
+  if (path.startsWith("/standing-work/")) return "Jobs";
+  if (/^\/skills\/[^/]+\/notes\//.test(path)) return "Skill notes";
+  if (path.startsWith("/skills/")) return "Skills";
+  if (path.startsWith("/meaning/")) return "Meaning";
+  if (path.startsWith("/managed-app/")) return "Apps";
+  if (path.startsWith("/context/")) return "Context";
+  const label = String(connection ?? "").trim().toLowerCase();
+  if (label === "black 4 jobs" || label === "jobs") return "Jobs";
+  if (label === "skill notes") return "Skill notes";
+  if (label === "black 4 skill library" || label === "skills") return "Skills";
+  if (label === "meaning") return "Meaning";
+  if (label === "managed apps" || label === "apps") return "Apps";
+  if (label === "context source" || label === "context") return "Context";
+  return null;
+}
+function reviewLogoFor(key, name = "") {
+  const normalized = String(key ?? "").toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/^catalog-/, "");
+  if (normalized === "black4") return REVIEW_PROVIDER_LOGOS.black4 ?? null;
+  if (normalized === "prismic-mcp") return REVIEW_PROVIDER_LOGOS.prismic ?? null;
+  if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(normalized)) return REVIEW_PROVIDER_LOGOS.microsoft ?? null;
+  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS)
+    .filter((candidate) => normalized === candidate || normalized.startsWith(`${candidate}-`))
+    .sort((a, b) => b.length - a.length)[0]
+    ?? (name.startsWith("Google ") ? "google" : name.startsWith("Microsoft ") ? "microsoft" : name.startsWith("Zoho ") ? "zoho" : null);
+  return logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null;
+}
+function reviewTargetFromSlug(raw) {
   const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
-  const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
-  if (!recorded) return null;
-  let key = normalize(recorded).replace(/^catalog-/, "");
-  const endpoint = String(change.endpoint ?? "");
-  if (change.connector === "treg") {
-    // Treg connection keys often start with a customer's name: the pinned path names the service.
-    const path = endpoint.toLowerCase().split("?")[0];
-    const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
-    if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
-    else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
-    else if (/^\/admin\/api\//.test(path)) key = "shopify";
-    else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
-    else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+  if (String(raw).startsWith("black4:")) {
+    const token = normalize(String(raw).slice("black4:".length));
+    const detail = ({ jobs: "Jobs", job: "Jobs", "standing-work": "Jobs", skills: "Skills", skill: "Skills", "skill-notes": "Skill notes", meaning: "Meaning", apps: "Apps", "managed-app": "Apps", context: "Context", goals: "Goals", roadmap: "Roadmap" })[token] ?? null;
+    return { key: "black4", name: "Black 4", detail, systemObject: true };
   }
-  if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
-  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
-  else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
-  else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
-  else if (key === "google-marketing") {
-    // A hostname in the pinned request, not the agent's words.
-    let host = "";
-    try { host = new URL(endpoint).hostname; } catch {}
-    if (host === "googleads.googleapis.com") key = "google-ads";
-    else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
-    else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
-    else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+  const stripped = normalize(String(raw).replace(/^treg:/i, "")).replace(/^(?:catalog|connection|conn)-/, "");
+  let key = stripped;
+  if (/^google-ads(?:-|$)/.test(stripped)) key = "google-ads";
+  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(stripped)) key = "google-analytics";
+  else if (/^(?:google-)?search-console(?:-|$)/.test(stripped)) key = "search-console";
+  else if (/^google-tag-manager(?:-|$)/.test(stripped)) key = "google-tag-manager";
+  else if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(stripped)) key = "microsoft-ads";
+  else {
+    const prefix = Object.keys(REVIEW_PROVIDER_LOGOS)
+      .filter((candidate) => candidate !== "black4" && (stripped === candidate || stripped.startsWith(`${candidate}-`)))
+      .sort((a, b) => b.length - a.length)[0];
+    if (prefix) key = prefix;
+    else {
+      const segs = stripped.split("-");
+      const token = Object.keys(REVIEW_PROVIDER_LOGOS).find((candidate) => candidate !== "black4" && candidate !== "x" && candidate !== "google" && !candidate.includes("-") && segs.includes(candidate));
+      if (token) key = token;
+    }
   }
   const family = key.split("-")[0];
-  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
-  // Its mark, chosen as Platform Control chooses it (providerLogoKey): the exact
-  // provider key, or a key the recorded one starts with; any other Google product, Google's.
-  // The longest match wins, so google-ads is Google Ads' mark, not Google's.
-  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS).filter((candidate) => key === candidate || key.startsWith(`${candidate}-`))
-    .sort((a, b) => b.length - a.length)[0] ?? (name.startsWith("Google ") ? "google" : null);
-  return { name: `Updates ${name}`, system: name, logo: logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null, state: "known" };
+  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? (String(raw).startsWith("treg:") ? plain(String(raw).slice(5), 60) : null);
+  return name ? { key, name, systemObject: false } : null;
+}
+function reviewDestinationFromTargets(targets) {
+  const resolved = [];
+  const seen = new Set();
+  for (const target of targets) {
+    if (!target || typeof target !== "object") continue;
+    const key = String(target.key ?? "").trim().toLowerCase();
+    const rawName = String(target.name ?? "").trim();
+    if (!key && !rawName) continue;
+    const systemObject = Boolean(target.systemObject || key === "black4");
+    const detail = typeof target.detail === "string" && target.detail.trim() ? plain(target.detail, 60) : null;
+    const label = systemObject ? (detail ? `Black 4 · ${detail}` : "Black 4") : plain(rawName || REVIEW_PROVIDER_NAMES[key] || key, 60);
+    const id = systemObject ? `black4:${detail ?? ""}` : key || label.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    resolved.push({ key: key || "unknown", label, logo: reviewLogoFor(key, label), systemObject });
+  }
+  if (!resolved.length) return null;
+  const system = resolved.map((entry) => entry.label).join(" + ");
+  const logos = resolved.map((entry) => entry.logo).filter(Boolean);
+  const systemObject = resolved.every((entry) => entry.systemObject);
+  return {
+    name: `Updates ${system}`,
+    system,
+    shortLabel: system,
+    logo: logos[0] ?? null,
+    logos,
+    systemObject,
+    state: "known",
+  };
+}
+function reviewDestination(item) {
+  if (!item || typeof item !== "object") return null;
+  const change = item.change;
+  if (change && typeof change === "object" && change.erased) {
+    return { name: "Request erased · never runs", state: "erased" };
+  }
+  if (Array.isArray(item.targets) && item.targets.length) {
+    const fromTargets = reviewDestinationFromTargets(item.targets);
+    if (fromTargets) return fromTargets;
+  }
+  if (change && typeof change === "object") {
+    const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
+    const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
+    if (recorded) {
+      let key = normalize(recorded).replace(/^catalog-/, "");
+      const endpoint = String(change.endpoint ?? "");
+      if (key === "black4") {
+        const detail = reviewBlack4Detail(endpoint, change.connection);
+        return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail, systemObject: true }]);
+      }
+      if (change.connector === "treg") {
+        // Treg connection keys often start with a customer's name: the pinned path names the service.
+        const path = endpoint.toLowerCase().split("?")[0];
+        const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
+        if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
+        else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
+        else if (/^\/admin\/api\//.test(path)) key = "shopify";
+        else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
+        else if (/^\/wp-json\//.test(path)) key = "wordpress";
+        else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+      }
+      if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
+      else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
+      else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
+      else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
+      else if (key === "prismic-mcp") key = "prismic";
+      else if (key === "google-marketing") {
+        // A hostname in the pinned request, not the agent's words.
+        let host = "";
+        try { host = new URL(endpoint).hostname; } catch {}
+        if (host === "googleads.googleapis.com") key = "google-ads";
+        else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
+        else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
+        else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+      }
+      const family = key.split("-")[0];
+      const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
+      const logo = reviewLogoFor(key, name);
+      return { name: `Updates ${name}`, system: name, shortLabel: name, logo, logos: logo ? [logo] : [], systemObject: false, state: "known" };
+    }
+  }
+  if (Array.isArray(item.brief?.connections) && item.brief.connections.length) {
+    const parsed = item.brief.connections.map(reviewTargetFromSlug).filter(Boolean);
+    const fromConnections = reviewDestinationFromTargets(parsed);
+    if (fromConnections) return fromConnections;
+  }
+  if (item.brief?.hubspotCreatedContactMarketing) {
+    return reviewDestinationFromTargets([{ key: "hubspot", name: "HubSpot" }]);
+  }
+  const wt = String(item.workType ?? "").trim().toLowerCase();
+  if (wt && Object.hasOwn(BLACK4_WORK_TYPES, wt)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_WORK_TYPES[wt], systemObject: true }]);
+  }
+  const isPureReport = item.brief?.reviewType === "report" && !(typeof item.card?.question === "string" && item.card.question.trim());
+  const area = typeof item.card?.area === "string" ? item.card.area.trim().toLowerCase() : "";
+  if (!isPureReport && area && Object.hasOwn(BLACK4_AREAS, area)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_AREAS[area], systemObject: true }]);
+  }
+  if (item.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
+  return null;
 }
 
 /** Where a review came from, when the server says (staff only): the Buzz
@@ -7405,6 +7958,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const link = previews.get(reviewItemId(businessId, assetId, key))?.after;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
+    /** The page as it is now, from the review's own bundle (Platform Control's
+     * `beforePreviews`), to open live like the work; null without one. */
+    beforePreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.before;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
     receipt: (id) => receipts.get(id) ?? null,
     /** Forgets everything of the last connection: cancels any decision still in
      * its Undo window (nothing is sent) and drops tokens, reviews and receipts. */
@@ -7472,7 +8031,20 @@ function reviewScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
     Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
-    Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs } = ui;
+    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs, LogoTile } = ui;
+
+  /** Shared chip props for the underlying tool / Black 4 system object being updated. */
+  const destinationChipProps = (destination, compact = false) => ({
+    label: compact && destination.shortLabel ? destination.shortLabel : destination.name,
+    picture: destination.logos?.length > 1 ? undefined : (destination.logo ?? undefined),
+    pictures: destination.logos?.length > 1 ? destination.logos : undefined,
+    tone: destination.systemObject ? "green" : undefined,
+    title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name,
+  });
+  /** Clear, unmistakable logo tile for rows and collapsed cards when a target tool is known. */
+  const destinationTile = (destination, size = 32) => (destination?.state === "known" && destination.logo
+    ? h(LogoTile, { src: destination.logo, size, title: destination.name, accent: destination.systemObject })
+    : null);
 
   const CONNECTION_TEXT = {
     starting: "Connecting to Black 4…",
@@ -7554,20 +8126,35 @@ function reviewScreens(React, store, bridge) {
     }, [review.assetId, item.key, item.version, which]);
     return src ?? store.picture(review.businessId, review.assetId, item.key, which ?? "after");
   }
+  /** Now / After above the work: two clear choices, each saying what it shows
+   * (Joey, 2026-12-10: "much more obvious than they are today"). */
+  const nowAfter = (shown, onChange, caption) => [
+    h(ViewSwitch, { key: "switch", label: "Show the work", value: shown, onChange,
+      items: [{ value: "before", label: "Now", detail: "as it is today" }, { value: "after", label: "After", detail: "with this change" }] }),
+    caption ? Caption(caption) : null,
+  ];
   /** Canvas renderers, by kind: the artifact page; an image (Now / After); else
    * the plain fallback for reviews that carry no work to show. */
   const CANVAS = {
     /** The agent's artifact, live: the review's own preview of the work (never
      * the review application), with the platform's capture behind it while it loads. */
     page({ review, item, link }) {
-      const hasBefore = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      const beforeCapture = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      // Now opens live, like After, when the review carries the page as it is today.
+      const beforeLink = bridge.browser ? store.beforePreview(review.businessId, review.assetId, item.key) : null;
+      const hasBefore = beforeCapture || !!beforeLink;
       const [which, setWhich] = React.useState("after");
       const shown = hasBefore ? which : "after";
       const capture = usePicture(review, item, store.pictureKind(review.businessId, review.assetId, item.key) === "capture" ? "capture" : null);
-      const before = usePicture(review, item, hasBefore && shown === "before" ? "beforeCapture" : null);
-      const toolbar = hasBefore ? [Caption(item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-        items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null;
-      if (shown === "before") return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser }, h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      const before = usePicture(review, item, beforeCapture && shown === "before" ? "beforeCapture" : null);
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, item.title) : null;
+      if (shown === "before") {
+        return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser },
+          beforeLink
+            ? h(ui.Layers, { key: beforeLink }, before ? h(CanvasImage, { src: before, alt: `${item.title}: now` }) : null,
+                h(bridge.browser, { url: beforeLink, storage: "black4-review-work", label: `The page now: ${item.title}` }))
+            : h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      }
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser },
         bridge.browser
@@ -7583,8 +8170,7 @@ function reviewScreens(React, store, bridge) {
       const shown = before ? which : "after";
       const src = usePicture(review, item, shown);
       return h(Canvas, { label: `The work: ${item.title}`,
-        toolbar: before ? [Caption(item.card?.show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null },
+        toolbar: before ? nowAfter(shown, setWhich, item.card?.show?.label ?? item.title) : null },
         h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` }));
     },
     /** Older reviews with no work to show: plain and quiet. */
@@ -7649,7 +8235,7 @@ function reviewScreens(React, store, bridge) {
 
   // ---- deciding --------------------------------------------------------------------
   /** The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, autoFocus, compose, setCompose }) {
+  function Decide({ review, item, onReload, autoFocus, compose, setCompose, hideDecidedStatus = false }) {
     useStore();
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
@@ -7689,6 +8275,12 @@ function reviewScreens(React, store, bridge) {
         : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
       : null;
     if (decision || !item.decidable) {
+      if (hideDecidedStatus) {
+        const extraStatus = [decision?.feedback ? Caption(decision.feedback) : null, shelfLine, shelfError].filter(Boolean);
+        const extraAction = review.shelved ? shelfButton : null;
+        if (!extraStatus.length && !extraAction) return null;
+        return h(DecisionBar, { status: extraStatus.length ? h(Stack, { gap: 2 }, ...extraStatus) : null }, extraAction);
+      }
       return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
         review.shelved ? shelfButton : null);
@@ -7799,8 +8391,7 @@ function reviewScreens(React, store, bridge) {
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
-        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
-          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
+        destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
@@ -7832,8 +8423,9 @@ function reviewScreens(React, store, bridge) {
     const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
     const goalChips = ownGoals.length ? ownGoals : reviewListed(store.queue).find((candidate) => candidate.assetId === review.assetId && candidate.key === item.key)?.goals ?? [];
     const contextChips = [
+      destination?.state === "known" ? h(Chip, { key: "target", ...destinationChipProps(destination) }) : null,
       ...goalChips.map((goal) => h(Chip, { key: `goal-${goal.id ?? goal.title}`, label: `Goal: ${goal.title}`, tone: "purple" })),
-    ];
+    ].filter(Boolean);
     // Keyed by version too: a new version is a new card, with nothing carried over.
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
@@ -7872,13 +8464,11 @@ function reviewScreens(React, store, bridge) {
     );
     const older = item.workFirst === false && show && show.type !== "media";
     if (!older && (kind || show?.type === "media")) {
-      const toolbar = hasBefore
-        ? [Caption(show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })]
-        : null;
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, null) : null;
+      // A whole page shows from its top at full width and scrolls here; a click opens it big.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, compact: true },
         src
-          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` })
+          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}`, onOpen: open })
           : h(Column, { gap: 2 },
               Note(item.capture === "pending" ? "Preparing a preview of the page." : "Preview isn't ready inline yet."),
               open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null));
@@ -7893,8 +8483,10 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
-  /** Full-sized, Buzz-native decision card rendered right inside a chat message. */
-  function InlineReviewCard({ url, open }) {
+  /** Buzz-native decision card rendered inside a chat message: compact ~2-line
+   * strip when collapsed (3+ links in one message, or already decided on load),
+   * expanding inline into the full DecisionCard, with Full view → Reviews page. */
+  function InlineReviewCard({ url, open, openFullView, defaultCollapsed = false }) {
     useStore();
     const link = useConnection();
     const locator = reviewLocator(url);
@@ -7902,6 +8494,9 @@ function reviewScreens(React, store, bridge) {
     const [opened, setOpened] = React.useState(null);
     const [revision, setRevision] = React.useState(0);
     const [compose, setCompose] = React.useState(null);
+    // null follows the automatic default; true/false tracks explicit Expand/Collapse.
+    const [manualExpanded, setManualExpanded] = React.useState(null);
+    React.useEffect(() => { setManualExpanded(null); }, [url]);
     React.useEffect(() => {
       let live = true;
       if (link.status !== "connected" || !locator?.assetId) return () => { live = false; };
@@ -7916,37 +8511,74 @@ function reviewScreens(React, store, bridge) {
     const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     React.useEffect(() => setCompose(null), [id, item?.version]);
+    const onFullView = openFullView ? () => openFullView(review, item) : open;
     if (failed && !review) {
       return h(MessageCard, { label: "Black 4 review" },
         h(MessageRow, {
           title: "A Black 4 review",
           subtitle: failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it",
-          onOpen: open,
-          openLabel: "Open",
+          onOpen: onFullView,
+          openLabel: "Full view",
         }));
     }
     if (!review || !item) {
-      return h(DecisionCard, {
-        label: "Loading Black 4 decision",
-        header: [
-          Strong("Black 4 review"),
-          open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null,
-        ],
-      }, h(Skeleton, { layout: "item" }));
+      return h(MessageCard, { label: "Loading Black 4 decision" },
+        h(MessageRow, {
+          title: "Black 4 review",
+          loading: true,
+          actions: onFullView ? [h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view")] : undefined,
+        }));
     }
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     const receipt = store.receipt(id);
+    const decision = receipt?.decision ?? item.decision;
     const state = reviewState(item, receipt);
+    const badgeText = !decision && review.shelved ? "Shelved" : state.text;
     const destination = reviewDestination(item);
     const itemAssignee = reviewAssigneeOf(review, item);
     const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
+    const isPositiveState = Boolean(decision?.verdict === "approved" && decision?.executionStatus !== "blocked");
+    // Already-decided cards loaded from history start collapsed; cards decided
+    // in-session (with a live receipt) stay expanded so the receipt stays visible.
+    const alreadyDecided = Boolean((item.decision || !item.decidable) && !receipt);
+    const expanded = manualExpanded !== null ? manualExpanded : (!defaultCollapsed && !alreadyDecided);
+
+    if (!expanded) {
+      const { maker } = reviewByline(review, item);
+      const makerProfile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
+      const makerName = makerProfile?.name || maker.name;
+      const contextLine = [review.businessName, makerName, assigneeLabel].filter(Boolean).join(" · ");
+      const pictureKind = store.pictureKind(review.businessId, review.assetId, item.key);
+      const queuedEntry = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
+      const thumbnail = (queuedEntry ? store.queuePicture(queuedEntry) : null)
+        ?? (pictureKind ? store.picture(review.businessId, review.assetId, item.key, pictureKind) : null);
+      const toolMark = destinationTile(destination, 32);
+      const avatar = toolMark
+        ?? (thumbnail ? null : h(Avatar, { name: makerName, picture: makerProfile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }));
+      const expandInline = () => setManualExpanded(true);
+      return h(MessageCard, { key: `${id}@${item.version}`, label: headline },
+        h(MessageRow, {
+          title: headline,
+          subtitle: contextLine,
+          thumbnail: toolMark ? null : thumbnail,
+          avatar,
+          onActivate: expandInline,
+          activateLabel: `Expand ${headline}`,
+          actions: [
+            destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+            h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
+            h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
+            onFullView ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view") : null,
+          ].filter(Boolean),
+        }));
+    }
+
     const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
     const goals = ownGoals.length ? ownGoals : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const at = review.items.indexOf(item);
     const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     const replaced = reviewReplaces(review);
-    const isPositiveState = state.tone === "done" || state.tone === "approved";
     const metaChips = [
       card.stake?.text ? h(Chip, { key: "stake", glyph: STAKE_GLYPH[card.stake?.kind] ?? null, label: card.stake.text }) : null,
       ...(card.facts ?? []).slice(0, 4).map((fact, index) => h(Chip, { key: `fact-${index}`, label: fact })),
@@ -7960,23 +8592,23 @@ function reviewScreens(React, store, bridge) {
         h(Byline, { review, item, size: "tiny" })),
       h(Actions, { key: "controls" },
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
-        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
-          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
-        h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, state.text),
-        open ? h(Button, { key: "expand", size: "sm", variant: "outline", onClick: open }, "Expand") : null),
+        destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+        h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
+        h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
+        onFullView ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onFullView }, "Full view") : null),
     ];
     return h(DecisionCard, {
       key: `${id}@${item.version}`,
       label: headline,
       header,
-      footer: h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1), autoFocus: false }),
+      footer: h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true }),
     },
       h(Stack, { gap: 2 },
         replaced ? Caption(replaced) : null,
         among,
         Title(headline),
         metaChips.length ? h(ChipRow, null, ...metaChips) : null),
-      h(InlineWork, { review, item, open }),
+      h(InlineWork, { review, item, open: onFullView }),
       h(Details, { review, item }));
   }
 
@@ -8042,9 +8674,14 @@ function reviewScreens(React, store, bridge) {
     return h(Stack, { gap: 4 },
       filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
       attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length, tone: "attention" },
-        ...attention.map((entry) => h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
-          selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
-          onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) }))) : null,
+        ...attention.map((entry) => {
+          const entryDestination = reviewDestination(entry);
+          return h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
+            avatar: destinationTile(entryDestination, 28),
+            chips: entryDestination?.state === "known" ? [destinationChipProps(entryDestination, true)] : undefined,
+            selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
+            onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
+        })) : null,
       ...groups.map((group) => h(ListGroup, { key: group.businessId, label: group.businessName, count: group.items.length },
         ...group.items.map((entry) => {
           const { question, stake } = questionOf(entry);
@@ -8052,14 +8689,17 @@ function reviewScreens(React, store, bridge) {
           const { maker } = reviewByline(null, entry);
           const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
+          const cachedItem = store.cachedReview(entry.businessId, entry.assetId)?.items?.find((candidate) => candidate.key === entry.key);
+          const entryDestination = reviewDestination(cachedItem ?? entry);
           const assigned = reviewAssigneeLabel(entry);
           const rowChips = [
+            entryDestination?.state === "known" ? destinationChipProps(entryDestination, true) : null,
             assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null,
             stake ? { label: stake, glyph: STAKE_GLYPH[entry.stakeKind] ?? undefined, tone: entry.stakeKind === "risk" ? "amber" : undefined } : null,
           ].filter(Boolean);
           return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || bylineWords(null, entry), meta: entry.age,
             chips: rowChips,
-            avatar: h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
+            avatar: destinationTile(entryDestination, 32) ?? h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
             picked: onPick ? picked?.has(entry.id) : undefined, pickLabel: `Select ${question}`,
@@ -8252,15 +8892,38 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
+/** Start inline chat review cards collapsed when a message carries this many or more review links. */
+const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
   && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
-/** Review links in a message's text, in order, once each. */
+const REVIEW_URL_PATTERN = /https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g;
+/** Every `/r/...` review link in a message's text, in order, once each (including `card=0` references). */
 function reviewLinksIn(text) {
   const out = [];
-  for (const match of String(text ?? "").matchAll(/https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g)) {
+  for (const match of String(text ?? "").matchAll(REVIEW_URL_PATTERN)) {
     const url = reviewUrl(match[0].replace(/[.,;:!?]+$/, ""));
-    if (url && !out.includes(url) && out.length < 12) out.push(url);
+    if (url && !out.includes(url)) out.push(url);
+  }
+  return out;
+}
+
+/** Every `/r/...` review link renders an inline card unless it explicitly opts out with `card=0`. */
+function reviewCardLink(target) {
+  const safe = reviewUrl(target);
+  if (!safe) return null;
+  const url = new URL(safe);
+  return url.pathname.startsWith("/r/") && url.searchParams.get("card") !== "0" ? safe : null;
+}
+
+/** Review links that render inline cards, in message order, once each (all `/r/...` links except `card=0`, up to 12). */
+function reviewCardLinksIn(text) {
+  const out = [];
+  for (const url of reviewLinksIn(text)) {
+    if (reviewCardLink(url)) {
+      out.push(url);
+      if (out.length >= 12) break;
+    }
   }
   return out;
 }
@@ -8326,7 +8989,9 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
   // `goals`: the goal chosen per business ("" for all of them), for the session.
-  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL };
+  // `focus`: with a decision open, the list hides so the work takes the whole width.
+  // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
+  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL, focus: false };
   const viewListeners = new Set();
   const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
   /** What a person works through with this business filter (null: every
@@ -8404,14 +9069,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
       if (!params || typeof params !== "object") return;
-      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry });
+      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry,
+        ...(params.asset ? { focus: true } : {}) });
     }, [pageNavigation?.entryId]);
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
-    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const setEntry = (entry) => setView({ entry });
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
@@ -8422,7 +9087,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
     const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
-    surface = { next: step.next, previous: step.previous };
+    surface = { kind: "page", next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
     // A new goal: its first decision opens, and picks from the old one drop.
@@ -8496,7 +9161,6 @@ function reviewsPart(ctx, bridge, services = {}) {
     const detail = current.entry
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
-    const feedbackAvailable = Boolean(bridge.feedback?.available?.() && link.status === "connected");
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const headerBadge = link.status === "connected" && queue
       ? (waitingCount > 0
@@ -8506,14 +9170,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listFooter = link.status === "connected" && order.length
       ? ui.Caption("J / K step · A approve · C changes")
       : null;
+    const focused = !!current.entry && current.focus === true;
     return h(ui.Page, { label: "Reviews", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
-      ...(feedbackAvailable ? [h(ui.Button, { key: "feedback", size: "sm", variant: "subtle", shape: "capsule", onClick: () => setFeedbackOpen(true) }, "Send to Black 4")] : []),
+      current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
+        onClick: () => setView({ focus: !focused }) }, focused ? `Show list (${waitingCount})` : "Hide list") : null,
       ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail }),
-      feedbackOpen && bridge.feedback?.Dialog ? h(bridge.feedback.Dialog, { key: "feedback-dialog", close: () => setFeedbackOpen(false) }) : null);
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail, showing: focused, collapsed: focused }));
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
@@ -8588,23 +9253,78 @@ function reviewsPart(ctx, bridge, services = {}) {
     matches: (url) => Boolean(reviewUrl(url)),
     component: function ReviewLink() { return h(ui.LinkChip, { label: "Black 4 review" }); },
   });
+  // Review links already have a chip. Claim their preview slot ahead of the
+  // generic web renderer. Buzz excludes checking previews from its fold count.
+  ctx.conversation.registerLinkPreview?.({
+    id: "review-reference", title: "Black 4 review", order: 0,
+    matches: (url) => Boolean(reviewUrl(url)),
+    status: () => "checking",
+    subscribe: () => () => {},
+    settings: "connection",
+    component: () => null,
+  });
+  /** Opens the full Reviews dock page focused on this review, falling back to
+   * Buzz's side panel when navigation isn't available or declines the open. */
+  const openFullView = (url, fallback, review = null, item = null) => {
+    const locator = reviewLocator(url);
+    const param = (value) => (typeof value === "string" && value.length > 0 && value.length <= 200 ? value : undefined);
+    const business = param(review?.businessId ?? locator?.businessId);
+    const asset = param(review?.assetId ?? locator?.assetId);
+    const itemKey = param(item?.key ?? locator?.itemKey);
+    const nav = optional("navigation");
+    if (typeof nav?.open === "function" && asset) {
+      const params = {
+        ...(business ? { business } : {}),
+        asset,
+        ...(itemKey ? { item: itemKey } : {}),
+      };
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey }, focus: true });
+      try {
+        Promise.resolve(nav.open(pageTarget(params))).then(
+          (result) => {
+            if (result && typeof result === "object" && result.status && result.status !== "opened") fallback?.();
+          },
+          () => { fallback?.(); },
+        );
+      } catch {
+        fallback?.();
+      }
+      return;
+    }
+    fallback?.();
+  };
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
-    return h(InlineReviewCard, { url, open });
+    return h(InlineReviewCard, {
+      url,
+      defaultCollapsed: false,
+      open: () => open?.(url),
+      openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+    });
   }
-  /** Full-sized, Buzz-native decision cards for every review link in a message. */
+  /** Buzz-native decision cards for `/r/...` review links (unless opted out with
+   * `card=0`): 1–2 pending cards start expanded, 3+ (and already-decided cards)
+   * start collapsed with inline Expand/Collapse and Full view → Reviews dock page. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
-    const urls = reviewLinksIn(message?.content);
-    // Where each review was posted, so deciding it wakes the agent that posted it.
+    const allUrls = reviewLinksIn(message?.content);
+    const urls = reviewCardLinksIn(message?.content);
+    // Where each review was posted (including `card=0` references), so deciding it wakes the agent that posted it.
     React.useEffect(() => {
-      for (const url of urls) waker.note(reviewLocator(url)?.assetId, message);
+      for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, { key: url, url, open: () => open?.(url) })));
+    const defaultCollapsed = urls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
+    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, {
+      key: url,
+      url,
+      defaultCollapsed,
+      open: () => open?.(url),
+      openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+    })));
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });
@@ -8612,7 +9332,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     // An older Buzz: one compact card per link.
     ctx.conversation.registerLinkPreview?.({
       id: "review-preview", title: "Black 4 decision", order: -10,
-      matches: (url) => Boolean(reviewUrl(url)) && /\/r\//.test(new URL(url).pathname),
+      matches: (url) => Boolean(reviewCardLink(url)),
       component: ReviewPreview,
     });
   }
@@ -8649,6 +9369,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   shortcut("next", "Next decision", [{ key: "j" }, { key: "ArrowDown" }], () => surface?.next?.(), () => !!surface?.next);
   shortcut("previous", "Previous decision", [{ key: "k" }, { key: "ArrowUp" }], () => surface?.previous?.(), () => !!surface?.previous);
+  shortcut("list", "Show or hide the list", { key: "l" }, () => setView({ focus: view.focus !== true }), () => !!view.entry && surface?.kind === "page");
   shortcut("approve", "Approve this decision", { key: "a" }, () => commands?.approve?.(), () => !!commands?.approve);
   shortcut("changes", "Ask for changes", { key: "c" }, () => commands?.changes?.(), () => !!commands?.changes);
   shortcut("reject", "Reject", { key: "r" }, () => commands?.reject?.(), () => !!commands?.reject);
@@ -10175,6 +10896,1269 @@ function fleetCreateAskHandoff(ctx, { ttlMs = 15_000, now = () => Date.now(), vi
 
 export { fleetOpenTarget, fleetOpen, fleetMatchesAskTarget, fleetCreateAskHandoff };
 
+// ---- Who an agent works for: the read model and the Black 4 calls -----------
+// Platform Control records, for each agent key, who it works for: the team at a
+// business (through the seat), one person (their own tools, narrowed by a
+// cap), or Black 4 staff. This file turns a recorded binding into the words the
+// screens show (Works for, what it can use, its status) and wraps the four
+// Platform Control operations behind one small client, so the screens never see
+// the operation names. On screen the words are always "works for", "can use",
+// "waiting for Dana to accept": never binding, principal, seat or key.
+
+/** The Platform Control operations (retail-edge #1924). `call(name, args)` is the Black 4 MCP. */
+const BINDING_OPERATIONS = Object.freeze({
+  set: "set_agent_binding",
+  list: "list_agent_bindings",
+  revoke: "revoke_agent_binding",
+  restore: "restore_agent_binding",
+});
+
+/** Every call the screens make, as Platform Control takes it. */
+function bindingsClient(call) {
+  if (typeof call !== "function") throw new Error("bindingsClient needs the Black 4 call(name, args) function.");
+  const list = async (args = {}) => {
+    const result = await call(BINDING_OPERATIONS.list, args);
+    return Array.isArray(result?.bindings) ? result.bindings : [];
+  };
+  return {
+    /** Agents bound in one business, for one person, or one agent. */
+    list,
+    /** The whole directory a staff member sees, revoked ones included. */
+    listAll: (args = {}) => list({ ...args, includeRevoked: true }),
+    /** Creates (or changes) who an agent works for. `draft` is bindingDraftToOperation()'s result. */
+    set: (draft) => call(BINDING_OPERATIONS.set, draft),
+    /** One agent's current record, revoked or not; null when Platform Control no longer has it. */
+    one: async (agentKey) => (await list({ agentKey, includeRevoked: true }))[0] ?? null,
+    /** The person's own Accept of a delegated agent: exactly what they saw (`revision` is the record's edit counter,
+     * bumped on every change; `updatedAt` is only for display).
+     * Platform Control answers 409 agent_binding_changed when it changed underneath them; that reads as one sentence
+     * and the screen fetches it again. Personal accounts are a separate step in their profile. */
+    accept: async (binding) => {
+      try {
+        return await call(BINDING_OPERATIONS.set, { agentKey: binding.agentKey, worksFor: "person", accept: true, revision: binding.revision });
+      } catch (failure) {
+        if (bindingChanged(failure)) throw Object.assign(new Error(BINDING_CHANGED_MESSAGE), { code: "agent_binding_changed", changed: true });
+        throw failure;
+      }
+    },
+    revoke: (agentKey) => call(BINDING_OPERATIONS.revoke, { agentKey }),
+    /** Staff only. */
+    restore: (agentKey) => call(BINDING_OPERATIONS.restore, { agentKey }),
+  };
+}
+
+const BINDING_CHANGED_MESSAGE = "This assistant changed since you opened it. Review it again.";
+const bindingChanged = (failure) => failure?.code === "agent_binding_changed" || failure?.serverCode === "agent_binding_changed"
+  || failure?.changed === true || failure?.data?.error?.code === "agent_binding_changed"
+  || /agent_binding_changed/.test(String(failure?.message ?? ""));
+const bindingUnavailable = (failure) => failure?.code === "unavailable"
+  || failure?.serverCode === "unknown_tool" || failure?.serverCode === "tool_not_found"
+  || /unknown tool|tool_not_found/i.test(String(failure?.message ?? ""));
+
+/** Strips Platform Control actor-ref prefixes ("black4-mcp:", "agent-host:") and trailing
+ * "|<client>|<agent>" metadata so live builtBy matches people and viewer emails. */
+function bindingActorEmail(ref) {
+  if (!ref) return null;
+  const cleaned = String(ref).replace(/^(?:black4-mcp|agent-host|platform-control|workos|user):/i, "").split("|")[0].trim();
+  return cleaned || null;
+}
+
+const bindingFirstName = (person) => {
+  const name = person?.name?.trim();
+  if (name) return /^black\s*4$/i.test(name) ? "Black 4" : name.split(/\s+/)[0];
+  const email = bindingActorEmail(person?.email) ?? "";
+  return email ? email.split("@")[0] : "them";
+};
+
+/** The person behind an email or actor ref, from the people the screen knows; the bare email otherwise. */
+function bindingPerson(email, people = []) {
+  const clean = bindingActorEmail(email);
+  if (!clean) return null;
+  const key = clean.toLowerCase();
+  return people.find((p) => String(p.email ?? "").toLowerCase() === key) ?? { email: clean, name: null };
+}
+
+/** One person as the viewer reads them: "you" / "your" when it is the viewer, else their first name. */
+function bindingWho(email, { people = [], viewerEmail = null, displayName = null } = {}) {
+  const clean = bindingActorEmail(email);
+  const person = bindingPerson(clean, people);
+  const resolved = displayName && !person?.name ? { ...(person ?? { email: clean }), name: displayName } : person;
+  const you = !!clean && !!viewerEmail && clean.toLowerCase() === String(viewerEmail).toLowerCase();
+  const first = bindingFirstName(resolved);
+  return { you, person: resolved, first, name: you ? "you" : first, Name: you ? "You" : first, poss: you ? "your" : `${first}'s`, Poss: you ? "Your" : `${first}'s`,
+    works: you ? "you work" : `${first} works`, can: you ? "you can" : `${first} can` };
+}
+
+/** Who the agent works for, in words: { kind, chip, sentence }. */
+function bindingWorksFor(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
+  const businessName = (id) => businesses.find((b) => b.id === id)?.name ?? null;
+  const places = (binding.businessIds ?? []).map(businessName).filter(Boolean);
+  const at = places.length === 1 ? ` at ${places[0]}` : places.length > 1 ? ` at ${places.length} businesses` : "";
+  if (binding.worksFor === "staff") return { kind: "staff", chip: "Black 4 staff", sentence: "Works for Black 4 staff", places };
+  if (binding.worksFor === "person") {
+    const who = bindingWho(binding.principal?.email, { people, viewerEmail });
+    return { kind: "person", chip: who.Name, sentence: `Works for ${who.name}${at}`, person: who.person, you: who.you, places };
+  }
+  return { kind: "team", chip: "The team", sentence: `Works for the team${at}`, places };
+}
+
+const BINDING_TOOL_NAMES = Object.freeze({
+  shopify: "Shopify", ga: "Google Analytics", gmail: "Gmail", calendar: "Google Calendar", klaviyo: "Klaviyo", quickbooks: "QuickBooks", "google-marketing": "Google Marketing", linear: "Linear", hubspot: "HubSpot",
+});
+
+/** One tool as a word: "Shopify (read)". */
+function bindingToolLabel(id, { readOnly = false, names = BINDING_TOOL_NAMES } = {}) {
+  const name = names[id] ?? id;
+  return readOnly ? `${name} (read)` : name;
+}
+
+/** What the agent can use, as one line and as chips: team = its seat's tools; person = that
+ * person's own tools, narrowed by the cap; staff = answers Black 4 staff only. */
+function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, seatTools = null, viewerEmail = null } = {}) {
+  if (binding.worksFor === "staff") return { line: "Answers Black 4 staff only.", chips: [] };
+  if (binding.worksFor === "team") {
+    const chips = (seatTools ?? []).map((id) => bindingToolLabel(id, { names }));
+    return { line: chips.length ? `Uses the team's tools: ${chips.join(", ")}` : "Uses the team's tools", chips };
+  }
+  const who = bindingWho(binding.principal?.email, { people, viewerEmail });
+  const tools = binding.tools;
+  if (!tools || tools.all) return { line: `Everything ${who.can} use`, chips: [], readOnly: false };
+  const readOnly = Array.isArray(tools.readOnly) ? tools.readOnly : [];
+  const chips = (tools.allowed ?? []).map((id) => bindingToolLabel(id, { readOnly: readOnly.includes(id), names }));
+  return { line: chips.length ? `Within ${who.poss} access: ${chips.join(", ")}` : `Within ${who.poss} access`, chips,
+    readOnly: chips.length > 0 && (tools.allowed ?? []).every((id) => readOnly.includes(id)) };
+}
+
+/** The agent's status, in Buzz's words. `tone` is a kit StatusBadge tone; a wait is never a warning colour.
+ *  working — in effect. waiting — delegated, the person hasn't accepted. later — recorded but not in effect yet
+ *  (Platform Control keeps a person's or staff agent inert until the new permissions are enabled): `detail` is the
+ *  one line under the badge, `more` says what is true until then and after. revoked — refused from its next request. */
+function bindingStatus(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
+  const none = { detail: null, more: null, rowNote: null };
+  if (binding.revokedAt) return { ...none, id: "revoked", label: "Revoked", tone: "stopped", detail: "Refused from its next request." };
+  if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) {
+    const who = bindingWho(binding.principal?.email, { people, viewerEmail });
+    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown" };
+  }
+  if (binding.inEffect === false) {
+    const builder = bindingWho(binding.builtBy, { people, viewerEmail, displayName: binding.builtByName ?? null });
+    const person = binding.worksFor === "person" ? bindingWho(binding.principal?.email, { people, viewerEmail }) : builder;
+    const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
+    const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
+    const until = binding.worksFor === "staff" ? `Until then: acts as ${builder.name}.` : `Until then: acts as ${builder.name} everywhere ${builder.works}. After: ${only}, only what ${person.name} chose.`;
+    return { id: "later", label: "Starts after the pilot", tone: "unknown",
+      detail: "Recorded, starts when the new permissions are enabled.", more: until,
+      rowNote: binding.worksFor === "staff" ? `until the pilot ends, it acts as ${builder.name}` : `until the pilot ends, it acts as ${builder.name} everywhere ${builder.works}` };
+  }
+  return { ...none, id: "working", label: "Working", tone: "ok", detail: "In effect." };
+}
+
+/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
+ *  Platform Control sends `personalAccess: null` to anyone other than the person (and before acceptance), so null
+ *  never means "not approved": for the person themselves it is omitted; for Admins/staff it says only the person sees it. */
+function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
+  if (binding.worksFor !== "person") return null;
+  const first = bindingFirstName(bindingPerson(binding.principal?.email, people));
+  const own = you ? "Your" : `${first}'s`;
+  if (binding.personalAccess == null) {
+    if (you) return null;
+    return { id: "private", status: "private", line: `${own} own accounts: only ${first} sees or approves these`,
+      manage: `${first} manages them in their profile.`, you: false };
+  }
+  const status = binding.personalAccess === "allowed" ? "approved"
+    : binding.personalAccess === "pending" ? `waiting for ${you ? "you" : first} to approve`
+    : binding.personalAccess === "revoked" ? "closed" : null;
+  if (!status) return null;
+  return { id: binding.personalAccess, status, line: `${own} own accounts: ${status}`,
+    manage: you ? "Manage in your profile" : `${first} manages them in their profile.`, you };
+}
+
+/** Everything one row or card shows about an agent, from its binding. */
+function bindingView(binding, context = {}) {
+  const names = {
+    ...BINDING_TOOL_NAMES,
+    ...(context.names ?? {}),
+    ...(binding.toolLabels && typeof binding.toolLabels === "object" ? binding.toolLabels : {}),
+  };
+  const worksFor = bindingWorksFor(binding, context);
+  const status = bindingStatus(binding, context);
+  const canUse = bindingCanUse(binding, { ...context, names, seatTools: context.seatToolsOf?.(binding) ?? context.seatTools ?? null });
+  const builtByPerson = bindingPerson(binding.builtBy, context.people);
+  const builtByDisplay = binding.builtByName || builtByPerson?.name || builtByPerson?.email || null;
+  const builtByFirst = binding.builtByName ? bindingFirstName({ name: binding.builtByName }) : builtByPerson ? bindingFirstName(builtByPerson) : null;
+  return {
+    agentKey: binding.agentKey,
+    label: binding.label,
+    worksFor,
+    status,
+    canUse,
+    builtBy: builtByDisplay ? `Built by ${builtByDisplay}` : null,
+    by: builtByFirst ? `by ${builtByFirst}` : null,
+    personal: bindingPersonalAccess(binding, { people: context.people, you: context.viewerEmail && binding.principal?.email && context.viewerEmail.toLowerCase() === binding.principal.email.toLowerCase() }),
+    delegated: !!binding.delegated,
+    revoked: !!binding.revokedAt,
+    accepted: !!binding.acceptedAt,
+    inEffect: binding.inEffect !== false && !binding.revokedAt,
+  };
+}
+
+/** Which "works for" choices this viewer may make, the team first: an agent that belongs to the business is the
+ * normal case. A person's own assistant is the special case. A customer Admin never sees the staff choice. */
+function bindingWorksForChoices({ staff = false, admin = false, businessName = "your business" } = {}) {
+  if (!staff && !admin) return [{ id: "person", title: "Your own assistant", description: "Works for you, within your access. Nobody needs to accept it, and it ends when you leave the company." }];
+  const choices = [
+    { id: "team", title: `The team at ${businessName}`, description: `Belongs to ${businessName} and stays when people leave. Everyone there can ask it, and it uses the team's tools.` },
+    { id: "person", title: "A person's own assistant", description: "For an assistant that really is theirs. They accept it, you choose what it can use within their access, and it ends when they leave the company." },
+  ];
+  if (staff) choices.push({ id: "staff", title: "Me — Black 4 staff only", description: "Answers Black 4 staff only. Never a customer." });
+  return choices;
+}
+
+/** For a team agent: what it uses when someone on the team asks it for something. Phase 1 stores the
+ * team-tools mode only (per-asker narrowing returns in Phase 2 once the server persists answers_as
+ * and trusted asker delivery lands). A person's own assistant always intersects with the asker. */
+function bindingAskedByChoices(businessName = "the business") {
+  return [
+    { id: "team", title: `Use ${businessName}'s tools for anyone on the team`, description: "Anyone who can talk to it can see what those tools can see; changes that matter still need approval in Reviews." },
+  ];
+}
+const bindingAskedByLine = (draft, businessName = "the business") => draft.worksFor === "team"
+  ? `When someone on the team asks, it uses ${businessName}'s tools: anyone who can talk to it can see what those tools can see. Changes that matter still need approval in Reviews.`
+  : draft.worksFor === "person" ? (() => { const who = bindingWho(draft.personEmail, { people: draft.people ?? [], viewerEmail: draft.viewerEmail ?? null });
+    return `When anyone other than ${who.name} asks, it only uses what both of ${who.you ? "you" : "them"} can use.`; })() : null;
+
+/** Who in a shared channel may ask a team agent to use the team's tools: the agent's Audience in Buzz (not a field
+ * of set_agent_binding). The business's own people is the default; Everyone is only for an agent holding no business data. */
+function bindingAudienceOptions(business) {
+  return [
+    { id: business?.id ? `business:${business.id}` : "business", label: `People at ${business?.name ?? "the business"}` },
+    { id: "anyone", label: "Everyone in the channel", detail: "Only for an agent that holds no business data" },
+    { id: "staff", label: "Black 4 staff" },
+  ];
+}
+const bindingAudienceLine = (draft, business) => draft.worksFor !== "team" ? null
+  : draft.audience === "anyone" ? "Everyone in the channel can ask it, including guests."
+  : draft.audience === "staff" ? "Only Black 4 staff can ask it."
+  : `People at ${business?.name ?? "the business"} can ask it in the channel; nobody else.`;
+
+/** How a business runs agents: everyone on their own model subscription, Black 4 running them on a monthly
+ * invoice, or a mix the builder asks about. Not part of who the agent works for: it is the agent's "Pays with" in
+ * Buzz, so set_agent_binding never carries it. Accepting an agent never moves anyone's model sign-in. */
+const BINDING_POLICIES = Object.freeze({
+  byo: { id: "byo", label: "Everyone brings their own Claude" },
+  black4: { id: "black4", label: "Black 4 runs agents and invoices monthly" },
+  mix: { id: "mix", label: "A mix" },
+});
+
+/** Whose subscription the agent runs on, as one line, and the choice to make under a mix.
+ * `draft.runsOn` ("own" | "black4") is that choice. */
+function bindingRunsOn(draft, policy = "black4", { people = [], businesses = [], viewerEmail = null } = {}) {
+  const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
+  const ownLabel = draft.worksFor === "person" ? `${bindingWho(draft.personEmail, { people, viewerEmail }).poss} own Claude subscription`
+    : draft.worksFor === "staff" ? "your own Claude subscription" : `${business}'s Claude subscription`;
+  const own = { id: "own", title: ownLabel[0].toUpperCase() + ownLabel.slice(1), line: `Runs on ${ownLabel}` };
+  const black4 = { id: "black4", title: `Black 4, on ${business}'s monthly invoice`, line: `Runs on Black 4, on ${business}'s monthly invoice` };
+  if (policy === "byo") return { choice: null, chosen: own, line: own.line };
+  if (policy === "mix") {
+    const chosen = draft.runsOn === "own" ? own : draft.runsOn === "black4" ? black4 : null;
+    return { choice: [own, black4], chosen, line: chosen?.line ?? "Choose whose subscription it runs on" };
+  }
+  return { choice: null, chosen: black4, line: black4.line };
+}
+
+/** The draft the builder keeps, as set_agent_binding takes it. Throws a plain sentence when a step was skipped. */
+function bindingDraftToOperation(draft) {
+  const label = String(draft.label ?? "").trim();
+  if (!label) throw new Error("Give the agent a name.");
+  if (!draft.agentKey) throw new Error("The agent needs its key first.");
+  if (draft.worksFor === "staff") return { agentKey: draft.agentKey, worksFor: "staff", label };
+  if (!draft.businessId) throw new Error("Choose a business.");
+  if (draft.worksFor === "team") return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label };
+  if (draft.worksFor === "person") {
+    if (!draft.personEmail) throw new Error("Choose who it works for.");
+    if (draft.allTools === true) {
+      return { agentKey: draft.agentKey, worksFor: "person", businessId: draft.businessId, personEmail: draft.personEmail, label, tools: { all: true } };
+    }
+    const allowed = [...new Set(draft.tools ?? [])];
+    if (!allowed.length) throw new Error("Choose at least one thing it can use.");
+    const readOnlyIds = Array.isArray(draft.readOnlyIds)
+      ? draft.readOnlyIds.filter((id) => allowed.includes(id))
+      : draft.readOnly ? allowed : [];
+    return { agentKey: draft.agentKey, worksFor: "person", businessId: draft.businessId, personEmail: draft.personEmail, label,
+      tools: { all: false, allowed, ...(readOnlyIds.length ? { readOnly: readOnlyIds } : {}) } };
+  }
+  throw new Error("Choose who it works for.");
+}
+
+/** What happens next, in plain words, for the confirmation step. */
+function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = null } = {}) {
+  const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
+  if (draft.worksFor === "staff") return [
+    `${draft.label || "It"} answers Black 4 staff only and never a customer.`,
+    "It starts after the pilot. Until then it acts as you.",
+  ];
+  if (draft.worksFor === "team") return [
+    `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`,
+    "Everyone there can ask it. It starts working right away.",
+  ];
+  const who = bindingWho(draft.personEmail, { people, viewerEmail });
+  const first = who.first;
+  const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
+  const tools = draft.allTools === true ? [] : (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: toolNames }));
+  if (who.you) return [
+    "It's yours: nobody needs to accept it.",
+    draft.allTools === true ? "It can use everything you can use, starting when the new permissions are enabled."
+      : tools.length ? `It can use ${tools.join(" and ")} within your access, starting when the new permissions are enabled.` : "It works within your access, starting when the new permissions are enabled.",
+    "Your own email and calendar stay closed until you approve them in your profile.",
+  ];
+  return [
+    `${first} gets a request to accept.`,
+    draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
+      : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
+    `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
+  ];
+}
+
+/** Human label for a connector slug from discover_business_tools (e.g. "google-marketing" -> "Google Marketing"). */
+function bindingConnectorLabel(slug) {
+  if (!slug) return null;
+  const key = String(slug).trim().toLowerCase();
+  if (!key) return null;
+  if (BINDING_TOOL_NAMES[key]) return BINDING_TOOL_NAMES[key];
+  return key.split(/[-_\s]+/).filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(" ");
+}
+
+const BINDING_ROLE_LABELS = Object.freeze({
+  "business-admin": "Admin",
+  "business-reviewer": "Reviewer",
+  "business-teammate": "Teammate",
+  "business-viewer": "Viewer",
+});
+
+/** Derives the viewer role and build-agent permission from `whoami` (`account`) for one business.
+ * When `businessId` is given and absent from `account.businesses`, never falls back to Admin in another business. */
+function bindingViewerOf(account, businessId = null) {
+  if (!account?.kind) return null;
+  const staff = account.kind === "staff";
+  const rows = Array.isArray(account.businesses) ? account.businesses : [];
+  const isAdminRow = (row) => Boolean(row && (row.admin === true || (Array.isArray(row.permissions) && row.permissions.includes("users:manage"))));
+  const canBuildRow = (row) => Boolean(row && (isAdminRow(row) || row.buildAgents === true));
+  if (staff) return { email: account.email ?? null, name: account.name ?? null, staff: true, admin: true, canBuild: true };
+  if (businessId) {
+    const active = rows.find((b) => b.businessId === businessId) ?? null;
+    return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: isAdminRow(active), canBuild: canBuildRow(active) };
+  }
+  return { email: account.email ?? null, name: account.name ?? null, staff: false, admin: rows.some(isAdminRow), canBuild: rows.some(canBuildRow) };
+}
+
+/** Delegated assistants waiting on this viewer to accept. */
+function pendingBindingsFor(bindings = [], viewerEmail = null) {
+  if (!viewerEmail || !Array.isArray(bindings)) return [];
+  const me = String(viewerEmail).toLowerCase();
+  return bindings.filter((b) => b && b.worksFor === "person" && b.delegated && !b.acceptedAt && !b.revokedAt
+    && String(b.principal?.email ?? "").toLowerCase() === me);
+}
+
+/** Reads live bindings plus best-effort people & tool labels from Platform Control.
+ * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
+async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
+  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} };
+  if (typeof call !== "function" || !viewer) return empty;
+  const client = bindingsClient(call);
+  let bindings = [];
+  try {
+    if (viewer.staff) {
+      bindings = await client.listAll(businessId ? { businessId } : {});
+    } else {
+      const queries = [client.list({})];
+      if (businessId) queries.push(client.list({ businessId }).catch(() => []));
+      const lists = await Promise.all(queries);
+      const seen = new Map();
+      for (const rows of lists) {
+        for (const row of rows) {
+          if (row?.agentKey) seen.set(String(row.agentKey).toLowerCase(), row);
+        }
+      }
+      bindings = [...seen.values()];
+    }
+  } catch (failure) {
+    if (bindingUnavailable(failure)) return empty;
+    throw failure;
+  }
+
+  const names = {};
+  for (const b of bindings) {
+    if (b?.toolLabels && typeof b.toolLabels === "object") Object.assign(names, b.toolLabels);
+  }
+  const peopleByEmail = new Map();
+  if (viewer.email) {
+    peopleByEmail.set(viewer.email.toLowerCase(), { email: viewer.email, name: viewer.name ?? null, staff: !!viewer.staff });
+  }
+  const toolsById = new Map();
+  const seatTools = [];
+
+  if (businessId) {
+    const reads = [];
+    if (viewer.staff || viewer.admin) {
+      // list_customer_access contract: { memberships[], toolAccess: { tools: [{ connectionId, label, provider }] }, staff[] }.
+      reads.push(call("list_customer_access", { businessId }).then((data) => {
+        const memberships = Array.isArray(data?.memberships) ? data.memberships : [];
+        for (const member of memberships) {
+          if (!member?.email || member.agent || member.status === "inactive" || member.status === "removal_pending") continue;
+          const key = String(member.email).toLowerCase();
+          peopleByEmail.set(key, {
+            email: member.email,
+            workosUserId: member.workosUserId || null,
+            name: member.name || null,
+            role: BINDING_ROLE_LABELS[member.roleSlug] ?? member.roleSlug ?? undefined,
+            staff: false,
+            buildAgents: member.buildAgents === true,
+          });
+        }
+        const staffRows = Array.isArray(data?.staff) ? data.staff : [];
+        for (const member of staffRows) {
+          if (!member?.email) continue;
+          const key = String(member.email).toLowerCase();
+          if (!peopleByEmail.has(key)) peopleByEmail.set(key, { email: member.email, name: member.name || null, staff: true });
+        }
+        const accessTools = Array.isArray(data?.toolAccess?.tools) ? data.toolAccess.tools : [];
+        for (const conn of accessTools) {
+          const id = conn?.connectionId;
+          if (!id) continue;
+          const label = conn.label || bindingConnectorLabel(conn.provider) || id;
+          names[id] = label;
+          toolsById.set(id, { id, name: label, description: bindingConnectorLabel(conn.provider) ?? undefined });
+          if (!seatTools.includes(id)) seatTools.push(id);
+        }
+      }, () => {}));
+    }
+    // discover_business_tools contract: { tools: [{ connectionId, connector, catalogId, ... }] }.
+    reads.push(call("discover_business_tools", { businessId }).then((data) => {
+      const discovered = Array.isArray(data?.tools) ? data.tools : [];
+      for (const conn of discovered) {
+        const id = conn?.connectionId;
+        if (!id) continue;
+        const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
+        if (!names[id]) names[id] = fallbackLabel;
+        if (!toolsById.has(id)) toolsById.set(id, { id, name: names[id], description: conn.brand ?? undefined });
+        if (!seatTools.includes(id)) seatTools.push(id);
+      }
+    }, () => {}));
+    await Promise.all(reads);
+  }
+
+  return {
+    supported: true,
+    bindings,
+    people: [...peopleByEmail.values()],
+    tools: [...toolsById.values()],
+    seatTools,
+    names,
+  };
+}
+
+/** True when `next` should replace `prev` in a card's local state: different key, strictly higher revision,
+ * or on an equal revision anything that does not roll back acceptedAt/revokedAt (so personalAccess and lastUsedAt
+ * updates from /profile or refreshes still flow through). */
+function bindingShouldUpdate(prev, next) {
+  if (!next) return false;
+  if (!prev || prev.agentKey !== next.agentKey) return true;
+  const prevRev = Number(prev.revision ?? 0);
+  const nextRev = Number(next.revision ?? 0);
+  if (nextRev !== prevRev) return nextRev > prevRev;
+  if (prev.acceptedAt && !next.acceptedAt) return false;
+  if (prev.revokedAt && !next.revokedAt) return false;
+  return true;
+}
+
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
+
+// ---- Who an agent works for: the screens -------------------------------------
+// Drawn only with the Buzz UI kit (kit/buzz-ui.js). Four screens around one
+// agent: the builder (who it works for, which business and what it can use,
+// what happens next), the person's request card (Accept / Not now), the agent's
+// Works for card on its profile, and the list of agents with Works for + status.
+// Everything reads from src/fleet/bindings.js; the screens never see an
+// operation name or a field like inEffect.
+
+/**
+ * `source`: object or `() => object` returning { client (bindingsClient), viewer {email, name, staff, admin},
+ *   people, businesses, tools, seatTools, names, policy ("byo" | "black4" | "mix"),
+ *   agentOf(agentKey) → {name, picture}, openProfile(email) }.
+ * Passing a getter lets callers build the screen components once and keep React state across re-renders.
+ */
+function agentBuilderScreens(React, sourceInput) {
+  const readSource = typeof sourceInput === "function" ? sourceInput : () => sourceInput;
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const {
+    PanelHeader, PanelBody, Subview, IconButton, Button, Group, Row, Pill, SwitchRow, Checkbox, ChoiceCards, Stack, Actions, SectionTitle,
+    InfoCard, Chip, ChipRow, Avatar, Lines, Line, Strong, Caption, Heading, QuietLine, DecisionBar, DecisionCard, Byline, StatusBadge,
+    AgentGrid, AgentCard, EmptyState, Alert,
+  } = ui;
+  const people = () => readSource()?.people ?? [];
+  const businesses = () => readSource()?.businesses ?? [];
+  const companyTools = () => (readSource()?.tools ?? []).filter((t) => !t.personal);
+  const personalTools = () => (readSource()?.tools ?? []).filter((t) => t.personal);
+  const names = () => ({ ...(readSource()?.names ?? {}), ...Object.fromEntries((readSource()?.tools ?? []).map((t) => [t.id, t.name])) });
+  const context = () => ({ people: people(), businesses: businesses(), seatTools: readSource()?.seatTools ?? null, viewerEmail: readSource()?.viewer?.email ?? null, names: names() });
+  const agentOf = (key) => readSource()?.agentOf?.(key) ?? { name: "Agent", picture: undefined };
+  const isYou = (email) => { const clean = bindingActorEmail(email); return !!clean && !!readSource()?.viewer?.email && clean.toLowerCase() === readSource().viewer.email.toLowerCase(); };
+  const whoIs = (email) => bindingWho(email, context());
+  /** Platform Control said the record changed underneath the viewer: say so, and read it again. */
+  const refetch = async (agentKey) => { try { return await readSource()?.client?.one(agentKey); } catch { return null; } };
+
+  /** An agent's identity line: its portrait, name and where it was made. */
+  const Identity = ({ agent, under, badge }) => h(ChipRow, null,
+    h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
+    Lines(badge ? h(ChipRow, null, Strong(agent.name), badge) : Strong(agent.name), under ? Caption(under) : null));
+
+  const STEPS = ["Who it works for", "What it can use", "What happens next"];
+
+  /** The builder: three steps, then the agent as the list will show it. `initial` lets a caller open it at a step
+   * with a draft already filled in; `onDone(binding)` and `onClose()` return to the list. */
+  const AgentBuilder = ({ agent, initial = {}, onDone, onClose }) => {
+    const src = readSource() ?? {};
+    const staff = !!src.viewer?.staff;
+    const admin = !!src.viewer?.admin;
+    // Admins and staff choose who it works for. Anyone else only ever makes their own assistant: the builder opens on what it can use.
+    const canChoose = staff || admin;
+    const firstStep = canChoose ? 1 : 2;
+    const [step, setStep] = React.useState(initial.step ?? firstStep);
+    const [draft, setDraft] = React.useState(() => ({
+      agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: canChoose ? null : src.viewer?.email ?? null,
+      allTools: companyTools().length === 0, tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
+    }));
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState(null);
+    const [made, setMade] = React.useState(initial.made ?? null);
+    const patch = (next) => setDraft((cur) => ({ ...cur, ...next }));
+    const choices = bindingWorksForChoices({ staff, admin, businessName: businesses().find((b) => b.id === draft.businessId)?.name ?? businesses()[0]?.name ?? "your business" });
+    const business = businesses().find((b) => b.id === draft.businessId) ?? null;
+    const runsOn = bindingRunsOn(draft, src.policy ?? "black4", context());
+    const who = draft.worksFor === "person" ? whoIs(draft.personEmail) : null;
+    const first = who?.first ?? null;
+    const self = !!who?.you;
+    const delegated = draft.worksFor === "person" && !self;
+    const stepNumber = step === "done" ? null : `Step ${step - firstStep + 1} of ${4 - firstStep}`;
+
+    const ready = step === 1 ? !!draft.worksFor
+      : step === 2 ? (draft.worksFor === "staff" || (!!draft.businessId && (draft.worksFor === "team" || (!!draft.personEmail && (draft.allTools === true || draft.tools.length > 0)))))
+      : step === 3 ? !runsOn.choice || !!runsOn.chosen
+      : true;
+
+    const create = async () => {
+      setBusy(true); setError(null);
+      try {
+        const operation = bindingDraftToOperation(draft);
+        const result = await src.client.set(operation);
+        // What Platform Control recorded is what the done screen shows: it decides delegated, accepted and in effect.
+        const made = result?.binding ?? { ...operation, principal: operation.personEmail ? { email: operation.personEmail } : null, businessIds: operation.businessId ? [operation.businessId] : [], delegated, acceptedAt: delegated ? null : new Date().toISOString() };
+        setMade(made);
+        setStep("done");
+        onDone?.(made);
+      } catch (failure) { setError(String(failure?.message ?? failure)); }
+      finally { setBusy(false); }
+    };
+
+    const stepOne = h(Stack, { gap: 4 },
+      Heading("Who does it work for?"),
+      h(ChoiceCards, { label: "Who it works for", value: draft.worksFor, options: choices, disabled: busy,
+        onChange: (worksFor) => patch({ worksFor, ...(worksFor === "person" && !draft.personEmail ? { personEmail: people().find((p) => !p.staff && !isYou(p.email))?.email ?? null } : {}) }) }));
+
+    const toolRows = companyTools().map((tool) => h(Row, { key: tool.id, title: tool.name, description: tool.description,
+      trailing: h(Checkbox, { label: tool.name, checked: draft.tools.includes(tool.id), disabled: busy,
+        onCheckedChange: (on) => patch({ tools: on ? [...new Set([...draft.tools, tool.id])] : draft.tools.filter((id) => id !== tool.id) }) }) }));
+    const stepTwo = h(Stack, { gap: 4 },
+      Heading(draft.worksFor === "staff" ? "Where it works" : "Which business, and what it can use"),
+      draft.worksFor === "staff"
+        ? h(InfoCard, { glyph: "lock", tone: "blue", title: "Answers Black 4 staff only", lead: "It never answers a customer, in any community." },
+            Caption("No business to choose: it works across Black 4 for staff."))
+        : h(Group, null,
+            h(Row, { title: "Business", trailing: h(Pill, { label: "Business", value: draft.businessId ?? "", disabled: busy,
+              options: businesses().map((b) => ({ id: b.id, label: b.name })), onChange: (businessId) => patch({ businessId }) }) }),
+            draft.worksFor === "person" ? h(Row, { title: "Works for", description: self ? "Your own assistant. Nobody needs to accept it." : "They get a request to accept it.",
+              trailing: canChoose ? h(Pill, { label: "Works for", value: draft.personEmail ?? "", disabled: busy,
+                options: people().filter((p) => !p.staff).map((p) => ({ id: p.email, label: isYou(p.email) ? `${p.name ?? p.email} (you)` : p.name ?? p.email, detail: p.role })), onChange: (personEmail) => patch({ personEmail }) })
+                : Caption("You") }) : null),
+      draft.worksFor === "team" ? h(InfoCard, { glyph: "people", tone: "green", title: "Uses the team's tools", lead: business ? `Everything the team at ${business.name} has connected.` : "Everything the team has connected." },
+        h(ChipRow, null, ...(src.seatTools ?? []).map((id) => h(Chip, { key: id, label: names()[id] ?? id })))) : null,
+      draft.worksFor === "team" ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: "Who can ask it" }),
+        h(Group, null, h(Row, { title: "Who can ask it", description: "In a shared channel, who may ask it to use those tools.",
+          trailing: h(Pill, { label: "Who can ask it", value: draft.audience ?? "", disabled: busy, options: bindingAudienceOptions(business), onChange: (audience) => patch({ audience }) }) })),
+        h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, worksFor: "team" }, business?.name ?? "the business"))) : null,
+      draft.worksFor === "person" ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
+        h(Group, null,
+          h(SwitchRow, {
+            label: self ? "All of your tools" : `All of ${first ?? "their"}'s tools`,
+            description: self ? "Matches your company tools automatically as your access changes." : `Matches ${first ?? "their"}'s company tools automatically as their access changes.`,
+            checked: draft.allTools === true,
+            disabled: busy || companyTools().length === 0,
+            onCheckedChange: (allTools) => patch({ allTools, ...(!allTools && !draft.tools.length ? { tools: companyTools().map((t) => t.id) } : {}) }),
+          }),
+          ...(draft.allTools === true ? [] : [
+            ...toolRows,
+            h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) }),
+          ])),
+        h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null })),
+        h(QuietLine, { glyph: "lock" }, self
+          ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
+          : `${first ?? "Their"}'s own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. ${first ?? "They"} approves each one in their profile if it ever asks.`)) : null);
+
+    const summaryChips = draft.worksFor === "person"
+      ? (draft.allTools === true ? [] : draft.tools.map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: names() })))
+      : draft.worksFor === "team" ? (src.seatTools ?? []).map((id) => names()[id] ?? id) : [];
+    const worksForLine = draft.worksFor === "staff" ? "Works for Black 4 staff"
+      : draft.worksFor === "person" ? `Works for ${who?.name ?? first}${business ? ` at ${business.name}` : ""}` : `Works for the team${business ? ` at ${business.name}` : ""}`;
+    const askedLine = bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null }, business?.name);
+    const audienceLine = bindingAudienceLine(draft, business);
+    const stepThree = h(Stack, { gap: 4 },
+      Heading("What happens next"),
+      h(InfoCard, null,
+        h(Identity, { agent, under: worksForLine, badge: delegated ? h(Chip, { label: `Waiting for ${first} to accept`, glyph: "clock" }) : null }),
+        summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(bindingCanUse({ worksFor: draft.worksFor, principal: draft.personEmail ? { email: draft.personEmail } : null, tools: draft.allTools === true ? { all: true } : null }, context()).line),
+        Caption(runsOn.line)),
+      h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i })),
+        audienceLine ? Line(audienceLine, { key: "audience" }) : null,
+        askedLine ? Line(askedLine, { key: "asked" }) : null),
+      runsOn.choice ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: "Whose subscription it runs on" }),
+        h(ChoiceCards, { label: "Whose subscription it runs on", variant: "default", value: draft.runsOn ?? "", disabled: busy,
+          options: runsOn.choice.map((option) => ({ id: option.id, title: option.title })), onChange: (runsOn) => patch({ runsOn }) })) : null,
+      h(QuietLine, { glyph: "key" }, "Accepting an agent never moves anyone's model sign-in."),
+      error ? Alert(error) : null);
+
+    const done = made ? (() => {
+      // The record as Platform Control returned it; nothing about its state is assumed here.
+      const view = bindingView(made, context());
+      return h(Stack, { gap: 4 },
+        h(AgentGrid, { label: "The new agent", rows: true }, h(WorksForRow, { agent, view })),
+        view.status.detail ? Caption(view.status.detail) : null,
+        h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i }))),
+        h(Actions, null, h(Button, { variant: "prominent", size: "sm", onClick: onClose }, "Done"),
+          view.worksFor.kind === "person" && src.openProfile ? h(Button, { variant: "outline", size: "sm", onClick: () => src.openProfile(made.principal?.email) }, view.worksFor.you ? "Open my profile" : `Open ${first}'s profile`) : null));
+    })() : null;
+
+    const body = step === 1 ? stepOne : step === 2 ? stepTwo : step === 3 ? stepThree : done;
+    const header = h(PanelHeader, {
+      title: step === "done" ? `${agent.name} is set up` : "New agent",
+      meta: step === "done" ? null : Caption(`${stepNumber} · ${STEPS[step - 1]}`),
+      navigation: h(IconButton, { glyph: "back", label: step === firstStep || step === "done" ? "Back to agents" : "Previous step", disabled: busy,
+        onClick: () => (step === firstStep || step === "done" ? onClose?.() : setStep(step - 1)) }),
+    });
+    const footer = step === "done" ? null : h(DecisionBar, { status: Caption(step === 1 ? "Pick one. You can stop it later from the agent's profile." : step === 2 ? worksForLine : runsOn.line) },
+      step > firstStep ? h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => setStep(step - 1) }, "Back") : h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: onClose }, "Cancel"),
+      step < 3 ? h(Button, { variant: "prominent", size: "sm", disabled: !ready || busy, onClick: () => setStep(step + 1) }, "Continue")
+        : h(Button, { variant: "prominent", size: "sm", disabled: !ready, loading: busy, onClick: create }, delegated ? `Send to ${first}` : "Create"));
+    return h(Subview, { header, footer }, h(PanelBody, { narrow: true }, h(Stack, { gap: 4 },
+      step === "done" ? null : h(Identity, { agent, under: agent.madeIn ? `Made in Buzz · ${agent.madeIn}` : "Made in Buzz" }), body)));
+  };
+
+  /** The request the person gets: who set it up, what it can use, Accept or Not now. The card shows the record as
+   * Platform Control returns it; after Accept that record says whether it is in effect yet. `state` may force
+   * "declined" (or "accepted" for a record that already carries acceptedAt). */
+  const AgentRequestCard = ({ binding, state: given, onAccepted, onDeclined }) => {
+    const src = readSource() ?? {};
+    const [current, setCurrent] = React.useState(binding);
+    React.useEffect(() => {
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
+    }, [binding]);
+    const [declined, setDeclined] = React.useState(given === "declined");
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState(null);
+    const agent = agentOf(current.agentKey);
+    const view = bindingView(current, context());
+    const state = declined ? "declined" : view.accepted || given === "accepted" ? "accepted" : "waiting";
+    const builder = bindingPerson(current.builtBy, people());
+    const builderName = current.builtByName || builder?.name || builder?.email || "Someone";
+    const business = view.worksFor.places[0] ?? null;
+    const run = async (action) => {
+      setBusy(true); setError(null);
+      try {
+        if (action === "accept") {
+          const result = await src.client.accept(current);
+          if (result?.binding) setCurrent(result.binding);
+          onAccepted?.(result?.binding ?? current);
+        } else { setDeclined(true); onDeclined?.(); }
+      } catch (failure) {
+        setError(String(failure?.message ?? failure));
+        if (bindingChanged(failure)) { const fresh = await refetch(current.agentKey); if (fresh) setCurrent(fresh); }
+      } finally { setBusy(false); }
+    };
+    const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builderName, picture: builder?.picture, size: "tiny" }), name: builderName,
+      detail: state === "accepted" ? "set up an assistant for you · you accepted" : state === "declined" ? "set up an assistant for you · not now" : "set up an assistant for you" })];
+    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately.") },
+      h(Button, { variant: "prominent", size: "sm", loading: busy, onClick: () => run("accept") }, "Accept"),
+      h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => run("decline") }, "Not now"))
+      : h(DecisionBar, { status: state === "accepted"
+        ? h(ChipRow, null, h(StatusBadge, { tone: view.status.tone }, view.status.label),
+            Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Recorded, starts when the new permissions are enabled."))
+        : Caption("Hidden for now. It stays in Team Agents until you accept.") });
+    return h(DecisionCard, { label: `${agent.name}: a request to accept`, header, footer },
+      h(Identity, { agent, under: state === "accepted" ? `Works for you${business ? ` at ${business}` : ""}` : `Would work for you${business ? ` at ${business}` : ""}` }),
+      h(Stack, { gap: 2 },
+        Heading("What it can use"),
+        view.canUse.chips.length ? h(ChipRow, null, ...view.canUse.chips.map((label) => h(Chip, { key: label, label }))) : Caption(view.canUse.line),
+        Caption(view.canUse.readOnly ? "Read only: it can look things up, never change them." : "Within your access, nothing more.")),
+      state === "accepted" ? h(QuietLine, { glyph: "lock" }, `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are still locked to it. If it ever asks, you approve each one in your profile.`) : null,
+      state === "accepted" && src.openProfile ? h(Actions, null, h(Button, { variant: "link", size: "text", onClick: () => src.openProfile(src.viewer?.email) }, "Open my profile")) : null);
+  };
+
+  /** One agent in the list: name, who it works for, its status and what it can use. The status reads once, in the
+   * badge; a status with more to say ("acts as Maya until then") adds it to the line under the name. */
+  const WorksForRow = ({ agent, view, selected = false, onSelect, onOpen, action }) => {
+    const status = view.status;
+    const summary = status.rowNote ? `${view.worksFor.sentence} · ${status.rowNote}` : view.worksFor.sentence;
+    const uses = view.canUse.chips.length ? view.canUse.chips.join(", ") : view.canUse.line?.replace(/\.$/, "");
+    return h(AgentCard, { name: agent.name ?? view.label, picture: agent.picture, compact: true, selected, unavailable: view.revoked,
+      badge: h(Chip, { label: view.worksFor.chip, glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user" }),
+      summary, detail: [uses, view.by].filter(Boolean).join(" · "),
+      action: action ?? h(StatusBadge, { tone: status.tone }, status.label),
+      onSelect, onOpen });
+  };
+
+  /** The agents, each with Works for + status. `bindings` are what list_agent_bindings returned. */
+  const AgentsWorksForList = ({ bindings, selectedKey = null, onSelect, onRestore }) => {
+    const staff = !!readSource()?.viewer?.staff;
+    const rows = bindings.map((binding) => ({ binding, view: bindingView(binding, context()), agent: agentOf(binding.agentKey) }));
+    const live = rows.filter((r) => !r.view.revoked);
+    const revoked = rows.filter((r) => r.view.revoked);
+    const row = (r) => h(WorksForRow, { key: r.binding.agentKey, agent: r.agent, view: r.view, selected: r.binding.agentKey === selectedKey,
+      onSelect: () => onSelect?.(r.binding.agentKey), onOpen: () => onSelect?.(r.binding.agentKey),
+      action: r.view.revoked && staff && onRestore ? h(Button, { size: "sm", variant: "outline", onClick: () => onRestore(r.binding) }, "Restore") : undefined });
+    if (!rows.length) return h(EmptyState, { glyph: "robot", title: "No agents yet", description: "New agent sets one up and says who it works for." });
+    return h(Stack, { gap: 4 },
+      h(AgentGrid, { label: "Agents", rows: true }, ...live.map(row)),
+      revoked.length ? h(Stack, { gap: 2 }, h(SectionTitle, { title: "Revoked", subtitle: "Refused from their next request. They never fall back to anyone's access." }),
+        h(AgentGrid, { label: "Revoked agents", rows: true }, ...revoked.map(row))) : null);
+  };
+
+  /** The agent's Works for card, on its profile: who it works for, its status, what it can use, personal accounts,
+   * and the one action the viewer may take (Accept, Revoke, or staff's Restore). */
+  const AgentWorksForCard = ({ binding, onChanged }) => {
+    const src = readSource() ?? {};
+    const [current, setCurrent] = React.useState(binding);
+    React.useEffect(() => {
+      setCurrent((prev) => (bindingShouldUpdate(prev, binding) ? binding : prev));
+    }, [binding]);
+    const [busy, setBusy] = React.useState(null);
+    const [error, setError] = React.useState(null);
+    const view = bindingView(current, context());
+    const you = isYou(current.principal?.email);
+    const staff = !!src.viewer?.staff;
+    const admin = !!src.viewer?.admin;
+    // Every action shows the record Platform Control returns; a 409 (it changed underneath the viewer) reads it again.
+    const act = async (name, run, fallback) => {
+      setBusy(name); setError(null);
+      try { const result = await run(); const changed = result?.binding ?? fallback(); setCurrent(changed); onChanged?.(changed); }
+      catch (failure) {
+        setError(String(failure?.message ?? failure));
+        if (bindingChanged(failure)) { const fresh = await refetch(current.agentKey); if (fresh) { setCurrent(fresh); onChanged?.(fresh); } }
+      } finally { setBusy(null); }
+    };
+    const canStop = !view.revoked && (staff || admin || isYou(current.builtBy) || you);
+    const accept = view.status.id === "waiting" && you ? h(Button, { key: "accept", variant: "prominent", size: "sm", loading: busy === "accept", disabled: !!busy && busy !== "accept",
+      onClick: () => act("accept", () => src.client.accept(current), () => ({ ...current, acceptedAt: new Date().toISOString() })) }, "Accept") : null;
+    const stop = canStop ? h(Button, { key: "stop", variant: "outline", size: "sm", loading: busy === "stop", disabled: !!busy && busy !== "stop",
+      onClick: () => act("stop", () => src.client.revoke(current.agentKey), () => ({ ...current, revokedAt: new Date().toISOString(), inEffect: false })) }, "Stop this agent") : null;
+    const canRestore = view.revoked && staff && !(view.worksFor.kind === "team" && current.seatEnded === true);
+    const restore = canRestore ? h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
+      onClick: () => act("restore", () => src.client.restore(current.agentKey), () => ({ ...current, revokedAt: null })) }, "Restore") : null;
+    const consequence = view.revoked ? (staff ? "Stopped. Restoring lets it answer again from its next request." : "Stopped. Black 4 staff can restore it.")
+      : accept ? "Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Stopping refuses it from its next request; Black 4 staff can restore it."
+      : "It's refused from its next request. Black 4 staff can restore it.";
+    const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
+    const title = view.worksFor.kind === "staff" ? "Black 4 staff" : view.worksFor.kind === "team" ? `The team${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`
+      : `${you ? "You" : view.worksFor.person?.name ?? view.worksFor.chip}${view.worksFor.places[0] ? ` at ${view.worksFor.places[0]}` : ""}`;
+    return h(Stack, { gap: 4 },
+      h(InfoCard, { glyph: view.worksFor.kind === "team" ? "people" : view.worksFor.kind === "staff" ? "lock" : "user", tone: view.revoked ? undefined : view.worksFor.kind === "team" ? "green" : view.worksFor.kind === "staff" ? "blue" : "purple",
+        eyebrow: "Works for", title, badge: h(StatusBadge, { tone: view.status.tone }, view.status.label), lead: view.status.detail ?? undefined },
+        view.status.more ? Caption(view.status.more) : null,
+        view.canUse.chips.length ? h(ChipRow, null, ...view.canUse.chips.map((label) => h(Chip, { key: label, label }))) : Caption(view.canUse.line),
+        view.builtBy ? Caption(view.builtBy) : null),
+      // Personal accounts only matter once the agent is accepted: nothing to manage while it waits.
+      view.personal && view.status.id !== "waiting" ? h(QuietLine, { glyph: "lock" }, view.personal.line, " · ",
+        view.personal.you && src.openProfile ? h(Button, { variant: "link", size: "text", onClick: () => src.openProfile(src.viewer?.email) }, `${view.personal.manage} →`) : view.personal.manage) : null,
+      error && !footer ? Alert(error) : null,
+      footer);
+  };
+
+  return { AgentBuilder, AgentRequestCard, AgentWorksForCard, AgentsWorksForList, WorksForRow };
+}
+
+export { agentBuilderScreens };
+
+// ---- Personal cloud assistants: assign & accept (stock Buzz DM + Bestie) ----
+// Pure helpers and Buzz UI kit screens (kit/buzz-ui.js only) for the
+// admin-prepared personal assistant handoff:
+// 1. Admin / Black 4 staff creates a pending cloud_agent_assignment for a
+//    teammate on <Company> Cloud (funded by the company cloud pool, optional
+//    tool cap, private owner-only DM/Bestie).
+// 2. Teammate sees "Your personal assistant is ready" at the top of Black 4
+//    Team Agents (and Settings), clicks Accept, and Buzz creates the agent
+//    under their own Buzz key so stock Buzz lets them DM it and set it as
+//    their Bestie immediately.
+
+/** True when a cloud_agent_assignment is addressed to the signed-in viewer. */
+function assignmentForViewer(assignment, viewer) {
+  if (!assignment || !viewer) return false;
+  const viewerEmail = typeof viewer.email === "string" ? viewer.email.trim().toLowerCase() : "";
+  const assigneeEmail = typeof assignment.assigneeEmail === "string" ? assignment.assigneeEmail.trim().toLowerCase() : "";
+  if (viewerEmail && assigneeEmail && viewerEmail === assigneeEmail) return true;
+  if (viewer.workosUserId && assignment.assigneeWorkosUserId && viewer.workosUserId === assignment.assigneeWorkosUserId) return true;
+  return false;
+}
+
+/** Splits pending assignments into those addressed to the signed-in viewer
+ * (ready for them to Accept) and those waiting on other teammates (shown to
+ * admins/staff with a Cancel action). */
+function splitPendingAssignments(assignments = [], viewer = null) {
+  const mine = [];
+  const waiting = [];
+  for (const item of Array.isArray(assignments) ? assignments : []) {
+    if (!item || item.status !== "pending") continue;
+    if (assignmentForViewer(item, viewer)) mine.push(item);
+    else waiting.push(item);
+  }
+  return { mine, waiting };
+}
+
+/** Keeps assignments whose cloud host is registered in the active Buzz
+ * community separate from offers that belong to another community. */
+function scopeAssignmentsToHosts(assignments = [], hosts = []) {
+  const hostIds = new Set(
+    (Array.isArray(hosts) ? hosts : [])
+      .map((entry) => (typeof entry === "string" ? entry : entry?.id ?? entry?.hostId ?? ""))
+      .map((id) => String(id).trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const inCommunity = [];
+  const otherCommunity = [];
+  for (const item of Array.isArray(assignments) ? assignments : []) {
+    if (!item) continue;
+    const target = typeof item.hostId === "string" ? item.hostId.trim().toLowerCase() : "";
+    if (target && hostIds.has(target)) inCommunity.push(item);
+    else otherCommunity.push(item);
+  }
+  return { inCommunity, otherCommunity };
+}
+
+/** Teammates eligible for the assignment picker (non-staff, excluding the
+ * signed-in viewer so delegated builders with a self-only directory fall back
+ * cleanly to manual email entry). */
+function teammatePickerOptions(people = [], viewerEmail = "") {
+  const self = typeof viewerEmail === "string" ? viewerEmail.trim().toLowerCase() : "";
+  const seen = new Set();
+  const options = [];
+  for (const person of Array.isArray(people) ? people : []) {
+    const email = typeof person?.email === "string" ? person.email.trim() : "";
+    if (!email || person.staff) continue;
+    const key = email.toLowerCase();
+    if (self && key === self) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    options.push({
+      id: email,
+      email,
+      workosUserId: person.workosUserId ?? "",
+      name: person.name ?? "",
+      label: person.name ? `${person.name} (${email})` : email,
+      detail: person.role,
+    });
+  }
+  return options;
+}
+
+/** Cloud hosts where the signed-in person is allowed to assign a personal
+ * assistant to a teammate (staff, business admin, or explicit canAssign grant). */
+function assignableCloudHosts(hosts = [], viewer = null) {
+  if (!Array.isArray(hosts)) return [];
+  const staff = viewer?.staff === true;
+  return hosts.filter((host) => {
+    if (!host || host.kind !== "cloud" || !host.businessId) return false;
+    if (staff) return true;
+    if (host.capabilities && typeof host.capabilities.canAssign === "boolean") return host.capabilities.canAssign;
+    return viewer?.admin === true;
+  });
+}
+
+/** Suggested default name for a teammate's personal assistant. */
+function defaultAssistantName(person) {
+  const raw = typeof person?.name === "string" && person.name.trim()
+    ? person.name.trim().split(/\s+/)[0]
+    : typeof person?.email === "string" && person.email.includes("@")
+      ? person.email.split("@")[0].split(/[._-]/)[0]
+      : "";
+  const clean = raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : "";
+  return clean ? `${clean}'s Assistant` : "Personal Assistant";
+}
+
+/** Builds the POST /v1/agent-hosts/:hostId/assignments body from form state.
+ * Throws a plain sentence if required fields are missing. */
+function buildPersonalAssignmentPayload(draft = {}) {
+  const email = typeof draft.assigneeEmail === "string" ? draft.assigneeEmail.trim().toLowerCase() : "";
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("Choose a teammate (or enter a valid work email).");
+  }
+  const name = typeof draft.name === "string" ? draft.name.trim() : "";
+  if (!name) throw new Error("Give the assistant a name.");
+  if (name.length > 80) throw new Error("Keep the assistant name under 80 characters.");
+  const instructions = typeof draft.instructions === "string" ? draft.instructions.trim().slice(0, 20_000) : "";
+  const harness = typeof draft.harness === "string" && draft.harness.trim() ? draft.harness.trim().toLowerCase() : "claude";
+  const billingMode = draft.billingMode === "personal" ? "personal" : "business_pool";
+  const payload = {
+    ...(typeof draft.assigneeWorkosUserId === "string" && draft.assigneeWorkosUserId.trim()
+      ? { assigneeWorkosUserId: draft.assigneeWorkosUserId.trim() }
+      : {}),
+    assigneeEmail: email,
+    name,
+    instructions,
+    harness,
+    billingMode,
+    respondTo: "owner-only",
+    dmRespondTo: "owner-only",
+  };
+  return payload;
+}
+
+/** Buzz UI kit screens for creating, waiting on, and accepting personal cloud
+ * assistants. Drawn strictly with kit/buzz-ui.js components. */
+function personalAssignmentScreens(React) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const {
+    Page, PanelHeader, PanelBody, SectionTitle, Group, Row, Button, IconButton, Input, TextField,
+    Pill, Disclosure, InfoCard, Stack, Actions, Caption, Heading,
+    ErrorLine, StatusBadge,
+  } = ui;
+
+  /** Shown prominently to a teammate who has pending (or just-accepted)
+   * personal cloud assistants ready to turn on under their own Buzz key. */
+  const PendingAssignmentsSection = ({
+    items = [],
+    otherCommunity = [],
+    accepted = [],
+    busyId = "",
+    error = "",
+    canCreate = true,
+    onAccept,
+    onDecline,
+    onOpenAgent,
+  }) => {
+    if (!items.length && !otherCommunity.length && !accepted.length) return null;
+    return h(Stack, { gap: 2 },
+      h(SectionTitle, { title: "Your personal assistant" }),
+      h(Group, null,
+        ...items.map((assignment) => {
+          const funded = assignment.billingMode === "business_pool"
+            ? "Funded by your company's cloud pool"
+            : "Runs on your credentials";
+          const by = assignment.createdByEmail ? `Set up by ${assignment.createdByEmail} · ` : "";
+          const working = busyId === assignment.assignmentId;
+          return h(Row, {
+            key: assignment.assignmentId,
+            title: assignment.name,
+            description: `${by}${funded}. Private to you — ready for direct messages and Bestie once you accept.`,
+            trailing: h(Actions, null,
+              onDecline ? h(Button, {
+                size: "sm",
+                variant: "subtle",
+                disabled: Boolean(busyId),
+                onClick: () => void onDecline(assignment),
+              }, "Decline") : null,
+              h(Button, {
+                size: "sm",
+                variant: "prominent",
+                disabled: Boolean(busyId) || !canCreate,
+                loading: working,
+                onClick: () => void onAccept?.(assignment),
+              }, working ? "Setting up…" : "Accept assistant")),
+          });
+        }),
+        ...otherCommunity.map((assignment) => h(Row, {
+          key: `other-${assignment.assignmentId}`,
+          title: assignment.name,
+          description: "Ready in another Buzz community — switch to that company's community in Buzz to accept.",
+          trailing: h(StatusBadge, { tone: "unknown" }, "Other community"),
+        })),
+        ...accepted.map((entry) => h(Row, {
+          key: `accepted-${entry.assignmentId || entry.pubkey}`,
+          title: `${entry.name} is ready`,
+          description: "Open it in Buzz to start a direct message, or choose Make my bestie in its menu so it keeps you briefed.",
+          trailing: h(Button, {
+            size: "sm",
+            variant: "prominent",
+            onClick: () => onOpenAgent?.(entry.pubkey),
+          }, "Open assistant"),
+        }))),
+      error ? ErrorLine(error) : null);
+  };
+
+  /** Shown to admins & Black 4 staff when personal assistants are waiting on
+   * teammates to click Accept in Buzz. */
+  const WaitingAssignmentsSection = ({
+    items = [],
+    hosts = [],
+    busyId = "",
+    error = "",
+    onCancel,
+  }) => {
+    if (!items.length) return null;
+    const hostLabelOf = (id) => hosts.find((entry) => entry.id === id)?.label ?? id;
+    return h(Stack, { gap: 2 },
+      h(SectionTitle, { title: "Waiting for teammates to accept" }),
+      h(Group, null,
+        ...items.map((assignment) => {
+          const working = busyId === assignment.assignmentId;
+          return h(Row, {
+            key: assignment.assignmentId,
+            title: assignment.name,
+            description: `For ${assignment.assigneeEmail} · Runs on ${hostLabelOf(assignment.hostId)}`,
+            trailing: h(Actions, null,
+              h(StatusBadge, { tone: "working" }, "Waiting"),
+              onCancel ? h(Button, {
+                size: "sm",
+                variant: "subtle",
+                disabled: Boolean(busyId),
+                loading: working,
+                onClick: () => void onCancel(assignment),
+              }, "Cancel") : null),
+          });
+        })),
+      error ? ErrorLine(error) : null);
+  };
+
+  const CUSTOM_EMAIL_OPTION = "__custom_email__";
+
+  /** Zero-jargon screen for Black 4 staff, Customer Admins, or permitted
+   * builders to prepare a personal cloud assistant for a teammate. */
+  const CreatePersonalAssistant = ({
+    hosts = [],
+    initialHostId = null,
+    viewer = null,
+    loadBusinessContext,
+    onCreate,
+    onClose,
+  }) => {
+    const defaultHost = hosts.find((entry) => entry.id === initialHostId) ?? hosts[0] ?? null;
+    const [hostId, setHostId] = React.useState(defaultHost?.id ?? "");
+    const [people, setPeople] = React.useState([]);
+    const [loadingContext, setLoadingContext] = React.useState(false);
+    const [manualEmail, setManualEmail] = React.useState(false);
+    const [assigneeEmail, setAssigneeEmail] = React.useState("");
+    const [assigneeWorkosUserId, setAssigneeWorkosUserId] = React.useState("");
+    const [name, setName] = React.useState("");
+    const [nameTouched, setNameTouched] = React.useState(false);
+    const [instructions, setInstructions] = React.useState("");
+    const [harness, setHarness] = React.useState("claude");
+    const [billingMode, setBillingMode] = React.useState("business_pool");
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    const selectedHost = hosts.find((entry) => entry.id === hostId) ?? defaultHost;
+
+    React.useEffect(() => {
+      if (!selectedHost?.businessId || typeof loadBusinessContext !== "function") return undefined;
+      let alive = true;
+      setLoadingContext(true);
+      void loadBusinessContext(selectedHost.businessId).then(
+        (ctxData) => {
+          if (!alive) return;
+          const nextPeople = teammatePickerOptions(ctxData?.people, viewer?.email);
+          setPeople(nextPeople);
+          if (nextPeople.length > 0 && !manualEmail && !nextPeople.some((p) => p.email.toLowerCase() === assigneeEmail.toLowerCase())) {
+            const first = nextPeople[0];
+            setAssigneeEmail(first.email);
+            setAssigneeWorkosUserId(first.workosUserId ?? "");
+            if (!nameTouched) setName(defaultAssistantName(first));
+          }
+        },
+        () => {},
+      ).finally(() => { if (alive) setLoadingContext(false); });
+      return () => { alive = false; };
+    }, [selectedHost?.businessId]);
+
+    const choosePerson = (value) => {
+      if (value === CUSTOM_EMAIL_OPTION) {
+        setManualEmail(true);
+        setAssigneeEmail("");
+        setAssigneeWorkosUserId("");
+        return;
+      }
+      setManualEmail(false);
+      const match = people.find((p) => p.email.toLowerCase() === String(value).toLowerCase()) ?? null;
+      setAssigneeEmail(match?.email ?? String(value));
+      setAssigneeWorkosUserId(match?.workosUserId ?? "");
+      if (!nameTouched) setName(defaultAssistantName(match ?? { email: value }));
+    };
+
+    const submit = async () => {
+      setError("");
+      if (!selectedHost) { setError("Choose a cloud host first."); return; }
+      let payload;
+      try {
+        payload = buildPersonalAssignmentPayload({
+          assigneeWorkosUserId,
+          assigneeEmail,
+          name,
+          instructions,
+          harness,
+          billingMode,
+        });
+      } catch (validationError) {
+        setError(String(validationError?.message ?? validationError));
+        return;
+      }
+      setBusy(true);
+      try {
+        const created = await onCreate(selectedHost.id, payload);
+        onClose?.(created);
+      } catch (failure) {
+        setError(String(failure?.message ?? failure));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const personOptions = people.length > 0
+      ? [
+          ...people.map((p) => ({ id: p.email, label: p.label, detail: p.detail })),
+          { id: CUSTOM_EMAIL_OPTION, label: "Enter another email…" },
+        ]
+      : [];
+    const showManualInput = manualEmail || personOptions.length === 0;
+    const hostLabel = selectedHost?.label ?? "Company Cloud";
+    const personLabel = people.find((p) => p.email.toLowerCase() === assigneeEmail.toLowerCase())?.name || assigneeEmail || "your teammate";
+    const fundingLead = billingMode === "personal"
+      ? `Runs on ${hostLabel} using ${personLabel}'s own model credentials.`
+      : `Runs on ${hostLabel} and is funded by the company cloud pool.`;
+
+    return h(Page, {
+      label: "Set up personal assistant",
+      fill: true,
+      header: h(PanelHeader, {
+        title: "New personal assistant",
+        navigation: h(IconButton, { glyph: "back", label: "Back to Team Agents", onClick: () => onClose?.(null) }),
+      }),
+    },
+      h(PanelBody, null,
+        h(Stack, { gap: 4 },
+          Heading("Create a personal cloud assistant for a teammate"),
+          h(InfoCard, {
+            glyph: "user",
+            tone: "blue",
+            title: `Private to ${personLabel}`,
+            lead: fundingLead,
+          }, Caption("Once they click Accept in Buzz, it runs under their own Buzz identity so they can DM it and set it as their Bestie immediately.")),
+          h(Group, null,
+            hosts.length > 1 ? h(Row, {
+              title: "Company cloud",
+              description: "Which company's cloud host runs this assistant.",
+              trailing: h(Pill, {
+                label: "Company cloud",
+                value: hostId,
+                disabled: busy,
+                options: hosts.map((entry) => ({ id: entry.id, label: entry.label })),
+                onChange: (next) => { setHostId(next); setManualEmail(false); setAssigneeEmail(""); setAssigneeWorkosUserId(""); if (!nameTouched) setName(""); },
+              }),
+            }) : null,
+            personOptions.length > 0 ? h(Row, {
+              title: "Teammate",
+              description: loadingContext ? "Loading teammates…" : "Only they will see and accept this assistant.",
+              trailing: h(Pill, {
+                label: "Teammate",
+                value: showManualInput ? CUSTOM_EMAIL_OPTION : assigneeEmail,
+                disabled: busy,
+                options: personOptions,
+                onChange: choosePerson,
+              }),
+            }) : null,
+            showManualInput ? h(Row, {
+              title: "Teammate email",
+              description: loadingContext ? "Loading teammates…" : "Enter the teammate's work email in this business.",
+              trailing: h(Input, {
+                value: assigneeEmail,
+                placeholder: "teammate@company.com",
+                disabled: busy,
+                onChange: (event) => {
+                  const next = event.target.value;
+                  setAssigneeEmail(next);
+                  setAssigneeWorkosUserId("");
+                  if (!nameTouched && next.includes("@")) setName(defaultAssistantName({ email: next }));
+                },
+              }),
+            }) : null,
+            h(Row, {
+              title: "Assistant name",
+              description: "How it appears in their Buzz DMs and Bestie bar.",
+              trailing: h(Input, {
+                value: name,
+                maxLength: 80,
+                placeholder: "Assistant name",
+                disabled: busy,
+                onChange: (event) => { setName(event.target.value); setNameTouched(true); },
+              }),
+            })),
+          h(TextField, {
+            label: "Instructions",
+            optional: true,
+            rows: 4,
+            maxLength: 20_000,
+            placeholder: "Describe their role, daily workflow, or how this assistant should help them…",
+            value: instructions,
+            disabled: busy,
+            onChange: setInstructions,
+          }),
+          h(InfoCard, {
+            glyph: "lock",
+            tone: "green",
+            title: "Uses their Black 4 access",
+            lead: "Runs under their own Buzz identity and uses their existing Black 4 account access once accepted.",
+          }, Caption("Only they can DM it or set it as their Bestie. Personal Gmail and Calendar stay off until they allow them on My profile.")),
+          h(Disclosure, { title: "Advanced options (runtime & funding)" },
+            h(Group, null,
+              h(Row, {
+                title: "Runtime",
+                description: "Defaults to Claude Code on the company cloud.",
+                trailing: h(Pill, {
+                  label: "Runtime",
+                  value: harness,
+                  disabled: busy,
+                  options: [
+                    { id: "claude", label: "Claude Code" },
+                    { id: "codex", label: "Codex" },
+                    { id: "grok", label: "Grok Build" },
+                  ],
+                  onChange: setHarness,
+                }),
+              }),
+              h(Row, {
+                title: "Funding",
+                description: "Who pays for this assistant's model usage.",
+                trailing: h(Pill, {
+                  label: "Funding",
+                  value: billingMode,
+                  disabled: busy,
+                  options: [
+                    { id: "business_pool", label: "Company cloud pool" },
+                    { id: "personal", label: "Teammate's own credentials" },
+                  ],
+                  onChange: setBillingMode,
+                }),
+              }))),
+          error ? ErrorLine(error) : null,
+          h(Actions, null,
+            h(Button, { variant: "subtle", disabled: busy, onClick: () => onClose?.(null) }, "Cancel"),
+            h(Button, { variant: "prominent", loading: busy, disabled: busy, onClick: () => void submit() }, "Create personal assistant")))));
+  };
+
+  return { PendingAssignmentsSection, WaitingAssignmentsSection, CreatePersonalAssistant };
+}
+
+export { assignmentForViewer, splitPendingAssignments, scopeAssignmentsToHosts, teammatePickerOptions, assignableCloudHosts, defaultAssistantName, buildPersonalAssignmentPayload, personalAssignmentScreens };
+
 // ---- Team directory: the evidence fleetTeam needs, for any signed-in person --------
 // The customer's Agents page, the mention picker and message bylines label agents
 // for people who have no Command Center: a customer signed in to Black 4 included.
@@ -10497,6 +12481,3189 @@ function fleetTeamMarks(ctx, teams) {
 
 export { fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
 // ---- end fleet ----
+// ---- roadmap: stamped from src/roadmap/ by `npm run build`; edit it there ----
+function applyCoreRoadmap(ctx) {
+const PLUGIN = "ai.black4";
+const PANEL = "black4-roadmap";
+const BLACK4_ORIGIN = "https://black4.communities.buzz.xyz";
+const BLACK4_ROADMAP = "3fb2f992-82af-471b-9326-8c3500648b3e";
+const COLUMNS = [
+  { id: "now", label: "Now", glyph: "circleDot", tone: "cyan" },
+  { id: "next", label: "Next", glyph: "arrowRight", tone: "amber" },
+  { id: "later", label: "Later", glyph: "clock", tone: "violet" },
+  { id: "done", label: "Done", glyph: "circleCheck", tone: "teal" },
+];
+const STAFF_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "work", label: "With chat" },
+  { value: "requested", label: "Requested" },
+  { value: "needs_title", label: "Needs title" },
+];
+const ITEM_KINDS = [
+  { id: "task", label: "Task", tone: "neutral" },
+  { id: "decision", label: "Decision", tone: "violet" },
+  { id: "blocker", label: "Blocker", tone: "magenta" },
+  { id: "onboarding", label: "Onboarding", tone: "teal" },
+  { id: "request", label: "Request", tone: "cyan" },
+];
+const WAITING_OPTIONS = [
+  { id: "black4", label: "Black 4", tone: "amber" },
+  { id: "customer", label: "Customer", tone: "cyan" },
+  { id: "none", label: "None", tone: "neutral" },
+];
+const VISIBILITY_OPTIONS = [
+  { id: "shared", label: "Shared" },
+  { id: "internal", label: "Black 4 internal" },
+];
+const itemKindLabel = (id) => ITEM_KINDS.find((item) => item.id === id)?.label ?? "Task";
+const itemKindTone = (id) => ITEM_KINDS.find((item) => item.id === id)?.tone ?? "neutral";
+const waitingTone = (id) => (id === "black4" ? "amber" : id === "customer" ? "cyan" : "neutral");
+const waitingLabel = (id, businessName) => {
+  if (id === "black4") return "Waiting on Black 4";
+  if (id === "customer") return businessName ? `Waiting on ${businessName}` : "Waiting on customer";
+  return "";
+};
+const hostOf = (value) => {
+  try { return new URL(String(value ?? "").replace(/^relay:/, "")).host.toLowerCase(); }
+  catch { return ""; }
+};
+const parseBuzzMessageUrl = (url) => {
+  if (typeof url !== "string" || !url.startsWith("buzz://message?")) return null;
+  try {
+    const parsed = new URL(url);
+    const channel = parsed.searchParams.get("channel") ?? "";
+    const id = parsed.searchParams.get("id") ?? "";
+    const root = parsed.searchParams.get("thread") ?? undefined;
+    if (!CHANNEL.test(channel) || !HEX.test(id) || (root && !HEX.test(root))) return null;
+    return { channel, id, root };
+  } catch { return null; }
+};
+const cleanItemDetails = (value) => String(value ?? "").replace(/\r\n?/g, "\n").trim().slice(0, 4000).trimEnd().toWellFormed();
+const BEGIN = "<!-- black4.roadmap v1 -->";
+const END = "<!-- /black4.roadmap -->";
+const ENTRY = "<!-- roadmap-card ";
+const HEX = /^[0-9a-f]{64}$/;
+const CARD_ID = /^(?:[0-9a-f]{64}|[0-9a-f-]{36})$/;
+const CHANNEL = /^[a-zA-Z0-9_-]{1,128}$/;
+const POST_KINDS = [9, 40002];
+const PRIVATE_TITLE = "Idea from a private chat";
+const errorText = (error) => error instanceof Error ? error.message : String(error);
+const columnName = (id) => COLUMNS.find((column) => column.id === id)?.label;
+const columnTone = (id) => COLUMNS.find((column) => column.id === id)?.tone ?? "neutral";
+const tag = (event, key) => event.tags.find(([name]) => name === key)?.[1];
+const messageChannel = (event) => {
+  const tags = event.tags.filter(([name]) => name === "h");
+  return tags.length === 1 && typeof tags[0][1] === "string" && CHANNEL.test(tags[0][1]) ? tags[0][1] : undefined;
+};
+const linked = (value) => value && typeof value.channel === "string" && CHANNEL.test(value.channel) && HEX.test(value.id)
+  && (!value.root || HEX.test(value.root));
+const messageLink = ({ channel, id, root }) => `buzz://message?${new URLSearchParams({
+  channel, id, ...(root && { thread: root }),
+})}`;
+const cleanTitle = (value) => value.trim().replace(/\s+/g, " ").slice(0, 160).trimEnd().toWellFormed();
+const lookupText = (value) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+
+const LEGACY_OWNER = "__legacy__";
+
+function readSessionRoster(session, { viewer, label } = {}) {
+  const humans = new Map();
+  const agents = new Map();
+  const archivedKeys = new Set();
+  const missing = [];
+  if (!session) return { humans, agents, archivedKeys, missing, hydrated: false };
+  let profiles;
+  try { profiles = session.profiles?.snapshot?.(); } catch { profiles = undefined; }
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+  const hydrated = !!(profiles && typeof profiles.size === "number" && profiles.size > 0);
+
+  const seenMissing = new Set();
+  try {
+    const channels = session.channels?.list?.()?.channels ?? [];
+    for (const ch of channels) {
+      if (!ch || ch.archived || !Array.isArray(ch.members)) continue;
+      for (const rawKey of ch.members) {
+        if (typeof rawKey !== "string") continue;
+        const key = rawKey.toLowerCase();
+        if (!HEX.test(key)) continue;
+        if (profiles && !profiles.has(rawKey) && !profiles.has(key) && !seenMissing.has(key)) {
+          seenMissing.add(key);
+          missing.push(key);
+        }
+      }
+    }
+  } catch {}
+
+  if (profiles && typeof profiles.forEach === "function") {
+    profiles.forEach((profile, rawKey) => {
+      if (typeof rawKey !== "string") return;
+      const pubkey = rawKey.toLowerCase();
+      if (!HEX.test(pubkey)) return;
+      if (!profile) return;
+      if (profile.archived === true || profile.deleted === true || profile.removed === true) {
+        archivedKeys.add(pubkey);
+        return;
+      }
+      const isAgent = profile.isAgent === true;
+      const rawName = !profile.nameIsFallback && typeof profile.name === "string" && profile.name.trim()
+        ? profile.name.trim()
+        : (typeof profile.displayName === "string" && profile.displayName.trim() ? profile.displayName.trim() : "");
+      const name = rawName || (!isAgent && pubkey === viewerKey ? "You" : "");
+      if (!name) return;
+      const picture = typeof profile.picture === "string" && profile.picture.trim() ? profile.picture.trim() : undefined;
+      const entry = {
+        pubkey,
+        name,
+        picture,
+        isAgent,
+        isViewer: !isAgent && pubkey === viewerKey,
+        ...(label ? { communityLabel: label } : {}),
+      };
+      if (isAgent) agents.set(pubkey, entry);
+      else humans.set(pubkey, entry);
+    });
+  }
+  return { humans, agents, archivedKeys, missing, hydrated };
+}
+
+function collectCommunityRoster({ target, communityReader, targetBusiness = null, businesses = [] } = {}) {
+  const viewer = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+    ? target.viewer.toLowerCase()
+    : null;
+  const activeSession = target?.session ?? null;
+  const activeHost = hostOf(target?.origin);
+  const humanMap = new Map();
+  const agentMap = new Map();
+  const byPubkey = new Map();
+  const archivedKeys = new Set();
+  const missingKeys = new Set();
+  const hydratedHosts = new Set();
+  const sessions = [];
+  const missingBySession = new Map();
+  const seenSessions = new Set();
+
+  const mergeEntry = (bucket, pubkey, entry, staffOnly) => {
+    const existing = bucket.get(pubkey);
+    if (!existing) {
+      const next = staffOnly ? { ...entry, staffOnly: true } : entry;
+      bucket.set(pubkey, next);
+      byPubkey.set(pubkey, next);
+    } else if (!existing.picture && entry.picture) {
+      const upgraded = { ...existing, picture: entry.picture };
+      bucket.set(pubkey, upgraded);
+      byPubkey.set(pubkey, upgraded);
+    }
+  };
+
+  const ingest = (session, opts = {}) => {
+    if (!session || seenSessions.has(session)) return;
+    seenSessions.add(session);
+    sessions.push(session);
+    const { humans, agents, archivedKeys: sessionArchived, missing, hydrated } = readSessionRoster(session, { viewer, label: opts.label });
+    if (hydrated && opts.host) hydratedHosts.add(opts.host);
+    if (missing.length) {
+      missingBySession.set(session, missing);
+      for (const key of missing) missingKeys.add(key);
+    }
+    for (const key of sessionArchived) archivedKeys.add(key);
+    for (const [pubkey, person] of humans) mergeEntry(humanMap, pubkey, person, opts.staffOnly);
+    for (const [pubkey, bot] of agents) mergeEntry(agentMap, pubkey, bot, opts.staffOnly);
+  };
+
+  let inventory = null;
+  try { inventory = communityReader?.snapshot?.() ?? null; } catch { inventory = null; }
+  const readerViewer = inventory?.viewer ?? viewer;
+  const retainedForHost = (host) => {
+    if (!host || !communityReader || !readerViewer) return null;
+    const membership = (inventory?.memberships ?? []).find((m) => m?.id && hostOf(m.id) === host);
+    if (!membership) return null;
+    try { return communityReader.retained?.({ viewer: readerViewer, communityOrigin: membership.id })?.session ?? null; }
+    catch { return null; }
+  };
+
+  if (targetBusiness) {
+    if (targetBusiness.host && targetBusiness.host === activeHost) {
+      ingest(activeSession, { label: targetBusiness.name, host: activeHost });
+    } else {
+      const bizSession = retainedForHost(targetBusiness.host);
+      if (bizSession) ingest(bizSession, { label: targetBusiness.name, host: targetBusiness.host });
+      // Also allow assigning Black 4 staff humans or staff agents from the active Black 4 community.
+      ingest(activeSession, { label: "Black 4", host: activeHost, staffOnly: !!bizSession });
+    }
+  } else {
+    ingest(activeSession, { host: activeHost });
+    for (const biz of businesses ?? []) {
+      if (!biz?.host || biz.host === activeHost) continue;
+      const bizSession = retainedForHost(biz.host);
+      if (bizSession) ingest(bizSession, { label: biz.name, host: biz.host });
+    }
+  }
+
+  const sortRoster = (entries) => [...entries].sort((a, b) => {
+    if (a.isViewer !== b.isViewer) return a.isViewer ? -1 : 1;
+    if (!!a.staffOnly !== !!b.staffOnly) return a.staffOnly ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+  const hasBusinessSession = targetBusiness?.host ? hydratedHosts.has(targetBusiness.host) : hydratedHosts.has(activeHost);
+  return {
+    humans: sortRoster(humanMap.values()),
+    agents: sortRoster(agentMap.values()),
+    byPubkey,
+    activeAgentKeys: new Set(agentMap.keys()),
+    archivedKeys,
+    missingKeys,
+    hydratedHosts,
+    hasBusinessSession,
+    sessions,
+    missingBySession,
+  };
+}
+
+function resolveAssignee(item, rosterOrByPubkey, viewer) {
+  if (!item) return null;
+  const byPubkey = rosterOrByPubkey instanceof Map ? rosterOrByPubkey : rosterOrByPubkey?.byPubkey;
+  const rawKey = typeof item.ownerPubkey === "string" && HEX.test(item.ownerPubkey.toLowerCase())
+    ? item.ownerPubkey.toLowerCase()
+    : null;
+  const viewerKey = typeof viewer === "string" && HEX.test(viewer.toLowerCase()) ? viewer.toLowerCase() : null;
+  if (rawKey) {
+    const live = byPubkey?.get?.(rawKey);
+    const name = live?.name || (typeof item.ownerName === "string" && item.ownerName.trim()) || `Buzz user (${rawKey.slice(0, 8)}…)`;
+    return {
+      pubkey: rawKey,
+      name,
+      picture: live?.picture,
+      isViewer: !!viewerKey && rawKey === viewerKey,
+    };
+  }
+  const fallback = typeof item.ownerName === "string" ? item.ownerName.trim() : "";
+  if (fallback) return { pubkey: null, name: fallback, picture: undefined, isViewer: false };
+  return null;
+}
+
+function resolveAgentAssignee(item, rosterOrByPubkey, itemBusinessHost = "") {
+  if (!item) return null;
+  const isMap = rosterOrByPubkey instanceof Map;
+  const byPubkey = isMap ? rosterOrByPubkey : rosterOrByPubkey?.byPubkey;
+  const archivedKeys = isMap ? null : rosterOrByPubkey?.archivedKeys;
+  const activeAgentKeys = isMap ? null : rosterOrByPubkey?.activeAgentKeys;
+  const missingKeys = isMap ? null : rosterOrByPubkey?.missingKeys;
+  const hydratedHosts = isMap ? null : rosterOrByPubkey?.hydratedHosts;
+  const hasHostSession = itemBusinessHost
+    ? !!hydratedHosts?.has?.(itemBusinessHost)
+    : (!isMap && !!rosterOrByPubkey?.hasBusinessSession);
+
+  const rawKey = typeof item.agentPubkey === "string" && HEX.test(item.agentPubkey.toLowerCase())
+    ? item.agentPubkey.toLowerCase()
+    : null;
+  if (rawKey) {
+    // Killed/archived agents gracefully fall off and appear unassigned.
+    if (archivedKeys?.has?.(rawKey)) return null;
+    const live = byPubkey?.get?.(rawKey);
+    if (live && live.isAgent !== false) {
+      return { pubkey: rawKey, name: live.name, picture: live.picture };
+    }
+    // When this business's community session is loaded and the agent is gone (killed or removed),
+    // gracefully fall off as unassigned instead of rendering a dead ghost agent.
+    if (hasHostSession && !missingKeys?.has?.(rawKey) && (!activeAgentKeys || !activeAgentKeys.has(rawKey))) {
+      return null;
+    }
+    const name = (typeof item.agentName === "string" && item.agentName.trim()) || `Agent (${rawKey.slice(0, 8)}…)`;
+    return { pubkey: rawKey, name, picture: undefined };
+  }
+  const fallback = typeof item.agentName === "string" ? item.agentName.trim() : "";
+  if (fallback) return { pubkey: null, name: fallback, picture: undefined };
+  return null;
+}
+
+function buildAssigneeOptions(roster, currentPubkey, currentName, { emptyLabel = "No owner", fallbackPrefix = "Buzz user", dropMissing = false } = {}) {
+  const normKey = typeof currentPubkey === "string" && HEX.test(currentPubkey.toLowerCase())
+    ? currentPubkey.toLowerCase()
+    : "";
+  const trimmedName = typeof currentName === "string" ? currentName.trim() : "";
+  const options = [{ id: "", label: emptyLabel }];
+  const byId = new Map();
+  for (const person of roster ?? []) {
+    const label = person.isViewer
+      ? `${person.name} (You)`
+      : person.staffOnly
+        ? `${person.name} (Black 4)`
+        : person.name;
+    options.push({ id: person.pubkey, label });
+    byId.set(person.pubkey, person);
+  }
+  const keepMissingKey = normKey && !byId.has(normKey) && !dropMissing;
+  const keepLegacy = !normKey && trimmedName && !dropMissing;
+  if (keepMissingKey) {
+    options.push({ id: normKey, label: trimmedName || `${fallbackPrefix} (${normKey.slice(0, 8)}…)` });
+  } else if (keepLegacy) {
+    options.push({ id: LEGACY_OWNER, label: trimmedName });
+  }
+  const value = normKey
+    ? (byId.has(normKey) || keepMissingKey ? normKey : "")
+    : (keepLegacy ? LEGACY_OWNER : "");
+  const resolve = (nextId) => {
+    if (!nextId) return { pubkey: "", name: "" };
+    if (nextId === LEGACY_OWNER) return { pubkey: "", name: trimmedName };
+    const found = byId.get(nextId);
+    return {
+      pubkey: nextId,
+      name: (found?.name || (nextId === normKey ? trimmedName : "")).slice(0, 120),
+    };
+  };
+  return { value, options, resolve };
+}
+
+async function hashPublicCardId(rawId) {
+  if (!globalThis.crypto?.subtle) return null;
+  const bytes = new TextEncoder().encode(`black4-product-roadmap-card:v1\0${rawId}`);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function formatShortDate(iso) {
+  if (!iso) return "";
+  try {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  } catch {
+    return "";
+  }
+}
+
+function hasNamedTitle(card) {
+  return !card.privateSource || card.title !== PRIVATE_TITLE;
+}
+
+function sameTitle(first, second) {
+  return hasNamedTitle(first) && hasNamedTitle(second) && lookupText(first.title) === lookupText(second.title);
+}
+
+function searchCards(cards, query, column) {
+  const normalized = lookupText(query);
+  if (CARD_ID.test(normalized)) {
+    const exact = cards.find((card) => card.id === normalized && (!column || card.column === column));
+    return exact ? [exact] : [];
+  }
+  const terms = normalized.split(" ").filter(Boolean);
+  return cards.flatMap((card) => {
+    if (column && card.column !== column) return [];
+    if (!normalized) return [{ card, rank: 0 }];
+    const title = lookupText(card.title);
+    if (title === normalized) return [{ card, rank: 0 }];
+    if (terms.every((term) => title.includes(term))) return [{ card, rank: 1 }];
+    const text = `${title} ${lookupText(card.details)}`;
+    return terms.every((term) => text.includes(term)) ? [{ card, rank: 2 }] : [];
+  }).sort((a, b) => a.rank - b.rank).map(({ card }) => card);
+}
+
+const cleanDetails = (value) => value.replace(/\r\n?/g, "\n").trim().slice(0, 1600).trimEnd().toWellFormed();
+const escape = (value) => value.replace(/[\\`*_{}[\]<>#!|~]/g, "\\$&");
+const formatDetails = (details) => details.split(/\r?\n/).map((line) => `> ${escape(line)}`).join("\n");
+
+function renderBoard(cards) {
+  const groups = COLUMNS.map(({ id, label }) => [
+    `### ${label}`,
+    ...cards.filter((card) => card.column === id).map((card) => {
+      const links = [
+        card.source && `[Source](${messageLink(card.source)})`,
+        card.work && `[Work chat](${messageLink(card.work)})`,
+      ].filter(Boolean);
+      // '-' is legal unescaped in URLs but not inside an HTML comment pair.
+      const record = encodeURIComponent(JSON.stringify(card)).replaceAll("-", "%2D");
+      return [
+        `- ${escape(card.title)}${links.length ? ` · ${links.join(" · ")}` : ""}`,
+        card.details && `\n${formatDetails(card.details)}`,
+        `\n${ENTRY}${record} -->`,
+      ].filter(Boolean).join("\n");
+    }),
+  ].join("\n\n"));
+  return [BEGIN, "## Roadmap", ...groups, END].join("\n\n");
+}
+
+function parseBoard(content) {
+  const first = content.indexOf(BEGIN);
+  const last = content.indexOf(END);
+  if (first === -1 && last === -1) return {
+    cards: [],
+    write: (cards) => `${content}${content ? "\n\n" : ""}${renderBoard(cards)}\n`,
+  };
+  const invalid = () => new Error("The Roadmap section in Canvas was changed manually. Restore its last valid version in Canvas History.");
+  if (first === -1 || last < first || content.indexOf(BEGIN, first + 1) !== -1
+    || content.indexOf(END, last + 1) !== -1) throw invalid();
+  const section = content.slice(first, last + END.length);
+  const cards = [];
+  const seen = new Set();
+  for (const line of section.split("\n").filter((line) => line.startsWith(ENTRY))) {
+    let card;
+    try {
+      if (!line.endsWith(" -->")) throw invalid();
+      card = JSON.parse(decodeURIComponent(line.slice(ENTRY.length, -4)));
+    } catch {
+      throw invalid();
+    }
+    if (!card || !CARD_ID.test(card.id) || seen.has(card.id) || !columnName(card.column)
+      || typeof card.title !== "string" || !card.title || cleanTitle(card.title) !== card.title
+      || typeof card.details !== "string" || cleanDetails(card.details) !== card.details
+      || (card.source && !linked(card.source)) || (card.work && !linked(card.work))
+      || (card.command && !HEX.test(card.command)) || (card.privateSource && card.privateSource !== true)) throw invalid();
+    seen.add(card.id);
+    cards.push(card);
+  }
+  if (renderBoard(cards) !== section) throw invalid();
+  return {
+    cards,
+    write: (items) => content.slice(0, first) + renderBoard(items) + content.slice(last + END.length),
+  };
+}
+
+function commandOf(event) {
+  if (event.kind !== 9 || !HEX.test(event.id) || !messageChannel(event) || event.content.length > 1700) return null;
+  const hasMention = event.tags.some(([type, id]) => type === "p" && HEX.test(id));
+  const command = event.content.trim().match(
+    /^(?:(@[^\r\n]{1,160}?(?:[,:]\s*|\s+)))?(?:please\s+)?(?:add|save|put)\s+(?:that|this|it)\s+to\s+(?:the\s+)?roadmap(?:\s*[:—]\s*([^\r\n]+))?[.!?]?$/i,
+  );
+  if (!command || (command[1] && !hasMention)) return null;
+  return { title: command[2] ? cleanTitle(command[2]) : undefined };
+}
+
+function threadRefs(event) {
+  const refs = event.tags.filter(([name, id]) => name === "e" && HEX.test(id));
+  const markedRoot = refs.find((ref) => ref[3] === "root")?.[1];
+  const markedParent = refs.find((ref) => ref[3] === "reply")?.[1];
+  if (markedRoot || markedParent) return { root: markedRoot || markedParent, parent: markedParent || markedRoot };
+  const unmarked = refs.filter((ref) => !ref[3]);
+  return { root: unmarked[0]?.[1], parent: unmarked.at(-1)?.[1] };
+}
+
+function eventText(event) {
+  if (event.kind === 9) return event.content;
+  try {
+    const content = JSON.parse(event.content)?.content;
+    return typeof content === "string" ? content : "";
+  } catch {
+    return "";
+  }
+}
+
+function fromText(content) {
+  const details = cleanDetails(content);
+  const [first, ...rest] = details.split("\n");
+  const firstLine = first.replace(/^\s*[>#*\-]+\s+/, "").trim();
+  const title = cleanTitle(firstLine) || "Idea from Buzz";
+  return { title, details: firstLine.length <= 160 ? rest.join("\n").trim() : details };
+}
+
+function readRoadmap(session) {
+  const candidates = session.channels.list().channels.filter((item) =>
+    item.name.replace(/^#/, "").toLowerCase() === "roadmap" && !item.archived
+    && ["stream", "forum"].includes(item.channelType) && !item.metadataPending && !item.metadataCached);
+  if (candidates.length > 1) throw new Error("More than one #roadmap channel is visible. Give the others a distinct name.");
+  return candidates[0];
+}
+
+const writable = (session, channel) => !!session.canvas.available && !!channel
+  && ["owner", "admin", "member"].includes(channel.viewerRole)
+  && !channel.readOnly && !channel.cached && !channel.archived;
+
+function sourceCanBeShared(session, channel, roadmap) {
+  if (channel === roadmap.id) return true;
+  const source = session.channels.get?.(channel);
+  return !!source && source.visibility === "public" && !source.private && !source.hidden
+    && !source.huddle && !source.metadataPending && !source.metadataCached && !source.cached
+    && ["stream", "forum"].includes(source.channelType);
+}
+
+const sourceOf = (event) => ({ channel: messageChannel(event), id: event.id, root: threadRefs(event).root });
+const eventMs = (event) => {
+  const ms = Number(tag(event, "ms"));
+  return Number.isSafeInteger(ms) && Math.floor(ms / 1000) === event.created_at ? ms : event.created_at * 1000;
+};
+
+async function findSource(session, command, signal) {
+  const channel = messageChannel(command);
+  const { root, parent } = threadRefs(command);
+  const filters = [];
+  if (parent) filters.push({ kinds: POST_KINDS, ids: [parent], "#h": [channel], limit: 1 });
+  if (!parent || parent === root) filters.push({
+    kinds: POST_KINDS, "#h": [channel], ...(root ? { "#e": [root] } : { top_level: true }),
+    until: command.created_at, limit: 24,
+  });
+  const events = (await session.readRemote(filters, { signal })).filter((event) =>
+    messageChannel(event) === channel && POST_KINDS.includes(event.kind)
+    && !commandOf(event) && tag(event, "audience") !== "agents" && eventText(event).trim());
+  const chosen = events.find((event) => event.id === parent && parent !== root);
+  if (chosen) return chosen;
+  return events.filter((event) => eventMs(event) < eventMs(command)
+      && threadRefs(event).root === root && event.id !== command.id)
+    .sort((a, b) => eventMs(b) - eventMs(a) || a.id.localeCompare(b.id))[0]
+    ?? events.find((event) => event.id === parent);
+}
+
+function abortablePause(delay, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, delay);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+// All callers write objects against the latest Canvas revision. A local queue
+// also avoids competing with this device's own unresolved Canvas outbox item.
+function createStore(session, active, lifetime) {
+  let queue = Promise.resolve();
+  const getChannel = () => {
+    lifetime.throwIfAborted();
+    if (!active()) throw new Error("The Buzz community changed. Open Roadmap again.");
+    const roadmap = readRoadmap(session);
+    if (!roadmap) throw new Error("Join a channel named #roadmap in this community.");
+    return roadmap;
+  };
+  const assertWrite = (channel) => {
+    if (getChannel().id !== channel || !writable(session, session.channels.get?.(channel)))
+      throw new Error("You need write access to #roadmap.");
+  };
+  const readBoard = async () => {
+    const channel = getChannel();
+    const head = await session.canvas.read(channel.id);
+    if (getChannel().id !== channel.id) throw new Error("The roadmap channel changed.");
+    return { head, cards: parseBoard(head?.content ?? "").cards };
+  };
+  const read = async () => (await readBoard()).cards;
+  const change = (update, signal = lifetime, preflight) => {
+    const channel = getChannel().id;
+    const work = queue.then(async () => {
+      const bound = AbortSignal.any([signal, lifetime]);
+      for (let turn = 0; turn < 4; turn++) {
+        bound.throwIfAborted();
+        assertWrite(channel);
+        const head = await session.canvas.read(channel);
+        const board = parseBoard(head?.content ?? "");
+        const result = update(board.cards);
+        if (result.cards === board.cards) return result.value;
+        const sameSecond = head ? (head.created_at + 1) * 1000 - Date.now() : 0;
+        if (sameSecond > 2200) throw new Error("The Canvas clock is ahead. Try again in a moment.");
+        if (sameSecond > 0) await abortablePause(sameSecond, bound);
+        bound.throwIfAborted();
+        assertWrite(channel);
+        preflight?.();
+        try {
+          await session.canvas.save(channel, board.write(result.cards), head?.id, { preserveApproval: true });
+          return result.value;
+        } catch (error) {
+          const reason = errorText(error);
+          // Only retry proven rejection. Ambiguous delivery stays with Buzz's Outbox.
+          if (turn === 3 || (error?.name !== "CanvasConflictError"
+            && !reason.startsWith("conflict:") && !reason.startsWith("Please wait a second"))) throw error;
+        }
+      }
+    });
+    queue = work.catch(() => {});
+    return work;
+  };
+  const add = ({ title, details, column = "later", source, command, privateSource }, signal, preflight) => {
+    const card = { id: command ?? source?.id ?? crypto.randomUUID(), title: cleanTitle(title),
+      details: cleanDetails(details), column, ...(source && { source }), ...(command && { command }),
+      ...(privateSource && { privateSource: true }) };
+    if (!card.title || !columnName(card.column)) throw new Error("Enter a title and choose a column.");
+    return change((cards) => {
+      const existing = cards.find((item) => item.id === card.id
+        || (card.source && item.source?.id === card.source.id && item.source.channel === card.source.channel))
+        ?? cards.find((item) => sameTitle(item, card));
+      return existing ? { cards, value: existing } : { cards: [...cards, card], value: card };
+    }, signal, preflight);
+  };
+  const update = (id, changeCard, signal) => change((cards) => {
+    const current = cards.find((card) => card.id === id);
+    if (!current) throw new Error("This card is no longer on the roadmap.");
+    const next = changeCard(current);
+    if (lookupText(current.title) !== lookupText(next.title)
+      && cards.some((card) => card.id !== id && sameTitle(card, next)))
+      throw new Error("A roadmap card already has that title.");
+    return { cards: next === current ? cards : cards.map((card) => card.id === id ? next : card), value: next };
+  }, signal);
+  const move = (id, targetColumn, beforeId, signal) => change((cards) => {
+    if (!columnName(targetColumn)) throw new Error("Choose a valid column.");
+    const current = cards.find((card) => card.id === id);
+    if (!current) throw new Error("This card is no longer on the roadmap.");
+    if (beforeId === id) return { cards, value: current };
+    const updated = current.column === targetColumn ? current : { ...current, column: targetColumn };
+    const rest = cards.filter((card) => card.id !== id);
+    let insertAt = rest.length;
+    if (beforeId) {
+      const targetIndex = rest.findIndex((card) => card.id === beforeId && card.column === targetColumn);
+      if (targetIndex >= 0) insertAt = targetIndex;
+    } else {
+      let lastInColumn = -1;
+      for (let i = 0; i < rest.length; i++) if (rest[i].column === targetColumn) lastInColumn = i;
+      if (lastInColumn >= 0) insertAt = lastInColumn + 1;
+    }
+    const nextCards = [...rest.slice(0, insertAt), updated, ...rest.slice(insertAt)];
+    const unchanged = nextCards.length === cards.length && nextCards.every((card, index) => card === cards[index]);
+    return { cards: unchanged ? cards : nextCards, value: updated };
+  }, signal);
+  const initialize = () => change((cards) => ({ cards: [...cards] }));
+  return { getChannel, assertWrite, read, readBoard, initialize, add, update, move };
+}
+
+function privateSources(scope) {
+  // Only the originating Buzz account on this computer gets the source link.
+  // Never put a private channel ID, message ID or body in the shared Canvas.
+  const key = (id) => `black4.roadmap.private-source.v1:${scope}:${id}`;
+  return {
+    save(id, source) {
+      try { localStorage.setItem(key(id), JSON.stringify(source)); } catch { /* Shared card can still be saved. */ }
+    },
+    read(id) {
+      try {
+        const source = JSON.parse(localStorage.getItem(key(id)));
+        return linked(source) ? source : undefined;
+      } catch { return undefined; }
+    },
+  };
+}
+
+async function captureCommand(store, session, origins, command, signal) {
+  const request = commandOf(command);
+  if (!request) throw new Error("Send “Add that to the roadmap” to capture an idea.");
+  const roadmap = store.getChannel();
+  const sourceChannel = messageChannel(command);
+  if (!sourceCanBeShared(session, sourceChannel, roadmap)) {
+    const message = await findSource(session, command, signal).catch(() => undefined);
+    signal.throwIfAborted();
+    origins.save(command.id, sourceOf(message ?? command));
+    return store.add({ title: request.title || PRIVATE_TITLE, details: "", privateSource: true, command: command.id }, signal);
+  }
+  const message = await findSource(session, command, signal).catch((error) => {
+    if (!request.title) throw error;
+  });
+  signal.throwIfAborted();
+  if (!message && !request.title) throw new Error("Pick the message to save or enter a title.");
+  const draft = message ? fromText(eventText(message)) : { title: request.title, details: "" };
+  return store.add({
+    ...draft, title: request.title ?? draft.title,
+    details: request.title && message ? eventText(message) : draft.details,
+    source: sourceOf(message ?? command), command: command.id,
+  }, signal, () => {
+    if (!sourceCanBeShared(session, sourceChannel, roadmap))
+      throw new Error("Access to the source changed. Send the request again.");
+  });
+}
+
+function workBody(card) {
+  return [`Roadmap · ${escape(card.title)}`, card.details && formatDetails(card.details),
+    card.source && `[Open the source conversation](${messageLink(card.source)})`].filter(Boolean).join("\n\n");
+}
+
+function createWorkStarter(store, session, lifetime) {
+  const starting = new Map();
+  return (card) => {
+    if (starting.has(card.id)) return starting.get(card.id);
+    const run = (async () => {
+      const channel = store.getChannel().id;
+      const current = (await store.read()).find((item) => item.id === card.id);
+      if (!current) throw new Error("This card is no longer on the roadmap.");
+      const outbox = session.outbox;
+      const recovery = { key: `black4-roadmap:work:${channel}:${card.id.slice(0, 32)}`, value: card.id };
+      let winningWork;
+      const hold = async (id) => {
+        const updated = await store.update(card.id, (item) => item.work ? item : {
+          ...item, work: { channel, id, root: id },
+        }, lifetime);
+        if (updated.work.id !== id) {
+          winningWork = updated.work;
+          throw new Error("A teammate already started this chat.");
+        }
+      };
+      let id = current.work?.id;
+      if (id) {
+        const [existing] = await session.readRemote([{
+          kinds: [9], ids: [id], "#h": [channel], limit: 1, consistency: "strong",
+        }], { signal: lifetime });
+        if (existing?.id === id && messageChannel(existing) === channel) return current.work;
+      }
+      store.assertWrite(channel);
+      if (!outbox?.supports(9) || !outbox.sendHeld) throw new Error("This Buzz cannot start a work chat. Update Buzz and retry.");
+      const pending = await outbox.recovery(recovery.key);
+      if (pending && pending.recovery?.value === recovery.value && (!id || pending.event.id === id)) {
+        id = pending.event.id;
+        if (["failed", "unknown"].includes(pending.delivery)) {
+          if (!outbox.snapshot().some((item) => item.event.id === id))
+            throw new Error("Retry this chat on the Buzz window that started it.");
+          outbox.retry(id, () => !lifetime.aborted, hold);
+        }
+      } else if (id) {
+        throw new Error("This chat is still being sent. Reopen the card on the device that started it to retry.");
+      } else {
+        id = outbox.sendHeld({ kind: 9, content: workBody(current), tags: [["h", channel]] },
+          hold, recovery, () => !lifetime.aborted);
+      }
+      try {
+        await session.channelWrites.delivered(id, () => !lifetime.aborted, false, false);
+      } catch (error) {
+        if (!winningWork) throw error;
+        await outbox.dismiss(id, recovery);
+        return winningWork;
+      }
+      await outbox.acknowledge(id).catch(() => {});
+      return { channel, id, root: id };
+    })();
+    starting.set(card.id, run);
+    run.finally(() => starting.delete(card.id)).catch(() => {});
+    return run;
+  };
+}
+
+function createRuntime(ctx, connected, relayService = ctx.relay) {
+  const { session, origin, viewer } = connected;
+  const lifetime = new AbortController();
+  const active = () => !lifetime.signal.aborted && relayService.snapshot().session === session
+    && relayService.snapshot().status === "ready";
+  const store = createStore(session, active, lifetime.signal);
+  const startWork = createWorkStarter(store, session, lifetime.signal);
+  const origins = privateSources(session.scope);
+  const notices = new Map();
+  const listeners = new Set();
+  const captures = new Map();
+  const emit = (id, state) => {
+    if (!active()) return;
+    notices.set(id, state);
+    if (notices.size > 100) notices.delete(notices.keys().next().value);
+    listeners.forEach((listener) => listener(state));
+  };
+  const capture = (command) => {
+    if (!active() || command.pubkey !== viewer || !commandOf(command)) return;
+    if (captures.has(command.id)) return captures.get(command.id);
+    emit(command.id, { pending: true });
+    const run = captureCommand(store, session, origins, command, lifetime.signal).then((card) => {
+      emit(command.id, { card });
+      return card;
+    }, (error) => {
+      emit(command.id, { error: errorText(error) });
+      throw error;
+    });
+    captures.set(command.id, run);
+    run.finally(() => captures.delete(command.id)).catch(() => {});
+    return run;
+  };
+  // The native outbox calls us after relay confirmation, including sends in
+  // human chats and private Solo chats without an agent in the conversation.
+  const stopSend = session.outbox?.observeSend((event) => {
+    if (!commandOf(event)) return;
+    return () => { capture(event)?.catch(() => {}); };
+  });
+  const stopLive = session.subscribeLive(({ events }) => {
+    for (const event of events) {
+      if (event.pubkey !== viewer || notices.has(event.id)) continue;
+      if (commandOf(event)) capture(event)?.catch(() => {});
+    }
+  });
+  const open = async (link) => {
+    if (!active()) throw new Error("Open Roadmap again in the original community.");
+    const nav = ctx.navigation ?? (() => { try { return ctx.reflect?.get?.("navigation"); } catch { return undefined; } })();
+    if (!nav?.open) throw new Error("Buzz couldn’t open that conversation.");
+    const result = await nav.open({
+      version: 1, kind: "conversation", scope: { viewer, communityOrigin: origin },
+      channelId: link.channel, messageId: link.id, threadRootId: link.root,
+    });
+    if (result.status === "failed") throw new Error("Buzz couldn’t open that conversation.");
+  };
+  return {
+    session, origin, viewer, active, store, capture, startWork, open, emit, origins,
+    notice: (id) => notices.get(id),
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    stop() {
+      lifetime.abort();
+      stopSend?.();
+      stopLive();
+      listeners.clear();
+    },
+  };
+}
+
+const originKey = (value) => {
+  try {
+    const url = new URL(value);
+    url.protocol = url.protocol === "wss:" ? "https:" : url.protocol === "ws:" ? "http:" : url.protocol;
+    return url.origin;
+  } catch {
+    return "";
+  }
+};
+
+function apply(ctx) {
+  const React = ctx.react;
+  const h = React.createElement;
+  const { useEffect, useState, useSyncExternalStore } = React;
+  const ui = buzzUi(React, { nativeSelect: true });
+  const relayService = ctx.relay;
+  const agentsService = ctx.agents;
+  const HostDialog = ctx.reflect.get("ui")?.Dialog;
+  const HostMarkdown = ctx.conversation?.ui?.Markdown;
+  const HostThread = ctx.conversation?.ui?.Thread;
+  const HostDocumentEditor = ctx.conversation?.ui?.DocumentEditor;
+  const optional = (name) => { try { return ctx.reflect.get(name); } catch { return undefined; } };
+  const navigationService = ctx.navigation ?? optional("navigation");
+  const shortcutsService = optional("shortcuts");
+  const notificationsService = optional("notifications");
+  const getCommunityReader = () => optional("communityReader");
+  const ensuredProfileKeys = new WeakMap();
+  const idleSubscribe = () => () => {};
+  let runtime;
+
+  const previewText = (details) => {
+    if (!details) return "";
+    return details
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/^\s*(?:#{1,6}|>|[-*+])\s+/gm, "")
+      .replace(/[`*_~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  };
+
+  const channelLabel = (session, channelId) => {
+    const raw = session?.channels?.get?.(channelId)?.name;
+    if (!raw) return "";
+    return raw.startsWith("#") ? raw : `#${raw}`;
+  };
+
+  const typing = () => {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!active) return false;
+    const tagName = String(active.tagName ?? "").toUpperCase();
+    return tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || !!active.isContentEditable;
+  };
+
+  function CardMarkdown({ content, session }) {
+    if (!content) return null;
+    if (HostMarkdown) return h(HostMarkdown, { content, session, scale: "document" });
+    return ui.Paragraph(content);
+  }
+
+  ctx.effect(() => {
+    const connect = () => {
+      const snapshot = relayService.snapshot();
+      if (runtime?.active()) return;
+      runtime?.stop();
+      runtime = snapshot.status === "ready" && snapshot.origin && snapshot.viewer
+        ? createRuntime(ctx, snapshot, relayService) : undefined;
+    };
+    const stop = relayService.subscribe(connect);
+    connect();
+    return () => {
+      stop();
+      runtime?.stop();
+      runtime = undefined;
+    };
+  });
+
+  const openBoard = () => navigationService?.open?.({ version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" });
+
+  function Dialog({ title, close, children }) {
+    if (HostDialog) return h(HostDialog, {
+      open: true, title, onOpenChange: (open) => { if (!open) close(); }, dismissOnOutsideClick: false,
+    }, children);
+    return h(ui.Notice, { title }, children, h(ui.Button, { onClick: close }, "Close"));
+  }
+
+  const connection = () => {
+    try { return ctx.reflect.get("black4Roadmap") ?? null; }
+    catch { return null; }
+  };
+  const observeBridge = (listener) => {
+    try {
+      return ctx.on?.("internal/service", (name) => {
+        if (name === "black4Roadmap") listener();
+      }) ?? idleSubscribe();
+    } catch { return idleSubscribe(); }
+  };
+  const noIdentity = () => null;
+  const staffBoard = (target, identity) => {
+    if (!identity?.staff || !target?.active() || originKey(target.origin) !== BLACK4_ORIGIN) return false;
+    try {
+      return target.store.getChannel().id === BLACK4_ROADMAP
+        && writable(target.session, target.session.channels.get?.(BLACK4_ROADMAP));
+    } catch { return false; }
+  };
+  const hasEngagement = (bridge) => !!bridge?.supports?.("vote_product_roadmap_card");
+  const hasCustomerRoadmap = (bridge) => !!bridge?.supports?.("list_roadmap_items");
+  const canWriteCustomerRoadmap = (bridge) => !!bridge?.supports?.("save_roadmap_item");
+
+  // Business directory cache for resolving the active community -> businessId
+  // and powering Staff's cross-customer picker.
+  let businessCache = { generation: null, loadedAt: 0, list: [], byHost: new Map(), ready: false };
+  const businessListeners = new Set();
+  const subscribeBusinesses = (listener) => { businessListeners.add(listener); return () => businessListeners.delete(listener); };
+  const readBusinessCache = () => businessCache;
+  let businessInFlight = null;
+  const loadBusinesses = async (bridge, identity, { force = false } = {}) => {
+    if (!bridge || !identity || !bridge.supports?.("list_businesses")) return businessCache;
+    if (!force && businessCache.generation === identity.generation && businessCache.ready && Date.now() - businessCache.loadedAt < 60000) {
+      return businessCache;
+    }
+    if (!force && businessInFlight && businessInFlight.generation === identity.generation) return businessInFlight.promise;
+    const promise = bridge.call(identity, "list_businesses", {}).then((answer) => {
+      const list = [];
+      const byHost = new Map();
+      for (const row of answer?.businesses ?? []) {
+        if (typeof row?.businessId !== "string" || row.status === "retired") continue;
+        const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : row.businessId;
+        const host = hostOf(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host);
+        const entry = { id: row.businessId, name, host };
+        list.push(entry);
+        if (host) byHost.set(host, byHost.has(host) ? null : entry);
+      }
+      for (const [host, entry] of byHost) if (!entry) byHost.delete(host);
+      list.sort((a, b) => a.name.localeCompare(b.name));
+      businessCache = { generation: identity.generation, loadedAt: Date.now(), list, byHost, ready: true };
+      for (const listener of [...businessListeners]) listener();
+      return businessCache;
+    }).catch(() => businessCache).finally(() => {
+      if (businessInFlight?.promise === promise) businessInFlight = null;
+    });
+    businessInFlight = { generation: identity.generation, promise };
+    return promise;
+  };
+  const businessForOrigin = (cache, origin) => {
+    const host = hostOf(origin);
+    if (host && cache?.byHost?.has(host)) return cache.byHost.get(host);
+    if (cache?.list?.length === 1 && originKey(origin) !== BLACK4_ORIGIN) return cache.list[0];
+    return null;
+  };
+
+  // Shared published-board cache so ProductBoard and Staff demand counts stay synchronized cleanly.
+  let productCache = { generation: null, data: null, loadedAt: 0 };
+  const productListeners = new Set();
+  const subscribeProduct = (listener) => { productListeners.add(listener); return () => productListeners.delete(listener); };
+  const readProductCache = () => productCache;
+  const setProductCache = (generation, data) => {
+    productCache = { generation, data, loadedAt: Date.now() };
+    for (const listener of [...productListeners]) listener();
+  };
+  const patchCachedVote = (generation, cardId, voted, upvotes) => {
+    if (productCache.generation !== generation || !productCache.data?.cards) return;
+    setProductCache(generation, {
+      ...productCache.data,
+      cards: productCache.data.cards.map((item) => item.id === cardId ? { ...item, upvoted: voted, upvotes } : item),
+    });
+  };
+  let productInFlight = null;
+  const loadProductBoard = async (bridge, identity, { force = false } = {}) => {
+    if (!bridge || !identity) return null;
+    if (!force && productCache.generation === identity.generation && productCache.data && Date.now() - productCache.loadedAt < 30000) {
+      return productCache.data;
+    }
+    if (!force && productInFlight && productInFlight.generation === identity.generation) return productInFlight.promise;
+    const promise = bridge.call(identity, "read_product_roadmap").then((board) => {
+      setProductCache(identity.generation, board);
+      return board;
+    }).finally(() => {
+      if (productInFlight?.promise === promise) productInFlight = null;
+    });
+    productInFlight = { generation: identity.generation, promise };
+    return promise;
+  };
+
+  // Closed-loop shipped notifications via Buzz OS notifications when a followed
+  // card moves into Done on a subsequent refresh.
+  let shippedCategory = null;
+  try {
+    shippedCategory = notificationsService?.register?.({ id: "roadmap-shipped", label: "Black 4 Roadmap shipped" }) ?? null;
+  } catch { shippedCategory = null; }
+  const shippedSeen = { generation: null, started: false, doneIds: new Set() };
+  const notifyShippedItems = (generation, items) => {
+    if (!shippedCategory) return;
+    if (shippedSeen.generation !== generation) {
+      shippedSeen.generation = generation;
+      shippedSeen.started = false;
+      shippedSeen.doneIds = new Set();
+    }
+    const newlyShipped = [];
+    for (const item of items) {
+      if (item.column !== "done") continue;
+      if (shippedSeen.started && !shippedSeen.doneIds.has(item.id)) newlyShipped.push(item);
+      shippedSeen.doneIds.add(item.id);
+    }
+    if (!shippedSeen.started) { shippedSeen.started = true; return; }
+    for (const item of newlyShipped.slice(0, 3)) {
+      try {
+        Promise.resolve(shippedCategory.submit({
+          sourceKey: `roadmap-shipped:${item.id}`,
+          title: "Shipped on Black 4 Roadmap",
+          body: item.title,
+          target: { version: 1, kind: "page", pluginId: PLUGIN, pageId: "board" },
+        })).catch(() => {});
+      } catch {}
+    }
+  };
+
+  // Scoped keyboard shortcuts (J/K, /, C, 1-4, Esc) bound when Roadmap is active.
+  let boardFocused = false;
+  let boardCommands = {};
+  const onRoadmapPage = () => {
+    try {
+      const target = navigationService?.snapshot?.()?.entry?.target;
+      return target?.kind === "page" && target.pluginId === PLUGIN && target.pageId === "board";
+    } catch { return false; }
+  };
+  const shortcutsLive = () => (boardFocused || onRoadmapPage()) && !typing() && !boardCommands.modalOpen;
+  const registerShortcut = (id, title, binding, run, ready) => {
+    try {
+      shortcutsService?.register?.({
+        id: `roadmap.${id}`, title, binding, run,
+        when: () => shortcutsLive() && (!ready || ready()),
+      });
+    } catch {}
+  };
+  registerShortcut("next", "Next roadmap card", [{ key: "j" }, { key: "ArrowDown" }], () => boardCommands.next?.(), () => !!boardCommands.next);
+  registerShortcut("previous", "Previous roadmap card", [{ key: "k" }, { key: "ArrowUp" }], () => boardCommands.previous?.(), () => !!boardCommands.previous);
+  registerShortcut("search", "Search roadmap", { key: "/" }, () => boardCommands.focusSearch?.(), () => !!boardCommands.focusSearch);
+  registerShortcut("new", "New roadmap card", { key: "c" }, () => boardCommands.newCard?.(), () => !!boardCommands.newCard);
+  registerShortcut("col-now", "Move card to Now", { key: "1" }, () => boardCommands.moveSelected?.("now"), () => !!boardCommands.moveSelected);
+  registerShortcut("col-next", "Move card to Next", { key: "2" }, () => boardCommands.moveSelected?.("next"), () => !!boardCommands.moveSelected);
+  registerShortcut("col-later", "Move card to Later", { key: "3" }, () => boardCommands.moveSelected?.("later"), () => !!boardCommands.moveSelected);
+  registerShortcut("col-done", "Move card to Done", { key: "4" }, () => boardCommands.moveSelected?.("done"), () => !!boardCommands.moveSelected);
+  registerShortcut("close", "Close card inspector", { key: "Escape" }, () => boardCommands.closeInspector?.(), () => !!boardCommands.closeInspector);
+
+  function cardMeta(card, session, demandCount = 0) {
+    const items = [];
+    if (card.shippedAt) items.push(h(ui.TonePill, { key: "shipped", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`));
+    if (demandCount > 0) items.push(h(ui.TonePill, {
+      key: "demand", tone: "cyan", srSuffix: demandCount === 1 ? "customer" : "customers",
+    }, `+${demandCount}`));
+    if (card.work) items.push(h(ui.TonePill, { key: "work", tone: "teal" }, "Work chat"));
+    if (card.source) items.push(h(ui.TonePill, { key: "source", tone: "neutral" }, channelLabel(session, card.source.channel) || "Source"));
+    else if (card.privateSource) items.push(h(ui.TonePill, { key: "private", tone: "violet" }, "Private capture"));
+    return items.length ? items : undefined;
+  }
+
+  function cardRowMeta(card, session, demandCount = 0) {
+    const parts = [];
+    if (demandCount > 0) parts.push(`+${demandCount} ${demandCount === 1 ? "customer" : "customers"}`);
+    else if (card.upvotes > 0) parts.push(`+${card.upvotes}`);
+    if (card.shippedAt) parts.push(`Shipped ${formatShortDate(card.shippedAt)}`);
+    if (card.work) parts.push("Work chat");
+    else if (card.source) parts.push(channelLabel(session, card.source.channel) || "Source");
+    else if (card.privateSource) parts.push("Private capture");
+    return parts.length ? parts.join(" · ") : undefined;
+  }
+
+  function stepFor(ordered, selectedId, onSelect) {
+    if (!selectedId || !ordered.length) return undefined;
+    const index = ordered.findIndex((item) => item.id === selectedId);
+    if (index < 0) return undefined;
+    return {
+      position: index + 1,
+      total: ordered.length,
+      previous: index > 0 ? () => onSelect(ordered[index - 1].id) : undefined,
+      next: index < ordered.length - 1 ? () => onSelect(ordered[index + 1].id) : undefined,
+    };
+  }
+
+  function CardInspector({
+    card, target, roadmapName, canWrite, step, onBack, onClose, refresh,
+    demandCount = 0, publishedState = null, onVote, voting = false,
+  }) {
+    const [section, setSection] = useState("overview");
+    const [editing, setEditing] = useState(false);
+    const [editTitle, setEditTitle] = useState(card.title);
+    const [editDetails, setEditDetails] = useState(card.details);
+    const [editColumn, setEditColumn] = useState(card.column);
+    const [editorSource, setEditorSource] = useState(false);
+    const [editorLinkOpen, setEditorLinkOpen] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    useEffect(() => {
+      setEditTitle(card.title);
+      setEditDetails(card.details);
+      setEditColumn(card.column);
+    }, [card.id, card.title, card.details, card.column]);
+
+    async function perform(run) {
+      if (inFlight.current) return;
+      inFlight.current = true;
+      setBusy(true);
+      setError("");
+      try { await run(); }
+      catch (reason) { setError(errorText(reason)); }
+      finally { inFlight.current = false; setBusy(false); }
+    }
+
+    function saveEdit(event) {
+      event?.preventDefault?.();
+      if (!cleanTitle(editTitle)) { setError("Enter a title."); return; }
+      void perform(async () => {
+        await target.store.update(card.id, (latest) => {
+          if (latest.title !== card.title || latest.details !== card.details || latest.column !== card.column)
+            throw new Error("A teammate changed this card. Refresh to edit the latest version.");
+          return { ...latest, title: cleanTitle(editTitle), details: cleanDetails(editDetails), column: editColumn };
+        });
+        await refresh();
+        setEditing(false);
+      });
+    }
+
+    const privateLink = target && card.privateSource ? target.origins.read(card.id) : undefined;
+    const source = card.source ?? privateLink;
+    const sourceName = source && target ? channelLabel(target.session, source.channel) : "";
+    const needsTitle = !!target && card.privateSource && card.title === PRIVATE_TITLE;
+    const canEmbedThread = !!(target?.session && card.work && HostThread);
+    const totalRequests = demandCount || card.upvotes || 0;
+
+    const header = h(ui.PanelHeader, {
+      title: editing ? "Edit card" : columnName(card.column),
+      lead: editing ? undefined : [
+        h(ui.TonePill, { key: "stage", tone: columnTone(card.column), dot: true }, columnName(card.column)),
+        step ? h(ui.IconButton, { key: "prev", label: "Previous card", glyph: "up", disabled: !step.previous, onClick: step.previous }) : null,
+        step ? h(ui.IconButton, { key: "next", label: "Next card", glyph: "down", disabled: !step.next, onClick: step.next }) : null,
+      ].filter(Boolean),
+      navigation: onBack ? h(ui.IconButton, { label: "Back to roadmap", glyph: "back", large: true, onClick: onBack }) : null,
+      actions: [
+        canWrite && !editing ? h(ui.Button, { key: "edit", size: "sm", variant: "subtle", disabled: busy, onClick: () => { setSection("overview"); setEditing(true); } }, "Edit") : null,
+        onClose ? h(ui.IconButton, { key: "close", label: "Close card", glyph: "x", onClick: onClose }) : null,
+      ].filter(Boolean),
+    });
+
+    const subbar = !editing && canEmbedThread
+      ? h(ui.Toolbar, { flush: true }, h(ui.Tabs, {
+          label: "Card view", value: section,
+          items: [{ value: "overview", label: "Overview" }, { value: "work", label: "Work chat" }],
+          onChange: setSection,
+        }))
+      : null;
+
+    if (editing) {
+      const formBody = h(ui.PanelBody, null,
+        h(ui.Stack, { as: "form", gap: 4, onSubmit: saveEdit },
+          h(ui.Input, {
+            "aria-label": "Title", placeholder: "Title", value: editTitle, maxLength: 160, autoFocus: true,
+            onChange: (event) => setEditTitle(event.target.value),
+          }),
+          HostDocumentEditor
+            ? h(ui.Stack, { gap: 2 },
+                ui.Caption("Context (Markdown · Cmd+Enter to save)"),
+                h(HostDocumentEditor, {
+                  value: editDetails,
+                  onChange: setEditDetails,
+                  source: editorSource,
+                  onSourceChange: setEditorSource,
+                  linkOpen: editorLinkOpen,
+                  onLinkOpenChange: setEditorLinkOpen,
+                  editing: true,
+                  disabled: busy,
+                  maxLength: 1600,
+                  onSave: saveEdit,
+                  label: "Context",
+                  placeholder: "Add context, links, or notes…",
+                }))
+            : h(ui.TextField, {
+                label: "Context", optional: true, rows: 6, maxLength: 1600,
+                value: editDetails, onChange: setEditDetails,
+              }),
+          h(ui.Tabs, {
+            variant: "segmented", label: "Roadmap column", value: editColumn,
+            items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+            onChange: setEditColumn,
+          }),
+          error && ui.ErrorLine(error)));
+      const editFooter = h(ui.DecisionBar, { status: busy ? ui.Status("Saving changes") : ui.Caption("Saved to #roadmap Canvas") },
+        h(ui.Button, { key: "save", variant: "prominent", loading: busy, onClick: saveEdit }, "Save changes"),
+        h(ui.Button, { key: "cancel", variant: "outline", disabled: busy, onClick: () => { setError(""); setEditing(false); } }, "Cancel"));
+      return h(ui.Subview, { header, footer: editFooter }, formBody);
+    }
+
+    const workFooter = target
+      ? h(ui.DecisionBar, {
+          status: error
+            ? ui.Line(error, { role: "alert", danger: true })
+            : busy
+              ? ui.Status("Updating card")
+              : ui.Caption(needsTitle ? "Add a shareable title first" : "J/K navigate · 1–4 move · C new"),
+        },
+        h(ui.Button, {
+          key: "work", variant: "prominent", size: "sm", loading: busy, disabled: (!canWrite || needsTitle) && !card.work,
+          onClick: () => perform(async () => {
+            const destination = canWrite ? await target.startWork(card) : card.work;
+            await refresh();
+            await target.open(destination);
+          }),
+        }, card.work ? "Open work chat" : "Start work chat"))
+      : onVote
+        ? h(ui.DecisionBar, {
+            status: ui.Caption(
+              card.upvotes > 0
+                ? `${card.upvotes} ${card.upvotes === 1 ? "person" : "people"} following this item`
+                : "Published Black 4 roadmap",
+            ),
+          },
+          h(ui.TonePill, {
+            key: "vote", tone: "cyan", size: "md", active: !!card.upvoted, loading: voting,
+            onClick: () => onVote(card),
+          }, card.upvoted ? `Following · ${card.upvotes ?? 1}` : `+1 · Follow${card.upvotes ? ` (${card.upvotes})` : ""}`))
+        : null;
+
+    if (section === "work" && canEmbedThread) {
+      return h(ui.Subview, { header, footer: workFooter },
+        subbar,
+        h(ui.Fill, null, h(HostThread, {
+          key: card.work.id,
+          session: target.session,
+          scope: target.session.scope,
+          channelId: card.work.channel,
+          channelName: (roadmapName || "roadmap").replace(/^#/, ""),
+          messageId: card.work.id,
+        })));
+    }
+
+    const demandPills = [
+      totalRequests > 0 && h(ui.TonePill, { key: "req", tone: "cyan" }, `+${totalRequests} ${totalRequests === 1 ? "customer request" : "customer requests"}`),
+      publishedState === "published" && h(ui.TonePill, { key: "pub", tone: "teal" }, "Published to customers"),
+      publishedState === "draft" && h(ui.TonePill, { key: "draft", tone: "amber" }, "Draft · Not published"),
+      card.shippedAt && h(ui.TonePill, { key: "ship", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`),
+    ].filter(Boolean);
+
+    const overviewBody = h(ui.PanelBody, null,
+      h(ui.Stack, { gap: 4 },
+        ui.Title(card.title),
+        canWrite && target && h(ui.Tabs, {
+          variant: "segmented", label: "Roadmap column", value: card.column,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: (column) => perform(async () => {
+            if (card.column === column) return;
+            await target.store.update(card.id, (current) => current.column === column ? current : { ...current, column });
+            await refresh();
+          }),
+        }),
+        demandPills.length > 0 && h(ui.ChipRow, null, ...demandPills),
+        needsTitle && h(ui.Notice, { title: "Private capture" },
+          ui.Note("Edit the card with a customer-safe title before publishing or starting a work chat.")),
+        h(ui.ContextBox, { label: "Context" },
+          card.details
+            ? h(CardMarkdown, { content: card.details, session: target?.session })
+            : ui.Note(canWrite ? "No context added yet. Select Edit to add details or links." : "No additional context.")),
+        (source || target) && h(ui.ContextBox, { label: "Linked conversation", inset: false, padded: false },
+          h(ui.Group, null,
+            source && h(ui.Row, {
+              title: privateLink ? "Private source" : (sourceName || "Source conversation"),
+              description: privateLink ? "Stored only on this device" : "Original discussion thread in Buzz",
+              trailing: h(ui.Button, {
+                size: "sm", variant: "subtle", disabled: busy,
+                onClick: () => perform(() => target.open(source)),
+              }, "Open thread →"),
+            }),
+            target && h(ui.Row, {
+              title: "Work chat",
+              description: card.work ? `Active thread in ${roadmapName || "#roadmap"}` : "No work thread started yet",
+              trailing: card.work && canEmbedThread
+                ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setSection("work") }, "View chat")
+                : null,
+            })))));
+
+    return h(ui.Subview, { header, footer: workFooter }, subbar, overviewBody);
+  }
+
+  function CardsWorkspace({
+    label, cards, session, canWrite, layout, query, columnFilter, onColumnFilter,
+    selected, onSelect, onAddInColumn, onMoveCard, onVote, votingId, demandByRawId, publishedIds, detail,
+  }) {
+    const [dragId, setDragId] = useState(null);
+    const [dropCol, setDropCol] = useState(null);
+    const [dropBeforeId, setDropBeforeId] = useState(null);
+    const matched = searchCards(cards, query);
+    const counts = Object.fromEntries(COLUMNS.map(({ id }) => [id, 0]));
+    for (const card of matched) counts[card.column] = (counts[card.column] ?? 0) + 1;
+
+    if (layout === "list") {
+      const visible = columnFilter === "all" ? matched : matched.filter((card) => card.column === columnFilter);
+      const stageTabs = h(ui.Tabs, {
+        label: "Filter by stage", value: columnFilter,
+        items: [
+          { value: "all", label: `All · ${matched.length}` },
+          ...COLUMNS.map((col) => ({ value: col.id, label: `${col.label} · ${counts[col.id]}`, tone: col.tone })),
+        ],
+        onChange: onColumnFilter,
+      });
+      const tableCols = [
+        {
+          key: "title", label: "Card", wrap: true,
+          render: (card) => {
+            const summary = previewText(card.details);
+            const clipped = summary.length > 110 ? `${summary.slice(0, 108).trimEnd()}…` : summary;
+            return ui.Lines(
+              ui.Strong(card.title),
+              clipped
+                ? ui.Caption(clipped)
+                : card.privateSource ? ui.Caption("Private capture — edit to add a shareable title") : null,
+            );
+          },
+        },
+        {
+          key: "column", label: "Stage", width: "6.25rem",
+          render: (card) => h(ui.TonePill, { tone: columnTone(card.column), dot: true }, columnName(card.column)),
+        },
+        {
+          key: "demand", label: "Demand", width: "5.25rem", numeric: true,
+          render: (card) => {
+            const count = demandByRawId?.get(card.id) ?? card.upvotes ?? 0;
+            if (count <= 0) return ui.Caption("—");
+            return h(ui.TonePill, { tone: "cyan", srSuffix: count === 1 ? "customer" : "customers" }, `+${count}`);
+          },
+        },
+        {
+          key: "chat", label: "Chat", width: "9.5rem",
+          render: (card) => {
+            if (card.source) return h(ui.TonePill, { tone: "neutral" }, channelLabel(session, card.source.channel) || "Source");
+            if (card.work) return h(ui.TonePill, { tone: "teal" }, "Work chat");
+            if (card.privateSource) return h(ui.TonePill, { tone: "violet" }, "Private");
+            return ui.Caption("—");
+          },
+        },
+        {
+          key: "status", label: "Status", width: "6.75rem",
+          render: (card) => {
+            if (card.shippedAt) return h(ui.TonePill, { tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`);
+            if (publishedIds) return publishedIds.has(card.id)
+              ? h(ui.TonePill, { tone: "teal" }, "Published")
+              : ui.Caption("Draft");
+            return ui.Caption(card.column === "done" ? "Done" : "Active");
+          },
+        },
+      ];
+      const listContent = h(ui.Stack, { gap: 4 },
+        stageTabs,
+        visible.length
+          ? h(ui.ContextBox, { inset: false, padded: false },
+              h(ui.DataTable, {
+                label, columns: tableCols, rows: visible, selectedId: selected,
+                onSelect: (card) => onSelect(card.id),
+                onActivate: (card) => onSelect(card.id),
+              }))
+          : h(ui.EmptyState, {
+              glyph: "route",
+              title: query ? "No matching cards" : "No cards in this stage",
+              description: query ? "Try another keyword or clear the search filter." : "Add a card or pick another stage.",
+              frame: "none",
+            }));
+      return h(ui.BoardWorkspace, { label, board: listContent, detail, showing: !!detail });
+    }
+
+    const canDrag = !!(canWrite && onMoveCard);
+    const board = query && !matched.length
+      ? h(ui.EmptyState, {
+          glyph: "route",
+          title: "No matching cards",
+          description: "Try a different keyword or clear the search filter.",
+          frame: "none",
+        })
+      : h(ui.BoardColumns, { label }, COLUMNS.map((column) => {
+          const items = matched.filter((card) => card.column === column.id);
+          return h(ui.BoardColumn, {
+            key: column.id,
+            label: column.label,
+            tone: column.tone,
+            glyph: column.glyph,
+            count: items.length,
+            dropActive: canDrag && dropCol === column.id && !dropBeforeId,
+            onDragOver: canDrag ? (event) => {
+              event.preventDefault();
+              if (dropCol !== column.id) setDropCol(column.id);
+              if (dropBeforeId !== null) setDropBeforeId(null);
+            } : undefined,
+            onDragLeave: canDrag ? (event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) {
+                setDropCol((prev) => prev === column.id ? null : prev);
+              }
+            } : undefined,
+            onDrop: canDrag ? (event) => {
+              event.preventDefault();
+              const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
+              setDragId(null);
+              setDropCol(null);
+              setDropBeforeId(null);
+              if (movedId) void onMoveCard(movedId, column.id, null);
+            } : undefined,
+            action: canWrite && onAddInColumn
+              ? h(ui.IconButton, { label: `Add card to ${column.label}`, glyph: "plus", onClick: () => onAddInColumn(column.id) })
+              : null,
+          }, items.map((card, index) => {
+            const demandCount = demandByRawId?.get(card.id) ?? 0;
+            const isPrivateUntitled = !!(card.privateSource && card.title === PRIVATE_TITLE);
+            let trailing = null;
+            if (canDrag) {
+              const menuItems = [
+                ...COLUMNS.filter((c) => c.id !== card.column).map((c) => ({
+                  label: `Move to ${c.label}`,
+                  onSelect: () => onMoveCard(card.id, c.id, null),
+                })),
+                ...(index > 0 ? [{ label: "Move up", onSelect: () => onMoveCard(card.id, card.column, items[index - 1].id) }] : []),
+                ...(index < items.length - 1 ? [{
+                  label: "Move down",
+                  onSelect: () => onMoveCard(card.id, card.column, items[index + 2]?.id ?? null),
+                }] : []),
+              ];
+              trailing = h(ui.Menu, { label: `Actions for ${card.title}`, variant: "ghost", items: menuItems });
+            } else if (onVote) {
+              trailing = h(ui.TonePill, {
+                tone: "cyan",
+                active: !!card.upvoted,
+                loading: votingId === card.id,
+                "aria-label": card.upvoted ? `Remove vote from ${card.title}` : `Upvote ${card.title}`,
+                onClick: () => onVote(card),
+              }, card.upvotes ? `▲ +${card.upvotes}` : "+1");
+            }
+            return h(ui.BoardCard, {
+              key: card.id,
+              title: card.title,
+              variant: isPrivateUntitled ? "private" : "default",
+              summary: previewText(card.details) || (isPrivateUntitled ? "Captured from private thread · Needs customer-safe title before publish." : ""),
+              meta: cardMeta(card, session, demandCount),
+              trailing,
+              selected: selected === card.id,
+              draggable: canDrag,
+              dropBefore: canDrag && dropBeforeId === card.id && dragId !== card.id,
+              onDragStart: canDrag ? (event) => {
+                setDragId(card.id);
+                try { event.dataTransfer?.setData?.("text/plain", card.id); } catch {}
+              } : undefined,
+              onDragEnd: canDrag ? () => { setDragId(null); setDropCol(null); setDropBeforeId(null); } : undefined,
+              onDragOver: canDrag ? (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (dropCol !== column.id) setDropCol(column.id);
+                if (dropBeforeId !== card.id) setDropBeforeId(card.id);
+              } : undefined,
+              onDragLeave: canDrag ? () => {
+                setDropBeforeId((prev) => prev === card.id ? null : prev);
+              } : undefined,
+              onDrop: canDrag ? (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
+                setDragId(null);
+                setDropCol(null);
+                setDropBeforeId(null);
+                if (movedId && movedId !== card.id) void onMoveCard(movedId, column.id, card.id);
+              } : undefined,
+              onOpen: () => onSelect(card.id),
+            });
+          }));
+        }));
+
+    return h(ui.BoardWorkspace, { label, board, detail, showing: !!detail });
+  }
+
+  function ShippedWorkspace({ cards, selected, onSelect, detail }) {
+    const done = [...cards]
+      .filter((card) => card.column === "done")
+      .sort((a, b) => (b.shippedAt ?? "").localeCompare(a.shippedAt ?? ""));
+    const list = done.length
+      ? h(ui.ListGroup, { label: "Recently shipped", count: done.length, spaced: true },
+          ...done.map((card) => h(ui.BoardCard, {
+            key: card.id,
+            eyebrow: [
+              h(ui.TonePill, { key: "ship", tone: "teal" }, card.shippedAt ? `Shipped ${formatShortDate(card.shippedAt)}` : "Shipped"),
+              card.upvotes > 0 ? h(ui.TonePill, { key: "up", tone: "cyan" }, `+${card.upvotes}`) : null,
+            ].filter(Boolean),
+            title: card.title,
+            summary: previewText(card.details),
+            selected: selected === card.id,
+            onOpen: () => onSelect(card.id),
+          })))
+      : h(ui.EmptyState, {
+          glyph: "sparkles", title: "Nothing shipped yet",
+          description: "Completed roadmap items will appear here as Black 4 ships them.",
+          frame: "none",
+        });
+    const fallbackDetail = h(ui.EmptyState, {
+      glyph: "sparkles", title: done.length ? "Choose a shipped item" : "Changelog empty",
+      description: done.length ? "Select a shipped item to read what landed." : undefined,
+      frame: "none",
+    });
+    return h(ui.Split, {
+      label: "Shipped changelog", list, showing: !!detail,
+      detail: (narrow) => (typeof detail === "function" ? detail(narrow) : detail) ?? fallbackDetail,
+    });
+  }
+
+  function useCommunityRoster({ target, targetBusiness = null, businesses = [] }) {
+    const [, setTick] = useState(0);
+    const reader = getCommunityReader();
+    const collected = collectCommunityRoster({ target, communityReader: reader, targetBusiness, businesses });
+    const sessionKey = collected.sessions.length;
+
+    useEffect(() => {
+      for (const [session, missing] of collected.missingBySession) {
+        if (!missing.length || typeof session.profiles?.ensure !== "function") continue;
+        let seen = ensuredProfileKeys.get(session);
+        if (!seen) { seen = new Set(); ensuredProfileKeys.set(session, seen); }
+        const fresh = missing.filter((key) => !seen.has(key));
+        if (!fresh.length) continue;
+        for (const key of fresh) seen.add(key);
+        try { Promise.resolve(session.profiles.ensure(fresh)).catch(() => {}); } catch {}
+      }
+      const offs = [];
+      const bump = () => setTick((n) => n + 1);
+      if (typeof reader?.subscribe === "function") {
+        try { const off = reader.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+      }
+      for (const session of collected.sessions) {
+        if (typeof session.profiles?.subscribe === "function") {
+          try { const off = session.profiles.subscribe(bump); if (typeof off === "function") offs.push(off); } catch {}
+        }
+      }
+      return () => { for (const off of offs) { try { off(); } catch {} } };
+    }, [target, targetBusiness?.id, targetBusiness?.host, reader, sessionKey]);
+
+    return collected;
+  }
+
+  function CustomerItemForm({
+    title: heading, bridge, identity, businesses, defaultBusinessId, initial, target, onSaved, close, note, submitLabel = "Save ticket",
+  }) {
+    const isStaff = !!identity?.staff;
+    const isEdit = !!initial?.id;
+    const [businessId, setBusinessId] = useState(initial?.businessId || defaultBusinessId || businesses?.[0]?.id || "");
+    const [title, setTitle] = useState(initial?.title ?? "");
+    const [details, setDetails] = useState(initial?.details ?? "");
+    const [stage, setStage] = useState(initial?.stage ?? "later");
+    const [kind, setKind] = useState(initial?.kind ?? "task");
+    const [waitingOn, setWaitingOn] = useState(initial?.waitingOn ?? "black4");
+    const [ownerPubkey, setOwnerPubkey] = useState(initial?.ownerPubkey ?? "");
+    const [ownerName, setOwnerName] = useState(initial?.ownerName ?? "");
+    const [agentPubkey, setAgentPubkey] = useState(initial?.agentPubkey ?? "");
+    const [agentName, setAgentName] = useState(initial?.agentName ?? "");
+    const [workstream, setWorkstream] = useState(initial?.workstream ?? "");
+    const [visibility, setVisibility] = useState(initial?.visibility ?? "shared");
+    const [decisionOutcome, setDecisionOutcome] = useState(initial?.decisionOutcome ?? "");
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    const activeBiz = businesses?.find((b) => b.id === businessId) ?? null;
+    const customerLabel = activeBiz?.name || "Customer";
+    const rosterState = useCommunityRoster({ target, targetBusiness: activeBiz, businesses });
+    const ownerSelect = buildAssigneeOptions(rosterState.humans, ownerPubkey, ownerName, { emptyLabel: "No human owner", fallbackPrefix: "Buzz user" });
+    const agentGone = !!agentPubkey && (
+      rosterState.archivedKeys.has(agentPubkey.toLowerCase())
+      || (rosterState.hasBusinessSession && !rosterState.missingKeys.has(agentPubkey.toLowerCase()) && !rosterState.activeAgentKeys.has(agentPubkey.toLowerCase()))
+    );
+    const agentSelect = buildAssigneeOptions(rosterState.agents, agentPubkey, agentName, {
+      emptyLabel: "No agent", fallbackPrefix: "Agent", dropMissing: agentGone,
+    });
+    const effectiveAgentPubkey = agentGone ? "" : agentPubkey;
+    const effectiveAgentName = agentGone ? "" : agentName;
+
+    async function submit(event) {
+      event.preventDefault();
+      if (inFlight.current) return;
+      const trimmedTitle = cleanTitle(title);
+      if (!businessId) { setError("Choose a business for this roadmap ticket."); return; }
+      if (!trimmedTitle) { setError("Enter a title."); return; }
+      inFlight.current = true;
+      setSaving(true);
+      setError("");
+      try {
+        const payload = {
+          businessId,
+          ...(isEdit ? { id: initial.id } : {}),
+          title: trimmedTitle,
+          details: cleanItemDetails(details),
+          stage,
+          kind,
+          waitingOn: stage === "done" ? "none" : waitingOn,
+          ownerName: ownerName.trim().slice(0, 120),
+          ...(ownerPubkey || initial?.ownerPubkey ? { ownerPubkey } : {}),
+          ...(effectiveAgentPubkey || initial?.agentPubkey || effectiveAgentName.trim() || initial?.agentName
+            ? { agentPubkey: effectiveAgentPubkey, agentName: effectiveAgentName.trim().slice(0, 120) }
+            : {}),
+          workstream: workstream.trim().slice(0, 80),
+          ...(isStaff ? { visibility } : {}),
+          ...(kind === "decision" || stage === "done" || decisionOutcome.trim()
+            ? { decisionOutcome: decisionOutcome.trim().slice(0, 1000) }
+            : {}),
+          ...(!isEdit && initial?.sourceUrl ? { sourceUrl: initial.sourceUrl } : {}),
+        };
+        const res = await bridge.call(identity, "save_roadmap_item", payload);
+        await onSaved(res?.item ?? res);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        inFlight.current = false;
+        setSaving(false);
+      }
+    }
+
+    return h(Dialog, { title: heading, close: () => { if (!inFlight.current) close(); } },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: submit },
+        note && ui.Note(note),
+        !isEdit && !defaultBusinessId && businesses?.length > 1 && h(ui.Pill, {
+          label: "Customer",
+          value: businessId,
+          options: businesses.map((b) => ({ id: b.id, label: b.name })),
+          onChange: setBusinessId,
+          disabled: saving,
+          placeholder: "Choose business",
+        }),
+        h(ui.Input, {
+          "aria-label": "Title", placeholder: "Short summary of the decision, blocker, or request",
+          value: title, maxLength: 160, autoFocus: true, disabled: saving,
+          onChange: (event) => setTitle(event.target.value),
+        }),
+        h(ui.TextField, {
+          label: "Details", optional: true, rows: 4, maxLength: 4000,
+          placeholder: "Context, next steps, or links…",
+          value: details, disabled: saving, onChange: setDetails,
+        }),
+        h(ui.Tabs, {
+          variant: "segmented", label: "Stage", value: stage,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: setStage,
+        }),
+        h(ui.Actions, null,
+          h(ui.Pill, {
+            label: "Type", value: kind,
+            options: ITEM_KINDS.map((k) => ({ id: k.id, label: k.label })),
+            onChange: setKind, disabled: saving,
+          }),
+          stage !== "done" && h(ui.Pill, {
+            label: "Waiting on", value: waitingOn,
+            options: [
+              { id: "black4", label: "Waiting on Black 4" },
+              { id: "customer", label: `Waiting on ${customerLabel}` },
+              { id: "none", label: "Not waiting" },
+            ],
+            onChange: setWaitingOn, disabled: saving,
+          }),
+          isStaff && h(ui.Pill, {
+            label: "Visibility", value: visibility,
+            options: VISIBILITY_OPTIONS,
+            onChange: setVisibility, disabled: saving,
+          })),
+        h(ui.Actions, null,
+          h(ui.Pill, {
+            label: "Human owner",
+            value: ownerSelect.value,
+            options: ownerSelect.options,
+            disabled: saving,
+            placeholder: "No human owner",
+            onChange: (nextId) => {
+              const resolved = ownerSelect.resolve(nextId);
+              setOwnerPubkey(resolved.pubkey);
+              setOwnerName(resolved.name);
+            },
+          }),
+          h(ui.Pill, {
+            label: "Agent",
+            value: agentSelect.value,
+            options: agentSelect.options,
+            disabled: saving,
+            placeholder: "No agent",
+            onChange: (nextId) => {
+              const resolved = agentSelect.resolve(nextId);
+              setAgentPubkey(resolved.pubkey);
+              setAgentName(resolved.name);
+            },
+          }),
+          h(ui.Input, {
+            "aria-label": "Workstream", placeholder: "Area e.g. CRM, Sales (optional)", value: workstream, maxLength: 80,
+            width: "12rem", disabled: saving, onChange: (event) => setWorkstream(event.target.value),
+          })),
+        (kind === "decision" || stage === "done") && h(ui.TextField, {
+          label: "Decision outcome", optional: true, rows: 2, maxLength: 1000,
+          placeholder: "What was decided or resolved…",
+          value: decisionOutcome, disabled: saving, onChange: setDecisionOutcome,
+        }),
+        error && ui.ErrorLine(error),
+        h(ui.Actions, null,
+          h(ui.Button, { variant: "prominent", type: "submit", loading: saving }, submitLabel),
+          h(ui.Button, { variant: "outline", disabled: saving, onClick: close }, "Cancel"))));
+  }
+
+  function CustomerItemInspector({
+    item, bridge, identity, businesses, showBusiness, canWrite, target, step, onBack, onClose, onMutated,
+  }) {
+    const [editing, setEditing] = useState(false);
+    const [confirmArchive, setConfirmArchive] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+
+    useEffect(() => { setConfirmArchive(false); setError(""); }, [item.id]);
+
+    const itemBusiness = businesses?.find((b) => b.id === item.businessId) ?? null;
+    const rosterState = useCommunityRoster({ target, targetBusiness: itemBusiness, businesses });
+    const humanOwner = resolveAssignee(item, rosterState, target?.viewer);
+    const agentAssignee = resolveAgentAssignee(item, rosterState, itemBusiness?.host);
+    const ownerSelect = buildAssigneeOptions(rosterState.humans, item.ownerPubkey, item.ownerName, { emptyLabel: "No human owner", fallbackPrefix: "Buzz user" });
+    const agentSelect = buildAssigneeOptions(
+      rosterState.agents,
+      agentAssignee?.pubkey ?? "",
+      agentAssignee?.name ?? "",
+      { emptyLabel: "No agent", fallbackPrefix: "Agent", dropMissing: !agentAssignee },
+    );
+
+    async function patch(fields) {
+      if (inFlight.current || !canWrite) return;
+      inFlight.current = true;
+      setBusy(true);
+      setError("");
+      try {
+        const res = await bridge.call(identity, "save_roadmap_item", {
+          businessId: item.businessId,
+          id: item.id,
+          ...fields,
+        });
+        await onMutated(res?.item ?? null, !!fields.archived);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        inFlight.current = false;
+        setBusy(false);
+      }
+    }
+
+    const buzzSource = parseBuzzMessageUrl(item.sourceUrl);
+    const waitText = item.stage !== "done" ? waitingLabel(item.waitingOn, item.businessName) : "";
+
+    const header = h(ui.PanelHeader, {
+      title: columnName(item.stage),
+      lead: [
+        h(ui.TonePill, { key: "stage", tone: columnTone(item.stage), dot: true }, columnName(item.stage)),
+        step ? h(ui.IconButton, { key: "prev", label: "Previous ticket", glyph: "up", disabled: !step.previous, onClick: step.previous }) : null,
+        step ? h(ui.IconButton, { key: "next", label: "Next ticket", glyph: "down", disabled: !step.next, onClick: step.next }) : null,
+      ].filter(Boolean),
+      navigation: onBack ? h(ui.IconButton, { label: "Back to roadmap", glyph: "back", large: true, onClick: onBack }) : null,
+      actions: [
+        canWrite ? h(ui.Button, { key: "edit", size: "sm", variant: "subtle", disabled: busy, onClick: () => setEditing(true) }, "Edit") : null,
+        onClose ? h(ui.IconButton, { key: "close", label: "Close ticket", glyph: "x", onClick: onClose }) : null,
+      ].filter(Boolean),
+    });
+
+    const footer = canWrite
+      ? h(ui.DecisionBar, {
+          status: error
+            ? ui.Line(error, { role: "alert", danger: true })
+            : busy
+              ? ui.Status("Saving")
+              : ui.Caption("J/K navigate · 1–4 move · C new"),
+        },
+        confirmArchive
+          ? [
+              h(ui.Button, { key: "yes", size: "sm", variant: "prominent", loading: busy, onClick: () => void patch({ archived: true }) }, "Confirm archive"),
+              h(ui.Button, { key: "no", size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirmArchive(false) }, "Cancel"),
+            ]
+          : h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirmArchive(true) }, "Archive"))
+      : null;
+
+    const chips = [
+      showBusiness && h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName),
+      h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
+      waitText && h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitText),
+      item.workstream && h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream),
+      item.visibility === "internal" && h(ui.TonePill, { key: "vis", tone: "violet" }, "Black 4 internal"),
+      item.completedAt && h(ui.TonePill, { key: "done", tone: "teal" }, `Done ${formatShortDate(item.completedAt)}`),
+    ].filter(Boolean);
+
+    const body = h(ui.PanelBody, null,
+      h(ui.Stack, { gap: 4 },
+        ui.Title(item.title),
+        canWrite && h(ui.Tabs, {
+          variant: "segmented", label: "Stage", value: item.stage,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: (next) => {
+            if (next === item.stage) return;
+            void patch({ stage: next, ...(next === "done" ? { waitingOn: "none" } : {}) });
+          },
+        }),
+        chips.length > 0 && h(ui.ChipRow, null, ...chips),
+        canWrite
+          ? h(ui.Actions, null,
+              item.stage !== "done" && h(ui.Pill, {
+                label: "Waiting on", value: item.waitingOn,
+                options: [
+                  { id: "black4", label: "Waiting on Black 4" },
+                  { id: "customer", label: `Waiting on ${item.businessName}` },
+                  { id: "none", label: "Not waiting" },
+                ],
+                disabled: busy,
+                onChange: (next) => { if (next !== item.waitingOn) void patch({ waitingOn: next }); },
+              }),
+              humanOwner && h(ui.Avatar, {
+                name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle",
+                label: `Human owner: ${humanOwner.name}`,
+              }),
+              h(ui.Pill, {
+                label: "Human owner",
+                value: ownerSelect.value,
+                options: ownerSelect.options,
+                disabled: busy,
+                placeholder: "No human owner",
+                onChange: (nextId) => {
+                  if (nextId === ownerSelect.value) return;
+                  const resolved = ownerSelect.resolve(nextId);
+                  void patch({ ownerPubkey: resolved.pubkey, ownerName: resolved.name });
+                },
+              }),
+              agentAssignee && h(ui.Avatar, {
+                name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle",
+                label: `Assigned agent: ${agentAssignee.name}`,
+              }),
+              h(ui.Pill, {
+                label: "Agent",
+                value: agentSelect.value,
+                options: agentSelect.options,
+                disabled: busy,
+                placeholder: "No agent",
+                onChange: (nextId) => {
+                  if (nextId === agentSelect.value) return;
+                  const resolved = agentSelect.resolve(nextId);
+                  void patch({ agentPubkey: resolved.pubkey, agentName: resolved.name });
+                },
+              }))
+          : (humanOwner || agentAssignee) && h(ui.Actions, null,
+              humanOwner && h(ui.AvatarCell, {
+                avatar: h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" }),
+              }, ui.Caption(`Owner: ${humanOwner.isViewer ? `${humanOwner.name} (You)` : humanOwner.name}`)),
+              agentAssignee && h(ui.AvatarCell, {
+                avatar: h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" }),
+              }, ui.Caption(`Agent: ${agentAssignee.name}`))),
+        h(ui.ContextBox, { label: "Details" },
+          item.details
+            ? h(CardMarkdown, { content: item.details, session: target?.session })
+            : ui.Note(canWrite ? "No details yet. Select Edit to add context or next steps." : "No additional details.")),
+        item.decisionOutcome && h(ui.ContextBox, { label: "Decision outcome" },
+          h(CardMarkdown, { content: item.decisionOutcome, session: target?.session })),
+        buzzSource && target && h(ui.ContextBox, { label: "Source conversation", inset: false, padded: false },
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: channelLabel(target.session, buzzSource.channel) || "Source thread",
+              description: "Original Buzz conversation",
+              trailing: h(ui.Button, {
+                size: "sm", variant: "subtle",
+                onClick: () => { void target.open(buzzSource).catch((reason) => setError(errorText(reason))); },
+              }, "Open thread →"),
+            }))),
+        ui.Caption([
+          item.createdByAgent ? `Added by ${item.createdByAgent} (${item.createdBy})` : `Added by ${item.createdBy}`,
+          item.updatedAt ? `Updated ${formatShortDate(item.updatedAt)}` : "",
+        ].filter(Boolean).join(" · "))));
+
+    return h(React.Fragment, null,
+      h(ui.Subview, { header, footer }, body),
+      editing && h(CustomerItemForm, {
+        title: "Edit roadmap ticket",
+        bridge, identity, businesses, target,
+        defaultBusinessId: item.businessId,
+        initial: item,
+        submitLabel: "Save changes",
+        close: () => setEditing(false),
+        async onSaved(saved) { setEditing(false); await onMutated(saved, false); },
+      }));
+  }
+
+  function CustomerRoadmapBoard({
+    bridge, identity, target, panel = false, isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab,
+  }) {
+    const isStaff = !!identity?.staff;
+    const isPortfolio = isStaff && isBlack4Community;
+    const canWrite = canWriteCustomerRoadmap(bridge);
+    const [businessFilter, setBusinessFilter] = useState("all");
+    const [quickFilter, setQuickFilter] = useState("all");
+    const [layout, setLayout] = useState("board");
+    const [columnFilter, setColumnFilter] = useState("all");
+    const [query, setQuery] = useState("");
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [selected, setSelected] = useState(null);
+    const [addingStage, setAddingStage] = useState(null);
+    const [dragId, setDragId] = useState(null);
+    const [dropCol, setDropCol] = useState(null);
+    const [loadingMore, setLoadingMore] = useState(false);
+    const searchRef = React.useRef(null);
+    const sequence = React.useRef(0);
+
+    const scopedBusinessId = isPortfolio
+      ? (businessFilter === "all" ? undefined : businessFilter)
+      : activeBusiness?.id;
+    const scopedBusiness = scopedBusinessId
+      ? (businesses.find((b) => b.id === scopedBusinessId) ?? activeBusiness)
+      : null;
+    const rosterState = useCommunityRoster({ target, targetBusiness: scopedBusiness, businesses });
+    const hostByBusinessId = new Map((businesses ?? []).map((b) => [b.id, b.host]));
+    const agentFor = (item) => resolveAgentAssignee(item, rosterState, hostByBusinessId.get(item.businessId) || scopedBusiness?.host || "");
+    const viewerKey = typeof target?.viewer === "string" && HEX.test(target.viewer.toLowerCase())
+      ? target.viewer.toLowerCase()
+      : null;
+
+    const buildArgs = React.useCallback((offset = 0) => ({
+      ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
+      ...(quickFilter === "mine" && viewerKey ? { ownerPubkey: viewerKey } : {}),
+      ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
+      ...(quickFilter === "waiting_customer" ? { waitingOn: "customer" } : {}),
+      ...(quickFilter === "decisions" ? { kind: "decision" } : {}),
+      ...(quickFilter === "blockers" ? { kind: "blocker" } : {}),
+      ...(quickFilter === "internal" && isStaff ? { visibility: "internal" } : {}),
+      ...(query.trim() ? { query: query.trim() } : {}),
+      limit: 150,
+      offset,
+    }), [scopedBusinessId, quickFilter, viewerKey, isStaff, query]);
+
+    const refresh = React.useCallback(async () => {
+      if (!identity || (!isPortfolio && !scopedBusinessId)) return;
+      const attempt = ++sequence.current;
+      try {
+        const res = await bridge.call(identity, "list_roadmap_items", buildArgs(0));
+        if (attempt === sequence.current) {
+          setData(res);
+          setError("");
+        }
+      } catch (reason) {
+        if (attempt === sequence.current) setError(errorText(reason));
+      }
+    }, [bridge, identity, isPortfolio, scopedBusinessId, buildArgs]);
+
+    useEffect(() => {
+      const timer = setTimeout(() => { void refresh(); }, query ? 180 : 0);
+      return () => { clearTimeout(timer); ++sequence.current; };
+    }, [refresh, query]);
+
+    useEffect(() => {
+      if (!identity || (!isPortfolio && !scopedBusinessId)) return;
+      const timer = setInterval(() => {
+        if (typeof document === "undefined" || document.visibilityState !== "hidden") void refresh();
+      }, 20000);
+      return () => clearInterval(timer);
+    }, [identity, isPortfolio, scopedBusinessId, refresh]);
+
+    const loadMore = async () => {
+      if (!data?.hasMore || loadingMore || !identity) return;
+      setLoadingMore(true);
+      try {
+        const next = await bridge.call(identity, "list_roadmap_items", buildArgs(data.items.length));
+        setData((prev) => prev ? {
+          ...next,
+          items: [...prev.items, ...(next.items ?? []).filter((row) => !prev.items.some((e) => e.id === row.id))],
+        } : next);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setLoadingMore(false);
+      }
+    };
+
+    const items = data?.items ?? [];
+    const counts = data?.counts;
+    const ordered = COLUMNS.flatMap((col) => items.filter((item) => item.stage === col.id));
+    const effectiveSelected = !panel && layout === "list"
+      ? (selected && ordered.some((item) => item.id === selected) ? selected : ordered[0]?.id ?? null)
+      : selected;
+    const current = items.find((item) => item.id === effectiveSelected) ?? null;
+    const step = stepFor(ordered, effectiveSelected, setSelected);
+
+    const handleMove = React.useCallback(async (item, nextStage) => {
+      if (!canWrite || !item || item.stage === nextStage) return;
+      setData((prev) => prev ? {
+        ...prev,
+        items: prev.items.map((row) => row.id === item.id ? {
+          ...row, stage: nextStage, ...(nextStage === "done" ? { waitingOn: "none" } : {}),
+        } : row),
+      } : prev);
+      try {
+        await bridge.call(identity, "save_roadmap_item", {
+          businessId: item.businessId,
+          id: item.id,
+          stage: nextStage,
+          ...(nextStage === "done" ? { waitingOn: "none" } : {}),
+        });
+        await refresh();
+      } catch (reason) {
+        setError(errorText(reason));
+        await refresh();
+      }
+    }, [canWrite, bridge, identity, refresh]);
+
+    useEffect(() => {
+      if (panel) return;
+      boardCommands = {
+        modalOpen: !!addingStage,
+        next: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
+        } : undefined,
+        previous: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
+        } : undefined,
+        focusSearch: () => searchRef.current?.focus?.(),
+        newCard: canWrite ? () => setAddingStage("later") : undefined,
+        moveSelected: canWrite && current ? (stage) => { void handleMove(current, stage); } : undefined,
+        closeInspector: layout === "board" && selected ? () => setSelected(null) : undefined,
+      };
+      return () => { boardCommands = {}; };
+    });
+
+    const boardTitle = isPortfolio
+      ? (scopedBusiness ? `${scopedBusiness.name} Roadmap` : "Customer Roadmaps")
+      : (activeBusiness ? `${activeBusiness.name} Roadmap` : "Customer Roadmap");
+    const customerFilterLabel = scopedBusiness ? `Waiting on ${scopedBusiness.name}` : "Waiting on customer";
+    const activeCount = counts ? (counts.now + counts.next + counts.later) : items.filter((i) => i.stage !== "done").length;
+    const waitB4Count = counts?.waitingOnBlack4 ?? 0;
+
+    const filterItems = [
+      { value: "all", label: "All" },
+      ...(viewerKey ? [{ value: "mine", label: "Assigned to me" }] : []),
+      { value: "waiting_black4", label: waitB4Count > 0 ? `Waiting on Black 4 · ${waitB4Count}` : "Waiting on Black 4" },
+      { value: "waiting_customer", label: counts?.waitingOnCustomer ? `${customerFilterLabel} · ${counts.waitingOnCustomer}` : customerFilterLabel },
+      { value: "decisions", label: counts?.decisions ? `Decisions · ${counts.decisions}` : "Decisions" },
+      { value: "blockers", label: counts?.blockers ? `Blockers · ${counts.blockers}` : "Blockers" },
+      ...(isStaff ? [{ value: "internal", label: "Internal" }] : []),
+    ];
+
+    const showBizPill = isPortfolio && !scopedBusinessId;
+    const itemPills = (item) => {
+      const pills = [];
+      const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+      const agentAssignee = agentFor(item);
+      if (showBizPill) pills.push(h(ui.TonePill, { key: "biz", tone: "neutral" }, item.businessName));
+      if (item.kind !== "task") pills.push(h(ui.TonePill, { key: "kind", tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)));
+      if (item.stage !== "done" && item.waitingOn !== "none") {
+        pills.push(h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitingLabel(item.waitingOn, showBizPill ? "" : item.businessName)));
+      }
+      if (humanOwner) {
+        pills.push(h(ui.TonePill, { key: "owner", tone: humanOwner.isViewer ? "cyan" : "neutral" }, humanOwner.name));
+      }
+      if (agentAssignee) {
+        pills.push(h(ui.TonePill, { key: "agent", tone: "teal" }, agentAssignee.name));
+      }
+      if (item.workstream) pills.push(h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream));
+      if (item.visibility === "internal") pills.push(h(ui.TonePill, { key: "int", tone: "violet" }, "Internal"));
+      return pills.length ? pills : undefined;
+    };
+
+    const detail = current ? (narrow) => h(CustomerItemInspector, {
+      key: current.id,
+      item: current,
+      bridge, identity, businesses,
+      showBusiness: isPortfolio,
+      canWrite,
+      target,
+      step,
+      onBack: narrow ? () => setSelected(null) : undefined,
+      onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
+      async onMutated(saved, archived) {
+        if (archived) setSelected(null);
+        else if (saved?.id) setSelected(saved.id);
+        await refresh();
+      },
+    }) : null;
+
+    if (panel) {
+      if (current) {
+        return h(ui.Surface, { label: boardTitle }, detail(true));
+      }
+      const panelHeader = h(ui.PanelHeader, {
+        title: boardTitle,
+        actions: [
+          h(ui.Button, { key: "full", size: "sm", variant: "outline", onClick: openBoard }, "Full board"),
+          h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+          canWrite && h(ui.IconButton, { key: "add", label: "New roadmap ticket", glyph: "plus", onClick: () => setAddingStage("later") }),
+        ].filter(Boolean),
+      });
+      const panelToolbar = h(ui.Toolbar, null,
+        h(ui.SearchField, { label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, width: "100%" }),
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [{ value: "all", label: "All" }, ...COLUMNS.map((c) => ({ value: c.id, label: c.label, tone: c.tone }))],
+          onChange: setColumnFilter,
+        }));
+      const visibleCols = columnFilter === "all" ? COLUMNS : COLUMNS.filter((c) => c.id === columnFilter);
+      const groups = visibleCols.map((col) => ({ ...col, rows: items.filter((item) => item.stage === col.id) })).filter((g) => g.rows.length > 0);
+      const panelBody = error && !data
+        ? h(ui.Failure, { message: error, retry: refresh })
+        : !data
+          ? h(ui.Skeleton, { layout: "list" })
+          : groups.length
+            ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
+                h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length },
+                  ...group.rows.map((item) => {
+                    const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+                    const agentAssignee = agentFor(item);
+                    return h(ui.SelectRow, {
+                      key: item.id,
+                      title: item.title,
+                      subtitle: previewText(item.details),
+                      avatar: humanOwner
+                        ? h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" })
+                        : agentAssignee
+                          ? h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" })
+                          : undefined,
+                      meta: [
+                        showBizPill ? item.businessName : "",
+                        item.kind !== "task" ? itemKindLabel(item.kind) : "",
+                        item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                        humanOwner ? humanOwner.name : "",
+                        agentAssignee ? agentAssignee.name : "",
+                      ].filter(Boolean).join(" · ") || undefined,
+                      onOpen: () => setSelected(item.id),
+                    });
+                  }))))
+            : h(ui.EmptyState, { glyph: "route", title: query ? "No matching tickets" : "No roadmap tickets yet", frame: "none" });
+      return h(ui.Surface, { label: boardTitle },
+        h(ui.Subview, { header: panelHeader }, panelToolbar, h(ui.PanelBody, null, panelBody)),
+        addingStage && canWrite && h(CustomerItemForm, {
+          title: "New roadmap ticket", bridge, identity, businesses, target,
+          defaultBusinessId: scopedBusinessId,
+          initial: { stage: addingStage },
+          close: () => setAddingStage(null),
+          async onSaved(saved) { setAddingStage(null); if (saved?.id) setSelected(saved.id); await refresh(); },
+        }));
+    }
+
+    const header = h(ui.PanelHeader, {
+      title: boardTitle, glyph: "route", transparent: true,
+      meta: data ? h(ui.TonePill, { tone: waitB4Count > 0 ? "amber" : "teal", dot: true },
+        waitB4Count > 0 ? `${activeCount} active · ${waitB4Count} waiting on Black 4` : `${activeCount} active · ${counts?.done ?? 0} done`) : null,
+      actions: [
+        h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
+          onChange: setLayout,
+        }),
+        h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingStage("later") }, "+ New ticket"),
+      ].filter(Boolean),
+    });
+
+    const toolbar = h(ui.Toolbar, {
+      flush: true, transparent: true,
+      trailing: [
+        isPortfolio && businesses.length > 0 && h(ui.Pill, {
+          key: "biz", label: "Customer", value: businessFilter,
+          options: [{ id: "all", label: "All customers" }, ...businesses.map((b) => ({ id: b.id, label: b.name }))],
+          onChange: (next) => { setBusinessFilter(next); setSelected(null); },
+        }),
+        h(ui.FilterPills, {
+          key: "filter", label: "Quick filter", value: quickFilter,
+          items: filterItems, onChange: setQuickFilter,
+        }),
+        h(ui.SearchField, {
+          key: "search", inputRef: searchRef, label: "Search roadmap", placeholder: "Search tickets…",
+          value: query, onChange: setQuery, shortcut: "/",
+        }),
+      ].filter(Boolean),
+    }, navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab }) : null);
+
+    let body;
+    if (!identity) {
+      body = h(ui.PanelBody, null, h(ui.EmptyState, {
+        glyph: "route", title: "Sign in to Black 4",
+        description: "Sign in to view and manage this roadmap.",
+        frame: "none", action: h(bridge.SignInPrompt),
+      }));
+    } else if (!isPortfolio && !scopedBusinessId) {
+      body = h(ui.PanelBody, null, h(ui.EmptyState, {
+        glyph: "route", title: "Community not linked to a business",
+        description: "Link this Buzz community to a business in Black 4 to use its customer roadmap.",
+        frame: "none",
+      }));
+    } else if (error && !data) {
+      body = h(ui.PanelBody, null, h(ui.Failure, { message: error, retry: refresh }));
+    } else if (!data) {
+      body = h(ui.Skeleton, { layout: layout === "board" ? "board" : "list" });
+    } else if (layout === "list") {
+      const visible = columnFilter === "all" ? items : items.filter((item) => item.stage === columnFilter);
+      const stageCounts = Object.fromEntries(COLUMNS.map(({ id }) => [id, items.filter((i) => i.stage === id).length]));
+      const tableCols = [
+        ...(showBizPill ? [{
+          key: "business", label: "Customer", width: "9.5rem",
+          render: (item) => ui.Strong(item.businessName),
+        }] : []),
+        {
+          key: "title", label: "Ticket", wrap: true,
+          render: (item) => {
+            const summary = previewText(item.details);
+            const clipped = summary.length > 100 ? `${summary.slice(0, 98).trimEnd()}…` : summary;
+            return ui.Lines(ui.Strong(item.title), clipped ? ui.Caption(clipped) : null);
+          },
+        },
+        {
+          key: "stage", label: "Stage", width: "6rem",
+          render: (item) => h(ui.TonePill, { tone: columnTone(item.stage), dot: true }, columnName(item.stage)),
+        },
+        {
+          key: "kind", label: "Type", width: "6.5rem",
+          render: (item) => h(ui.TonePill, { tone: itemKindTone(item.kind) }, itemKindLabel(item.kind)),
+        },
+        {
+          key: "waiting", label: "Waiting on", width: "9.5rem",
+          render: (item) => item.stage !== "done" && item.waitingOn !== "none"
+            ? h(ui.TonePill, { tone: waitingTone(item.waitingOn), dot: true }, item.waitingOn === "black4" ? "Black 4" : item.businessName)
+            : ui.Caption("—"),
+        },
+        {
+          key: "owner", label: "Owner & agent", width: "11rem",
+          render: (item) => {
+            const humanOwner = resolveAssignee(item, rosterState, viewerKey);
+            const agentAssignee = agentFor(item);
+            if (!humanOwner && !agentAssignee) return ui.Caption("—");
+            return ui.Lines(
+              humanOwner
+                ? h(ui.AvatarCell, {
+                    avatar: h(ui.Avatar, { name: humanOwner.name, picture: humanOwner.picture, size: "tiny", shape: "circle" }),
+                  }, ui.Caption(humanOwner.isViewer ? `${humanOwner.name} (You)` : humanOwner.name))
+                : null,
+              agentAssignee
+                ? h(ui.AvatarCell, {
+                    avatar: h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" }),
+                  }, ui.Caption(agentAssignee.name))
+                : null,
+            );
+          },
+        },
+      ];
+      const listContent = h(ui.Stack, { gap: 4 },
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [
+            { value: "all", label: `All · ${items.length}` },
+            ...COLUMNS.map((col) => ({ value: col.id, label: `${col.label} · ${stageCounts[col.id]}`, tone: col.tone })),
+          ],
+          onChange: setColumnFilter,
+        }),
+        visible.length
+          ? h(ui.ContextBox, { inset: false, padded: false },
+              h(ui.DataTable, {
+                label: boardTitle, columns: tableCols, rows: visible, selectedId: effectiveSelected,
+                onSelect: (item) => setSelected(item.id),
+                onActivate: (item) => setSelected(item.id),
+              }))
+          : h(ui.EmptyState, {
+              glyph: "route",
+              title: query || quickFilter !== "all" ? "No matching tickets" : "No tickets yet",
+              description: query || quickFilter !== "all"
+                ? "Try clearing your search or filter."
+                : "Ask an agent to add something to the roadmap or click + New ticket.",
+              frame: "none",
+            }),
+        data.hasMore && h(ui.Actions, null,
+          h(ui.Button, { size: "sm", variant: "outline", loading: loadingMore, onClick: loadMore }, `Load more (${items.length} of ${data.total})`)));
+      body = h(ui.BoardWorkspace, { label: boardTitle, board: listContent, detail, showing: !!detail });
+    } else {
+      const board = (query || quickFilter !== "all") && !items.length
+        ? h(ui.EmptyState, {
+            glyph: "route", title: "No matching tickets",
+            description: "Try another keyword or switch filters.",
+            frame: "none",
+          })
+        : h(ui.Stack, { gap: 4 },
+            h(ui.BoardColumns, { label: boardTitle }, COLUMNS.map((column) => {
+              const colItems = items.filter((item) => item.stage === column.id);
+              return h(ui.BoardColumn, {
+                key: column.id,
+                label: column.label,
+                tone: column.tone,
+                glyph: column.glyph,
+                count: colItems.length,
+                dropActive: canWrite && dropCol === column.id,
+                onDragOver: canWrite ? (event) => { event.preventDefault(); if (dropCol !== column.id) setDropCol(column.id); } : undefined,
+                onDragLeave: canWrite ? (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDropCol((prev) => prev === column.id ? null : prev); } : undefined,
+                onDrop: canWrite ? (event) => {
+                  event.preventDefault();
+                  const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
+                  setDragId(null);
+                  setDropCol(null);
+                  const moved = items.find((i) => i.id === movedId);
+                  if (moved) void handleMove(moved, column.id);
+                } : undefined,
+                action: canWrite
+                  ? h(ui.IconButton, { label: `Add ticket to ${column.label}`, glyph: "plus", onClick: () => setAddingStage(column.id) })
+                  : null,
+              }, colItems.map((item) => {
+                const menuItems = canWrite ? [
+                  ...COLUMNS.filter((c) => c.id !== item.stage).map((c) => ({
+                    label: `Move to ${c.label}`,
+                    onSelect: () => handleMove(item, c.id),
+                  })),
+                ] : [];
+                return h(ui.BoardCard, {
+                  key: item.id,
+                  title: item.title,
+                  summary: previewText(item.details) || (item.decisionOutcome ? `Decision: ${previewText(item.decisionOutcome)}` : ""),
+                  meta: itemPills(item),
+                  trailing: canWrite ? h(ui.Menu, { label: `Actions for ${item.title}`, variant: "ghost", items: menuItems }) : null,
+                  selected: effectiveSelected === item.id,
+                  draggable: canWrite,
+                  onDragStart: canWrite ? (event) => {
+                    setDragId(item.id);
+                    try { event.dataTransfer?.setData?.("text/plain", item.id); } catch {}
+                  } : undefined,
+                  onDragEnd: canWrite ? () => { setDragId(null); setDropCol(null); } : undefined,
+                  onOpen: () => setSelected(item.id),
+                });
+              }));
+            })),
+            data.hasMore && h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "outline", loading: loadingMore, onClick: loadMore }, `Load more (${items.length} of ${data.total})`)));
+      body = h(ui.BoardWorkspace, { label: boardTitle, board, detail, showing: !!detail });
+    }
+
+    return h(ui.Page, {
+      label: boardTitle, fill: true, aurora: true, header,
+      onFocus: () => { boardFocused = true; },
+      onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
+    },
+      toolbar,
+      error && data && ui.ErrorLine(error),
+      body,
+      addingStage && canWrite && h(CustomerItemForm, {
+        title: "New roadmap ticket",
+        bridge, identity, businesses, target,
+        defaultBusinessId: scopedBusinessId,
+        initial: { stage: addingStage },
+        close: () => setAddingStage(null),
+        async onSaved(saved) { setAddingStage(null); if (saved?.id) setSelected(saved.id); await refresh(); },
+      }));
+  }
+
+  function ProductBoard({ bridge, identity, navTabs, tab, onTab }) {
+    const engagement = hasEngagement(bridge);
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [layout, setLayout] = useState("board");
+    const [query, setQuery] = useState("");
+    const [columnFilter, setColumnFilter] = useState("all");
+    const [selected, setSelected] = useState(null);
+    const [votingId, setVotingId] = useState(null);
+    const searchRef = React.useRef(null);
+    const sequence = React.useRef(0);
+    const refresh = React.useCallback(async () => {
+      if (!identity) return;
+      const attempt = ++sequence.current;
+      try {
+        const board = await loadProductBoard(bridge, identity, { force: true });
+        if (attempt === sequence.current) {
+          setData(board);
+          setError("");
+          const followed = (board?.cards ?? []).filter((card) => card.upvoted);
+          notifyShippedItems(identity.generation, followed);
+        }
+      } catch (reason) {
+        if (attempt === sequence.current) setError(errorText(reason));
+      }
+    }, [bridge, identity]);
+    useEffect(() => { void refresh(); return () => { ++sequence.current; }; }, [refresh]);
+
+    const cards = data?.cards ?? [];
+    const matched = searchCards(cards, query, layout === "list" && columnFilter !== "all" ? columnFilter : undefined);
+    const ordered = layout === "shipped"
+      ? [...matched].filter((card) => card.column === "done").sort((a, b) => (b.shippedAt ?? "").localeCompare(a.shippedAt ?? ""))
+      : COLUMNS.flatMap((col) => matched.filter((card) => card.column === col.id));
+    const effectiveSelected = (layout === "list" || layout === "shipped")
+      ? (selected && ordered.some((card) => card.id === selected) ? selected : ordered[0]?.id ?? null)
+      : selected;
+    const current = cards.find((card) => card.id === effectiveSelected);
+    const step = stepFor(ordered, effectiveSelected, setSelected);
+
+    async function toggleVote(card) {
+      if (!engagement || !identity || votingId) return;
+      const nextVoted = !card.upvoted;
+      const optimisticUpvotes = Math.max(0, (card.upvotes ?? 0) + (nextVoted ? 1 : -1));
+      setVotingId(card.id);
+      setData((prev) => prev ? {
+        ...prev,
+        cards: prev.cards.map((item) => item.id === card.id ? { ...item, upvoted: nextVoted, upvotes: optimisticUpvotes } : item),
+      } : prev);
+      try {
+        const res = await bridge.call(identity, "vote_product_roadmap_card", { cardId: card.id, voted: nextVoted });
+        patchCachedVote(identity.generation, card.id, res.voted, res.upvotes);
+        setData((prev) => prev ? {
+          ...prev,
+          cards: prev.cards.map((item) => item.id === card.id ? { ...item, upvoted: res.voted, upvotes: res.upvotes } : item),
+        } : prev);
+      } catch (reason) {
+        setError(errorText(reason));
+        await refresh();
+      } finally {
+        setVotingId(null);
+      }
+    }
+
+    useEffect(() => {
+      boardCommands = {
+        modalOpen: false,
+        next: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
+        } : undefined,
+        previous: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
+        } : undefined,
+        focusSearch: () => searchRef.current?.focus?.(),
+        closeInspector: layout === "board" && selected ? () => setSelected(null) : undefined,
+      };
+      return () => { boardCommands = {}; };
+    });
+
+    const layoutItems = [
+      { value: "board", label: "Board" },
+      { value: "list", label: "List" },
+      { value: "shipped", label: "Shipped" },
+    ];
+
+    const header = h(ui.PanelHeader, {
+      title: "Black 4 Public Roadmap", glyph: "route", transparent: true,
+      meta: data?.publication
+        ? h(ui.TonePill, { tone: "teal", dot: true }, `${cards.length} ${cards.length === 1 ? "item" : "items"}`)
+        : null,
+      actions: [
+        identity && data?.publication && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: layoutItems, onChange: setLayout,
+        }),
+        identity && h(ui.IconButton, { key: "refresh", label: "Refresh Black 4 Roadmap", glyph: "refresh", onClick: refresh }),
+      ].filter(Boolean),
+    });
+
+    const toolbar = (navTabs || (identity && data?.publication))
+      ? h(ui.Toolbar, {
+          flush: true, transparent: true,
+          trailing: identity && data?.publication ? [
+            query && ui.Caption(`${matched.length} of ${cards.length}`),
+            h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search Black 4 Roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, shortcut: "/" }),
+          ].filter(Boolean) : undefined,
+        },
+        navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab }) : null)
+      : null;
+
+    const cardDetail = current ? (narrow) => h(CardInspector, {
+      key: current.id,
+      card: current,
+      canWrite: false,
+      step,
+      onVote: engagement ? toggleVote : undefined,
+      voting: votingId === current.id,
+      onBack: narrow ? () => setSelected(null) : undefined,
+      onClose: !narrow && layout === "board" ? () => setSelected(null) : undefined,
+    }) : null;
+
+    let body;
+    if (!identity) body = h(ui.PanelBody, null, h(ui.EmptyState, {
+      glyph: "route", title: "Black 4 Roadmap",
+      description: "The product board is available through your Black 4 account.",
+      frame: "none", action: h(bridge.SignInPrompt),
+    }));
+    else if (error && !data) body = h(ui.PanelBody, null, h(ui.Failure, { message: error, retry: refresh }));
+    else if (!data) body = h(ui.Skeleton, { layout: layout === "board" ? "board" : "list" });
+    else if (!data.publication) body = h(ui.PanelBody, null, h(ui.EmptyState, {
+      glyph: "route", title: "Black 4 has yet to publish the roadmap", frame: "none",
+    }));
+    else if (layout === "shipped") body = h(ShippedWorkspace, {
+      cards: matched, selected: effectiveSelected, onSelect: setSelected, detail: cardDetail,
+    });
+    else body = h(CardsWorkspace, {
+      label: "Black 4 Roadmap",
+      cards,
+      canWrite: false,
+      layout,
+      query,
+      columnFilter,
+      onColumnFilter: setColumnFilter,
+      selected: effectiveSelected,
+      onSelect: setSelected,
+      onVote: engagement ? toggleVote : undefined,
+      votingId,
+      detail: cardDetail,
+    });
+
+    return h(ui.Page, {
+      label: "Black 4 Roadmap", fill: true, aurora: true, header,
+      onFocus: () => { boardFocused = true; },
+      onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
+    },
+      toolbar,
+      body);
+  }
+
+  function PublishBoard({ bridge, identity, target, close, onPublished }) {
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const [receipt, setReceipt] = useState(null);
+    const publishing = React.useRef(false);
+    async function publish() {
+      if (publishing.current) return;
+      publishing.current = true;
+      setBusy(true);
+      setError("");
+      try {
+        if (!staffBoard(target, identity)) throw new Error("Open the Black 4 roadmap again.");
+        let board = await target.store.readBoard();
+        if (!board.head) {
+          await target.store.initialize();
+          board = await target.store.readBoard();
+        }
+        if (!staffBoard(target, identity) || !board.head) throw new Error("Refresh the Black 4 roadmap and try again.");
+        const { head, cards } = board;
+        const result = await bridge.call(identity, "publish_product_roadmap", {
+          revision: head.id, createdAt: head.created_at,
+          cards: cards.map(({ id, title, details, column }) => ({ id, title, details, column })),
+        });
+        setReceipt(result);
+        onPublished?.(result);
+      } catch (reason) { setError(errorText(reason)); }
+      finally { publishing.current = false; setBusy(false); }
+    }
+    return h(Dialog, { title: "Publish the Black 4 roadmap", close: () => { if (!publishing.current) close(); } },
+      h(ui.Stack, null, receipt ? h("p", { role: "status" }, "The whole board is visible to signed-in Black 4 customers.")
+        : ui.Note("Customers will see every card’s title, context, and column. Publish again after making changes."),
+        error && ui.ErrorLine(error),
+        h(ui.Actions, null, !receipt && h(ui.Button, { loading: busy, variant: "prominent", onClick: publish }, "Publish to customers"),
+          h(ui.Button, { disabled: busy, onClick: close }, receipt ? "Done" : "Cancel"))));
+  }
+
+  function CardForm({ title: heading, initial, save, onDone, close, note, submitLabel = "Save" }) {
+    const [title, setTitle] = useState(initial.title);
+    const [details, setDetails] = useState(initial.details);
+    const [column, setColumn] = useState(initial.column ?? "later");
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState("");
+    const inFlight = React.useRef(false);
+    async function submit(event) {
+      event.preventDefault();
+      if (inFlight.current) return;
+      if (!cleanTitle(title)) { setError("Enter a title."); return; }
+      inFlight.current = true;
+      setSaving(true);
+      setError("");
+      try { await onDone(await save({ title, details, column })); }
+      catch (reason) { setError(errorText(reason)); }
+      finally { inFlight.current = false; setSaving(false); }
+    }
+    return h(Dialog, { title: heading, close: () => { if (!inFlight.current) close(); } },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: submit },
+        note && ui.Line(note),
+        h(ui.Input, {
+          "aria-label": "Title", placeholder: "Title", value: title, maxLength: 160, autoFocus: true,
+          onChange: (event) => setTitle(event.target.value),
+        }),
+        h(ui.TextField, { label: "Context", optional: true, rows: 4, maxLength: 1600, value: details, onChange: setDetails }),
+        h(ui.Tabs, {
+          variant: "segmented", label: "Roadmap column", value: column,
+          items: COLUMNS.map(({ id, label, tone }) => ({ value: id, label, tone })),
+          onChange: setColumn,
+        }),
+        error && ui.Line(error, { role: "alert", danger: true }),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", type: "submit", loading: saving }, submitLabel),
+          h(ui.Button, { disabled: saving, onClick: close }, "Cancel"))));
+  }
+
+  function CaptureForm({ message, session, close, command }) {
+    const target = runtime;
+    const bridge = useSyncExternalStore(observeBridge, connection, connection);
+    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
+    const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
+    useEffect(() => {
+      if (bridge && identity && hasCustomerRoadmap(bridge)) void loadBusinesses(bridge, identity);
+    }, [bridge, identity]);
+
+    if (!target || session !== target.session) return h(Dialog, { title: "Save to roadmap", close }, ui.Line("Connect to this Buzz community to save."));
+    const isBlack4 = originKey(target.origin) === BLACK4_ORIGIN;
+    const activeBiz = !isBlack4 && identity && bizCache.generation === identity.generation
+      ? businessForOrigin(bizCache, target.origin)
+      : null;
+
+    if (activeBiz && bridge && identity && canWriteCustomerRoadmap(bridge)) {
+      const ch = session.channels.get?.(message.channelId);
+      const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
+      const sourceUrl = isPublic ? messageLink({ channel: message.channelId, id: message.id, root: message.threadRootId }) : undefined;
+      const parsed = !command && isPublic ? fromText(message.content) : { title: "", details: "" };
+      return h(CustomerItemForm, {
+        title: `Save to ${activeBiz.name} Roadmap`,
+        bridge, identity, target,
+        businesses: bizCache.list,
+        defaultBusinessId: activeBiz.id,
+        initial: { title: parsed.title, details: parsed.details, stage: "later", kind: "request", waitingOn: "black4", sourceUrl },
+        note: isPublic
+          ? `Saves directly to ${activeBiz.name}'s roadmap with a link to this message.`
+          : `Enter what to track on ${activeBiz.name}'s roadmap. Private chat text stays here.`,
+        submitLabel: "Save to roadmap",
+        close,
+        onSaved() {
+          close();
+          if (!command) void openBoard();
+        },
+      });
+    }
+
+    let roadmap;
+    try {
+      roadmap = target.store.getChannel();
+    } catch (error) {
+      return h(Dialog, { title: "Save to roadmap", close }, ui.Line(errorText(error), { role: "alert", danger: true }));
+    }
+    const shareable = sourceCanBeShared(session, message.channelId, roadmap);
+    const source = shareable ? { channel: message.channelId, id: message.id, root: message.threadRootId } : undefined;
+    const initial = !command && shareable ? fromText(message.content) : { title: "", details: "" };
+    return h(CardForm, {
+      title: "Save to roadmap", initial, close,
+      note: shareable ? `Saves to #${roadmap.name.replace(/^#/, "")} with a link to this message.`
+        : "Enter what you want to share in #roadmap. The private conversation stays here.",
+      async save(fields) {
+        if (target.store.getChannel().id !== roadmap.id) throw new Error("The roadmap channel changed. Open this form again.");
+        return target.store.add({ ...fields, source, command: (command || !shareable) ? message.id : undefined, privateSource: !shareable }, undefined,
+          source ? () => {
+            if (!sourceCanBeShared(session, message.channelId, roadmap)) throw new Error("Access to the source changed. Open this form again.");
+          } : undefined);
+      },
+      onDone(card) {
+        if (!shareable && card.id === message.id) target.origins.save(card.id, {
+          channel: message.channelId, id: message.id, root: message.threadRootId,
+        });
+        if (command) target.emit(message.id, { card });
+        close();
+        if (!command) void openBoard();
+      },
+    });
+  }
+
+  function CommandReceipt({ session, message }) {
+    const target = runtime;
+    const [editing, setEditing] = useState(false);
+    const state = useSyncExternalStore(target?.subscribe ?? idleSubscribe, () => target?.notice(message?.id));
+    if (!message || target?.session !== session || !state) return null;
+    if (state.pending) return ui.Status("Saving to Roadmap");
+    if (state.card) return h(ui.Button, { variant: "link", size: "text", onClick: openBoard },
+      `${state.card.command === message.id ? "Saved to Roadmap" : "Already on Roadmap"} · ${columnName(state.card.column)}`);
+    return h(ui.Actions, null, ui.Line(state.error, { role: "status" }),
+      h(ui.Button, { size: "sm", onClick: () => setEditing(true) }, "Finish saving"),
+      editing && h(CaptureForm, { message, session, command: true, close: () => setEditing(false) }));
+  }
+
+  function ConnectedBoard({ target, panel, bridge, identity, navTabs, tab, onTab }) {
+    const list = useSyncExternalStore(
+      target.session.channels.subscribeList, target.session.channels.list, target.session.channels.list,
+    );
+    const [data, setData] = useState(undefined);
+    const [error, setError] = useState("");
+    const [layout, setLayout] = useState("board");
+    const [query, setQuery] = useState("");
+    const [quickFilter, setQuickFilter] = useState("all");
+    const [columnFilter, setColumnFilter] = useState("all");
+    const [selected, setSelected] = useState(undefined);
+    const [addingColumn, setAddingColumn] = useState(null);
+    const [publishing, setPublishing] = useState(false);
+    const [publishedMeta, setPublishedMeta] = useState(null);
+    const [demandByRawId, setDemandByRawId] = useState(() => new Map());
+    const [publishedRawIds, setPublishedRawIds] = useState(null);
+    const searchRef = React.useRef(null);
+    const generation = React.useRef(0);
+    let roadmap, channelError;
+    try { roadmap = readRoadmap(target.session); }
+    catch (reason) { channelError = errorText(reason); }
+    const channelId = roadmap?.id;
+    const roadmapName = roadmap ? `#${roadmap.name.replace(/^#/, "")}` : "#roadmap";
+    const canWrite = writable(target.session, roadmap);
+    const canTriage = canWrite && channelId === BLACK4_ROADMAP && staffBoard(target, identity);
+    const refresh = React.useCallback(async () => {
+      if (!channelId) return;
+      const stamp = ++generation.current;
+      try {
+        const board = await target.store.readBoard();
+        if (generation.current === stamp) {
+          setData({ channelId, headId: board.head?.id ?? null, cards: board.cards });
+          setError("");
+        }
+      } catch (reason) {
+        if (generation.current === stamp) { setError(errorText(reason)); setData(undefined); }
+      }
+    }, [channelId, target]);
+
+    const refreshStaffMeta = React.useCallback(async (force = false) => {
+      if (!canTriage || !bridge || !identity) return;
+      try {
+        const published = await loadProductBoard(bridge, identity, { force });
+        if (published) setPublishedMeta(published);
+      } catch {}
+    }, [canTriage, bridge, identity]);
+
+    useEffect(() => {
+      if (!channelId) return;
+      void refresh();
+      const stop = target.session.subscribeLive(({ events }) => {
+        if (events.some((event) => event.kind === 40100 && messageChannel(event) === channelId)) void refresh();
+      });
+      // Canvas changes do not travel on every relay's conversation stream.
+      const stopReceipts = target.subscribe((state) => { if (state.card) void refresh(); });
+      const timer = setInterval(() => { if (typeof document === "undefined" || document.visibilityState !== "hidden") void refresh(); }, 15000);
+      return () => { ++generation.current; stop(); stopReceipts(); clearInterval(timer); };
+    }, [channelId, refresh, target]);
+
+    useEffect(() => {
+      if (!canTriage) return;
+      void refreshStaffMeta(false);
+      const timer = setInterval(() => {
+        if (typeof document === "undefined" || document.visibilityState !== "hidden") void refreshStaffMeta(true);
+      }, 60000);
+      return () => clearInterval(timer);
+    }, [canTriage, refreshStaffMeta]);
+
+    const cards = channelId && data?.channelId === channelId ? data.cards : undefined;
+
+    // Map published card demand counts and publication status back to local #roadmap cards via SHA-256(rawId).
+    useEffect(() => {
+      if (!cards?.length || !publishedMeta?.cards?.length) {
+        setDemandByRawId(new Map());
+        setPublishedRawIds(publishedMeta ? new Set() : null);
+        return;
+      }
+      let cancelled = false;
+      const byPublic = new Map(publishedMeta.cards.map((item) => [item.id, item.upvotes ?? 0]));
+      Promise.all(cards.map(async (card) => [card.id, await hashPublicCardId(card.id)])).then((pairs) => {
+        if (cancelled) return;
+        const map = new Map();
+        const pubSet = new Set();
+        for (const [rawId, pubId] of pairs) {
+          if (!pubId) continue;
+          if (byPublic.has(pubId)) pubSet.add(rawId);
+          const count = byPublic.get(pubId) ?? 0;
+          if (count > 0) map.set(rawId, count);
+        }
+        setDemandByRawId(map);
+        setPublishedRawIds(pubSet);
+      }).catch(() => {});
+      return () => { cancelled = true; };
+    }, [cards, publishedMeta]);
+
+    const filteredCards = React.useMemo ? cards : cards;
+    const applyQuickFilter = (listCards) => {
+      if (!listCards) return [];
+      if (quickFilter === "work") return listCards.filter((card) => !!card.work);
+      if (quickFilter === "requested") return listCards.filter((card) => (demandByRawId.get(card.id) ?? 0) > 0);
+      if (quickFilter === "needs_title") return listCards.filter((card) => card.privateSource && card.title === PRIVATE_TITLE);
+      return listCards;
+    };
+    const scopedCards = applyQuickFilter(filteredCards);
+    const matched = cards ? searchCards(scopedCards, query, (panel || layout === "list") && columnFilter !== "all" ? columnFilter : undefined) : [];
+    const ordered = COLUMNS.flatMap((col) => matched.filter((card) => card.column === col.id));
+    const effectiveSelected = !panel && layout === "list"
+      ? (selected && ordered.some((card) => card.id === selected) ? selected : ordered[0]?.id)
+      : selected;
+    const current = cards?.find((card) => card.id === effectiveSelected);
+    const step = stepFor(ordered, effectiveSelected, setSelected);
+    const hasUnpublished = Boolean(canTriage && data?.headId && publishedMeta && publishedMeta.publication?.revision !== data.headId);
+
+    const handleMoveCard = React.useCallback(async (cardId, targetColumn, beforeId) => {
+      if (!canWrite) return;
+      try {
+        await target.store.move(cardId, targetColumn, beforeId);
+        await refresh();
+      } catch (reason) {
+        setError(errorText(reason));
+      }
+    }, [canWrite, target, refresh]);
+
+    useEffect(() => {
+      if (panel) return;
+      boardCommands = {
+        modalOpen: !!addingColumn || publishing,
+        next: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[Math.min(idx + 1, ordered.length - 1)].id);
+        } : undefined,
+        previous: ordered.length ? () => {
+          const idx = ordered.findIndex((c) => c.id === effectiveSelected);
+          setSelected(ordered[idx <= 0 ? 0 : idx - 1].id);
+        } : undefined,
+        focusSearch: () => searchRef.current?.focus?.(),
+        newCard: canWrite ? () => setAddingColumn("later") : undefined,
+        moveSelected: canWrite && current ? (col) => {
+          if (current.column !== col) void handleMoveCard(current.id, col, null);
+        } : undefined,
+        closeInspector: layout === "board" && selected ? () => setSelected(undefined) : undefined,
+      };
+      return () => { boardCommands = {}; };
+    });
+
+    // Channel drawer/tab panel: narrow drill-in list (like Buzz's ReviewPanel).
+    if (panel) {
+      if (current) {
+        return h(ui.Surface, { label: "Roadmap" },
+          h(CardInspector, {
+            key: current.id, card: current, target, roadmapName, canWrite, step, refresh,
+            demandCount: demandByRawId.get(current.id) ?? 0,
+            publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
+            onBack: () => setSelected(undefined),
+          }));
+      }
+      const panelHeader = h(ui.PanelHeader, {
+        title: "Roadmap",
+        actions: [
+          h(ui.Button, { key: "full", size: "sm", variant: "outline", onClick: openBoard }, "Full board"),
+          channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
+          canWrite && h(ui.IconButton, { key: "add", label: "Add roadmap card", glyph: "plus", onClick: () => setAddingColumn("later") }),
+        ].filter(Boolean),
+      });
+      const panelToolbar = cards ? h(ui.Toolbar, null,
+        h(ui.SearchField, { label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, width: "100%" }),
+        h(ui.Tabs, {
+          label: "Filter by stage", value: columnFilter,
+          items: [
+            { value: "all", label: "All" },
+            ...COLUMNS.map((col) => ({ value: col.id, label: col.label, tone: col.tone })),
+          ],
+          onChange: setColumnFilter,
+        })) : null;
+      let panelContent;
+      if (channelError || error) panelContent = h(ui.Failure, { message: channelError || error, retry: channelError ? undefined : refresh });
+      else if (!channelId) panelContent = list.status === "ready"
+        ? h(ui.EmptyState, { glyph: "route", title: "Join #roadmap", description: "Roadmap uses the shared Canvas in a channel named #roadmap.", frame: "none" })
+        : h(ui.Skeleton, { layout: "list" });
+      else if (!cards) panelContent = h(ui.Skeleton, { layout: "list" });
+      else {
+        const visibleColumns = columnFilter === "all" ? COLUMNS : COLUMNS.filter(({ id }) => id === columnFilter);
+        const groups = visibleColumns
+          .map((col) => ({ ...col, items: matched.filter((card) => card.column === col.id) }))
+          .filter((group) => group.items.length > 0);
+        panelContent = groups.length
+          ? h(ui.Stack, { gap: 4 }, ...groups.map((group) =>
+              h(ui.ListGroup, { key: group.id, label: group.label, count: group.items.length },
+                ...group.items.map((card) => h(ui.SelectRow, {
+                  key: card.id,
+                  title: card.title,
+                  subtitle: previewText(card.details),
+                  meta: cardRowMeta(card, target.session, demandByRawId.get(card.id) ?? 0),
+                  onOpen: () => setSelected(card.id),
+                })))))
+          : h(ui.EmptyState, { glyph: "route", title: query ? "No matching cards" : "No cards yet", frame: "none" });
+      }
+      return h(ui.Surface, { label: "Roadmap" },
+        h(ui.Subview, { header: panelHeader },
+          panelToolbar,
+          h(ui.PanelBody, null, panelContent)),
+        addingColumn && canWrite && h(CardForm, {
+          title: "Add roadmap card", initial: { title: "", details: "", column: addingColumn }, save: target.store.add,
+          close: () => setAddingColumn(null), async onDone(card) { setAddingColumn(null); setSelected(card.id); await refresh(); },
+        }));
+    }
+
+    const publishTone = hasUnpublished ? "amber" : publishedMeta?.publication ? "teal" : "neutral";
+    const publishText = hasUnpublished ? "Publish · Unsaved" : publishedMeta?.publication ? "Published" : "Publish";
+
+    const header = h(ui.PanelHeader, {
+      title: "Roadmap", glyph: "route", transparent: true,
+      meta: cards ? h(ui.TonePill, { tone: "teal", dot: true }, `${roadmapName} · ${cards.length} ${cards.length === 1 ? "card" : "cards"}`) : null,
+      actions: [
+        cards && h(ui.Tabs, {
+          key: "layout", variant: "segmented", label: "View layout", value: layout,
+          items: [{ value: "board", label: "Board" }, { value: "list", label: "List" }],
+          onChange: setLayout,
+        }),
+        canTriage && h(ui.TonePill, {
+          key: "publish", tone: publishTone, dot: true, size: "md",
+          onClick: () => setPublishing(true),
+        }, publishText),
+        channelId && h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: () => { void refresh(); void refreshStaffMeta(true); } }),
+        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingColumn("later") }, "+ New card"),
+      ].filter(Boolean),
+    });
+
+    const toolbar = (navTabs || cards)
+      ? h(ui.Toolbar, {
+          flush: true, transparent: true,
+          trailing: cards ? [
+            h(ui.FilterPills, {
+              key: "filter", label: "Quick filter", value: quickFilter,
+              items: STAFF_FILTERS, onChange: setQuickFilter,
+            }),
+            (query || quickFilter !== "all") && ui.Caption(`${matched.length} of ${cards.length}`),
+            h(ui.SearchField, { key: "search", inputRef: searchRef, label: "Search roadmap", placeholder: "Search roadmap…", value: query, onChange: setQuery, shortcut: "/" }),
+          ].filter(Boolean) : undefined,
+        },
+        navTabs ? h(ui.Tabs, { label: "Roadmap view", value: tab, items: navTabs, onChange: onTab })
+          : ui.Caption(`${cards?.length ?? 0} ${cards?.length === 1 ? "card" : "cards"} in ${roadmapName}`))
+      : null;
+
+    let body;
+    if (channelError || error) {
+      body = h(ui.PanelBody, null, h(ui.Failure, { message: channelError || error, retry: channelError ? undefined : refresh }));
+    } else if (!channelId) {
+      body = list.status === "ready"
+        ? h(ui.PanelBody, null, h(ui.EmptyState, {
+            glyph: "route", title: "Join #roadmap",
+            description: "Roadmap uses the shared Canvas in a channel named #roadmap.",
+            frame: "none",
+          }))
+        : h(ui.Skeleton, { layout: "board" });
+    } else if (!cards) {
+      body = h(ui.Skeleton, { layout: layout === "list" ? "list" : "board" });
+    } else {
+      body = h(CardsWorkspace, {
+        label: "Roadmap",
+        cards: scopedCards,
+        session: target.session,
+        canWrite,
+        layout,
+        query,
+        columnFilter,
+        onColumnFilter: setColumnFilter,
+        selected: effectiveSelected,
+        onSelect: setSelected,
+        onAddInColumn: canWrite ? (colId) => setAddingColumn(colId) : undefined,
+        onMoveCard: canWrite ? handleMoveCard : undefined,
+        demandByRawId,
+        publishedIds: publishedRawIds,
+        detail: current ? (narrow) => h(CardInspector, {
+          key: current.id,
+          card: current,
+          target,
+          roadmapName,
+          canWrite,
+          step,
+          demandCount: demandByRawId.get(current.id) ?? 0,
+          publishedState: publishedRawIds ? (publishedRawIds.has(current.id) ? "published" : "draft") : null,
+          refresh,
+          onBack: narrow ? () => setSelected(undefined) : undefined,
+          onClose: !narrow && layout === "board" ? () => setSelected(undefined) : undefined,
+        }) : null,
+      });
+    }
+
+    return h(ui.Page, {
+      label: "Roadmap", fill: true, aurora: true, header,
+      onFocus: () => { boardFocused = true; },
+      onBlur: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) boardFocused = false; },
+    },
+      toolbar,
+      body,
+      canTriage && publishing && h(PublishBoard, {
+        bridge, identity, target,
+        onPublished: () => { void refreshStaffMeta(true); },
+        close: () => setPublishing(false),
+      }),
+      addingColumn && canWrite && h(CardForm, {
+        title: "Add roadmap card", initial: { title: "", details: "", column: addingColumn }, save: target.store.add,
+        close: () => setAddingColumn(null), async onDone(card) { setAddingColumn(null); setSelected(card.id); await refresh(); },
+      }));
+  }
+
+  function Board({ panel = false }) {
+    const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
+    const bridge = useSyncExternalStore(observeBridge, connection, connection);
+    const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
+    const bizCache = useSyncExternalStore(subscribeBusinesses, readBusinessCache, readBusinessCache);
+    const [view, setView] = useState(null);
+    const select = (tab) => setView({ scope: snapshot.scope, tab });
+    const isBlack4Community = originKey(snapshot.origin) === BLACK4_ORIGIN;
+    const customerCapable = !!bridge && hasCustomerRoadmap(bridge);
+
+    useEffect(() => {
+      if (bridge && identity && customerCapable) void loadBusinesses(bridge, identity);
+    }, [bridge, identity, customerCapable]);
+
+    const businesses = identity && bizCache.generation === identity.generation ? bizCache.list : [];
+    const activeBusiness = !isBlack4Community && identity && bizCache.generation === identity.generation
+      ? businessForOrigin(bizCache, snapshot.origin)
+      : null;
+    const target = runtime;
+    const connected = snapshot.status === "ready" && snapshot.session === target?.session;
+
+    const showCustomerDefault = customerCapable && (
+      (!isBlack4Community) || (isBlack4Community && !!identity?.staff)
+    );
+    const defaultTab = showCustomerDefault ? "customer" : (isBlack4Community ? "local" : "product");
+    const tab = view && view.scope === snapshot.scope ? view.tab : defaultTab;
+
+    const customerTabLabel = isBlack4Community
+      ? "Customer roadmaps"
+      : (activeBusiness ? `${activeBusiness.name} roadmap` : "Customer roadmap");
+
+    const navTabs = !panel && bridge
+      ? (isBlack4Community
+          ? [
+              ...(customerCapable && identity?.staff ? [{ value: "customer", label: customerTabLabel }] : []),
+              { value: "local", label: "Black 4 roadmap" },
+              { value: "product", label: "Public view" },
+            ]
+          : [
+              ...(customerCapable ? [{ value: "customer", label: customerTabLabel }] : []),
+              { value: "product", label: "Black 4 public roadmap" },
+              ...(!customerCapable && connected ? [{ value: "local", label: "Community roadmap" }] : []),
+            ])
+      : null;
+
+    const viewKey = `${snapshot.scope ?? ""}:${identity?.generation ?? "signed-out"}`;
+
+    if (panel && customerCapable && !isBlack4Community && identity && activeBusiness) {
+      return h(CustomerRoadmapBoard, {
+        key: `${viewKey}:panel`, bridge, identity, target: connected ? target : null, panel: true,
+        isBlack4Community: false, activeBusiness, businesses, navTabs: null, tab: "customer", onTab: select,
+      });
+    }
+    if (!panel && bridge && customerCapable && tab === "customer") {
+      return h(CustomerRoadmapBoard, {
+        key: `${viewKey}:customer`, bridge, identity, target: connected ? target : null, panel: false,
+        isBlack4Community, activeBusiness, businesses, navTabs, tab, onTab: select,
+      });
+    }
+    if (!panel && bridge && tab === "product") {
+      return h(ProductBoard, { key: viewKey, bridge, identity, navTabs, tab, onTab: select });
+    }
+    if (connected) {
+      return h(ConnectedBoard, { key: viewKey, target, panel, bridge, identity, navTabs, tab, onTab: select });
+    }
+    return h(ui.Page, { label: "Roadmap", header: h(ui.PanelHeader, { title: "Roadmap", glyph: "route" }) },
+      h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
+  }
+
+  ctx.pages.register({
+    id: "board", title: "Roadmap", primary: true, placement: "dock", layout: "workspace",
+    icon: ui.glyphImage("route"), component: Board,
+  });
+  ctx.panels.register({
+    id: "board", title: "Roadmap", matches: (target) => target === PANEL,
+    component: () => h(Board, { panel: true }), channelPlacement: "tab",
+    channelLauncher: ({ context, available, toggle, pressed }) => {
+      if (context?.channelName?.replace(/^#/, "").toLowerCase() !== "roadmap" || !available()) return null;
+      return h(ui.IconButton, { glyph: "route", label: "Open Roadmap", "aria-expanded": pressed,
+        "data-channel-panel-toggle": "", onClick: () => toggle(PANEL) });
+    },
+  });
+  ctx.conversation.registerMessageAction({
+    id: "save-to-roadmap", title: "Save to roadmap",
+    matches: (message, session) => runtime?.session === session && !!message.content.trim()
+      && (!message.delivery || ["accepted", "seen"].includes(message.delivery)) && message.audience !== "agents",
+    component: CaptureForm,
+  });
+  ctx.conversation.registerAccessory({ id: "roadmap-receipt", title: "Roadmap receipt", placement: "message", component: CommandReceipt });
+  const currentAgentTarget = (client, context) => {
+    const target = runtime;
+    const agent = agentsService.snapshot().running.find((item) => item.key === client.key);
+    if (!target?.active() || !agent || client.owner !== target.viewer
+      || originKey(agent.relay) !== originKey(target.origin) || typeof context.channel !== "string" || !CHANNEL.test(context.channel))
+      throw new Error("Use Roadmap in the owner's current Buzz community.");
+    client.signal?.throwIfAborted();
+    return target;
+  };
+  const ownerRequestError = "Use the owner's recent, signed Roadmap request in this conversation.";
+  const readOwnerRequest = async (target, client, context, id) => {
+    if (typeof id !== "string" || !HEX.test(id)) throw new Error(ownerRequestError);
+    const request = (await client.query([{ kinds: [9], ids: [id], "#h": [context.channel], limit: 1 }])).find((event) =>
+      event.id === id && event.kind === 9 && event.pubkey === target.viewer && messageChannel(event) === context.channel);
+    client.signal?.throwIfAborted();
+    if (!request || Math.abs(Date.now() / 1000 - request.created_at) > 900) throw new Error(ownerRequestError);
+    return request;
+  };
+
+  ctx.agents.addTool({
+    name: "roadmap_search",
+    description: "Search the current community roadmap by keywords or exact card ID, including Done. Omit the query to list cards. Pass the ID of the owner's request about the roadmap in its channel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        request_id: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        query: { type: "string", maxLength: 200 },
+        column: { type: "string", enum: COLUMNS.map(({ id }) => id) },
+      },
+      required: ["request_id"],
+      additionalProperties: false,
+    },
+    async call(client, context, args) {
+      const target = currentAgentTarget(client, context);
+      if (target.store.getChannel().id !== context.channel)
+        throw new Error("Open the roadmap channel to search its cards.");
+      const request = await readOwnerRequest(target, client, context, args.request_id);
+      if (!/\broadmap\b/i.test(request.content)) throw new Error(ownerRequestError);
+      const cards = await target.store.read();
+      client.signal?.throwIfAborted();
+      const matches = searchCards(cards, args.query ?? "", args.column);
+      const results = matches.slice(0, 15).map(({ id, title, details, column, source, work }) => {
+        const summary = lookupText(args.query ?? "") === id ? details : details.slice(0, 480).toWellFormed();
+        return {
+          id, title, column, details: summary, ...(summary.length < details.length && { detailsTruncated: true }),
+          ...(source && { source: messageLink(source) }), ...(work && { work: messageLink(work) }),
+        };
+      });
+      return JSON.stringify({ total: matches.length, cards: results, truncated: results.length < matches.length });
+    },
+  });
+
+  ctx.agents.addTool({
+    name: "roadmap_search_product",
+    description: "Search Black 4's published public roadmap (Now, Next, Later, Done). Pass the ID of the owner's recent message in this conversation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        request_id: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        query: { type: "string", maxLength: 200 },
+        column: { type: "string", enum: COLUMNS.map(({ id }) => id) },
+      },
+      required: ["request_id"],
+      additionalProperties: false,
+    },
+    async call(client, context, args) {
+      const target = currentAgentTarget(client, context);
+      await readOwnerRequest(target, client, context, args.request_id);
+      const bridge = connection();
+      const identity = bridge?.snapshot?.();
+      if (!bridge || !identity) throw new Error("Sign in to Black 4 in Buzz to search the Black 4 product roadmap.");
+      const board = await loadProductBoard(bridge, identity);
+      client.signal?.throwIfAborted();
+      const matches = searchCards(board?.cards ?? [], args.query ?? "", args.column);
+      const results = matches.slice(0, 15).map(({ id, title, details, column, upvotes, shippedAt }) => {
+        const summary = lookupText(args.query ?? "") === id ? details : details.slice(0, 480).toWellFormed();
+        return {
+          id, title, column, details: summary,
+          ...(summary.length < details.length && { detailsTruncated: true }),
+          ...(typeof upvotes === "number" && { upvotes }),
+          ...(shippedAt && { shippedAt }),
+        };
+      });
+      return JSON.stringify({
+        published: !!board?.publication,
+        total: matches.length,
+        cards: results,
+        truncated: results.length < matches.length,
+      });
+    },
+  });
+
+  ctx.agents.addTool({
+    name: "roadmap_capture",
+    description: "Save an idea from the owner's explicit “Add that to the roadmap” request in this conversation. Use the request message ID. Returns the saved card or what the owner needs to confirm.",
+    inputSchema: {
+      type: "object", properties: { command_id: { type: "string", pattern: "^[0-9a-f]{64}$" } },
+      required: ["command_id"], additionalProperties: false,
+    },
+    async call(client, context, args) {
+      const target = currentAgentTarget(client, context);
+      const command = await readOwnerRequest(target, client, context, args.command_id);
+      if (!commandOf(command)) throw new Error(ownerRequestError);
+      const card = await target.capture(command);
+      if (!card) throw new Error("Roadmap is unavailable in this community.");
+      return `${card.command === command.id ? "Saved to Roadmap" : "Already on Roadmap"} · ${columnName(card.column)}: ${card.title}`;
+    },
+  });
+  ctx.agents.addInstructions({
+    id: "roadmap-capture",
+    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Customer roadmap tickets carry both a human owner (ownerPubkey/ownerName) and an executing agent (agentPubkey/agentName) so both stay intact on the card together. When someone asks what is on the roadmap for them or their team, call list_roadmap_items filtered by their ownerPubkey, your agentPubkey, or the businessId. Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with businessId, title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), ownerPubkey/ownerName and/or agentPubkey/agentName when assigned, and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
+  });
+}
+apply(ctx);
+}
+// ---- end roadmap ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, AGENT_GUIDE_FLOW, AGENT_GUIDE_TABS, agentSetupSummary, agentSetupSummaryView, agentGuidePage, guideAgentRows, guideAgentSource, hostedAgentsStore, guideAudienceLabel };
 export { WELCOME_PAGE, WELCOME_STORAGE_KEY, WELCOME_SUBSCRIPTION_WHY, welcomePlatform, welcomeProviders, welcomeCompanyName, welcomeContextSummary, welcomeStarterPrompts, welcomeGeneralChannel, welcomeSubscriptionState, createWelcomeStore, welcomeContent, welcomePage };
 
@@ -10544,7 +15711,7 @@ export const controlValue = (row, schema, id) => (id === "" ? null : Array.isArr
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, teams = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, call, openProfile, teams = null, assignments = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) ? hosts : account?.kind === "customer" ? [] : MACHINES;
@@ -10626,7 +15793,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   // muted line on the left and its control on the right.
   const { SectionTitle, Group, Row, Button, Input, SwitchRow, Pill, TextField, Stack, Actions, ErrorLine, Spinner, Status, Value, Alert, Code,
     Page, PanelHeader, IconButton, SearchField, EmptyState, Notice, Failure, Tabs, AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPanel, AgentProfile, NameInput, NameActions,
-    Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
+    Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge, InfoCard, Chip } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
   // An unsaved edit per agent, kept across Buzz mounting the Identity and
   // Settings tabs apart (each tab mounts the component anew).
   const drafts = new Map();
@@ -10851,11 +16018,18 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const cloudAudienceOptions = (host) => {
     const teamLabel = host.businessName || host.label;
+    const caps = host.capabilities;
+    const allowTeam = !caps || caps.canPublishTeam !== false;
+    const allowSelf = !caps || caps.canBuildSelf !== false;
     return [
-      ...(host.businessId ? [{ id: `business:${host.businessId}`, label: teamLabel }] : []),
-      { id: "owner-only", label: "Only me" },
+      ...(host.businessId && allowTeam ? [{ id: `business:${host.businessId}`, label: teamLabel }] : []),
+      ...(allowSelf ? [{ id: "owner-only", label: "Only me" }] : []),
     ];
   };
+  const BILLING_POOL_OPTIONS = [
+    { id: "business-pool", label: "Company model pool" },
+    { id: "", label: "My own credentials" },
+  ];
 
   const Configuration = ({ config, onChange, disabled, harnessControl, onReadyChange, fixedHost = null }) => {
     const baseDefaults = fixedHost
@@ -10911,10 +16085,20 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         h(ModelRows, { models, harness: value.harness, value: { ...value, pays }, disabled, onPick: (pick) => onChange({ ...value, ...pick }) }),
         h(Row, { title: "Audience", description: cloudMode ? "Shared team agent or personal cloud agent." : value.access === "platform" ? "Customer-facing: only the Black 4 tools." : "Who it answers in the community.", trailing: h(Pill, { label: "Audience", value: audience,
           options: audienceChoices, disabled, onChange: (next) => {
-            const nextSettings = audienceSettings(next);
-            onChange({ ...value, ...nextSettings, ...(cloudMode ? { access: "full" } : {}) });
+            onChange({ ...value, ...audienceSettings(next), ...(cloudMode ? { access: "full" } : {}) });
           } }) }),
-        ask && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
+        cloudMode && (machine.capabilities?.canManagePool || machine.capabilities?.canPublishTeam) && h(Row, {
+          title: "Model billing",
+          description: "Company pool uses your business API key on this cloud host.",
+          trailing: h(Pill, {
+            label: "Model billing",
+            value: value.billingAccount === "business-pool" ? "business-pool" : "",
+            options: BILLING_POOL_OPTIONS,
+            disabled,
+            onChange: (billingAccount) => onChange({ ...value, billingAccount, ...(billingAccount === "business-pool" ? { pays: "key" } : {}) }),
+          }),
+        }),
+        ask && value.billingAccount !== "business-pool" && h(SignInRows, { machineId: machine.id, harness: value.harness, status, disabled, pays })),
       !ask && (SignInPrompt ? h(SignInPrompt, null) : ErrorLine(`Sign in to Black 4 in Settings → Black 4 to reach ${machine.label}.`)),
       // The heartbeat is set with the agent (activate takes it, and what it does): empty is Black 4's standard.
       h("div", null,
@@ -10979,7 +16163,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           const audience = audienceValue(reply.respondTo, reply.audience?.businessId);
           directory.remember(pubkey, { machine: machine.id, harness: reply.harness, respondTo: audience });
           const pays = reply.pays === "key" ? "key" : "subscription";
-          setRun({ loading: false, running: !!reply.running, activated: !!reply.activated, harness: reply.harness, respondTo: audience, pays,
+          setRun({ loading: false, running: !!reply.running, activated: !!reply.activated, harness: reply.harness, respondTo: audience,
+            dmRespondTo: typeof reply.dmRespondTo === "string" ? reply.dmRespondTo : "owner-only",
+            billingAccount: typeof reply.billingAccount === "string" ? reply.billingAccount : "",
+            pays,
             access: reply.access === "platform" ? "platform" : "full",
             createdBy: typeof reply.createdBy === "string" ? reply.createdBy : null, yours: reply.yours !== false,
             owner: typeof reply.owner === "string" ? reply.owner : null, signin: reply.signin && typeof reply.signin === "object" ? reply.signin : null,
@@ -11115,11 +16302,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           // How it pays: a change restarts it on the other sign-in, with that one's default model.
           run.pays && takesKey(status, harness) && h(Row, { title: "Pays with", trailing: h(Pill, { label: "Pays with", shape, value: run.pays, options: PAYS, disabled: busy,
             onChange: (pays) => void pick({ pays, model: "", effort: "" }, "machine") }) }),
-          // It runs on its creator's own sign-in: yours shows here to manage;
-          // someone else's agent names whose it runs on.
-          harness && (run.yours === false
-            ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
-            : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape })),
+          // It runs on its billing account (company pool or creator): yours shows here to manage;
+          // someone else's or company-pool agent names whose credentials it runs on.
+          harness && (run.billingAccount === "business-pool"
+            ? h(Row, { title: "Model billing", trailing: Value("Company model pool") })
+            : run.yours === false
+              ? h(Row, { title: run.pays === "key" ? "API key" : "Sign-in", trailing: Value(run.createdBy ? `${run.createdBy}’s` : "No one’s") })
+              : h(SignInRows, { machineId: machine.id, harness, status, disabled: false, pays: run.pays ?? "subscription", shape })),
           run.signin && h(SigninRow, { machine, pubkey, signin: run.signin, owner: run.owner, shape, onDone: () => setRevision((value) => value + 1) }),
           h(Row, { title: "Status", description: run.error ? Alert(run.error) : undefined, trailing: h(React.Fragment, null,
             run.loading ? Status("Checking…") : Value(run.running ? "Running" : run.activated === false ? "Not set up" : "Stopped"),
@@ -11279,9 +16468,36 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const teamBadge = (agent) => h(StatusBadge, { tone: fleetTeamTone(agent.team), title: agent.team.why }, fleetTeamLabel(agent.team));
 
+  const liveBindingClient = typeof call === "function" ? bindingsClient(call) : null;
+  const liveBindingSource = {
+    current: {
+      client: liveBindingClient,
+      viewer: null,
+      people: [],
+      businesses: [],
+      tools: [],
+      seatTools: [],
+      names: {},
+      policy: "black4",
+      agentOf: (key) => ({ key, name: String(key ?? "").slice(0, 8) }),
+      openProfile,
+    },
+  };
+  // Built once per hardware mount so AgentBuilder, AgentRequestCard and AgentWorksForCard
+  // keep stable React component identity and never remount on refresh or unrelated renders.
+  const liveBindingScreens = agentBuilderScreens(React, () => liveBindingSource.current);
+  const assignmentScreens = personalAssignmentScreens(React);
+
+  const UnboundWorksForCard = ({ onSetWorksFor }) => h(InfoCard, {
+    glyph: "people",
+    eyebrow: "Works for",
+    title: "Not set yet",
+    lead: "Choose whether this agent works for the team, for one person, or for Black 4 staff.",
+  }, h(Actions, null, h(Button, { size: "sm", variant: "prominent", onClick: onSetWorksFor }, "Set who it works for")));
+
   /** Read-only panel for a community agent the customer does not manage:
    * shows its name, avatar, job, status, and "Ask in #channel" with no Edit/Settings. */
-  const CommunityAgent = ({ agent, communityOrigin, onAsk, onClose }) => {
+  const CommunityAgent = ({ agent, communityOrigin, onAsk, onClose, binding, screens, onBindingChanged, onSetWorksFor }) => {
     const name = agent.name || agent.pubkey.slice(0, 8);
     const meta = [
       agent.owner?.name ? `By ${agent.owner.name}` : null,
@@ -11291,13 +16507,15 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       h(AgentProfile, { name, picture: agent.picture, under: h(Stack, { gap: 1 }, teamBadge(agent), meta ? Caption(meta) : null) },
         h(Stack, null,
           agent.about ? Line(agent.about) : null,
-          h(AskChannelActions, { agent, communityOrigin, onAsk }))));
+          h(AskChannelActions, { agent, communityOrigin, onAsk }),
+          binding && screens ? h(screens.AgentWorksForCard, { key: binding.agentKey, binding, onChanged: onBindingChanged }) : null,
+          !binding && onSetWorksFor ? h(UnboundWorksForCard, { onSetWorksFor }) : null)));
   };
 
   /** One open agent: Buzz's profile (picture, name, who made it, Change
    * avatar and Change name), then its Identity and Settings, the same ones
    * its maker sees in Buzz. */
-  const TeamAgent = ({ agent, communityOrigin, onAsk, onClose, onChanged }) => {
+  const TeamAgent = ({ agent, communityOrigin, onAsk, onClose, onChanged, binding, screens, onSetWorksFor }) => {
     const [tab, setTab] = React.useState("identity");
     const [naming, setNaming] = React.useState(null); // { draft, saving, error }
     const [picking, setPicking] = React.useState(null); // { picture, saving, error }
@@ -11358,6 +16576,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           agent.about ? Line(agent.about) : null,
           h(AskChannelActions, { agent, communityOrigin, onAsk }),
           agentSetupSummaryView(React, { summary: setupSummary, onOpenGuide: openGuide }),
+          binding && screens ? h(screens.AgentWorksForCard, { key: binding.agentKey, binding, onChanged }) : null,
+          !binding && onSetWorksFor ? h(UnboundWorksForCard, { onSetWorksFor }) : null,
           h(Tabs, { label: `${name} sections`, value: tab, onChange: setTab,
             items: [{ value: "identity", label: "Identity" }, { value: "settings", label: "Settings" }] }),
           h(GuardedSettings, { key: `${agent.pubkey}:${tab}`, agent: { pubkey: agent.pubkey }, settingsSection: tab === "identity" ? "identity" : "runtime", showSummary: false }))));
@@ -11378,6 +16598,15 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [rosterTick, setRosterTick] = React.useState(0);
     const [askError, setAskError] = React.useState(null);
     const [askNotice, setAskNotice] = React.useState(null);
+    const [liveBindings, setLiveBindings] = React.useState({ supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} });
+    const [dismissedRequests, setDismissedRequests] = React.useState(() => new Set());
+    const [building, setBuilding] = React.useState(null);
+    const [creatingPersonal, setCreatingPersonal] = React.useState(false);
+    const [pendingAssignments, setPendingAssignments] = React.useState([]);
+    const [acceptedAssignments, setAcceptedAssignments] = React.useState([]);
+    const [assignmentBusyId, setAssignmentBusyId] = React.useState("");
+    const [assignmentError, setAssignmentError] = React.useState("");
+    const [waitingError, setWaitingError] = React.useState("");
     // Whose team each agent is on: re-render as the team directory learns more.
     const [, setTeamTick] = React.useState(0);
     React.useEffect(() => teams?.subscribe?.(() => setTeamTick((n) => n + 1)), []);
@@ -11486,6 +16715,112 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const showApproval = needsApproval && ApprovalPrompt && waitingForApproval.length > 0;
     const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
     const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
+    const accountBusinesses = Array.isArray(account?.businesses)
+      ? account.businesses.map((b) => ({ id: b.businessId, name: b.name }))
+      : [];
+    const bindingBusinesses = (businessList?.length ? businessList : accountBusinesses)
+      .map((b) => ({ id: b.id ?? b.businessId, name: b.name }))
+      .filter((b) => b.id);
+    const activeBusinessId = primaryCloud?.businessId ?? bindingBusinesses[0]?.id ?? null;
+    const viewer = bindingViewerOf(account, activeBusinessId);
+    const bindingClient = liveBindingClient;
+
+    React.useEffect(() => {
+      if (!reachable || typeof call !== "function" || !viewer) return undefined;
+      let live = true;
+      void loadLiveBindings(call, { viewer, businessId: activeBusinessId }).then(
+        (result) => { if (live) setLiveBindings(result); },
+        () => { if (live) setLiveBindings((cur) => cur.supported ? cur : { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} }); },
+      );
+      return () => { live = false; };
+    }, [reachable, epoch, revision, activeBusinessId]);
+
+    React.useEffect(() => {
+      if (!reachable || typeof assignments?.list !== "function") return undefined;
+      let live = true;
+      void assignments.list({ status: "pending" }).then(
+        (list) => { if (live && Array.isArray(list)) setPendingAssignments(list); },
+        () => {},
+      );
+      return () => { live = false; };
+    }, [reachable, epoch, revision]);
+
+    const scopedPendingAssignments = scopeAssignmentsToHosts(pendingAssignments, cloudHosts);
+    const { mine: myPendingAssignments, waiting: waitingAssignments } = splitPendingAssignments(scopedPendingAssignments.inCommunity, viewer);
+    const otherCommunityPendingAssignments = splitPendingAssignments(scopedPendingAssignments.otherCommunity, viewer).mine;
+    const assignableHosts = assignableCloudHosts(cloudHosts, viewer);
+    const acceptPendingAssignment = async (assignment) => {
+      if (!assignments?.accept) return;
+      setAssignmentBusyId(assignment.assignmentId);
+      setAssignmentError("");
+      try {
+        const result = await assignments.accept(assignment);
+        setAcceptedAssignments((cur) => [{ assignmentId: assignment.assignmentId, name: assignment.name, pubkey: result.pubkey }, ...cur]);
+        setPendingAssignments((cur) => cur.filter((item) => item.assignmentId !== assignment.assignmentId));
+        refresh();
+      } catch (failure) {
+        setAssignmentError(`Couldn't accept ${assignment.name}: ${failure?.message ?? failure}`);
+      } finally {
+        setAssignmentBusyId("");
+      }
+    };
+    const cancelPendingAssignment = async (assignment, { forSelf = false } = {}) => {
+      if (!assignments?.revoke) return;
+      setAssignmentBusyId(assignment.assignmentId);
+      if (forSelf) setAssignmentError(""); else setWaitingError("");
+      try {
+        await assignments.revoke(assignment.hostId, assignment.assignmentId);
+        setPendingAssignments((cur) => cur.filter((item) => item.assignmentId !== assignment.assignmentId));
+        refresh();
+      } catch (failure) {
+        const msg = `Couldn't ${forSelf ? "decline" : "cancel"} ${assignment.name}: ${failure?.message ?? failure}`;
+        if (forSelf) setAssignmentError(msg); else setWaitingError(msg);
+      } finally {
+        setAssignmentBusyId("");
+      }
+    };
+
+    const bindingByKey = new Map();
+    for (const b of liveBindings.bindings) {
+      if (b?.agentKey) bindingByKey.set(String(b.agentKey).toLowerCase(), b);
+    }
+    const bindingContext = {
+      people: liveBindings.people,
+      businesses: bindingBusinesses,
+      seatTools: liveBindings.seatTools,
+      names: liveBindings.names,
+      viewerEmail: viewer?.email ?? null,
+    };
+    const knownAgentByKey = new Map();
+    for (const a of all) knownAgentByKey.set(String(a.pubkey).toLowerCase(), a);
+    liveBindingSource.current = {
+      client: bindingClient,
+      viewer,
+      people: liveBindings.people,
+      businesses: bindingBusinesses,
+      tools: liveBindings.tools,
+      seatTools: liveBindings.seatTools,
+      names: liveBindings.names,
+      policy: "black4",
+      agentOf: (key) => {
+        const found = knownAgentByKey.get(String(key ?? "").toLowerCase());
+        const b = bindingByKey.get(String(key ?? "").toLowerCase());
+        return { key, name: found?.name || b?.label || String(key ?? "").slice(0, 8), picture: found?.picture };
+      },
+      openProfile,
+    };
+    const bindingScreens = bindingClient && viewer && liveBindings.supported ? liveBindingScreens : null;
+    const pendingRequests = pendingBindingsFor(liveBindings.bindings, viewer?.email)
+      .filter((b) => !dismissedRequests.has(String(b.agentKey).toLowerCase()));
+    const extraBindings = liveBindings.bindings.filter((b) => b?.agentKey && !knownAgentByKey.has(String(b.agentKey).toLowerCase()));
+    const canBindAgent = (agent) => Boolean(liveBindings.supported && bindingScreens && viewer
+      && (viewer.staff || viewer.admin || (viewer.canBuild && agent?.yours)));
+    const startBindingFor = (agent) => setBuilding({
+      key: agent.pubkey,
+      name: agent.name || agent.pubkey.slice(0, 8),
+      picture: agent.picture,
+      madeIn: agent.machine?.label,
+    });
     const label = isCustomer && community.name
       ? `Agents in ${community.name}`
       : customerCloudOnly
@@ -11545,29 +16880,39 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     };
     const renderCard = (agent) => {
       const firstChannel = community.origin && agent.answerChannels?.[0]?.id ? agent.answerChannels[0] : null;
+      const binding = bindingByKey.get(String(agent.pubkey).toLowerCase()) ?? null;
+      const bView = binding ? bindingView(binding, bindingContext) : null;
       const menuItems = [
         ...(!isCustomer && firstChannel ? [{ label: `Ask in #${String(firstChannel.name || firstChannel.id).replace(/^#/, "")}`, onSelect: () => void runAsk(agent, firstChannel).catch(() => {}) }] : []),
         ...(agent.isCloud ? [{ label: "Open settings", onSelect: () => setSelected(agent.pubkey) }] : []),
+        ...(!binding && canBindAgent(agent) ? [{ label: "Set who it works for", onSelect: () => startBindingFor(agent) }] : []),
         { label: "Copy public key", onSelect: () => void globalThis.navigator?.clipboard?.writeText?.(agent.pubkey) },
       ];
+      const worksForSummary = bView
+        ? (bView.status.rowNote ? `${bView.worksFor.sentence} · ${bView.status.rowNote}` : bView.worksFor.sentence)
+        : null;
       return h(AgentCard, {
         key: agent.pubkey,
         name: agent.name || agent.pubkey.slice(0, 8),
         picture: agent.picture,
         selected: agent.pubkey === selected,
-        unavailable: agent.isCloud ? !agent.activated : false,
+        unavailable: bView?.revoked ? true : (agent.isCloud ? !agent.activated : false),
         compact: isCustomer,
-        summary: isCustomer ? agent.about || agent.status : undefined,
-        detail: isCustomer ? agent.machine?.label || undefined
-          : [fleetTeamLabel(agent.team), agent.machine?.label, detailOf(agent)].filter(Boolean).join(" · "),
-        action: isCustomer && firstChannel ? h(Button, { size: "sm", variant: "outline",
+        summary: isCustomer ? (worksForSummary || agent.about || agent.status) : (worksForSummary ?? undefined),
+        detail: isCustomer
+          ? [bView?.status?.label, agent.machine?.label].filter(Boolean).join(" · ") || undefined
+          : [bView ? `${bView.worksFor.chip} · ${bView.status.label}` : fleetTeamLabel(agent.team), agent.machine?.label, detailOf(agent)].filter(Boolean).join(" · "),
+        action: isCustomer && firstChannel && !bView?.revoked ? h(Button, { size: "sm", variant: "outline",
           onClick: agent.answerChannels.length === 1
             ? () => void runAsk(agent, firstChannel).catch(() => {})
             : () => setSelected(agent.pubkey) },
-          agent.answerChannels.length === 1 ? `Ask in #${firstChannel.name.replace(/^#/, "")}` : "Choose a channel") : undefined,
+          agent.answerChannels.length === 1 ? `Ask in #${firstChannel.name.replace(/^#/, "")}` : "Choose a channel")
+          : bView ? h(StatusBadge, { tone: bView.status.tone }, bView.status.label) : undefined,
         art: robot(),
-        badge: isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
-          : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
+        badge: bView
+          ? h(Chip, { label: bView.worksFor.chip, glyph: bView.worksFor.kind === "team" ? "people" : bView.worksFor.kind === "staff" ? "lock" : "user" })
+          : isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
+            : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
         menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
         onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
         onOpen: () => setSelected(agent.pubkey),
@@ -11583,11 +16928,39 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       return [...sections.values()].sort((a, b) => a.rank - b.rank || a.heading.localeCompare(b.heading));
     };
     const cloudDirectoryTitle = primaryCloud ? `${primaryCloud.label} directory` : "Shared cloud directory";
+    const hasPersonalOfferBanner = myPendingAssignments.length > 0 || otherCommunityPendingAssignments.length > 0 || acceptedAssignments.length > 0;
+    const personalOfferSection = hasPersonalOfferBanner
+      ? h(assignmentScreens.PendingAssignmentsSection, {
+          items: myPendingAssignments,
+          otherCommunity: otherCommunityPendingAssignments,
+          accepted: acceptedAssignments,
+          busyId: assignmentBusyId,
+          error: assignmentError,
+          canCreate: Boolean(assignments?.canCreate?.()),
+          onAccept: acceptPendingAssignment,
+          onDecline: assignments?.revoke ? (item) => cancelPendingAssignment(item, { forSelf: true }) : undefined,
+          onOpenAgent: (pubkey) => assignments?.openAgent?.(pubkey),
+        })
+      : null;
     const body = signedOut && SignInPrompt ? h(SignInPrompt, null)
-      : (rows.loading || (isCustomer && community.status === "loading")) && !all.length ? Status("Loading agents…")
+      : (rows.loading || (isCustomer && community.status === "loading")) && !all.length
+        ? h(Stack, null, personalOfferSection, Status("Loading agents…"))
       : isCustomer && community.status === "unavailable" && !all.length && !failures.length
-        ? h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." })
+        ? h(Stack, null, personalOfferSection, h(EmptyState, { title: "Community agents unavailable", description: "Open or reconnect this community to see the agents here." }))
       : h(Stack, null,
+        personalOfferSection,
+        bindingScreens && pendingRequests.length > 0
+          ? h(Stack, { gap: 3 }, ...pendingRequests.map((binding) => h(bindingScreens.AgentRequestCard, {
+              key: binding.agentKey,
+              binding,
+              onAccepted: refresh,
+              onDeclined: () => setDismissedRequests((cur) => {
+                const next = new Set(cur);
+                next.add(String(binding.agentKey).toLowerCase());
+                return next;
+              }),
+            })))
+          : null,
         isCustomer && all.length > 0 ? h(SearchField, { label: "Find an agent", placeholder: "Search by job, name, team or channel", value: query, onChange: setQuery, width: "100%" }) : null,
         isCustomer && community.status === "loading" && all.length
           ? Status("Loading community agents…")
@@ -11615,14 +16988,75 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
               h(SectionTitle, { title: cloudDirectoryTitle }),
               Caption("These agents run on your cloud. Add them to this community to ask them here."),
               h(AgentGrid, { rows: true, label: cloudDirectoryTitle, busy: rows.loading }, ...cloudDirectoryShown.map(renderCard)))
+          : null,
+        h(assignmentScreens.WaitingAssignmentsSection, {
+          items: waitingAssignments,
+          hosts: cloudHosts,
+          busyId: assignmentBusyId,
+          error: waitingError,
+          onCancel: assignments?.revoke ? (item) => cancelPendingAssignment(item, { forSelf: false }) : undefined,
+        }),
+        bindingScreens && extraBindings.length > 0
+          ? h(Stack, { gap: 2 },
+              h(SectionTitle, { title: "Other assistants" }),
+              h(bindingScreens.AgentsWorksForList, {
+                bindings: extraBindings,
+                selectedKey: selected,
+                onSelect: (key) => setSelected((cur) => (cur === key ? null : key)),
+                onRestore: viewer?.staff && bindingClient
+                  ? async (b) => { try { await bindingClient.restore(b.agentKey); refresh(); } catch (err) { setAskError(String(err?.message ?? err)); } }
+                  : undefined,
+              }))
           : null);
-    const side = !open
-      ? null
-      : open.isCloud
-        ? h(TeamAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null), onChanged: refresh })
-        : h(CommunityAgent, { key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null) });
+    const openBinding = selected ? bindingByKey.get(String(selected).toLowerCase()) ?? null : null;
+    const side = open
+      ? (open.isCloud
+          ? h(TeamAgent, {
+              key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null), onChanged: refresh,
+              binding: openBinding, screens: bindingScreens,
+              onSetWorksFor: !openBinding && canBindAgent(open) ? () => startBindingFor(open) : undefined,
+            })
+          : h(CommunityAgent, {
+              key: open.pubkey, agent: open, communityOrigin: community.origin, onAsk: runAsk, onClose: () => setSelected(null),
+              binding: openBinding, screens: bindingScreens, onBindingChanged: refresh,
+              onSetWorksFor: !openBinding && canBindAgent(open) ? () => startBindingFor(open) : undefined,
+            }))
+      : openBinding && bindingScreens
+        ? (() => {
+            const bView = bindingView(openBinding, bindingContext);
+            const name = openBinding.label || openBinding.agentKey.slice(0, 8);
+            return h(AgentPanel, { name, onClose: () => setSelected(null) },
+              h(AgentProfile, { name, under: bView.worksFor.sentence },
+                h(bindingScreens.AgentWorksForCard, { key: openBinding.agentKey, binding: openBinding, onChanged: refresh })));
+          })()
+        : null;
+    if (creatingPersonal && assignableHosts.length > 0 && assignments?.create) {
+      return h(assignmentScreens.CreatePersonalAssistant, {
+        hosts: assignableHosts,
+        initialHostId: primaryCloud?.id ?? null,
+        viewer,
+        loadBusinessContext: (bizId) => loadLiveBindings(call, { viewer, businessId: bizId }),
+        onCreate: (targetHostId, payload) => assignments.create(targetHostId, payload),
+        onClose: (created) => {
+          setCreatingPersonal(false);
+          if (created) {
+            setAskNotice(`${created.name} is ready for ${created.assigneeEmail} to accept in Buzz.`);
+            refresh();
+          }
+        },
+      });
+    }
+    if (building && bindingScreens) {
+      return h(Page, { label, fill: true },
+        h(bindingScreens.AgentBuilder, { agent: building, onClose: () => { setBuilding(null); refresh(); }, onDone: () => refresh() }));
+    }
+    const headerAction = assignableHosts.length > 0 && assignments?.create
+      ? h(Actions, null,
+          h(Button, { size: "sm", variant: "prominent", onClick: () => setCreatingPersonal(true) }, "New personal assistant"),
+          openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : null)
+      : openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined;
     return h(AgentBrowse, { label, art: Mark(16),
-      action: openGuide ? h(Button, { size: "sm", variant: "subtle", onClick: openGuide }, "How Agents Work") : undefined,
+      action: headerAction,
       side }, body);
   };
 
@@ -11641,11 +17075,12 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
   const GuardedSettings = guarded(Settings, "settings", account?.kind === "customer" ? "This cloud agent" : "Black 4 hardware");
 
-  // Register each manageable customer cloud host as its own unmistakable type
-  // under "Installed in the Community" (e.g. "Northwind Cloud"), so teams can
-  // never confuse their shared cloud host with local harnesses.
+  // Register each customer cloud host under "Installed in the Community"
+  // (e.g. "Northwind Cloud"), so teams can create cloud agents or accept
+  // 1:1 assigned assistants. Platform Control enforces caller capabilities
+  // and assignment rules server-side.
   for (const host of cloudHosts) {
-    if (host.canManage === false) continue;
+    const canPublish = !host.capabilities || host.capabilities.canPublishTeam !== false;
     const CloudConfiguration = (props) => h(Configuration, { ...props, fixedHost: host });
     ctx.agents.register({
       id: `cloud-${host.id}`,
@@ -11655,14 +17090,14 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         config: {
           ...hardwareDefaults(),
           machine: host.id,
-          respondTo: host.businessId ? "business" : "owner-only",
-          businessId: host.businessId ?? "",
+          respondTo: host.businessId && canPublish ? "business" : "owner-only",
+          businessId: host.businessId && canPublish ? host.businessId : "",
           access: "full",
         },
       }),
       adopt: (carry, saved) => ({ ...saved, instructions: carry.instructions ?? saved.instructions }),
       summary: (agent) => {
-        try { return summaryOf(agent, directory, activeHosts); } catch (error) { report(error); return host.label; }
+        try { return summaryOf(agent, directory, activeHosts, host); } catch (error) { report(error); return host.label; }
       },
       Create: guarded(Create, "instructions"),
       CreateConfiguration: guarded(CloudConfiguration, "form"),
@@ -11784,7 +17219,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, teams, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -11798,7 +17233,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, tea
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
+        register(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
         onChange?.();
         return;
       }
@@ -11806,7 +17241,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, tea
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, teams, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
         },
       });
       onChange?.();

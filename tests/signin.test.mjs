@@ -31,7 +31,8 @@ test("device sign-in asks AuthKit as the Black 4 client, shows the prefilled lin
   const polls = authkit.calls.filter((call) => call.form.grant_type === "urn:ietf:params:oauth:grant-type:device_code");
   assert.equal(polls.length, 3);
   assert.ok(polls.every((call) => call.form.client_id === CLIENT.clientId && call.form.device_code === "device-code-1" && call.form.resource === "https://api.black4.ai/mcp"));
-  assert.equal(CLIENT.clientId, "client_01M7G889K5GQTA4Q38Q6PPJQSN");
+  assert.equal(CLIENT.clientId, "client_01M9F3B3H79Y3R7X52M48EBWPT", "the first-party client: no consent, no unverified-app warning");
+  assert.deepEqual([...CLIENT.legacyClientIds], ["client_01M7G889K5GQTA4Q38Q6PPJQSN"]);
   assert.deepEqual(slept, [5000, 5000, 5000], "waits the server's interval before each poll");
   assert.match(await session.accessToken(), /^access-/);
   assert.doesNotMatch(JSON.stringify(session.snapshot()), tokenText, "the state never holds a token");
@@ -85,6 +86,36 @@ test("a link off the sign-in origin is never shown", async () => {
     return reply;
   };
   await assert.rejects(session.signIn(), /returned no link to open/);
+});
+
+test("a sign-in kept from the old client still refreshes, on the client it was issued to", async () => {
+  const { authkit, session, store, advance } = setup({ expiresIn: 600 });
+  await session.signIn();
+  await session.accessToken();
+  // AuthKit binds a refresh token to its client: this one belongs to the old client.
+  const handle = authkit.handle;
+  authkit.handle = (input) => {
+    const form = Object.fromEntries(new URLSearchParams(input.body));
+    if (input.url.endsWith("/oauth2/token") && form.grant_type === "refresh_token" && form.client_id !== CLIENT.legacyClientIds[0]) {
+      return { status: 400, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: "invalid_grant", error_description: "Refresh token was issued to another client." }) };
+    }
+    return handle(input);
+  };
+  advance(500_000);
+  assert.match(await session.accessToken(), /^access-/);
+  assert.equal(session.snapshot().status, "signed-in", "nobody is signed out by the switch");
+  assert.equal(await store.load(), "refresh-2");
+});
+
+test("a refresh every client refuses still ends the sign-in", async () => {
+  const { authkit, session, advance } = setup({ expiresIn: 600 });
+  await session.signIn();
+  await session.accessToken();
+  authkit.refresh.clear();
+  advance(500_000);
+  await assert.rejects(session.accessToken(), /sign-in ended/);
+  const clients = new Set(authkit.calls.filter((call) => call.form.grant_type === "refresh_token").map((call) => call.form.client_id));
+  assert.deepEqual([...clients].sort(), [CLIENT.clientId, ...CLIENT.legacyClientIds].sort());
 });
 
 test("an access token near its end is refreshed first, once for concurrent callers, and the rotated refresh token is saved", async () => {

@@ -7,10 +7,9 @@ it opens. Use a test computer or VM for the staging installer so it can own
 the `buzz://` protocol on that machine. Both channels use upstream Buzz.
 
 The managed policy installs and updates **Black 4** (Core) over HTTPS. The first
-install needs no Git or terminal. **Local AI Subscriptions** is recommended in
-**Settings → Plugins** and receives automatic updates once installed. Existing
-managed provider plugins keep receiving updates without being recommended for
-new installs. **Black 4 Staff** is installed from Black 4 Settings by staff and
+install needs no Git or terminal. **Black 4 Local Subscriptions** is recommended in
+**Settings → Plugins** and receives automatic updates once installed. The old
+per-provider plugins are gone; the policy carries only these two. **Black 4 Staff** is installed from Black 4 Settings by staff and
 uses Buzz’s Git-backed stable updates. It has its own machine-origin permission.
 
 Cloud users receive only Core on first install. Once someone removes a plugin,
@@ -50,6 +49,22 @@ The desktop build workflow packages a pinned upstream Buzz release. It emits
 internal candidates. Before customer distribution, arrange a signed desktop
 updater feed so future Buzz app releases retain the embedded policy. This is
 separate from the plugin policy feed.
+
+## Stock Buzz downloads
+
+The stable promotion workflow attaches `black4-core.json` and
+`black4-local-subscriptions.json` to each published GitHub release. Each file is
+packed from the promoted commit with Buzz's own packer. GitHub records its
+SHA-256 in the release asset metadata.
+
+On stock Buzz 1.0.14 and later, a browser link in the form
+`buzz://plugin-install?id=…&url=…&sha256=…` opens the normal install review.
+Use the versioned release asset URL and its exact digest. Existing URL
+installs can use a new pinned link to open the update review. The stock Core
+download also checks for stable releases and offers that review from Buzz.
+For copies installed before the reminder shipped, open the install page once
+to update Core. Managed policy handles automatic updates on builds configured
+to trust its signer.
 
 ## Release a plugin change
 

@@ -11,7 +11,7 @@ a plugin in this repository, one folder each under `plugins/`:
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
 | **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
-| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Waiting on you, Roadmap, and Black 4 machines. |
+| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Subscriptions, Waiting on you, Roadmap, and Black 4 machines. |
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
 There are no other Black 4 plugins. The old per-provider subscription plugins
@@ -33,6 +33,10 @@ Staff can add **Black 4 Staff** from **Settings → Black 4** after signing in.
 The Staff plugin adds **Black 4 hardware** to the New agent dialog and retains the
 existing machine agent type. Customer accounts stay scoped to their business and
 the community open in Buzz. Platform Control enforces business access on every host request.
+
+**Command Center → Subscriptions** shows the billing mode, provider, and agents for the sign-in slots seen on managed hosts. It also shows this device's Local Subscriptions agents and the devices that explicitly share with Black 4 staff. To add a staff device, open the tab on that device, enter a name under **This device**, and choose **Share this device**. Its reports include agent names, providers, and counts from recent completed turns. **Stop sharing** removes its row once Black 4 confirms the removal. A disconnected device's report ages independently.
+
+The provider determines which token counts are available. The screen shows reported activity for the past day, with local counts collected in hourly buckets. Exact account matches across hosts, remaining provider allowances, and reset times require provider account data. The company label beside a managed agent identifies the business it serves.
 
 **What you need:** the Buzz desktop app with the Black 4 community open, and
 your Black 4 account (the one you use at app.black4.ai). You don't need
@@ -496,12 +500,18 @@ shareable card and publish it.
 ## Reviews
 
 Reviews is native in Buzz: the dock page, the side panel, a card under each
-message that links reviews, a **Decisions** section in the Team sidebar and two
+message that links a Review, a **Decisions** section in the Team sidebar and two
 notification switches (a decision waiting; approved work blocked). It never
 opens the Black 4 Reviews website. Its source is `src/reviews/`, stamped into
 `plugins/black4/plugin.js` by `npm run build`, and it starts in its own child
 scope, so a fault there is one line in **Settings → Black 4** and never stops the
 MCP connection or the agent tools.
+
+Every `/r/...` Review link renders an inline decision card by default (1–2
+pending start expanded; 3+ or already-decided start collapsed). Append `card=0`
+to keep a Review link as a clickable chip that opens Reviews. After a decision,
+the plugin can notify the verified review agent in the original thread. When
+the review omits that thread, the agent can read the decision in its review inbox.
 
 - **Work first.** The question, the stake and facts as chips, then the change
   itself (fields as Now and After, text as a word diff, a list, before and

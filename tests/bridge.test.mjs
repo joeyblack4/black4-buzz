@@ -253,7 +253,10 @@ test("Reviews registers its panel, link chip and message card without reading or
   assert.equal(h.panel.matches(url), true);
   assert.equal(h.panel.matches("https://app.black4.ai/reviews"), true);
   assert.equal(typeof h.panel.component({ target: url }).type, "function");
-  assert.equal(h.preview.matches(url), true, "an older Buzz without accessories: one card per link");
+  assert.equal(h.preview.matches(url), true, "older Buzz previews every /r/... review link by default");
+  assert.equal(h.preview.matches(`${url}&card=1`), true, "older Buzz previews an explicitly presented review");
+  assert.equal(h.preview.matches(`${url}&card=0`), false, "older Buzz respects card=0 opt-out");
+  assert.equal(h.preview.matches("https://app.black4.ai/reviews"), false, "queue home links do not draw an inline card");
   assert.equal(h.link.matches(url), true);
   assert.equal(h.mcp.calls.length, before, "registering read nothing");
   let opened;

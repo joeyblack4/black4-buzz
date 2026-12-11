@@ -7,6 +7,7 @@ import test from "node:test";
 import { fakeAuthKit, fakeMcp, fakeReviews, https, freshPlugin, settle } from "./fakes.mjs";
 
 const LINK = "https://app.black4.ai/r/rv_bakery?v=1&item=hero"; // no business: as agents post them
+const PRESENTED_LINK = `${LINK}&card=1`;
 
 async function app(t, options = {}) {
   const { apply, signInStore } = await freshPlugin();
@@ -23,14 +24,54 @@ async function app(t, options = {}) {
   const effects = [];
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   // Effects run as each render happens; their cleanups at the end.
-  const React = { createElement: h, Fragment: "fragment", Component: class { constructor(props) { this.props = props; } }, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useRef: (v) => ({ current: v }), useId: () => "id",
-    useLayoutEffect: () => {}, useEffect: (fn) => { const off = fn(); if (typeof off === "function") effects.push(off); } };
+  const hookStore = new Map();
+  let activeSlot = null;
+  let hookIndex = 0;
+  const React = {
+    createElement: h, Fragment: "fragment", Component: class { constructor(props) { this.props = props; } },
+    useState: (v) => {
+      if (!options.stateful || !activeSlot) return [typeof v === "function" ? v() : v, () => {}];
+      const slot = activeSlot;
+      const idx = hookIndex++;
+      if (!slot.has(idx)) slot.set(idx, typeof v === "function" ? v() : v);
+      return [slot.get(idx), (next) => { slot.set(idx, typeof next === "function" ? next(slot.get(idx)) : next); }];
+    },
+    useRef: (v) => {
+      if (!options.stateful || !activeSlot) return { current: v };
+      const idx = hookIndex++;
+      if (!activeSlot.has(idx)) activeSlot.set(idx, { current: v });
+      return activeSlot.get(idx);
+    },
+    useId: () => "id",
+    useLayoutEffect: () => {},
+    useEffect: (fn, deps) => {
+      if (options.stateful && activeSlot) {
+        const idx = hookIndex++;
+        const prev = activeSlot.get(idx);
+        const same = prev && Array.isArray(deps) && Array.isArray(prev.deps)
+          && deps.length === prev.deps.length && deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (same) return;
+        if (typeof prev?.off === "function") prev.off();
+        const off = fn();
+        activeSlot.set(idx, { deps, off });
+        if (typeof off === "function") effects.push(off);
+        return;
+      }
+      const off = fn();
+      if (typeof off === "function") effects.push(off);
+    },
+  };
   apply({
     react: React,
-    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {} },
+    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {}, ...(options.agents ?? {}) },
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
-    conversation: { registerLink() {}, registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } },
+    conversation: {
+      registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
+      registerLinkPreview: (value) => { registered[value.id] = value; },
+      ...(options.legacyConversation ? {} : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
+    },
     browser: options.browser ?? { available: false },
+    ...(options.navigation ? { reflect: { get: (name) => (name === "navigation" ? options.navigation : undefined) } } : {}),
     ...(options.relay ? { relay: options.relay } : {}),
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
     host: { request: net.request },
@@ -38,17 +79,33 @@ async function app(t, options = {}) {
   // Real timers back first, so stopping the plugin clears its real poll.
   t.after(() => { t.mock.timers.reset(); for (const off of effects.splice(0)) { try { off(); } catch {} } for (const off of cleanups.reverse()) off(); });
   await settle();
-  const expand = (node) => {
+  const expand = (node, path = "root") => {
     if (!node || typeof node !== "object") return node;
-    if (typeof node.type === "function" && node.type.prototype?.render) { const instance = new node.type(node.props); instance.state ??= {}; return expand(instance.render()); }
-    if (typeof node.type === "function") return expand(node.type(node.props));
-    return { ...node, children: (node.children ?? []).map(expand) };
+    if (typeof node.type === "function" && node.type.prototype?.render) { const instance = new node.type(node.props); instance.state ??= {}; return expand(instance.render(), `${path}/C`); }
+    if (typeof node.type === "function") {
+      const key = `${path}/${node.type.name || "fn"}:${node.props?.key ?? ""}`;
+      if (!hookStore.has(key)) hookStore.set(key, new Map());
+      const prevSlot = activeSlot;
+      const prevIdx = hookIndex;
+      activeSlot = hookStore.get(key);
+      hookIndex = 0;
+      let rendered;
+      try { rendered = node.type(node.props); } finally { activeSlot = prevSlot; hookIndex = prevIdx; }
+      return expand(rendered, key);
+    }
+    return { ...node, children: (node.children ?? []).map((child, idx) => expand(child, `${path}/${idx}`)) };
   };
   const find = (node, test) => {
     if (!node || typeof node !== "object") return null;
     if (test(node)) return node;
     for (const child of node.children ?? []) { const found = find(child, test); if (found) return found; }
     return null;
+  };
+  const all = (node, test, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (test(node)) out.push(node);
+    for (const child of node.children ?? []) all(child, test, out);
+    return out;
   };
   const text = (node) => typeof node === "string" ? node : !node || typeof node !== "object" ? "" : (node.children ?? []).map(text).join(" ");
   const label = (node) => text(node).replace(/\s+/g, " ").trim();
@@ -57,7 +114,7 @@ async function app(t, options = {}) {
   const button = (view, words) => find(view, (node) => node.type === "button" && label(node) === words);
   /** The panel once its review is read (the first render asks; the next shows it). */
   const shown = async (target) => { panel(target); await settle(); return panel(target); };
-  return { reviews, mcp, tools, registered, panel, page, shown, button, find, label, text, expand };
+  return { reviews, mcp, tools, registered, panel, page, shown, button, find, all, label, text, expand };
 }
 const decided = (a) => a.reviews.calls.filter((call) => call.name === "decide_review_item");
 
@@ -186,7 +243,67 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
-test("the message card: full-sized Buzz-native decision card per review link, with inline Approve, Undo, Expand, and live state", async (t) => {
+test("Review links render inline decision cards by default, respect card=0 opt-out, and wake the verified originating thread", async (t) => {
+  const OWNER = "a".repeat(64);
+  const AGENT = "b".repeat(64);
+  const root = "d".repeat(64);
+  const channel = "chan-ads";
+  const session = { readRemote: async () => [{ id: root, tags: [["h", channel]] }] };
+  const wakes = [];
+  const a = await app(t, {
+    stateful: true,
+    agents: {
+      snapshot: () => ({ running: [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" }] }),
+      wake: (key, wake) => wakes.push({ key, ...wake }),
+    },
+    relay: { snapshot: () => ({ status: "ready", viewer: OWNER, origin: "https://crumb.communities.example", session }), subscribe: () => () => {} },
+  });
+  Object.assign(a.reviews.review.items[0], { threadId: root, producer: { agentKey: AGENT, verified: { agentKey: true } } });
+  const render = (message) => a.expand(a.registered.accessory.component({ message: typeof message === "string" ? { content: message } : message }));
+  assert.ok(a.registered.link.matches(LINK));
+  assert.ok(render(`Ready for a decision: ${LINK}.`), "plain /r/... review links render inline cards by default");
+  assert.ok(render(`Ready for a decision: [Open Review](${PRESENTED_LINK}).`), "card=1 remains supported");
+  assert.equal(render(`Reference: ${LINK}&card=0.`), null, "card=0 explicitly opts out of rendering an inline card");
+  assert.equal(render("Reference: https://app.black4.ai/r/rv_bakery?card=0."), null, "?card=0 opts out when it is the only query parameter");
+  assert.equal(render("Queue home: https://app.black4.ai/reviews"), null, "queue home links do not draw an inline card");
+  assert.equal(render("https://example.test/r/rv_bakery?card=1"), null);
+  const quiet = a.registered["review-reference"];
+  assert.equal(quiet.matches(LINK), true);
+  assert.equal(quiet.matches(PRESENTED_LINK), true, "the message accessory supplies the only card");
+  assert.equal(quiet.matches(`${LINK}&card=0`), true);
+  assert.equal(quiet.matches("https://app.black4.ai/settings"), false);
+  assert.equal(quiet.status(), "checking", "the host excludes quiet links from the preview fold count");
+  assert.equal(quiet.component(), null);
+
+  const older = await app(t, { legacyConversation: true });
+  const preview = older.registered["review-preview"];
+  assert.equal(preview.matches(LINK), true, "older Buzz previews plain /r/... review links by default");
+  assert.equal(preview.matches(PRESENTED_LINK), true);
+  assert.equal(preview.matches(`${LINK}&card=0`), false, "older Buzz respects card=0 opt-out");
+  assert.equal(preview.matches("https://app.black4.ai/reviews"), false);
+  assert.ok(preview.order < older.registered["review-reference"].order, "the decision card wins over the quiet preview on older Buzz");
+
+  // A quiet link can still notify the agent in the thread identified by the saved review.
+  const quietMessage = { id: "e".repeat(64), channelId: channel, authorId: AGENT, threadRootId: root, content: `Quiet ref: ${LINK}&card=0` };
+  assert.equal(render(quietMessage), null);
+  const panel = () => a.panel(LINK);
+  panel();
+  await settle();
+  await settle();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(panel(), "Approve").props.onClick();
+  t.mock.timers.tick(8100);
+  await settle();
+  await settle();
+  t.mock.timers.tick(1600);
+  await settle();
+  assert.equal(wakes.length, 1, "deciding a review wakes the posting agent even if its chat link used card=0");
+  assert.equal(wakes[0].key, AGENT);
+  assert.equal(wakes[0].channel, channel);
+  assert.equal(wakes[0].root, root);
+});
+
+test("the message card: 1-2 review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {
     reviews: {
@@ -198,7 +315,7 @@ test("the message card: full-sized Buzz-native decision card per review link, wi
   const [hero] = a.reviews.review.items;
   Object.assign(hero, { change: { method: "PUT", endpoint: "/admin/api/2025-01/pages/7.json", connector: "shopify", connection: "crumb-shop", lines: [], more: 0 } });
   const opened = [];
-  const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, plus https://example.test/r/x.` };
+  const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, with ${LINK}&card=0 for reference.` };
   const renderCard = () => a.expand(a.registered.accessory.component({ message, open: (url) => { opened.push(url); return true; } }));
   renderCard();
   await settle();
@@ -217,15 +334,16 @@ test("the message card: full-sized Buzz-native decision card per review link, wi
   assert.ok(a.find(card, (node) => node.type === "img" && /^data:image\//.test(String(node.props?.src ?? ""))), "inline hero capture image");
   assert.equal(a.find(card, (node) => node.type === "browser-view"), null, "never mounts native browser overlay inside scrolling chat");
   assert.doesNotMatch(JSON.stringify(card), /b4rd_|grant-secret/, "no decision token or grant URL on screen");
-  assert.ok(a.button(card, "Expand"), "Expand button opens full side panel");
-  a.button(card, "Expand").props.onClick();
-  assert.deepEqual(opened, [LINK], "Expand opens the review URL");
+  assert.ok(a.button(card, "Collapse"), "expanded card offers inline Collapse");
+  assert.ok(a.button(card, "Full view"), "Full view button opens full review");
+  a.button(card, "Full view").props.onClick();
+  assert.deepEqual(opened, [LINK], "Full view falls back to side panel when navigation is absent");
   assert.ok(a.button(card, "Approve"), "inline Approve button");
   assert.ok(a.button(card, "Ask for changes"), "inline Ask for changes button");
   assert.ok(a.button(card, "Reject"), "inline Reject button");
   assert.equal(a.expand(a.registered.accessory.component({ message: { content: "no links here" }, open: () => true })), null);
 
-  // Inline Approve + Undo + live post-approval status right inside chat.
+  // Inline Approve + Undo + live post-approval status right inside chat (shown once, not duplicated in footer).
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(card, "Approve").props.onClick();
   card = renderCard();
@@ -237,8 +355,110 @@ test("the message card: full-sized Buzz-native decision card per review link, wi
   card = renderCard();
   a.button(card, "Approve").props.onClick();
   t.mock.timers.tick(8100); await settle(); await settle();
+  const afterApprove = a.label(renderCard());
   assert.equal(decided(a).length, 1, "inline Approve sends once with token");
-  assert.match(a.label(renderCard()), /Approved by Sam Rivera · waiting to run/, "live post-approval status inline");
+  assert.equal(afterApprove.match(/Approved by Sam Rivera · waiting to run/g)?.length, 1, "live post-approval status shown once in header, not duplicated in footer");
+});
+
+test("the message card: 3+ links and already-decided reviews start collapsed, expand/collapse inline, and Full view opens the Reviews dock page", async (t) => {
+  const navCalls = [];
+  let navResult = { status: "opened" };
+  const a = await app(t, {
+    stateful: true,
+    navigation: { open: (target) => { navCalls.push(target); return Promise.resolve(navResult); } },
+  });
+  // Add a third pending item to the review so one message can carry 3 distinct review links.
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, { change: { method: "PUT", endpoint: "/admin/api/2025-01/pages/7.json", connector: "shopify", connection: "crumb-shop", lines: [], more: 0 } });
+  const footer = {
+    ...hero,
+    key: "footer",
+    title: "Change footer",
+    card: { ...hero.card, question: "Change the footer?" },
+    change: null,
+    reviewUrl: "https://app.black4.ai/r/rv_bakery?v=1&item=footer",
+  };
+  a.reviews.review.items.push(footer);
+  const openedFallback = [];
+  const threeLinks = {
+    content: `Three reviews: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
+  };
+  const renderThree = () => a.expand(a.registered.accessory.component({ message: threeLinks, open: (url) => { openedFallback.push(url); return true; } }));
+  renderThree();
+  await settle();
+  await settle();
+  let view = renderThree();
+
+  // All 3 cards start collapsed as compact strips: no inline Approve buttons yet.
+  assert.equal(a.button(view, "Approve"), null, "3+ cards start collapsed without inline Approve bar");
+  assert.equal(a.button(view, "Collapse"), null, "no Collapse button while collapsed");
+  assert.ok(a.button(view, "Expand"), "collapsed card shows Expand");
+  assert.ok(a.button(view, "Full view"), "collapsed card shows Full view");
+  assert.match(a.label(view), /Change the hero\?/, "first question visible in collapsed strip");
+  assert.match(a.label(view), /Crumb & Co · copy-bot · Mira/, "quiet context line in collapsed strip");
+  assert.match(a.label(view), /Updates Shopify/, "underlying tool chip in collapsed strip");
+  assert.ok(a.all(view, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml")).length >= 2, "collapsed strip renders the underlying tool logo tile and chip mark");
+  assert.match(a.label(view), /Waiting for you/, "status badge in collapsed strip");
+
+  // Full view navigates to the Reviews dock page directly for this review (without opening the side panel).
+  a.button(view, "Full view").props.onClick();
+  await settle();
+  assert.equal(navCalls.length, 1, "Full view calls navigation.open");
+  assert.deepEqual(navCalls[0], {
+    version: 1,
+    kind: "page",
+    pluginId: "ai.black4",
+    pageId: "reviews",
+    route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero" } },
+  });
+  assert.deepEqual(openedFallback, [], "side panel fallback not called when Reviews dock page opened");
+
+  // If navigation.open declines, Full view falls back to the side panel.
+  navResult = { status: "failed", reason: "unavailable" };
+  a.button(view, "Full view").props.onClick();
+  await settle();
+  assert.deepEqual(openedFallback, [LINK], "falls back to side panel if navigation.open declines");
+  navResult = { status: "opened" };
+
+  // Clicking Expand expands only that card inline into the full DecisionCard.
+  a.button(view, "Expand").props.onClick();
+  view = renderThree();
+  assert.ok(a.find(view, (node) => node.type === "h2" && a.label(node) === "Change the hero?"), "expanded inline into DecisionCard");
+  assert.ok(a.button(view, "Approve"), "inline Approve visible once expanded");
+  assert.ok(a.button(view, "Collapse"), "Collapse button visible once expanded");
+  assert.ok(a.button(view, "Expand"), "sibling cards remain collapsed");
+
+  // Clicking Collapse returns it to the compact strip.
+  a.button(view, "Collapse").props.onClick();
+  view = renderThree();
+  assert.equal(a.button(view, "Approve"), null, "back to collapsed strip after Collapse");
+
+  // Clicking the collapsed row body itself also expands it inline.
+  const rowButton = a.find(view, (node) => node.type === "button" && node.props?.["aria-label"] === "Expand Change the hero?");
+  assert.ok(rowButton, "collapsed row body is clickable to expand");
+  rowButton.props.onClick();
+  view = renderThree();
+  assert.ok(a.button(view, "Approve"), "row click expands inline");
+
+  // A single already-decided review in chat history starts collapsed even when alone in a message.
+  const b = await app(t, { stateful: true });
+  Object.assign(b.reviews.review.items[0], {
+    decidable: false,
+    status: "decided",
+    decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "completed", feedback: null },
+  });
+  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+  renderOneDecided();
+  await settle();
+  await settle();
+  let decidedView = renderOneDecided();
+  assert.equal(b.button(decidedView, "Collapse"), null, "already-decided card starts collapsed");
+  assert.ok(b.button(decidedView, "Expand"), "already-decided card can be expanded inline");
+  assert.match(b.label(decidedView), /Approved by Sam Rivera · done/, "decided status badge shown on collapsed strip");
+  b.button(decidedView, "Expand").props.onClick();
+  decidedView = renderOneDecided();
+  assert.ok(b.button(decidedView, "Collapse"), "already-decided card expands inline on click");
+  assert.equal(b.label(decidedView).match(/Approved by Sam Rivera · done/g)?.length, 1, "decided status shown once in expanded header, not duplicated in footer");
 });
 
 test("the queue the badge polls carries each review's capture into the queue rows, from _meta", async (t) => {
@@ -425,4 +645,48 @@ test("a link opened while the community's business is still being looked up keep
   const scoped = a.reviews.calls.filter((call) => call.name === "review_queue" && call.args?.businessId).map((call) => call.args.businessId);
   assert.ok(scoped.includes("business-other"), "the link's business is read");
   assert.ok(!scoped.includes("business-crumb"), "the late answer does not take it over");
+});
+
+test("focus: a link to one decision opens it across the whole page; Show list brings the queue back; a plain visit keeps the queue", async (t) => {
+  const a = await app(t);
+  await settle();
+  let view = a.page(); await settle(); await settle();
+  view = a.page();
+  const list = (node) => a.find(node, (n) => n.props?.role === "region" && n.props["aria-label"] === "Decisions waiting");
+  assert.ok(list(view), "a plain visit shows the queue beside the decision");
+  assert.ok(a.button(view, "Hide list"), "and offers to hide it");
+  // Full view, a sidebar row or a notification: one decision, the whole width.
+  a.expand({ type: a.registered.page.component, props: { navigation: { entryId: "e2", target: { route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero" } } } } }, children: [] });
+  await settle(); await settle();
+  view = a.page();
+  assert.equal(list(view), null, "the queue is hidden");
+  const show = a.find(view, (n) => n.type === "button" && /^Show list/.test(a.label(n)));
+  assert.ok(show, "Show list is offered");
+  assert.equal(show.props["aria-keyshortcuts"], "L");
+  show.props.onClick();
+  await settle();
+  view = a.page();
+  assert.ok(list(view), "Show list brings the queue back");
+});
+
+test("Black 4 system object reviews show the Black 4 logo and target label in both queue and detail views", async (t) => {
+  const a = await app(t);
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, {
+    workType: "document_feedback",
+    card: { ...hero.card, area: "Agent jobs" },
+    targets: [{ provider: "black4", label: "Black 4", objectLabel: "Jobs", isBlack4System: true }],
+  });
+  const detail = await a.shown();
+  assert.match(a.label(detail), /Updates Black 4 · Jobs/, "detail view explicitly identifies the Black 4 system object");
+  const detailLogos = a.all(detail, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
+  assert.ok(detailLogos.length >= 2, "detail view renders the Black 4 logo in header and context chip");
+
+  a.page();
+  await settle();
+  await settle();
+  const queueView = a.page();
+  assert.match(a.label(queueView), /Updates Black 4 · Jobs/, "queue shows the Black 4 system object label");
+  const queueLogos = a.all(queueView, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
+  assert.ok(queueLogos.length >= 1, "queue renders the Black 4 logo");
 });

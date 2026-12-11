@@ -9,9 +9,10 @@ agent.log.1 past 5 MB), and one buzz-acp process.
 Requests: {"op": ...} with op one of
   provision, activate, profile, instructions.get, instructions.set,
   settings.set (model, effort, pays, compactAt, respondTo and businessId
-               (see "whom an agent answers"), and buzz-acp's own levers:
+               (see "whom an agent answers"), buzz-acp's own levers:
                agents, sessionPolicy, multipleEventHandling, maxTurnsPerSession,
-               maxTurnDuration, contextMessageLimit), remove, start, status, list   (one agent)
+               maxTurnDuration, contextMessageLimit, and alerts (see "alerts")),
+               remove, start, status, list   (one agent)
   identity                                (each agent's key and the owner it attests)
   machine.status                          (what this machine can run, and each
                                            harness's subscription and key sign-in)
@@ -33,6 +34,8 @@ Not requests (run from cron or by agentctl itself):
   agentctl audience <pubkey>  asks Platform Control for an agent's audience again
   agentctl dropped <pubkey>   handles the mentions an agent's gate dropped (see
                               "a mention the gate drops")
+  agentctl alerts <pubkey>    relays an agent's Cloud Monitoring alerts into its
+                              Buzz channel, one pass (see "alerts")
   agentctl self-update [--now | --detach | --manual <label>]
                               installs the machine's release channel when it
                               has moved (see "self-update"); the door starts it
@@ -90,7 +93,8 @@ Black 4 MCP: when setup.sh has installed the connector (mcp/black4), every agent
 gets it as buzz-acp's MCP server. It signs each request with the agent's own key
 and owner attestation, so there is nothing to sign in to and no per-agent setting.
 """
-import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, shutil, signal, socket, subprocess, sys, time
+import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, shutil, signal, socket, statistics, subprocess, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -100,6 +104,8 @@ CALLER_LABEL = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 # The same shape as door.mjs's EMAIL.
 CALLER_EMAIL = re.compile(r"^(?=.{3,254}$)[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9-]+(\.[a-z0-9-]+)+$")
 CALLER = None  # set from --caller by main(); None is the admin
+CALLER_ROLE = None  # optional --caller-role ("admin" or "member") from door.mjs
+BUSINESS_POOL_ACCOUNT = "business-pool"
 LOGIN_ID = re.compile(r"^[0-9a-f]{16}$")
 LOGIN_TTL = int(os.environ.get("AGENTCTL_LOGIN_TTL") or 15 * 60)  # a sign-in left open longer is dropped
 FINISH_WAIT = float(os.environ.get("AGENTCTL_FINISH_WAIT") or 85)  # login.finish waits this long for a device approval
@@ -176,8 +182,29 @@ def use_account(who):
     SECRETS, HOMES, LOGINS, CRED_RUN = base / "secrets", base / "homes", base / "logins", base / "run"
 
 
+def effective_account(settings):
+    """The credential folder an agent bills against: the shared company pool
+    when explicitly configured (`billingAccount: "business-pool"`), otherwise
+    its creator (`createdBy`). Existing agents keep `createdBy` untouched."""
+    billing = settings.get("billingAccount")
+    if isinstance(billing, str) and billing.strip() == BUSINESS_POOL_ACCOUNT:
+        return BUSINESS_POOL_ACCOUNT
+    return settings.get("createdBy")
+
+
 def use_agent_account(settings):
-    use_account(settings.get("createdBy"))
+    use_account(effective_account(settings))
+
+
+def is_host_admin():
+    """Whether the current caller has host-level admin authority.
+    On staff hardware, legacy calls without --caller-role preserve staff access.
+    On dedicated customer cloud VMs, callers without --caller-role=admin fail
+    closed to regular member scope."""
+    if CALLER is None: return True
+    if CALLER_ROLE == "admin": return True
+    if CALLER_ROLE == "member": return False
+    return not customer_vm_runner()
 
 
 set_root(os.environ.get("AGENTCTL_HOME") or Path.home(), os.environ.get("BLACK4_WORKFORCE_ROOT") or None)
@@ -871,13 +898,14 @@ def device_cred(harness):
     return hashlib.sha256(data).hexdigest()[:16] if data.strip() else None
 
 
-def run_codex_check():
+def call_codex_account(read_quota=False):
     """Ask Codex's own app-server (what codex-acp runs) which account its
     auth.json holds, with refreshToken false. Nothing else is asked: a request
     to OpenAI may refresh the sign-in, and Codex's refresh token is used once,
     so a check refreshing beside a running agent could sign that agent out. A
     revoked sign-in therefore shows when an agent uses it. No model is called.
-    Returns (True/False/None, account)."""
+    Only a person opening the quota view requests the additional quota read.
+    Returns the account and an optional rate-limit response without exposing credentials."""
     cli = device_cli("codex")
     if not cli: return None, None
     try:
@@ -886,7 +914,7 @@ def run_codex_check():
     except OSError:
         return None, None
     import select
-    deadline = time.time() + 45
+    deadline = time.time() + (10 if read_quota else 45)
 
     def call(i, method, params):
         proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
@@ -904,10 +932,12 @@ def run_codex_check():
         proc.stdin.write(json.dumps({"method": "initialized"}) + "\n"); proc.stdin.flush()
         read = call(1, "account/read", {"refreshToken": False})
         if not read or "result" not in read: return None, None
-        account = (read["result"] or {}).get("account")
-        if not account: return False, None
-        if account.get("type") != "chatgpt": return False, None  # an API key is not a subscription
-        return True, account.get("email") or None
+        identity = read["result"] or {}
+        account = identity.get("account") or {}
+        if read_quota and account.get("type") == "chatgpt":
+            limits = call(2, "account/rateLimits/read", {})
+            return identity, (limits or {}).get("result")
+        return identity, None
     except (OSError, ValueError):
         return None, None
     finally:
@@ -916,6 +946,14 @@ def run_codex_check():
         for f in (proc.stdin, proc.stdout):
             try: f.close()
             except Exception: pass
+
+
+def run_codex_check():
+    identity, _ = call_codex_account()
+    if identity is None: return None, None
+    account = identity.get("account") or {}
+    if account.get("type") != "chatgpt": return False, None
+    return True, account.get("email") or None
 
 
 def run_grok_check():
@@ -1091,6 +1129,13 @@ AGY = {"login": ["acp", "--login", "--disable-telemetry"], "service": "Google",
        "key_settings": {"modelProvider": "gemini"}}
 AGY_URL_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/[^\s\"'<>]+")
 AGY_WINDOW = 1_048_576  # what agy 1.5.18 reports (usage_update size) for the Gemini models
+# agy 1.5.18 ignores AGY_CLI_AUTO_COMPACT_OVERRIDE under `agy acp`: agents set
+# to compact at 150k ran on to 300-400k (Ads Lord, Ads God Neon, 2026-12-08).
+# Until it honours it, health measures Antigravity against its window, and an
+# agent that has not chosen otherwise starts a fresh session every
+# AGY_TURNS_PER_SESSION turns (buzz-acp's rotation), so no session grows
+# without end.
+AGY_TURNS_PER_SESSION = 10
 
 
 def agy_cli():
@@ -1247,6 +1292,264 @@ class agy_signin_lock:
 def save_agy_account(account):
     private_dir(SECRETS)
     write_private(SECRETS / "antigravity.json", json.dumps({"account": account, "savedAt": int(time.time())}))
+
+
+def quota_timestamp(value):
+    try:
+        stamp = datetime.fromtimestamp(value, timezone.utc) if isinstance(value, (int, float)) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.year < 2000 or stamp.tzinfo is None: return None
+        return stamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (AttributeError, OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def codex_quota():
+    identity, limits = call_codex_account(read_quota=True)
+    if not isinstance(limits, dict): return None
+    account = identity.get("account") or {}
+    workspace = limits.get("accountId") or (identity.get("workspaceRouting") or {}).get("chatgptAccountId")
+    user = identity.get("userId")
+    key = hashlib.sha256(f"codex\n{workspace}\n{user}".encode()).hexdigest() if workspace and user else None
+    groups = limits.get("rateLimitsByLimitId") or {"codex": limits.get("rateLimits")}
+    windows = []
+    for pool, group in groups.items():
+        if not isinstance(group, dict): continue
+        for slot in ("primary", "secondary"):
+            window = group.get(slot)
+            if not isinstance(window, dict): continue
+            used, minutes = window.get("usedPercent"), window.get("windowDurationMins")
+            if not isinstance(used, (int, float)) or not 0 <= used <= 100: continue
+            period = {300: "5 hours", 10080: "Weekly"}.get(minutes) or (f"{minutes} minutes" if minutes else slot.title())
+            label = f"{group.get('limitName') or pool} · {period}" if len(groups) > 1 else period
+            windows.append({"id": f"{pool}/{slot}"[:120], "label": label[:120],
+                            "remainingPercent": 100 - used, "resetsAt": quota_timestamp(window.get("resetsAt"))})
+    return {"accountKey": key, "plan": account.get("planType"), "windows": windows}
+
+
+CLAUDE_QUOTA_PERIODS = {"5h": "5 hours", "7d": "Weekly", "7d_opus": "Weekly · Opus", "7d_sonnet": "Weekly · Sonnet"}
+CLAUDE_QUOTA_HEADER = re.compile(r"^anthropic-ratelimit-unified-([a-z0-9_]{1,40})-utilization$")
+
+
+def claude_quota_windows(headers):
+    """Claude's subscription meters from one response's headers: each
+    anthropic-ratelimit-unified-<claim>-utilization (0..1 used) with its
+    -<claim>-reset (epoch seconds), and the account's organization id, which
+    names the subscription (hashed, never shown). The overage meter is not a
+    quota window."""
+    headers = {str(k).lower(): str(v) for k, v in headers.items()}
+    windows = []
+    for name, value in sorted(headers.items()):
+        m = CLAUDE_QUOTA_HEADER.match(name)
+        if not m or m.group(1) == "overage": continue
+        claim = m.group(1)
+        try: used = float(value)
+        except ValueError: continue
+        if not 0 <= used <= 1: continue
+        try: reset = quota_timestamp(int(headers.get(f"anthropic-ratelimit-unified-{claim}-reset", "")))
+        except ValueError: reset = None
+        windows.append({"id": f"claude/{claim}", "label": CLAUDE_QUOTA_PERIODS.get(claim, claim.replace("_", " ")),
+                        "remainingPercent": round(100 - used * 100, 1), "resetsAt": reset})
+    org = headers.get("anthropic-organization-id", "")
+    key = hashlib.sha256(f"claude\n{org}".encode()).hexdigest() if re.fullmatch(r"[0-9a-f-]{36}", org) else None
+    return key, windows
+
+
+def claude_quota():
+    """Claude Code's own start-up check: one 1-token Haiku request on the
+    stored sign-in, whose response headers carry the subscription's meters.
+    Claude Code's /usage needs a profile scope a setup-token does not have, so
+    this is the one read that works for the tokens agents run on. No agent
+    session or tool is involved; the reply (one token) is discarded."""
+    token = claude_token()
+    if not token: return None
+    import urllib.error, urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs): return None
+
+    body = json.dumps({"model": "claude-haiku-4-5", "max_tokens": 1,
+                       "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+                       "messages": [{"role": "user", "content": "quota"}]}).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, method="POST", headers={
+        "Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
+        "content-type": "application/json", "User-Agent": "black4-agentctl"})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as r:
+            headers = dict(r.headers.items())
+    except urllib.error.HTTPError as e:
+        # A limited account answers 429 with the same meters.
+        if e.code != 429: return None
+        headers = dict(e.headers.items())
+    except (OSError, ValueError):
+        return None
+    key, windows = claude_quota_windows(headers)
+    return {"accountKey": key, "plan": None, "windows": windows}
+
+
+AGY_QUOTA_GROUPS = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude and GPT"}
+AGY_QUOTA_WINDOWS = {"weekly": "Weekly", "5h": "5 hours"}
+
+
+def antigravity_quota_windows(reply):
+    """The meters in `agy usage --json`: per model group, a weekly and a
+    5-hour remaining fraction with their reset times."""
+    groups = (((reply or {}).get("command") or {}).get("data") or {}).get("groups")
+    windows = []
+    for group in groups if isinstance(groups, list) else []:
+        name = group.get("name") if isinstance(group, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(group.get("buckets"), list): continue
+        for bucket in group["buckets"]:
+            if not isinstance(bucket, dict): continue
+            window, left = bucket.get("window"), bucket.get("remaining_fraction")
+            if not isinstance(window, str) or not isinstance(left, (int, float)) or not 0 <= left <= 1: continue
+            label = f"{AGY_QUOTA_GROUPS.get(name, name)} · {AGY_QUOTA_WINDOWS.get(window, window)}"
+            windows.append({"id": f"{name}/{window}"[:120], "label": label[:120],
+                            "remainingPercent": round(left * 100, 1), "resetsAt": quota_timestamp(bucket.get("reset_time"))})
+    return windows
+
+
+def antigravity_quota():
+    """`agy-quota usage --json` (the quota reader setup.sh installs beside the
+    agents' agy, which has no usage command) on a private copy of the stored
+    sign-in in a scratch home, removed after: the reader never writes in the
+    agents' home. No model is called. The sign-in's Google account, hashed,
+    names the subscription."""
+    cli = shutil.which("agy-quota", path=agent_path())
+    data = agy_token()
+    if not cli or not data: return None
+    scratch = Path(tempfile_dir(private_dir(CRED_RUN), "agy-quota-"))
+    try:
+        cred = scratch.joinpath(".gemini", *AGY["cred"])
+        private_dir(cred.parent)
+        write_private(cred, json.dumps(data))
+        env = base_env()
+        env.update(AGY["env"])
+        env.update({"HOME": str(scratch), "BROWSER": "/usr/bin/true"})
+        done = subprocess.run([cli, "usage", "--json"], env=env, cwd=scratch, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=25, text=True)
+        if done.returncode: return None
+        reply = json.loads(done.stdout)
+        if not isinstance(reply, dict) or reply.get("num_turns") not in (0, None): return None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    email = data.get("id_token_email")
+    key = hashlib.sha256(f"antigravity\n{email.strip().lower()}".encode()).hexdigest() if isinstance(email, str) and "@" in email else None
+    return {"accountKey": key, "plan": None, "windows": antigravity_quota_windows(reply)}
+
+
+def tempfile_dir(parent, prefix):
+    import tempfile
+    return tempfile.mkdtemp(prefix=prefix, dir=parent)
+
+
+def grok_quota_windows(billing):
+    """Grok's plan meter from its `_x.ai/billing` answer: the share of the
+    current period's credits used, and when that period ends."""
+    config = (billing or {}).get("config") if isinstance(billing, dict) else None
+    if not isinstance(config, dict): return []
+    used, period = config.get("creditUsagePercent"), config.get("currentPeriod") or {}
+    if not isinstance(used, (int, float)) or isinstance(used, bool) or not 0 <= used <= 100: return []
+    label = {"USAGE_PERIOD_TYPE_WEEKLY": "Weekly", "USAGE_PERIOD_TYPE_MONTHLY": "Monthly",
+             "USAGE_PERIOD_TYPE_DAILY": "Daily"}.get(period.get("type") if isinstance(period, dict) else None, "Plan")
+    end = period.get("end") if isinstance(period, dict) else None
+    return [{"id": "grok/credits", "label": label, "remainingPercent": round(100 - used, 1),
+             "resetsAt": quota_timestamp(end) if isinstance(end, str) else None}]
+
+
+def grok_quota():
+    """Grok's own agent protocol (`grok agent stdio`, what agents run): sign in
+    with the cached token, then its `_x.ai/billing` call, which reads the plan's
+    usage. No session is opened and no model is called. The sign-in's team id,
+    hashed, names the subscription."""
+    cli = device_cli("grok")
+    if not cli: return None
+    try:
+        proc = subprocess.Popen([cli, "agent", "stdio"], cwd=private_dir(RUN / "check"), env=device_env("grok"),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except OSError:
+        return None
+    import select
+    deadline = time.time() + 20
+
+    def call(i, method, params):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
+        while time.time() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.1, deadline - time.time()))
+            if not ready: break
+            line = proc.stdout.readline()
+            if not line: break
+            try: message = json.loads(line)
+            except ValueError: continue
+            if message.get("id") == i: return message
+        return None
+
+    try:
+        init = call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        methods = [m.get("id") for m in ((init or {}).get("result") or {}).get("authMethods") or [] if isinstance(m, dict)]
+        if "cached_token" not in methods: return None
+        signed = call(2, "authenticate", {"methodId": "cached_token"})
+        meta = ((signed or {}).get("result") or {}).get("_meta") or {}
+        billing = ((call(3, "_x.ai/billing", {}) or {}).get("result"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        try: proc.kill()
+        except Exception: pass
+        try: proc.wait(timeout=5)
+        except Exception: pass
+    windows = grok_quota_windows(billing)
+    if not windows: return None
+    team = meta.get("team_id") if isinstance(meta, dict) else None
+    key = hashlib.sha256(f"grok\n{team}".encode()).hexdigest() if isinstance(team, str) and team else None
+    tier = billing.get("subscription_tier") if isinstance(billing, dict) else None
+    return {"accountKey": key, "plan": tier[:80] if isinstance(tier, str) else None, "windows": windows}
+
+
+QUOTA_FRESH = 5 * 60  # a reading this recent answers a fresh read: opening the view twice asks the provider once
+
+
+def read_subscription_quota(req):
+    owner, provider = req.get("owner"), req.get("provider")
+    if not isinstance(owner, str) or not ACCOUNT_NAME.fullmatch(owner) or provider not in ("codex", "claude", "antigravity", "grok"):
+        fail("Unknown subscription sign-in")
+    settings = [read_settings(d) for d in agent_dirs()]
+    if not any(s.get("createdBy") == owner and s.get("harness") == provider and pays_of(s) == "subscription" for s in settings):
+        if any(row.get("createdBy") == owner and row.get("harness") == provider and row.get("pays") == "subscription"
+               for row in platform_rows("list")):
+            return forward(req)
+        fail("This subscription has no agents on this host")
+    use_account(owner)
+    # One explicit staff read per sign-in at a time. The cache is tied to the
+    # configured sign-in version so a new login cannot surface the old quota.
+    def quota_fingerprint():
+        if provider in ("codex", "grok"): return device_cred(provider)
+        if provider == "antigravity": return agy_cred()
+        token = claude_token()
+        return token_hash(token) if token else None
+
+    fingerprint = quota_fingerprint()
+    if not fingerprint: return {"ok": True, "quota": None}
+    cache_path = private_dir(CRED_RUN) / f"{provider}-quota.json"
+    with open(cache_path.with_suffix(".lock"), "a") as lock:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return {"ok": True, "quota": None}
+        cached = read_json(cache_path, {}) or {}
+        matching = cached.get("fingerprint") == fingerprint
+        if req.get("cached") is True:
+            return {"ok": True, "quota": cached.get("quota") if matching else None}
+        if matching and time.time() - cached.get("at", 0) < QUOTA_FRESH:
+            return {"ok": True, "quota": cached.get("quota")}
+        try: result = {"codex": codex_quota, "claude": claude_quota, "antigravity": antigravity_quota, "grok": grok_quota}[provider]()
+        except (AttributeError, TypeError, ValueError): result = None
+        current = quota_fingerprint()
+        if current != fingerprint: return {"ok": True, "quota": None}
+        stamp = time.time()
+        quota = {**result, "provider": provider, "observedAt": quota_timestamp(stamp), "windows": result["windows"][:24]} if result and result["windows"] else None
+        if quota or not matching or not cached.get("quota"):
+            write_private(cache_path, json.dumps({"fingerprint": fingerprint, "at": stamp, "quota": quota}))
+        return {"ok": True, "quota": quota}
 
 
 def forget_agy():
@@ -2026,6 +2329,7 @@ def heartbeat_view(s):
 # nobody: only the owner and siblings get a DM answered. So staff reach a
 # staff agent by @mention in a channel or thread, not by DM, unless they own it.
 RESPOND_TO = ("staff", "business", "owner-only", "anyone")
+DM_RESPOND_TO = ("owner-only", "allowlist", "nobody")
 AUDIENCE_MODES = ("staff", "business")       # the modes that ask Platform Control
 NEW_RESPOND_TO = "staff"
 AUDIENCE_TOOL = "get_buzz_audience"
@@ -2041,6 +2345,49 @@ def respond_to(s):
     there was a choice answers its owner only."""
     mode = s.get("respondTo")
     return mode if mode in RESPOND_TO else "owner-only"
+
+
+def dm_respond_to(s):
+    """Opt-in DM policy for this agent (default: owner-only)."""
+    mode = s.get("dmRespondTo")
+    return mode if mode in DM_RESPOND_TO else "owner-only"
+
+
+def checked_dm_respond_to(value, audience):
+    if value in (None, ""): return "owner-only"
+    mode = str(value).strip().lower()
+    if mode not in DM_RESPOND_TO:
+        fail("dmRespondTo is owner-only, allowlist or nobody")
+    if mode == "allowlist" and audience != "business":
+        fail("dmRespondTo allowlist requires a business audience (respondTo business)")
+    return mode
+
+
+def checked_billing_account(value):
+    if value in (None, ""): return ""
+    account = str(value).strip().lower()
+    if account != BUSINESS_POOL_ACCOUNT:
+        fail("billingAccount may only be empty or 'business-pool'")
+    return account
+
+
+def checked_managers(value):
+    if value is None: return []
+    if not isinstance(value, list):
+        fail("managers must be a list of email addresses")
+    seen, out = set(), []
+    for item in value:
+        if not isinstance(item, str):
+            fail("each manager must be an email address")
+        email = item.strip().lower()
+        if not CALLER_EMAIL.fullmatch(email):
+            fail(f"invalid manager email {email[:80]!r}")
+        if email not in seen:
+            seen.add(email)
+            out.append(email)
+    if len(out) > 25:
+        fail("at most 25 managers may be assigned to an agent")
+    return out
 
 
 def checked_audience(mode, business_id, explicit_anyone=True):
@@ -2228,7 +2575,7 @@ def audience_view(d, s):
     """What list and status say about whom an agent answers: its choice, the
     gate it runs (or would start) with, how many keys, from where and when."""
     mode = respond_to(s)
-    view = {"respondTo": mode, **({"businessId": s.get("businessId")} if mode == "business" else {})}
+    view = {"respondTo": mode, "dmRespondTo": dm_respond_to(s), **({"businessId": s.get("businessId")} if mode == "business" else {})}
     state = audience_state(d) if mode in AUDIENCE_MODES else {}
     launched = read_json(d / "launch.json") if running(d) else None
     gate = (launched or {}).get("gate") if isinstance(launched, dict) and launched.get("gate") else audience_launch(s, state)
@@ -2505,6 +2852,8 @@ def control_env(s):
     for name, (var, _, _) in CONTROLS.items():
         value = s.get(name)
         if value not in (None, ""): env[var] = str(value)
+    if s.get("harness") == "antigravity" and s.get("maxTurnsPerSession") in (None, ""):
+        env["BUZZ_ACP_MAX_TURNS_PER_SESSION"] = str(AGY_TURNS_PER_SESSION)  # see AGY_TURNS_PER_SESSION
     if heartbeat_minutes(s): env["BUZZ_ACP_AGENTS"] = str(max(2, int(env.get("BUZZ_ACP_AGENTS") or 1)))
     return env
 
@@ -2512,6 +2861,288 @@ def control_env(s):
 def controls_schema():
     return {name: {**({"min": allowed[0], "max": allowed[1]} if isinstance(allowed[0], int) else {"values": list(allowed)}), "default": default}
             for name, (_, allowed, default) in CONTROLS.items()}
+
+
+# ---------------------------------------------------------------- alerts
+# A machine's own alarms reach staff where they already look: Google Cloud
+# Monitoring sends each incident to a Pub/Sub topic, and one agent on the VM
+# relays the topic's subscription into one Buzz channel, as itself. No model
+# runs for this; agentctl posts the lines. The setting is per agent
+# (`alerts`: {channel, subscription}, null for none; settings.set checks the
+# shapes), so an agent relays at most one subscription and a machine without
+# the setting makes no call at all.
+#
+# About every minute the supervisor starts `agentctl alerts <pubkey>`
+# detached for each activated agent with the setting (like `audience` and
+# `dropped`: a slow network call never holds the supervisor's pass). One pass
+# takes a token from the VM's metadata server (the service account's; it is
+# never logged or kept), pulls up to 20 messages from the subscription, posts
+# each to the channel, and acknowledges exactly those that were posted. An
+# open incident is a new message (red dot, policy, summary, when it started
+# in Pacific time, the console link); its close is a reply in that message's
+# thread (green check, how long it lasted), or a message of its own when the
+# open one is not known here. A payload that is not Monitoring's JSON is
+# posted as it came, cut short, so nothing is dropped unseen.
+#
+# Pub/Sub delivers at least once, so alerts.json in the agent's folder keeps
+# each incident's message id and the states already posted, 14 days; a
+# repeated (incident, state) is acknowledged without a second post. The state
+# is written after a post succeeds and before the ack, so an ack that fails
+# does not post again, and a post that fails (or times out) stays
+# unacknowledged and comes round again on a later pass: one failure holds up
+# none of the other messages. A pass stops posting after ALERTS_BUDGET
+# seconds (the rest comes next time), and alerts.lock keeps two passes for
+# one agent from running at once.
+
+ALERT_CHANNEL = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+ALERT_SUBSCRIPTION = re.compile(r"^projects/[a-z0-9][a-z0-9.:_-]{4,}/subscriptions/[A-Za-z][A-Za-z0-9._~%+-]{2,254}$")
+ALERTS_EVERY = 60           # seconds between passes for one agent
+ALERTS_KEEP = 14 * 86400    # how long alerts.json remembers an incident
+ALERTS_BATCH = 20           # messages one pull asks for
+ALERTS_TIMEOUT = 20         # seconds one Google call may take
+ALERTS_SEND_TIMEOUT = 15    # seconds one post may take
+ALERTS_BUDGET = 40          # seconds into a pass after which no more is posted
+ALERTS_RAW_MAX = 1500       # characters of an unreadable payload that are posted
+METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+PUBSUB_URL = "https://pubsub.googleapis.com/v1/"
+ALERTS_ZONE = "America/Los_Angeles"
+ALERTS_SPAWNED = {}         # pubkey -> when this supervisor last started `agentctl alerts`
+
+
+def checked_alerts(value):
+    """{channel, subscription} from a request, or None for none."""
+    if value in (None, ""): return None
+    if not isinstance(value, dict): fail("alerts is {channel, subscription}, or null for none")
+    channel, subscription = value.get("channel"), value.get("subscription")
+    if not isinstance(channel, str) or not ALERT_CHANNEL.match(channel.lower()): fail("alerts.channel is a Buzz channel id (a UUID)")
+    if not isinstance(subscription, str) or not ALERT_SUBSCRIPTION.match(subscription):
+        fail("alerts.subscription is projects/<project>/subscriptions/<name>")
+    return {"channel": channel.lower(), "subscription": subscription}
+
+
+def alerts_of(s):
+    """The saved setting, or None."""
+    value = s.get("alerts")
+    return value if isinstance(value, dict) and isinstance(value.get("channel"), str) and isinstance(value.get("subscription"), str) else None
+
+
+def alerts_state(d):
+    state = read_json(d / "alerts.json", {})
+    return state if isinstance(state, dict) else {}
+
+
+def alerts_due(d, now=None):
+    now = now or time.time()
+    return now - (alerts_state(d).get("at") or 0) >= ALERTS_EVERY
+
+
+def spawn_alerts(d):
+    """Starts `agentctl alerts <pubkey>` detached; it outlives the supervisor's pass."""
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "alerts", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def google_json(url, headers=None, body=None, timeout=ALERTS_TIMEOUT):
+    """One call to Google: (HTTP status, the JSON body or None), or (None,
+    None) when nothing answered. POST when a body is given. The token in the
+    headers goes nowhere else: nothing here is logged."""
+    import urllib.error, urllib.request
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
+                                 headers={"Accept": "application/json", **({"Content-Type": "application/json"} if data is not None else {}),
+                                          **(headers or {}), "User-Agent": "black4-agentctl"})
+    try:
+        # Both hosts are Google's own and fixed (the link-local metadata
+        # server, pubsub.googleapis.com); neither redirects. urlopen itself,
+        # so a test can stand in for the network at one place.
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except (OSError, ValueError):
+        return None, None
+    try: return status, json.loads(raw or b"null")
+    except ValueError: return status, None
+
+
+def gce_token():
+    """The VM's service-account access token, from the metadata server; None off GCE."""
+    status, body = google_json(METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}, timeout=10)
+    token = body.get("access_token") if status == 200 and isinstance(body, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def pull_alerts(token, subscription):
+    """The subscription's waiting messages, up to ALERTS_BATCH: a list of
+    {ackId, message}, or None when the pull failed."""
+    status, body = google_json(f"{PUBSUB_URL}{subscription}:pull", headers=BEARER(token), body={"maxMessages": ALERTS_BATCH})
+    if status != 200 or not isinstance(body, dict): return None
+    return [m for m in body.get("receivedMessages") or [] if isinstance(m, dict) and isinstance(m.get("ackId"), str)]
+
+
+def ack_alerts(token, subscription, ack_ids):
+    if not ack_ids: return True
+    status, _ = google_json(f"{PUBSUB_URL}{subscription}:acknowledge", headers=BEARER(token), body={"ackIds": list(ack_ids)})
+    return status == 200
+
+
+def pacific(when):
+    """An epoch or ISO time as a person in Pacific time reads it ("2:03 PM
+    PST, Dec 8"); the text itself when it is neither."""
+    epoch = epoch_of(when)
+    if epoch is None: return str(when) if when is not None else ""
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.fromtimestamp(epoch, ZoneInfo(ALERTS_ZONE))
+    except Exception:  # no zoneinfo data on this machine: UTC, said so
+        dt = datetime.fromtimestamp(epoch, timezone.utc)
+    return f"{dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'} {dt.tzname()}, {dt.strftime('%b')} {dt.day}"
+
+
+def epoch_of(when):
+    """An epoch from Monitoring's started_at/ended_at (seconds, or an ISO string), or None."""
+    if isinstance(when, bool) or when is None: return None
+    if isinstance(when, (int, float)): return float(when) if 0 < when < 1 << 40 else None
+    if isinstance(when, str):
+        try: return datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            try: return float(when) if 0 < float(when) < 1 << 40 else None
+            except ValueError: return None
+    return None
+
+
+def parse_alert(message):
+    """A Pub/Sub message's data as Monitoring's notification (its `incident`
+    with an incident_id), or None when it is anything else."""
+    import base64
+    try: raw = base64.b64decode(message.get("data") or "", validate=True)
+    except (ValueError, TypeError): return None
+    try: payload = json.loads(raw)
+    except ValueError: return None
+    incident = payload.get("incident") if isinstance(payload, dict) else None
+    if not isinstance(incident, dict) or not isinstance(incident.get("incident_id"), str) or not incident["incident_id"]: return None
+    return incident
+
+
+def raw_alert_text(message):
+    """What is posted for a payload that is not Monitoring's: its data decoded
+    when it is text, else as it came, cut to ALERTS_RAW_MAX characters."""
+    import base64
+    data = message.get("data") if isinstance(message, dict) else None
+    text = data if isinstance(data, str) else json.dumps(message)[:ALERTS_RAW_MAX]
+    try: text = base64.b64decode(text, validate=True).decode()
+    except (ValueError, TypeError, UnicodeDecodeError): pass
+    text = text.strip() or "(empty)"
+    return "⚠️ Alert (not Monitoring's shape): " + (text[:ALERTS_RAW_MAX] + ("…" if len(text) > ALERTS_RAW_MAX else ""))
+
+
+def _plain(value, limit=300):
+    text = value if isinstance(value, str) else ("" if value is None else json.dumps(value))
+    text = " ".join(text.split())
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def alert_text(incident, known=None):
+    """The line(s) for an incident's state. `known` is what alerts.json holds
+    for it: a close with no started_at of its own takes the start the open
+    came with."""
+    doc = incident.get("documentation") if isinstance(incident.get("documentation"), dict) else {}
+    condition = incident.get("condition") if isinstance(incident.get("condition"), dict) else {}
+    # A log-match alert has no recovery: Monitoring closes it on a timer (autoClose).
+    # Its policy's documentation subject carries what the log line said.
+    log_match = "conditionMatchedLog" in condition
+    policy = _plain(doc.get("subject")) or _plain(incident.get("policy_name")) or _plain(incident.get("condition_name")) or "Alert"
+    summary = "" if log_match and doc.get("subject") else _plain(incident.get("summary"), 600)
+    url = incident.get("url") if isinstance(incident.get("url"), str) and incident["url"].startswith("https://") else None
+    state = incident.get("state") if isinstance(incident.get("state"), str) else "unknown"
+    started = epoch_of(incident.get("started_at")) or (known or {}).get("startedAt")
+    if state == "closed":
+        ended = epoch_of(incident.get("ended_at")) or time.time()
+        after = f" (after {max(1, round((ended - started) / 60))} min)" if started else ""
+        if log_match: return f"Closed after {max(1, round((ended - started) / 60))} min: {policy}. Log alerts close on a timer, so check it is really fixed." if started else f"Closed: {policy}. Log alerts close on a timer, so check it is really fixed."
+        return f"✅ Recovered: {policy}{after}"
+    dot = "🔴" if state == "open" else "ℹ️"
+    head = f"{dot} {policy}: {summary}" if summary else f"{dot} {policy}"
+    if state not in ("open", "closed"): head += f" ({state})"
+    detail = " · ".join(part for part in (f"Started {pacific(started)}" if started else "", url or "") if part)
+    return head + ("\n" + detail if detail else "")
+
+
+def post_alert(d, channel, text, reply_to=None):
+    """Posts as the agent: the new message's event id, or None when it did not go."""
+    args = ["messages", "send", "--channel", channel, "--content", text] + (["--reply-to", reply_to] if reply_to else [])
+    try: done = buzz(d, *args, timeout=ALERTS_SEND_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired, KeyError): return None
+    if done.returncode != 0: return None
+    try: reply = json.loads(done.stdout or "null")
+    except ValueError: reply = None
+    event = (reply.get("event_id") or reply.get("id")) if isinstance(reply, dict) else None
+    return event if isinstance(event, str) and HEX64.match(event) else ""  # "" is sent, id unknown
+
+
+def relay_alerts(d, now=None):
+    """`agentctl alerts <pubkey>`: one pass over the agent's subscription (see
+    "alerts"). One at a time per agent. Returns what it did, for the log."""
+    now = now or time.time()
+    s = read_settings(d)
+    alerts = alerts_of(s)
+    if not alerts or not s.get("auth"): return {"skipped": "no alerts setting"}
+    lock = open(d / "alerts.lock", "a")
+    try:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: return {"skipped": "a pass is running"}
+        state = alerts_state(d)
+        incidents = {k: v for k, v in (state.get("incidents") or {}).items()
+                     if isinstance(v, dict) and now - (v.get("at") or 0) < ALERTS_KEEP}
+        state = {"at": now, "incidents": incidents}
+        write_private(d / "alerts.json", json.dumps(state))  # the pass is counted from its start
+        token = gce_token()
+        if not token:
+            log_line("alerts", f"{d.name[:8]}: no token from the metadata server")
+            return {"error": "no token"}
+        received = pull_alerts(token, alerts["subscription"])
+        if received is None:
+            log_line("alerts", f"{d.name[:8]}: pull of {alerts['subscription']} failed")
+            return {"error": "pull failed"}
+        acks, posted, held = [], 0, 0
+        for item in received:
+            if time.time() - now > ALERTS_BUDGET: held += 1; continue  # next pass
+            message = item.get("message") if isinstance(item.get("message"), dict) else {}
+            incident = parse_alert(message)
+            if incident:
+                key, kind = incident["incident_id"], incident.get("state") if isinstance(incident.get("state"), str) else "unknown"
+            else:
+                key, kind = "raw:" + str(message.get("messageId") or item["ackId"])[:200], "raw"
+            known = incidents.get(key) or {}
+            if kind in (known.get("posted") or []):
+                acks.append(item["ackId"]); continue  # delivered again: acknowledged, not posted again
+            if incident:
+                text = alert_text(incident, known)
+                reply_to = known.get("event") if kind == "closed" and HEX64.match(str(known.get("event") or "")) else None
+            else:
+                text, reply_to = raw_alert_text(message), None
+            event = post_alert(d, alerts["channel"], text, reply_to)
+            if event is None:
+                held += 1
+                log_line("alerts", f"{d.name[:8]}: post of {key[:40]} {kind} failed; it comes round again")
+                continue
+            entry = {**known, "at": now, "posted": list(known.get("posted") or []) + [kind]}
+            if kind == "open" and event: entry["event"] = event
+            if incident and epoch_of(incident.get("started_at")): entry["startedAt"] = epoch_of(incident.get("started_at"))
+            incidents[key] = entry
+            write_private(d / "alerts.json", json.dumps(state))  # noted before the ack: an ack that fails never posts twice
+            acks.append(item["ackId"]); posted += 1
+        acked = ack_alerts(token, alerts["subscription"], acks)
+        if not acked: log_line("alerts", f"{d.name[:8]}: acknowledge of {len(acks)} failed; they come round again")
+        if received: log_line("alerts", f"{d.name[:8]}: {len(received)} received, {posted} posted, {len(acks)} acknowledged, {held} held")
+        return {"received": len(received), "posted": posted, "acked": len(acks) if acked else 0, "held": held}
+    finally:
+        lock.close()
 
 
 # ---------------------------------------------------------------- when an agent compacts its context
@@ -3195,6 +3826,11 @@ def _start(d):
         env["BUZZ_ACP_PERMISSION_MODE"] = "default"
     else:
         env.update(FULL_ACCESS[harness])
+    # Without an executable Black 4 connector the agent has zero Black 4 MCP access,
+    # so the customer-VM principal check applies whenever BLACK4_MCP is present.
+    if customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK):
+        problem = customer_vm_principal_problem(d, s)
+        if problem: fail(problem)
     # buzz-acp declares one MCP server per session and hands it the agent's key
     # (nsec) and BUZZ_AUTH_TAG. Buzz's own tools are the agent's shell and the
     # buzz CLI, so the slot is free for Black 4. Missing connector: no MCP.
@@ -3204,6 +3840,10 @@ def _start(d):
         # rest) so machine agents do not load the full catalog into every turn
         # or hit harness tool caps. An explicit caller/config value still wins.
         env.setdefault("BLACK4_MCP_TOOLS", os.environ["BLACK4_MCP_TOOLS"] if "BLACK4_MCP_TOOLS" in os.environ else "core")
+        # Never allow the model to spoof _meta["ai.black4/asker"] when the host
+        # does not supply a verified asker event.
+        if not env.get("BUZZ_ASKER_EVENT_FILE") and not env.get("BUZZ_ASKER_EVENT"):
+            env.setdefault("BUZZ_ASKER_STRIP_MODEL_META", "1")
     # Whom it answers (see "whom an agent answers"): a staff or business agent
     # asks for its list now unless it just did, and starts owner-only when
     # it has never had one. `allow` is not used: no key outside the list.
@@ -3213,13 +3853,18 @@ def _start(d):
     gate = audience_launch(s, audience)
     env["BUZZ_ACP_RESPOND_TO"] = gate["respondTo"]
     if gate["keys"]: env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"] = ",".join(gate["keys"])
+    dm_mode = dm_respond_to(s)
+    if dm_mode == "allowlist" and gate["respondTo"] == "allowlist" and gate["keys"]:
+        env["BUZZ_ACP_DM_RESPOND_TO"] = "allowlist"
+    elif dm_mode == "nobody":
+        env["BUZZ_ACP_DM_RESPOND_TO"] = "nobody"
     if (s.get("instructions") or "").strip():
         (d / "instructions.md").write_text(s["instructions"])
         env["BUZZ_ACP_SYSTEM_PROMPT_FILE"] = str(d / "instructions.md")
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
-                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "keys": len(gate["keys"])},
+                                                 "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "dmRespondTo": dm_mode, "keys": len(gate["keys"])},
                                                  **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
     # buzz-acp writes to agent.raw.log; the log filter follows it into
@@ -3254,7 +3899,7 @@ def harness_agents(harness, pays=None):
     for d in agent_dirs():
         s = read_settings(d)
         if ((s.get("harness") or "claude") == harness and (pays is None or pays_of(s) == pays)
-                and s.get("createdBy") == ACCOUNT):
+                and effective_account(s) == ACCOUNT):
             yield d, s
 
 
@@ -3459,6 +4104,216 @@ def turns_in_flight(d):
         # no turn that opens after it.
         open_turns = open_turns + 1 if mark.group(1) == b"opened" else max(0, open_turns - 1)
     return open_turns
+
+
+# ---------------------------------------------------------------- how an agent is doing
+# What the Fleet shows about each agent's health, read from buzz-acp's own log
+# (agent.raw.log and the agent.raw.log.1 it was last cut over to): how full its
+# context is, how often it starts fresh (new sessions, compactions, restarts),
+# how many turns it ran and how long they took, how its turns ended, and what
+# went wrong (errors, rate limits, a lost relay). The log is capped, so every
+# count covers `since` (the older of a day ago and the log's first line), and
+# a harness that never reports a number leaves it None (unknown), never 0.
+
+HEALTH_WINDOW = 24 * 3600
+HEALTH_LINE = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\S*\s+(\w+)\s+(.*)$")
+H_START = re.compile(rb"^(?:buzz_acp:\s*)?buzz-acp starting:")  # tracing writes its target first
+H_CHUNK = re.compile(rb'"sessionUpdate":\s*"(?:agent_message_chunk|agent_thought_chunk|user_message_chunk)"')
+H_USAGE = re.compile(rb'"sessionUpdate":\s*"usage_update"')
+H_SESSION = re.compile(rb'"sessionId":\s*"([^"]+)"')
+H_USED = re.compile(rb'"used":\s*(\d+)')
+H_SIZE = re.compile(rb'"size":\s*(\d+)')
+H_SEND = "acp::wire: \u2192 ".encode()
+H_RECEIVE = "acp::wire: \u2190 ".encode()
+H_NEW_SESSION = re.compile(rb"^pool::session: created ")
+H_RATE = re.compile(rb"(?i)rate.?limit|(?:http|status|code|error)\D{0,6}429\b|\b429\s+too\s+many|too many requests|overloaded"
+                    rb"|usage limit|hit your limit|quota exceeded|resource.?exhausted|exhausted your capacity")
+H_RELAY_LOST = re.compile(rb"relay connection lost|relay event stream ended")
+H_RELAY_DENIED = re.compile(rb"authorization denied")
+RATE_SAME = 5               # seconds: one refusal logs a wire error and an ERROR line; count it once
+COMPACTION_DROP = 30_000    # a session's context falling by this many tokens
+COMPACTION_KEEP = 0.65      # to under this share of its peak is a compaction
+CONTEXT_ACTIVE = 2 * 3600   # a session counts for `context` while it updated this recently
+
+
+def wire_message(rest, arrow):
+    """The JSON-RPC message of a wire line going `arrow` (H_SEND or H_RECEIVE), or None."""
+    if not rest.startswith(arrow): return None
+    try: message = json.loads(rest[len(arrow):])
+    except ValueError: return None
+    return message if isinstance(message, dict) else None
+
+
+def health_of(d, s, now=None):
+    """The `health` block of an agent's list row, or None when it has no log."""
+    now = time.time() if now is None else now
+    parts = []
+    for name in ("agent.raw.log.1", "agent.raw.log"):
+        try:
+            with open(d / name, "rb") as f: parts.append(f.read())
+        except OSError:
+            pass
+    if not parts: return None
+    text = b"\n".join(parts)  # the cut-over copy can end mid-line
+    cutoff, hour_ago = now - HEALTH_WINDOW, now - 3600
+    stamps = {}
+    since = None
+    latest, fall = {}, {}       # session -> its newest (used, window, at); its (low, highest since the low)
+    compactions = sessions = restarts = errors = rate_limited = relay_lost = relay_denied = 0
+    tokens = None
+    hour = {"compactions": 0, "rateLimited": 0, "restarts": 0}  # the last hour's, for a loop happening now
+    prompts, durations, stops, last_turn, wire, last_rate, error_closed = {}, [], {}, None, False, None, None
+
+    def rate(at):
+        nonlocal rate_limited, last_rate
+        if last_rate is not None and at - last_rate < RATE_SAME: return
+        last_rate = at
+        rate_limited += 1
+        if at >= hour_ago: hour["rateLimited"] += 1
+
+    for raw in text.splitlines():
+        if b"\x1b" in raw: raw = ANSI.sub(b"", raw)
+        m = HEALTH_LINE.match(raw)
+        if not m: continue
+        key = m.group(1)
+        at = stamps.get(key)
+        if at is None: at = stamps[key] = log_stamp(key.decode())
+        if at is None: continue
+        if since is None: since = at
+        level, rest = m.group(2), m.group(3)
+        if rest.startswith(WIRE):
+            wire = True
+            if H_CHUNK.search(rest): continue   # most of the log, and nothing here counts it
+        if H_START.match(rest):
+            prompts, latest, fall = {}, {}, {}  # numbered afresh, sessions gone with the process
+            if at >= cutoff: restarts += 1
+            if at >= hour_ago: hour["restarts"] += 1
+            continue
+        if H_USAGE.search(rest):
+            used, size, sid = H_USED.search(rest), H_SIZE.search(rest), H_SESSION.search(rest)
+            if not (used and sid): continue
+            used, sid = int(used.group(1)), sid.group(1).decode()
+            if used <= 0: continue          # a blip on cancel or start says nothing
+            latest[sid] = (used, int(size.group(1)) if size else None, at)
+            # A compaction: a big fall from the highest point since the session's
+            # last low. A fall that just goes on (150k, 40k, 15k) is one, not two.
+            low, top = fall.get(sid, (used, used))
+            if top - used >= COMPACTION_DROP and used < top * COMPACTION_KEEP:
+                if at >= cutoff: compactions += 1
+                if at >= hour_ago: hour["compactions"] += 1
+                low = top = used
+            elif used < low: low = top = used
+            fall[sid] = (low, max(top, used))
+            continue
+        sent = wire_message(rest, H_SEND)
+        if sent is not None:
+            if sent.get("method") == "session/prompt" and sent.get("id") is not None:
+                prompts[sent["id"]] = at if at >= cutoff else None  # opened before the window: not timed
+            continue
+        # A response has no method; notifications and requests name theirs first.
+        got = wire_message(rest, H_RECEIVE) if rest.startswith(H_RECEIVE) and b'"method"' not in rest[:len(H_RECEIVE) + 60] else None
+        if got is not None and "method" not in got and "id" in got:
+            # Only a prompt's answer has a stopReason, so one whose prompt came
+            # before the log began still counts (untimed).
+            result, error = got.get("result"), got.get("error")
+            ended = isinstance(result, dict) and isinstance(result.get("stopReason"), str)
+            if not (ended or error is not None): continue
+            mine = got["id"] in prompts
+            started = prompts.pop(got["id"], None)
+            if at < cutoff: continue
+            if ended:
+                if started is not None: durations.append(at - started)
+                reason = result["stopReason"][:40]
+                stops[reason] = stops.get(reason, 0) + 1
+                total = (result.get("usage") or {}).get("totalTokens") if isinstance(result.get("usage"), dict) else None
+                if isinstance(total, int) and not isinstance(total, bool): tokens = (tokens or 0) + total
+                last_turn = at
+            else:
+                if mine:
+                    stops["error"] = stops.get("error", 0) + 1
+                    error_closed = at   # buzz-acp logs the same failure next
+                errors += 1
+                if H_RATE.search(json.dumps(error).encode()): rate(at)
+            continue
+        if TURN_LOST.search(rest) and b"session_prompt error" in rest and error_closed is not None and at - error_closed < RATE_SAME:
+            error_closed = None   # the prompt its error response already closed, not another one in flight
+        elif TURN_LOST.search(rest) and prompts:
+            # The oldest prompt in flight is the one given up on. One its error
+            # response already closed is not lost twice.
+            prompts.pop(next(iter(prompts)))
+            if at >= cutoff: stops["lost"] = stops.get("lost", 0) + 1
+        if at < cutoff: continue
+        if H_NEW_SESSION.match(rest): sessions += 1
+        if level == b"ERROR":
+            errors += 1
+            if H_RATE.search(rest): rate(at)
+        elif level == b"WARN" and H_RATE.search(rest): rate(at)
+        if level in (b"WARN", b"ERROR"):
+            if H_RELAY_LOST.search(rest): relay_lost += 1
+            if H_RELAY_DENIED.search(rest): relay_denied += 1
+    if since is None: return None
+    since = max(since, cutoff)
+    hours = max((now - since) / 3600, 1 / 60)
+    turns = sum(stops.values()) if wire else None  # no wire lines: turns unknown
+    open_turns = (sum(1 for v in prompts.values() if v is not None) if running(d) else 0) if wire else None
+    compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
+    if compact_at and (s.get("harness") == "antigravity" or not compact_support(s.get("harness") or "claude", s.get("model"))["supported"]):
+        compact_at = None   # a harness with no such setting (or, like agy, one that ignores it) compacts against its window
+    context = None
+    for sid, (used, window, at) in latest.items():   # the fullest session still at work, not the newest tick
+        if at < now - CONTEXT_ACTIVE: continue
+        limit = min(x for x in (compact_at, window) if x) if (compact_at or window) else None
+        percent = round(100 * used / limit, 1) if limit else None
+        if context is None or (percent or 0) > (context["percent"] or 0):
+            context = {"used": used, "window": window, "compactAt": compact_at, "percent": percent, "session": sid[:8], "at": iso_utc(at)}
+    return {"since": iso_utc(since), "context": context, "sessions": sessions, "compactions": compactions, "restarts": restarts,
+            "turns": turns, "turnsPerHour": round(turns / hours, 1) if turns is not None else None, "openTurns": open_turns,
+            "medianTurnSeconds": round(statistics.median(durations), 1) if durations else None,
+            "maxTurnSeconds": round(max(durations), 1) if durations else None,
+            "stops": stops if wire else None, "tokens": tokens, "lastTurnAt": iso_utc(last_turn) if last_turn else None,
+            "errors": errors, "rateLimited": rate_limited, "relayLost": relay_lost, "relayDenied": relay_denied, "lastHour": hour}
+
+
+HEALTH_FRESH = 60  # seconds a health block is reused: the Fleet asks every few seconds
+
+
+def cached_health(d, s, now=None):
+    """health_of, kept in health.json for about a minute, so a Fleet that asks
+    every few seconds reads each agent's log about once a minute. Each agent
+    keeps it a little longer or shorter than the next, so a machine's agents
+    don't all read their logs on the same list. A changed compactAt is a
+    different answer, so it is part of the key."""
+    now = time.time() if now is None else now
+    key = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
+    fresh = HEALTH_FRESH + int(hashlib.sha256(d.name.encode()).hexdigest()[:4], 16) % 30
+    kept = read_json(d / "health.json")
+    if isinstance(kept, dict) and kept.get("compactAt") == key and isinstance(kept.get("at"), (int, float)) \
+            and 0 <= now - kept["at"] < fresh:
+        return kept.get("health")
+    health = health_of(d, s, now)
+    try: write_private(d / "health.json", json.dumps({"at": now, "compactAt": key, "health": health}))
+    except OSError: pass
+    return health
+
+
+def share_seats(rows):
+    """Each row's seat (whose sign-in it runs on, and which harness slot of it)
+    with how many agents on this machine use that same seat, and how many of
+    them are running: agents on one subscription share its limits. Rows from
+    both runners count (the platform runner mirrors its creator's sign-in). An
+    agent with no creator has no sign-in of its own to share: unknown."""
+    seated = [r for r in rows if isinstance(r.get("seat"), dict)]
+    for row in seated:
+        if row["seat"].get("owner") is None:
+            row["seat"] = {**row["seat"], "agents": None, "running": None}
+            continue
+        key = (row["seat"]["owner"], row["seat"].get("slot"))
+        same = [r for r in seated if (r["seat"].get("owner"), r["seat"].get("slot")) == key]
+        row["seat"] = {**row["seat"], "agents": len(same), "running": sum(1 for r in same if r.get("running"))}
+
+
+def iso_utc(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
 
 
 def turn_ended(d, since):
@@ -3884,6 +4739,10 @@ def supervise_pass(now=None):
             spawn_dropped(d)
         # Its sign-in grant, renewed with the owner's kept session, out of band.
         if renew_due(d, s, now): spawn_renew(d, now)
+        # Its Cloud Monitoring alerts, about every minute, out of band (see "alerts").
+        if alerts_of(s) and alerts_due(d, now) and now - ALERTS_SPAWNED.get(d.name, 0) >= ALERTS_EVERY:
+            ALERTS_SPAWNED[d.name] = now
+            spawn_alerts(d)
         if applying(d): continue  # a self-change's waiter restarts it
         as_agent(d, s)
         r = restarts(d)
@@ -4588,11 +5447,11 @@ def logout(harness, pays="subscription"):
 
 # ---------------------------------------------------------------- Buzz profile
 
-def buzz(d, *args):
+def buzz(d, *args, timeout=30):
     s = read_settings(d)
     env = dict(base_env(), BUZZ_PRIVATE_KEY=(d / "key").read_text().strip(),
                BUZZ_RELAY_URL=relay_url(d, s, "https"), BUZZ_AUTH_TAG=json.dumps(s["auth"]))
-    return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run([str(BIN / "buzz"), *args], env=env, capture_output=True, text=True, timeout=timeout)
 
 
 # ---------------------------------------------------------------- definitions
@@ -4752,6 +5611,35 @@ def platform_target():
     return target
 
 
+def _whoami_data(result):
+    data = None
+    for part in (result or {}).get("content") or []:
+        if isinstance(part, dict) and part.get("type") == "text":
+            try: data = json.loads(part.get("text") or "")
+            except ValueError: pass
+            break
+    return (data or {}).get("data", data) if isinstance(data, dict) else {}
+
+
+def _whoami_business_ids(data):
+    """Extract normalized business IDs from whoami's `businesses` field, or None
+    if malformed or non-list (for example staff `"all"`). Live Platform Control
+    returns business objects (`{"businessId": "...", ...}`), while older test
+    fixtures pass bare ID strings; accept both and fail closed on any other shape."""
+    raw = data.get("businesses")
+    if not isinstance(raw, list):
+        return None
+    ids = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        elif isinstance(item, dict) and isinstance(item.get("businessId"), str) and item["businessId"].strip():
+            ids.append(item["businessId"].strip())
+        else:
+            return None
+    return ids
+
+
 def seated_problem(d, s):
     """Why this customer-facing agent may not start, or None. Black 4 acts as
     an agent's owner unless the agent is seated in a business (Platform
@@ -4759,17 +5647,62 @@ def seated_problem(d, s):
     when its own whoami says so: kind customer, businesses exactly its own."""
     status, result = ask_black4(d, s, "whoami")
     if status != "ok": return f"Black 4 could not confirm this agent's seat ({result}), so it does not start."
-    data = None
-    for part in (result or {}).get("content") or []:
-        if isinstance(part, dict) and part.get("type") == "text":
-            try: data = json.loads(part.get("text") or "")
-            except ValueError: pass
-            break
-    data = (data or {}).get("data", data) if isinstance(data, dict) else {}
+    data = _whoami_data(result)
     business = s.get("businessId")
-    if data.get("kind") == "customer" and data.get("businesses") == [business]: return None
+    businesses = _whoami_business_ids(data)
+    if data.get("kind") == "customer" and businesses == [business]: return None
     return (f"This customer-facing agent is not seated in {business}: Black 4 would let it act as its owner ({data.get('kind') or 'unknown'}). "
             "Black 4 staff seat it first (seat_agent with this agent's key and that business).")
+
+
+def customer_vm_allowed_businesses():
+    """The non-empty set of business IDs this customer cloud VM is allowed to
+    serve, read from runner.json (`allowedBusinessIds` and/or `businessId`)."""
+    cfg = runner()
+    allowed = []
+    raw_list = cfg.get("allowedBusinessIds")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, str) and item.strip() and item.strip() not in allowed:
+                allowed.append(item.strip())
+    single = cfg.get("businessId")
+    if isinstance(single, str) and single.strip() and single.strip() not in allowed:
+        allowed.append(single.strip())
+    return allowed
+
+
+def customer_vm_principal_problem(d, s):
+    """Why an agent on a dedicated customer cloud VM may not start, or None.
+    Customer VMs run full-capability agents (`access: "full"`), so they must
+    never start an agent whose Black 4 MCP identity resolves to Black 4 staff
+    or reaches any business outside this host's declared `allowedBusinessIds`
+    in runner.json (including for `owner-only` agents)."""
+    business = s.get("businessId")
+    # A VM provisioned before allowedBusinessIds existed has only {"profile":"customer-vm"}: it falls back to the
+    # agent's own business rather than refusing every agent (the staff check below still applies).
+    allowed = customer_vm_allowed_businesses() or ([business] if business else [])
+    status, result = ask_black4(d, s, "whoami")
+    if status != "ok":
+        return f"Black 4 could not confirm this agent's customer scope ({result}), so it does not start."
+    data = _whoami_data(result)
+    kind = data.get("kind")
+    businesses = _whoami_business_ids(data)
+    if kind != "customer":
+        target = business or (allowed[0] if allowed else "its business")
+        return (f"This agent on a customer cloud VM would act as {kind or 'unknown'} (cross-business access), not a customer. "
+                f"Black 4 staff must bind/seat it in {target} first before starting it.")
+    if not businesses:
+        return "Black 4 returned no customer businesses for this agent, so it does not start on a customer cloud VM."
+    if allowed and not set(businesses).issubset(set(allowed)):
+        return (f"This agent reaches businesses outside this customer VM's allowlist "
+                f"(whoami: {businesses!r}, host allows: {allowed!r}). Bind/seat it strictly inside {allowed!r} first.")
+    if business:
+        if allowed and business not in allowed:
+            return f"This agent targets {business}, which is outside this customer VM's allowlist ({allowed!r})."
+        if businesses != [business]:
+            return (f"This agent on a customer cloud VM is not scoped strictly to {business}: Black 4 reports {businesses!r}. "
+                    f"Bind/seat it in {business} first.")
+    return None
 
 
 def tool_allowed(name):
@@ -4906,7 +5839,7 @@ def model_fields(s, cache=None, d=None):
     harness = s.get("harness") or "claude"
     if harness not in DEFAULTS: return {"model": None, "effort": None}
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
-    chosen = {"modelChosen": bool(s.get("model")), "effortChosen": bool(s.get("effort")), "compactAt": compact_at, "controls": controls_of(s)}
+    chosen = {"modelChosen": bool(s.get("model")), "effortChosen": bool(s.get("effort")), "compactAt": compact_at, "controls": controls_of(s), "alerts": alerts_of(s)}
     slot = slot_of(harness, pays_of(s))
     if cache is None: cache = {}
     if slot not in cache: cache[slot] = offered(slot)
@@ -4929,12 +5862,34 @@ def model_fields(s, cache=None, d=None):
             **({"modelProblem": picked["problem"]} if picked.get("problem") else {})}
 
 
+def can_view_agent(settings):
+    """On staff hardware or for a host admin, every agent is visible.
+    On a customer cloud VM, a non-admin member sees their own agents, agents
+    they manage, and shared business agents — never another member's private
+    owner-only agent."""
+    if not customer_vm_runner() or is_host_admin(): return True
+    if CALLER and settings.get("createdBy") == CALLER: return True
+    managers = settings.get("managers") if isinstance(settings.get("managers"), list) else []
+    if CALLER and CALLER in managers: return True
+    return respond_to(settings) == "business"
+
+
 def may_change(settings, op):
-    """Every caller sees and changes every agent: Black 4's agents are the
-    whole staff's. Only removing one is its creator's (or the admin's, the
-    machine owner's own key, which has no label). A change never moves whose
-    sign-ins the agent runs on: always its creator's."""
+    """On staff hardware: staff can edit every agent; only the creator or admin
+    can remove it. On a customer cloud VM: host admins can manage/remove any
+    agent; non-admin members can only change agents they created or manage, and
+    only remove agents they created."""
     creator = settings.get("createdBy")
+    managers = settings.get("managers") if isinstance(settings.get("managers"), list) else []
+    if customer_vm_runner():
+        if is_host_admin(): return
+        if op == "remove":
+            if CALLER and creator != CALLER:
+                fail(f"This agent belongs to {creator or 'another teammate'}. Only its owner or a company admin can remove it.")
+            return
+        if CALLER and creator != CALLER and CALLER not in managers:
+            fail("Only the agent's owner, a named manager, or a company admin can change this agent.")
+        return
     if op == "remove" and CALLER and creator != CALLER:
         fail(f"This agent belongs to {creator or 'the machine owner'}. Only they or a Black 4 admin can remove it.")
 
@@ -4942,8 +5897,18 @@ def handle(req):
     if not isinstance(req, dict): fail("request must be a JSON object")
     op = req.get("op")
     private_dir(AGENTS)
-    # Sign-ins, the machine's status and its models are the caller's own.
-    use_account(CALLER)
+    # Sign-ins, the machine's status and its models are the caller's own,
+    # unless explicitly targeting the shared company model pool.
+    explicit_account = req.get("account")
+    if isinstance(explicit_account, str) and explicit_account.strip():
+        acct = explicit_account.strip().lower()
+        if acct != BUSINESS_POOL_ACCOUNT:
+            fail("account may only be 'business-pool'")
+        if op in ("login.start", "login.finish", "login.cancel", "logout") and not is_host_admin():
+            fail("Only a company admin or Black 4 staff can manage the company model pool.")
+        use_account(BUSINESS_POOL_ACCOUNT)
+    else:
+        use_account(CALLER)
     # A creator's sign-in comes along only from the main runner to the
     # customer-facing one (see "the customer-facing profile"); from anyone
     # else it is dropped unread.
@@ -4987,6 +5952,9 @@ def handle(req):
                 return {"ok": True, "pubkey": d.name}
         community = community_url(req.get("community"))
         config = req.get("config") or {}
+        billing_account = checked_billing_account(config.get("billingAccount"))
+        if billing_account == BUSINESS_POOL_ACCOUNT:
+            use_account(BUSINESS_POOL_ACCOUNT)
         harness = config.get("harness") or "claude"
         if harness not in HARNESS: fail(f"unknown harness {str(harness)[:40]!r}")
         # How it pays is settled now and kept: a default that moved with the
@@ -5000,6 +5968,9 @@ def handle(req):
         # Whom it answers: staff unless it says otherwise ("anyone" here is an
         # older plugin's default, so it is staff too).
         audience, business = checked_audience(config.get("respondTo"), config.get("businessId"), explicit_anyone=False)
+        dm_mode = checked_dm_respond_to(config.get("dmRespondTo"), audience)
+        managers = checked_managers(config.get("managers"))
+        assigned_by = config.get("assignedBy").strip().lower() if isinstance(config.get("assignedBy"), str) and CALLER_EMAIL.fullmatch(config.get("assignedBy").strip().lower()) else None
         access = config.get("access") or "full"
         if access not in ACCESS_PROFILES: fail("access is full or platform")
         if customer_vm_runner():
@@ -5031,7 +6002,10 @@ def handle(req):
             "harness": harness, "pays": pays, "model": model, "effort": effort, "compactAt": compact_at,
             "instructions": config.get("instructions") or "",
             **({"definition": definition} if definition else {}),
-            "respondTo": audience, **({"businessId": business} if business else {}), "access": access,
+            "respondTo": audience, "dmRespondTo": dm_mode, **({"businessId": business} if business else {}), "access": access,
+            **({"billingAccount": billing_account} if billing_account else {}),
+            **({"managers": managers} if managers else {}),
+            **({"assignedBy": assigned_by} if assigned_by else {}),
             "createdAt": int(time.time()), "createdBy": CALLER,
         })
         return {"ok": True, "pubkey": pubkey}
@@ -5043,18 +6017,27 @@ def handle(req):
             {"pubkey": d.name, "name": read_settings(d).get("name"),
              "owner": owner_of(read_settings(d))} for d in agent_dirs()] + platform_rows("identity")}
 
+    if op == "quota.read":
+        return read_subscription_quota(req)
+
     if op == "list":
         rows, cache = [], {}
         for d in agent_dirs():
             s = read_settings(d)
+            if not can_view_agent(s): continue
             as_agent(d, s)
             rows.append({"pubkey": d.name, "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s),
-                         "respondTo": respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
-                         "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "heartbeat": heartbeat_minutes(s),
+                         "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
+                         "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "billingAccount": s.get("billingAccount") or "",
+                         "managers": s.get("managers") or [], **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),
+                         "heartbeat": heartbeat_minutes(s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                          "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
-                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d)})
-        return {"ok": True, "agents": rows + platform_rows("list"), "release": release_view()}
+                         "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d),
+                         "health": cached_health(d, s), "seat": {"owner": effective_account(s), "slot": slot_of(s.get("harness") or "claude", pays_of(s))}})
+        rows += platform_rows("list")
+        share_seats(rows)
+        return {"ok": True, "agents": rows, "release": release_view()}
 
     d = folder(req.get("pubkey"))
     if op in CHANGES and d.exists(): may_change(read_settings(d), op)
@@ -5071,8 +6054,9 @@ def handle(req):
         return {"ok": True}
     if not d.exists(): fail("no such agent on this machine")
     s = read_settings(d)
+    if not can_view_agent(s): fail("no such agent on this machine")
     # Everything about one agent (its models, how it pays, its start) is on
-    # its creator's sign-ins, whoever asks.
+    # its billing account (company pool or creator), whoever asks.
     as_agent(d, s)
 
     if op == "activate":
@@ -5085,6 +6069,17 @@ def handle(req):
         for key in ("harness", "model", "effort", "instructions", "heartbeat", "pays", "compactAt"):
             if (req.get("config") or {}).get(key) is not None: s[key] = req["config"][key]
         config = req.get("config") or {}
+        if "billingAccount" in config and config["billingAccount"] is not None:
+            billing_account = checked_billing_account(config["billingAccount"])
+            if billing_account: s["billingAccount"] = billing_account
+            else: s.pop("billingAccount", None)
+            as_agent(d, s)
+        if "managers" in config and config["managers"] is not None:
+            managers = checked_managers(config["managers"])
+            if managers: s["managers"] = managers
+            else: s.pop("managers", None)
+        if isinstance(config.get("assignedBy"), str) and CALLER_EMAIL.fullmatch(config["assignedBy"].strip().lower()):
+            s["assignedBy"] = config["assignedBy"].strip().lower()
         if config.get("respondTo") is not None:
             # As at provision: "anyone" from the Create form is an older plugin's default.
             s["respondTo"], business = checked_audience(config["respondTo"], config.get("businessId", s.get("businessId")), explicit_anyone=False)
@@ -5095,6 +6090,10 @@ def handle(req):
                 fail(BUSINESS_NEEDS_PLATFORM if s["respondTo"] == "business" else "A customer-facing agent answers one business.")
             if business: s["businessId"] = business
             else: s.pop("businessId", None)
+        if config.get("dmRespondTo") is not None:
+            s["dmRespondTo"] = checked_dm_respond_to(config["dmRespondTo"], respond_to(s))
+        elif respond_to(s) != "business" and dm_respond_to(s) == "allowlist":
+            s["dmRespondTo"] = "owner-only"
         # What each heartbeat does, chosen with the agent ("" keeps Black 4's standard).
         prompt = (req.get("config") or {}).get("heartbeatPrompt")
         if prompt is not None:
@@ -5205,7 +6204,7 @@ def handle(req):
         # as it was; a new way of paying drops a model and effort not sent with
         # it, since the other sign-in offers its own. An activated agent
         # restarts on them.
-        audience_change = any(k in req for k in ("respondTo", "businessId", "allow"))
+        audience_change = any(k in req for k in ("respondTo", "businessId", "dmRespondTo", "allow"))
         if audience_change and CALLER is None and inside_any_agent():
             # Whom an agent answers is a person's choice, never the agent's own
             # (nor another agent's): an agent's shell runs agentctl as the admin.
@@ -5213,21 +6212,35 @@ def handle(req):
         if "allow" in req and (not isinstance(req["allow"], list) or any(not HEX64.match(str(k)) for k in req["allow"])):
             fail("allow is a list of public keys (64 hex characters each)")
         current = read_settings(d)
+        next_audience = respond_to(current)
         if "respondTo" in req or "businessId" in req:
             audience, business = checked_audience(req.get("respondTo", respond_to(current)), req.get("businessId", current.get("businessId")))
+            next_audience = audience
             if customer_vm_runner():
                 if audience not in ("business", "owner-only"):
                     fail("A customer cloud VM agent answers its business or only its owner (respondTo business or owner-only).")
             else:
                 if access_of(current) == "platform" and audience != "business": fail("A customer-facing agent answers one business.")
                 if access_of(current) != "platform" and audience == "business": fail(BUSINESS_NEEDS_PLATFORM)
+        next_dm = checked_dm_respond_to(req["dmRespondTo"], next_audience) if "dmRespondTo" in req else (
+            "owner-only" if next_audience != "business" and dm_respond_to(current) == "allowlist" else dm_respond_to(current)
+        )
+        next_billing = checked_billing_account(req["billingAccount"]) if "billingAccount" in req else (current.get("billingAccount") or "")
+        next_managers = checked_managers(req["managers"]) if "managers" in req else None
         if access_of(current) == "platform" and req.get("pays") not in (None, "", "subscription"):
             fail("A customer-facing agent pays with its creator's Claude subscription.")
         with agent_lock(d):
             s = read_settings(d)
+            if "billingAccount" in req:
+                if next_billing: s["billingAccount"] = next_billing
+                else: s.pop("billingAccount", None)
+                as_agent(d, s)
+            if next_managers is not None:
+                if next_managers: s["managers"] = next_managers
+                else: s.pop("managers", None)
             harness = s.get("harness") or "claude"
             pays = checked_pays(harness, req["pays"]) if "pays" in req else pays_of(s)
-            changed = pays != pays_of(s)
+            changed = pays != pays_of(s) or ("billingAccount" in req and next_billing != (current.get("billingAccount") or ""))
             model = req["model"] if "model" in req else ("" if changed else s.get("model"))
             effort = req["effort"] if "effort" in req else ("" if changed else s.get("effort"))
             s["model"], s["effort"] = checked_choice(harness, model, effort, pays)
@@ -5235,15 +6248,26 @@ def handle(req):
             if "compactAt" in req: s["compactAt"] = checked_compact(harness, req["compactAt"], s["model"] or choice(harness, s).get("model"))
             for name in CONTROLS:
                 if name in req: s[name] = checked_control(name, req[name])
+            if "alerts" in req:
+                alerts = checked_alerts(req["alerts"])
+                if alerts: s["alerts"] = alerts
+                else: s.pop("alerts", None)
             if "respondTo" in req or "businessId" in req:
                 if (audience, business) != (respond_to(s), s.get("businessId")): (d / "audience.json").unlink(missing_ok=True)
                 s["respondTo"] = audience
                 if business: s["businessId"] = business
                 else: s.pop("businessId", None)
+            if "dmRespondTo" in req or next_dm != dm_respond_to(s):
+                s["dmRespondTo"] = next_dm
             if "allow" in req: s["allow"] = list(dict.fromkeys(str(k) for k in req["allow"]))
             write_settings(d, s)
-            applied = apply_change(d, me, locked=True) if s.get("auth") else {}
-        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
+            # The alerts relay is agentctl's own work, not buzz-acp's: changing
+            # it alone restarts nothing.
+            alerts_only = set(req) <= {"op", "pubkey", "alerts"}
+            applied = apply_change(d, me, locked=True) if s.get("auth") and not alerts_only else {}
+        return {"ok": True, "pays": pays, "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
+                "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
+                "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
 
     if op == "signin.grant":
         # The owner's sign-in session, from the plugin: exchanged for the
@@ -5278,7 +6302,10 @@ def handle(req):
     if op == "status":
         r = restarts(d)
         return {"ok": True, "running": bool(running(d)), "activated": bool(s.get("auth")),
-                "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "audience": audience_view(d, s), "allow": s.get("allow") or [],
+                "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
+                "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
+                **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),
+                "audience": audience_view(d, s), "allow": s.get("allow") or [],
                 "keepsStopping": keeps_stopping(d), "restarts": r.get("count", 0), "access": access_of(s), **model_fields(s, d=d),
                 "createdBy": s.get("createdBy"), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                 "owner": owner_of(s), "signin": signin_view(d, s), "community": s.get("community"), "definition": definition_view(d, s),
@@ -5561,15 +6588,20 @@ def spawn_self_update():
 
 
 def main(argv=None):
-    global CALLER
+    global CALLER, CALLER_ROLE
+    CALLER_ROLE = None
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--caller"]:
         # Only an authorized_keys forced command or the door passes this, and
         # then nothing else: a teammate's key never reaches supervise or a helper.
-        if len(argv) != 2 or not (CALLER_LABEL.fullmatch(argv[1]) or CALLER_EMAIL.fullmatch(argv[1])):
+        if len(argv) == 2 and (CALLER_LABEL.fullmatch(argv[1]) or CALLER_EMAIL.fullmatch(argv[1])):
+            CALLER, argv = argv[1], []
+        elif (len(argv) == 4 and argv[2] == "--caller-role" and argv[3] in ("admin", "member")
+              and (CALLER_LABEL.fullmatch(argv[1]) or CALLER_EMAIL.fullmatch(argv[1]))):
+            CALLER, CALLER_ROLE, argv = argv[1], argv[3], []
+        else:
             print(json.dumps({"ok": False, "error": "this key's caller label is not valid; ask an admin to add it again"}))
             return
-        CALLER, argv = argv[1], []
     use_account(os.environ.get("AGENTCTL_ACCOUNT") or None)
     if argv[:1] == ["adopt-signins"] and len(argv) == 2: return adopt_signins(argv[1])
     if argv[:1] == ["tool-gate"] and len(argv) == 1: sys.exit(tool_gate())
@@ -5586,6 +6618,8 @@ def main(argv=None):
         return None
     if argv[:1] == ["dropped"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return handle_dropped(AGENTS / argv[1])
+    if argv[:1] == ["alerts"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        return relay_alerts(AGENTS / argv[1]) and None
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())
     if argv == ["self-update"]: return print(json.dumps(self_update()))
     if argv == ["self-update", "--now"]: return print(json.dumps(self_update(force=True)))

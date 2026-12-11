@@ -9,15 +9,38 @@
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
+/** Start inline chat review cards collapsed when a message carries this many or more review links. */
+const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
   && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
-/** Review links in a message's text, in order, once each. */
+const REVIEW_URL_PATTERN = /https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g;
+/** Every `/r/...` review link in a message's text, in order, once each (including `card=0` references). */
 function reviewLinksIn(text) {
   const out = [];
-  for (const match of String(text ?? "").matchAll(/https:\/\/app\.black4\.ai\/r\/[A-Za-z0-9_-]+(?:\?[^\s<>()\[\]"'`]*)?/g)) {
+  for (const match of String(text ?? "").matchAll(REVIEW_URL_PATTERN)) {
     const url = reviewUrl(match[0].replace(/[.,;:!?]+$/, ""));
-    if (url && !out.includes(url) && out.length < 12) out.push(url);
+    if (url && !out.includes(url)) out.push(url);
+  }
+  return out;
+}
+
+/** Every `/r/...` review link renders an inline card unless it explicitly opts out with `card=0`. */
+function reviewCardLink(target) {
+  const safe = reviewUrl(target);
+  if (!safe) return null;
+  const url = new URL(safe);
+  return url.pathname.startsWith("/r/") && url.searchParams.get("card") !== "0" ? safe : null;
+}
+
+/** Review links that render inline cards, in message order, once each (all `/r/...` links except `card=0`, up to 12). */
+function reviewCardLinksIn(text) {
+  const out = [];
+  for (const url of reviewLinksIn(text)) {
+    if (reviewCardLink(url)) {
+      out.push(url);
+      if (out.length >= 12) break;
+    }
   }
   return out;
 }
@@ -83,7 +106,9 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
   // `goals`: the goal chosen per business ("" for all of them), for the session.
-  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL };
+  // `focus`: with a decision open, the list hides so the work takes the whole width.
+  // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
+  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL, focus: false };
   const viewListeners = new Set();
   const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
   /** What a person works through with this business filter (null: every
@@ -161,14 +186,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
       if (!params || typeof params !== "object") return;
-      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry });
+      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry,
+        ...(params.asset ? { focus: true } : {}) });
     }, [pageNavigation?.entryId]);
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
-    const [feedbackOpen, setFeedbackOpen] = React.useState(false);
     const setEntry = (entry) => setView({ entry });
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
@@ -179,7 +204,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
     const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
-    surface = { next: step.next, previous: step.previous };
+    surface = { kind: "page", next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
     // A new goal: its first decision opens, and picks from the old one drop.
@@ -253,7 +278,6 @@ function reviewsPart(ctx, bridge, services = {}) {
     const detail = current.entry
       ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
-    const feedbackAvailable = Boolean(bridge.feedback?.available?.() && link.status === "connected");
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const headerBadge = link.status === "connected" && queue
       ? (waitingCount > 0
@@ -263,14 +287,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listFooter = link.status === "connected" && order.length
       ? ui.Caption("J / K step · A approve · C changes")
       : null;
+    const focused = !!current.entry && current.focus === true;
     return h(ui.Page, { label: "Reviews", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
-      ...(feedbackAvailable ? [h(ui.Button, { key: "feedback", size: "sm", variant: "subtle", shape: "capsule", onClick: () => setFeedbackOpen(true) }, "Send to Black 4")] : []),
+      current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
+        onClick: () => setView({ focus: !focused }) }, focused ? `Show list (${waitingCount})` : "Hide list") : null,
       ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail }),
-      feedbackOpen && bridge.feedback?.Dialog ? h(bridge.feedback.Dialog, { key: "feedback-dialog", close: () => setFeedbackOpen(false) }) : null);
+      h(ui.Split, { key: "split", label: "Decisions waiting", list, listHeader, listFooter, detail, showing: focused, collapsed: focused }));
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
@@ -345,23 +370,78 @@ function reviewsPart(ctx, bridge, services = {}) {
     matches: (url) => Boolean(reviewUrl(url)),
     component: function ReviewLink() { return h(ui.LinkChip, { label: "Black 4 review" }); },
   });
+  // Review links already have a chip. Claim their preview slot ahead of the
+  // generic web renderer. Buzz excludes checking previews from its fold count.
+  ctx.conversation.registerLinkPreview?.({
+    id: "review-reference", title: "Black 4 review", order: 0,
+    matches: (url) => Boolean(reviewUrl(url)),
+    status: () => "checking",
+    subscribe: () => () => {},
+    settings: "connection",
+    component: () => null,
+  });
+  /** Opens the full Reviews dock page focused on this review, falling back to
+   * Buzz's side panel when navigation isn't available or declines the open. */
+  const openFullView = (url, fallback, review = null, item = null) => {
+    const locator = reviewLocator(url);
+    const param = (value) => (typeof value === "string" && value.length > 0 && value.length <= 200 ? value : undefined);
+    const business = param(review?.businessId ?? locator?.businessId);
+    const asset = param(review?.assetId ?? locator?.assetId);
+    const itemKey = param(item?.key ?? locator?.itemKey);
+    const nav = optional("navigation");
+    if (typeof nav?.open === "function" && asset) {
+      const params = {
+        ...(business ? { business } : {}),
+        asset,
+        ...(itemKey ? { item: itemKey } : {}),
+      };
+      setView({ filter: business ?? null, entry: { businessId: business, assetId: asset, itemKey }, focus: true });
+      try {
+        Promise.resolve(nav.open(pageTarget(params))).then(
+          (result) => {
+            if (result && typeof result === "object" && result.status && result.status !== "opened") fallback?.();
+          },
+          () => { fallback?.(); },
+        );
+      } catch {
+        fallback?.();
+      }
+      return;
+    }
+    fallback?.();
+  };
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
-    return h(InlineReviewCard, { url, open });
+    return h(InlineReviewCard, {
+      url,
+      defaultCollapsed: false,
+      open: () => open?.(url),
+      openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+    });
   }
-  /** Full-sized, Buzz-native decision cards for every review link in a message. */
+  /** Buzz-native decision cards for `/r/...` review links (unless opted out with
+   * `card=0`): 1–2 pending cards start expanded, 3+ (and already-decided cards)
+   * start collapsed with inline Expand/Collapse and Full view → Reviews dock page. */
   function ReviewMessageCard({ message, open }) {
     const link = useConnection();
-    const urls = reviewLinksIn(message?.content);
-    // Where each review was posted, so deciding it wakes the agent that posted it.
+    const allUrls = reviewLinksIn(message?.content);
+    const urls = reviewCardLinksIn(message?.content);
+    // Where each review was posted (including `card=0` references), so deciding it wakes the agent that posted it.
     React.useEffect(() => {
-      for (const url of urls) waker.note(reviewLocator(url)?.assetId, message);
+      for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     if (!urls.length) return null;
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, { key: url, url, open: () => open?.(url) })));
+    const defaultCollapsed = urls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
+    return h(ui.Stack, { gap: 2 }, ...urls.map((url) => h(InlineReviewCard, {
+      key: url,
+      url,
+      defaultCollapsed,
+      open: () => open?.(url),
+      openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+    })));
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });
@@ -369,7 +449,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     // An older Buzz: one compact card per link.
     ctx.conversation.registerLinkPreview?.({
       id: "review-preview", title: "Black 4 decision", order: -10,
-      matches: (url) => Boolean(reviewUrl(url)) && /\/r\//.test(new URL(url).pathname),
+      matches: (url) => Boolean(reviewCardLink(url)),
       component: ReviewPreview,
     });
   }
@@ -406,6 +486,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   shortcut("next", "Next decision", [{ key: "j" }, { key: "ArrowDown" }], () => surface?.next?.(), () => !!surface?.next);
   shortcut("previous", "Previous decision", [{ key: "k" }, { key: "ArrowUp" }], () => surface?.previous?.(), () => !!surface?.previous);
+  shortcut("list", "Show or hide the list", { key: "l" }, () => setView({ focus: view.focus !== true }), () => !!view.entry && surface?.kind === "page");
   shortcut("approve", "Approve this decision", { key: "a" }, () => commands?.approve?.(), () => !!commands?.approve);
   shortcut("changes", "Ask for changes", { key: "c" }, () => commands?.changes?.(), () => !!commands?.changes);
   shortcut("reject", "Reject", { key: "r" }, () => commands?.reject?.(), () => !!commands?.reject);

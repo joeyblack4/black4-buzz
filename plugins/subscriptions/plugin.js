@@ -32,7 +32,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     robot: ["M6 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -4", "M12 2v2", "M9 12v9", "M15 12v9", "M5 16l4 -2", "M15 14l4 2", "M9 18h6", "M10 8v.01", "M14 8v.01"],
     link: ["M9 15l6 -6", "M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464", "M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"],
     // chevron-up, chevron-down, currency-dollar, users, alert-triangle, minus
-    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6",
+    up: "M6 15l6 -6l6 6", down: "M6 9l6 6l6 -6", right: "M9 6l6 6l-6 6",
     money: ["M16.7 8a3 3 0 0 0 -2.7 -2h-4a3 3 0 0 0 0 6h4a3 3 0 0 1 0 6h-4a3 3 0 0 1 -2.7 -2", "M12 3v3m0 12v3"],
     people: ["M5 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0", "M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2", "M16 3.13a4 4 0 0 1 0 7.75", "M21 21v-2a4 4 0 0 0 -3 -3.85"],
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
@@ -381,10 +381,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A panel's whole surface (a Subview's frame), which knows when it has focus. */
   const Surface = ({ label, onFocus, onBlur, children }) =>
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
-  /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). */
-  const PanelBody = ({ fit = false, children }) =>
+  /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
+   * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
+  const PanelBody = ({ fit = false, narrow = false, children }) =>
     h("div", { "data-buzz-ui": "", style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
-      ...each(children));
+      ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
   const Fill = ({ children }) => h("div", { style: { flex: 1, minHeight: 0, display: "flex" } }, ...each(children));
@@ -611,13 +612,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
-  const Chip = ({ label, glyph, picture, title, tone }) =>
-    h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
-      // `picture`: a product's own mark (a data URL) in place of a glyph.
-      picture ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true },
-        h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
+  const Chip = ({ label, glyph, picture, pictures, title, tone }) => {
+    const marks = Array.isArray(pictures) && pictures.length ? pictures.filter(Boolean).slice(0, 3) : picture ? [picture] : [];
+    return h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
+      // `picture` / `pictures`: product marks (data URLs) on a crisp light tile so SVGs read clearly in light & dark mode.
+      marks.length ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", gap: "2px" } },
+        ...marks.map((src, idx) => h("span", { key: idx, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "16px", height: "16px", borderRadius: "4px", background: "#fff", padding: "1px", boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
+          h("img", { src, alt: "", width: 14, height: 14, style: { display: "block", width: "100%", height: "100%", objectFit: "contain" } }))))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  };
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
   const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
@@ -797,6 +801,32 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     return h("div", { "data-buzz-ui": "", "aria-busy": true, style: { display: "grid", gap: "var(--space-4)" } }, h("span", { className: "sr-only", role: "status" }, "Loading"), ...rows);
   };
 
+  /** RadioGroup.tsx and Radio (variant "card" or "default"): one choice among
+   * a few. Each option is a card (`title`, one-line `description`); the
+   * chosen one takes Buzz's selected tint. The label activates the radio, as
+   * Buzz's does, so the whole card is the hit target. */
+  const ChoiceCards = ({ label, value, onChange, options = [], disabled = false, variant = "card", size = "md" }) => {
+    const base = React.useId();
+    const kind = variant === "default" ? "default" : "card";
+    const dim = size === "sm" ? "sm" : "md";
+    return h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, className: "buzz-radio-group", "data-size": dim },
+      ...options.map((option, index) => {
+        const checked = option.id === value;
+        const off = disabled || !!option.disabled;
+        const controlId = `${base}-${index}`;
+        return h("label", { key: option.id, className: "buzz-choice", "data-variant": kind, "data-size": dim, htmlFor: controlId },
+          h("button", { type: "button", id: controlId, role: "radio", "aria-checked": checked, "aria-labelledby": `${controlId}-label`,
+              "aria-describedby": option.description ? `${controlId}-description` : undefined, disabled: off,
+              "data-buzz-ui": "", className: "buzz-radio", "data-variant": kind, "data-size": dim,
+              "data-checked": checked ? "" : undefined, "data-disabled": off ? "" : undefined,
+              onClick: () => { if (!off && !checked) onChange?.(option.id); } },
+            checked ? h("span", { className: "buzz-radio-indicator" }) : null),
+          h("span", null,
+            h("span", { id: `${controlId}-label`, className: "buzz-choice-label" }, option.title),
+            option.description ? h("span", { id: `${controlId}-description`, className: "buzz-choice-description" }, option.description) : null));
+      }));
+  };
+
   /** Checkbox.tsx (Base UI Checkbox.Root) without its label: the row names it. */
   const Checkbox = ({ checked, onCheckedChange, label, disabled, size = "md" }) =>
     h("button", { type: "button", role: "checkbox", "aria-checked": !!checked, "aria-label": label, disabled,
@@ -827,7 +857,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "0 0 auto" } }, meta) : null),
                 subtitle ? h("span", { className: "text-body-sm text-subtle", style: { maxInlineSize: "64ch", overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, subtitle) : null,
                 chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
-                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, tone: chip.tone }))) : null,
+                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
@@ -850,7 +880,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
    * bottom of the queue rail (e.g. keyboard shortcuts). */
-  const Split = ({ label, list, listHeader, listFooter, detail, showing = false }) => {
+  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
     const box = React.useRef(null);
     const [narrow, setNarrow] = React.useState(false);
     React.useLayoutEffect(() => {
@@ -862,7 +892,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, []);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
-      narrow && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
+      // `collapsed`: the detail takes the whole width (Reviews' focus on one item).
+      (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
         h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
@@ -909,10 +940,40 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
       ...each(children).filter(Boolean).map((child, index) => h("div", { key: index, style: { gridArea: "1 / 1", display: "flex", minHeight: 0, overflow: "hidden" } }, child)));
-  /** A picture of the work filling the canvas (an image, or the platform's capture of a page). */
-  const CanvasImage = ({ src, alt }) => src
-    ? h("img", { src, alt, style: { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } })
-    : h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+  /** A picture of the work in the canvas (an image, or the platform's capture
+   * of a page). A tall one (a whole page) is shown at the canvas's width from
+   * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
+   * makes it a button (open it bigger). */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view" }) => {
+    // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
+    const [measured, setMeasured] = React.useState(null);
+    const tall = !!src && measured?.src === src && measured.tall;
+    const measure = (node) => {
+      if (!node?.naturalWidth) return;
+      const next = node.naturalHeight > node.naturalWidth * 1.4;
+      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next }));
+    };
+    if (!src) return h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+    const picture = h("img", { src, alt, ref: (node) => { if (node?.complete) measure(node); },
+      onLoad: (event) => measure(event.currentTarget),
+      style: tall
+        ? { display: "block", width: "100%", maxWidth: "80rem", height: "auto", margin: "0 auto", alignSelf: "flex-start" }
+        : { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } });
+    if (!onOpen) return picture;
+    return h("button", { type: "button", "aria-label": `${openLabel}: ${alt}`, title: openLabel, onClick: onOpen,
+      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall ? "flex-start" : "stretch" } }, picture);
+  };
+  /** Now / After, as two clear choices above the work (not a small toggle):
+   * each says what it shows. `items`: [{ value, label, detail }]. */
+  const ViewSwitch = ({ label, value, onChange, items }) =>
+    h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap", minWidth: 0 } },
+      ...items.map((item) => {
+        const on = item.value === value;
+        return h("button", { key: item.value, type: "button", role: "radio", "aria-checked": on, "data-buzz-ui": "", className: "buzz-button",
+            "data-variant": on ? "prominent" : "outline", "data-size": "sm", "data-button-shape": "capsule",
+            onClick: () => { if (!on) onChange(item.value); } },
+          h("span", { className: "buzz-button-label" }, item.detail ? `${item.label} · ${item.detail}` : item.label));
+      }));
   /** A quiet line of short values (the stake, the facts), wrapped in full:
    * the mark stays beside its first line. */
   const QuietLine = ({ glyph, children }) =>
@@ -947,23 +1008,30 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       footer ?? null);
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
-    h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, display: "grid" } }, ...each(children));
+    h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, width: "100%", display: "grid" } }, ...each(children));
   /** One row in a message's card: the question, its live state, Open or custom actions. */
   /** A table cell's identity: the avatar held beside its lines (as MessageRow lays out its avatar), never wrapped above them. */
   const AvatarCell = ({ avatar, children }) =>
     h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
       avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
       h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
-  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", actions }) =>
-    h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
-      thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
-        : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
-      h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
-        h("span", { className: "text-label-sm text-standard", style: { overflowWrap: "anywhere" } }, title),
-        loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
-          : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
+  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, actions }) => {
+    const media = thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
+      : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null;
+    const copy = h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+      h("span", { className: "text-label-sm text-standard", style: { overflowWrap: "anywhere" } }, title),
+      loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
+        : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null);
+    const body = onActivate
+      ? h("button", { type: "button", "aria-expanded": false, "aria-label": activateLabel, onClick: onActivate,
+          style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem", padding: 0, border: 0, background: "transparent", color: "inherit", textAlign: "left", cursor: "pointer" } },
+          media, copy)
+      : h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem" } }, media, copy);
+    return h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-2) var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
+      body,
       actions ? h("span", { className: "flex flex-wrap items-center gap-2", style: { flex: "none" } }, ...each(actions))
         : onOpen ? h(Button, { size: "sm", variant: "outline", onClick: onOpen }, openLabel) : null);
+  };
 
   // Text, in the roles Buzz's pages write.
   const Title = (text, props = {}) => h("h2", { ...props, className: "text-heading" }, text);
@@ -983,7 +1051,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "v1.0.12-preview.5-2-g54aa56bbb";
+  const COPIED_FROM = "v1.0.12-preview.5-98-g8be3bc7c5";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -1005,7 +1073,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".portrait > :is(img, video) {\n  width: 100%;\n  height: 100%;\n  object-fit: contain;\n}",
      ".name {\n  \n  margin-block: calc(-1 * var(--space-2)) var(--space-2);\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}",
      ".identity .name {\n  margin-block: 0;\n}",
-     ".agentCard .portrait:has(> [class~=\"buzz-avatar-status\"]) {\n  width: clamp(3rem, 12cqw, 6rem);\n  height: clamp(3rem, 12cqw, 6rem);\n}",
+     ".agentCard\n.portrait:has(\n  >  [class~=\"buzz-avatar-status\"]\n) {\n  width: clamp(3rem, 12cqw, 6rem);\n  height: clamp(3rem, 12cqw, 6rem);\n}",
      ".agentCard .portrait > [class~=\"buzz-avatar-status\"] {\n  width: 100%;\n  height: 100%;\n}",
      ".detail {\n  display: flex;\n  align-items: center;\n  gap: var(--space-1);\n  max-width: 100%;\n  color: var(--text-secondary);\n  font-size: var(--text-body-sm-size, 0.8125rem);\n}",
      ".agentCard .detail {\n  min-height: var(--space-6);\n}",
@@ -1532,6 +1600,102 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, h(StatusDot, { tone, size: 7 }), children);
   };
 
+  /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
+  const QuotaMeter = ({ label, percent, detail, muted = false, text = null }) => h("div", {
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0 },
+  }, Strong(text ?? `${label} · ${Number(percent.toFixed(1))}% left`),
+  h("div", {
+    role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+    style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
+  }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
+    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-categorical-amber)" : "var(--text-navigation-unread)" } })),
+  Caption(detail));
+
+  /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. `color` is the bar's
+   * color (a provider's brand); it turns red at 15% or less unless `muted`. */
+  const LeftMeter = ({ percent, text, detail, muted = false, label, color = null, width = null }) => {
+    const tone = muted ? "var(--text-secondary)" : percent <= 15 ? "var(--text-danger)" : color ?? "var(--text-navigation-unread)";
+    return h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", maxWidth: "24rem", minWidth: 0, width: width ?? undefined } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)" } },
+        h("div", { role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
+          style: { flex: 1, height: 6, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" } },
+        h("div", { style: { width: `${Math.max(0, Math.min(100, percent))}%`, height: "100%", borderRadius: "var(--radius-pill)", background: tone } })),
+        h("span", { className: "text-label-sm tabular-nums", style: { flex: "none", minWidth: "4.5rem", textAlign: "right",
+          color: percent <= 15 && !muted ? "var(--text-danger)" : undefined } }, text)),
+      detail ? Caption(detail) : null);
+  };
+
+  /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
+  const LogoTile = ({ src, size = 20, title, accent = false }) => h("span", { "aria-hidden": true, title, style: { display: "inline-flex", alignItems: "center",
+    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.28), background: "#fff",
+    boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
+  h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
+
+  /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
+   * or its image when `src` is given. */
+  const TILE_TEXT = { blue: "var(--text-categorical-blue)", green: "var(--text-categorical-green)", purple: "var(--text-categorical-purple)", amber: "var(--text-categorical-amber)" };
+  const TILE_SURFACE = { blue: "var(--surface-categorical-blue)", green: "var(--surface-categorical-green)", purple: "var(--surface-categorical-purple)", amber: "var(--surface-categorical-amber)" };
+  const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
+    ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
+    : h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: size, height: size,
+      flex: "none", borderRadius: 4, fontSize: Math.round(size * 0.56), fontWeight: 600,
+      color: TILE_TEXT[color] ?? TILE_TEXT.blue, background: TILE_SURFACE[color] ?? TILE_SURFACE.blue } },
+    ((String(label).match(/[A-Za-z0-9]/g) ?? ["?"])[0]).toUpperCase());
+
+  /** A mark beside a label, as a section heading shows a provider: [logo] Claude. */
+  const IconLabel = ({ icon: mark, children }) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)" } }, mark, children);
+
+  /** A titled list on an overview page: a small heading with a count or note at its end, then hairline-separated rows. */
+  const ListSection = ({ title, meta = null, action = null, children }) => h("section", { "aria-label": title,
+    style: { display: "flex", flexDirection: "column", gap: "var(--space-2)" } },
+    h("div", { className: "flex items-center justify-between gap-2", style: { paddingInline: "var(--space-1)" } },
+      h("h3", { className: "text-label-sm text-subtle", style: { margin: 0 } }, title),
+      h("span", { className: "flex items-center gap-2" }, meta != null ? h("span", { className: "text-caption text-subtle tabular-nums" }, meta) : null, action)),
+    h("div", { role: "list", style: { display: "flex", flexDirection: "column", border: "1px solid var(--border-standard)",
+      borderRadius: "var(--radius-card)", overflow: "hidden", background: "var(--surface-panel)" } }, children));
+
+  /** One row of a ListSection: [leading] title, a muted subtitle beside it, figures at the end, then actions. The whole row
+   * is the button when `onClick` is given; actions stay their own buttons. */
+  const ListRow = ({ leading = null, title, subtitle = null, figures = [], trailing = null, onClick, tone = null }) => h("div", {
+    role: "listitem", "data-buzz-ui": "",
+    style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minHeight: "2.75rem", padding: "var(--space-1) var(--space-3)",
+      borderTop: "1px solid var(--border-standard)", marginTop: -1 },
+  },
+    h("button", { type: "button", onClick, disabled: !onClick,
+      style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "var(--space-3)", background: "transparent", border: 0,
+        padding: "var(--space-1) 0", textAlign: "left", cursor: onClick ? "pointer" : "default", color: "inherit" } },
+      tone ? h(StatusDot, { tone, size: 7 }) : null,
+      leading,
+      h("span", { style: { display: "flex", alignItems: "baseline", gap: "var(--space-2)", minWidth: 0, flex: "1 1 auto" } },
+        h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "none", maxWidth: "60%" } }, title),
+        subtitle ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, subtitle) : null),
+      ...figures.filter((f) => f != null && f !== false).map((figure, index) => typeof figure === "string" || typeof figure === "number"
+        ? h("span", { key: index, className: "text-caption text-subtle tabular-nums whitespace-nowrap", style: { flex: "none" } }, figure)
+        : h("span", { key: index, style: { flex: "none", display: "inline-flex", alignItems: "center" } }, figure))),
+    trailing ? h("span", { className: "flex items-center gap-1 shrink-0" }, ...each(trailing)) : null);
+
+  /** Short text in a tone: "1 down" in red, "3 working" beside a working dot. */
+  const ToneText = ({ tone = "unknown", dot = false, children }) => h("span", { className: "text-caption tabular-nums whitespace-nowrap",
+    style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", color: tone === "down" ? "var(--text-danger)" : "var(--text-secondary)" } },
+  dot ? h(StatusDot, { tone, size: 6 }) : null, children);
+
+  /** A status as Buzz lists draw it: a dot and plain words, no pill. `title` explains it on hover. */
+  const DotLabel = ({ tone = "unknown", title, children }) => h("span", { title, className: "text-label-sm text-standard",
+    style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", minWidth: 0, color: tone === "down" ? "var(--text-danger)" : undefined } },
+  h(StatusDot, { tone, size: 7 }), h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, children));
+
+  /** A scrolling page body whose content sits in a centered column (`maxWidth`), as Buzz's settings and notes pages read. */
+  const CenteredScroll = ({ maxWidth = "64rem", gap = 6, children }) => h("div", { style: { flex: 1, minHeight: 0, overflow: "auto" } },
+    h("div", { style: { maxWidth, margin: "0 auto", padding: "var(--space-5) var(--space-5) var(--space-8)", display: "flex", flexDirection: "column",
+      gap: `var(--space-${gap})` } }, children));
+
+  /** A line of small print where a host card has no row: "Loading…". */
+  const CardNote = ({ children }) => h("div", { className: "text-caption text-subtle", style: { padding: "var(--space-1) var(--space-2)" } }, children);
+
+  const QuotaMeters = ({ children }) => h("div", {
+    style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))", gap: "var(--space-3)" },
+  }, children);
+
   /** Keycap hint (⌘K, /, ↵). */
   const Kbd = ({ children }) =>
     h("kbd", {
@@ -1603,43 +1767,35 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     if (!items.length) return null;
     const shown = collapsed ? [] : all ? items : items.slice(0, limit);
     const overflow = items.length - shown.length;
+    // One quiet line per alert, as Buzz lists read: what happened, what to do, then its action. No cards on a tinted band.
     return h("section", {
       "aria-label": title,
-      style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-2) var(--space-3)",
-        borderBottom: "1px solid var(--border-standard)",
-        background: "color-mix(in srgb, var(--affordance-danger) 6%, var(--surface-panel))" },
+      style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", padding: "var(--space-2) var(--space-3)", borderBottom: "1px solid var(--border-standard)" },
     },
       h("div", { className: "flex items-center justify-between gap-2" },
         h("div", { className: "flex items-center gap-2" },
           h(StatusDot, { tone: items.some((i) => i.severity === "down") ? "down" : "warning", size: 8 }),
           h("span", { className: "text-label-sm text-standard" }, title),
           h("span", { className: "text-caption text-subtle tabular-nums" }, countLabel ? countLabel(items.length) : String(items.length))),
-        onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null),
-      !collapsed ? h("div", {
-        style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(18rem, 1fr))", gap: "var(--space-2)" },
-      }, ...shown.map((item, idx) => h("div", {
+        h("span", { className: "flex items-center gap-1" },
+          !collapsed && (overflow > 0 || all) && items.length > limit
+            ? h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`) : null,
+          onToggle ? h(Button, { variant: "ghost", size: "sm", onClick: onToggle }, collapsed ? `Show (${items.length})` : "Hide") : null)),
+      ...shown.map((item, idx) => h("div", {
         key: item.id ?? `${item.title}-${idx}`,
-        // What happened, what to do (it may wrap), then the action on its own line: the button never squeezes the words.
-        style: { display: "flex", flexDirection: "column", alignItems: "stretch", gap: "var(--space-2)",
-          padding: "var(--space-2) var(--space-3)", borderRadius: "var(--radius-control)",
-          background: "var(--surface-panel)", border: "1px solid var(--border-standard)", minWidth: 0 },
+        style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, minHeight: "2.25rem",
+          borderTop: idx ? "1px solid var(--border-standard)" : undefined },
       },
         h("button", {
           type: "button", onClick: () => onSelect?.(item),
-          style: { display: "flex", flexDirection: "column", gap: "2px", minWidth: 0, flex: 1, textAlign: "left",
-            background: "transparent", border: 0, padding: 0, cursor: "pointer", color: "inherit" },
+          style: { display: "flex", alignItems: "baseline", gap: "var(--space-2)", minWidth: 0, flex: 1, textAlign: "left",
+            background: "transparent", border: 0, padding: "var(--space-1) 0", cursor: "pointer", color: "inherit" },
         },
-          h("span", { className: "flex items-center gap-1 text-label-sm text-standard", style: { minWidth: 0 } },
-            h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 }),
-            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.title)),
-          item.detail ? h("span", { className: "text-caption text-subtle",
-            style: { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, item.detail) : null),
-        (item.action && onAction) || (item.jump && onJump) ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } },
-          item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
-          item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null) : null))) : null,
-      !collapsed && (overflow > 0 || all) && items.length > limit
-        ? h("span", null, h(Button, { variant: "ghost", size: "sm", onClick: () => setAll((v) => !v) }, all ? "Show fewer" : `Show ${overflow} more`))
-        : null);
+          h("span", { style: { alignSelf: "center", display: "inline-flex" } }, h(StatusDot, { tone: item.severity === "down" ? "down" : "warning", size: 7 })),
+          h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "none", maxWidth: "45%" } }, item.title),
+          item.detail ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 } }, item.detail) : null),
+        item.action && onAction ? h(Button, { size: "sm", variant: "outline", onClick: () => onAction(item) }, item.action) : null,
+        item.jump && onJump ? h(IconButton, { label: `Open ${item.title}`, glyph: "external", onClick: () => onJump(item) }) : null)));
   };
 
   /** Dense sticky-header sortable & groupable DataTable for 100-500+ rows. */
@@ -1804,7 +1960,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Responsive 3-pane Command Center workspace (top strip, attention lane, left community rail, center main, right agent drawer). */
-  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details" }) => {
+  const CommandWorkspace = ({ label = "Command Center", strip = null, lane = null, rail = null, railHeader = null, railLabel = "Communities", main = null, mainHeader = null, drawer = null, drawerLabel = "Agent details", mainMaxWidth = null }) => {
     const box = React.useRef(null);
     const [width, setWidth] = React.useState(1280);
     React.useLayoutEffect(() => {
@@ -1831,7 +1987,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-2)" } }, rail)) : null,
         !(narrow && drawer) ? h("div", { style: { ...pane, flex: 1 } },
           mainHeader ? h("div", { style: { flex: "0 0 auto" } }, mainHeader) : null,
-          h("div", { style: { ...pane, flex: 1 } }, main)) : null,
+          h("div", { style: { ...pane, flex: 1, ...(mainMaxWidth ? { width: "100%", maxWidth: mainMaxWidth, margin: "0 auto" } : {}) } }, main)) : null,
         drawer ? h("aside", {
           "aria-label": drawerLabel,
           style: { ...pane, flex: narrow ? 1 : "0 0 min(25rem, 38%)", borderLeft: narrow ? undefined : "1px solid var(--border-standard)", background: "var(--surface-panel)" },
@@ -1915,11 +2071,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
 
-  return { VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
-    StatusDot, StatusBadge, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
+    StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
     AgentBrowse, AgentGrid, AgentCard, Columns, CardMark, AgentPortrait, AgentPanel, AgentProfile, NameInput, NameActions, Menu, AvatarChoices, HeaderTab, Picture, Glyph, glyphImage, COPIED, COPIED_FROM, AVATARS };
 }
@@ -2094,6 +2250,183 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     install,
   };
 }
+// Counts from completed Buzz turns only. Provider quota, billing and account identity live outside these counters.
+const LOCAL_USAGE_HOUR = 3600_000;
+const LOCAL_USAGE_HOURS = 24;
+const LOCAL_USAGE_PREFIX = "black4.subscriptions.usage.v1:";
+const localUsageCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function localUsageTokens(provider, usage) {
+  if (provider === "claude" || provider === "codex") {
+    const input = localUsageCount(usage?.input_tokens);
+    const output = localUsageCount(usage?.output_tokens);
+    if (input === null || output === null) return null;
+    // Claude reports uncached, cache reads and cache writes separately. Codex includes cached input in input_tokens.
+    const cache = provider === "claude" ? (localUsageCount(usage?.cache_read_input_tokens) ?? 0) + (localUsageCount(usage?.cache_creation_input_tokens) ?? 0) : 0;
+    return localUsageCount(input + cache + output);
+  }
+  return localUsageCount(usage?.totalTokens);
+}
+
+function subscriptionUsageStore({ storage = () => globalThis.localStorage, now = () => Date.now() } = {}) {
+  const key = (agent, provider) => /^[0-9a-f]{64}$/.test(agent?.owner ?? "") && /^[0-9a-f]{64}$/.test(agent?.pubkey ?? "")
+    && ["claude", "codex", "gemini", "grok"].includes(provider) ? `${LOCAL_USAGE_PREFIX}${agent.owner}:${agent.pubkey}:${provider}` : null;
+  const currentHour = () => Math.floor(now() / LOCAL_USAGE_HOUR);
+  function read(id, hour) {
+    const bins = JSON.parse(storage()?.getItem(id) ?? "{}");
+    return Object.fromEntries(Object.entries(bins).filter(([h, bin]) => Number.isInteger(Number(h)) && Number(h) > hour - LOCAL_USAGE_HOURS && Number(h) <= hour
+      && localUsageCount(bin?.turns) !== null && localUsageCount(bin?.tokens) !== null && localUsageCount(bin?.counted) !== null && bin.counted <= bin.turns));
+  }
+  return {
+    record(agent, provider, usage) {
+      const id = key(agent, provider);
+      if (!id) return;
+      try {
+        const hour = currentHour();
+        const bins = read(id, hour);
+        const bin = bins[hour] ?? { turns: 0, tokens: 0, counted: 0 };
+        const tokens = localUsageTokens(provider, usage);
+        bin.turns += 1;
+        if (tokens !== null) { bin.tokens += tokens; bin.counted += 1; }
+        storage()?.setItem(id, JSON.stringify({ ...bins, [hour]: bin }));
+      } catch { /* Telemetry never affects agent turns. */ }
+    },
+    snapshot(agent, provider) {
+      const id = key(agent, provider);
+      if (!id) return null;
+      try {
+        const bins = Object.values(read(id, currentHour()));
+        if (!bins.length) return null;
+        const totals = bins.reduce((sum, bin) => ({ turns: sum.turns + bin.turns, tokens: sum.tokens + bin.tokens, counted: sum.counted + bin.counted }),
+          { turns: 0, tokens: 0, counted: 0 });
+        return { turns: totals.turns, tokens: totals.turns === totals.counted ? totals.tokens : null };
+      } catch { return null; }
+    },
+  };
+}
+function quotaDate(value) {
+  const time = typeof value === "number" ? value * 1000 : typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(time) && time >= Date.UTC(2000, 0, 1) && time < Date.UTC(2200, 0, 1) ? new Date(time).toISOString() : null;
+}
+
+function providerQuota(provider, plan, accountKey, windows) {
+  return windows.length ? { provider, plan: typeof plan === "string" ? plan.slice(0, 80) : null, accountKey,
+    observedAt: new Date().toISOString(), windows: windows.slice(0, 24) } : null;
+}
+
+function quotaWindow(id, label, remainingPercent, reset) {
+  return Number.isFinite(remainingPercent) && remainingPercent >= 0 && remainingPercent <= 100
+    ? [{ id: id.slice(0, 120), label: label.slice(0, 120), remainingPercent, resetsAt: quotaDate(reset) }]
+    : [];
+}
+
+async function codexQuotaData(identity, limits) {
+  if (identity?.account?.type !== "chatgpt" || !limits) return null;
+  const workspace = limits.accountId || identity.workspaceRouting?.chatgptAccountId;
+  let accountKey = null;
+  if (typeof workspace === "string" && typeof identity.userId === "string") {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`codex\n${workspace}\n${identity.userId}`));
+    accountKey = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  const groups = Object.entries(limits.rateLimitsByLimitId ?? { codex: limits.rateLimits });
+  const windows = groups.flatMap(([pool, group]) => ["primary", "secondary"].flatMap(slot => {
+    const window = group?.[slot];
+    if (!window || !Number.isFinite(window.usedPercent)) return [];
+    const minutes = window.windowDurationMins;
+    const period = minutes === 300 ? "5 hours" : minutes === 10080 ? "Weekly" : minutes ? `${minutes} minutes` : slot;
+    return quotaWindow(`${pool}/${slot}`, groups.length > 1 ? `${group.limitName || pool} · ${period}` : period, 100 - window.usedPercent, window.resetsAt);
+  }));
+  return providerQuota("codex", identity.account.planType, accountKey, windows);
+}
+
+// The same names agentctl gives a managed host's reading.
+const AGY_GROUPS = { "Gemini Models": "Gemini", "Claude and GPT models": "Claude and GPT" };
+const AGY_WINDOWS = { weekly: "Weekly", "5h": "5 hours" };
+
+function antigravityQuotaData(reply) {
+  const groups = reply?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+  const windows = groups.flatMap(group => typeof group?.name === "string" && group.name && Array.isArray(group.buckets)
+    ? group.buckets.flatMap(bucket => typeof bucket?.window === "string" && Number.isFinite(bucket.remaining_fraction)
+      ? quotaWindow(`${group.name}/${bucket.window}`, `${AGY_GROUPS[group.name] ?? group.name} · ${AGY_WINDOWS[bucket.window] ?? bucket.window}`,
+        100 * bucket.remaining_fraction, bucket.reset_time) : []) : []);
+  return providerQuota("antigravity", null, null, windows);
+}
+
+/** Grok's `_x.ai/billing` answer: the share of the current period's credits used, and when the period ends. */
+async function grokQuotaData(billing, meta) {
+  const config = billing?.config;
+  const used = config?.creditUsagePercent;
+  if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > 100) return null;
+  const period = { USAGE_PERIOD_TYPE_WEEKLY: "Weekly", USAGE_PERIOD_TYPE_MONTHLY: "Monthly", USAGE_PERIOD_TYPE_DAILY: "Daily" }[config.currentPeriod?.type] ?? "Plan";
+  let accountKey = null;
+  if (typeof meta?.team_id === "string" && meta.team_id) {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`grok\n${meta.team_id}`));
+    accountKey = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return providerQuota("grok", billing.subscription_tier, accountKey, quotaWindow("grok/credits", period, Math.round((100 - used) * 10) / 10, config.currentPeriod?.end));
+}
+
+function claudeQuotaData(report, plan) {
+  const limits = report?.rate_limits?.limits;
+  if (!Array.isArray(limits)) return null;
+  const windows = limits.flatMap((row, index) => {
+    if (typeof row?.kind !== "string" || !Number.isFinite(row.percent)) return [];
+    const scope = row.scope?.model?.display_name || row.scope?.surface?.display_name;
+    const period = row.group === "weekly" ? "Weekly" : row.group === "session" ? "Session" : row.kind;
+    return quotaWindow(`${row.kind}/${scope || index}`, scope ? `${scope} · ${period}` : period, 100 - row.percent, row.resets_at);
+  });
+  return providerQuota("claude", plan, null, windows);
+}
+
+/** OpenAI's local control protocol, with no model turn and no login action. */
+async function readCodexQuota(spawn) {
+  let proc;
+  let buffer = "";
+  let next = 0;
+  const replies = new Map();
+  const rejectAll = error => {
+    for (const reply of replies.values()) reply.reject(error);
+    replies.clear();
+  };
+  const timer = setTimeout(() => {
+    rejectAll(new Error("Quota read timed out"));
+    void proc?.kill();
+  }, 12_000);
+  try {
+    proc = await spawn(["app-server", "--listen", "stdio://"], { onStdout(chunk) {
+      buffer += chunk;
+      if (buffer.length > 128_000) { rejectAll(new Error("Quota reply too large")); void proc?.kill(); return; }
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        try {
+          const message = JSON.parse(line);
+          const reply = replies.get(message.id);
+          if (!reply) continue;
+          replies.delete(message.id);
+          if (message.error) reply.reject(new Error("Codex quota unavailable"));
+          else reply.resolve(message.result);
+        } catch { /* CLI diagnostics are not protocol replies. */ }
+      }
+    } });
+    void proc.exited.then(() => rejectAll(new Error("Codex quota unavailable")), rejectAll);
+    const request = (method, params) => new Promise((resolve, reject) => {
+      const id = ++next;
+      replies.set(id, { resolve, reject });
+      proc.write(JSON.stringify({ id, method, params }) + "\n").catch(reject);
+    });
+    await request("initialize", { clientInfo: { name: "black4-subscriptions", version: "1" } });
+    await proc.write('{"method":"initialized"}\n');
+    const identity = await request("account/read", { refreshToken: false });
+    if (identity?.account?.type !== "chatgpt") return null;
+    return await codexQuotaData(identity, await request("account/rateLimits/read", {}));
+  } finally {
+    clearTimeout(timer);
+    await proc?.kill();
+  }
+}
+export { subscriptionUsageStore, codexQuotaData, antigravityQuotaData, claudeQuotaData, grokQuotaData };
 const providers = [
   {
     "provider": "claude",
@@ -2128,7 +2461,7 @@ const providers = [
     "installWindowsId": "codex-install-windows"
   }
 ];
-function registerSubscription(ctx, spec) {
+function registerSubscription(ctx, spec, usageStore) {
 const {agents, host, react: R} = ctx, h = R.createElement, kit = agents.harness;
 if (!kit || !host.spawn || !host.serveMcp) throw new Error('Update Buzz desktop to use subscription agents.');
 const processes = new Set(), runtimes = new Map(), listeners = new Set();
@@ -2137,6 +2470,7 @@ const providerName={claude:'Claude',grok:'Grok',gemini:'Gemini',codex:'Codex'}[s
 // Windows has neither bash nor npm's shims for Buzz to start, so a provider may install there with PowerShell instead.
 const windows=/^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
 let account = {state:'unchecked', message:'Check your subscription account on this computer.'};
+let observedQuota = null, readingQuota = null;
 let choices = spec.provider === 'claude' ? ['opus','sonnet','fable'].map(id=>({id,label:id,efforts:['low','medium','high','xhigh','max']})) : [];
 // The model the account runs when an agent names none: Antigravity's own pick
 // for it (its session's current model), known once the account is checked.
@@ -2168,6 +2502,40 @@ async function command(args, timeout=30000) {
  let out=''; const p=await spawn(args,{onStdout:s=>{out+=s;if(out.length>1000000)void p.kill();}});
  const timer=setTimeout(()=>void p.kill(),timeout);
  try {await p.end();const code=await p.exited;if(code!==0)throw new Error('Account check failed. Sign in or retry.');return out;}finally{clearTimeout(timer);await p.kill();}
+}
+function refreshQuota(){
+ if(readingQuota)return readingQuota;
+ // Only Codex's read can refresh a sign-in a running turn holds; the other readers just read.
+ if(spec.provider==='codex'&&[...runtimes.values()].some(runtime=>runtime.active.size))return Promise.resolve(null);
+ readingQuota=Promise.resolve().then(async()=>{
+  try{
+   let next;
+   if(spec.provider==='codex') next=await readCodexQuota(spawn);
+   if(spec.provider==='gemini') next=antigravityQuotaData(JSON.parse(await command(['usage','--json'],12000)));
+   if(spec.provider==='grok'){
+    // Grok's own agent protocol: the cached sign-in, then its billing call. No session, no model.
+    const client=await rpc();
+    try{
+     await client.request('initialize',{protocolVersion:1,clientCapabilities:{}});
+     const signed=await client.request('authenticate',{methodId:'cached_token',_meta:{headless:true}});
+     if(signed?._meta?.auth_mode==='Oidc')next=await grokQuotaData(await client.request('_x.ai/billing',{}),signed._meta);
+    }finally{await client.close();}
+   }
+   if(spec.provider==='claude'){
+    const version=(await command(['--version'],5000)).match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+    if(!version||version[0]<2||(version[0]===2&&(version[1]<1||(version[1]===1&&version[2]<337))))return null;
+    const status=JSON.parse(await command(['auth','status','--json'],5000));
+    if(!status.loggedIn||status.authMethod!=='claude.ai')return null;
+    const output=await command(['-p','--output-format','stream-json','--verbose','--no-session-persistence','--strict-mcp-config',
+     '--mcp-config','{"mcpServers":{}}','--tools','','--setting-sources','','/usage'],15000);
+    const report=output.split('\n').filter(Boolean).map(line=>JSON.parse(line)).find(row=>row.usage_report)?.usage_report;
+    next=claudeQuotaData(report,status.subscriptionType);
+   }
+   if(next&&!disposed)observedQuota=next;
+   return next??null;
+  }catch{return null;}finally{readingQuota=null;}
+ });
+ return readingQuota;
 }
 // Buzz caps registered agent type timeoutMs at 1,800,000 ms (30 min).
 const TURN_TIMEOUT_MS = 1800000;
@@ -2286,6 +2654,7 @@ async function submitCode(code){
 async function login(){
  if(loginProcess||account.state==='signing-in')return;
  publish({state:'signing-in',message:spec.provider==='gemini'?'Getting a Google sign-in link…':'Finish signing in in your browser, then return here.'});
+ observedQuota=null;
  let timer;loginOutput='';
  try{
   // agy writes the link to one stream and its errors to the other: both are read.
@@ -2661,6 +3030,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   delivery.acknowledged?.();await process.end(input);consumed=true;
   const code=await process.exited;if(stopped)return;if(code!==0||protocolError)throw new Error('Claude could not finish. Check your subscription connection in Settings.');
   const result=stream?stream.result():JSON.parse(stdout);if(!result||result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim())await kit.reply(delivery.agent,conversation,result.result);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2700,6 +3070,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Grok stopped: '+result.stopReason);
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2742,6 +3113,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=await client.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:c.system+'\n\n'+c.prompt.text}]},PROMPT_TIMEOUT);
   if(stopped||delivery.signal.aborted||!delivery.current())return;
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
+  usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
   if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2770,10 +3142,11 @@ register(async(delivery,conversation,runtime,settings)=>{
    '-c','mcp_servers.buzz.http_headers={'+c.server.headers.map(h=>toml(h.name)+'='+toml(h.value)).join(',')+'}'];
   if(model)args.push('-m',model);if(effort)args.push('-c','model_reasoning_effort='+toml(effort));
   if(c.previous)args.push(c.previous.id);args.push('-');
-  let buffer='',thread='',text='',failure='';
+  let buffer='',thread='',text='',failure='',usage;
   const line=l=>{let e;try{e=JSON.parse(l);}catch{return;}
    if(e.type==='thread.started'&&e.thread_id)thread=e.thread_id;
    else if(e.type==='item.completed'&&e.item?.type==='agent_message'&&typeof e.item.text==='string')text=e.item.text;
+   else if(e.type==='turn.completed')usage=e.usage;
    else if(e.type==='turn.failed')failure=e.error?.message||'the turn failed';
    else if(e.type==='error'&&e.message)failure=e.message;};
   process=await spawn(args,{cwd:c.cwd,onStdout:s=>{buffer+=s;if(buffer.length>8000000){void stop();return;}let i;while((i=buffer.indexOf('\n'))>=0){const l=buffer.slice(0,i);buffer=buffer.slice(i+1);if(l.trim())line(l);}}});
@@ -2782,6 +3155,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const code=await process.exited;if(stopped)return;if(buffer.trim())line(buffer);
   if(failure||code!==0)throw new Error(/401|unauthori[sz]ed|sign in|log ?in/i.test(failure)?'Codex is not signed in. Sign in with ChatGPT in this agent’s Settings.':'Codex could not finish'+(failure?': '+failure.slice(0,300):'. Check your ChatGPT sign-in in Settings.'));
   if(!thread)throw new Error('Codex did not start a session.');
+  usageStore.record(delivery.agent, spec.provider, usage);
   if(!delivery.signal.aborted&&delivery.current())c.remember(thread);
   if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&text.trim())await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
@@ -2790,14 +3164,23 @@ register(async(delivery,conversation,runtime,settings)=>{
 break;
 }
 }
-return { providerName, SignInRow };
+return { providerName, provider: spec.provider, SignInRow, refreshQuota, quota: () => observedQuota };
 }
 // One place to install a local provider or connect its subscription.
 export function apply(ctx) {
   const React = ctx.react;
   const h = React.createElement;
   const windows = /^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? "");
-  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec));
+  const usage = subscriptionUsageStore();
+  const active = providers.filter((spec) => !windows || spec.windowsInstall).map((spec) => registerSubscription(ctx, spec, usage));
+  ctx.provide?.("black4SubscriptionUsage", Object.freeze({
+    snapshot: usage.snapshot,
+    quotas: () => active.map((entry) => entry.quota()).filter(Boolean),
+    async refreshQuotas(providers) {
+      return (await Promise.all(active.filter((entry) => providers.includes(entry.provider === "gemini" ? "antigravity" : entry.provider))
+        .map((entry) => entry.refreshQuota()))).filter(Boolean);
+    },
+  }));
   const ui = buzzUi(React);
   const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
   const updates = createUpdateWatch({

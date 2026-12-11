@@ -102,6 +102,7 @@ function reviewListed(queue) {
       out.push({ id: reviewItemId(review.businessId, review.assetId, item.key), businessId: review.businessId, businessName: review.businessName,
         assetId: review.assetId, reviewTitle: review.title, key: item.key, version: item.version, title: item.title, question: item.question,
         stake: item.stake, age: item.age, brief: item.brief, workType: item.workType, threadId: item.threadId ?? review.threadId ?? null,
+        targets: Array.isArray(item.targets) ? item.targets : null, change: item.change ?? null,
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
         assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
@@ -270,9 +271,11 @@ function reviewHeadline({ question, title, reviewTitle } = {}) {
  * `{ name, state: "known" | "erased" | "report" }`, or null when nothing is
  * pinned. `report`: a document's feedback, which writes nothing. */
 const REVIEW_PROVIDER_NAMES = Object.freeze({
+  black4: "Black 4",
   "google-tag-manager": "Google Tag Manager", "google-ads": "Google Ads", "google-analytics": "Google Analytics", "search-console": "Google Search Console",
   "google-workspace": "Google Workspace", "google-marketing": "Google Marketing", "google-calendar": "Google Calendar", "google-drive": "Google Drive",
   "google-docs": "Google Docs", "google-sheets": "Google Sheets", "google-slides": "Google Slides", "microsoft-graph": "Microsoft 365",
+  "microsoft-ads": "Microsoft Advertising", "bing-ads": "Microsoft Advertising", "prismic-mcp": "Prismic",
   "zoho-crm": "Zoho CRM", "zoho-campaigns": "Zoho Campaigns",
   acumatica: "Acumatica", ahrefs: "Ahrefs", airtable: "Airtable", asana: "Asana", canva: "Canva", framer: "Framer",
   github: "GitHub", gitlab: "GitLab", google: "Google", granola: "Granola", hubspot: "HubSpot", klaviyo: "Klaviyo", linear: "Linear",
@@ -280,47 +283,175 @@ const REVIEW_PROVIDER_NAMES = Object.freeze({
   slack: "Slack", stripe: "Stripe", trello: "Trello", twitter: "X", x: "X", woocommerce: "WooCommerce", wordpress: "WordPress",
   zoho: "Zoho", linkedin: "LinkedIn",
 });
-function reviewDestination(item) {
-  if (item?.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
-  const change = item?.change;
-  if (!change || typeof change !== "object") return null;
-  if (change.erased) return { name: "Request erased · never runs", state: "erased" };
+const BLACK4_WORK_TYPES = Object.freeze({
+  job_review: "Jobs", standing_work: "Jobs", black4_job: "Jobs",
+  skill_upkeep: "Skills", black4_skill: "Skills", skill_note: "Skill notes",
+  meaning: "Meaning", black4_meaning: "Meaning",
+  context_switch: "Context", black4_context: "Context", managed_app_release: "Apps",
+});
+const BLACK4_AREAS = Object.freeze({
+  "agent jobs": "Jobs", "black 4 jobs": "Jobs", "standing work": "Jobs", jobs: "Jobs",
+  "skill library": "Skills", "black 4 skills": "Skills", skills: "Skills", "skill notes": "Skill notes",
+  meaning: "Meaning", "semantic views": "Meaning",
+  "black 4 context": "Context", "context source": "Context", "managed apps": "Apps",
+});
+function reviewBlack4Detail(endpoint, connection) {
+  const path = String(endpoint ?? "").trim().toLowerCase();
+  if (path.startsWith("/standing-work/")) return "Jobs";
+  if (/^\/skills\/[^/]+\/notes\//.test(path)) return "Skill notes";
+  if (path.startsWith("/skills/")) return "Skills";
+  if (path.startsWith("/meaning/")) return "Meaning";
+  if (path.startsWith("/managed-app/")) return "Apps";
+  if (path.startsWith("/context/")) return "Context";
+  const label = String(connection ?? "").trim().toLowerCase();
+  if (label === "black 4 jobs" || label === "jobs") return "Jobs";
+  if (label === "skill notes") return "Skill notes";
+  if (label === "black 4 skill library" || label === "skills") return "Skills";
+  if (label === "meaning") return "Meaning";
+  if (label === "managed apps" || label === "apps") return "Apps";
+  if (label === "context source" || label === "context") return "Context";
+  return null;
+}
+function reviewLogoFor(key, name = "") {
+  const normalized = String(key ?? "").toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/^catalog-/, "");
+  if (normalized === "black4") return REVIEW_PROVIDER_LOGOS.black4 ?? null;
+  if (normalized === "prismic-mcp") return REVIEW_PROVIDER_LOGOS.prismic ?? null;
+  if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(normalized)) return REVIEW_PROVIDER_LOGOS.microsoft ?? null;
+  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS)
+    .filter((candidate) => normalized === candidate || normalized.startsWith(`${candidate}-`))
+    .sort((a, b) => b.length - a.length)[0]
+    ?? (name.startsWith("Google ") ? "google" : name.startsWith("Microsoft ") ? "microsoft" : name.startsWith("Zoho ") ? "zoho" : null);
+  return logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null;
+}
+function reviewTargetFromSlug(raw) {
   const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
-  const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
-  if (!recorded) return null;
-  let key = normalize(recorded).replace(/^catalog-/, "");
-  const endpoint = String(change.endpoint ?? "");
-  if (change.connector === "treg") {
-    // Treg connection keys often start with a customer's name: the pinned path names the service.
-    const path = endpoint.toLowerCase().split("?")[0];
-    const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
-    if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
-    else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
-    else if (/^\/admin\/api\//.test(path)) key = "shopify";
-    else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
-    else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+  if (String(raw).startsWith("black4:")) {
+    const token = normalize(String(raw).slice("black4:".length));
+    const detail = ({ jobs: "Jobs", job: "Jobs", "standing-work": "Jobs", skills: "Skills", skill: "Skills", "skill-notes": "Skill notes", meaning: "Meaning", apps: "Apps", "managed-app": "Apps", context: "Context", goals: "Goals", roadmap: "Roadmap" })[token] ?? null;
+    return { key: "black4", name: "Black 4", detail, systemObject: true };
   }
-  if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
-  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
-  else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
-  else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
-  else if (key === "google-marketing") {
-    // A hostname in the pinned request, not the agent's words.
-    let host = "";
-    try { host = new URL(endpoint).hostname; } catch {}
-    if (host === "googleads.googleapis.com") key = "google-ads";
-    else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
-    else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
-    else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+  const stripped = normalize(String(raw).replace(/^treg:/i, "")).replace(/^(?:catalog|connection|conn)-/, "");
+  let key = stripped;
+  if (/^google-ads(?:-|$)/.test(stripped)) key = "google-ads";
+  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(stripped)) key = "google-analytics";
+  else if (/^(?:google-)?search-console(?:-|$)/.test(stripped)) key = "search-console";
+  else if (/^google-tag-manager(?:-|$)/.test(stripped)) key = "google-tag-manager";
+  else if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(stripped)) key = "microsoft-ads";
+  else {
+    const prefix = Object.keys(REVIEW_PROVIDER_LOGOS)
+      .filter((candidate) => candidate !== "black4" && (stripped === candidate || stripped.startsWith(`${candidate}-`)))
+      .sort((a, b) => b.length - a.length)[0];
+    if (prefix) key = prefix;
+    else {
+      const segs = stripped.split("-");
+      const token = Object.keys(REVIEW_PROVIDER_LOGOS).find((candidate) => candidate !== "black4" && candidate !== "x" && candidate !== "google" && !candidate.includes("-") && segs.includes(candidate));
+      if (token) key = token;
+    }
   }
   const family = key.split("-")[0];
-  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
-  // Its mark, chosen as Platform Control chooses it (providerLogoKey): the exact
-  // provider key, or a key the recorded one starts with; any other Google product, Google's.
-  // The longest match wins, so google-ads is Google Ads' mark, not Google's.
-  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS).filter((candidate) => key === candidate || key.startsWith(`${candidate}-`))
-    .sort((a, b) => b.length - a.length)[0] ?? (name.startsWith("Google ") ? "google" : null);
-  return { name: `Updates ${name}`, system: name, logo: logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null, state: "known" };
+  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? (String(raw).startsWith("treg:") ? plain(String(raw).slice(5), 60) : null);
+  return name ? { key, name, systemObject: false } : null;
+}
+function reviewDestinationFromTargets(targets) {
+  const resolved = [];
+  const seen = new Set();
+  for (const target of targets) {
+    if (!target || typeof target !== "object") continue;
+    const key = String(target.key ?? "").trim().toLowerCase();
+    const rawName = String(target.name ?? "").trim();
+    if (!key && !rawName) continue;
+    const systemObject = Boolean(target.systemObject || key === "black4");
+    const detail = typeof target.detail === "string" && target.detail.trim() ? plain(target.detail, 60) : null;
+    const label = systemObject ? (detail ? `Black 4 · ${detail}` : "Black 4") : plain(rawName || REVIEW_PROVIDER_NAMES[key] || key, 60);
+    const id = systemObject ? `black4:${detail ?? ""}` : key || label.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    resolved.push({ key: key || "unknown", label, logo: reviewLogoFor(key, label), systemObject });
+  }
+  if (!resolved.length) return null;
+  const system = resolved.map((entry) => entry.label).join(" + ");
+  const logos = resolved.map((entry) => entry.logo).filter(Boolean);
+  const systemObject = resolved.every((entry) => entry.systemObject);
+  return {
+    name: `Updates ${system}`,
+    system,
+    shortLabel: system,
+    logo: logos[0] ?? null,
+    logos,
+    systemObject,
+    state: "known",
+  };
+}
+function reviewDestination(item) {
+  if (!item || typeof item !== "object") return null;
+  const change = item.change;
+  if (change && typeof change === "object" && change.erased) {
+    return { name: "Request erased · never runs", state: "erased" };
+  }
+  if (Array.isArray(item.targets) && item.targets.length) {
+    const fromTargets = reviewDestinationFromTargets(item.targets);
+    if (fromTargets) return fromTargets;
+  }
+  if (change && typeof change === "object") {
+    const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
+    const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
+    if (recorded) {
+      let key = normalize(recorded).replace(/^catalog-/, "");
+      const endpoint = String(change.endpoint ?? "");
+      if (key === "black4") {
+        const detail = reviewBlack4Detail(endpoint, change.connection);
+        return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail, systemObject: true }]);
+      }
+      if (change.connector === "treg") {
+        // Treg connection keys often start with a customer's name: the pinned path names the service.
+        const path = endpoint.toLowerCase().split("?")[0];
+        const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
+        if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
+        else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
+        else if (/^\/admin\/api\//.test(path)) key = "shopify";
+        else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
+        else if (/^\/wp-json\//.test(path)) key = "wordpress";
+        else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+      }
+      if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
+      else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
+      else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
+      else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
+      else if (key === "prismic-mcp") key = "prismic";
+      else if (key === "google-marketing") {
+        // A hostname in the pinned request, not the agent's words.
+        let host = "";
+        try { host = new URL(endpoint).hostname; } catch {}
+        if (host === "googleads.googleapis.com") key = "google-ads";
+        else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
+        else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
+        else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+      }
+      const family = key.split("-")[0];
+      const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
+      const logo = reviewLogoFor(key, name);
+      return { name: `Updates ${name}`, system: name, shortLabel: name, logo, logos: logo ? [logo] : [], systemObject: false, state: "known" };
+    }
+  }
+  if (Array.isArray(item.brief?.connections) && item.brief.connections.length) {
+    const parsed = item.brief.connections.map(reviewTargetFromSlug).filter(Boolean);
+    const fromConnections = reviewDestinationFromTargets(parsed);
+    if (fromConnections) return fromConnections;
+  }
+  if (item.brief?.hubspotCreatedContactMarketing) {
+    return reviewDestinationFromTargets([{ key: "hubspot", name: "HubSpot" }]);
+  }
+  const wt = String(item.workType ?? "").trim().toLowerCase();
+  if (wt && Object.hasOwn(BLACK4_WORK_TYPES, wt)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_WORK_TYPES[wt], systemObject: true }]);
+  }
+  const isPureReport = item.brief?.reviewType === "report" && !(typeof item.card?.question === "string" && item.card.question.trim());
+  const area = typeof item.card?.area === "string" ? item.card.area.trim().toLowerCase() : "";
+  if (!isPureReport && area && Object.hasOwn(BLACK4_AREAS, area)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_AREAS[area], systemObject: true }]);
+  }
+  if (item.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
+  return null;
 }
 
 /** Where a review came from, when the server says (staff only): the Buzz
@@ -1044,6 +1175,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
      * showing the work), or null. Never a decision token. */
     preview: (businessId, assetId, key) => {
       const link = previews.get(reviewItemId(businessId, assetId, key))?.after;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
+    /** The page as it is now, from the review's own bundle (Platform Control's
+     * `beforePreviews`), to open live like the work; null without one. */
+    beforePreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.before;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
     receipt: (id) => receipts.get(id) ?? null,

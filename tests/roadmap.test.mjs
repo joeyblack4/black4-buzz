@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, createStore, createWorkStarter, findSimilarCards, parseFeedbackDraft } from "../src/roadmap/plugin.js";
+import { apply, buildAssigneeOptions, collectCommunityRoster, createStore, createWorkStarter, readSessionRoster, resolveAgentAssignee, resolveAssignee } from "../src/roadmap/plugin.js";
 
 const hex = (char) => char.repeat(64);
 const viewer = hex("a");
@@ -453,30 +453,6 @@ test("Board UI renders native Buzz board cards, search, list split, and inline c
   assert.match(panelUi.text(panelTree), /Ship native Buzz Roadmap UI/);
 });
 
-test("parseFeedbackDraft and findSimilarCards extract structured drafts and spot duplicates", () => {
-  const draft = parseFeedbackDraft("Black 4 feedback draft\nHubSpot OAuth stalls\nCategory: connector\nImpact: blocking\n\nReconnecting hangs after 1 hour.");
-  assert.deepEqual(draft, {
-    title: "HubSpot OAuth stalls",
-    details: "Reconnecting hangs after 1 hour.",
-    kind: "connector",
-    impact: "blocking",
-  });
-  const plain = parseFeedbackDraft("Black 4 feedback draft\nDark mode contrast\n\nHeader text looks faint.");
-  assert.deepEqual(plain, {
-    title: "Dark mode contrast",
-    details: "Header text looks faint.",
-    kind: "feature",
-    impact: "annoying",
-  });
-  assert.equal(parseFeedbackDraft("Regular chat message"), null);
-  const similar = findSimilarCards([
-    { id: "1", title: "Fix HubSpot OAuth token refresh", details: "Connector refresh loop", column: "now", upvotes: 4 },
-    { id: "2", title: "Ship weekly digest", details: "Email summary", column: "later", upvotes: 1 },
-  ], draft.title, draft.details);
-  assert.equal(similar.length, 1);
-  assert.equal(similar[0].id, "1");
-});
-
 test("store.move reorders cards within a column and moves cards across columns", async () => {
   const f = fixture();
   const a = await f.store.add({ title: "First item", details: "", column: "now" });
@@ -493,14 +469,13 @@ test("store.move reorders cards within a column and moves cards across columns",
   assert.equal(cards.find((x) => x.id === b.id).column, "done");
 });
 
-test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 voting, Shipped, My reports, DocumentEditor, and shortcuts", async (t) => {
+test("Public roadmap: roadmap_search_product, +1 voting, Shipped view, DocumentEditor, and shortcuts", async (t) => {
   const { settle } = await import("./fakes.mjs");
   const f = fixture();
   const ui = createMiniReact();
   t.after(() => { ui.cleanup(); f._stopUi?.(); });
   f.session.channels.subscribeList = () => () => {};
   const tools = new Map();
-  const accessories = new Map();
   const registeredPages = [];
   const shortcuts = new Map();
   const editorCalls = [];
@@ -509,18 +484,11 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
     { id: hex("1"), title: "HubSpot OAuth refresh fix", details: "Fixes hourly token drop.", column: "now", upvotes: 3, upvoted: false, shippedAt: null },
     { id: hex("2"), title: "Native Buzz Roadmap UI", details: "Kanban board and inspector.", column: "done", upvotes: 5, upvoted: true, shippedAt: "2026-11-30T10:00:00.000Z" },
   ];
-  const myReports = [
-    {
-      id: "11111111-1111-4111-8111-111111111111", receivedAt: "2026-11-29T12:00:00.000Z",
-      title: "HubSpot drops connection", details: "Stalls hourly.", kind: "connector", impact: "blocking",
-      state: "on_roadmap", card: { id: hex("1"), title: "HubSpot OAuth refresh fix", column: "now", shippedAt: null },
-    },
-  ];
   const identity = Object.freeze({ generation: 1, staff: false });
   const bridge = {
     snapshot: () => identity,
     subscribe: () => () => {},
-    supports: (name) => ["read_product_roadmap", "vote_product_roadmap_card", "submit_product_feedback", "read_my_product_feedback", "read_product_feedback", "triage_product_feedback"].includes(name),
+    supports: (name) => ["read_product_roadmap", "vote_product_roadmap_card"].includes(name),
     SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
     async call(_id, name, args) {
       bridgeCalls.push({ name, args });
@@ -530,7 +498,6 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
         const updated = publishedCards.find((c) => c.id === args.cardId);
         return { cardId: args.cardId, voted: updated.upvoted, upvotes: updated.upvotes };
       }
-      if (name === "read_my_product_feedback") return { reports: myReports };
       return {};
     },
   };
@@ -550,7 +517,7 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
     panels: { register() {} },
     conversation: {
       registerMessageAction() {},
-      registerAccessory: (entry) => accessories.set(entry.id, entry),
+      registerAccessory() {},
       ui: {
         Markdown: (props) => ui.React.createElement("div", null, props.content),
         DocumentEditor: (props) => { editorCalls.push(props); return ui.React.createElement("div", { "data-test-doc-editor": "" }, props.value); },
@@ -577,30 +544,23 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
   assert.equal(found.cards[0].title, "HubSpot OAuth refresh fix");
   assert.equal(found.cards[0].upvotes, 3);
 
-  // 2. Inline FeedbackDraftCard renders under formatted drafts, spots matching card, and upvotes inline.
-  const DraftCard = accessories.get("feedback-draft").component;
-  const draftMessage = { content: "Black 4 feedback draft\nHubSpot OAuth stalls\nCategory: connector\nImpact: blocking\n\nStalls after 1 hour." };
-  let draftTree = ui.expand(ui.React.createElement(DraftCard, { message: draftMessage }));
-  await settle();
-  draftTree = ui.expand(ui.React.createElement(DraftCard, { message: draftMessage }));
-  assert.match(ui.text(draftTree), /Already on roadmap · Now/);
-  assert.match(ui.text(draftTree), /Review & send to Black 4/);
-  const voteDraftBtn = ui.findAll(draftTree, (n) => n.type === "button" && ui.text(n).includes("+1 existing"))[0];
-  assert.ok(voteDraftBtn, "+1 existing button should render on matching draft card");
-  voteDraftBtn.props.onClick();
-  await settle();
-  assert.ok(bridgeCalls.some((c) => c.name === "vote_product_roadmap_card" && c.args.cardId === hex("1") && c.args.voted === true));
-
-  // 3. ProductBoard renders +1 buttons, Shipped changelog view, My reports tab, and registers shortcuts.
+  // 2. ProductBoard renders +1 buttons, Shipped changelog view, and registers shortcuts (no Send to Black 4 / My reports).
   const Board = registeredPages[0].component;
   const draw = () => ui.expand(ui.React.createElement(Board, {}));
   draw();
   await settle();
   let tree = draw();
   assert.match(ui.text(tree), /HubSpot OAuth refresh fix/);
-  assert.match(ui.text(tree), /My reports/);
   assert.match(ui.text(tree), /Shipped/);
+  assert.doesNotMatch(ui.text(tree), /My reports|Send to Black 4/);
   assert.ok(shortcuts.has("roadmap.next") && shortcuts.has("roadmap.search") && shortcuts.has("roadmap.col-now"));
+
+  // Upvote card directly from the board.
+  const voteBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).includes("+3"))[0];
+  assert.ok(voteBtn, "+3 upvote button should render");
+  voteBtn.props.onClick();
+  await settle();
+  assert.ok(bridgeCalls.some((c) => c.name === "vote_product_roadmap_card" && c.args.cardId === hex("1") && c.args.voted === true));
 
   // Switch to Shipped changelog view.
   const shippedTab = ui.findAll(tree, (n) => n.type === "button" && n.props?.role === "tab" && ui.text(n).trim() === "Shipped")[0];
@@ -609,17 +569,6 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
   tree = draw();
   assert.match(ui.text(tree), /Recently shipped/);
   assert.match(ui.text(tree), /Native Buzz Roadmap UI/);
-
-  // Switch to My reports tab and verify live linked card status.
-  const myReportsTab = ui.findAll(tree, (n) => n.type === "button" && n.props?.role === "tab" && ui.text(n).trim() === "My reports")[0];
-  assert.ok(myReportsTab, "My reports tab should render");
-  myReportsTab.props.onClick();
-  draw();
-  await settle();
-  tree = draw();
-  assert.match(ui.text(tree), /HubSpot drops connection/);
-  assert.match(ui.text(tree), /On roadmap · Now/);
-  assert.match(ui.text(tree), /Open on roadmap/);
 
   // Switch to Community roadmap and verify host DocumentEditor in card edit mode.
   await f.store.add({ title: "Local community card", details: "Editable context", column: "now" });
@@ -638,7 +587,7 @@ test("Slice 1 + 2: roadmap_search_product, FeedbackDraftCard accessory, +1 votin
   assert.equal(editorCalls[0].value, "Editable context");
 });
 
-test("Staff board shows unpublished indicator, customer demand counts, Feedback CountBadge, and Link to existing card", async (t) => {
+test("Staff board shows unpublished indicator and customer demand counts without standalone Feedback tab", async (t) => {
   const { settle } = await import("./fakes.mjs");
   const { createHash } = await import("node:crypto");
   const f = fixture();
@@ -651,31 +600,17 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
   f.session.channels.subscribeList = () => () => {};
   const localCard = await f.store.add({ title: "Fix HubSpot refresh", details: "Token rotation fix", column: "now" });
   const pubId = createHash("sha256").update("black4-product-roadmap-card:v1\0").update(localCard.id).digest("hex");
-  const triageCalls = [];
   const staffIdentity = Object.freeze({ generation: 7, staff: true });
   const bridge = {
     snapshot: () => staffIdentity,
     subscribe: () => () => {},
-    supports: () => true,
+    supports: (name) => ["read_product_roadmap", "publish_product_roadmap", "vote_product_roadmap_card"].includes(name),
     SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
-    async call(_id, name, args) {
+    async call(_id, name) {
       if (name === "read_product_roadmap") return {
         publication: { revision: hex("1"), publishedAt: "2026-11-29T10:00:00.000Z" },
         cards: [{ id: pubId, title: "Fix HubSpot refresh", details: "", column: "now", upvotes: 4, upvoted: false, shippedAt: null }],
       };
-      if (name === "read_product_feedback") return {
-        totalUntriaged: 2,
-        more: false,
-        reports: [{
-          id: "22222222-2222-4222-8222-222222222222", receivedAt: "2026-11-30T08:00:00.000Z",
-          title: "HubSpot stalls again", details: "Happens every hour.", reporter: "owner@customer.test",
-          state: "new", kind: "connector", impact: "blocking", linkedCardId: null,
-        }],
-      };
-      if (name === "triage_product_feedback") {
-        triageCalls.push(args);
-        return { id: args.id, outcome: args.outcome, linkedCardId: pubId };
-      }
       return {};
     },
   };
@@ -694,7 +629,6 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
   apply(ctx);
 
   const Board = registeredPages[0].component;
-  const Badge = registeredPages[0].badge;
   const draw = () => ui.expand(ui.React.createElement(Board, {}));
   draw();
   await settle();
@@ -707,67 +641,12 @@ test("Staff board shows unpublished indicator, customer demand counts, Feedback 
     tree = draw();
   }
 
-  // Unpublished indicator + customer demand count + Feedback badge count.
   assert.match(ui.text(tree), /Publish · Unsaved/);
   assert.match(ui.text(tree), /4 customers/);
-  const badgeTree = ui.expand(ui.React.createElement(Badge, {}));
-  assert.match(ui.text(badgeTree), /2/);
-
-  // Open Feedback tab, click Link to existing card, and link report to localCard.
-  const fbTab = ui.findAll(tree, (n) => n.type === "button" && n.props?.role === "tab" && ui.text(n).includes("Feedback"))[0];
-  assert.ok(fbTab, "Feedback tab should render for staff");
-  fbTab.props.onClick();
-  draw();
-  await settle();
-  tree = draw();
-  assert.match(ui.text(tree), /HubSpot stalls again/);
-  assert.match(ui.text(tree), /Connector/);
-  assert.match(ui.text(tree), /Blocking/);
-  const linkBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "Link to existing card")[0];
-  assert.ok(linkBtn, "Link to existing card button should render");
-  linkBtn.props.onClick();
-  tree = draw();
-  const confirmLinkBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "Link")[0];
-  assert.ok(confirmLinkBtn, "Link action button should render in picker dialog");
-  confirmLinkBtn.props.onClick();
-  await settle();
-  assert.deepEqual(triageCalls, [{
-    id: "22222222-2222-4222-8222-222222222222",
-    outcome: "linked",
-    rawCardId: localCard.id,
-  }]);
+  assert.doesNotMatch(ui.text(tree), /\bFeedback\b/);
 });
 
-test("Roadmap defers Send to Black 4 message action and agent instructions when ai.black4 handles feedback", () => {
-  const f = fixture();
-  const actions = [];
-  const instructions = [];
-  let bridge = { handlesFeedback: true, snapshot: () => ({ generation: 1, staff: false }), subscribe: () => () => {} };
-  let stop;
-  const ctx = {
-    react: {},
-    effect(setup) { stop = setup(); },
-    reflect: { get: (name) => (name === "black4Roadmap" ? bridge : undefined) },
-    relay: { snapshot: () => ({ origin, viewer, session: f.session, status: "ready" }), subscribe: () => () => {} },
-    pages: { register() {} },
-    panels: { register() {} },
-    conversation: { registerMessageAction: (entry) => actions.push(entry), registerAccessory() {} },
-    agents: { addTool() {}, addInstructions: (entry) => instructions.push(entry), snapshot: () => ({ running: [] }) },
-  };
-  apply(ctx);
-  const sendAction = actions.find((entry) => entry.id === "send-product-feedback");
-  const feedbackInstr = instructions.find((entry) => entry.id === "product-feedback");
-  assert.ok(sendAction && feedbackInstr);
-  assert.equal(sendAction.matches({ content: "Need a feature", delivery: "seen" }, f.session), false);
-  assert.equal(feedbackInstr.when({ relay: origin }), false);
-  // Older ai.black4 without handlesFeedback falls back cleanly to Roadmap.
-  bridge = { snapshot: () => ({ generation: 1, staff: false }), subscribe: () => () => {} };
-  assert.equal(sendAction.matches({ content: "Need a feature", delivery: "seen" }, f.session), true);
-  assert.equal(feedbackInstr.when({ relay: origin }), true);
-  stop?.();
-});
-
-test("Buzz-native Roadmap renders aurora status pill, quick filter pills, private capture styling, and inspector demand/linked-report details", async (t) => {
+test("Buzz-native Roadmap renders aurora status pill, quick filter pills, private capture styling, and inspector demand details", async (t) => {
   const { settle } = await import("./fakes.mjs");
   const { createHash } = await import("node:crypto");
   const f = fixture();
@@ -791,21 +670,12 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   const bridge = {
     snapshot: () => staffIdentity,
     subscribe: () => () => {},
-    supports: () => true,
+    supports: (name) => name !== "list_roadmap_items" && name !== "save_roadmap_item",
     SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
     async call(_id, name) {
       if (name === "read_product_roadmap") return {
         publication: { revision: f.relay.head.id, publishedAt: "2026-12-05T10:00:00.000Z" },
         cards: [{ id: pubId, title: card.title, details: card.details, column: "now", upvotes: 14, upvoted: false, shippedAt: null }],
-      };
-      if (name === "read_product_feedback") return {
-        totalUntriaged: 1,
-        more: false,
-        reports: [{
-          id: "33333333-3333-4333-8333-333333333333", receivedAt: "2026-12-04T08:00:00.000Z",
-          title: "Analysts stuck editing MCP JSON", details: "Single button after verification would save hours.",
-          reporter: "ops@acme.test", state: "new", kind: "feature", impact: "blocking", linkedCardId: pubId,
-        }],
       };
       return {};
     },
@@ -852,7 +722,7 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   assert.match(ui.text(tree), /Idea from a private chat/);
   assert.doesNotMatch(ui.text(tree), /One-click MCP onboarding/);
 
-  // Reset to All and open the published card inspector to verify demand strip + linked feedback.
+  // Reset to All and open the published card inspector to verify demand strip.
   const allBtn = ui.findAll(tree, (n) => n.type === "button" && ui.text(n).trim() === "All")[0];
   allBtn.props.onClick();
   tree = draw();
@@ -860,10 +730,411 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   cardBtn.props.onClick();
   tree = draw();
   assert.match(ui.text(tree), /\+14 customer requests/);
-  assert.match(ui.text(tree), /1 linked report/);
   assert.match(ui.text(tree), /Published to customers/);
-  assert.match(ui.text(tree), /Linked customer feedback/);
-  assert.match(ui.text(tree), /Analysts stuck editing MCP JSON/);
   assert.match(ui.text(tree), /Open thread →/);
   assert.match(ui.text(tree), /J\/K navigate/);
+});
+
+test("Roadmap never crashes when a community has no #roadmap channel (data.cards regression)", async (t) => {
+  const { settle } = await import("./fakes.mjs");
+  const f = fixture();
+  const ui = createMiniReact();
+  t.after(() => { ui.cleanup(); f._stopUi?.(); });
+  f.channels.clear();
+  f.channels.set(product.id, product); // No #roadmap channel at all
+  f.session.channels.subscribeList = () => () => {};
+  const registeredPages = [];
+  const ctx = {
+    react: ui.React,
+    effect(setup) { f._stopUi = setup(); },
+    reflect: { get: () => undefined },
+    relay: { snapshot: () => ({ origin: "wss://meadowlark.communities.buzz.xyz", viewer, scope: `wss://meadowlark.communities.buzz.xyz:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => registeredPages.push(entry) },
+    panels: { register() {} },
+    conversation: { registerMessageAction() {}, registerAccessory() {} },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  };
+  apply(ctx);
+  const Board = registeredPages[0].component;
+  const draw = () => ui.expand(ui.React.createElement(Board, {}));
+  assert.doesNotThrow(() => draw());
+  await settle();
+  const tree = draw();
+  assert.match(ui.text(tree), /Join #roadmap/);
+});
+
+test("Customer community opens its business roadmap beside Black 4 public roadmap, and staff sees all customers", async (t) => {
+  const { settle } = await import("./fakes.mjs");
+  const f = fixture();
+  const ui = createMiniReact();
+  t.after(() => { ui.cleanup(); f._stopUi?.(); });
+  f.channels.clear();
+  f.channels.set(product.id, product);
+  f.session.channels.subscribeList = () => () => {};
+
+  const meadowlarkOrigin = "wss://meadowlark.communities.buzz.xyz";
+  const businesses = [
+    { businessId: "business-meadowlark", name: "Meadowlark", status: "active", buzzCommunity: { host: "meadowlark.communities.buzz.xyz" } },
+    { businessId: "business-northwind", name: "Northwind", status: "active", buzzCommunity: { host: "northwind.communities.buzz.xyz" } },
+  ];
+  const allItems = [
+    {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      businessId: "business-meadowlark",
+      businessName: "Meadowlark",
+      title: "Select CRM with leadership",
+      details: "Decide between two finalists before Q2.",
+      stage: "now",
+      position: 0,
+      kind: "decision",
+      waitingOn: "customer",
+      ownerName: "Jordan",
+      workstream: "CRM",
+      visibility: "shared",
+      decisionOutcome: "",
+      sourceUrl: null,
+      linkedProductCardId: null,
+      createdBy: "owner@meadowlark.test",
+      createdByAgent: "Advisor",
+      createdAt: "2026-12-08T10:00:00.000Z",
+      updatedAt: "2026-12-08T10:00:00.000Z",
+      completedAt: null,
+      archivedAt: null,
+    },
+    {
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      businessId: "business-northwind",
+      businessName: "Northwind",
+      title: "Unblock warehouse sync",
+      details: "Grant read permissions on staging.",
+      stage: "next",
+      position: 0,
+      kind: "blocker",
+      waitingOn: "black4",
+      ownerName: "",
+      workstream: "Data",
+      visibility: "internal",
+      decisionOutcome: "",
+      sourceUrl: null,
+      linkedProductCardId: null,
+      createdBy: "staff@black4.test",
+      createdByAgent: null,
+      createdAt: "2026-12-08T11:00:00.000Z",
+      updatedAt: "2026-12-08T11:00:00.000Z",
+      completedAt: null,
+      archivedAt: null,
+    },
+  ];
+
+  const makeBridge = (identity) => ({
+    snapshot: () => identity,
+    subscribe: () => () => {},
+    supports: (name) => ["list_businesses", "list_roadmap_items", "save_roadmap_item", "read_product_roadmap", "vote_product_roadmap_card"].includes(name),
+    SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
+    async call(_id, name, args = {}) {
+      if (name === "list_businesses") return { businesses: identity.staff ? businesses : [businesses[0]] };
+      if (name === "list_roadmap_items") {
+        const filtered = allItems.filter((item) => (!args.businessId || item.businessId === args.businessId) && (identity.staff || item.visibility === "shared"));
+        return {
+          items: filtered,
+          total: filtered.length,
+          hasMore: false,
+          counts: {
+            total: filtered.length,
+            now: filtered.filter((i) => i.stage === "now").length,
+            next: filtered.filter((i) => i.stage === "next").length,
+            later: filtered.filter((i) => i.stage === "later").length,
+            done: filtered.filter((i) => i.stage === "done").length,
+            waitingOnBlack4: filtered.filter((i) => i.stage !== "done" && i.waitingOn === "black4").length,
+            waitingOnCustomer: filtered.filter((i) => i.stage !== "done" && i.waitingOn === "customer").length,
+            decisions: filtered.filter((i) => i.stage !== "done" && i.kind === "decision").length,
+            blockers: filtered.filter((i) => i.stage !== "done" && i.kind === "blocker").length,
+          },
+        };
+      }
+      if (name === "read_product_roadmap") return { publication: { revision: hex("5"), publishedAt: "2026-12-08T12:00:00.000Z" }, cards: [] };
+      return {};
+    },
+  });
+
+  // 1) Customer in Meadowlark's community sees Meadowlark Roadmap + Black 4 public roadmap.
+  const customerBridge = makeBridge(Object.freeze({ generation: 11, staff: false }));
+  const customerPages = [];
+  apply({
+    react: ui.React,
+    effect(setup) { f._stopUi = setup(); },
+    reflect: { get: (name) => name === "black4Roadmap" ? customerBridge : undefined },
+    relay: { snapshot: () => ({ origin: meadowlarkOrigin, viewer, scope: `${meadowlarkOrigin}:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => customerPages.push(entry) },
+    panels: { register() {} },
+    conversation: { registerMessageAction() {}, registerAccessory() {} },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  });
+  const waitForText = async (drawFn, uiInst, pattern) => {
+    let tree = drawFn();
+    for (let i = 0; i < 40 && !pattern.test(uiInst.text(tree)); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      await settle();
+      tree = drawFn();
+    }
+    return tree;
+  };
+  const CustomerBoard = customerPages[0].component;
+  const drawCustomer = () => ui.expand(ui.React.createElement(CustomerBoard, {}));
+  const custTree = await waitForText(drawCustomer, ui, /Select CRM with leadership/);
+  assert.match(ui.text(custTree), /Meadowlark Roadmap/);
+  assert.match(ui.text(custTree), /Meadowlark roadmap/);
+  assert.match(ui.text(custTree), /Black 4 public roadmap/);
+  assert.match(ui.text(custTree), /Select CRM with leadership/);
+  assert.match(ui.text(custTree), /Waiting on Meadowlark/);
+  assert.doesNotMatch(ui.text(custTree), /Unblock warehouse sync/);
+
+  // 2) Staff in Black 4's community sees Customer Roadmaps portfolio across both businesses.
+  const ui2 = createMiniReact();
+  t.after(() => ui2.cleanup());
+  const staffOrigin = "wss://black4.communities.buzz.xyz";
+  const staffBridge = makeBridge(Object.freeze({ generation: 12, staff: true }));
+  const staffPages = [];
+  let stopStaff;
+  t.after(() => stopStaff?.());
+  apply({
+    react: ui2.React,
+    effect(setup) { stopStaff = setup(); },
+    reflect: { get: (name) => name === "black4Roadmap" ? staffBridge : undefined },
+    relay: { snapshot: () => ({ origin: staffOrigin, viewer, scope: `${staffOrigin}:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => staffPages.push(entry) },
+    panels: { register() {} },
+    conversation: { registerMessageAction() {}, registerAccessory() {} },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  });
+  const StaffBoard = staffPages[0].component;
+  const drawStaff = () => ui2.expand(ui2.React.createElement(StaffBoard, {}));
+  const staffTree = await waitForText(drawStaff, ui2, /Unblock warehouse sync/);
+  assert.match(ui2.text(staffTree), /Customer Roadmaps/);
+  assert.match(ui2.text(staffTree), /Select CRM with leadership/);
+  assert.match(ui2.text(staffTree), /Unblock warehouse sync/);
+  assert.match(ui2.text(staffTree), /Northwind/);
+  assert.match(ui2.text(staffTree), /Internal/);
+});
+
+test("Black 4 Core embeds Roadmap without colliding on any messageAction, instruction, page, panel, accessory, or tool ID", async (t) => {
+  const core = await import("../plugins/black4/plugin.js");
+  const ui = createMiniReact();
+  const cleanups = [];
+  t.after(() => {
+    ui.cleanup();
+    for (const stop of cleanups) { try { stop?.(); } catch {} }
+  });
+  const seen = {
+    pages: new Set(),
+    panels: new Set(),
+    messageActions: new Set(),
+    accessories: new Set(),
+    instructions: new Set(),
+    tools: new Set(),
+  };
+  const registerUnique = (bucket, id) => {
+    assert.ok(typeof id === "string" && id.length > 0, `${bucket} id must be non-empty`);
+    assert.equal(seen[bucket].has(id), false, `duplicate ${bucket} id "${id}" in ai.black4`);
+    seen[bucket].add(id);
+    return () => seen[bucket].delete(id);
+  };
+  const provided = new Map();
+  const ctx = {
+    pluginOwner: { id: "ai.black4", revision: "test" },
+    react: ui.React,
+    host: { request: async () => ({ status: 503, headers: {}, body: "" }) },
+    relay: { snapshot: () => ({ status: "idle" }), subscribe: () => () => {} },
+    browser: { available: () => false },
+    settingsCards: { register: () => () => {} },
+    pages: { register: (entry) => registerUnique("pages", entry.id) },
+    panels: { register: (entry) => registerUnique("panels", entry.id) },
+    conversation: {
+      registerMessageAction: (entry) => registerUnique("messageActions", entry.id),
+      registerAccessory: (entry) => registerUnique("accessories", entry.id),
+      registerLink: () => () => {},
+      registerTool: () => () => {},
+    },
+    agents: {
+      addInstructions: (entry) => registerUnique("instructions", entry.id),
+      addTool: (entry) => registerUnique("tools", entry.name),
+      snapshot: () => ({ running: [] }),
+      subscribe: () => () => {},
+    },
+    effect: (setup) => { const stop = setup(); if (typeof stop === "function") cleanups.push(stop); },
+    on: () => () => {},
+    provide: (name, value) => { provided.set(name, value); },
+    reflect: { get: (name) => provided.get(name) },
+    plugin: ({ apply: childApply }) => {
+      childApply(ctx);
+      return { dispose() {} };
+    },
+  };
+  core.apply(ctx);
+  assert.equal(seen.pages.has("board"), true, "ai.black4 should register Roadmap board page");
+  assert.equal(seen.panels.has("board"), true, "ai.black4 should register Roadmap board panel");
+  assert.equal(seen.messageActions.has("save-to-roadmap"), true);
+  assert.equal(seen.messageActions.has("send-product-feedback"), false);
+  assert.equal(seen.instructions.has("product-feedback"), false);
+  assert.equal(seen.instructions.has("roadmap-capture"), true);
+  assert.equal(seen.accessories.has("feedback-draft"), false);
+  assert.equal(seen.accessories.has("typed-feedback-receipt"), false);
+  assert.equal(seen.tools.has("roadmap_search"), true);
+  assert.equal(seen.tools.has("roadmap_capture"), true);
+});
+
+test("readSessionRoster separates humans and agents, skips archived users, and reports unhydrated channel members", () => {
+  const humanA = hex("1");
+  const humanB = hex("2");
+  const botKey = hex("3");
+  const archivedKey = hex("4");
+  const missingKey = hex("5");
+  const profiles = new Map([
+    [humanA, { name: "Alex", picture: "https://cdn.example/alex.png" }],
+    [humanB, { displayName: "Morgan", name: "fallback", nameIsFallback: true }],
+    [botKey, { name: "Helper Bot", isAgent: true, picture: "https://cdn.example/bot.png" }],
+    [archivedKey, { name: "Former Member", archived: true }],
+  ]);
+  const session = {
+    profiles: { snapshot: () => profiles },
+    channels: {
+      list: () => ({
+        channels: [
+          { id: "general", archived: false, members: [humanA, botKey, missingKey] },
+          { id: "old", archived: true, members: [hex("6")] },
+        ],
+      }),
+    },
+  };
+  const res = readSessionRoster(session, { viewer: humanA, label: "Meadowlark" });
+  assert.deepEqual([...res.humans.keys()], [humanA, humanB]);
+  assert.deepEqual([...res.agents.keys()], [botKey]);
+  assert.equal(res.humans.get(humanA).name, "Alex");
+  assert.equal(res.humans.get(humanA).isViewer, true);
+  assert.equal(res.humans.get(humanA).picture, "https://cdn.example/alex.png");
+  assert.equal(res.humans.get(humanB).name, "Morgan");
+  assert.equal(res.humans.get(humanB).isViewer, false);
+  assert.equal(res.agents.get(botKey).name, "Helper Bot");
+  assert.equal(res.agents.get(botKey).isAgent, true);
+  assert.equal(res.agents.get(botKey).picture, "https://cdn.example/bot.png");
+  assert.deepEqual(res.missing, [missingKey]);
+});
+
+test("collectCommunityRoster merges customer and Black 4 humans and agents for dual co-assignment", () => {
+  const viewerKey = hex("1");
+  const custHuman = hex("2");
+  const staffOnly = hex("3");
+  const sharedStaff = hex("4");
+  const custAgent = hex("8");
+  const staffAgent = hex("9");
+  const custProfiles = new Map([
+    [viewerKey, { name: "Alex" }],
+    [custHuman, { name: "Taylor", picture: "https://cdn.example/taylor.png" }],
+    [sharedStaff, { name: "Jordan" }],
+    [custAgent, { name: "Atlas", isAgent: true, picture: "https://cdn.example/atlas.png" }],
+  ]);
+  const staffProfiles = new Map([
+    [viewerKey, { name: "Alex", picture: "https://cdn.example/alex.png" }],
+    [sharedStaff, { name: "Jordan", picture: "https://cdn.example/jordan.png" }],
+    [staffOnly, { name: "Casey" }],
+    [staffAgent, { name: "Scout", isAgent: true }],
+  ]);
+  const custSession = { profiles: { snapshot: () => custProfiles } };
+  const staffSession = { profiles: { snapshot: () => staffProfiles } };
+  const communityReader = {
+    snapshot: () => ({
+      viewer: viewerKey,
+      memberships: [{ id: "https://meadowlark.communities.buzz.xyz" }],
+    }),
+    retained: ({ communityOrigin }) => communityOrigin === "https://meadowlark.communities.buzz.xyz"
+      ? { session: custSession }
+      : null,
+  };
+  const collected = collectCommunityRoster({
+    target: { session: staffSession, origin: "https://black4.communities.buzz.xyz", viewer: viewerKey },
+    communityReader,
+    targetBusiness: { id: "business-meadowlark", name: "Meadowlark", host: "meadowlark.communities.buzz.xyz" },
+  });
+  assert.deepEqual(collected.humans.map((p) => p.name), ["Alex", "Jordan", "Taylor", "Casey"]);
+  assert.deepEqual(collected.agents.map((a) => a.name), ["Atlas", "Scout"]);
+  assert.equal(collected.humans[0].isViewer, true);
+  assert.equal(collected.humans[0].picture, "https://cdn.example/alex.png");
+  assert.equal(collected.humans[1].picture, "https://cdn.example/jordan.png");
+  assert.equal(collected.humans[3].staffOnly, true);
+  assert.equal(collected.agents[0].staffOnly, undefined);
+  assert.equal(collected.agents[1].staffOnly, true);
+
+  const ownerOpts = buildAssigneeOptions(collected.humans, "", "", { emptyLabel: "No human owner" });
+  assert.equal(ownerOpts.options[0].label, "No human owner");
+  assert.equal(ownerOpts.options[1].label, "Alex (You)");
+  assert.equal(ownerOpts.options[4].label, "Casey (Black 4)");
+  // Resolving strips "(You)" / "(Black 4)" suffixes so clean display names are saved.
+  assert.deepEqual(ownerOpts.resolve(viewerKey), { pubkey: viewerKey, name: "Alex" });
+  assert.deepEqual(ownerOpts.resolve(staffOnly), { pubkey: staffOnly, name: "Casey" });
+  assert.deepEqual(ownerOpts.resolve(""), { pubkey: "", name: "" });
+
+  const agentOpts = buildAssigneeOptions(collected.agents, "", "", { emptyLabel: "No agent", fallbackPrefix: "Agent" });
+  assert.equal(agentOpts.options[0].label, "No agent");
+  assert.equal(agentOpts.options[1].label, "Atlas");
+  assert.equal(agentOpts.options[2].label, "Scout (Black 4)");
+  assert.deepEqual(agentOpts.resolve(staffAgent), { pubkey: staffAgent, name: "Scout" });
+
+  // Preserves out-of-roster pubkey or legacy ownerName without clobbering.
+  const outsideKey = hex("7");
+  const preserved = buildAssigneeOptions(collected.humans, outsideKey, "Sam");
+  assert.equal(preserved.value, outsideKey);
+  assert.equal(preserved.options.some((o) => o.id === outsideKey && o.label === "Sam"), true);
+  assert.deepEqual(preserved.resolve(outsideKey), { pubkey: outsideKey, name: "Sam" });
+
+  const legacy = buildAssigneeOptions(collected.humans, "", "Legacy Exec");
+  assert.equal(legacy.value, "__legacy__");
+  assert.deepEqual(legacy.resolve("__legacy__"), { pubkey: "", name: "Legacy Exec" });
+
+  // Both human owner and agent resolve live Buzz names + pictures independently on the same card.
+  const card = { ownerPubkey: custHuman, ownerName: "Old Name", agentPubkey: custAgent, agentName: "Old Bot" };
+  assert.deepEqual(resolveAssignee(card, collected.byPubkey, viewerKey), {
+    pubkey: custHuman, name: "Taylor", picture: "https://cdn.example/taylor.png", isViewer: false,
+  });
+  assert.deepEqual(resolveAgentAssignee(card, collected.byPubkey), {
+    pubkey: custAgent, name: "Atlas", picture: "https://cdn.example/atlas.png",
+  });
+  assert.deepEqual(resolveAssignee({ ownerPubkey: outsideKey, ownerName: "Sam" }, collected.byPubkey, viewerKey), {
+    pubkey: outsideKey, name: "Sam", picture: undefined, isViewer: false,
+  });
+  assert.deepEqual(resolveAgentAssignee({ agentPubkey: outsideKey, agentName: "Helper" }, collected.byPubkey), {
+    pubkey: outsideKey, name: "Helper", picture: undefined,
+  });
+
+  // Killed or removed agents gracefully fall off and become unassigned while keeping the human owner intact.
+  const killedAgent = hex("f");
+  const removedAgent = hex("e");
+  const archivedProfiles = new Map([
+    [custHuman, { name: "Taylor", picture: "https://cdn.example/taylor.png" }],
+    [custAgent, { name: "Atlas", isAgent: true }],
+    [killedAgent, { name: "Retired Bot", isAgent: true, archived: true }],
+  ]);
+  const liveRoster = collectCommunityRoster({
+    target: {
+      session: { profiles: { snapshot: () => archivedProfiles } },
+      origin: "https://meadowlark.communities.buzz.xyz",
+      viewer: custHuman,
+    },
+    targetBusiness: { id: "business-meadowlark", name: "Meadowlark", host: "meadowlark.communities.buzz.xyz" },
+  });
+  // Archived/killed agent falls off to null; human owner remains intact.
+  const killedCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: killedAgent, agentName: "Retired Bot" };
+  assert.equal(resolveAgentAssignee(killedCard, liveRoster, "meadowlark.communities.buzz.xyz"), null);
+  assert.equal(resolveAssignee(killedCard, liveRoster, custHuman).name, "Taylor");
+  // Completely removed agent (no longer in hydrated community profiles) also falls off to null.
+  const removedCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: removedAgent, agentName: "Gone Bot" };
+  assert.equal(resolveAgentAssignee(removedCard, liveRoster, "meadowlark.communities.buzz.xyz"), null);
+  // Active agent still resolves normally.
+  const activeCard = { ownerPubkey: custHuman, ownerName: "Taylor", agentPubkey: custAgent, agentName: "Atlas" };
+  assert.equal(resolveAgentAssignee(activeCard, liveRoster, "meadowlark.communities.buzz.xyz").name, "Atlas");
+  // Dropdown with dropMissing=true resets a dead/removed agent cleanly to "" ("No agent").
+  const droppedOpts = buildAssigneeOptions(liveRoster.agents, "", "", { emptyLabel: "No agent", dropMissing: true });
+  assert.equal(droppedOpts.value, "");
+  assert.equal(droppedOpts.options.some((o) => o.id === killedAgent || o.id === removedAgent), false);
+  // For an unopened customer community in staff portfolio view, cached agent name is preserved until hydrated.
+  assert.equal(resolveAgentAssignee(removedCard, liveRoster, "northwind.communities.buzz.xyz").name, "Gone Bot");
 });

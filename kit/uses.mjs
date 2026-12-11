@@ -57,7 +57,7 @@ export function collect() {
     for (const level of variants.Header.level) parts.push(h(ui.Header, { title: "T", subtitle: "S", eyebrow: "E", actions: "a", level }));
     parts.push(h(ui.IconButton, { label: "L", glyph: "back", large: true, disabled: true }), h(ui.IconButton, { label: "L", glyph: "refresh" }));
     parts.push(h(ui.PanelHeader, { title: "T", navigation: "n", actions: ["a"] }), h(ui.PanelHeader, { title: "T", glyph: "decisions" }), h(ui.Page, { label: "P", header: "h" }, "x"), h(ui.Page, { label: "P", fill: true }, "x"),
-      h(ui.PanelBody, null, "x"), h(ui.Subview, { header: "h" }, "x"), h(ui.Fill, null, "x"), h(ui.Toolbar, { trailing: "t" }, "x"), h(ui.EmptyState, { glyph: "inbox", title: "T", description: "D", action: "a" }),
+      h(ui.PanelBody, null, "x"), h(ui.PanelBody, { narrow: true }, "x"), h(ui.Subview, { header: "h" }, "x"), h(ui.Fill, null, "x"), h(ui.Toolbar, { trailing: "t" }, "x"), h(ui.EmptyState, { glyph: "inbox", title: "T", description: "D", action: "a" }),
       ...variants.Badge.tone.map((tone) => h(ui.Badge, { tone }, "B")),
       h(ui.SearchField, { value: "q", onChange() {} }), h(ui.SearchField, { value: "", onChange() {}, width: "12rem", shortcut: "/" }),
       h(ui.BoardWorkspace, { label: "B", board: h(ui.BoardColumns, { label: "C" },
@@ -89,6 +89,8 @@ export function collect() {
       h(ui.MediaPair, { before: "data:image/png;base64,", after: "data:image/png;base64," }), h(ui.MediaPair, { after: null, loading: true }),
       h(ui.DecisionBar, { status: "s" }, "x"), h(ui.DecisionBar, { stacked: true }, "x"), h(ui.DecisionBar, null),
       h(ui.Skeleton, { layout: "item" }), h(ui.Skeleton, { layout: "list" }), h(ui.Skeleton, { layout: "board" }),
+      h(ui.ChoiceCards, { label: "L", value: "a", options: [{ id: "a", title: "A", description: "d" }, { id: "b", title: "B", disabled: true }], onChange() {} }),
+      h(ui.ChoiceCards, { label: "L", value: "a", variant: "default", size: "sm", options: [{ id: "a", title: "A" }] }),
       h(ui.Checkbox, { checked: true, label: "L", onCheckedChange() {} }), h(ui.Checkbox, { checked: false, size: "sm", disabled: true, label: "L", onCheckedChange() {} }),
       h(ui.ListGroup, { label: "L", count: 2 }, h(ui.SelectRow, { title: "T", subtitle: "S", meta: "2h", selected: true, picked: true, onPick() {}, onOpen() {} }),
         h(ui.SelectRow, { title: "T", quiet: true, onOpen() {} })),
@@ -96,7 +98,7 @@ export function collect() {
       h(ui.Byline, { avatar: "a", name: "N", app: "A", origin: "O", originGlyph: "clock" }), h(ui.Byline, { name: "N", origin: "O", originGlyph: "message", onOrigin() {} }),
       h(ui.Canvas, { label: "L", toolbar: ["t"] }, h(ui.CanvasImage, { src: "s", alt: "A" })), h(ui.CanvasImage, { alt: "A" }), h(ui.Layers, null, "a", "b"), h(ui.Byline, { name: "N", badge: "Signed", detail: "D", origin: "O" }), h(ui.QuietLine, { glyph: "money" }, "q"), ui.Question("q"), ui.Permits("p"), h(ui.Article, { label: "L" }, "x"),
       h(ui.Tabs, { label: "L", value: "a", variant: "segmented", items: [{ value: "a", label: "A" }], onChange() {} }),
-      h(ui.MessageCard, { label: "L" }, h(ui.MessageRow, { title: "T", subtitle: "S", onOpen() {} }), h(ui.MessageRow, { title: "T", loading: true })),
+      h(ui.MessageCard, { label: "L" }, h(ui.MessageRow, { title: "T", subtitle: "S", onOpen() {} }), h(ui.MessageRow, { title: "T", subtitle: "S", onActivate() {}, actions: ["a"] }), h(ui.MessageRow, { title: "T", loading: true })),
       ui.Title("t"), ui.Heading("h"), ui.Paragraph("p"), ui.Caption("c"), ui.Strong("s"), ui.Lines("a", "b"), ui.Line("l", { role: "status" }), ui.Line("l", { danger: true }), ui.Pre("p"));
     // The agent parts, with a pack avatar, a photo and no picture.
     const pack = ui.AVATARS[0].url;
@@ -111,6 +113,7 @@ export function collect() {
       // Fleet / Command Center parts
       h(ui.StatusDot, { tone: "ok", label: "Ok" }), h(ui.StatusDot, { tone: "unknown" }),
       h(ui.StatusBadge, { tone: "down" }, "Down"), h(ui.StatusBadge, { tone: "unknown" }, "Unknown"),
+      h(ui.QuotaMeters, null, h(ui.QuotaMeter, { label: "Weekly", percent: 40, detail: "Resets tomorrow" })),
       h(ui.Kbd, null, "⌘K"),
       h(ui.ActivityStrip, { segments: [{ id: "ok", label: "Healthy", count: 3, tone: "ok" }, { id: "u", label: "Unknown", count: 1, tone: "unknown" }], activeId: "ok", onSelect() {}, sparkline: [{ id: "c1", label: "Alpha", value: 3, tone: "working" }] }),
       h(ui.AttentionLane, { items: [{ id: "i1", severity: "down", title: "Host down", detail: "Mini offline", jump: { communityId: "c1" } }], onSelect() {}, onJump() {}, onToggle() {} }),

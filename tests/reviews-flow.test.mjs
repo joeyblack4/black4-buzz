@@ -227,7 +227,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   const queueReads = () => a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args);
   options.find((option) => option.props["data-value"] === SPRING.path).props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path }, "the server filters: the queue is capped");
+  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path, embed: false }, "the server filters: the queue is capped");
   view = a.page();
   assert.match(a.label(view), /1 of 1/, "the count is the filtered count");
   assert.match(a.label(view), /Change the hero\?/);
@@ -239,7 +239,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(JSON.stringify(badge), /2 decisions waiting/, "the dock badge still counts the whole queue");
   options.find((option) => option.props["data-value"] === "none").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: "none" });
+  assert.deepEqual(queueReads().at(-1), { goal: "none", embed: false });
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
@@ -534,7 +534,7 @@ test("the Customer menu: every business the server counts, with its count; choos
     "the server's counts, including a business the capped list doesn't hold");
   options.find((option) => option.props["data-value"] === "business-crumb").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb" }, "the server filters by business");
+  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb", embed: false }, "the server filters by business");
   assert.match(a.label(a.page()), /Change the hero\?/, "its first decision opens");
 });
 

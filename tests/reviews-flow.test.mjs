@@ -101,6 +101,12 @@ async function app(t, options = {}) {
     for (const child of node.children ?? []) { const found = find(child, test); if (found) return found; }
     return null;
   };
+  const all = (node, test, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (test(node)) out.push(node);
+    for (const child of node.children ?? []) all(child, test, out);
+    return out;
+  };
   const text = (node) => typeof node === "string" ? node : !node || typeof node !== "object" ? "" : (node.children ?? []).map(text).join(" ");
   const label = (node) => text(node).replace(/\s+/g, " ").trim();
   const panel = (target = LINK) => expand(registered.panel.component({ target }));
@@ -108,7 +114,7 @@ async function app(t, options = {}) {
   const button = (view, words) => find(view, (node) => node.type === "button" && label(node) === words);
   /** The panel once its review is read (the first render asks; the next shows it). */
   const shown = async (target) => { panel(target); await settle(); return panel(target); };
-  return { reviews, mcp, tools, registered, panel, page, shown, button, find, label, text, expand };
+  return { reviews, mcp, tools, registered, panel, page, shown, button, find, all, label, text, expand };
 }
 const decided = (a) => a.reviews.calls.filter((call) => call.name === "decide_review_item");
 
@@ -351,7 +357,9 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   assert.ok(a.button(view, "Expand"), "collapsed card shows Expand");
   assert.ok(a.button(view, "Full view"), "collapsed card shows Full view");
   assert.match(a.label(view), /Change the hero\?/, "first question visible in collapsed strip");
-  assert.match(a.label(view), /Crumb & Co · copy-bot · Mira · Updates Shopify/, "quiet context line in collapsed strip");
+  assert.match(a.label(view), /Crumb & Co · copy-bot · Mira/, "quiet context line in collapsed strip");
+  assert.match(a.label(view), /Updates Shopify/, "underlying tool chip in collapsed strip");
+  assert.ok(a.all(view, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml")).length >= 2, "collapsed strip renders the underlying tool logo tile and chip mark");
   assert.match(a.label(view), /Waiting for you/, "status badge in collapsed strip");
 
   // Full view navigates to the Reviews dock page directly for this review (without opening the side panel).
@@ -621,4 +629,26 @@ test("focus: a link to one decision opens it across the whole page; Show list br
   await settle();
   view = a.page();
   assert.ok(list(view), "Show list brings the queue back");
+});
+
+test("Black 4 system object reviews show the Black 4 logo and target label in both queue and detail views", async (t) => {
+  const a = await app(t);
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, {
+    workType: "document_feedback",
+    card: { ...hero.card, area: "Agent jobs" },
+    targets: [{ provider: "black4", label: "Black 4", objectLabel: "Jobs", isBlack4System: true }],
+  });
+  const detail = await a.shown();
+  assert.match(a.label(detail), /Updates Black 4 · Jobs/, "detail view explicitly identifies the Black 4 system object");
+  const detailLogos = a.all(detail, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
+  assert.ok(detailLogos.length >= 2, "detail view renders the Black 4 logo in header and context chip");
+
+  a.page();
+  await settle();
+  await settle();
+  const queueView = a.page();
+  assert.match(a.label(queueView), /Updates Black 4 · Jobs/, "queue shows the Black 4 system object label");
+  const queueLogos = a.all(queueView, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
+  assert.ok(queueLogos.length >= 1, "queue renders the Black 4 logo");
 });

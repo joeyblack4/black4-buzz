@@ -5266,13 +5266,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
-  const Chip = ({ label, glyph, picture, title, tone }) =>
-    h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
-      // `picture`: a product's own mark (a data URL) in place of a glyph.
-      picture ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true },
-        h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
+  const Chip = ({ label, glyph, picture, pictures, title, tone }) => {
+    const marks = Array.isArray(pictures) && pictures.length ? pictures.filter(Boolean).slice(0, 3) : picture ? [picture] : [];
+    return h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
+      // `picture` / `pictures`: product marks (data URLs) on a crisp light tile so SVGs read clearly in light & dark mode.
+      marks.length ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", gap: "2px" } },
+        ...marks.map((src, idx) => h("span", { key: idx, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "16px", height: "16px", borderRadius: "4px", background: "#fff", padding: "1px", boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
+          h("img", { src, alt: "", width: 14, height: 14, style: { display: "block", width: "100%", height: "100%", objectFit: "contain" } }))))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  };
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
   const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
@@ -5508,7 +5511,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "0 0 auto" } }, meta) : null),
                 subtitle ? h("span", { className: "text-body-sm text-subtle", style: { maxInlineSize: "64ch", overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, subtitle) : null,
                 chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
-                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, tone: chip.tone }))) : null,
+                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
@@ -6277,10 +6280,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
-  const LogoTile = ({ src, size = 20 }) => h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center",
-    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.3), background: "#fff",
-    boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
-  h("img", { src, alt: "", width: Math.round(size * 0.7), height: Math.round(size * 0.7), style: { display: "block" } }));
+  const LogoTile = ({ src, size = 20, title, accent = false }) => h("span", { "aria-hidden": true, title, style: { display: "inline-flex", alignItems: "center",
+    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.28), background: "#fff",
+    boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
+  h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
 
   /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
    * or its image when `src` is given. */
@@ -6741,6 +6744,7 @@ export { buzzUi };
 // party. Brand marks remain the property of their respective owners.
 /** By Platform Control's provider key (providerLogoKey). */
 const REVIEW_PROVIDER_LOGOS = Object.freeze({
+  "black4": BLACK4_MARK,
   "acumatica": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNzAiIGhlaWdodD0iNzAiIHZpZXdCb3g9IjAgMCA3MCA3MCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZyBmaWx0ZXI9InVybCgjZmlsdGVyMF9kXzMxMjdfMTA3KSI+PHBhdGggZD0iTTU3LjAwMSAzNy4yMTI3VjUyLjk5ODNINDEuMjE1M0MzNi44NDkxIDUyLjk5ODMgMzIuOTMwNyA1MS4yMDcxIDMwLjA3NTggNDguMzUyMkMyNy4yMjEgNDUuNDk3NCAyNS40Mjk3IDQxLjUyMyAyNS40Mjk3IDM3LjIxMjdDMjUuNDI5NyAzNi41OTcgMjUuNDg1NyAzNS45ODEyIDI1LjU0MTYgMzUuMzY1NEMyOC40NTI1IDM5LjAwNCAzMi44NzQ3IDQxLjI5OTEgMzcuODU2NyA0MS4yOTkxSDQ1LjMwMTdWMzMuNzk4MUM0NS4zMDE3IDI4LjgxNjEgNDMuMDA2NiAyNC4zOTM5IDM5LjM2ODEgMjEuNDgzQzM5LjkyNzggMjEuNDI3MSA0MC41NDM2IDIxLjM3MTEgNDEuMTU5MyAyMS4zNzExQzQ5Ljg5MTggMjEuNDI3MSA1Ny4wMDEgMjguNDgwMiA1Ny4wMDEgMzcuMjEyN1oiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8zMTI3XzEwNykiLz48cGF0aCBkPSJNMzAuMDE3MSA0OC4zNTIxQzMyLjg3MiA1MS4yMDcgMzYuODQ2NCA1Mi45OTgyIDQxLjE1NjYgNTIuOTk4MkgzNC45OTkxQzI4Ljk1MzYgNTIuOTk4MiAyMy40MTE4IDUwLjUzNTIgMTkuNDM3NCA0Ni41NjA4QzE1LjQ2MyA0Mi41ODY0IDEzIDM3LjEwMDcgMTMgMzAuOTk5MUMxMyAxOC44NTIgMjIuODUyIDkgMzQuOTk5MSA5QzM4LjU4MTcgOSA0MS45OTYzIDkuODk1NjQgNDUuMDE5MSAxMS40MDdDNDIuODkxOSAxMC4zNDM1IDQwLjM3MyA5LjcyNzcxIDM3Ljg1NCA5LjcyNzcxQzMzLjQ4NzcgOS43Mjc3MSAyOS41NjkzIDExLjUxOSAyNi43MTQ1IDE0LjM3MzhDMjMuODU5NiAxNy4yMjg3IDIyLjA2ODMgMjEuMjAzMSAyMi4wNjgzIDI1LjUxMzNDMjIuMDY4MyAyNy4zNjA2IDIyLjQwNDIgMjkuMTUxOSAyMi45NjQgMzAuODMxMkMyMy41Nzk3IDMyLjUxMDUgMjQuNDE5NCAzNC4wMjE5IDI1LjQ4MyAzNS4zNjU0QzI1LjQyNyAzNS45ODExIDI1LjM3MSAzNi41OTY5IDI1LjM3MSAzNy4yMTI2QzI1LjQyNyA0MS41Nzg5IDI3LjE2MjMgNDUuNDk3MyAzMC4wMTcxIDQ4LjM1MjFaIiBmaWxsPSJ1cmwoI3BhaW50MV9saW5lYXJfMzEyN18xMDcpIi8+PHBhdGggZD0iTTU2Ljk5ODkgMzAuOTk5OVYzNy4yMTM0QzU2Ljk5ODkgMjguNDgxIDQ5Ljk0NTggMjEuNDI3OCA0MS4yMTMzIDIxLjQyNzhDMzMuMDk2NiAyMS40Mjc4IDI2LjQzNTMgMjcuNTI5MyAyNS41Mzk2IDM1LjM2NjJDMjQuNDc2MSAzNC4wMjI3IDIzLjU4MDQgMzIuNTExMyAyMy4wMjA2IDMwLjgzMkMyMi40MDQ5IDI5LjE1MjcgMjIuMTI1IDI3LjQxNzQgMjIuMTI1IDI1LjUxNDFDMjIuMTI1IDIxLjE0NzkgMjMuOTE2MyAxNy4yMjk1IDI2Ljc3MTEgMTQuMzc0NkMyOS42MjYgMTEuNTE5OCAzMy42MDA0IDkuNzI4NTIgMzcuOTEwNiA5LjcyODUyQzQwLjQyOTYgOS43Mjg1MiA0Mi44OTI2IDEwLjM0NDMgNDUuMDc1NyAxMS40MDc4SDQ1LjEzMTdDNTIuMTI4OSAxNS4wNDY0IDU2Ljk5ODkgMjIuNDkxNCA1Ni45OTg5IDMwLjk5OTlaIiBmaWxsPSJ1cmwoI3BhaW50Ml9saW5lYXJfMzEyN18xMDcpIi8+PC9nPjxkZWZzPjxmaWx0ZXIgaWQ9ImZpbHRlcjBfZF8zMTI3XzEwNyIgeD0iMCIgeT0iMCIgd2lkdGg9IjcwIiBoZWlnaHQ9IjcwIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiLz48ZmVDb2xvck1hdHJpeCBpbj0iU291cmNlQWxwaGEiIHR5cGU9Im1hdHJpeCIgdmFsdWVzPSIwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAxMjcgMCIgcmVzdWx0PSJoYXJkQWxwaGEiLz48ZmVPZmZzZXQgZHk9IjQiLz48ZmVHYXVzc2lhbkJsdXIgc3RkRGV2aWF0aW9uPSIyIi8+PGZlQ29tcG9zaXRlIGluMj0iaGFyZEFscGhhIiBvcGVyYXRvcj0ib3V0Ii8+PGZlQ29sb3JNYXRyaXggdHlwZT0ibWF0cml4IiB2YWx1ZXM9IjAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAuMjUgMCIvPjxmZUJsZW5kIG1vZGU9Im5vcm1hbCIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0iZWZmZWN0MV9kcm9wU2hhZG93XzMxMjdfMTA3Ii8+PGZlQmxlbmQgbW9kZT0ibm9ybWFsIiBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJlZmZlY3QxX2Ryb3BTaGFkb3dfMzEyN18xMDciIHJlc3VsdD0ic2hhcGUiLz48L2ZpbHRlcj48bGluZWFyR3JhZGllbnQgaWQ9InBhaW50MF9saW5lYXJfMzEyN18xMDciIHgxPSIyOS43NTg3IiB5MT0iNDguMzc0NyIgeDI9IjUzLjI0MjEiIHkyPSIzNC4yMDciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBzdG9wLWNvbG9yPSIjMDA2NDlDIi8+PHN0b3Agb2Zmc2V0PSIwLjExIiBzdG9wLWNvbG9yPSIjMDg3NUFDIi8+PHN0b3Agb2Zmc2V0PSIwLjM3IiBzdG9wLWNvbG9yPSIjMUE5QUNGIi8+PHN0b3Agb2Zmc2V0PSIwLjYyIiBzdG9wLWNvbG9yPSIjMjhCNUU5Ii8+PHN0b3Agb2Zmc2V0PSIwLjgzIiBzdG9wLWNvbG9yPSIjMzBDNkY5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMzNDQ0ZGIi8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9InBhaW50MV9saW5lYXJfMzEyN18xMDciIHgxPSIzNS4xMTkzIiB5MT0iNi45NzIwNSIgeDI9IjI0LjQ2MzMiIHkyPSI1MS43MjcxIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzAwNjQ5QyIvPjxzdG9wIG9mZnNldD0iMC4xMSIgc3RvcC1jb2xvcj0iIzA4NzVBQyIvPjxzdG9wIG9mZnNldD0iMC4zNyIgc3RvcC1jb2xvcj0iIzFBOUFDRiIvPjxzdG9wIG9mZnNldD0iMC42MiIgc3RvcC1jb2xvcj0iIzI4QjVFOSIvPjxzdG9wIG9mZnNldD0iMC44MyIgc3RvcC1jb2xvcj0iIzMwQzZGOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzMzQ0NGRiIvPjwvbGluZWFyR3JhZGllbnQ+PGxpbmVhckdyYWRpZW50IGlkPSJwYWludDJfbGluZWFyXzMxMjdfMTA3IiB4MT0iNTYuNTE2NyIgeTE9IjMwLjczMyIgeDI9IjIzLjc3MzkiIHkyPSIxOS4zMDIxIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzAwNjQ5QyIvPjxzdG9wIG9mZnNldD0iMC4xMSIgc3RvcC1jb2xvcj0iIzA4NzVBQyIvPjxzdG9wIG9mZnNldD0iMC4zNyIgc3RvcC1jb2xvcj0iIzFBOUFDRiIvPjxzdG9wIG9mZnNldD0iMC42MiIgc3RvcC1jb2xvcj0iIzI4QjVFOSIvPjxzdG9wIG9mZnNldD0iMC44MyIgc3RvcC1jb2xvcj0iIzMwQzZGOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzMzQ0NGRiIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjwvc3ZnPgo=",
   "ahrefs": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjIiIGhlaWdodD0iNjIiIHZpZXdCb3g9IjAgMCA2MiA2MiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNMTYuNzYzMiAxOC41MzE1SDM4LjQ0NFYyNC42MzkzTDMwLjI5MDMgMjUuMjY3N0MxNy4xMjQ2IDI2LjI1MjcgMTMgMjkuNzUxMyAxMyAzOS41Mzg1VjQxLjUxNDJDMTMgNDguNjkyMiAxOC4wMTc1IDUzIDI1LjcyNDYgNTNDMzEuODE1OCA1MyAzNS4yOTIxIDUxLjU2MjIgMzkuNjEzMyA0Ny4xNDI3SDQwLjMwOTZWNTEuODEyNUg0OVY5SDE2Ljc2MzJWMTguNTMxNVpNMzguNDQ0IDM5LjE3NjVDMzUuNzg2MyA0MS44NzA5IDMxLjcyNTQgNDMuNjY1NCAyOC40MDg3IDQzLjY2NTRDMjQuODI2MyA0My42NjU0IDIzLjMwNiA0Mi4zMTgxIDIzLjM5MTIgMzkuMzU3NEMyMy40ODE2IDM1LjIyNTMgMjQuNzU3OSAzNC4yNDAyIDMxLjg5NTUgMzMuNjExOUwzOC40MzMyIDMyLjk4MzZMMzguNDQ0IDM5LjE3NjVaIiBmaWxsPSIjRkY4RDAwIi8+PC9zdmc+",
   "airtable": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2MiIgaGVpZ2h0PSI2MiIgZmlsbD0ibm9uZSIgdmlld0JveD0iMCAwIDYyIDYyIj48ZyBjbGlwLXBhdGg9InVybCgjQSkiPjxwYXRoIGQ9Ik0yOC40MDEgMTMuNDU5bC0xNi4xOTggNi43MDNhMS4wOSAxLjA5IDAgMCAwIC4wMTUgMi4wMTJsMTYuMjY2IDYuNDVjMS40MjkuNTY3IDMuMDIxLjU2NyA0LjQ1IDBMNDkuMiAyMi4xNzNhMS4wOSAxLjA5IDAgMCAwIC4wMTUtMi4wMTFsLTE2LjE5OC02LjcwM2MtMS40NzgtLjYxMS0zLjEzOC0uNjExLTQuNjE2IDAiIGZpbGw9IiNmY2I0MDAiLz48cGF0aCBkPSJNMzIuMTUyIDMyLjE0NlY0OC4yNmMwIC43NjYuNzczIDEuMjkxIDEuNDg1IDEuMDA5bDE4LjEyNS03LjAzNWMuMjAyLS4wOC4zNzUtLjIxOS40OTgtLjM5OXMuMTg4LS4zOTIuMTg3LS42MVYyNS4xMTFjMC0uNzY2LS43NzMtMS4yOTEtMS40ODUtMS4wMDlsLTE4LjEyNSA3LjAzNWMtLjIwMi4wOC0uMzc1LjIxOS0uNDk4LjM5OXMtLjE4Ny4zOTItLjE4Ny42MDl6IiBmaWxsPSIjMThiZmZmIi8+PHBhdGggZD0iTTI3LjkxOSAzMi45NzdsLTUuMzc5IDIuNTk3LS41NDYuMjY0LTExLjM1NSA1LjQ0MWMtLjcyLjM0Ny0xLjYzOS0uMTc3LTEuNjM5LS45NzdWMjUuMTc4YzAtLjI4OS4xNDgtLjUzOS4zNDctLjcyNy4wODItLjA4MS4xNzQtLjE1MS4yNzUtLjIwNi4yNzEtLjE2My42NTgtLjIwNi45ODctLjA3NmwxNy4yMTkgNi44MjNjLjg3NS4zNDcuOTQ0IDEuNTczLjA5IDEuOTg2eiIgZmlsbD0iI2Y4MmI2MCIvPjxwYXRoIGQ9Ik0yNy45MTkgMzIuOTc3bC01LjM3OSAyLjU5N0w5LjM0NyAyNC40NTFjLjA4Mi0uMDgxLjE3NC0uMTUxLjI3NS0uMjA2LjI3MS0uMTYzLjY1OC0uMjA2Ljk4Ny0uMDc2bDE3LjIxOSA2LjgyM2MuODc1LjM0Ny45NDQgMS41NzMuMDkgMS45ODZ6IiBmaWxsPSIjMDAwIiBmaWxsLW9wYWNpdHk9Ii4yNSIvPjwvZz48ZGVmcz48Y2xpcFBhdGggaWQ9IkEiPjxwYXRoIGZpbGw9IiNmZmYiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDkgMTMpIiBkPSJNMCAwaDQ0djM2LjgzOEgweiIvPjwvY2xpcFBhdGg+PC9kZWZzPjwvc3ZnPg==",
@@ -6879,6 +6883,7 @@ function reviewListed(queue) {
       out.push({ id: reviewItemId(review.businessId, review.assetId, item.key), businessId: review.businessId, businessName: review.businessName,
         assetId: review.assetId, reviewTitle: review.title, key: item.key, version: item.version, title: item.title, question: item.question,
         stake: item.stake, age: item.age, brief: item.brief, workType: item.workType, threadId: item.threadId ?? review.threadId ?? null,
+        targets: Array.isArray(item.targets) ? item.targets : null, change: item.change ?? null,
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
         assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
@@ -7047,9 +7052,11 @@ function reviewHeadline({ question, title, reviewTitle } = {}) {
  * `{ name, state: "known" | "erased" | "report" }`, or null when nothing is
  * pinned. `report`: a document's feedback, which writes nothing. */
 const REVIEW_PROVIDER_NAMES = Object.freeze({
+  black4: "Black 4",
   "google-tag-manager": "Google Tag Manager", "google-ads": "Google Ads", "google-analytics": "Google Analytics", "search-console": "Google Search Console",
   "google-workspace": "Google Workspace", "google-marketing": "Google Marketing", "google-calendar": "Google Calendar", "google-drive": "Google Drive",
   "google-docs": "Google Docs", "google-sheets": "Google Sheets", "google-slides": "Google Slides", "microsoft-graph": "Microsoft 365",
+  "microsoft-ads": "Microsoft Advertising", "bing-ads": "Microsoft Advertising", "prismic-mcp": "Prismic",
   "zoho-crm": "Zoho CRM", "zoho-campaigns": "Zoho Campaigns",
   acumatica: "Acumatica", ahrefs: "Ahrefs", airtable: "Airtable", asana: "Asana", canva: "Canva", framer: "Framer",
   github: "GitHub", gitlab: "GitLab", google: "Google", granola: "Granola", hubspot: "HubSpot", klaviyo: "Klaviyo", linear: "Linear",
@@ -7057,47 +7064,175 @@ const REVIEW_PROVIDER_NAMES = Object.freeze({
   slack: "Slack", stripe: "Stripe", trello: "Trello", twitter: "X", x: "X", woocommerce: "WooCommerce", wordpress: "WordPress",
   zoho: "Zoho", linkedin: "LinkedIn",
 });
-function reviewDestination(item) {
-  if (item?.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
-  const change = item?.change;
-  if (!change || typeof change !== "object") return null;
-  if (change.erased) return { name: "Request erased · never runs", state: "erased" };
+const BLACK4_WORK_TYPES = Object.freeze({
+  job_review: "Jobs", standing_work: "Jobs", black4_job: "Jobs",
+  skill_upkeep: "Skills", black4_skill: "Skills", skill_note: "Skill notes",
+  meaning: "Meaning", black4_meaning: "Meaning",
+  context_switch: "Context", black4_context: "Context", managed_app_release: "Apps",
+});
+const BLACK4_AREAS = Object.freeze({
+  "agent jobs": "Jobs", "black 4 jobs": "Jobs", "standing work": "Jobs", jobs: "Jobs",
+  "skill library": "Skills", "black 4 skills": "Skills", skills: "Skills", "skill notes": "Skill notes",
+  meaning: "Meaning", "semantic views": "Meaning",
+  "black 4 context": "Context", "context source": "Context", "managed apps": "Apps",
+});
+function reviewBlack4Detail(endpoint, connection) {
+  const path = String(endpoint ?? "").trim().toLowerCase();
+  if (path.startsWith("/standing-work/")) return "Jobs";
+  if (/^\/skills\/[^/]+\/notes\//.test(path)) return "Skill notes";
+  if (path.startsWith("/skills/")) return "Skills";
+  if (path.startsWith("/meaning/")) return "Meaning";
+  if (path.startsWith("/managed-app/")) return "Apps";
+  if (path.startsWith("/context/")) return "Context";
+  const label = String(connection ?? "").trim().toLowerCase();
+  if (label === "black 4 jobs" || label === "jobs") return "Jobs";
+  if (label === "skill notes") return "Skill notes";
+  if (label === "black 4 skill library" || label === "skills") return "Skills";
+  if (label === "meaning") return "Meaning";
+  if (label === "managed apps" || label === "apps") return "Apps";
+  if (label === "context source" || label === "context") return "Context";
+  return null;
+}
+function reviewLogoFor(key, name = "") {
+  const normalized = String(key ?? "").toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/^catalog-/, "");
+  if (normalized === "black4") return REVIEW_PROVIDER_LOGOS.black4 ?? null;
+  if (normalized === "prismic-mcp") return REVIEW_PROVIDER_LOGOS.prismic ?? null;
+  if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(normalized)) return REVIEW_PROVIDER_LOGOS.microsoft ?? null;
+  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS)
+    .filter((candidate) => normalized === candidate || normalized.startsWith(`${candidate}-`))
+    .sort((a, b) => b.length - a.length)[0]
+    ?? (name.startsWith("Google ") ? "google" : name.startsWith("Microsoft ") ? "microsoft" : name.startsWith("Zoho ") ? "zoho" : null);
+  return logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null;
+}
+function reviewTargetFromSlug(raw) {
   const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
-  const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
-  if (!recorded) return null;
-  let key = normalize(recorded).replace(/^catalog-/, "");
-  const endpoint = String(change.endpoint ?? "");
-  if (change.connector === "treg") {
-    // Treg connection keys often start with a customer's name: the pinned path names the service.
-    const path = endpoint.toLowerCase().split("?")[0];
-    const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
-    if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
-    else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
-    else if (/^\/admin\/api\//.test(path)) key = "shopify";
-    else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
-    else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+  if (String(raw).startsWith("black4:")) {
+    const token = normalize(String(raw).slice("black4:".length));
+    const detail = ({ jobs: "Jobs", job: "Jobs", "standing-work": "Jobs", skills: "Skills", skill: "Skills", "skill-notes": "Skill notes", meaning: "Meaning", apps: "Apps", "managed-app": "Apps", context: "Context", goals: "Goals", roadmap: "Roadmap" })[token] ?? null;
+    return { key: "black4", name: "Black 4", detail, systemObject: true };
   }
-  if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
-  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
-  else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
-  else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
-  else if (key === "google-marketing") {
-    // A hostname in the pinned request, not the agent's words.
-    let host = "";
-    try { host = new URL(endpoint).hostname; } catch {}
-    if (host === "googleads.googleapis.com") key = "google-ads";
-    else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
-    else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
-    else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+  const stripped = normalize(String(raw).replace(/^treg:/i, "")).replace(/^(?:catalog|connection|conn)-/, "");
+  let key = stripped;
+  if (/^google-ads(?:-|$)/.test(stripped)) key = "google-ads";
+  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(stripped)) key = "google-analytics";
+  else if (/^(?:google-)?search-console(?:-|$)/.test(stripped)) key = "search-console";
+  else if (/^google-tag-manager(?:-|$)/.test(stripped)) key = "google-tag-manager";
+  else if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(stripped)) key = "microsoft-ads";
+  else {
+    const prefix = Object.keys(REVIEW_PROVIDER_LOGOS)
+      .filter((candidate) => candidate !== "black4" && (stripped === candidate || stripped.startsWith(`${candidate}-`)))
+      .sort((a, b) => b.length - a.length)[0];
+    if (prefix) key = prefix;
+    else {
+      const segs = stripped.split("-");
+      const token = Object.keys(REVIEW_PROVIDER_LOGOS).find((candidate) => candidate !== "black4" && candidate !== "x" && candidate !== "google" && !candidate.includes("-") && segs.includes(candidate));
+      if (token) key = token;
+    }
   }
   const family = key.split("-")[0];
-  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
-  // Its mark, chosen as Platform Control chooses it (providerLogoKey): the exact
-  // provider key, or a key the recorded one starts with; any other Google product, Google's.
-  // The longest match wins, so google-ads is Google Ads' mark, not Google's.
-  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS).filter((candidate) => key === candidate || key.startsWith(`${candidate}-`))
-    .sort((a, b) => b.length - a.length)[0] ?? (name.startsWith("Google ") ? "google" : null);
-  return { name: `Updates ${name}`, system: name, logo: logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null, state: "known" };
+  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? (String(raw).startsWith("treg:") ? plain(String(raw).slice(5), 60) : null);
+  return name ? { key, name, systemObject: false } : null;
+}
+function reviewDestinationFromTargets(targets) {
+  const resolved = [];
+  const seen = new Set();
+  for (const target of targets) {
+    if (!target || typeof target !== "object") continue;
+    const key = String(target.key ?? "").trim().toLowerCase();
+    const rawName = String(target.name ?? "").trim();
+    if (!key && !rawName) continue;
+    const systemObject = Boolean(target.systemObject || key === "black4");
+    const detail = typeof target.detail === "string" && target.detail.trim() ? plain(target.detail, 60) : null;
+    const label = systemObject ? (detail ? `Black 4 · ${detail}` : "Black 4") : plain(rawName || REVIEW_PROVIDER_NAMES[key] || key, 60);
+    const id = systemObject ? `black4:${detail ?? ""}` : key || label.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    resolved.push({ key: key || "unknown", label, logo: reviewLogoFor(key, label), systemObject });
+  }
+  if (!resolved.length) return null;
+  const system = resolved.map((entry) => entry.label).join(" + ");
+  const logos = resolved.map((entry) => entry.logo).filter(Boolean);
+  const systemObject = resolved.every((entry) => entry.systemObject);
+  return {
+    name: `Updates ${system}`,
+    system,
+    shortLabel: system,
+    logo: logos[0] ?? null,
+    logos,
+    systemObject,
+    state: "known",
+  };
+}
+function reviewDestination(item) {
+  if (!item || typeof item !== "object") return null;
+  const change = item.change;
+  if (change && typeof change === "object" && change.erased) {
+    return { name: "Request erased · never runs", state: "erased" };
+  }
+  if (Array.isArray(item.targets) && item.targets.length) {
+    const fromTargets = reviewDestinationFromTargets(item.targets);
+    if (fromTargets) return fromTargets;
+  }
+  if (change && typeof change === "object") {
+    const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
+    const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
+    if (recorded) {
+      let key = normalize(recorded).replace(/^catalog-/, "");
+      const endpoint = String(change.endpoint ?? "");
+      if (key === "black4") {
+        const detail = reviewBlack4Detail(endpoint, change.connection);
+        return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail, systemObject: true }]);
+      }
+      if (change.connector === "treg") {
+        // Treg connection keys often start with a customer's name: the pinned path names the service.
+        const path = endpoint.toLowerCase().split("?")[0];
+        const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
+        if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
+        else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
+        else if (/^\/admin\/api\//.test(path)) key = "shopify";
+        else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
+        else if (/^\/wp-json\//.test(path)) key = "wordpress";
+        else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+      }
+      if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
+      else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
+      else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
+      else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
+      else if (key === "prismic-mcp") key = "prismic";
+      else if (key === "google-marketing") {
+        // A hostname in the pinned request, not the agent's words.
+        let host = "";
+        try { host = new URL(endpoint).hostname; } catch {}
+        if (host === "googleads.googleapis.com") key = "google-ads";
+        else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
+        else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
+        else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+      }
+      const family = key.split("-")[0];
+      const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
+      const logo = reviewLogoFor(key, name);
+      return { name: `Updates ${name}`, system: name, shortLabel: name, logo, logos: logo ? [logo] : [], systemObject: false, state: "known" };
+    }
+  }
+  if (Array.isArray(item.brief?.connections) && item.brief.connections.length) {
+    const parsed = item.brief.connections.map(reviewTargetFromSlug).filter(Boolean);
+    const fromConnections = reviewDestinationFromTargets(parsed);
+    if (fromConnections) return fromConnections;
+  }
+  if (item.brief?.hubspotCreatedContactMarketing) {
+    return reviewDestinationFromTargets([{ key: "hubspot", name: "HubSpot" }]);
+  }
+  const wt = String(item.workType ?? "").trim().toLowerCase();
+  if (wt && Object.hasOwn(BLACK4_WORK_TYPES, wt)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_WORK_TYPES[wt], systemObject: true }]);
+  }
+  const isPureReport = item.brief?.reviewType === "report" && !(typeof item.card?.question === "string" && item.card.question.trim());
+  const area = typeof item.card?.area === "string" ? item.card.area.trim().toLowerCase() : "";
+  if (!isPureReport && area && Object.hasOwn(BLACK4_AREAS, area)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_AREAS[area], systemObject: true }]);
+  }
+  if (item.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
+  return null;
 }
 
 /** Where a review came from, when the server says (staff only): the Buzz
@@ -7893,7 +8028,20 @@ function reviewScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
     Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
-    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs } = ui;
+    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs, LogoTile } = ui;
+
+  /** Shared chip props for the underlying tool / Black 4 system object being updated. */
+  const destinationChipProps = (destination, compact = false) => ({
+    label: compact && destination.shortLabel ? destination.shortLabel : destination.name,
+    picture: destination.logos?.length > 1 ? undefined : (destination.logo ?? undefined),
+    pictures: destination.logos?.length > 1 ? destination.logos : undefined,
+    tone: destination.systemObject ? "green" : undefined,
+    title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name,
+  });
+  /** Clear, unmistakable logo tile for rows and collapsed cards when a target tool is known. */
+  const destinationTile = (destination, size = 32) => (destination?.state === "known" && destination.logo
+    ? h(LogoTile, { src: destination.logo, size, title: destination.name, accent: destination.systemObject })
+    : null);
 
   const CONNECTION_TEXT = {
     starting: "Connecting to Black 4…",
@@ -8240,8 +8388,7 @@ function reviewScreens(React, store, bridge) {
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
-        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
-          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
+        destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
@@ -8273,8 +8420,9 @@ function reviewScreens(React, store, bridge) {
     const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
     const goalChips = ownGoals.length ? ownGoals : reviewListed(store.queue).find((candidate) => candidate.assetId === review.assetId && candidate.key === item.key)?.goals ?? [];
     const contextChips = [
+      destination?.state === "known" ? h(Chip, { key: "target", ...destinationChipProps(destination) }) : null,
       ...goalChips.map((goal) => h(Chip, { key: `goal-${goal.id ?? goal.title}`, label: `Goal: ${goal.title}`, tone: "purple" })),
-    ];
+    ].filter(Boolean);
     // Keyed by version too: a new version is a new card, with nothing carried over.
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
@@ -8397,24 +8545,25 @@ function reviewScreens(React, store, bridge) {
       const { maker } = reviewByline(review, item);
       const makerProfile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
       const makerName = makerProfile?.name || maker.name;
-      const contextLine = [review.businessName, makerName, destination?.name, assigneeLabel].filter(Boolean).join(" · ");
+      const contextLine = [review.businessName, makerName, assigneeLabel].filter(Boolean).join(" · ");
       const pictureKind = store.pictureKind(review.businessId, review.assetId, item.key);
       const queuedEntry = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
       const thumbnail = (queuedEntry ? store.queuePicture(queuedEntry) : null)
         ?? (pictureKind ? store.picture(review.businessId, review.assetId, item.key, pictureKind) : null);
-      const avatar = thumbnail
-        ? null
-        : h(Avatar, { name: makerName, picture: makerProfile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" });
+      const toolMark = destinationTile(destination, 32);
+      const avatar = toolMark
+        ?? (thumbnail ? null : h(Avatar, { name: makerName, picture: makerProfile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }));
       const expandInline = () => setManualExpanded(true);
       return h(MessageCard, { key: `${id}@${item.version}`, label: headline },
         h(MessageRow, {
           title: headline,
           subtitle: contextLine,
-          thumbnail,
+          thumbnail: toolMark ? null : thumbnail,
           avatar,
           onActivate: expandInline,
           activateLabel: `Expand ${headline}`,
           actions: [
+            destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
             onFullView ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view") : null,
@@ -8440,8 +8589,7 @@ function reviewScreens(React, store, bridge) {
         h(Byline, { review, item, size: "tiny" })),
       h(Actions, { key: "controls" },
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
-        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
-          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
+        destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
         h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
         onFullView ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onFullView }, "Full view") : null),
@@ -8523,9 +8671,14 @@ function reviewScreens(React, store, bridge) {
     return h(Stack, { gap: 4 },
       filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
       attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length, tone: "attention" },
-        ...attention.map((entry) => h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
-          selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
-          onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) }))) : null,
+        ...attention.map((entry) => {
+          const entryDestination = reviewDestination(entry);
+          return h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
+            avatar: destinationTile(entryDestination, 28),
+            chips: entryDestination?.state === "known" ? [destinationChipProps(entryDestination, true)] : undefined,
+            selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
+            onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
+        })) : null,
       ...groups.map((group) => h(ListGroup, { key: group.businessId, label: group.businessName, count: group.items.length },
         ...group.items.map((entry) => {
           const { question, stake } = questionOf(entry);
@@ -8533,14 +8686,17 @@ function reviewScreens(React, store, bridge) {
           const { maker } = reviewByline(null, entry);
           const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
+          const cachedItem = store.cachedReview(entry.businessId, entry.assetId)?.items?.find((candidate) => candidate.key === entry.key);
+          const entryDestination = reviewDestination(cachedItem ?? entry);
           const assigned = reviewAssigneeLabel(entry);
           const rowChips = [
+            entryDestination?.state === "known" ? destinationChipProps(entryDestination, true) : null,
             assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null,
             stake ? { label: stake, glyph: STAKE_GLYPH[entry.stakeKind] ?? undefined, tone: entry.stakeKind === "risk" ? "amber" : undefined } : null,
           ].filter(Boolean);
           return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || bylineWords(null, entry), meta: entry.age,
             chips: rowChips,
-            avatar: h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
+            avatar: destinationTile(entryDestination, 32) ?? h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
             picked: onPick ? picked?.has(entry.id) : undefined, pickLabel: `Select ${question}`,

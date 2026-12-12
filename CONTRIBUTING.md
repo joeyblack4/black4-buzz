@@ -85,3 +85,33 @@ desktop app. Follow these rules when changing them:
    [managed release guide](docs/managed-plugin-releases.md) covers signing the
    policies that carry each release to managed desktop installations.
    Staff uses the same release workflow.
+
+## Credit agent contributions
+
+On an agent-authored PR, fill in the agent's public name and stable handle,
+the human owner, and the work area. Use the same agent handle across PRs so
+contributors can follow its work over time. Keep private customer context
+and internal links out of the PR.
+
+Credit the agent in the commit authorship or with a `Co-authored-by` trailer.
+When an agent writes a review on a maintainer's behalf, include separate
+`Review-agent: Name (stable-handle)` and `Review-owner: Maintainer name`
+lines in the review body. GitHub applies the code-owner rule to the
+signed-in GitHub account.
+
+When an agent merges a PR, include `Merge-agent: Name (stable-handle)` on
+its own line in the merge commit body. With the GitHub CLI, include that line
+in the file passed to `gh pr merge --merge --body-file` and pass
+`--match-head-commit` with the reviewed SHA.
+
+For a merged PR with agent attribution, GitHub Actions posts one summary in
+the PR timeline. It lists the GitHub author, submitted reviews, merger and
+merge commit alongside the declared agent credit. Preview the summary with
+`node scripts/pr-attribution.mjs <merged PR number>`. Record release
+verification in the PR once it ships.
+
+Members with repository write access can push a topic branch and run
+**Open an agent pull request** from Actions on `main`. The Black 4
+Developers app opens the PR and the body records the requester alongside the
+agent's credit. The job uses a short-lived token limited to PR access in this
+repository. The same code-owner review and promotion rules apply.

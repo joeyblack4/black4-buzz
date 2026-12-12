@@ -2,6 +2,14 @@
 
 <!-- What problem does this solve, and how does it work? -->
 
+## Attribution
+
+<!-- Complete for agent-authored changes. Use public names and a stable agent handle. -->
+
+- Agent:
+- Human owner:
+- Work area:
+
 ## Affected plugin(s)
 
 - [ ] `plugins/black4`
@@ -22,3 +30,5 @@
 - [ ] `npm run check` passed
 - [ ] `npm run test:subscriptions` passed
 - [ ] Tested live in Buzz (describe what you verified):
+
+<!-- Add public release or verification evidence after shipping, when available. -->

@@ -1,0 +1,27 @@
+name: Merge attribution
+on:
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+permissions: {}
+concurrency:
+  group: merge-attribution-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  record:
+    if: github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Use the trusted base commit and read PR fields as data through the API.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: node scripts/pr-attribution.mjs "$PR_NUMBER" --publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}

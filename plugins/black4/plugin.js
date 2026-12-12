@@ -2316,6 +2316,10 @@ export function apply(ctx) {
           if (!target) throw new Error("This machine is unavailable to your account.");
           return askMachine(hardwareProxy, target, req, { ...opts, hosts: resolvedHosts });
         },
+        staffPluginRelease() {
+          staffOnly();
+          return fetchStaffPluginRelease({ request: hostRequest, session });
+        },
         viewerKey,
         teams,
         icon: BLACK4_MARK,
@@ -2718,7 +2722,12 @@ export function apply(ctx) {
       if (route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId) { openPlugins(); return; }
       setBusy(entry.pluginId); setError("");
       try {
-        const outcome = await installer.requestInstall(entry.source);
+        let source = entry.source;
+        if (entry.pluginId === STAFF_PLUGIN.pluginId && installer?.sources?.includes("url")) {
+          const signed = await fetchStaffPluginRelease({ request: hostRequest, session });
+          if (signed) source = signed;
+        }
+        const outcome = await installer.requestInstall(source);
         if (outcome === "unavailable") {
           setError(`Open Settings → Plugins to install ${entry.pluginName}.`);
         }
@@ -3430,6 +3439,41 @@ export async function fetchAgentHosts({ request, session, apiOrigin = API_ORIGIN
     const list = Array.isArray(body?.hosts) ? body.hosts : Array.isArray(body) ? body : null;
     if (!list) return null;
     return list.map(normalizeAgentHost).filter(Boolean);
+  };
+  return ask(false);
+}
+
+const STAFF_PLUGIN_DOWNLOAD_PATH = /^\/api\/v1\/agent-hosts\/buzz\/staff-plugin\/download\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\/black4-staff\.json$/;
+
+/** Fetches a short-lived signed download pin for Black 4 Staff from Platform
+ * Control (`GET /v1/agent-hosts/buzz/staff-plugin`). Staff-only; returns null
+ * if unavailable or invalid so callers can fall back cleanly during rollout. */
+export async function fetchStaffPluginRelease({ request, session, apiOrigin = API_ORIGIN, timeoutMs = STATUS_TIMEOUT_MS } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") return null;
+  let expectedOrigin;
+  try { expectedOrigin = new URL(apiOrigin).origin; } catch { return null; }
+  const ask = async (retried = false) => {
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch { return null; }
+    let response;
+    try {
+      response = await request({
+        url: `${apiOrigin}/v1/agent-hosts/buzz/staff-plugin`,
+        method: "GET",
+        timeoutMs: clampTimeout(timeoutMs),
+        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      });
+    } catch { return null; }
+    if (response.status === 401 && !retried) return ask(true);
+    if (response.status !== 200) return null;
+    const body = jsonOf(response.body ?? "");
+    if (!body || body.id !== "ai.black4.staff" || typeof body.url !== "string" || typeof body.sha256 !== "string") return null;
+    if (!/^[a-f0-9]{64}$/.test(body.sha256)) return null;
+    let parsed;
+    try { parsed = new URL(body.url); } catch { return null; }
+    if (parsed.origin !== expectedOrigin || parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (!STAFF_PLUGIN_DOWNLOAD_PATH.test(parsed.pathname)) return null;
+    return { id: "ai.black4.staff", url: parsed.href, sha256: body.sha256 };
   };
   return ask(false);
 }

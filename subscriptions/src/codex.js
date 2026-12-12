@@ -33,7 +33,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   if(!thread)throw new Error('Codex did not start a session.');
   usageStore.record(delivery.agent, spec.provider, usage);
   if(!delivery.signal.aborted&&delivery.current())c.remember(thread);
-  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&text.trim())await kit.reply(delivery.agent,conversation,text);
+  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&text.trim()&&text.trim()!=='[no reply]')await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
  finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await close();}finally{await c?.server.close();}}
 });

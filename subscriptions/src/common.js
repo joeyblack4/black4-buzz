@@ -2440,7 +2440,7 @@ async function context(delivery,conversation,runtime,settings){
  const text=limitReplyContext(prompt.text,settings.contextMessageLimit);
  const system=await kit.systemPrompt(delivery,{scope:settings.scope,cwd,tools:true,instructions:delivery.config?.instructions||''});
  let finalSent=false,onActivity;const handler=kit.tools(delivery.agent,conversation,{read:path=>host.readFile(path,{cwd})});
- const server=await host.serveMcp(async message=>{delivery.signal.throwIfAborted();onActivity?.();try{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&message.params?.arguments?.final===true&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;}finally{onActivity?.();}});
+ const server=await host.serveMcp(async message=>{delivery.signal.throwIfAborted();onActivity?.();try{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;}finally{onActivity?.();}});
  const remember = id => {
   if (disposed || generation !== runtime.generation) return;
   runtime.sessions.set(key,{id,cursor:prompt.cursor,turns:(previous?.turns??0)+1});

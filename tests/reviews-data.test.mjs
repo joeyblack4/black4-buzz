@@ -285,6 +285,23 @@ test("captures: the page's picture (and its before) from _meta, through get_revi
   assert.equal(store.queuePicture({ businessId: "b", assetId: "a" }), null, "an older queue sends none");
 });
 
+test("the queue's picture is read once per version's file, though each queue read signs a new link", async () => {
+  const { store, calls } = data({ get_review_file: () => imagePart });
+  const entry = (grant, version = 1) => ({ businessId: "business-crumb", assetId: "rv_bakery", version,
+    capture: { url: `https://content.example.test/v/${grant}/_captures/hero-1440.jpg?e=${grant}`, contentType: "image/jpeg" } });
+  assert.equal(store.queuePicture(entry("g1")), null);
+  await settle();
+  const shown = store.queuePicture(entry("g1"));
+  assert.match(shown, /^data:image\//);
+  // The next minute's queue: a new signed link to the same file.
+  assert.equal(store.queuePicture(entry("g2")), shown, "kept by the file, not the link");
+  assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 1);
+  // A new version is new work: its picture is read again.
+  assert.equal(store.queuePicture(entry("g3", 2)), null);
+  await settle();
+  assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 2);
+});
+
 test("a 25-row queue uses one thumbnail slot and foreground reads go before the next row", async () => {
   const firstImage = Promise.withResolvers();
   const open = Promise.withResolvers();

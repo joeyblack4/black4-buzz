@@ -7760,9 +7760,24 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const queuePicture = (entry) => {
     const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
     if (typeof link?.url !== "string") return null;
+    // The queue signs a fresh link on every read (the badge reads it each minute), but the file behind it is
+    // the same: a picture read through get_review_file is kept by the version's file, so it is read once, not
+    // once a minute. A picture shown from its own link stays keyed by that link, which expires.
+    const file = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/([^?#]+)/)?.[1];
+    const fileKey = file && Number.isInteger(entry.version) ? `${entry.businessId}/${entry.assetId}/${entry.version}/queue-file/${file}` : null;
+    const kept = fileKey ? pictures.get(fileKey) : null;
+    if (kept) return kept;
     const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
     const ready = pictures.get(cacheKey);
-    if (!ready) void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true });
+    if (!ready) {
+      const at = epoch;
+      void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
+        .then((src) => {
+          if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
+          if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
+          pictures.set(fileKey, src);
+        });
+    }
     return ready ?? null;
   };
 

@@ -7,7 +7,7 @@ const session={sessionId:'session',_meta:{antigravity:{tier:{name:'Google AI Ult
 const plus={sessionId:'session',_meta:{antigravity:{tier:{name:'Google AI Plus'}}},
  configOptions:[{id:'model',category:'model',currentValue:'gemini-4-flash',options:[{value:'gemini-4-hydrogen',name:'Gemini 4 Hydrogen'},{value:'gemini-4-flash',name:'Gemini 4 Flash'}]}],
  models:{availableModels:['gemini-4-hydrogen-high','gemini-4-hydrogen-low','gemini-4-flash-low'].map(modelId=>({modelId}))}};
-function fake({signedIn=true,confirm=true,answers=session}={}){
+function fake({signedIn=true,confirm=true,answers=session,answer=()=>'hello'}={}){
  const calls=[],launches=[];
  const spawn=async(id,o)=>{launches.push({id,...o});let resolve;const exited=new Promise(r=>resolve=r);
   return {exited,kill:async()=>resolve(0),end:async()=>resolve(0),write:async s=>{const m=JSON.parse(s);calls.push(m);let result={},error;
@@ -16,7 +16,7 @@ function fake({signedIn=true,confirm=true,answers=session}={}){
    if(m.method==='session/load'&&signedIn)for(const [kind,text] of [['user_message_chunk','earlier question'],['agent_message_chunk','an earlier reply']])
     o.onStdout(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:m.params.sessionId,update:{sessionUpdate:kind,content:{type:'text',text}}}})+'\n');
    if(m.method==='session/set_config_option')result={configOptions:[{id:m.params.configId,currentValue:confirm?m.params.value:'other'}]};
-   if(m.method==='session/prompt'){o.onStdout(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{update:{sessionUpdate:'agent_message_chunk',content:{text:'hello'}}}})+'\n');result={stopReason:'end_turn'};}
+   if(m.method==='session/prompt'){o.onStdout(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{update:{sessionUpdate:'agent_message_chunk',content:{text:answer(m,calls)}}}})+'\n');result={stopReason:'end_turn'};}
    o.onStdout(JSON.stringify(error?{jsonrpc:'2.0',id:m.id,error}:{jsonrpc:'2.0',id:m.id,result})+'\n');}};};
  return {calls,launches,spawn};
 }
@@ -165,4 +165,33 @@ test('every subscription manifest declares processes the way Buzz accepts them',
   for(const p of m.host.processes){assert.match(p.program,/^[A-Za-z0-9._-]{1,80}$/,dir+' '+p.id);assert((p.args||[]).length<=16);}
   assert(m.description.length<=280);
  }
+});
+// What agy 1.5.x answers when Google refuses the request: the error, as the turn's text.
+const refusal='\n\u26a0 INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n';
+test('Gemini drops a session Google refuses and answers the turn once more in a fresh one',async()=>{
+ let poisoned=false;
+ const f=fake({answer:(m,calls)=>poisoned&&calls.at(-2)?.method!=='session/new'?refusal:'fresh answer'}),p=load(f);
+ await p.type.run(delivery({}));
+ poisoned=true;
+ await p.type.run(delivery({}));
+ const methods=f.calls.map(m=>m.method).filter(m=>m.startsWith('session/'));
+ assert.deepEqual(methods,['session/new','session/prompt','session/load','session/prompt','session/new','session/prompt']);
+ assert.deepEqual(p.replies,['fresh answer','fresh answer'],'the refusal is never posted');
+ assert.equal(p.closed(),3,'each attempt closes its own Buzz tools');
+ poisoned=false;
+ await p.type.run(delivery({}));
+ assert.equal(f.calls.filter(m=>m.method==='session/load').length,2,'the thread goes on in the fresh session');
+ p.cleanup();
+});
+test('Gemini reports a refusal in a fresh session instead of posting it, and starts fresh next time',async()=>{
+ let refuse=true;
+ const f=fake({answer:()=>refuse?refusal:'hello'}),p=load(f);
+ await assert.rejects(p.type.run(delivery({})),/Google refused this conversation \(INVALID_ARGUMENT, code 400\)/);
+ assert.deepEqual(p.replies,[]);
+ assert.equal(f.calls.filter(m=>m.method==='session/prompt').length,1,'a fresh session is not tried twice');
+ refuse=false;
+ await p.type.run(delivery({}));
+ assert.equal(f.calls.filter(m=>m.method==='session/load').length,0,'the refused session is not loaded again');
+ assert.deepEqual(p.replies,['hello']);
+ p.cleanup();
 });

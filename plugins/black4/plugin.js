@@ -11735,8 +11735,7 @@ export { agentBuilderScreens };
 // Pure helpers and Buzz UI kit screens (kit/buzz-ui.js only) for the
 // admin-prepared personal assistant handoff:
 // 1. Admin / Black 4 staff creates a pending cloud_agent_assignment for a
-//    teammate on <Company> Cloud (funded by the company cloud pool, optional
-//    tool cap, private owner-only DM/Bestie).
+//    teammate on <Company> Cloud (funded by the company cloud pool by default).
 // 2. Teammate sees "Your personal assistant is ready" at the top of Black 4
 //    Team Agents (and Settings), clicks Accept, and Buzz creates the agent
 //    under their own Buzz key so stock Buzz lets them DM it and set it as
@@ -12157,7 +12156,7 @@ function personalAssignmentScreens(React) {
             tone: "green",
             title: "Uses their Black 4 access",
             lead: "Runs under their own Buzz identity and uses their existing Black 4 account access once accepted.",
-          }, Caption("Only they can DM it or set it as their Bestie. Personal Gmail and Calendar stay off until they allow them on My profile.")),
+          }, Caption("The assistant can answer DMs from your teammate and from other agents they own. Your teammate can set it as their Bestie and approve access to personal Gmail and Calendar in My profile.")),
           h(Disclosure, { title: "Advanced options (runtime & funding)" },
             h(Group, null,
               h(Row, {

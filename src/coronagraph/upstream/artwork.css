@@ -1,0 +1,323 @@
+/* Adapted from Buzz Vizz's Coronagraph styles at 0f2ea47d under Apache-2.0. */
+.black4-coronagraph {
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  overflow: auto;
+}
+.black4-coronagraph .corona-coverage { font-size: 10px; fill-opacity: 0.55; }
+@media (max-width: 820px) {
+  .black4-coronagraph .corona-stage { padding-inline: 10px; }
+}
+.black4-coronagraph .drafting-plate { margin: 0; }
+.black4-coronagraph .drafting-plate svg { display: block; width: 100%; height: auto; background: var(--paper); border: 1px solid var(--faint); }
+.black4-coronagraph .drafting-plate text { fill: var(--ink); font-family: inherit; }
+.black4-coronagraph .drafting-plate .d-mono { font-family: var(--mono); }
+.black4-coronagraph .drafting-plate .d-soft { fill: var(--soft); }
+.black4-coronagraph .drafting-plate .d-title { font-size: 12px; font-weight: 600; }
+.black4-coronagraph .drafting-plate .d-frame { fill: none; stroke: var(--soft); stroke-width: 0.5; }
+.black4-coronagraph .drafting-plate .d-ink { stroke: var(--ink); }
+.black4-coronagraph .drafting-plate .d-ring { fill: none; stroke: var(--ink); stroke-width: 1; }
+.black4-coronagraph .drafting-plate .d-guide { fill: none; stroke: var(--faint); stroke-width: 0.5; stroke-dasharray: 2 3; }
+.black4-coronagraph .drafting-plate .d-human { fill: none; stroke: var(--ink); stroke-width: 0.9; stroke-opacity: 0.6; stroke-linecap: round; }
+.black4-coronagraph .drafting-plate .d-agent { fill: none; stroke: var(--d-agent); stroke-width: 0.4; stroke-opacity: 0.55; stroke-linecap: round; }
+.black4-coronagraph .drafting-plate .d-past { stroke-opacity: 0.16; }
+.black4-coronagraph .drafting-plate .d-hand { stroke: var(--d-red); stroke-width: 1; }
+.black4-coronagraph .drafting-plate .d-hand-dot { fill: var(--d-red); }
+.black4-coronagraph .drafting-plate .d-paper { fill: var(--paper); }
+.black4-coronagraph .drafting-plate .d-ridge { fill: none; stroke: var(--ink); stroke-width: 0.8; stroke-linejoin: round; }
+.black4-coronagraph .drafting-plate .d-peak { fill: none; stroke: var(--d-red); stroke-width: 0.9; }
+.black4-coronagraph .drafting-plate .d-leader { stroke: var(--d-red); stroke-width: 0.5; stroke-dasharray: 2 2; }
+.black4-coronagraph .drafting-plate .d-peak-day { fill: var(--d-red); }
+.black4-coronagraph .drafting-status { max-width: 1400px; margin: 16px auto 0; font-family: var(--mono); font-size: 11px; color: var(--soft); }
+.black4-coronagraph .drafting-plate .d-bar-h { fill: none; stroke: var(--ink); stroke-opacity: 0.7; }
+.black4-coronagraph .drafting-plate .d-bar-a { fill: none; stroke: var(--d-agent); stroke-opacity: 0.8; }
+.black4-coronagraph .drafting-plate .d-past-g { opacity: 0.2; }
+.black4-coronagraph .drafting-wide { grid-column: 1 / -1; }
+.black4-coronagraph .drafting-plate .d-cell-h { fill: var(--ink); }
+.black4-coronagraph .drafting-plate .d-cell-a { fill: var(--d-agent); }
+.black4-coronagraph .drafting-plate .d-volume { fill: var(--ink); opacity: 0.12; }
+/* Long section (Plotter's stroke palette: one ink, 1-unit strokes, opacity for hierarchy, dashes for meaning). */
+.black4-coronagraph .s-plate .s-1 { fill: none; stroke: var(--ink); stroke-width: 1; stroke-linejoin: round; }
+.black4-coronagraph .s-plate .s-2 { fill: none; stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.32; stroke-linejoin: round; }
+.black4-coronagraph .s-plate .s-hidden { fill: none; stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.32; stroke-dasharray: 3 5; }
+.black4-coronagraph .s-plate .s-dash { stroke-dasharray: 4 6; }
+.black4-coronagraph .s-plate .s-hatch { stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.18; }
+.black4-coronagraph .s-plate .s-center { fill: none; stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.14; stroke-dasharray: 8 3 1 3; }
+.black4-coronagraph .s-plate .s-guide { fill: none; stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.14; }
+.black4-coronagraph .s-plate .s-grid { stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.06; }
+.black4-coronagraph .s-plate .s-mark { fill: var(--ink); fill-opacity: 0.055; stroke: none; }
+.black4-coronagraph .s-plate text.s-name { font-size: 11px; font-weight: 400; fill: var(--ink); fill-opacity: 0.72; stroke: none; }
+.black4-coronagraph .s-plate text.s-value { font-size: 10px; font-weight: 400; fill: var(--ink); fill-opacity: 0.5; stroke: none; }
+.black4-coronagraph .s-plate text.s-head { font-size: 15px; font-weight: 400; fill: var(--ink); stroke: none; }
+.black4-coronagraph .s-plate .s-edge { stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.32; }
+.black4-coronagraph .s-plate .s-hatch-strong { stroke-opacity: 0.45; }
+.black4-coronagraph .s-plate text.s-num { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; fill: var(--ink); fill-opacity: 0.85; stroke: none; }
+.black4-coronagraph .s-plate text.s-dim { fill-opacity: 0.5; }
+.black4-coronagraph .s-plate text.s-mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.black4-coronagraph .s-plate .s-pick { cursor: crosshair; }
+.black4-coronagraph .s-plate .corona-orbit { cursor: grab; }
+.black4-coronagraph .s-plate .corona-scrub { cursor: grab; }
+.black4-coronagraph .corona-key { display: flex; justify-content: flex-end; align-items: center; gap: 18px; height: 100%; font-size: 11px; line-height: 1; color: var(--ink); white-space: nowrap; }
+.black4-coronagraph .corona-key-lead { font-size: 10px; opacity: 0.5; }
+.black4-coronagraph .corona-key-item { display: inline-flex; align-items: center; gap: 6px; opacity: 0.72; }
+.black4-coronagraph .corona-key-bar { display: inline-block; width: 1px; height: 11px; background: var(--ink); }
+.black4-coronagraph .corona-key-bar.humans { opacity: 0.32; }
+.black4-coronagraph .corona-key svg path { fill: none; stroke: var(--ink); stroke-width: 1; }
+.black4-coronagraph .s-plate .corona-scrub.dragging { cursor: grabbing; }
+.black4-coronagraph .s-plate .corona-pop { stroke: none; opacity: 0.55; }
+.black4-coronagraph .s-plate .corona-pop.humans { fill: var(--ink); opacity: 0.12; }
+.black4-coronagraph .s-plate .corona-pop-track { fill: none; }
+.black4-coronagraph .s-plate .corona-pop-bar { stroke: var(--ink); stroke-width: 0.6; }
+.black4-coronagraph .s-plate .corona-pop-bar.humans { fill: var(--ink); fill-opacity: 0.12; }
+.black4-coronagraph .s-plate .corona-pop-was { stroke: var(--ink); stroke-width: 1; }
+.black4-coronagraph .s-plate .corona-pop-end { font-size: 10px; }
+.black4-coronagraph .s-plate .corona-pop-end.humans { opacity: 0.6; }
+.black4-coronagraph .corona-key-pop { display: inline-block; width: 10px; height: 9px; margin-right: -3px; }
+.black4-coronagraph .corona-key-pop.agents { background: repeating-linear-gradient(135deg, var(--ink) 0 1px, transparent 1px 3px); opacity: 0.55; }
+.black4-coronagraph .corona-key-pop.humans { background: var(--ink); opacity: 0.12; }
+.black4-coronagraph .s-plate .corona-fin { stroke: var(--ink); stroke-width: 0.6; stroke-opacity: 0.6; }
+.black4-coronagraph .s-plate .corona-fin.humans { fill: var(--ink); fill-opacity: 0.1; }
+.black4-coronagraph .s-plate .corona-pop-n { font-size: 11px; }
+.black4-coronagraph .s-plate .corona-disc-cap { font-family: var(--mono); font-size: 8.5px; letter-spacing: 0.24em; text-transform: uppercase; fill: var(--ink); opacity: 0.6; }
+.black4-coronagraph .s-plate .corona-disc-day { font-family: var(--mono); font-size: 17px; fill: var(--ink); }
+.black4-coronagraph .s-plate .corona-track { stroke: var(--ink); stroke-opacity: 0.3; stroke-width: 0.8; }
+.black4-coronagraph .s-plate .corona-now { stroke: var(--ink); stroke-width: 1; }
+.black4-coronagraph .s-plate .corona-handle { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
+.black4-coronagraph .s-plate .corona-grip { fill: none; stroke: var(--ink); stroke-width: 0.8; stroke-opacity: 0.6; }
+.black4-coronagraph .s-plate .corona-orbit:active { cursor: grabbing; }
+.black4-coronagraph .s-plate .corona-ring { fill: var(--paper); fill-opacity: 0.08; stroke: var(--ink); stroke-width: 1; stroke-linejoin: round; }
+.black4-coronagraph .s-plate .corona-slice { fill: var(--paper); fill-opacity: 0.75; stroke: none; }
+/* Text over leader lines: a paper-colored outline under the glyphs clears the lines behind. */
+.black4-coronagraph .s-plate tspan.s-name { font-size: 11px; fill-opacity: 0.72; }
+.black4-coronagraph .s-plate tspan.s-value { font-size: 10px; fill-opacity: 0.5; }
+.black4-coronagraph .s-plate tspan.s-mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.black4-coronagraph .s-plate text.s-halo { stroke: var(--paper); stroke-width: 4; stroke-linejoin: round; paint-order: stroke; }
+.black4-coronagraph .s-step { display: flex; justify-content: center; }
+/* Coronagraph, standalone: fully desaturated, pure black (dark) or pure white (light). */
+.black4-coronagraph .corona-stage {
+  --ink: #fff; --paper: #000; --soft: rgba(255, 255, 255, 0.55); --faint: rgba(255, 255, 255, 0.22);
+  flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+  background: var(--paper); color: var(--ink); padding: 8px 24px 72px; font-family: "Cal Sans", "Inter", var(--sans);
+}
+:root:not([data-color-mode="dark"]) .black4-coronagraph .corona-stage { --ink: #000; --paper: #fff; --soft: rgba(0, 0, 0, 0.55); --faint: rgba(0, 0, 0, 0.22); }
+/* Coronagraph: no text selection (it is dragged and clicked, not read like a page), and in dark
+   mode a brighter people fill and agents hatch: on black the light defaults all but vanish. */
+.black4-coronagraph .corona-plate, .black4-coronagraph .corona-stage { -webkit-user-select: none; user-select: none; }
+:root[data-color-mode="dark"] .black4-coronagraph .corona-plate .s-mark { fill-opacity: 0.2; }
+:root[data-color-mode="dark"] .black4-coronagraph .corona-plate .s-hatch-strong { stroke-opacity: 0.85; }
+.black4-coronagraph .corona-stage .corona { margin: 0; width: 100%; height: 100%; display: flex; }
+.black4-coronagraph .corona-stage .corona > svg { flex: 1; width: 100%; height: 100%; border: none; background: var(--paper); outline: none; }
+.black4-coronagraph .s-plate { position: relative; }
+.black4-coronagraph .corona-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; color: var(--ink); }
+.black4-coronagraph .corona-title { display: flex; flex-direction: column; gap: 6px; }
+.black4-coronagraph .corona-title-name { font-size: 22px; line-height: 1.1; letter-spacing: -0.01em; }
+.black4-coronagraph .corona-title-sub { font-size: 11px; opacity: 0.55; }
+.black4-coronagraph .corona-toggle .corona-dates { align-items: flex-end; text-align: right; }
+.black4-coronagraph .corona-grid-head { padding: 28px 20px 0; }
+/* On the Drafting plate the disk sits high, so the dates go top right, over the reading. */
+.black4-coronagraph .corona-dates { all: unset; cursor: pointer; display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; color: var(--ink); background: transparent; }
+.black4-coronagraph .corona-dates-v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 20px; letter-spacing: -0.01em; line-height: 1.1; }
+.black4-coronagraph .corona-dates-sub { display: inline-flex; align-items: baseline; gap: 10px; font-size: 11px; }
+.black4-coronagraph .corona-dates-n { opacity: 0.5; }
+.black4-coronagraph .corona-dates-c { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--faint); opacity: 0.72; }
+.black4-coronagraph .corona-dates:hover .corona-dates-c, .black4-coronagraph .corona-dates:focus-visible .corona-dates-c { opacity: 1; text-decoration-color: currentColor; }
+.black4-coronagraph .s-plate .corona-shape { cursor: pointer; outline: none; }
+.black4-coronagraph .s-plate .corona-plane { fill: var(--ink); fill-opacity: 0.012; stroke: var(--ink); stroke-opacity: 0.14; stroke-width: 0.6; }
+.black4-coronagraph .s-plate .corona-plane:not(.near) + text { opacity: 0.55; }
+.black4-coronagraph .s-plate .corona-dateline { fill: none; stroke: var(--ink); stroke-width: 0.8; stroke-opacity: 0.3; }
+.black4-coronagraph .s-plate .corona-spike { fill: none; stroke: var(--ink); stroke-opacity: 0.5; stroke-width: 0.6; }
+.black4-coronagraph .s-plate .corona-spike.past { stroke-opacity: var(--spike-past, 0.08); }
+.black4-coronagraph .s-plate .corona-ctl { cursor: pointer; outline: none; }
+.black4-coronagraph .s-plate .corona-ctl path { fill: none; stroke: var(--ink); stroke-width: 1.1; stroke-linejoin: round; stroke-linecap: round; stroke-opacity: 0.35; transition: stroke-opacity 0.15s; }
+.black4-coronagraph .s-plate .corona-ctl:hover path, .black4-coronagraph .s-plate .corona-ctl:focus-visible path, .black4-coronagraph .s-plate .corona-ctl.on path { stroke-opacity: 1; }
+.black4-coronagraph .s-plate .corona-shape :is(circle, ellipse, path) { fill: none; stroke: var(--ink); stroke-width: 0.9; stroke-linejoin: round; stroke-opacity: 0.22; transition: stroke-opacity 0.15s; }
+.black4-coronagraph .s-plate .corona-shape:hover :is(circle, ellipse, path), .black4-coronagraph .s-plate .corona-shape:focus-visible :is(circle, ellipse, path) { stroke-opacity: 0.5; }
+.black4-coronagraph .s-plate .corona-shape.on :is(circle, ellipse, path) { stroke-opacity: 1; }
+.black4-coronagraph .corona-has-grid { overflow: auto; }
+.black4-coronagraph .corona-stage .corona.corona-has-grid { display: block; }
+.black4-coronagraph .corona-grid { width: 100%; margin: 0 auto; padding: 28px 20px 28px; color: var(--ink); }
+/* Months on the left, three across (two, then one, as the window narrows); notable days in a rail. */
+.black4-coronagraph .corona-body { display: flex; align-items: flex-start; gap: 36px; }
+.black4-coronagraph .corona-months { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 48px 44px; }
+@media (max-width: 1000px) { .black4-coronagraph .corona-months { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 760px) { .black4-coronagraph .corona-body { flex-direction: column; } .black4-coronagraph .corona-months { grid-template-columns: minmax(0, 1fr); } .black4-coronagraph .corona-notes { width: 100%; position: static; } }
+.black4-coronagraph .corona-month header { display: flex; flex-direction: column; gap: 3px; padding: 0 2px 8px; border-bottom: 0.5px solid var(--faint); margin-bottom: 6px; }
+.black4-coronagraph .corona-month-name { font-size: 18px; }
+.black4-coronagraph .corona-month-sum { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 10px; opacity: 0.5; white-space: nowrap; }
+.black4-coronagraph .corona-month-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.black4-coronagraph .corona-month-dow { font-size: 10px; opacity: 0.4; text-align: center; padding-bottom: 2px; }
+.black4-coronagraph .corona-cell { all: unset; cursor: pointer; position: relative; display: block; aspect-ratio: 1; transition: opacity 0.15s; }
+.black4-coronagraph .corona-cell svg { position: absolute; z-index: 1; inset: 4%; width: 92%; height: 92%; overflow: visible; border: none !important; background: none !important; }
+.black4-coronagraph .corona-cell > span { position: absolute; z-index: 2; top: 3px; left: 4px; font-family: var(--mono); font-size: 9px; opacity: 0.45; line-height: 1; }
+.black4-coronagraph .corona-cell.none > span { opacity: 0.2; }
+/* Selection is a quiet band of tone across the chosen days, a shade deeper at its two ends;
+   days outside it only step back a little, so the calendar stays whole. */
+/* Nothing behind any day: the drawings carry the selection. In range, full ink; outside it, a soft gray line. */
+.black4-coronagraph .corona-cell svg { transition: opacity 0.15s; }
+.black4-coronagraph .corona-months.ranged .corona-cell.out svg { opacity: 0.38; }
+.black4-coronagraph .corona-months.ranged .corona-cell.out > span { opacity: 0.35; }
+.black4-coronagraph .corona-months .corona-cell:not(.none):hover svg { opacity: 1; }
+.black4-coronagraph .corona-months .corona-cell:not(.none):hover > span { opacity: 1; }
+.black4-coronagraph .corona-cell.in > span { opacity: 0.7; }
+.black4-coronagraph .corona-cell.on > span { opacity: 1; font-weight: 600; }
+.black4-coronagraph .corona-cell::before { content: ""; position: absolute; inset: 0; pointer-events: none; border: 0 solid var(--faint); }
+.black4-coronagraph .corona-cell.e-t::before { border-top-width: 1px; }
+.black4-coronagraph .corona-cell.e-r::before { border-right-width: 1px; }
+.black4-coronagraph .corona-cell.e-b::before { border-bottom-width: 1px; }
+.black4-coronagraph .corona-cell.e-l::before { border-left-width: 1px; }
+.black4-coronagraph .corona-cell.noted > span::after { content: " ◆"; }
+.black4-coronagraph .corona-range { display: flex; align-items: baseline; gap: 16px; padding: 0 2px 22px; font-size: 11px; }
+.black4-coronagraph .corona-range-dates { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; opacity: 1; }
+.black4-coronagraph .corona-range-n { font-size: 10px; opacity: 0.5; margin-left: 10px; }
+.black4-coronagraph .corona-range-hint { flex: 1; color: var(--soft); font-size: 10px; }
+.black4-coronagraph .corona-range-hint .corona-range-dates { color: var(--ink); }
+.black4-coronagraph .corona-notes { width: 230px; flex: none; position: sticky; top: 12px; font-size: 11.5px; }
+.black4-coronagraph .corona-notes header { display: flex; flex-direction: column; gap: 3px; padding: 0 2px 8px; border-bottom: 0.5px solid var(--faint); margin-bottom: 8px; }
+.black4-coronagraph .corona-notes-list { display: flex; flex-direction: column; gap: 2px; }
+.black4-coronagraph .corona-notes button { all: unset; cursor: pointer; display: flex; gap: 12px; padding: 5px 4px; opacity: 0.9; min-width: 0; line-height: 1.35; }
+.black4-coronagraph .corona-notes button.out { opacity: 0.5; }
+.black4-coronagraph .corona-notes button:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); opacity: 1; }
+.black4-coronagraph .corona-notes-day { font-family: var(--mono); font-variant-numeric: tabular-nums; width: 54px; flex: none; opacity: 0.6; }
+.black4-coronagraph .corona-notes-t { display: flex; flex-direction: column; min-width: 0; }
+.black4-coronagraph .corona-ns { vector-effect: non-scaling-stroke; }
+.black4-coronagraph .drafting-plate:not(.corona) .corona-grid { padding-top: 28px; background: var(--paper); border: 1px solid var(--faint); max-width: none; }
+.black4-coronagraph .drafting-plate svg.corona-defs { position: absolute; width: 0; height: 0; border: none; }
+/* The Nostr tag in the Coronagraph's own ink, like the rest of the drawing. */
+.black4-coronagraph .corona-stage .art-nostr-tag, .black4-coronagraph .corona-stage .art-nostr-tag .art-nostr-n { color: var(--ink); background: transparent; }
+.black4-coronagraph .corona-dates.corona-dates-line { flex-direction: row; align-items: center; gap: 12px; height: 100%; font-size: 11px; line-height: 1; white-space: nowrap; }
+.black4-coronagraph .corona-dates-line .corona-dates-v { font-size: 12px; }
+.black4-coronagraph .corona-range-line-wrap { display: inline-flex; align-items: center; gap: 14px; height: 100%; }
+.black4-coronagraph .s-plate .corona-title-svg { font-size: 22px; font-weight: 400; letter-spacing: -0.01em; fill: var(--ink); stroke: none; }
+.black4-coronagraph .s-plate .corona-dates-svg { cursor: pointer; outline: none; }
+.black4-coronagraph .s-plate .corona-dates-svg-text { font-size: 11px; fill: var(--ink); stroke: none; }
+.black4-coronagraph .s-plate .corona-dates-svg-v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; letter-spacing: -0.01em; fill: var(--ink); }
+.black4-coronagraph .s-plate .corona-dates-svg-n { font-size: 11px; fill: var(--ink); fill-opacity: 0.5; }
+.black4-coronagraph .s-plate .corona-dates-svg-c { font-size: 11px; fill: var(--ink); fill-opacity: 0.72; text-decoration: underline; text-underline-offset: 3px; transition: fill-opacity 0.15s; }
+.black4-coronagraph .s-plate .corona-dates-svg:hover .corona-dates-svg-c, .black4-coronagraph .s-plate .corona-dates-svg:focus-visible .corona-dates-svg-c { fill-opacity: 1; }
+.black4-coronagraph .s-plate .corona-key-svg-mark { fill: none; stroke: var(--ink); stroke-width: 1; stroke-opacity: 0.72; }
+.black4-coronagraph .s-plate .corona-key-svg-text { font-size: 11px; fill: var(--ink); fill-opacity: 0.72; stroke: none; }
+.black4-coronagraph .s-plate .corona-loading-svg { font-family: var(--mono); font-size: 10.5px; fill: var(--ink); fill-opacity: 0.55; stroke: none; }
+.black4-coronagraph .corona-toggle { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.black4-coronagraph .corona-loading { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10.5px; color: var(--soft); white-space: nowrap; }
+.black4-coronagraph .corona-loading-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink); opacity: 0.65; animation: black4-corona-pulse 1.4s ease-in-out infinite; }
+@keyframes black4-corona-pulse { 50% { opacity: 0.18; } }
+@media (prefers-reduced-motion: reduce) { .black4-coronagraph .corona-loading-dot { animation: none; } }
+/* A notable day's label that was waiting for room fades in as the playhead or the pointer reaches it. */
+.black4-coronagraph .s-plate .corona-callout { animation: black4-corona-in 0.25s ease-out; }
+@keyframes black4-corona-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .black4-coronagraph .s-plate .corona-callout { animation: none; } }
+.black4-coronagraph .art-nostr { display: none; }
+.black4-coronagraph .art-nostr-tag { display: block; position: absolute; left: 16px; bottom: 14px; padding: 4px 10px; border-radius: 12px; background: var(--bg); z-index: 2; font-family: var(--mono); font-size: 14.3px; color: var(--human); pointer-events: none; white-space: nowrap; }
+/* Coronagraph calendar header, bare date range picker (no boxy button fill), classic ← Back, and high-contrast Every day button */
+.black4-coronagraph .corona-dates,
+.black4-coronagraph .corona-dates:hover {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  color: var(--ink);
+}
+.black4-coronagraph .corona-heading-grid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+.black4-coronagraph .corona-grid-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.black4-coronagraph .corona-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px 0 10px;
+  border: 1px solid var(--faint);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans, var(--sans));
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.black4-coronagraph .corona-back-btn:hover {
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  border-color: var(--soft);
+}
+.black4-coronagraph .corona-back-arrow {
+  font-size: 15px;
+  line-height: 1;
+}
+.black4-coronagraph .corona-dates-readout {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  background: transparent;
+  color: var(--ink);
+}
+.black4-coronagraph .corona-dates-readout .corona-dates-v {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.black4-coronagraph .corona-dates-readout .corona-dates-n {
+  font-size: 12px;
+  color: var(--soft);
+  opacity: 1;
+}
+.black4-coronagraph .corona-everyday-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans, var(--sans));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.black4-coronagraph .corona-everyday-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+  border-color: var(--ink);
+}
+.black4-coronagraph .corona-everyday-btn:disabled {
+  color: var(--soft);
+  border-color: var(--faint);
+  opacity: 0.72;
+  cursor: default;
+}
+.black4-coronagraph .corona-cell,
+.black4-coronagraph .corona-cell:hover,
+.black4-coronagraph .corona-notes button {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+.black4-coronagraph .corona-cell,
+.black4-coronagraph .corona-cell:hover {
+  padding: 0;
+}
+.black4-coronagraph .corona-notes button:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}

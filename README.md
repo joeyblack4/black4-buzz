@@ -13,8 +13,9 @@ a plugin in this repository, one folder each under `plugins/`:
 | **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
 | **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Subscriptions, Waiting on you, Roadmap, and Black 4 machines. |
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
+| **Black 4 Coronagraph** (`ai.black4.coronagraph`) | `plugins/coronagraph` | Optional for Black 4 staff. A daily activity clock across joined Buzz communities. |
 
-There are no other Black 4 plugins. The old per-provider subscription plugins
+The old per-provider subscription plugins
 (Claude, Codex, Gemini, Grok Sub Plugin) and the standalone Roadmap are gone:
 Local Subscriptions carries every provider, and Roadmap is part of Staff. Buzz
 records the plugin on each agent, so move an agent made with an old plugin to

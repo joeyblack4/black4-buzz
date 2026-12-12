@@ -1,0 +1,9 @@
+{
+  "id": "ai.black4.coronagraph",
+  "name": "Black 4 Coronagraph",
+  "apiVersion": 1,
+  "description": "A daily activity clock across your Buzz communities. Requires Black 4 Core and a staff sign-in.",
+  "updates": {
+    "defaultEnabled": true
+  }
+}

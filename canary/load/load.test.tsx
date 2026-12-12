@@ -90,7 +90,7 @@ for (const plugin of plugins as { id: string; title: string; file: string }[]) {
     walk(fiber);
     expect(failedChildren, `${plugin.title} had failed child scopes: ${failedChildren.join(", ")}`).toEqual([]);
     const contributed = registered.some((entry) => entry.plugin === plugin.id);
-    if (plugin.id === "ai.black4.staff") expect(contributed, "signed-out Staff stays hidden").toBe(false);
+    if (["ai.black4.staff", "ai.black4.coronagraph"].includes(plugin.id)) expect(contributed, "staff plugins stay hidden while signed out").toBe(false);
     else expect(contributed, `${plugin.title} registered nothing`).toBe(true);
     if (plugin.id === "ai.black4") {
       expect(

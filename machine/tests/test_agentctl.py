@@ -4752,7 +4752,7 @@ class Alerts(Base):
         self.assertEqual(len(self.sends), 2)
         send = self.sends[1]
         self.assertEqual(send[send.index("--reply-to") + 1], POST_ID)
-        self.assertEqual(self.content(send), "✅ Recovered: CPU high (after 17 min)")
+        self.assertEqual(self.content(send), "Incident closed: CPU high (after 17 min)")
         self.assertEqual(self.acked, ["ack-1", "ack-2"])
         self.assertEqual(self.state()["incidents"]["0.abc123"]["posted"], ["open", "closed"])
 
@@ -4761,7 +4761,7 @@ class Alerts(Base):
         self.a.relay_alerts(self.d)
         self.assertEqual(len(self.sends), 1)
         self.assertNotIn("--reply-to", self.sends[0])
-        self.assertEqual(self.content(self.sends[0]), "✅ Recovered: CPU high (after 5 min)")
+        self.assertEqual(self.content(self.sends[0]), "Incident closed: CPU high (after 5 min)")
         self.assertEqual(self.acked, ["ack-9"])
 
     def test_a_repeated_delivery_is_acked_but_not_posted_again(self):
@@ -4896,14 +4896,16 @@ class Alerts(Base):
         self.assertEqual(a.alert_text(incident(summary=None, url=None, started_at=None)), "🔴 CPU high")
         self.assertEqual(a.alert_text(incident(policy_name=None, summary="  two\n lines  ")), "🔴 VM Instance - CPU utilization: two lines\nStarted 4:03 PM PST, Dec 8 · https://console.cloud.google.com/monitoring/alerting/incidents/0.abc123?project=example-ops")
         self.assertEqual(a.alert_text(incident(state="acknowledged", summary="s", url="javascript:x", started_at="bad")), "ℹ️ CPU high: s (acknowledged)")
-        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60), {"startedAt": STARTED}), "✅ Recovered: CPU high (after 1 min)")
-        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None)), "✅ Recovered: CPU high")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60), {"startedAt": STARTED}), "Incident closed: CPU high (after 1 min)")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None)), "Incident closed: CPU high")
+        absent = incident(state="closed", policy_name="Heartbeat missing", condition={"conditionAbsent": {}}, started_at=None, ended_at=None)
+        self.assertEqual(a.alert_text(absent), "Incident closed: Heartbeat missing")
         self.assertEqual(a.alert_text({"incident_id": "x", "state": "open"}), "🔴 Alert")
         logged = {"condition": {"name": "c", "conditionMatchedLog": {}}, "documentation": {"subject": "Most agents on Harbor Cloud are restarting (3 of 4)", "content": "x"}}
         self.assertEqual(a.alert_text(incident(summary="Log match condition fired", url=None, started_at=None, **logged)), "🔴 Most agents on Harbor Cloud are restarting (3 of 4)")
         self.assertEqual(a.alert_text(incident(state="closed", ended_at=STARTED + 1800, **logged)), "Closed after 30 min: Most agents on Harbor Cloud are restarting (3 of 4). Log alerts close on a timer, so check it is really fixed.")
         self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=None, condition={"conditionMatchedLog": {}})), "Closed: CPU high. Log alerts close on a timer, so check it is really fixed.")
-        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60, documentation={"subject": "Disk full"}), {"startedAt": STARTED}), "✅ Recovered: Disk full (after 1 min)")
+        self.assertEqual(a.alert_text(incident(state="closed", started_at=None, ended_at=STARTED + 60, documentation={"subject": "Disk full"}), {"startedAt": STARTED}), "Incident closed: Disk full (after 1 min)")
 
 
 # ---------------------------------------------------------------- enrolling an agent at a sign-in community

@@ -243,9 +243,12 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
-test("Review links render inline decision cards by default, respect card=0 opt-out, and always register wake threads", async (t) => {
+test("Review links render inline decision cards by default, respect card=0 opt-out, and wake the verified originating thread", async (t) => {
   const OWNER = "a".repeat(64);
   const AGENT = "b".repeat(64);
+  const root = "d".repeat(64);
+  const channel = "chan-ads";
+  const session = { readRemote: async () => [{ id: root, tags: [["h", channel]] }] };
   const wakes = [];
   const a = await app(t, {
     stateful: true,
@@ -253,8 +256,9 @@ test("Review links render inline decision cards by default, respect card=0 opt-o
       snapshot: () => ({ running: [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" }] }),
       wake: (key, wake) => wakes.push({ key, ...wake }),
     },
-    relay: { snapshot: () => ({ status: "ready", viewer: OWNER, origin: "https://crumb.communities.example" }), subscribe: () => () => {} },
+    relay: { snapshot: () => ({ status: "ready", viewer: OWNER, origin: "https://crumb.communities.example", session }), subscribe: () => () => {} },
   });
+  Object.assign(a.reviews.review.items[0], { threadId: root, producer: { agentKey: AGENT, verified: { agentKey: true } } });
   const render = (message) => a.expand(a.registered.accessory.component({ message: typeof message === "string" ? { content: message } : message }));
   assert.ok(a.registered.link.matches(LINK));
   assert.ok(render(`Ready for a decision: ${LINK}.`), "plain /r/... review links render inline cards by default");
@@ -279,8 +283,8 @@ test("Review links render inline decision cards by default, respect card=0 opt-o
   assert.equal(preview.matches("https://app.black4.ai/reviews"), false);
   assert.ok(preview.order < older.registered["review-reference"].order, "the decision card wins over the quiet preview on older Buzz");
 
-  // Even a card=0 reference registers the thread so deciding the review wakes the posting agent.
-  const quietMessage = { id: "e".repeat(64), channelId: "chan-ads", authorId: AGENT, threadRootId: "d".repeat(64), content: `Quiet ref: ${LINK}&card=0` };
+  // A quiet link can still notify the agent in the thread identified by the saved review.
+  const quietMessage = { id: "e".repeat(64), channelId: channel, authorId: AGENT, threadRootId: root, content: `Quiet ref: ${LINK}&card=0` };
   assert.equal(render(quietMessage), null);
   const panel = () => a.panel(LINK);
   panel();
@@ -295,8 +299,8 @@ test("Review links render inline decision cards by default, respect card=0 opt-o
   await settle();
   assert.equal(wakes.length, 1, "deciding a review wakes the posting agent even if its chat link used card=0");
   assert.equal(wakes[0].key, AGENT);
-  assert.equal(wakes[0].channel, "chan-ads");
-  assert.equal(wakes[0].root, "d".repeat(64));
+  assert.equal(wakes[0].channel, channel);
+  assert.equal(wakes[0].root, root);
 });
 
 test("the message card: 1-2 review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {

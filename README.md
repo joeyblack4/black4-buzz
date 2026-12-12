@@ -508,12 +508,11 @@ scope, so a fault there is one line in **Settings → Black 4** and never stops 
 MCP connection or the agent tools.
 
 Every pending `/r/...` Review link renders an inline decision card by default
-(1–2 pending start expanded; 3+ start collapsed). Once a review is approved,
-rejected, asked for changes, shelved, or superseded, its inline card disappears
-from chat while the inline link chip still opens Reviews on click. Append
-`card=0` to keep a pending Review link as a clickable chip without rendering an
-inline card; it still opens Reviews on click and wakes the posting agent when
-decided.
+(1–2 pending start expanded and 3+ start collapsed). Once a review is decided,
+shelved, or superseded, its inline card disappears and the link still opens
+Reviews. Append `card=0` to show only the clickable link. After a decision,
+the plugin can notify the verified review agent in the original thread. When
+the review omits that thread, the agent can read the decision in its review inbox.
 
 - **Work first.** The question, the stake and facts as chips, then the change
   itself (fields as Now and After, text as a word diff, a list, before and

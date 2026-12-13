@@ -2280,11 +2280,22 @@ export function apply(ctx) {
         },
         call(name, args) {
           staffOnly();
-          if (!["list_businesses", "list_agent_owner_keys", "list_standing_work", "get_standing_work", "list_reviews", "review_feedback", "list_standing_work_labels"].includes(name))
-            throw new Error("That tool is unavailable in Command Center.");
+          const STAFF_TOOLS = [
+            "list_businesses", "list_agent_owner_keys", "list_standing_work", "get_standing_work",
+            "list_reviews", "review_feedback", "list_standing_work_labels",
+            "get_business_context", "get_context_defaults", "get_context_document",
+            "save_context_document", "archive_context_document", "get_context_history",
+            "get_context_references", "get_context_bundle", "get_context_deliveries",
+            "recall_context", "get_context_about", "get_context_source",
+          ];
+          if (!STAFF_TOOLS.includes(name))
+            throw new Error("That tool is unavailable in Black 4 Staff.");
+          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context"].includes(name)
+            ? CALL_TIMEOUT_MS
+            : LINK_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))
-            return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
-          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs: LINK_TIMEOUT_MS });
+            return request("tools/call", { name, arguments: args }, { timeoutMs });
+          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });
         },
         deviceReportingKey() {
           const email = state.account?.email;

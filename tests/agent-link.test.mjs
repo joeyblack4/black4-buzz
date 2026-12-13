@@ -76,7 +76,7 @@ function server({ listed = ["whoami", "find_tools", "call_tool"], links = [], re
  * agents.register (to make it throw). `types` holds the registered agent types.
  * By default the person signed in earlier in this Buzz run (no automatic
  * link); `signedIn: false` starts signed out, to click Sign in. */
-async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {}, origin, staff = true, hostRequest } = {}) {
+async function harness(t, black4, { viewer = VIEWER, plugin = true, register, signedIn = true, authkit = fakeAuthKit(), agentctl, agents: moreAgents = {}, origin, staff = true, hostRequest, services: seeded = {} } = {}) {
   const { apply, signInStore } = await freshPlugin();
   const mcp = fakeMcp(authkit, { answer: (message) => black4.answer(message) });
   mcp.renew = null; // the server below answers renew_signin
@@ -94,7 +94,7 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   const relayListeners = new Set();
   const relay = { viewer, origin, session: {} };
   let teamMark;
-  const services = new Map();
+  const services = new Map(Object.entries(seeded));
   // Children sit in props as well, as React keeps them, for components that render their children.
   const h = (type, props, ...children) => { const kids = children.flat(); return { type, props: { ...(props ?? {}), children: kids }, children: kids }; };
   const ctx = {
@@ -1050,4 +1050,46 @@ test("black4Staff.call allows Context MCP tools for Staff and still refuses non-
   assert.ok(black4.calls.some((c) => c.name === "get_goals_and_jobs" && c.via === "call_tool" && c.args.businessId === "biz-1"), "Goals & Jobs reads through the bridge");
   assert.throws(() => staffBridge.call("query_warehouse", { businessId: "biz-1", sql: "select 1" }), /unavailable/i);
   assert.throws(() => staffBridge.call("delete_crm_contact", { id: "x" }), /unavailable/i);
+});
+
+test("Black 4 Staff moved: staff on the old Git copy get one card, and Update installs the private release", async (t) => {
+  const black4 = server({ kind: "staff", listed: ["whoami", "find_tools", "call_tool"] });
+  const sha = "a".repeat(64);
+  const releaseUrl = "https://api.black4.ai/api/v1/agent-hosts/buzz/staff-plugin/download/tok.sig/black4-staff.json";
+  const asked = [];
+  let source = "git";
+  const installs = [];
+  const shown = [];
+  let pick;
+  const installer = {
+    sources: ["git", "url"],
+    getInstallationSource: (id) => (id === "ai.black4.staff" ? source : "folder"),
+    getInstallationStatus: () => "installed",
+    subscribeInstallationStatus: () => () => {},
+    requestInstall: async (input) => { installs.push(input); source = "url"; return "updated"; },
+  };
+  const notices = { show: (notice) => { shown.push(notice); return new Promise((resolve) => { pick = resolve; }); } };
+  const ui = await harness(t, black4, {
+    staff: false,
+    services: { pluginInstaller: installer, notices },
+    hostRequest(input) {
+      if (input.url === "https://api.black4.ai/v1/agent-hosts/buzz/staff-plugin") {
+        asked.push(input.headers.authorization);
+        return { status: 200, headers: {}, body: JSON.stringify({ id: "ai.black4.staff", commit: "3eb2a88", sha256: sha, url: releaseUrl, expiresAt: "2026-12-13T03:00:00Z" }) };
+      }
+    },
+  });
+  await until(() => shown.length === 1, { what: "the moved card" });
+  assert.equal(shown[0].title, "Black 4 Staff moved");
+  pick("move");
+  await until(() => installs.length === 1, { what: "the install request" });
+  assert.deepEqual({ ...installs[0] }, { id: "ai.black4.staff", url: releaseUrl, sha256: sha });
+  assert.match(asked[0], /^Bearer /);
+
+  // Staff's own update checks read the same release through the bridge.
+  const staff = ui.services.get("black4Staff");
+  const bridge = staff.attach({ hosts: [], request: async () => { throw new Error("unused"); } });
+  t.after(() => bridge.dispose());
+  await until(() => bridge.active(), { what: "staff bridge active" });
+  assert.deepEqual({ ...(await bridge.staffPluginRelease()) }, { id: "ai.black4.staff", url: releaseUrl, sha256: sha });
 });

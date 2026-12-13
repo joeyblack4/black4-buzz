@@ -285,6 +285,23 @@ test("captures: the page's picture (and its before) from _meta, through get_revi
   assert.equal(store.queuePicture({ businessId: "b", assetId: "a" }), null, "an older queue sends none");
 });
 
+test("the queue's picture is read once per version's file, though each queue read signs a new link", async () => {
+  const { store, calls } = data({ get_review_file: () => imagePart });
+  const entry = (grant, version = 1) => ({ businessId: "business-crumb", assetId: "rv_bakery", version,
+    capture: { url: `https://content.example.test/v/${grant}/_captures/hero-1440.jpg?e=${grant}`, contentType: "image/jpeg" } });
+  assert.equal(store.queuePicture(entry("g1")), null);
+  await settle();
+  const shown = store.queuePicture(entry("g1"));
+  assert.match(shown, /^data:image\//);
+  // The next minute's queue: a new signed link to the same file.
+  assert.equal(store.queuePicture(entry("g2")), shown, "kept by the file, not the link");
+  assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 1);
+  // A new version is new work: its picture is read again.
+  assert.equal(store.queuePicture(entry("g3", 2)), null);
+  await settle();
+  assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 2);
+});
+
 test("a 25-row queue uses one thumbnail slot and foreground reads go before the next row", async () => {
   const firstImage = Promise.withResolvers();
   const open = Promise.withResolvers();
@@ -406,18 +423,18 @@ test("a goal is asked of the server; its answer is kept beside the whole queue, 
   await store.readQueue();
   assert.equal(store.queue.total, 44, "the whole queue: what the badge counts");
   await store.readScoped({ goal: SPRING.path });
-  assert.deepEqual(calls.filter((call) => call.name === "review_queue").map((call) => call.args), [{}, { goal: SPRING.path }]);
+  assert.deepEqual(calls.filter((call) => call.name === "review_queue").map((call) => call.args), [{ embed: false, kind: "review" }, { goal: SPRING.path, embed: false, kind: "review" }]);
   const spring = store.scopedQueue({ goal: SPRING.path });
   assert.equal(spring.goal, SPRING.path);
   assert.deepEqual(reviewShown(spring).map((entry) => entry.id), ["business-crumb/rv_menu/a", "business-crumb/rv_menu/b", "business-crumb/rv_mail/a"]);
   assert.equal(store.queue.total, 44, "the whole queue is not narrowed");
   await store.readScoped({ businessId: "business-crumb", goal: REVIEW_NO_GOAL });
-  assert.deepEqual(calls.at(-1).args, { businessId: "business-crumb", goal: "none" });
+  assert.deepEqual(calls.at(-1).args, { businessId: "business-crumb", goal: "none", embed: false, kind: "review" });
   assert.equal(store.scopedQueue({ goal: LOYAL.path }), null, "not asked for: not read");
   // The badge's poll brings the narrower answers along.
   store.noteQueue(goalServer());
   await settle();
-  assert.deepEqual(calls.slice(-2).map((call) => call.args), [{ goal: SPRING.path }, { businessId: "business-crumb", goal: "none" }]);
+  assert.deepEqual(calls.slice(-2).map((call) => call.args), [{ goal: SPRING.path, embed: false, kind: "review" }, { businessId: "business-crumb", goal: "none", embed: false, kind: "review" }]);
   store.reset();
   assert.equal(store.scopedQueue({ goal: SPRING.path }), null, "a new connection forgets them");
 });
@@ -472,6 +489,33 @@ test("what approving writes to is named from the pinned request only, as Platfor
   assert.deepEqual(reviewDestination({ workType: "paid_media", change: { connector: "shopify", erased: true } }), { name: "Request erased · never runs", state: "erased" });
   assert.deepEqual(reviewDestination({ workType: "document_feedback" }), { name: "Writes nothing", state: "report" });
   assert.equal(reviewDestination({ workType: "paid_media", action: "Raise the Google Ads budget" }), null, "never from the action sentence");
+
+  // Black 4 system objects carry the Black 4 logo and object label.
+  const b4Job = reviewDestination(change("black4", "/standing-work/sw_123", "Black 4 jobs"));
+  assert.deepEqual({ name: b4Job.name, system: b4Job.system, systemObject: b4Job.systemObject, state: b4Job.state }, {
+    name: "Updates Black 4 · Jobs", system: "Black 4 · Jobs", systemObject: true, state: "known",
+  });
+  assert.match(b4Job.logo, /^data:image\/svg\+xml;base64,/);
+  assert.equal(reviewDestination(change("black4", "/meaning/views/revenue", "Meaning")).name, "Updates Black 4 · Meaning");
+  assert.equal(reviewDestination(change("black4", "/skills/seo-operations", "Black 4 skill library")).name, "Updates Black 4 · Skills");
+  assert.equal(reviewDestination(change("black4", "/skills/seo-operations/notes/biz", "Skill notes")).name, "Updates Black 4 · Skill notes");
+
+  // Server-resolved targets (used in queue rows, collapsed cards, and end-result items like WordPress).
+  const wp = reviewDestination({ workType: "seo_content", targets: [{ key: "wordpress", name: "WordPress", detail: "example.com" }] });
+  assert.equal(wp.name, "Updates WordPress");
+  assert.match(wp.logo, /^data:image\/svg\+xml;base64,/);
+
+  // Multi-tool targets preserve every logo.
+  const multi = reviewDestination({ workType: "crm", targets: [{ key: "hubspot", name: "HubSpot" }, { key: "google-tag-manager", name: "Google Tag Manager" }] });
+  assert.equal(multi.name, "Updates HubSpot + Google Tag Manager");
+  assert.equal(multi.logos.length, 2);
+
+  // Unpinned Black 4 system object proposals show Black 4 instead of Writes nothing; pure reports stay Writes nothing.
+  const unpinnedJob = reviewDestination({ workType: "document_feedback", card: { area: "Agent jobs", question: "Update this job's header?" } });
+  assert.equal(unpinnedJob.name, "Updates Black 4 · Jobs");
+  assert.equal(unpinnedJob.systemObject, true);
+  assert.match(unpinnedJob.logo, /^data:image\/svg\+xml;base64,/);
+  assert.deepEqual(reviewDestination({ workType: "document_feedback", brief: { reviewType: "report" }, card: { area: "Agent jobs" } }), { name: "Writes nothing", state: "report" });
 });
 
 test("bulk reject: one reason, sent with each picked item as its own decision; no reason, nothing proposed", async () => {
@@ -711,4 +755,17 @@ test("shelve and unshelve use the single-use voidToken, update the queue, and re
   assert.deepEqual(calls.filter((call) => call.name.endsWith("_review")).map((call) => call.name), [
     "open_review", "shelve_review", "open_review", "unshelve_review", "open_review",
   ]);
+});
+
+test("the page as it is now: the review's own before page opens live; an image or a non-https link does not", async () => {
+  const before = (link) => data({ open_review: () => tool(bakery(), { decisionTokens: {}, previews: {}, beforePreviews: { hero: link } }) });
+  const live = before({ url: "https://content.example.test/v/grant/before/index.html", contentType: "text/html" });
+  await live.store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+  assert.equal(live.store.beforePreview("business-crumb", "rv_bakery", "hero"), "https://content.example.test/v/grant/before/index.html");
+  assert.equal(live.store.beforePreview("business-crumb", "rv_bakery", "price"), null);
+  for (const link of [{ url: "https://content.example.test/v/grant/before.png", contentType: "image/png" }, { url: "http://content.example.test/before.html", contentType: "text/html" }]) {
+    const other = before(link);
+    await other.store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+    assert.equal(other.store.beforePreview("business-crumb", "rv_bakery", "hero"), null, link.url);
+  }
 });

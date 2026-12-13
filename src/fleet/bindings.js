@@ -410,6 +410,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
           const key = String(member.email).toLowerCase();
           peopleByEmail.set(key, {
             email: member.email,
+            workosUserId: member.workosUserId || null,
             name: member.name || null,
             role: BINDING_ROLE_LABELS[member.roleSlug] ?? member.roleSlug ?? undefined,
             staff: false,

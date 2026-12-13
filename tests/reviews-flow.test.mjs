@@ -63,7 +63,7 @@ async function app(t, options = {}) {
   };
   apply({
     react: React,
-    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {} },
+    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {}, ...(options.agents ?? {}) },
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
     conversation: {
       registerLink: (value) => { if (value.id === "review-link") registered.link = value; },
@@ -71,7 +71,11 @@ async function app(t, options = {}) {
       ...(options.legacyConversation ? {} : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
     },
     browser: options.browser ?? { available: false },
-    ...(options.navigation ? { reflect: { get: (name) => (name === "navigation" ? options.navigation : undefined) } } : {}),
+    ...(options.navigation || options.sidebarSections ? {
+      reflect: {
+        get: (name) => (name === "navigation" ? options.navigation : name === "sidebarSections" ? options.sidebarSections : undefined),
+      },
+    } : {}),
     ...(options.relay ? { relay: options.relay } : {}),
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
     host: { request: net.request },
@@ -101,6 +105,12 @@ async function app(t, options = {}) {
     for (const child of node.children ?? []) { const found = find(child, test); if (found) return found; }
     return null;
   };
+  const all = (node, test, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (test(node)) out.push(node);
+    for (const child of node.children ?? []) all(child, test, out);
+    return out;
+  };
   const text = (node) => typeof node === "string" ? node : !node || typeof node !== "object" ? "" : (node.children ?? []).map(text).join(" ");
   const label = (node) => text(node).replace(/\s+/g, " ").trim();
   const panel = (target = LINK) => expand(registered.panel.component({ target }));
@@ -108,7 +118,7 @@ async function app(t, options = {}) {
   const button = (view, words) => find(view, (node) => node.type === "button" && label(node) === words);
   /** The panel once its review is read (the first render asks; the next shows it). */
   const shown = async (target) => { panel(target); await settle(); return panel(target); };
-  return { reviews, mcp, tools, registered, panel, page, shown, button, find, label, text, expand };
+  return { reviews, mcp, tools, registered, panel, page, shown, button, find, all, label, text, expand };
 }
 const decided = (a) => a.reviews.calls.filter((call) => call.name === "decide_review_item");
 
@@ -221,7 +231,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   const queueReads = () => a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args);
   options.find((option) => option.props["data-value"] === SPRING.path).props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path }, "the server filters: the queue is capped");
+  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path, embed: false, kind: "review" }, "the server filters: the queue is capped");
   view = a.page();
   assert.match(a.label(view), /1 of 1/, "the count is the filtered count");
   assert.match(a.label(view), /Change the hero\?/);
@@ -233,33 +243,67 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(JSON.stringify(badge), /2 decisions waiting/, "the dock badge still counts the whole queue");
   options.find((option) => option.props["data-value"] === "none").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: "none" });
+  assert.deepEqual(queueReads().at(-1), { goal: "none", embed: false, kind: "review" });
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
-test("Review references stay clickable without rendering a decision card", async (t) => {
-  const a = await app(t);
-  const render = (content) => a.expand(a.registered.accessory.component({ message: { content } }));
+test("Review links render inline decision cards by default, respect card=0 opt-out, and always register wake threads", async (t) => {
+  const OWNER = "a".repeat(64);
+  const AGENT = "b".repeat(64);
+  const wakes = [];
+  const a = await app(t, {
+    stateful: true,
+    agents: {
+      snapshot: () => ({ running: [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" }] }),
+      wake: (key, wake) => wakes.push({ key, ...wake }),
+    },
+    relay: { snapshot: () => ({ status: "ready", viewer: OWNER, origin: "https://crumb.communities.example" }), subscribe: () => () => {} },
+  });
+  const render = (message) => a.expand(a.registered.accessory.component({ message: typeof message === "string" ? { content: message } : message }));
   assert.ok(a.registered.link.matches(LINK));
-  assert.equal(render(`For planning: [previous Review](${LINK}).`), null);
-  assert.equal(render(`Reference: ${LINK}&card=0.`), null);
+  assert.ok(render(`Ready for a decision: ${LINK}.`), "plain /r/... review links render inline cards by default");
+  assert.ok(render(`Ready for a decision: [Open Review](${PRESENTED_LINK}).`), "card=1 remains supported");
+  assert.equal(render(`Reference: ${LINK}&card=0.`), null, "card=0 explicitly opts out of rendering an inline card");
+  assert.equal(render("Reference: https://app.black4.ai/r/rv_bakery?card=0."), null, "?card=0 opts out when it is the only query parameter");
+  assert.equal(render("Queue home: https://app.black4.ai/reviews"), null, "queue home links do not draw an inline card");
   assert.equal(render("https://example.test/r/rv_bakery?card=1"), null);
-  assert.ok(render(`Ready for a decision: [Open Review](${PRESENTED_LINK}).`));
   const quiet = a.registered["review-reference"];
   assert.equal(quiet.matches(LINK), true);
   assert.equal(quiet.matches(PRESENTED_LINK), true, "the message accessory supplies the only card");
+  assert.equal(quiet.matches(`${LINK}&card=0`), true);
   assert.equal(quiet.matches("https://app.black4.ai/settings"), false);
   assert.equal(quiet.status(), "checking", "the host excludes quiet links from the preview fold count");
   assert.equal(quiet.component(), null);
 
   const older = await app(t, { legacyConversation: true });
   const preview = older.registered["review-preview"];
-  assert.equal(preview.matches(LINK), false);
+  assert.equal(preview.matches(LINK), true, "older Buzz previews plain /r/... review links by default");
   assert.equal(preview.matches(PRESENTED_LINK), true);
-  assert.ok(preview.order < older.registered["review-reference"].order, "the explicit card wins over the quiet preview on older Buzz");
+  assert.equal(preview.matches(`${LINK}&card=0`), false, "older Buzz respects card=0 opt-out");
+  assert.equal(preview.matches("https://app.black4.ai/reviews"), false);
+  assert.ok(preview.order < older.registered["review-reference"].order, "the decision card wins over the quiet preview on older Buzz");
+
+  // Even a card=0 reference registers the thread so deciding the review wakes the posting agent.
+  const quietMessage = { id: "e".repeat(64), channelId: "chan-ads", authorId: AGENT, threadRootId: "d".repeat(64), content: `Quiet ref: ${LINK}&card=0` };
+  assert.equal(render(quietMessage), null);
+  const panel = () => a.panel(LINK);
+  panel();
+  await settle();
+  await settle();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(panel(), "Approve").props.onClick();
+  t.mock.timers.tick(8100);
+  await settle();
+  await settle();
+  t.mock.timers.tick(1600);
+  await settle();
+  assert.equal(wakes.length, 1, "deciding a review wakes the posting agent even if its chat link used card=0");
+  assert.equal(wakes[0].key, AGENT);
+  assert.equal(wakes[0].channel, "chan-ads");
+  assert.equal(wakes[0].root, "d".repeat(64));
 });
 
-test("the message card: 1-2 presented review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
+test("the message card: 1-2 review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {
     reviews: {
@@ -271,7 +315,7 @@ test("the message card: 1-2 presented review links start expanded with inline Ap
   const [hero] = a.reviews.review.items;
   Object.assign(hero, { change: { method: "PUT", endpoint: "/admin/api/2025-01/pages/7.json", connector: "shopify", connection: "crumb-shop", lines: [], more: 0 } });
   const opened = [];
-  const message = { content: `Two for you: ${PRESENTED_LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price&card=1, with ${LINK} for reference.` };
+  const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, with ${LINK}&card=0 for reference.` };
   const renderCard = () => a.expand(a.registered.accessory.component({ message, open: (url) => { opened.push(url); return true; } }));
   renderCard();
   await settle();
@@ -293,13 +337,13 @@ test("the message card: 1-2 presented review links start expanded with inline Ap
   assert.ok(a.button(card, "Collapse"), "expanded card offers inline Collapse");
   assert.ok(a.button(card, "Full view"), "Full view button opens full review");
   a.button(card, "Full view").props.onClick();
-  assert.deepEqual(opened, [PRESENTED_LINK], "Full view falls back to side panel when navigation is absent");
+  assert.deepEqual(opened, [LINK], "Full view falls back to side panel when navigation is absent");
   assert.ok(a.button(card, "Approve"), "inline Approve button");
   assert.ok(a.button(card, "Ask for changes"), "inline Ask for changes button");
   assert.ok(a.button(card, "Reject"), "inline Reject button");
   assert.equal(a.expand(a.registered.accessory.component({ message: { content: "no links here" }, open: () => true })), null);
 
-  // Inline Approve + Undo + live post-approval status right inside chat (shown once, not duplicated in footer).
+  // Inline Approve + Undo: once saved, the approved card clears from chat while remaining pending cards stay.
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(card, "Approve").props.onClick();
   card = renderCard();
@@ -313,10 +357,12 @@ test("the message card: 1-2 presented review links start expanded with inline Ap
   t.mock.timers.tick(8100); await settle(); await settle();
   const afterApprove = a.label(renderCard());
   assert.equal(decided(a).length, 1, "inline Approve sends once with token");
-  assert.equal(afterApprove.match(/Approved by Sam Rivera · waiting to run/g)?.length, 1, "live post-approval status shown once in header, not duplicated in footer");
+  assert.doesNotMatch(afterApprove, /Change the hero\?/, "approved review clears from the chat surface once saved");
+  assert.doesNotMatch(afterApprove, /Approved by Sam Rivera/, "approved badge does not linger inline in chat");
+  assert.match(afterApprove, /Change the price\?/, "sibling pending review stays visible in chat");
 });
 
-test("the message card: 3+ links and already-decided reviews start collapsed, expand/collapse inline, and Full view opens the Reviews dock page", async (t) => {
+test("the message card: 3+ pending links start collapsed, while already-decided or shelved reviews render nothing in chat", async (t) => {
   const navCalls = [];
   let navResult = { status: "opened" };
   const a = await app(t, {
@@ -337,7 +383,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   a.reviews.review.items.push(footer);
   const openedFallback = [];
   const threeLinks = {
-    content: `Three reviews: ${PRESENTED_LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price&card=1 https://app.black4.ai/r/rv_bakery?v=1&item=footer&card=1`,
+    content: `Three reviews: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
   };
   const renderThree = () => a.expand(a.registered.accessory.component({ message: threeLinks, open: (url) => { openedFallback.push(url); return true; } }));
   renderThree();
@@ -351,7 +397,9 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   assert.ok(a.button(view, "Expand"), "collapsed card shows Expand");
   assert.ok(a.button(view, "Full view"), "collapsed card shows Full view");
   assert.match(a.label(view), /Change the hero\?/, "first question visible in collapsed strip");
-  assert.match(a.label(view), /Crumb & Co · copy-bot · Mira · Updates Shopify/, "quiet context line in collapsed strip");
+  assert.match(a.label(view), /Crumb & Co · copy-bot · Mira/, "quiet context line in collapsed strip");
+  assert.match(a.label(view), /Updates Shopify/, "underlying tool chip in collapsed strip");
+  assert.ok(a.all(view, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml")).length >= 2, "collapsed strip renders the underlying tool logo tile and chip mark");
   assert.match(a.label(view), /Waiting for you/, "status badge in collapsed strip");
 
   // Full view navigates to the Reviews dock page directly for this review (without opening the side panel).
@@ -371,7 +419,7 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   navResult = { status: "failed", reason: "unavailable" };
   a.button(view, "Full view").props.onClick();
   await settle();
-  assert.deepEqual(openedFallback, [PRESENTED_LINK], "falls back to side panel if navigation.open declines");
+  assert.deepEqual(openedFallback, [LINK], "falls back to side panel if navigation.open declines");
   navResult = { status: "opened" };
 
   // Clicking Expand expands only that card inline into the full DecisionCard.
@@ -394,25 +442,71 @@ test("the message card: 3+ links and already-decided reviews start collapsed, ex
   view = renderThree();
   assert.ok(a.button(view, "Approve"), "row click expands inline");
 
-  // A single already-decided review in chat history starts collapsed even when alone in a message.
+  // Already-approved (waiting to run or done), rejected, changes-requested, or shelved reviews never draw inline cards in chat.
   const b = await app(t, { stateful: true });
   Object.assign(b.reviews.review.items[0], {
     decidable: false,
     status: "decided",
-    decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "completed", feedback: null },
+    decision: { id: "dec_old", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "pending", feedback: null },
   });
-  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: PRESENTED_LINK }, open: () => true }));
+  const renderOneDecided = () => b.expand(b.registered.accessory.component({ message: { content: LINK }, open: () => true }));
   renderOneDecided();
   await settle();
   await settle();
-  let decidedView = renderOneDecided();
-  assert.equal(b.button(decidedView, "Collapse"), null, "already-decided card starts collapsed");
-  assert.ok(b.button(decidedView, "Expand"), "already-decided card can be expanded inline");
-  assert.match(b.label(decidedView), /Approved by Sam Rivera · done/, "decided status badge shown on collapsed strip");
-  b.button(decidedView, "Expand").props.onClick();
-  decidedView = renderOneDecided();
-  assert.ok(b.button(decidedView, "Collapse"), "already-decided card expands inline on click");
-  assert.equal(b.label(decidedView).match(/Approved by Sam Rivera · done/g)?.length, 1, "decided status shown once in expanded header, not duplicated in footer");
+  assert.equal(renderOneDecided(), null, "already-approved review renders no inline card in chat");
+  assert.equal(b.registered.link.matches(LINK), true, "the inline text link chip still opens Reviews on click");
+
+  // A message mixing 1 pending link + 2 already-decided links renders ONLY the 1 pending review, expanded (not collapsed).
+  const c = await app(t, { stateful: true });
+  const [cHero, cPrice] = c.reviews.review.items;
+  const cFooter = {
+    ...cHero,
+    key: "footer",
+    title: "Change footer",
+    card: { ...cHero.card, question: "Change the footer?" },
+    decidable: false,
+    status: "decided",
+    decision: { id: "dec_footer", verdict: "rejected", reviewer: "Sam Rivera", executionStatus: "not_applicable", feedback: "Keep current footer" },
+    reviewUrl: "https://app.black4.ai/r/rv_bakery?v=1&item=footer",
+  };
+  Object.assign(cHero, {
+    decidable: false,
+    status: "decided",
+    decision: { id: "dec_hero", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "pending", feedback: null },
+  });
+  c.reviews.review.items.push(cFooter);
+  const mixedMessage = {
+    content: `Status: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
+  };
+  const renderMixed = () => c.expand(c.registered.accessory.component({ message: mixedMessage, open: () => true }));
+  renderMixed();
+  await settle();
+  await settle();
+  const mixedView = renderMixed();
+  assert.match(c.label(mixedView), /Change the price\?/, "the one pending review still renders");
+  assert.doesNotMatch(c.label(mixedView), /Change the hero\?/, "approved review is omitted from chat");
+  assert.doesNotMatch(c.label(mixedView), /Change the footer\?/, "rejected review is omitted from chat");
+  assert.ok(c.button(mixedView, "Approve"), "single pending review starts expanded even when paired with 2 decided links");
+
+  // A review-level link (no item param) targets the remaining pending item, then disappears once that last item is approved.
+  const reviewLevel = { content: "Review: https://app.black4.ai/r/rv_bakery?v=1" };
+  const renderReviewLevel = () => c.expand(c.registered.accessory.component({ message: reviewLevel, open: () => true }));
+  const levelView = renderReviewLevel();
+  assert.match(c.label(levelView), /Change the price\?/, "review-level link skips already-decided hero and shows pending price");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  c.button(levelView, "Approve").props.onClick();
+  t.mock.timers.tick(8100); await settle(); await settle();
+  t.mock.timers.reset();
+  assert.equal(renderReviewLevel(), null, "review-level link renders nothing once every item is decided");
+
+  // A shelved review also renders nothing in chat.
+  const d = await app(t, { stateful: true });
+  d.reviews.review.shelved = { by: "Sam Rivera", note: "Later" };
+  const renderShelved = () => d.expand(d.registered.accessory.component({ message: { content: LINK }, open: () => true }));
+  renderShelved();
+  await settle();
+  await settle();
+  assert.equal(renderShelved(), null, "shelved review renders no inline card in chat");
 });
 
 test("the queue the badge polls carries each review's capture into the queue rows, from _meta", async (t) => {
@@ -492,7 +586,7 @@ test("the Customer menu: every business the server counts, with its count; choos
     "the server's counts, including a business the capped list doesn't hold");
   options.find((option) => option.props["data-value"] === "business-crumb").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb" }, "the server filters by business");
+  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb", embed: false, kind: "review" }, "the server filters by business");
   assert.match(a.label(a.page()), /Change the hero\?/, "its first decision opens");
 });
 
@@ -599,4 +693,62 @@ test("a link opened while the community's business is still being looked up keep
   const scoped = a.reviews.calls.filter((call) => call.name === "review_queue" && call.args?.businessId).map((call) => call.args.businessId);
   assert.ok(scoped.includes("business-other"), "the link's business is read");
   assert.ok(!scoped.includes("business-crumb"), "the late answer does not take it over");
+});
+
+test("focus: a link to one decision opens it across the whole page; Show list brings the queue back; a plain visit keeps the queue", async (t) => {
+  const a = await app(t);
+  await settle();
+  let view = a.page(); await settle(); await settle();
+  view = a.page();
+  const list = (node) => a.find(node, (n) => n.props?.role === "region" && n.props["aria-label"] === "Decisions waiting");
+  assert.ok(list(view), "a plain visit shows the queue beside the decision");
+  assert.ok(a.button(view, "Hide list"), "and offers to hide it");
+  // Full view, a sidebar row or a notification: one decision, the whole width.
+  a.expand({ type: a.registered.page.component, props: { navigation: { entryId: "e2", target: { route: { version: 1, params: { business: "business-crumb", asset: "rv_bakery", item: "hero" } } } } }, children: [] });
+  await settle(); await settle();
+  view = a.page();
+  assert.equal(list(view), null, "the queue is hidden");
+  const show = a.find(view, (n) => n.type === "button" && /^Show list/.test(a.label(n)));
+  assert.ok(show, "Show list is offered");
+  assert.equal(show.props["aria-keyshortcuts"], "L");
+  show.props.onClick();
+  await settle();
+  view = a.page();
+  assert.ok(list(view), "Show list brings the queue back");
+});
+
+test("Black 4 system object reviews show the Black 4 logo and target label in both queue and detail views", async (t) => {
+  const a = await app(t);
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, {
+    workType: "document_feedback",
+    card: { ...hero.card, area: "Agent jobs" },
+    targets: [{ provider: "black4", label: "Black 4", objectLabel: "Jobs", isBlack4System: true }],
+  });
+  const detail = await a.shown();
+  assert.match(a.label(detail), /Updates Black 4 · Jobs/, "detail view explicitly identifies the Black 4 system object");
+  const detailLogos = a.all(detail, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
+  assert.ok(detailLogos.length >= 2, "detail view renders the Black 4 logo in header and context chip");
+
+  a.page();
+  await settle();
+  await settle();
+  const queueView = a.page();
+  assert.match(a.label(queueView), /Updates Black 4 · Jobs/, "queue shows the Black 4 system object label");
+  const queueLogos = a.all(queueView, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
+  assert.ok(queueLogos.length >= 1, "queue renders the Black 4 logo");
+});
+
+test("Reviews does not register a redundant Decisions sidebar section", async (t) => {
+  const sidebarSections = [];
+  const a = await app(t, {
+    sidebarSections: {
+      register: (section) => { sidebarSections.push(section); return () => {}; },
+      registerCard: (section) => { sidebarSections.push(section); return () => {}; },
+    },
+  });
+  assert.equal(sidebarSections.find((s) => s.id === "decisions"), undefined, "Decisions sidebar section is not registered");
+  assert.ok(a.registered.page, "Reviews page remains registered");
+  assert.ok(a.registered.panel, "Reviews panel remains registered");
+  assert.ok(a.registered.accessory, "inline review cards remain registered");
 });

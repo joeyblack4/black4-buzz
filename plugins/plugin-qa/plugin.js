@@ -265,17 +265,23 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
   const Pill = nativeSelect ? Native : Popup;
 
-  /** Field.tsx around Textarea.tsx (AgentInstructions): label, the text, a
-   * muted description or the error. */
+  /** Field.tsx around Textarea.tsx (AgentInstructions), or around Input.tsx
+   * when `rows` is 1: label, the text, a muted description or the error. */
   const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown }) => {
     const id = React.useId();
     return h("div", { "data-buzz-ui": "", className: "buzz-field" },
       h("label", { className: "buzz-field-label", htmlFor: id }, label,
         optional ? h(Fragment, null, " ", h("span", { className: "buzz-field-optional" }, "Optional")) : null),
-      h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
-        "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
-        "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
-        onChange: (event) => onChange(event.target.value) }),
+      rows === 1
+        // One line: Field around Input.tsx (ComposerLinkDialog's Text and URL).
+        ? h("input", { id, type: "text", maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          "data-buzz-ui": "", className: "buzz-input",
+          "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
+          onChange: (event) => onChange(event.target.value) })
+        : h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
+          "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
+          onChange: (event) => onChange(event.target.value) }),
       description && !error ? h("p", { className: "buzz-field-description" }, description) : null,
       error ? h("div", { className: "buzz-field-error-track" }, h("div", { role: "alert", className: "buzz-field-error" }, error)) : null);
   };
@@ -612,13 +618,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
-  const Chip = ({ label, glyph, picture, title, tone }) =>
-    h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
-      // `picture`: a product's own mark (a data URL) in place of a glyph.
-      picture ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true },
-        h("img", { src: picture, alt: "", width: 14, height: 14, style: { display: "block", width: "14px", height: "14px", objectFit: "contain" } }))
+  const Chip = ({ label, glyph, picture, pictures, title, tone }) => {
+    const marks = Array.isArray(pictures) && pictures.length ? pictures.filter(Boolean).slice(0, 3) : picture ? [picture] : [];
+    return h("span", { "data-buzz-ui": "", className: "buzz-value-chip", style: tinted(tone) },
+      // `picture` / `pictures`: product marks (data URLs) on a crisp light tile so SVGs read clearly in light & dark mode.
+      marks.length ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", gap: "2px" } },
+        ...marks.map((src, idx) => h("span", { key: idx, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "16px", height: "16px", borderRadius: "4px", background: "#fff", padding: "1px", boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
+          h("img", { src, alt: "", width: 14, height: 14, style: { display: "block", width: "100%", height: "100%", objectFit: "contain" } }))))
         : glyph && ICON[glyph] ? h("span", { className: "buzz-value-chip-icon", "aria-hidden": true }, icon(ICON[glyph], 12)) : null,
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
+  };
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
    * eyebrow, a title and its body (a step in a flow, a question's answer). */
   const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
@@ -854,7 +863,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "0 0 auto" } }, meta) : null),
                 subtitle ? h("span", { className: "text-body-sm text-subtle", style: { maxInlineSize: "64ch", overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, subtitle) : null,
                 chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
-                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, tone: chip.tone }))) : null,
+                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
@@ -877,7 +886,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
    * bottom of the queue rail (e.g. keyboard shortcuts). */
-  const Split = ({ label, list, listHeader, listFooter, detail, showing = false }) => {
+  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
     const box = React.useRef(null);
     const [narrow, setNarrow] = React.useState(false);
     React.useLayoutEffect(() => {
@@ -889,7 +898,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     }, []);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
-      narrow && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
+      // `collapsed`: the detail takes the whole width (Reviews' focus on one item).
+      (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
         h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
@@ -936,10 +946,40 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
       ...each(children).filter(Boolean).map((child, index) => h("div", { key: index, style: { gridArea: "1 / 1", display: "flex", minHeight: 0, overflow: "hidden" } }, child)));
-  /** A picture of the work filling the canvas (an image, or the platform's capture of a page). */
-  const CanvasImage = ({ src, alt }) => src
-    ? h("img", { src, alt, style: { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } })
-    : h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+  /** A picture of the work in the canvas (an image, or the platform's capture
+   * of a page). A tall one (a whole page) is shown at the canvas's width from
+   * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
+   * makes it a button (open it bigger). */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view" }) => {
+    // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
+    const [measured, setMeasured] = React.useState(null);
+    const tall = !!src && measured?.src === src && measured.tall;
+    const measure = (node) => {
+      if (!node?.naturalWidth) return;
+      const next = node.naturalHeight > node.naturalWidth * 1.4;
+      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next }));
+    };
+    if (!src) return h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
+    const picture = h("img", { src, alt, ref: (node) => { if (node?.complete) measure(node); },
+      onLoad: (event) => measure(event.currentTarget),
+      style: tall
+        ? { display: "block", width: "100%", maxWidth: "80rem", height: "auto", margin: "0 auto", alignSelf: "flex-start" }
+        : { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } });
+    if (!onOpen) return picture;
+    return h("button", { type: "button", "aria-label": `${openLabel}: ${alt}`, title: openLabel, onClick: onOpen,
+      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall ? "flex-start" : "stretch" } }, picture);
+  };
+  /** Now / After, as two clear choices above the work (not a small toggle):
+   * each says what it shows. `items`: [{ value, label, detail }]. */
+  const ViewSwitch = ({ label, value, onChange, items }) =>
+    h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap", minWidth: 0 } },
+      ...items.map((item) => {
+        const on = item.value === value;
+        return h("button", { key: item.value, type: "button", role: "radio", "aria-checked": on, "data-buzz-ui": "", className: "buzz-button",
+            "data-variant": on ? "prominent" : "outline", "data-size": "sm", "data-button-shape": "capsule",
+            onClick: () => { if (!on) onChange(item.value); } },
+          h("span", { className: "buzz-button-label" }, item.detail ? `${item.label} · ${item.detail}` : item.label));
+      }));
   /** A quiet line of short values (the stake, the facts), wrapped in full:
    * the mark stays beside its first line. */
   const QuietLine = ({ glyph, children }) =>
@@ -1592,10 +1632,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
-  const LogoTile = ({ src, size = 20 }) => h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center",
-    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.3), background: "#fff",
-    boxShadow: "inset 0 0 0 1px var(--border-standard)" } },
-  h("img", { src, alt: "", width: Math.round(size * 0.7), height: Math.round(size * 0.7), style: { display: "block" } }));
+  const LogoTile = ({ src, size = 20, title, accent = false }) => h("span", { "aria-hidden": true, title, style: { display: "inline-flex", alignItems: "center",
+    justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.28), background: "#fff",
+    boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
+  h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
 
   /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
    * or its image when `src` is given. */
@@ -2039,7 +2079,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,

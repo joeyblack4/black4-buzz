@@ -64,7 +64,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
     "ChangeTable", "Checkbox", "ChoiceCards", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
-    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers",
+    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "ViewSwitch", "QuietLine", "Question", "Permits", "Article", "Layers",
     // Fleet / Command Center
     "StatusDot", "StatusBadge", "QuotaMeter", "QuotaMeters", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
     "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());

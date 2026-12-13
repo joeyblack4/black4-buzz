@@ -33,10 +33,11 @@ CLAUDE_ACP_VERSION=0.94.0   # @agentclientprotocol/claude-agent-acp (SDK 2.0.0)
 CLAUDE_ACP_SDK=2.0.0
 CODEX_ACP_VERSION=2.2.2     # @agentclientprotocol/codex-acp (SDK ^1.5.0)
 CODEX_ACP_SDK=1.9.0
-# codex-acp runs the Codex CLI's app-server; it depends on @openai/codex
-# ^0.160.1, held here to the exact build it was tested with. agentctl runs the
-# same CLI for sign-in (codex login --device-auth) and the sign-in check.
-CODEX_CLI_VERSION=0.160.1   # @openai/codex
+# codex-acp runs the Codex CLI's app-server; npm overrides hold @openai/codex
+# to the exact build tested with codex-acp 2.2.2 so OpenAI's server offers the
+# current GPT models for its client_version. agentctl runs the same CLI for
+# sign-in (codex login --device-auth) and the sign-in check.
+CODEX_CLI_VERSION=0.177.0   # @openai/codex
 # Grok Build is xAI's own CLI and ACP agent (grok agent stdio). xAI publishes
 # no checksums, so this is the SHA-256 of the gzip from x.ai/cli that was
 # checked against buzz-acp (Apple-signed, team 5Y6N3AJ54S).

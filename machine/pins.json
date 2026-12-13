@@ -32,10 +32,10 @@
   },
   "clis": {
     "@openai/codex": {
-      "version": "0.160.1",
+      "version": "0.177.0",
       "versionVar": "CODEX_CLI_VERSION",
       "via": "@agentclientprotocol/codex-acp",
-      "handshake": "buzz-acp 0.5.30 initialize -> codex-acp 2.2.2 protocolVersion 1; session/new answers Authentication required until signed in"
+      "handshake": "buzz-acp 0.5.30 initialize -> codex-acp 2.2.2 (with @openai/codex 0.177.0) protocolVersion 1; session/new answers Authentication required until signed in"
     },
     "grok": {
       "version": "1.0.70",

@@ -778,7 +778,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
-      else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      else if (receipt?.state === "saved" && item.decision && receipt.version === item.version
+        && receipt.verdict === item.decision.verdict && item.decision.decidedAt === receipt.decision?.decidedAt) {
+        // open_review returns the verdict and timestamp but omits the decision id.
+        receipts.set(id, { ...receipt, decision: { ...receipt.decision, ...item.decision } });
+      } else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
     }
     reviews.set(key, { data, readAt: now() });
     changed();

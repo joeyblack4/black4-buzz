@@ -5,7 +5,7 @@
     "get_goals_and_jobs": { "tabs": ["home", "jobs"], "sends": ["businessId"] },
     "get_standing_work": { "tabs": ["jobs"], "sends": ["standingWorkId", "businessId"] },
     "create_standing_work": { "tabs": ["jobs"], "sends": ["name", "instructions", "businessIds", "goalPaths", "approval", "schedule"] },
-    "update_standing_work": { "tabs": ["jobs"], "sends": ["standingWorkId", "expectedVersion", "status"] },
+    "update_standing_work": { "tabs": ["jobs"], "sends": ["standingWorkId", "expectedVersion", "status", "sendTo"] },
     "get_business_skills": { "tabs": ["jobs"], "sends": ["businessId"] },
     "set_business_skills": { "tabs": ["jobs"], "sends": ["businessId", "folders", "exceptions"] },
     "save_goal": { "tabs": ["home"], "sends": ["businessId", "goal", "measure", "details", "path", "expectedRevision"] },

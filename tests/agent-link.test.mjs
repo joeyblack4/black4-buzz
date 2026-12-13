@@ -1022,6 +1022,10 @@ test("black4Staff.call allows Context MCP tools for Staff and still refuses non-
         black4.calls.push({ name: p.name, args: p.arguments, via: p.name });
         return { result: ok({ businessId: p.arguments.businessId, context: { state: "read", documents: [] } }) };
       }
+      if (p.name === "call_tool" && p.arguments?.name === "get_goals_and_jobs") {
+        black4.calls.push({ name: p.arguments.name, args: p.arguments.arguments, via: "call_tool" });
+        return { result: ok({ businessId: p.arguments.arguments.businessId, goals: [], unlinkedJobs: [], gaps: { goalsWithoutJobs: [], jobsMissingSkills: [], jobsNotHealthy: [] }, asOf: "2026-12-13T00:00:00Z" }) };
+      }
       if (p.name === "call_tool" && p.arguments?.name === "save_context_document") {
         black4.calls.push({ name: p.arguments.name, args: p.arguments.arguments, via: "call_tool" });
         return { result: ok({ id: "doc-1", path: p.arguments.arguments.path, revision: 1 }) };
@@ -1042,5 +1046,8 @@ test("black4Staff.call allows Context MCP tools for Staff and still refuses non-
   assert.ok(black4.calls.some((c) => c.name === "get_business_context" && c.via === "get_business_context" && c.args.businessId === "biz-1"));
   assert.ok(black4.calls.some((c) => c.name === "save_context_document" && c.via === "call_tool" && c.args.path === "NOTES.md"));
 
+  await staffBridge.call("get_goals_and_jobs", { businessId: "biz-1" });
+  assert.ok(black4.calls.some((c) => c.name === "get_goals_and_jobs" && c.via === "call_tool" && c.args.businessId === "biz-1"), "Goals & Jobs reads through the bridge");
   assert.throws(() => staffBridge.call("query_warehouse", { businessId: "biz-1", sql: "select 1" }), /unavailable/i);
+  assert.throws(() => staffBridge.call("delete_crm_contact", { id: "x" }), /unavailable/i);
 });

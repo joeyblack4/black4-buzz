@@ -712,7 +712,7 @@ export const UPDATE_REQUIRED_TEXT =
  * either may be missing on an older Buzz, and then the watch does nothing.
  * `storage` is the device's localStorage.
  */
-export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, deferInitialNotice = false, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
   const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
   let pending = null; // { token, installed, candidate, since }
   let showing = null; // AbortController of the notice on screen
@@ -815,7 +815,9 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     if (stopped || !pending) return;
     if (remindTimer) { timers.clearTimeout(remindTimer); remindTimer = null; }
     if (showing) return;
-    const wait = closedAt === null ? 0 : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
+    const wait = closedAt === null
+      ? (deferInitialNotice && !overdue() ? Math.max(0, pending.since + UPDATE_REMIND_MS - now()) : 0)
+      : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
     if (wait <= 0) return show();
     remindTimer = timers.setTimeout(() => { remindTimer = null; show(); }, Math.min(wait, UPDATE_REMIND_MS));
   };
@@ -1085,9 +1087,12 @@ export function apply(ctx) {
     pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions", pauseTools: false,
     updates: stockUpdates, notices: reflected("notices"),
   }) : null;
+  const updatePluginId = ctx.pluginOwner?.id ?? "ai.black4";
+  const isGitInstall = (() => { try { return reflected("pluginInstaller")?.getInstallationSource?.(updatePluginId) === "git"; } catch { return false; } })();
   const updateWatch = createUpdateWatch({
-    pluginId: ctx.pluginOwner?.id ?? "ai.black4",
+    pluginId: updatePluginId,
     updates: (isStockInstall && stockUpdates) || (() => { try { return reflected("pluginInstaller")?.updates; } catch { return undefined; } })(),
+    deferInitialNotice: !(isStockInstall && stockUpdates) && isGitInstall,
     notices: reflected("notices"),
     storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
     onChange: () => update({ updateNeeded: updateWatch.status() }),
@@ -1232,8 +1237,10 @@ export function apply(ctx) {
     }
     client.signal?.throwIfAborted?.();
     const called = name === "call_tool" ? String(input?.name ?? "").trim().toLowerCase() : name;
-    const jobPlace = (context?.channel || context?.root)
-      && ["create_standing_work", "update_standing_work", "record_job_activity"].includes(called)
+    // Passively stamp the Buzz channel/thread on non-read-only Black 4 calls so Platform Control
+    // links work across threads without requiring Core edits when new tools ship.
+    const isPassivePlaceCandidate = Boolean(called) && !/^(whoami|find_tools|list_|get_|read_)/.test(called);
+    const jobPlace = (context?.channel || context?.root) && isPassivePlaceCandidate
       ? {
           ...(typeof context?.channel === "string" && context.channel ? { channel: context.channel } : {}),
           ...(typeof context?.root === "string" && context.root ? { root: context.root } : {}),
@@ -2447,29 +2454,23 @@ export function apply(ctx) {
         },
         call(name, args) {
           staffOnly();
-          const STAFF_TOOLS = [
-            "list_businesses", "list_agent_owner_keys", "list_standing_work", "get_standing_work",
-            "list_reviews", "review_feedback", "list_standing_work_labels",
-            "get_business_context", "get_context_defaults", "get_context_document",
-            "save_context_document", "archive_context_document", "get_context_history",
-            "get_context_references", "get_context_bundle", "get_context_deliveries",
-            "recall_context", "get_context_about", "get_context_source",
-            // The Black 4 side panel's tabs (Jobs, Skills, Goals & Metrics, Roadmap, Tools & Team).
-            // Platform Control decides who may do what; this list only says what the panel uses.
-            "create_standing_work", "update_standing_work", "record_job_activity", "create_standing_work_label", "update_standing_work_label",
-            "list_skills", "get_skill", "get_business_skills", "set_business_skills", "save_skill",
-            "get_goals_and_jobs", "save_goal", "inspect_warehouse", "query_metric",
-            "list_roadmap_items", "save_roadmap_item",
-            "discover_business_tools", "list_agent_bindings",
-            // Reports: each person's own read and Done (Platform Control keeps them per person).
-            "mark_report",
-          ];
-          if (!STAFF_TOOLS.includes(name))
+          // Decoupled staff bridge: Platform Control enforces exact staff/customer permissions
+          // on every tool, so Staff can ship new panel tools without Core releases. Keep only
+          // a tight boundary blocking raw customer-data execution, destructive delete tools,
+          // and call_tool nesting at the bridge.
+          const STAFF_BLOCKED_TOOLS = new Set([
+            "call_tool",
+            "call_provider",
+            "query_warehouse",
+            "run_sql",
+            "apply_approved_change",
+            "execute_approved_change",
+            "record_review_decision",
+            "approve_review",
+          ]);
+          if (typeof name !== "string" || !/^[a-z][a-z0-9_]{1,99}$/i.test(name) || STAFF_BLOCKED_TOOLS.has(name) || /^delete_/i.test(name))
             throw new Error("That tool is unavailable in Black 4 Staff.");
-          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context", "create_standing_work", "update_standing_work", "record_job_activity",
-            "set_business_skills", "save_skill", "save_goal", "save_roadmap_item", "inspect_warehouse", "query_metric"].includes(name)
-            ? CALL_TIMEOUT_MS
-            : LINK_TIMEOUT_MS;
+          const timeoutMs = /^(list_|get_|read_|whoami$)/.test(name) ? LINK_TIMEOUT_MS : CALL_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))
             return request("tools/call", { name, arguments: args }, { timeoutMs });
           return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });

@@ -933,3 +933,17 @@ test("an update first seen over a day ago on this device: Black 4's agent tools 
   updates.set(null);
   assert.ok(await app.tools.get("black4_whoami").call({}, {}, {}));
 });
+
+test("Git-installed Core defers our initial notice so it does not duplicate Buzz's own update toast", async (t) => {
+  deviceStorage(t);
+  const updates = fakeUpdates(candidate);
+  const shown = [];
+  const notices = { show: (content) => { shown.push(content); return new Promise(() => {}); } };
+  const app = await harness(t, {
+    signedIn: true,
+    services: { pluginInstaller: { updates, getInstallationSource: () => "git" }, notices },
+  });
+  await app.connected();
+  assert.equal(shown.length, 0, "no duplicate notice on top of Buzz's Git toast at t=0");
+  assert.match(texts(app.settings()).join(" "), /Update ready/);
+});

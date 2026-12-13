@@ -351,6 +351,18 @@ function reviewsPart(ctx, bridge, services = {}) {
   }
 
   ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: true, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
+  // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
+  const reportsData = coreReportsData(bridge.call);
+  const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
+    say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
+  ctx.pages.register({ id: "reports", title: "Reports", placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
+  // New reports arrive with the queue's poll, at most every five minutes.
+  let reportsReadAt = 0;
+  own(bridge.queue.subscribe(() => {
+    if (Date.now() - reportsReadAt < 5 * 60 * 1000) return;
+    reportsReadAt = Date.now();
+    void reportsData.load("me", { force: true });
+  }));
   ctx.panels.register({
     id: "reviews", title: "Black 4 Reviews", order: 0,
     matches: (target) => Boolean(reviewUrl(target)),
@@ -556,6 +568,8 @@ function reviewsPart(ctx, bridge, services = {}) {
       setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
       placed = { host: null, filter: null };
       businessNames.clear();
+      reportsData.reset();
+      reportsReadAt = 0;
     }
     lastStatus = status;
     if (status === "connected") void placeCommunity();

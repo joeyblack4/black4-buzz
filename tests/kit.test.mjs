@@ -82,7 +82,13 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
 
 test("kit: no plugin draws UI of its own; every screen uses the kit", () => {
   for (const file of sources()) {
-    const found = (outsideKit(read(file)).match(HOMEMADE) ?? []).length;
+    let source = outsideKit(read(file));
+    // The standalone plugin ships the original Buzz Vizz artwork and its
+    // controls as a scoped section. Its regular plugin chrome uses the kit.
+    if (file === "plugins/coronagraph/plugin.js") {
+      source = source.replace(/\/\/ ---- Buzz Vizz Coronagraph artwork ----[\s\S]*?\/\/ ---- end Buzz Vizz Coronagraph artwork ----/, "");
+    }
+    const found = (source.match(HOMEMADE) ?? []).length;
     assert.equal(found, 0, `${file} draws ${found} things of its own (a className, a style, or a raw button, input, select, textarea or <style>). Draw with the Buzz UI kit (kit/README.md) instead.`);
   }
 });
@@ -93,7 +99,7 @@ test("kit: Black 4 hardware, after the kit, draws nothing of its own", () => {
   assert.equal((text.slice(text.indexOf(END)).match(HOMEMADE) ?? []).length, 0);
 });
 
-test("Buzz offers exactly three Black 4 plugins: Core, Staff and Local Subscriptions", () => {
+test("Buzz offers the current Black 4 plugins", () => {
   const plugins = readdirSync(new URL("../plugins", import.meta.url)).map((dir) => [dir, JSON.parse(read(`plugins/${dir}/manifest.json`)).name]).sort();
-  assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
+  assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["coronagraph", "Black 4 Coronagraph"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
 });

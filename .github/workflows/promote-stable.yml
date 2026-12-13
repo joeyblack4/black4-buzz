@@ -80,6 +80,7 @@ jobs:
         run: |
           node scripts/check-build-folder.mjs
           node kit/build.mjs --check
+          npm ci --prefix canary --no-fund --no-audit
           node src/build.mjs --check
           node subscriptions/build.mjs --check
       - name: Verify the candidate

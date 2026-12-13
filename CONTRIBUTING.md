@@ -14,6 +14,7 @@ and the rebuilt plugin file.
 | **Black 4** (`ai.black4`) | `plugins/black4/` | `src/`, `kit/`, `plugins/black4/plugin.js` | `npm run build` |
 | **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff/` | `src/staff/`, `src/fleet/`, and the Roadmap source | `npm run build` |
 | **Local AI Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions/` | `subscriptions/src/` | `npm run build --prefix subscriptions` |
+| **Black 4 Coronagraph** (`ai.black4.coronagraph`) | `plugins/coronagraph/` | `src/coronagraph/` | `npm run build` |
 
 The provider-specific subscription folders are compatibility builds from those
 same sources. Roadmap is built into Staff. Existing Roadmap installations keep
@@ -24,7 +25,7 @@ their board and take precedence if both plugins are enabled.
 Requires Node.js >= 22.12 and Python 3.
 
 ```sh
-npm run setup                  # once: installs the bridge's pinned dependency
+npm run setup                  # once: installs the bridge and build dependencies
 npm run build --prefix subscriptions  # when changing subscriptions/src/*
 npm run build                  # when changing src/* or kit/*
 npm run check                  # syntax, build parity, UI kit rules, and tests

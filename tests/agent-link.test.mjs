@@ -1011,3 +1011,36 @@ test("refreshing cloud hosts with nested capabilities preserves host scope for m
   assert.equal(await remote.instructions.get({ pubkey: "c".repeat(64) }), "Be helpful.");
   assert.equal(agentctlCalls.filter((call) => call.op === "instructions.get").length, 2);
 });
+
+test("black4Staff.call allows Context MCP tools for Staff and still refuses non-allowlisted tools", async (t) => {
+  const black4 = server({ kind: "staff", listed: ["whoami", "find_tools", "call_tool", "get_business_context"] });
+  const origAnswer = black4.answer;
+  black4.answer = (message) => {
+    if (message.method === "tools/call") {
+      const p = message.params;
+      if (p.name === "get_business_context") {
+        black4.calls.push({ name: p.name, args: p.arguments, via: p.name });
+        return { result: ok({ businessId: p.arguments.businessId, context: { state: "read", documents: [] } }) };
+      }
+      if (p.name === "call_tool" && p.arguments?.name === "save_context_document") {
+        black4.calls.push({ name: p.arguments.name, args: p.arguments.arguments, via: "call_tool" });
+        return { result: ok({ id: "doc-1", path: p.arguments.arguments.path, revision: 1 }) };
+      }
+    }
+    return origAnswer(message);
+  };
+  const ui = await harness(t, black4, { staff: false });
+  const staff = ui.services.get("black4Staff");
+  const staffBridge = staff.attach({ hosts: [], request: async () => { throw new Error("unused"); } });
+  t.after(() => staffBridge.dispose());
+  await until(() => staffBridge.active(), { what: "staff bridge active" });
+
+  const listed = await staffBridge.call("get_business_context", { businessId: "biz-1", bodies: false });
+  assert.ok(listed);
+  const saved = await staffBridge.call("save_context_document", { businessId: "biz-1", path: "NOTES.md", body: "# Notes", note: "Add note" });
+  assert.ok(saved);
+  assert.ok(black4.calls.some((c) => c.name === "get_business_context" && c.via === "get_business_context" && c.args.businessId === "biz-1"));
+  assert.ok(black4.calls.some((c) => c.name === "save_context_document" && c.via === "call_tool" && c.args.path === "NOTES.md"));
+
+  assert.throws(() => staffBridge.call("query_warehouse", { businessId: "biz-1", sql: "select 1" }), /unavailable/i);
+});

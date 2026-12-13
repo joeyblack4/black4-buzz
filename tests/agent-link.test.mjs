@@ -1049,5 +1049,5 @@ test("black4Staff.call allows Context MCP tools for Staff and still refuses non-
   await staffBridge.call("get_goals_and_jobs", { businessId: "biz-1" });
   assert.ok(black4.calls.some((c) => c.name === "get_goals_and_jobs" && c.via === "call_tool" && c.args.businessId === "biz-1"), "Goals & Jobs reads through the bridge");
   assert.throws(() => staffBridge.call("query_warehouse", { businessId: "biz-1", sql: "select 1" }), /unavailable/i);
-  assert.throws(() => staffBridge.call("create_standing_work", { name: "x" }), /unavailable/i, "creating jobs stays in the web app");
+  assert.throws(() => staffBridge.call("delete_crm_contact", { id: "x" }), /unavailable/i);
 });

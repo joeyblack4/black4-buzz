@@ -2287,12 +2287,18 @@ export function apply(ctx) {
             "save_context_document", "archive_context_document", "get_context_history",
             "get_context_references", "get_context_bundle", "get_context_deliveries",
             "recall_context", "get_context_about", "get_context_source",
-            // Goals & Jobs tab: goals with the jobs toward each, a business's skills, pause or resume a job.
-            "get_goals_and_jobs", "get_business_skills", "update_standing_work",
+            // The Black 4 side panel's tabs (Jobs, Skills, Goals & Metrics, Roadmap, Tools & Team).
+            // Platform Control decides who may do what; this list only says what the panel uses.
+            "create_standing_work", "update_standing_work", "create_standing_work_label", "update_standing_work_label",
+            "list_skills", "get_skill", "get_business_skills", "set_business_skills", "save_skill",
+            "get_goals_and_jobs", "save_goal", "inspect_warehouse", "query_metric",
+            "list_roadmap_items", "save_roadmap_item",
+            "discover_business_tools", "list_agent_bindings",
           ];
           if (!STAFF_TOOLS.includes(name))
             throw new Error("That tool is unavailable in Black 4 Staff.");
-          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context", "update_standing_work"].includes(name)
+          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context", "create_standing_work", "update_standing_work",
+            "set_business_skills", "save_skill", "save_goal", "save_roadmap_item", "inspect_warehouse", "query_metric"].includes(name)
             ? CALL_TIMEOUT_MS
             : LINK_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))

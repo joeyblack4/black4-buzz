@@ -1230,9 +1230,25 @@ export function apply(ctx) {
       };
     }
     client.signal?.throwIfAborted?.();
-    const result = await request("tools/call", { name, arguments: input }, { signal: client.signal });
+    const called = name === "call_tool" ? String(input?.name ?? "").trim().toLowerCase() : name;
+    const jobPlace = (context?.channel || context?.root)
+      && ["create_standing_work", "update_standing_work", "record_job_activity"].includes(called)
+      ? {
+          ...(typeof context?.channel === "string" && context.channel ? { channel: context.channel } : {}),
+          ...(typeof context?.root === "string" && context.root ? { root: context.root } : {}),
+          ...(typeof client?.agent === "string" && client.agent ? { agent: client.agent } : {}),
+        }
+      : null;
+    const result = await request(
+      "tools/call",
+      {
+        name,
+        arguments: input,
+        ...(jobPlace && Object.keys(jobPlace).length ? { _meta: { "ai.black4/buzz-place": jobPlace } } : {}),
+      },
+      { signal: client.signal },
+    );
     const text = textOf(result) || "(no content)";
-    const called = name === "call_tool" ? String(input?.name ?? "") : name;
     if (result?.isError) {
       let code;
       try { readAnswer(result); } catch (error) { code = error.serverCode; }
@@ -2439,7 +2455,7 @@ export function apply(ctx) {
             "recall_context", "get_context_about", "get_context_source",
             // The Black 4 side panel's tabs (Jobs, Skills, Goals & Metrics, Roadmap, Tools & Team).
             // Platform Control decides who may do what; this list only says what the panel uses.
-            "create_standing_work", "update_standing_work", "create_standing_work_label", "update_standing_work_label",
+            "create_standing_work", "update_standing_work", "record_job_activity", "create_standing_work_label", "update_standing_work_label",
             "list_skills", "get_skill", "get_business_skills", "set_business_skills", "save_skill",
             "get_goals_and_jobs", "save_goal", "inspect_warehouse", "query_metric",
             "list_roadmap_items", "save_roadmap_item",
@@ -2447,7 +2463,7 @@ export function apply(ctx) {
           ];
           if (!STAFF_TOOLS.includes(name))
             throw new Error("That tool is unavailable in Black 4 Staff.");
-          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context", "create_standing_work", "update_standing_work",
+          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context", "create_standing_work", "update_standing_work", "record_job_activity",
             "set_business_skills", "save_skill", "save_goal", "save_roadmap_item", "inspect_warehouse", "query_metric"].includes(name)
             ? CALL_TIMEOUT_MS
             : LINK_TIMEOUT_MS;

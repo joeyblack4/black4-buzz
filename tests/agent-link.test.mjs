@@ -1112,4 +1112,13 @@ test("black4Staff.call lets through every tool in the side panel's contract", as
     await Promise.resolve(pending).catch(() => {});
   }
   assert.throws(() => staffBridge.call("query_warehouse", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("call_provider", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("call_tool", { name: "query_warehouse" }), /unavailable/i);
+  assert.throws(() => staffBridge.call("apply_approved_change", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("delete_something", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("bad-tool-name!", {}), /unavailable/i);
+  // Future Staff panel tools work without requiring a Core release.
+  let futureCall;
+  assert.doesNotThrow(() => { futureCall = staffBridge.call("save_future_staff_panel_item", { id: "1" }); });
+  await Promise.resolve(futureCall).catch(() => {});
 });

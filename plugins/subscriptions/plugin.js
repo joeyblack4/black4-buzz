@@ -2117,7 +2117,7 @@ export const UPDATE_REQUIRED_TEXT =
  * either may be missing on an older Buzz, and then the watch does nothing.
  * `storage` is the device's localStorage.
  */
-export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, deferInitialNotice = false, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
   const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
   let pending = null; // { token, installed, candidate, since }
   let showing = null; // AbortController of the notice on screen
@@ -2220,7 +2220,9 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     if (stopped || !pending) return;
     if (remindTimer) { timers.clearTimeout(remindTimer); remindTimer = null; }
     if (showing) return;
-    const wait = closedAt === null ? 0 : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
+    const wait = closedAt === null
+      ? (deferInitialNotice && !overdue() ? Math.max(0, pending.since + UPDATE_REMIND_MS - now()) : 0)
+      : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
     if (wait <= 0) return show();
     remindTimer = timers.setTimeout(() => { remindTimer = null; show(); }, Math.min(wait, UPDATE_REMIND_MS));
   };

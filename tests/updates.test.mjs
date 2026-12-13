@@ -8,7 +8,7 @@ import { freshPlugin, settle } from "./fakes.mjs";
 const HOUR = 60 * 60 * 1000;
 const { createUpdateWatch, stockUpdateChecks, UPDATE_SEEN_KEY, UPDATE_REQUIRED_TEXT } = await freshPlugin();
 
-function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored, pluginId = "ai.black4", label, pauseTools } = {}) {
+function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored, pluginId = "ai.black4", label, pauseTools, deferInitialNotice } = {}) {
   let clock = 1_000_000;
   const timers = new Map();
   let nextTimer = 1;
@@ -27,7 +27,7 @@ function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: 
   const notices = { show: (content) => { shown.push(content); return new Promise((resolve) => { close = resolve; }); } };
   const changes = []; // what Settings would draw after each onChange
   const watch = createUpdateWatch({
-    pluginId, label, pauseTools, updates, notices,
+    pluginId, label, pauseTools, deferInitialNotice, updates, notices,
     storage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
     now: () => clock,
     onChange: () => changes.push(watch.status()),
@@ -200,4 +200,18 @@ test("optional plugin reminders use their own clock and don't claim Core's tools
   w.later(25 * HOUR);
   assert.equal(w.watch.refusal(), null);
   assert.doesNotMatch(w.shown.at(-1).description, /pause/i);
+});
+
+test("deferInitialNotice skips the duplicate t=0 toast on Git installs, reminds after an hour, and still shows immediately when overdue", () => {
+  const w = world({ deferInitialNotice: true });
+  w.watch.start();
+  assert.equal(w.shown.length, 0, "does not duplicate Buzz's native Git toast at first sight");
+  w.later(59 * 60 * 1000);
+  assert.equal(w.shown.length, 0);
+  w.later(2 * 60 * 1000);
+  assert.equal(w.shown.length, 1, "reminds after an hour if still unupdated");
+
+  const overdue = world({ deferInitialNotice: true, stored: { installed: "old", since: 1_000_000 - 25 * HOUR } });
+  overdue.watch.start();
+  assert.equal(overdue.shown.length, 1, "overdue updates still show immediately");
 });

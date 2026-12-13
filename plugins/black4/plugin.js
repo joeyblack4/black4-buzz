@@ -1666,6 +1666,15 @@ export function apply(ctx) {
   // it, including an approval retry or a token refresh. Staff supplies the
   // direct-door transport permission; the Core manifest only has cloud access.
   let staffExtension = null;
+  // Staff's Black 4 side panel has its own [4] in the top bar; while it's there
+  // the web link below steps aside so there's one Black 4 button.
+  let staffPanelShown = false;
+  const staffPanelListeners = new Set();
+  const setStaffPanelShown = (on) => {
+    if (staffPanelShown === on) return;
+    staffPanelShown = on;
+    for (const listener of [...staffPanelListeners]) { try { listener(); } catch {} }
+  };
   let resolvedHosts = [];
   let discoveredHosts = [];
   let signingOut = false;
@@ -2297,6 +2306,13 @@ export function apply(ctx) {
   };
   function Black4AppLauncher() {
     const target = useAppLaunchTarget();
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => {
+      const listener = () => setTick((n) => n + 1);
+      staffPanelListeners.add(listener);
+      return () => staffPanelListeners.delete(listener);
+    }, []);
+    if (staffPanelShown) return null;
     return h(ui.Button, {
       variant: "outline",
       size: "sm",
@@ -2405,7 +2421,12 @@ export function apply(ctx) {
         dispose() {
           if (staffExtension !== extension) return;
           staffExtension = null;
+          setStaffPanelShown(false);
           applyHostScope();
+        },
+        /** Staff's side panel is in the top bar (true) or gone (false). */
+        panelShown(on) {
+          if (staffExtension === extension) setStaffPanelShown(on === true);
         },
         call(name, args) {
           staffOnly();

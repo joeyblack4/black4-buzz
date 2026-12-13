@@ -5078,17 +5078,23 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
   const Pill = nativeSelect ? Native : Popup;
 
-  /** Field.tsx around Textarea.tsx (AgentInstructions): label, the text, a
-   * muted description or the error. */
+  /** Field.tsx around Textarea.tsx (AgentInstructions), or around Input.tsx
+   * when `rows` is 1: label, the text, a muted description or the error. */
   const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown }) => {
     const id = React.useId();
     return h("div", { "data-buzz-ui": "", className: "buzz-field" },
       h("label", { className: "buzz-field-label", htmlFor: id }, label,
         optional ? h(Fragment, null, " ", h("span", { className: "buzz-field-optional" }, "Optional")) : null),
-      h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
-        "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
-        "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
-        onChange: (event) => onChange(event.target.value) }),
+      rows === 1
+        // One line: Field around Input.tsx (ComposerLinkDialog's Text and URL).
+        ? h("input", { id, type: "text", maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          "data-buzz-ui": "", className: "buzz-input",
+          "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
+          onChange: (event) => onChange(event.target.value) })
+        : h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
+          "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
+          onChange: (event) => onChange(event.target.value) }),
       description && !error ? h("p", { className: "buzz-field-description" }, description) : null,
       error ? h("div", { className: "buzz-field-error-track" }, h("div", { role: "alert", className: "buzz-field-error" }, error)) : null);
   };

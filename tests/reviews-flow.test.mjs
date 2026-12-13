@@ -71,7 +71,11 @@ async function app(t, options = {}) {
       ...(options.legacyConversation ? {} : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
     },
     browser: options.browser ?? { available: false },
-    ...(options.navigation ? { reflect: { get: (name) => (name === "navigation" ? options.navigation : undefined) } } : {}),
+    ...(options.navigation || options.sidebarSections ? {
+      reflect: {
+        get: (name) => (name === "navigation" ? options.navigation : name === "sidebarSections" ? options.sidebarSections : undefined),
+      },
+    } : {}),
     ...(options.relay ? { relay: options.relay } : {}),
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
     host: { request: net.request },
@@ -733,4 +737,18 @@ test("Black 4 system object reviews show the Black 4 logo and target label in bo
   assert.match(a.label(queueView), /Updates Black 4 · Jobs/, "queue shows the Black 4 system object label");
   const queueLogos = a.all(queueView, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
   assert.ok(queueLogos.length >= 1, "queue renders the Black 4 logo");
+});
+
+test("Reviews does not register a redundant Decisions sidebar section", async (t) => {
+  const sidebarSections = [];
+  const a = await app(t, {
+    sidebarSections: {
+      register: (section) => { sidebarSections.push(section); return () => {}; },
+      registerCard: (section) => { sidebarSections.push(section); return () => {}; },
+    },
+  });
+  assert.equal(sidebarSections.find((s) => s.id === "decisions"), undefined, "Decisions sidebar section is not registered");
+  assert.ok(a.registered.page, "Reviews page remains registered");
+  assert.ok(a.registered.panel, "Reviews panel remains registered");
+  assert.ok(a.registered.accessory, "inline review cards remain registered");
 });

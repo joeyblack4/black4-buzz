@@ -1,11 +1,11 @@
 // ---- Reviews: what it gives Buzz -----------------------------------------------
 // The dock page (Activity's list and preview), the side panel, the message
-// card, the Team sidebar's Decisions section, key commands and OS
-// notifications. Started in its own scope (reviewsSlot), so a fault here is
-// reported in Settings and never stops the MCP connection or the agent tools.
+// card, key commands and OS notifications. Started in its own scope
+// (reviewsSlot), so a fault here is reported in Settings and never stops the
+// MCP connection or the agent tools.
 
-/** Services Reviews needs. The rest (navigation, shortcuts, notifications,
- * sidebarSections) it reads with ctx.reflect.get and uses when Buzz has them:
+/** Services Reviews needs. The rest (navigation, shortcuts, notifications)
+ * it reads with ctx.reflect.get and uses when Buzz has them:
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
@@ -467,26 +467,6 @@ function reviewsPart(ctx, bridge, services = {}) {
       component: ReviewPreview,
     });
   }
-
-  // ---- the Team sidebar: Decisions, one row per business --------------------------
-  let sidebarRows = [];
-  let sidebarRevision = -1;
-  const rowsNow = () => {
-    if (sidebarRevision !== store.revision) {
-      sidebarRevision = store.revision;
-      // The server's counts for every business, not what the capped list holds.
-      const next = reviewBusinessCounts(store.queue).map((business) => ({ id: business.businessId, label: business.businessName, count: business.count }));
-      if (JSON.stringify(next) !== JSON.stringify(sidebarRows)) sidebarRows = next;
-    }
-    return sidebarRows;
-  };
-  try {
-    optional("sidebarSections")?.register?.({
-      version: 1, id: "decisions", title: "Decisions", icon: h(ui.Glyph, { name: "decisions" }),
-      rows: { snapshot: rowsNow, subscribe: (listener) => store.subscribe(listener) },
-      select: (row) => pageTarget({ business: row.id }),
-    });
-  } catch (error) { bridge.report?.(error); }
 
   // ---- key commands: J/K or arrows to move, A approve, C ask for changes ----------
   const navigationService = optional("navigation");

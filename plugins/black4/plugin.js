@@ -2287,10 +2287,12 @@ export function apply(ctx) {
             "save_context_document", "archive_context_document", "get_context_history",
             "get_context_references", "get_context_bundle", "get_context_deliveries",
             "recall_context", "get_context_about", "get_context_source",
+            // Goals & Jobs tab: goals with the jobs toward each, a business's skills, pause or resume a job.
+            "get_goals_and_jobs", "get_business_skills", "update_standing_work",
           ];
           if (!STAFF_TOOLS.includes(name))
             throw new Error("That tool is unavailable in Black 4 Staff.");
-          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context"].includes(name)
+          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context", "update_standing_work"].includes(name)
             ? CALL_TIMEOUT_MS
             : LINK_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))

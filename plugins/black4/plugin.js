@@ -2444,6 +2444,8 @@ export function apply(ctx) {
             "get_goals_and_jobs", "save_goal", "inspect_warehouse", "query_metric",
             "list_roadmap_items", "save_roadmap_item",
             "discover_business_tools", "list_agent_bindings",
+            // Reports: each person's own read and Done (Platform Control keeps them per person).
+            "mark_report",
           ];
           if (!STAFF_TOOLS.includes(name))
             throw new Error("That tool is unavailable in Black 4 Staff.");

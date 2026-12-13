@@ -79,6 +79,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   const service = (name) => () => { try { return ctx[name]; } catch { return undefined; } };
   const waker = reviewWaker({ agents: services.agents ?? service("agents"), relay: services.relay ?? service("relay"), report: bridge.reportWake, ...(bridge.wakeTiming ?? {}) });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
+  // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
+  const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });
   /** A service Buzz may not have: undefined when it is missing. */
   const optional = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
   const pluginId = ctx.pluginOwner?.id ?? "ai.black4";
@@ -535,7 +537,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     waitingNotes = notifications?.register?.({ id: "decisions", label: "Black 4 decisions waiting" }) ?? null;
     blockedNotes = notifications?.register?.({ id: "decisions-blocked", label: "Black 4 approved work blocked" }) ?? null;
   } catch (error) { bridge.report?.(error); }
-  own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); }));
+  own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); void feed.poll(); }));
   // ---- the open community: its one business is what Reviews shows first ------
   // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
   // community recorded for exactly one business, Reviews opens on that

@@ -1,0 +1,29 @@
+{
+  "about": "Every Black 4 MCP tool the Black 4 side panel calls, and the input fields it sends. Black 4 Core's Staff bridge (STAFF_TOOLS in joeyblack4/black4-buzz) must allow each tool, and Platform Control's contracts (joeyblack4/black4-retail-edge packages/contracts) must define each tool with each field. tests/panel-contract.test.mjs checks this repo's side.",
+  "tools": {
+    "list_businesses": { "tabs": ["shell", "context"], "sends": [] },
+    "get_goals_and_jobs": { "tabs": ["home", "jobs"], "sends": ["businessId"] },
+    "get_standing_work": { "tabs": ["jobs"], "sends": ["standingWorkId", "businessId"] },
+    "create_standing_work": { "tabs": ["jobs"], "sends": ["name", "instructions", "businessIds", "goalPaths", "approval", "schedule"] },
+    "update_standing_work": { "tabs": ["jobs"], "sends": ["standingWorkId", "expectedVersion", "status"] },
+    "get_business_skills": { "tabs": ["jobs"], "sends": ["businessId"] },
+    "set_business_skills": { "tabs": ["jobs"], "sends": ["businessId", "folders", "exceptions"] },
+    "save_goal": { "tabs": ["home"], "sends": ["businessId", "goal", "measure", "details", "path", "expectedRevision"] },
+    "get_business_context": { "tabs": ["context"], "sends": ["businessId", "bodies"] },
+    "get_context_defaults": { "tabs": ["context"], "sends": ["businessId"] },
+    "get_context_source": { "tabs": ["context"], "sends": ["businessId"] },
+    "get_context_document": { "tabs": ["context"], "sends": ["businessId", "path"] },
+    "get_context_history": { "tabs": ["context"], "sends": ["businessId", "path"] },
+    "get_context_references": { "tabs": ["context"], "sends": ["businessId"] },
+    "get_context_deliveries": { "tabs": ["context"], "sends": ["businessId", "limit"] },
+    "recall_context": { "tabs": ["context"], "sends": ["businessId", "query"] },
+    "save_context_document": { "tabs": ["context"], "sends": ["businessId", "path", "newPath", "title", "body", "audience", "note", "expectedRevision"] },
+    "archive_context_document": { "tabs": ["context"], "sends": ["businessId", "path", "expectedRevision", "note"] },
+    "list_reviews": { "tabs": ["reviews"], "sends": ["businessId", "limit"] },
+    "review_feedback": { "tabs": ["reviews"], "sends": ["businessId", "limit"] },
+    "list_roadmap_items": { "tabs": ["roadmap"], "sends": ["businessId", "includeDone", "limit"] },
+    "save_roadmap_item": { "tabs": ["roadmap"], "sends": ["businessId", "id", "title", "details", "stage", "kind", "waitingOn", "visibility", "workstream", "decisionOutcome", "archived"] },
+    "list_agent_bindings": { "tabs": ["team"], "sends": ["businessId"] },
+    "discover_business_tools": { "tabs": ["team"], "sends": ["businessId"] }
+  }
+}

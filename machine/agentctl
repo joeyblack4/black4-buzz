@@ -3085,7 +3085,7 @@ def alert_text(incident, known=None):
         ended = epoch_of(incident.get("ended_at")) or time.time()
         after = f" (after {max(1, round((ended - started) / 60))} min)" if started else ""
         if log_match: return f"Closed after {max(1, round((ended - started) / 60))} min: {policy}. Log alerts close on a timer, so check it is really fixed." if started else f"Closed: {policy}. Log alerts close on a timer, so check it is really fixed."
-        return f"✅ Recovered: {policy}{after}"
+        return f"Incident closed: {policy}{after}"
     dot = "🔴" if state == "open" else "ℹ️"
     head = f"{dot} {policy}: {summary}" if summary else f"{dot} {policy}"
     if state not in ("open", "closed"): head += f" ({state})"

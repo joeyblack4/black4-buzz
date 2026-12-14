@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, buildAssigneeOptions, collectCommunityRoster, createStore, createWorkStarter, readSessionRoster, resolveAgentAssignee, resolveAssignee } from "../src/roadmap/plugin.js";
+import { apply, buildAssigneeOptions, collectCommunityRoster, createStore, createWorkStarter, planRoadmapOrder, readSessionRoster, resolveAgentAssignee, resolveAssignee } from "../src/roadmap/plugin.js";
 
 const hex = (char) => char.repeat(64);
 const viewer = hex("a");
@@ -915,6 +915,127 @@ test("Customer community opens its business roadmap beside Black 4 public roadma
   assert.match(ui2.text(staffTree), /Unblock warehouse sync/);
   assert.match(ui2.text(staffTree), /Northwind/);
   assert.match(ui2.text(staffTree), /Internal/);
+});
+
+test("planRoadmapOrder takes the midpoint when there is room and renumbers the column when there is not", () => {
+  const ticket = (id, position) => ({ id, position });
+  const [a, b, c] = [ticket("a", 0), ticket("b", 1024), ticket("c", 2048)];
+  assert.deepEqual(planRoadmapOrder([a, b, c], c, "b"), [{ id: "c", position: 512 }]);
+  assert.deepEqual(planRoadmapOrder([a, b, c], a, null), [{ id: "a", position: 3072 }]);
+  assert.deepEqual(planRoadmapOrder([a, b, c], c, "a"), [
+    { id: "c", position: 0 }, { id: "a", position: 1024 }, { id: "b", position: 2048 },
+  ], "no room above position 0, so the column is renumbered");
+  assert.deepEqual(planRoadmapOrder([a, b, c], b, "c"), [], "dropping a ticket where it already is saves nothing");
+  assert.deepEqual(planRoadmapOrder([a, b, c], a, "b"), []);
+
+  // Consecutive or tied positions leave no room, so the column is renumbered.
+  const tight = [ticket("x", 0), ticket("y", 0), ticket("z", 1)];
+  assert.deepEqual(planRoadmapOrder(tight, tight[2], "x"), [
+    { id: "z", position: 0 }, { id: "x", position: 1024 }, { id: "y", position: 2048 },
+  ]);
+
+  // A ticket arriving from another stage gets a place in this one.
+  assert.deepEqual(planRoadmapOrder([a, b], ticket("n", 7), "b"), [{ id: "n", position: 512 }]);
+  assert.deepEqual(planRoadmapOrder([], ticket("n", 7), null), [{ id: "n", position: 1023 }]);
+
+  // Positions stay within the server's 0 to 100,000 range.
+  const crowded = Array.from({ length: 150 }, (_, i) => ticket(`t${i}`, i));
+  const plan = planRoadmapOrder(crowded, crowded[149], "t0");
+  assert.ok(plan.every((move) => move.position >= 0 && move.position <= 100_000));
+  assert.equal(plan.find((move) => move.id === "t149").position, 0);
+});
+
+test("Customer roadmap: dragging a ticket onto another reorders the column and saves positions", async (t) => {
+  const { settle } = await import("./fakes.mjs");
+  const f = fixture();
+  const ui = createMiniReact();
+  t.after(() => { ui.cleanup(); f._stopUi?.(); });
+  f.channels.clear();
+  f.channels.set(product.id, product);
+  f.session.channels.subscribeList = () => () => {};
+  const host = "meadowlark.communities.buzz.xyz";
+  const item = (id, title, stage, position) => ({
+    id, businessId: "business-meadowlark", businessName: "Meadowlark", title, details: "", stage, position,
+    kind: "task", waitingOn: "black4", ownerName: "", workstream: "", visibility: "shared", decisionOutcome: "",
+    sourceUrl: null, linkedProductCardId: null, createdBy: "owner@meadowlark.test", createdByAgent: null,
+    createdAt: "2026-12-08T10:00:00.000Z", updatedAt: "2026-12-08T10:00:00.000Z", completedAt: null, archivedAt: null,
+  });
+  const rows = [
+    item("11111111-1111-4111-8111-111111111111", "Alpha ticket", "now", 0),
+    item("22222222-2222-4222-8222-222222222222", "Bravo ticket", "now", 1),
+    item("33333333-3333-4333-8333-333333333333", "Charlie ticket", "now", 2),
+    item("44444444-4444-4444-8444-444444444444", "Delta ticket", "next", 0),
+  ];
+  const rank = { now: 0, next: 1, later: 2, done: 3 };
+  const saves = [];
+  const bridge = {
+    snapshot: () => identity,
+    subscribe: () => () => {},
+    supports: (name) => ["list_businesses", "list_roadmap_items", "save_roadmap_item", "read_product_roadmap"].includes(name),
+    SignInPrompt: () => ui.React.createElement("div", null, "Sign in"),
+    async call(_id, name, args = {}) {
+      if (name === "list_businesses") return { businesses: [{ businessId: "business-meadowlark", name: "Meadowlark", status: "active", buzzCommunity: { host } }] };
+      if (name === "save_roadmap_item") {
+        saves.push(args);
+        const row = rows.find((r) => r.id === args.id);
+        Object.assign(row, args.position === undefined ? {} : { position: args.position }, args.stage ? { stage: args.stage } : {});
+        return { item: row };
+      }
+      if (name === "list_roadmap_items") {
+        const items = [...rows].sort((a, b) => rank[a.stage] - rank[b.stage] || a.position - b.position);
+        const count = (stage) => items.filter((i) => i.stage === stage).length;
+        return { items, total: items.length, hasMore: false, counts: { total: items.length, now: count("now"), next: count("next"), later: 0, done: 0, waitingOnBlack4: items.length, waitingOnCustomer: 0, decisions: 0, blockers: 0 } };
+      }
+      if (name === "read_product_roadmap") return { publication: { revision: hex("5"), publishedAt: "2026-12-08T12:00:00.000Z" }, cards: [] };
+      return {};
+    },
+  };
+  const identity = Object.freeze({ generation: 21, staff: false });
+  const pages = [];
+  apply({
+    react: ui.React,
+    effect(setup) { f._stopUi = setup(); },
+    reflect: { get: (name) => name === "black4Roadmap" ? bridge : undefined },
+    relay: { snapshot: () => ({ origin: `wss://${host}`, viewer, scope: `wss://${host}:${viewer}`, session: f.session, status: "ready" }), subscribe: () => () => {} },
+    pages: { register: (entry) => pages.push(entry) },
+    panels: { register() {} },
+    conversation: { registerMessageAction() {}, registerAccessory() {} },
+    agents: { addTool() {}, addInstructions() {}, snapshot: () => ({ running: [] }) },
+  });
+  const Board = pages[0].component;
+  const draw = () => ui.expand(ui.React.createElement(Board, {}));
+  const waitFor = async (check) => {
+    let tree = draw();
+    for (let i = 0; i < 60 && !check(tree); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      await settle();
+      tree = draw();
+    }
+    return tree;
+  };
+  const titles = (tree) => ui.findAll(tree, (n) => n.props?.draggable && typeof n.props?.onDrop === "function")
+    .map((n) => ["Alpha", "Bravo", "Charlie", "Delta"].find((name) => ui.text(n).includes(`${name} ticket`)));
+  const cardFor = (tree, title) => ui.findAll(tree, (n) => n.props?.draggable && typeof n.props?.onDrop === "function" && ui.text(n).includes(title))[0];
+
+  let tree = await waitFor((tr) => titles(tr).length === 4);
+  assert.deepEqual(titles(tree), ["Alpha", "Bravo", "Charlie", "Delta"]);
+
+  const event = (id) => ({ preventDefault() {}, stopPropagation() {}, dataTransfer: { setData() {}, getData: () => id } });
+  cardFor(tree, "Charlie ticket").props.onDragStart(event(rows[2].id));
+  tree = draw();
+  cardFor(tree, "Alpha ticket").props.onDrop(event(rows[2].id));
+  tree = await waitFor((tr) => titles(tr)[0] === "Charlie" && saves.length === 3);
+  assert.deepEqual(titles(tree), ["Charlie", "Alpha", "Bravo", "Delta"]);
+  assert.deepEqual(saves.map((s) => [s.id.slice(0, 1), s.position, s.stage]), [["3", 0, undefined], ["1", 1024, undefined], ["2", 2048, undefined]]);
+
+  // With room between neighbours, a cross-column drop is one save with stage and position.
+  saves.length = 0;
+  cardFor(tree, "Delta ticket").props.onDragStart(event(rows[3].id));
+  tree = draw();
+  cardFor(tree, "Bravo ticket").props.onDrop(event(rows[3].id));
+  tree = await waitFor((tr) => titles(tr).join() === "Charlie,Alpha,Delta,Bravo");
+  assert.deepEqual(titles(tree), ["Charlie", "Alpha", "Delta", "Bravo"]);
+  assert.deepEqual(saves, [{ businessId: "business-meadowlark", id: rows[3].id, position: 1536, stage: "now" }]);
 });
 
 test("Black 4 Core embeds Roadmap without colliding on any messageAction, instruction, page, panel, accessory, or tool ID", async (t) => {

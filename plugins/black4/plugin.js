@@ -13583,6 +13583,37 @@ function abortablePause(delay, signal) {
   });
 }
 
+// Customer roadmap tickets sort by an integer position within each stage
+// (0 to 100,000). Placing a ticket takes the midpoint of its new neighbours
+// when there is room, so one save does it. Otherwise the whole column is
+// renumbered with even gaps, which leaves room for later moves.
+const ROADMAP_MAX_POSITION = 100_000;
+const ROADMAP_POSITION_STEP = 1024;
+
+/** The saves that put `moved` into `column` (that stage's tickets in board
+ * order) before the ticket `beforeId`, or last when `beforeId` is null. */
+function planRoadmapOrder(column, moved, beforeId = null) {
+  const rest = column.filter((item) => item.id !== moved.id);
+  const found = beforeId ? rest.findIndex((item) => item.id === beforeId) : -1;
+  const at = found < 0 ? rest.length : found;
+  const order = [...rest.slice(0, at), moved, ...rest.slice(at)];
+  const sameSpot = column.length === order.length && column.every((item, index) => item.id === order[index].id);
+  if (sameSpot) return [];
+  const prev = at > 0 ? rest[at - 1].position : null;
+  const next = at < rest.length ? rest[at].position : null;
+  const ascending = rest.every((item, index) => index === 0 || item.position >= rest[index - 1].position);
+  if (ascending) {
+    const low = prev ?? -1;
+    const high = next ?? Math.min(ROADMAP_MAX_POSITION + 1, low + 2 * ROADMAP_POSITION_STEP);
+    if (high - low >= 2) return [{ id: moved.id, position: Math.floor((low + high) / 2) }];
+  }
+  const step = Math.max(1, Math.min(ROADMAP_POSITION_STEP, Math.floor(ROADMAP_MAX_POSITION / order.length)));
+  return order
+    .map((item, index) => ({ item, position: index * step }))
+    .filter(({ item, position }) => item.id === moved.id || item.position !== position)
+    .map(({ item, position }) => ({ id: item.id, position }));
+}
+
 // All callers write objects against the latest Canvas revision. A local queue
 // also avoids competing with this device's own unresolved Canvas outbox item.
 function createStore(session, active, lifetime) {
@@ -14959,6 +14990,7 @@ function apply(ctx) {
     const [addingStage, setAddingStage] = useState(null);
     const [dragId, setDragId] = useState(null);
     const [dropCol, setDropCol] = useState(null);
+    const [dropBeforeId, setDropBeforeId] = useState(null);
     const [loadingMore, setLoadingMore] = useState(false);
     const searchRef = React.useRef(null);
     const sequence = React.useRef(0);
@@ -15040,6 +15072,48 @@ function apply(ctx) {
       : selected;
     const current = items.find((item) => item.id === effectiveSelected) ?? null;
     const step = stepFor(ordered, effectiveSelected, setSelected);
+    // Order within a column only when the board shows every ticket of one
+    // business: a search, quick filter or unloaded page hides tickets whose
+    // positions a reorder would have to step around.
+    const canReorder = canWrite && !query.trim() && quickFilter === "all" && !data?.hasMore
+      && items.length > 0 && items.every((item) => item.businessId === items[0].businessId);
+
+    const handleReorder = React.useCallback(async (item, nextStage, beforeId) => {
+      if (!canWrite || !item) return;
+      const column = items.filter((row) => row.stage === nextStage);
+      const moves = canReorder ? planRoadmapOrder(column, item, beforeId) : [];
+      const stageChange = item.stage !== nextStage;
+      if (!moves.length && !stageChange) return;
+      if (stageChange && !moves.some((move) => move.id === item.id)) moves.push({ id: item.id });
+      const stageFields = stageChange ? { stage: nextStage, ...(nextStage === "done" ? { waitingOn: "none" } : {}) } : {};
+      const planned = new Map(moves.map((move) => [move.id, move.position]));
+      const rank = (row) => COLUMNS.findIndex((col) => col.id === row.stage);
+      setData((prev) => prev ? {
+        ...prev,
+        items: prev.items
+          .map((row) => !planned.has(row.id) ? row : {
+            ...row,
+            // A stage change the server places sits last until the refresh.
+            position: planned.get(row.id) ?? Number.MAX_SAFE_INTEGER,
+            ...(row.id === item.id ? stageFields : {}),
+          })
+          .sort((a, b) => rank(a) - rank(b) || a.position - b.position),
+      } : prev);
+      try {
+        for (const move of moves) {
+          await bridge.call(identity, "save_roadmap_item", {
+            businessId: item.businessId,
+            id: move.id,
+            ...(move.position === undefined ? {} : { position: move.position }),
+            ...(move.id === item.id ? stageFields : {}),
+          });
+        }
+        await refresh();
+      } catch (reason) {
+        setError(errorText(reason));
+        await refresh();
+      }
+    }, [canWrite, canReorder, items, bridge, identity, refresh]);
 
     const handleMove = React.useCallback(async (item, nextStage) => {
       if (!canWrite || !item || item.stage === nextStage) return;
@@ -15345,26 +15419,39 @@ function apply(ctx) {
                 tone: column.tone,
                 glyph: column.glyph,
                 count: colItems.length,
-                dropActive: canWrite && dropCol === column.id,
-                onDragOver: canWrite ? (event) => { event.preventDefault(); if (dropCol !== column.id) setDropCol(column.id); } : undefined,
+                dropActive: canWrite && dropCol === column.id && !dropBeforeId,
+                onDragOver: canWrite ? (event) => {
+                  event.preventDefault();
+                  if (dropCol !== column.id) setDropCol(column.id);
+                  if (dropBeforeId !== null) setDropBeforeId(null);
+                } : undefined,
                 onDragLeave: canWrite ? (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDropCol((prev) => prev === column.id ? null : prev); } : undefined,
                 onDrop: canWrite ? (event) => {
                   event.preventDefault();
                   const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
                   setDragId(null);
                   setDropCol(null);
+                  setDropBeforeId(null);
                   const moved = items.find((i) => i.id === movedId);
-                  if (moved) void handleMove(moved, column.id);
+                  if (moved) void handleReorder(moved, column.id, null);
                 } : undefined,
                 action: canWrite
                   ? h(ui.IconButton, { label: `Add ticket to ${column.label}`, glyph: "plus", onClick: () => setAddingStage(column.id) })
                   : null,
-              }, colItems.map((item) => {
+              }, colItems.map((item, index) => {
                 const menuItems = canWrite ? [
                   ...COLUMNS.filter((c) => c.id !== item.stage).map((c) => ({
                     label: `Move to ${c.label}`,
                     onSelect: () => handleMove(item, c.id),
                   })),
+                  ...(canReorder && index > 0 ? [
+                    { label: "Move to top", onSelect: () => handleReorder(item, item.stage, colItems[0].id) },
+                    { label: "Move up", onSelect: () => handleReorder(item, item.stage, colItems[index - 1].id) },
+                  ] : []),
+                  ...(canReorder && index < colItems.length - 1 ? [
+                    { label: "Move down", onSelect: () => handleReorder(item, item.stage, colItems[index + 2]?.id ?? null) },
+                    { label: "Move to bottom", onSelect: () => handleReorder(item, item.stage, null) },
+                  ] : []),
                 ] : [];
                 return h(ui.BoardCard, {
                   key: item.id,
@@ -15374,11 +15461,29 @@ function apply(ctx) {
                   trailing: canWrite ? h(ui.Menu, { label: `Actions for ${item.title}`, variant: "ghost", items: menuItems }) : null,
                   selected: effectiveSelected === item.id,
                   draggable: canWrite,
+                  dropBefore: canReorder && dropBeforeId === item.id && dragId !== item.id,
                   onDragStart: canWrite ? (event) => {
                     setDragId(item.id);
                     try { event.dataTransfer?.setData?.("text/plain", item.id); } catch {}
                   } : undefined,
-                  onDragEnd: canWrite ? () => { setDragId(null); setDropCol(null); } : undefined,
+                  onDragEnd: canWrite ? () => { setDragId(null); setDropCol(null); setDropBeforeId(null); } : undefined,
+                  onDragOver: canReorder ? (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (dropCol !== column.id) setDropCol(column.id);
+                    if (dropBeforeId !== item.id) setDropBeforeId(item.id);
+                  } : undefined,
+                  onDragLeave: canReorder ? () => { setDropBeforeId((prev) => prev === item.id ? null : prev); } : undefined,
+                  onDrop: canReorder ? (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
+                    setDragId(null);
+                    setDropCol(null);
+                    setDropBeforeId(null);
+                    const moved = items.find((i) => i.id === movedId);
+                    if (moved && moved.id !== item.id) void handleReorder(moved, column.id, item.id);
+                  } : undefined,
                   onOpen: () => setSelected(item.id),
                 });
               }));

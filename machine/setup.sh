@@ -37,7 +37,7 @@ CODEX_ACP_SDK=1.9.0
 # to the exact build tested with codex-acp 2.2.2 so OpenAI's server offers the
 # current GPT models for its client_version. agentctl runs the same CLI for
 # sign-in (codex login --device-auth) and the sign-in check.
-CODEX_CLI_VERSION=0.177.0   # @openai/codex
+CODEX_CLI_VERSION=0.177.3   # @openai/codex
 # Grok Build is xAI's own CLI and ACP agent (grok agent stdio). xAI publishes
 # no checksums, so this is the SHA-256 of the gzip from x.ai/cli that was
 # checked against buzz-acp (Apple-signed, team 5Y6N3AJ54S).

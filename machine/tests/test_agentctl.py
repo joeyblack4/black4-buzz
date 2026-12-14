@@ -3470,7 +3470,7 @@ class SetupPins(unittest.TestCase):
     def test_adapters_are_the_known_good_versions(self):
         self.assertEqual(self.pins["CLAUDE_ACP_VERSION"], "0.94.0")
         self.assertEqual(self.pins["CODEX_ACP_VERSION"], "2.2.2")
-        self.assertEqual(self.pins["CODEX_CLI_VERSION"], "0.177.0")
+        self.assertEqual(self.pins["CODEX_CLI_VERSION"], "0.177.3")
         self.assertEqual(self.pins["GROK_VERSION"], "1.0.70")
         self.assertEqual(self.pins["QWEN_CODE_VERSION"], "0.27.4")
 
@@ -3839,15 +3839,14 @@ class ModelAndEffort(DeviceBase):
     def test_stale_codex_models_cache_refreshes_once_after_cli_upgrade(self):
         pkg = self.a.VENDOR / "acp" / "node_modules" / "@openai" / "codex"
         pkg.mkdir(parents=True, exist_ok=True)
-        (pkg / "package.json").write_text(json.dumps({"version": "0.177.0"}))
-        stale = {"client_version": "0.160.1", "models": [
-            {"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list", "priority": 1,
-             "supported_reasoning_levels": [{"effort": "high"}]},
-        ]}
-        (self.a.HOMES / "codex" / "models_cache.json").write_text(json.dumps(stale))
-        (self.home / "codex-fresh-models.json").write_text(json.dumps(CODEX_MODELS))
+        (pkg / "package.json").write_text(json.dumps({"version": "0.177.3"}))
+        (self.a.HOMES / "codex" / "models_cache.json").write_text(json.dumps(CODEX_MODELS))
+        astra = {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list", "priority": 0,
+                 "supported_reasoning_levels": [{"effort": "high"}]}
+        fresh = {"client_version": "0.177.3", "models": [astra, *CODEX_MODELS["models"]]}
+        (self.home / "codex-fresh-models.json").write_text(json.dumps(fresh))
         row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "codex")
-        self.assertEqual([m["id"] for m in row["models"]][:2], ["gpt-6.2-sol", "gpt-6.2-astra"])
+        self.assertEqual(row["models"][0], {"id": "gpt-6.3-astra", "label": "GPT-6.3-Astra", "efforts": ["high"]})
         self.assertEqual(row["model"], "gpt-6.2-astra")
         calls = (self.home / "codex-calls.txt").read_text().splitlines()
         ml_calls = [c for c in calls if '"model/list"' in c]

@@ -220,6 +220,20 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
   return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
 }
 
+/** Why approved work sits in "Approved, not finished": the line under its
+ * title. Platform Control lists it once nothing has happened to it for ten
+ * minutes. Its change already ran (`attempt` ran or uncertain) with no report
+ * since, or it was picked up and went quiet, or nobody picked it up. Only the
+ * last is "Not started": calling a write that ran "Not started" sends people
+ * to rerun it. */
+function reviewStalledWhy(entry) {
+  const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
+  if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
+  if (entry.attempt === "uncertain") return `Ran, outcome unclear · ${who ?? "nobody has checked it"}`;
+  if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  return `Not started · ${who ?? "nobody has picked it up"}`;
+}
+
 /** The queue grouped by business, in the order businesses first appear. */
 function reviewGroups(queue) {
   const groups = new Map();

@@ -320,6 +320,7 @@ test("personalAssignmentScreens render errors, other-community offers, back navi
   const createPoolText = renderTree(createPoolTree).join(" | ");
   assert.match(createPoolText, /funded by the company cloud pool/);
   assert.match(createPoolText, /uses their existing Black 4 account access/);
+  assert.match(createPoolText, /answer DMs from your teammate and from other agents they own/);
   assert.doesNotMatch(createPoolText, /only the company tools/);
   assert.doesNotMatch(createPoolText, /harness/i);
 

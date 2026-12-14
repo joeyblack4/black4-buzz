@@ -1184,6 +1184,15 @@ export function apply(ctx) {
    * and invoked by black4_call_tool. */
   let deferredTools = new Map();
 
+  // This provenance is set by the call site, never by tool arguments. It
+  // identifies the UI path for history and does not grant authority.
+  const panelWrites = new Set([
+    "save_goal", "save_context_document", "archive_context_document", "prepare_context_upload",
+    "set_business_skills", "create_standing_work", "update_standing_work", "record_job_activity",
+    "mark_report", "save_roadmap_item", "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review",
+  ]);
+  const manualAction = (name) => panelWrites.has(name) ? { _meta: { "ai.black4/buzz-action": "person" } } : {};
+
   const toolCall = (name) => async (client, context, args) => {
     // Only this plugin's own hardware provider mints door passes. An agent's
     // call carries the person's sign-in, so Black 4 cannot tell it apart.
@@ -1240,6 +1249,11 @@ export function apply(ctx) {
           ...(typeof client?.agent === "string" && client.agent ? { agent: client.agent } : {}),
         }
       : null;
+    const origin = place ?? jobPlace;
+    const meta = {
+      ...(origin && Object.keys(origin).length ? { [REVIEW_PLACE_META]: origin } : {}),
+      ...(panelWrites.has(called) ? { "ai.black4/buzz-action": "agent" } : {}),
+    };
     const result = await request(
       "tools/call",
       {
@@ -1247,7 +1261,7 @@ export function apply(ctx) {
         arguments: input,
         // A review carries its verified place (the running agent's pubkey) so a decision
         // made on any device can wake that agent here; other writes carry the passive one.
-        ...(place ? { _meta: { [REVIEW_PLACE_META]: place } } : jobPlace && Object.keys(jobPlace).length ? { _meta: { [REVIEW_PLACE_META]: jobPlace } } : {}),
+        ...(Object.keys(meta).length ? { _meta: meta } : {}),
       },
       { signal: client.signal },
     );
@@ -2363,7 +2377,7 @@ export function apply(ctx) {
     call: async (name, args, { timeoutMs = LINK_TIMEOUT_MS } = {}) => {
       if (state.status !== "connected") throw Object.assign(new Error("Black 4 is reconnecting. Try again once connected."), { code: "offline" });
       const attempt = generation;
-      const result = await request("tools/call", { name, arguments: args }, { timeoutMs });
+      const result = await request("tools/call", { name, arguments: args, ...manualAction(name) }, { timeoutMs });
       // A queue the person just read is the freshest count the badge can show:
       // the whole queue only, never one narrowed to a business or a goal.
       if (name === "review_queue" && !args?.businessId && !args?.goal && attempt === generation && state.status === "connected" && !result?.isError) {
@@ -2469,8 +2483,8 @@ export function apply(ctx) {
             throw new Error("That tool is unavailable in Black 4 Staff.");
           const timeoutMs = /^(list_|get_|read_|whoami$)/.test(name) ? LINK_TIMEOUT_MS : CALL_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))
-            return request("tools/call", { name, arguments: args }, { timeoutMs });
-          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });
+            return request("tools/call", { name, arguments: args, ...manualAction(name) }, { timeoutMs });
+          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args }, ...manualAction(name) }, { timeoutMs });
         },
         deviceReportingKey() {
           const email = state.account?.email;
@@ -2544,7 +2558,7 @@ export function apply(ctx) {
         if (!roadmapNames.has(name) || !listedNames.has(name) || !identity ||
           identity !== roadmapIdentity || identity.generation !== generation || state.status !== "connected")
           throw new Error("Reconnect to Black 4 and try again.");
-        return readAnswer(await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS }));
+        return readAnswer(await request("tools/call", { name, arguments: args, ...manualAction(name) }, { timeoutMs: CALL_TIMEOUT_MS }));
       },
     }));
     try {

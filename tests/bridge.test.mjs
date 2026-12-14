@@ -508,11 +508,23 @@ test("non-read-only Black 4 tools carry ai.black4/buzz-place metadata from the B
 
   const toolCalls = calls(app.mcp, "tools/call").filter((call) => call.params?.name !== "review_queue");
   const byName = (n) => toolCalls.find((call) => call.params?.name === n);
-  assert.deepEqual(byName("create_standing_work").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
-  assert.deepEqual(byName("record_job_activity").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
-  assert.deepEqual(byName("save_context_document").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
-  assert.deepEqual(byName("call_tool").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
+  assert.deepEqual(byName("create_standing_work").params._meta, { "ai.black4/buzz-place": { channel, root, agent }, "ai.black4/buzz-action": "agent" });
+  assert.deepEqual(byName("record_job_activity").params._meta, { "ai.black4/buzz-place": { channel, root, agent }, "ai.black4/buzz-action": "agent" });
+  assert.deepEqual(byName("save_context_document").params._meta, { "ai.black4/buzz-place": { channel, root, agent }, "ai.black4/buzz-action": "agent" });
+  assert.deepEqual(byName("call_tool").params._meta, { "ai.black4/buzz-place": { channel, root, agent }, "ai.black4/buzz-action": "agent" });
   assert.equal(byName("list_standing_work").params._meta, undefined);
   const lastWhoami = toolCalls.filter((call) => call.params?.name === "whoami").at(-1);
   assert.equal(lastWhoami.params._meta, undefined);
+});
+
+test("panel writes through agent tools have agent provenance even outside a channel", async (t) => {
+  const names = ["save_goal", "save_context_document", "archive_context_document", "prepare_context_upload",
+    "set_business_skills", "create_standing_work", "update_standing_work", "record_job_activity", "mark_report", "save_roadmap_item"];
+  const app = await harness(t, { tools: ["whoami", ...names].map((name) => ({ name, description: name, inputSchema: { type: "object" } })) });
+  await settle();
+  for (const name of names) {
+    await app.registered.get("black4_" + name).call({}, {}, { _meta: { "ai.black4/buzz-action": "person" } });
+    const call = calls(app.mcp, "tools/call").find((call) => call.params?.name === name);
+    assert.deepEqual(call.params._meta, { "ai.black4/buzz-action": "agent" }, name);
+  }
 });

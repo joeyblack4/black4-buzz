@@ -1122,3 +1122,28 @@ test("black4Staff.call lets through every tool in the side panel's contract", as
   assert.doesNotThrow(() => { futureCall = staffBridge.call("save_future_staff_panel_item", { id: "1" }); });
   await Promise.resolve(futureCall).catch(() => {});
 });
+
+test("the Staff bridge identifies manual panel actions directly and through call_tool", async (t) => {
+  const writes = ["save_goal", "save_context_document", "archive_context_document", "prepare_context_upload",
+    "set_business_skills", "create_standing_work", "update_standing_work", "record_job_activity", "mark_report", "save_roadmap_item"];
+  for (const direct of [false, true]) {
+    const black4 = server({ kind: "staff", listed: ["whoami", "call_tool", ...(direct ? writes : [])] });
+    const answer = black4.answer;
+    const recorded = [];
+    black4.answer = (message) => {
+      const params = message.params;
+      const name = params?.name === "call_tool" ? params.arguments.name : params?.name;
+      if (message.method === "tools/call" && writes.includes(name)) {
+        recorded.push([name, params.name, params._meta]);
+        return { result: ok({}) };
+      }
+      return answer(message);
+    };
+    const ui = await harness(t, black4, { staff: false });
+    const bridge = ui.services.get("black4Staff").attach({ hosts: [], request: async () => {} });
+    t.after(() => bridge.dispose());
+    await until(() => bridge.active(), { what: "Staff ready" });
+    for (const name of writes) await bridge.call(name, {});
+    assert.deepEqual(recorded, writes.map((name) => [name, direct ? name : "call_tool", { "ai.black4/buzz-action": "person" }]));
+  }
+});

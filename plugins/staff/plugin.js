@@ -2123,7 +2123,7 @@ export function apply(ctx) {
       fleet?.offer();
       if (!updates) {
         updates = createUpdateWatch({
-          pluginId: "ai.black4.staff", label: "Black 4 Staff", pauseTools: false,
+          pluginId: "ai.black4.staff", label: "Black 4 Staff",
           updates: lookup("pluginInstaller")?.updates, notices: lookup("notices"),
           storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
         });
@@ -2207,10 +2207,12 @@ export function apply(ctx) {
 // "Later" hides it until Buzz restarts. This watch serves it again: a notice
 // with Update now, back an hour after it is closed (every 15 minutes once the
 // update is overdue), and on every launch. Buzz still installs only what the
-// person approves, so the strongest step left is refusal: a day after the
-// update first showed on this device, Black 4's agent tools answer "update
-// first" until it is installed. The clock is kept on the device, by installed
-// revision, so a restart neither resets it nor forgives it.
+// person approves. A day after the update first showed on this device, the
+// reminder comes back every 15 minutes. Agent tools never pause on an old
+// version (Joey, 2026-12-13): an agent machine nobody is sitting at would stop
+// working, and Platform Control's tools only grow, so an older Core still works.
+// The clock is kept on the device, by installed revision, so a restart neither
+// resets it nor forgives it.
 
 export const UPDATE_SEEN_KEY = "ai.black4.update-seen";
 /** How often the watch asks Buzz to look for a new release itself. */
@@ -2218,12 +2220,8 @@ export const UPDATE_CHECK_MS = 30 * 60 * 1000;
 /** A closed reminder comes back after this; sooner once the update is overdue. */
 export const UPDATE_REMIND_MS = 60 * 60 * 1000;
 export const UPDATE_OVERDUE_REMIND_MS = 15 * 60 * 1000;
-/** From the first sight of an update on this device to agent tools refusing. */
+/** From the first sight of an update on this device to the more frequent reminders. */
 export const UPDATE_GRACE_MS = 24 * 60 * 60 * 1000;
-export const UPDATE_REQUIRED_TEXT =
-  "The Black 4 plugin in this Buzz is out of date, so Black 4's tools are paused here until it is updated. " +
-  "Ask the person to update it in Buzz: choose Update now on the \"Update Black 4 Core now\" notice or in Settings → Black 4, " +
-  "or Update next to Black 4 in Settings → Plugins. Buzz installs it in a few seconds; then try again.";
 
 /**
  * The update watch for one activation. `updates` is Buzz's
@@ -2231,13 +2229,13 @@ export const UPDATE_REQUIRED_TEXT =
  * either may be missing on an older Buzz, and then the watch does nothing.
  * `storage` is the device's localStorage.
  */
-export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, deferInitialNotice = false, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", deferInitialNotice = false, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
   const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
   let pending = null; // { token, installed, candidate, since }
   let showing = null; // AbortController of the notice on screen
   let closedAt = null;
   let remindTimer = null;
-  let graceTimer = null; // fires when the day is up, so the screen flips as the tools pause
+  let graceTimer = null; // fires when the day is up, so the reminder turns urgent
   let checkTimer = null;
   let stopped = false;
 
@@ -2273,10 +2271,8 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     schedule();
   };
 
-  /** The moment the tools pause is the moment the screen says so: when the
-   * day runs out while Buzz is open, Settings flips to "Update required" and
-   * the notice on screen is replaced by the one that says the tools are
-   * paused, without a restart. Timed in hops of at most an hour, so a laptop
+  /** When the day runs out while Buzz is open, the notice on screen is
+   * replaced by the urgent one, without a restart. Timed in hops of at most an hour, so a laptop
    * asleep past the deadline catches up on its first hop. */
   const disarmGrace = () => { if (graceTimer) { timers.clearTimeout(graceTimer); graceTimer = null; } };
   const armGrace = () => {
@@ -2314,9 +2310,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     try {
       shown = notices.show({
         title: `Update ${label}${late ? " now" : ""}`,
-        description: pauseTools && late
-          ? `This Buzz is on an old version of ${label}, so Black 4's tools are paused here until you update. It takes a few seconds.`
-          : `A new version of ${label} is ready. Update now so you and your team work on the same version.${pauseTools ? " Black 4's tools pause on old versions after a day." : ""}`,
+        description: `A new version of ${label} is ready. Update now so you and your team work on the same version. It takes a few seconds.`,
         actions: [{ id: "update", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
       }, { signal: controller.signal });
     } catch { showing = null; return; }
@@ -2367,8 +2361,6 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     },
     /** null when current (or unknown); else the update and whether it is overdue. */
     status: () => (pending ? { since: pending.since, overdue: overdue() } : null),
-    /** The refusal agent tools answer with once the update is overdue. */
-    refusal: () => (pauseTools && overdue() ? UPDATE_REQUIRED_TEXT : null),
     install,
   };
 }

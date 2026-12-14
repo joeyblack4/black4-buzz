@@ -2438,6 +2438,12 @@ export function apply(ctx) {
       };
       return Object.freeze({
         active: allowed,
+        // A component only. Decision tools and credentials stay inside Reviews.
+        ReviewDock({ businessId, assetId, version, onSaved }) {
+          const Dock = reviews.part?.ReviewDock;
+          if (!allowed() || !Dock || !businessId || !assetId) return null;
+          return h(Dock, { key: JSON.stringify([businessId, assetId, version]), businessId, assetId, onSaved });
+        },
         subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
         dispose() {
           if (staffExtension !== extension) return;
@@ -7760,7 +7766,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
-      else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
+      else if (receipt?.state === "saved" && item.decision && receipt.version === item.version
+        && receipt.verdict === item.decision.verdict && item.decision.decidedAt === receipt.decision?.decidedAt) {
+        // open_review returns the verdict and timestamp but omits the decision id.
+        receipts.set(id, { ...receipt, decision: { ...receipt.decision, ...item.decision } });
+      } else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
     }
     reviews.set(key, { data, readAt: now() });
     changed();
@@ -8551,12 +8561,67 @@ function reviewScreens(React, store, bridge) {
   }
 
   // ---- one item --------------------------------------------------------------------
+  // One asset, with explicit picks bound to the exact version shown. The store
+  // owns every token, Undo deadline and receipt, including after leaving this view.
+  function ReviewBatch({ review, onOpen, onBack }) {
+    useStore();
+    const [picked, setPicked] = React.useState(new Set());
+    const rows = review.items.map((item) => {
+      const id = reviewItemId(review.businessId, review.assetId, item.key);
+      const receipt = store.receipt(id);
+      const eligible = !receipt && !reviewItemGone(review, item) && store.canDecide(review, item);
+      return { item, id, receipt, eligible, pick: JSON.stringify([id, item.version]) };
+    });
+    const available = rows.filter((row) => row.eligible);
+    const selected = available.filter((row) => picked.has(row.pick));
+    const canSelectAll = available.length > 1 && available.every(({ item }) =>
+      ["none", "customers"].includes(item.card?.stake?.kind) && item.card?.affects !== "spend");
+    const pending = rows.filter((row) => row.receipt?.state === "pending");
+    useTicking(pending.length > 0);
+    const approve = () => {
+      if (store.cachedReview(review.businessId, review.assetId) !== review) return;
+      for (const { item, id } of selected) {
+        if (!store.receipt(id)) store.propose({ review, item, verdict: "approved" });
+      }
+      setPicked(new Set());
+    };
+    const bar = pending.length
+      ? h(DecisionBar, { status: Status(`Saving ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((r) => r.receipt.deadline)) - Date.now()) / 1000))} s`) },
+          h(Button, { variant: "outline", onClick: () => pending.forEach(({ id }) => store.undo(id)) }, "Undo"))
+      : !available.length
+        ? h(DecisionBar, { status: Caption(rows.every(({ item, receipt }) => item.decision || receipt?.state === "saved")
+          ? "All decisions saved" : "Open an item to see its status") })
+        : h(DecisionBar, { status: Caption(selected.length ? `${selected.length} selected` : "Choose items to approve") },
+          canSelectAll && selected.length < available.length
+            ? h(Button, { variant: "outline", onClick: () => setPicked(new Set(available.map((row) => row.pick))) }, "Select all") : null,
+          selected.length ? h(Button, { variant: "outline", onClick: () => setPicked(new Set()) }, "Clear") : null,
+          selected.length ? h(Button, { variant: "prominent", onClick: approve }, `Approve ${selected.length}`) : null);
+    return h(Subview, {
+      header: h(PanelHeader, { title: review.title || "In this review",
+        navigation: h(IconButton, { label: "Back to item", glyph: "back", onClick: onBack }) }),
+      footer: bar,
+    }, h(PanelBody, null,
+      h(ListGroup, { label: "In this review", count: rows.length },
+        ...rows.map(({ item, pick, eligible, receipt }) => h(SelectRow, {
+          key: pick, title: item.card?.question || item.title || item.key,
+          subtitle: [item.action, item.card?.stake?.text].filter(Boolean).join(" · "),
+          meta: receiptWords(receipt) || reviewState(item, receipt).text,
+          picked: eligible ? picked.has(pick) : undefined, pickLabel: `Select ${item.title || item.key}`,
+          onPick: eligible ? (value) => setPicked((before) => {
+            const next = new Set(before);
+            if (value) next.add(pick); else next.delete(pick);
+            return next;
+          }) : undefined,
+          onOpen: () => onOpen(item.key),
+        })))));
+  }
+
   /** One review item, work first, with the decision bar. `entry`: a locator
    * `{ businessId?, assetId, itemKey? }`. `step`: { position, total, next,
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
-  function ReviewItem({ entry, step, onBack, onCommand, onSaved, bar = null, accountActions = [] }) {
+  function ReviewItem({ entry, step, onBack, onCommand, onSaved, onItem, bar = null, accountActions = [] }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -8575,8 +8640,19 @@ function reviewScreens(React, store, bridge) {
       store.open(entry, { fresh: revision > 0 }).then((review) => { if (live) setState({ review, error: null }); }, (error) => { if (live) setState({ review: null, error }); });
       return () => { live = false; };
     }, [key, link.status, revision, held]);
-    const shown = state.review && entry?.assetId === state.review.assetId ? state.review : store.peek(entry);
+    const shown = state.review && entry?.assetId === state.review.assetId && (!entry.businessId || entry.businessId === state.review.businessId)
+      ? state.review : store.peek(entry);
     const review = shown ? (store.cachedReview(shown.businessId, shown.assetId) ?? shown) : null;
+    // Only follow unfinished decisions on the visible review. A failed read
+    // leaves the last receipt intact and the manual refresh available.
+    const following = review?.items.some((candidate) => ["pending", "in_progress", "blocked"].includes(candidate.decision?.executionStatus));
+    React.useEffect(() => {
+      if (!following || link.status !== "connected" || typeof window === "undefined") return undefined;
+      const timer = window.setInterval(() => {
+        if (!globalThis.document?.hidden) void store.open(entry, { fresh: true }).catch(() => {});
+      }, 30000);
+      return () => window.clearInterval(timer);
+    }, [key, following, link.status]);
     // The next item is read while this one is on screen, so stepping is instant.
     const upcoming = step?.upcoming;
     React.useEffect(() => {
@@ -8589,27 +8665,31 @@ function reviewScreens(React, store, bridge) {
         }, () => {});
       }
     }, [upcoming?.assetId, review?.assetId, link.status]);
-    const item = review ? (review.items.find((candidate) => candidate.key === entry.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    // An unqualified link opens the server's focus once. A subsequent read
+    // may focus the next pending item, but the person is still on this one.
+    const focus = React.useRef(null);
+    const focusKey = JSON.stringify([key, entry?.itemKey, review?.version]);
+    const heldItem = focus.current?.key === focusKey ? focus.current.itemKey : null;
+    const item = review ? (review.items.find((candidate) => candidate.key === (entry.itemKey || heldItem))
+      ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    React.useEffect(() => {
+      if (item) focus.current = { key: focusKey, itemKey: item.key };
+    }, [focusKey, item?.key]);
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     const receipt = id ? store.receipt(id) : null;
-    // A saved decision moves on to the next waiting item by itself: only when
-    // this item's own decision saves while it is shown, never on arriving at an
-    // item already decided.
-    const shownAs = item ? `${id}@${item.version}` : null;
-    const savedRef = React.useRef({ shownAs, saved: receipt?.state === "saved" });
+    // Remain on the receipt until the person chooses where to go.
+    const [batch, setBatch] = React.useState(false);
+    React.useEffect(() => setBatch(false), [key, entry?.itemKey]);
     React.useEffect(() => {
-      const saved = receipt?.state === "saved";
-      const was = savedRef.current;
-      savedRef.current = { shownAs, saved };
-      if (saved && was.shownAs === shownAs && !was.saved && step?.next) {
-        const timer = setTimeout(() => { onSaved?.(id); step.next(); }, 900);
-        return () => clearTimeout(timer);
-      }
-      return undefined;
-    }, [receipt?.state, shownAs]);
+      if (!onSaved) return undefined;
+      return store.onDecided((saved) => {
+        if (saved.businessId === review?.businessId && saved.assetId === review?.assetId) onSaved();
+      });
+    }, [onSaved, review?.businessId, review?.assetId]);
     // Key commands for this item (the surface's shortcuts call them).
     React.useEffect(() => {
       if (!onCommand) return undefined;
+      if (batch) return onCommand({});
       return onCommand({
         // While picked items' bar stands in for this one, its keys don't decide this item.
         approve: !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? () => store.propose({ review, item, verdict: "approved" }) : null,
@@ -8617,7 +8697,7 @@ function reviewScreens(React, store, bridge) {
         reject: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
         undo: receipt?.state === "pending" ? () => store.undo(id) : null,
       });
-    }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar]);
+    }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar, batch]);
 
     // What approving writes to, from the pinned request: top right, beside the position.
     const destination = item ? reviewDestination(item) : null;
@@ -8626,6 +8706,8 @@ function reviewScreens(React, store, bridge) {
     const header = (title) => h(PanelHeader, { title,
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
+        onItem && !bar && review?.items?.length > 1
+          ? h(Button, { key: "batch", variant: "outline", size: "sm", onClick: () => setBatch(true) }, `All ${review.items.length} items`) : null,
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
         destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
@@ -8647,6 +8729,12 @@ function reviewScreens(React, store, bridge) {
     // While the next item loads, the strip keeps its place under a placeholder.
     if (!review) return wrap("Reviews", h(Skeleton, { layout: "item" }), h(DecisionBar, { status: Caption("Loading…") }));
     if (!item) return wrap(review.businessName, Line("Nothing in this review is shown to you."));
+    if (batch && onItem && !bar) return h(ReviewBatch, { key, review, onBack: () => setBatch(false),
+      onOpen: (itemKey) => { setBatch(false); onItem(review.businessId, review.assetId, itemKey); } });
+    const sibling = onItem && (receipt?.state === "saved" || item.decision)
+      ? review.items.find((other) => other.key !== item.key && !reviewItemGone(review, other)
+          && !store.receipt(reviewItemId(review.businessId, review.assetId, other.key)) && store.canDecide(review, other))
+      : null;
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     // One review can hold several decisions over one page of work: say which one this is.
@@ -8668,6 +8756,8 @@ function reviewScreens(React, store, bridge) {
         h(Byline, { review, item }),
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
+        sibling ? h(Actions, null, h(Button, { size: "sm", variant: "outline",
+          onClick: () => onItem(review.businessId, review.assetId, sibling.key) }, "Next in this review")) : null,
         Question(headline),
         contextChips.length ? h(ChipRow, null, ...contextChips) : null),
       details: h(Details, { review, item }) },
@@ -9699,14 +9789,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (link.status !== "connected") list = h(NotConnected, { link });
     else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-    else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry ? order[reviewStep(order, current.entry).index]?.id : null, onOpen: setEntry,
+    else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry && step.position ? order[step.position - 1]?.id : null, onOpen: setEntry,
       picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const listHeader = link.status === "connected" && queue
       ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee }) : null;
     const empty = h(ui.EmptyState, { glyph: "decisions", title: order.length ? "Choose a decision" : "Nothing to decide", frame: "none" });
     const detail = current.entry
-      ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
+      ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, onItem: (businessId, assetId, itemKey) => setEntry({ businessId, assetId, itemKey }), bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const headerBadge = link.status === "connected" && queue
@@ -9753,7 +9843,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const { link, queue, error, retry } = useQueue();
     const work = useWorked(filter, link.status === "connected", assignee);
     let body;
-    if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onCommand, accountActions: accountActions(link, false) });
+    if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onItem: (businessId, assetId, itemKey) => setEntry({ businessId, assetId, itemKey }), onCommand, accountActions: accountActions(link, false) });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
@@ -10005,7 +10095,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (status === "connected") void placeCommunity();
   }));
 
+  // Staff can mount the same human decision surface, never the store or its tokens.
+  function ReviewDock({ businessId, assetId, onSaved }) {
+    const [itemKey, setItemKey] = React.useState(null);
+    return h(ReviewItem, { entry: { businessId, assetId, itemKey }, onSaved,
+      onItem: (_business, _asset, item) => setItemKey(item) });
+  }
+
   return {
+    ReviewDock,
     store,
     waker,
     dispose() {

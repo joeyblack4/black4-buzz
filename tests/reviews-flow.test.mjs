@@ -62,6 +62,12 @@ async function app(t, options = {}) {
     },
   };
   apply({
+    ...(options.dock ? {
+      pluginOwner: { id: "ai.black4" },
+      provide(name, service) {
+        if (name === "black4Staff") registered.dock = service.attach({ hosts: [] }).ReviewDock;
+      },
+    } : {}),
     react: React,
     agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { tools.set(tool.name, tool); return () => tools.delete(tool.name); }, register() {}, ...(options.agents ?? {}) },
     settingsCards: { register() {} }, pages: { register: (value) => { if (value.id === "reviews") registered.page = value; } }, panels: { register: (value) => { registered.panel = value; } },
@@ -751,4 +757,66 @@ test("Reviews does not register a redundant Decisions sidebar section", async (t
   assert.ok(a.registered.page, "Reviews page remains registered");
   assert.ok(a.registered.panel, "Reviews panel remains registered");
   assert.ok(a.registered.accessory, "inline review cards remain registered");
+});
+
+test("the dock stays on the receipt and moves within the review only on request", async (t) => {
+  const a = await app(t, { stateful: true, dock: true });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  let saves = 0;
+  const dock = () => a.expand({ type: a.registered.dock, props: {
+    businessId: "business-crumb", assetId: "rv_bakery", onSaved: () => saves++,
+  } });
+  dock(); await settle();
+  a.button(dock(), "Approve").props.onClick();
+  t.mock.timers.tick(8100); await settle(); await settle();
+  dock();
+  t.mock.timers.tick(2000); await settle();
+  assert.equal(saves, 1);
+  assert.match(a.label(dock()), /Approved by Sam Rivera/);
+  a.button(dock(), "Next in this review").props.onClick();
+  assert.match(a.label(dock()), /Change the price/);
+  assert.equal(decided(a).length, 1);
+});
+
+test("batch starts empty, keeps picks explicit, and one Undo cancels the entire selection", async (t) => {
+  const a = await app(t, { stateful: true });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(await a.shown(), "All 2 items").props.onClick();
+  const boxes = () => a.all(a.panel(), (node) => node.props?.role === "checkbox");
+  assert.equal(boxes().length, 2);
+  assert.equal(a.button(a.panel(), "Approve 0"), null);
+  assert.ok(boxes().every((node) => !node.props["aria-checked"]));
+  a.button(a.panel(), "Select all").props.onClick();
+  a.button(a.panel(), "Approve 2").props.onClick();
+  a.button(a.panel(), "Undo").props.onClick();
+  t.mock.timers.tick(10000); await settle();
+  assert.equal(decided(a).length, 0);
+  boxes()[0].props.onClick({ stopPropagation() {} });
+  a.button(a.panel(), "Approve 1").props.onClick();
+  t.mock.timers.tick(8100); await settle(); await settle();
+  assert.deepEqual(decided(a).map((call) => call.args.itemKey), ["hero"]);
+});
+
+test("a monetary decision never joins Select all", async (t) => {
+  const a = await app(t, { stateful: true });
+  a.reviews.review.items[1].card.stake.kind = "money";
+  a.button(await a.shown(), "All 2 items").props.onClick();
+  assert.equal(a.button(a.panel(), "Select all"), null);
+  assert.ok(a.all(a.panel(), (n) => n.props?.role === "checkbox").every((box) => !box.props["aria-checked"]));
+});
+
+test("a saved receipt stays on the original item as execution progresses", async (t) => {
+  const a = await app(t, { stateful: true });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  const url = LINK.split("?")[0];
+  const panel = () => a.panel(url);
+  a.button(await a.shown(url), "Approve").props.onClick();
+  t.mock.timers.tick(8100); await settle(); await settle();
+  assert.match(a.label(panel()), /waiting to run/);
+  a.reviews.review.focusItemKey = "price";
+  a.reviews.review.items[0].decision.executionStatus = "completed";
+  a.find(panel(), (n) => n.props?.["aria-label"] === "Refresh").props.onClick();
+  panel(); await settle();
+  assert.match(a.label(panel()), /Approved by Sam Rivera · done/);
+  assert.equal(decided(a).length, 1);
 });

@@ -271,14 +271,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (link.status !== "connected") list = h(NotConnected, { link });
     else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-    else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry ? order[reviewStep(order, current.entry).index]?.id : null, onOpen: setEntry,
+    else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry && step.position ? order[step.position - 1]?.id : null, onOpen: setEntry,
       picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const listHeader = link.status === "connected" && queue
       ? h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee }) : null;
     const empty = h(ui.EmptyState, { glyph: "decisions", title: order.length ? "Choose a decision" : "Nothing to decide", frame: "none" });
     const detail = current.entry
-      ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar })
+      ? h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, onItem: (businessId, assetId, itemKey) => setEntry({ businessId, assetId, itemKey }), bar: bulkBar })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const headerBadge = link.status === "connected" && queue
@@ -325,7 +325,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const { link, queue, error, retry } = useQueue();
     const work = useWorked(filter, link.status === "connected", assignee);
     let body;
-    if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onCommand, accountActions: accountActions(link, false) });
+    if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onItem: (businessId, assetId, itemKey) => setEntry({ businessId, assetId, itemKey }), onCommand, accountActions: accountActions(link, false) });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
@@ -577,7 +577,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (status === "connected") void placeCommunity();
   }));
 
+  // Staff can mount the same human decision surface, never the store or its tokens.
+  function ReviewDock({ businessId, assetId, onSaved }) {
+    const [itemKey, setItemKey] = React.useState(null);
+    return h(ReviewItem, { entry: { businessId, assetId, itemKey }, onSaved,
+      onItem: (_business, _asset, item) => setItemKey(item) });
+  }
+
   return {
+    ReviewDock,
     store,
     waker,
     dispose() {

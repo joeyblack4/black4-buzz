@@ -1166,13 +1166,14 @@ export function apply(ctx) {
   const openInBrowser = openLink;
 
   // ---- agent tools --------------------------------------------------------
-  const relayFor = (client) => {
+  const runningAgents = () => {
     try {
-      return ctx.agents.snapshot?.().running?.find((agent) => agent.key === client.key)?.relay;
+      return ctx.agents.snapshot?.().running ?? [];
     } catch {
-      return undefined;
+      return [];
     }
   };
+  const relayFor = (client) => runningAgents().find((agent) => agent.key === client.key)?.relay;
 
   // What an agent reads of a result: its text, never its `_meta`.
   const textOf = agentText;
@@ -1224,6 +1225,9 @@ export function apply(ctx) {
         ...input,
       };
     }
+    // Where the review is posted, so a decision made on any device can wake
+    // this agent here (the server stores it; the feed below hands it back).
+    const place = review && typeof review === "object" ? reviewBuzzPlaceMeta(runningAgents(), client, context) : null;
     client.signal?.throwIfAborted?.();
     const called = name === "call_tool" ? String(input?.name ?? "").trim().toLowerCase() : name;
     // Passively stamp the Buzz channel/thread on non-read-only Black 4 calls so Platform Control
@@ -1241,7 +1245,9 @@ export function apply(ctx) {
       {
         name,
         arguments: input,
-        ...(jobPlace && Object.keys(jobPlace).length ? { _meta: { "ai.black4/buzz-place": jobPlace } } : {}),
+        // A review carries its verified place (the running agent's pubkey) so a decision
+        // made on any device can wake that agent here; other writes carry the passive one.
+        ...(place ? { _meta: { [REVIEW_PLACE_META]: place } } : jobPlace && Object.keys(jobPlace).length ? { _meta: { [REVIEW_PLACE_META]: jobPlace } } : {}),
       },
       { signal: client.signal },
     );
@@ -2386,6 +2392,8 @@ export function apply(ctx) {
     },
     // A decision's wake that Buzz refused (agent stopped, queue full): the decision stands.
     reportWake: (error) => console.warn("[black4]", String(error?.message ?? error).slice(0, 200)),
+    // Where Reviews keeps its small state on this computer (the decision feed's cursor).
+    storage: () => { try { return globalThis.localStorage; } catch { return undefined; } },
     report: (error) => {
       console.warn("[black4] Reviews failed:", error);
       update({ reviewsError: `Reviews is unavailable in this Buzz: ${String(error?.message ?? error).slice(0, 200)}` });
@@ -8983,11 +8991,39 @@ function reviewScreens(React, store, bridge) {
 // Buzz's `agents.wake`, the way member mentions do. The wake is only a nudge: it
 // tells the agent to read the decision back from Black 4 before acting, so it
 // grants nothing a forged one could misuse.
+//
+// A decision made on another device (the approver's own Buzz) never reaches
+// this copy's store (Chris approved from his Mac, 2026-12-12; the agent on
+// Joey's never heard). So start_review carries the review's Buzz place to the
+// server in `_meta["ai.black4/buzz-place"]`, and this copy reads the server's
+// decision feed (`review_decision_feed`) on the badge's poll while one of the
+// viewer's agents runs here, waking the agent each decision names.
 
 const REVIEW_WAKE_BATCH_MS = 1500; // a bulk approval wakes each agent once
 const REVIEW_WAKE_PLACES = 200;
+const REVIEW_WAKE_WOKEN = 2000; // decision ids remembered as handed over
 const REVIEW_WAKE_FEEDBACK = 600;
 const REVIEW_WAKE_HEX = /^[0-9a-f]{64}$/;
+/** The start_review `_meta` key the server stores a review's Buzz place under. */
+const REVIEW_PLACE_META = "ai.black4/buzz-place";
+/** The plugin-only feed of decisions on this sign-in's reviews, and its cursor on this computer. */
+const REVIEW_FEED_TOOL = "review_decision_feed";
+const REVIEW_FEED_SEEN_KEY = "ai.black4.review-decisions-seen";
+const REVIEW_FEED_PAGES = 20; // pages read in one poll (50 decisions each)
+
+/** What start_review from `client` (an agent Buzz runs here) in `context` (its
+ * conversation) tells the server about where the review is posted:
+ * `{ channel, root, agent }` for `_meta["ai.black4/buzz-place"]`, or null when
+ * the caller is not an agent running here or sits in no channel. `root` is
+ * null outside a thread; the server keeps each part it can verify. */
+function reviewBuzzPlaceMeta(running, client, context) {
+  const channel = typeof context?.channel === "string" ? context.channel.trim() : "";
+  if (!channel || channel.length > 200) return null;
+  const agent = String((running ?? []).find((entry) => entry?.key && entry.key === client?.key)?.pubkey ?? "").toLowerCase();
+  if (!REVIEW_WAKE_HEX.test(agent)) return null;
+  const root = String(context?.root ?? "").toLowerCase();
+  return { channel, root: REVIEW_WAKE_HEX.test(root) ? root : null, agent };
+}
 
 /** Where a chat message carrying a review sits: `{ agent, channel, root }`, or
  * null. `agent` is its author; `root` its thread's root (the message itself
@@ -9008,6 +9044,22 @@ function reviewWakeAgent(running, pubkey, viewer, origin) {
   const match = (running ?? []).find((agent) => agent?.pubkey === pubkey && typeof agent.key === "string" && agent.key
     && (!viewer || agent.owner === viewer) && (!agent.relay || !here || host(agent.relay) === here));
   return match?.key ?? null;
+}
+
+/** The viewer's agent called `name` (as the server recorded the review's
+ * producer or executor), running here in the community at `origin`:
+ * `{ key, pubkey }`, or null. `agents` is Buzz's list of agents here (with
+ * names); `running` the ones running now. */
+function reviewWakeNamed(agents, running, name, viewer, origin) {
+  const wanted = typeof name === "string" ? name.trim().toLowerCase() : "";
+  if (!wanted || wanted.length > 200) return null;
+  for (const agent of agents ?? []) {
+    if (!agent || typeof agent.name !== "string" || agent.name.trim().toLowerCase() !== wanted || (viewer && agent.owner !== viewer)) continue;
+    const pubkey = String(agent.pubkey ?? "").toLowerCase();
+    const key = REVIEW_WAKE_HEX.test(pubkey) ? reviewWakeAgent(running, pubkey, viewer, origin) : null;
+    if (key) return { key, pubkey };
+  }
+  return null;
 }
 
 const REVIEW_WAKE_VERBS = Object.freeze({ approved: "approved", changes_requested: "asked for changes on", rejected: "rejected" });
@@ -9043,8 +9095,27 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
   const viewing = () => {
     try {
       const connection = relay?.()?.snapshot?.();
-      return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", running: agents?.()?.snapshot?.()?.running ?? [] };
-    } catch { return { viewer: null, origin: "", running: [] }; }
+      const snapshot = agents?.()?.snapshot?.();
+      return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", running: snapshot?.running ?? [], agents: snapshot?.agents ?? [] };
+    } catch { return { viewer: null, origin: "", running: [], agents: [] }; }
+  };
+  /** True once for each decision id; false when it was handed over already. */
+  const first = (once) => {
+    if (woken.has(once)) return false;
+    woken.add(once);
+    while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
+    return true;
+  };
+  /** Puts `saved` in the batch for agent `key` at `place`. */
+  const enqueue = (key, place, saved) => {
+    const id = `${key} ${place.channel} ${place.root}`;
+    let batch = batches.get(id);
+    if (!batch) {
+      batch = { place: { ...place, key }, decisions: [], timer: null };
+      batches.set(id, batch);
+      batch.timer = setTimer(() => flush(id), batchMs);
+    }
+    batch.decisions.push(saved);
   };
   const flush = (id) => {
     const batch = batches.get(id);
@@ -9076,26 +9147,106 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       const place = places.get(saved?.assetId);
       if (!place || !REVIEW_WAKE_VERBS[saved.verdict]) return;
       const once = saved.decision?.id ?? `${saved.businessId}/${saved.assetId}/${saved.key}/${saved.verdict}`;
-      if (woken.has(once)) return;
-      woken.add(once);
+      if (!first(once)) return;
       // The agent may have stopped since the card showed: ask again now.
       const { viewer, origin, running } = viewing();
       const key = reviewWakeAgent(running, place.agent, viewer, origin);
       if (!key) return;
-      const id = `${key} ${place.channel} ${place.root}`;
-      let batch = batches.get(id);
-      if (!batch) {
-        batch = { place: { ...place, key }, decisions: [], timer: null };
-        batches.set(id, batch);
-        batch.timer = setTimer(() => flush(id), batchMs);
+      enqueue(key, place, saved);
+    },
+    /** A decision the server's feed lists (made on any device): wakes the agent
+     * it names when that agent is one of the viewer's running here. The agent
+     * is the one the review's stored Buzz place names, else the viewer's agent
+     * called what the review recorded as its producer or executor. The wake
+     * goes to the stored place, else where this copy saw the review posted;
+     * with neither, nothing. A decision this copy saved itself wakes once. */
+    heard(entry) {
+      if (!entry || typeof entry !== "object" || !REVIEW_WAKE_VERBS[entry.verdict]) return;
+      const assetId = typeof entry.assetId === "string" ? entry.assetId : "";
+      const once = typeof entry.decisionId === "string" ? entry.decisionId : "";
+      if (!assetId || !once || woken.has(once)) return;
+      const { viewer, origin, running, agents: known } = viewing();
+      const buzz = entry.buzz && typeof entry.buzz === "object" ? entry.buzz : {};
+      let pubkey = String(buzz.agent ?? "").toLowerCase();
+      let key = REVIEW_WAKE_HEX.test(pubkey) ? reviewWakeAgent(running, pubkey, viewer, origin) : null;
+      if (!key) {
+        const named = reviewWakeNamed(known, running, entry.producerAgent, viewer, origin) ?? reviewWakeNamed(known, running, entry.executorAgent, viewer, origin);
+        if (!named) return; // not this computer's agent: the copy running it hears the same feed
+        ({ key, pubkey } = named);
       }
-      batch.decisions.push(saved);
+      const channel = typeof buzz.channel === "string" ? buzz.channel.trim() : "";
+      const root = String(buzz.root ?? "").toLowerCase();
+      const remembered = places.get(assetId);
+      const place = channel && channel.length <= 200 && REVIEW_WAKE_HEX.test(root) ? { agent: pubkey, channel, root }
+        : remembered ? { agent: pubkey, channel: remembered.channel, root: remembered.root } : null;
+      if (!place || !first(once)) return;
+      enqueue(key, place, { businessId: entry.businessId, businessName: entry.businessName, assetId, key: entry.itemKey, verdict: entry.verdict,
+        title: entry.title, decision: { id: once, reviewer: entry.reviewer } });
+    },
+    /** Whether one of the viewer's agents runs here: when none does, there is nothing to wake. */
+    awake() {
+      const { viewer, running } = viewing();
+      return running.some((agent) => agent?.key && (!viewer || agent.owner === viewer));
     },
     dispose() {
       for (const batch of batches.values()) clearTimer(batch.timer);
       batches.clear();
       places.clear();
     },
+  };
+}
+
+/** Reads the server's decision feed for the waker, from a cursor kept on this
+ * computer (localStorage, as the plugin keeps its other small state). `call`
+ * is the plugin's own MCP call as the signed-in person; `awake` says whether
+ * any agent here could be woken (nothing is read otherwise). The first read
+ * only takes `latestSeq`, so decisions from before never wake anyone; a server
+ * without the tool, or any refusal, is silently nothing. One read in flight. */
+function reviewDecisionFeed({ call, waker, awake = () => waker?.awake?.() ?? false, storage = () => globalThis.localStorage, key = REVIEW_FEED_SEEN_KEY, pages = REVIEW_FEED_PAGES } = {}) {
+  let flight = null;
+  const disk = () => { try { return storage?.(); } catch { return undefined; } };
+  const cursor = () => {
+    try {
+      const value = JSON.parse(disk()?.getItem(key) ?? "null");
+      return Number.isSafeInteger(value?.seq) && value.seq >= 0 ? value.seq : null;
+    } catch { return null; }
+  };
+  const remember = (seq) => { try { disk()?.setItem(key, JSON.stringify({ v: 1, seq })); } catch {} };
+  const seqOf = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const read = async (args) => {
+    const data = readAnswer(await call(REVIEW_FEED_TOOL, args));
+    const latestSeq = seqOf(data?.latestSeq);
+    if (latestSeq === null) return null;
+    return { latestSeq, more: data.more === true, decisions: Array.isArray(data.decisions) ? data.decisions : [] };
+  };
+  const run = async () => {
+    if (!awake()) return;
+    let seq = cursor();
+    if (seq === null) {
+      const start = await read({});
+      if (start) remember(start.latestSeq);
+      return;
+    }
+    for (let page = 0; page < pages; page++) {
+      const feed = await read({ afterSeq: seq });
+      if (!feed) return;
+      for (const entry of feed.decisions) {
+        try { waker.heard(entry); } catch {}
+        seq = Math.max(seq, seqOf(entry?.seq) ?? seq);
+      }
+      if (!feed.more) seq = Math.max(seq, feed.latestSeq);
+      remember(seq);
+      if (!feed.more) return;
+    }
+  };
+  return {
+    /** One read of everything new, on the badge's poll. Never throws. */
+    poll() {
+      if (!flight) flight = run().catch(() => {}).finally(() => { flight = null; });
+      return flight;
+    },
+    /** The cursor on this computer, or null before the first read. */
+    get cursor() { return cursor(); },
   };
 }
 
@@ -9356,6 +9507,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   const service = (name) => () => { try { return ctx[name]; } catch { return undefined; } };
   const waker = reviewWaker({ agents: services.agents ?? service("agents"), relay: services.relay ?? service("relay"), report: bridge.reportWake, ...(bridge.wakeTiming ?? {}) });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
+  // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
+  const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });
   /** A service Buzz may not have: undefined when it is missing. */
   const optional = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
   const pluginId = ctx.pluginOwner?.id ?? "ai.black4";
@@ -9804,7 +9957,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     waitingNotes = notifications?.register?.({ id: "decisions", label: "Black 4 decisions waiting" }) ?? null;
     blockedNotes = notifications?.register?.({ id: "decisions-blocked", label: "Black 4 approved work blocked" }) ?? null;
   } catch (error) { bridge.report?.(error); }
-  own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); }));
+  own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); void feed.poll(); }));
   // ---- the open community: its one business is what Reviews shows first ------
   // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
   // community recorded for exactly one business, Reviews opens on that
@@ -9906,7 +10059,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent };
+export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Agents Work: bundled explainer guide & setup summary ----------------

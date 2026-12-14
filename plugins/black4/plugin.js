@@ -7202,6 +7202,20 @@ function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assign
   return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
 }
 
+/** Why approved work sits in "Approved, not finished": the line under its
+ * title. Platform Control lists it once nothing has happened to it for ten
+ * minutes. Its change already ran (`attempt` ran or uncertain) with no report
+ * since, or it was picked up and went quiet, or nobody picked it up. Only the
+ * last is "Not started": calling a write that ran "Not started" sends people
+ * to rerun it. */
+function reviewStalledWhy(entry) {
+  const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
+  if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
+  if (entry.attempt === "uncertain") return `Ran, outcome unclear · ${who ?? "nobody has checked it"}`;
+  if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  return `Not started · ${who ?? "nobody has picked it up"}`;
+}
+
 /** The queue grouped by business, in the order businesses first appear. */
 function reviewGroups(queue) {
   const groups = new Map();
@@ -8905,7 +8919,7 @@ function reviewScreens(React, store, bridge) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
-    const attention = [...(queue.stalled ?? []).map((entry) => ({ ...entry, why: `Not started · ${entry.waitingOn ? `waiting on ${entry.waitingOn}` : "nobody has picked it up"}` })),
+    const attention = [...(queue.stalled ?? []).map((entry) => ({ ...entry, why: reviewStalledWhy(entry) })),
       ...(queue.blocked ?? []).map((entry) => ({ ...entry, why: entry.note ? `Blocked · ${entry.note}` : "Blocked" }))]
       .filter((entry) => (!filter || entry.businessId === filter)
         && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
@@ -10059,7 +10073,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY };
+export { reviewScreens, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Agents Work: bundled explainer guide & setup summary ----------------

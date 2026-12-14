@@ -22,7 +22,7 @@ esac
             stub.chmod(0o755)
             env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"], CALLS=str(calls))
             subprocess.run(["bash", str(script), "fixture", "--skip-deploy", "--zone", "us-west1-b",
-                            "--project", "fixture", "--env", "staging"], env=env, check=True, capture_output=True)
+                            "--project", "fixture", "--env", "staging", "--business-id", "business-fixture"], env=env, check=True, capture_output=True)
             create, = [line.split() for line in calls.read_text().splitlines() if "instances create" in line]
             metadata = create[create.index("--metadata") + 1].split(",")
             self.assertIn("block-project-ssh-keys=TRUE", metadata)

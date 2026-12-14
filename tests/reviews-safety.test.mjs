@@ -144,7 +144,7 @@ test("start_review from an agent running here tells the server where the review 
   assert.deepEqual(calls[0], { name: "start_review", meta: { "ai.black4/buzz-place": place } }, "its channel, thread and key");
   assert.deepEqual(calls[1], { name: "call_tool", meta: { "ai.black4/buzz-place": place } }, "through call_tool too");
   assert.deepEqual(calls[2].meta, { "ai.black4/buzz-place": { ...place, root: null } }, "outside a thread: the channel and key alone");
-  assert.equal(calls[3].meta, null, "a caller Buzz is not running here: nothing");
+  assert.deepEqual(calls[3].meta, { "ai.black4/buzz-place": { channel: "chan-1", root: ROOT } }, "a caller Buzz is not running here: only the passive place every write carries, no key");
   assert.equal(calls[4].meta, null, "outside a conversation: nothing");
   assert.equal(calls[5].meta, null, "only start_review carries it");
   assert.deepEqual(app.mcp.calls.filter((call) => call.method === "tools/call" && call.params?.name === "start_review").map((call) => call.params.arguments.threadId), [ROOT, "chan-1", ROOT, undefined], "the thread routing is as before");

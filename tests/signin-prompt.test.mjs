@@ -920,16 +920,29 @@ test("an update waiting on this device: a notice with Update now, first on the S
   assert.ok(await app.tools.get("black4_whoami").call({}, {}, {}), "tools still answer");
 });
 
-test("an update first seen over a day ago on this device: Black 4's agent tools refuse until it is installed", async (t) => {
+test("an update first seen over a day ago on this device: Black 4's agent tools keep working (an agent machine nobody is at must not stop)", async (t) => {
   const values = deviceStorage(t);
   values.set("ai.black4.update-seen", JSON.stringify({ installed: "rev-old", since: Date.now() - 25 * 60 * 60 * 1000 }));
   const updates = fakeUpdates(candidate);
   const notices = { show: () => new Promise(() => {}) };
   const app = await harness(t, { signedIn: true, services: { pluginInstaller: { updates }, notices } });
   await app.connected();
-  await assert.rejects(app.tools.get("black4_whoami").call({}, {}, {}), /out of date.*Update now/s);
-  assert.match(texts(app.settings()).join(" "), /Update required/);
-  // Installed (no candidate any more): the tools answer again.
-  updates.set(null);
-  assert.ok(await app.tools.get("black4_whoami").call({}, {}, {}));
+  assert.ok(await app.tools.get("black4_whoami").call({}, {}, {}), "tools answer on an old version");
+  const settings = texts(app.settings()).join(" ");
+  assert.match(settings, /Update ready/);
+  assert.doesNotMatch(settings, /Update required|paused/);
+});
+
+test("Git-installed Core defers our initial notice so it does not duplicate Buzz's own update toast", async (t) => {
+  deviceStorage(t);
+  const updates = fakeUpdates(candidate);
+  const shown = [];
+  const notices = { show: (content) => { shown.push(content); return new Promise(() => {}); } };
+  const app = await harness(t, {
+    signedIn: true,
+    services: { pluginInstaller: { updates, getInstallationSource: () => "git" }, notices },
+  });
+  await app.connected();
+  assert.equal(shown.length, 0, "no duplicate notice on top of Buzz's Git toast at t=0");
+  assert.match(texts(app.settings()).join(" "), /Update ready/);
 });

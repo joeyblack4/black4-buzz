@@ -1,0 +1,478 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  createQaConsole, createQaPolicy, createQaTools, qaId, qaIsHardDenied, qaScrub, qaSnapshotDom, qaToolProblems, QA_ELEVATION_MS, QA_SELF_ID,
+} from "../plugins/plugin-qa/plugin.js";
+
+// Fictional keys, plugins and channels only: this repository is public.
+const DRIVER = "a".repeat(64);
+const OTHER = "b".repeat(64);
+const TARGET_AGENT = "c".repeat(64);
+const VIEWER = "f".repeat(64);
+const QA_CHANNEL = "qa-sandbox-1";
+const DM_CHANNEL = "dm-room-1";
+const driver = { pubkey: DRIVER, owner: VIEWER };
+const open = { enabled: true, allowedDriverAgentPubkeys: [DRIVER], allowedChannelIds: [QA_CHANNEL, DM_CHANNEL], allowedTargetAgentPubkeys: [TARGET_AGENT] };
+
+// A tiny DOM, enough for the snapshot: tag, attributes, children, a box.
+class El {
+  constructor(tag, attrs = {}, children = [], extra = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = attrs;
+    this.children = children;
+    this.parent = null;
+    for (const child of children) child.parent = this;
+    Object.assign(this, { box: { x: 0, y: 0, width: 40, height: 20 }, scrollWidth: 100, clientWidth: 100 }, extra);
+    this.ownerDocument = null;
+  }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  hasAttribute(name) { return name in this.attrs; }
+  get parentElement() { return this.parent; }
+  get id() { return this.attrs.id ?? ""; }
+  get textContent() { return (this.text ?? "") + this.children.map((child) => child.textContent).join(" "); }
+  getBoundingClientRect() { return this.box; }
+  all() { return this.children.flatMap((child) => [child, ...child.all()]); }
+  querySelectorAll(selector) { return this.all().filter((el) => el.matches(selector)); }
+  matches(selector) {
+    return selector.split(",").some((part) => {
+      const simple = part.trim();
+      const owner = /^\[data-plugin-id="([^"]+)"\]$/.exec(simple);
+      if (owner) return this.attrs["data-plugin-id"] === owner[1];
+      if (simple === "[data-plugin-id]") return "data-plugin-id" in this.attrs;
+      const role = /^\[role=([a-z]+)\]$/.exec(simple);
+      if (role) return this.attrs.role === role[1];
+      if (simple === "a[href]") return this.tagName === "A" && "href" in this.attrs;
+      if (simple === "[contenteditable=true]" || simple.startsWith("[tabindex")) return false;
+      return /^[a-z0-9]+$/.test(simple) && this.tagName === simple.toUpperCase();
+    });
+  }
+  closest(selector) {
+    for (let el = this; el; el = el.parent) {
+      if (selector.includes("aria-hidden") && el.attrs["aria-hidden"] === "true") return el;
+      if (selector.includes("[hidden]") && "hidden" in el.attrs) return el;
+    }
+    return null;
+  }
+}
+
+function screen() {
+  const password = new El("input", { type: "password", "aria-label": "Password" }, [], { value: "hunter2" });
+  const token = new El("input", { name: "api_token", "aria-label": "API token" }, [], { value: "abc" });
+  const search = new El("input", { "aria-label": "Search" }, [], { value: "find nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq now" });
+  const save = new El("button", {}, [], { text: "Save" });
+  const unnamed = new El("button", {}, []);
+  const ghost = new El("button", { "aria-label": "Ghost" }, [], { box: { x: 0, y: 0, width: 0, height: 0 } });
+  const alert = new El("div", { role: "alert" }, [], { text: "This page couldn't open" });
+  const hidden = new El("div", { "aria-hidden": "true" }, [new El("button", { "aria-label": "Secret menu" })]);
+  const heading = new El("h2", {}, [], { text: "Example settings" });
+  const nested = new El("div", { "data-plugin-id": "other.plugin" }, [new El("button", { "aria-label": "OTHER FIXTURE" })]);
+  const contribution = new El("div", { "data-contribution-body": "" }, [new El("button", { "aria-label": "CONTRIBUTION FIXTURE" })]);
+  const panel = new El("div", { "data-panel-workspace": "" }, [new El("p", {}, [], { text: "PANEL FIXTURE" })], { text: "PANEL FIXTURE" });
+  const parent = new El("li", {}, [panel, new El("div", { "data-plugin-id": "other.plugin" }, [], { text: "OTHER FIXTURE" })], { text: "Row label" });
+  const surface = new El("div", { "data-plugin-id": "example.plugin" }, [heading, password, token, search, save, unnamed, ghost, alert, hidden, nested, contribution, parent], { scrollWidth: 140, clientWidth: 100 });
+  const sidePanel = new El("div", { "data-panel-workspace": "" }, [new El("button", { "aria-label": "SIDE PANEL FIXTURE" })]);
+  const sibling = new El("div", { "data-plugin-id": "other.plugin" }, [new El("button", { "aria-label": "SIBLING FIXTURE" })]);
+  const settingsRow = new El("button", { "data-plugin-id": "example.plugin", "aria-label": "View Example details" });
+  const retained = new El("div", { display: "none" }, [new El("button", { "aria-label": "RETAINED FIXTURE" })]);
+  const prompt = new El("div", { role: "dialog", "data-in-main": "" }, [new El("button", { "aria-label": "DIALOG FIXTURE" })]);
+  const root = new El("div", { "data-main-workspace": "" }, [surface, sibling, settingsRow, sidePanel, retained]);
+  root.prompt = prompt;
+  const html = new El("html", { "data-color-mode": "dark" }, [root]);
+  const doc = {
+    documentElement: html,
+    getElementById: () => null,
+    querySelector: (selector) => (selector === "[data-main-workspace]" ? root : null),
+    querySelectorAll: (selector) => html.querySelectorAll(selector),
+    defaultView: { getComputedStyle: (el) => ({ overflowX: "visible", display: el.attrs?.display ?? "block", visibility: "visible" }) },
+  };
+  for (const el of [html, ...html.all()]) el.ownerDocument = doc;
+  return { doc, root: surface, workspace: root };
+}
+
+function setup({ settings = open, route = { kind: "page", pluginId: "example.plugin", pageId: "home" }, staff = true, unmarked = false, dialog = false, navStatus = "ready" } = {}) {
+  let clock = new Date(2026, 11, 10, 9).getTime();
+  const timers = [];
+  const setTimer = (run, ms) => { const timer = { run, at: clock + ms, live: true }; timers.push(timer); return timer; };
+  const clearTimer = (timer) => { if (timer) timer.live = false; };
+  const advance = (ms) => { clock += ms; for (const timer of timers) if (timer.live && timer.at <= clock) { timer.live = false; timer.run(); } };
+  let ids = 0;
+  const store = new Map();
+  const policy = createQaPolicy({ storage: () => ({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) }), now: () => clock, makeId: () => `session-${++ids}`, setTimer, clearTimer });
+  if (staff) policy.setStaff(true);
+  policy.saveSettings(settings);
+  const nav = { target: route, opened: [], pending: null };
+  const navigation = {
+    snapshot: () => ({ entry: { target: nav.target }, status: nav.status ?? navStatus }),
+    open(target) { nav.opened.push(target); if (nav.pending) return nav.pending.then(() => { nav.target = target; return { status: "opened" }; }); nav.target = target; return Promise.resolve({ status: "opened" }); },
+  };
+  const relay = { snapshot: () => ({ viewer: VIEWER, scope: { viewer: VIEWER, communityOrigin: "relay.example" },
+    session: { channels: { list: () => ({ channels: [{ id: QA_CHANNEL, channelType: "stream" }, { id: "qa-sandbox-2", channelType: "stream" }, { id: DM_CHANNEL, channelType: "dm" }] }) } } }) };
+  const exampleTool = { pluginId: "example.plugin", name: "example_lookup", description: "Looks up an example.", inputSchema: { type: "object" }, call() {} };
+  const brokenTool = { pluginId: "example.plugin", name: "Bad-Name", description: "", inputSchema: { type: "array" }, call() {} };
+  const host = {
+    navigation, relay,
+    pages: { snapshot: () => [{ pluginId: "example.plugin", id: "home", title: "Example" }, { pluginId: "other.plugin", id: "x" }] },
+    panels: { snapshot: () => [{ pluginId: "example.plugin", id: "side", title: "Side" }], requestOpen: () => true },
+    sidebarSections: { snapshot: () => [] },
+    settingsCards: { snapshot: () => [{ pluginId: "example.plugin", id: "connection", title: "Example" }] },
+    agents: { tools: () => [exampleTool, brokenTool, { pluginId: "other.plugin", name: "other_tool", description: "x", inputSchema: { type: "object" } }] },
+    pluginStatus: { isActive: (id, revision) => id === "example.plugin" && revision === "r7" },
+    setTimer, clearTimer, win: { addEventListener() {}, removeEventListener() {} }, con: { error() {}, warn() {} },
+  };
+  const { doc } = screen();
+  const dialogs = dialog ? [doc.querySelector("[data-main-workspace]").prompt] : [];
+  const pick = (selector) => (selector === "[role=dialog],[role=alertdialog]" ? dialogs : unmarked ? [] : doc.querySelectorAll(selector));
+  host.doc = { ...doc, querySelectorAll: pick };
+  const qa = createQaTools(policy, host);
+  const tool = (name) => qa.tools.find((entry) => entry.name === name);
+  const plugins = { list: async () => ({ plugins: [{ id: "example.plugin", enabled: true, bundled: false, revision: "r7" }] }) };
+  const call = async (name, args = {}, client = driver) => {
+    const promise = tool(name).call({ ...client, plugins }, {}, args);
+    for (let i = 0; i < 5; i++) { await Promise.resolve(); advance(0); }
+    advance(300);
+    return JSON.parse(await promise);
+  };
+  return { policy, qa, call, advance, nav, host, console: host.consoleLog };
+}
+
+test("every tool is a valid Buzz agent tool with the b4qa_ prefix", () => {
+  const { qa } = setup();
+  assert.deepEqual(qa.tools.map((tool) => tool.name), ["b4qa_policy", "b4qa_session_start", "b4qa_session_end", "b4qa_audit_plugin", "b4qa_open", "b4qa_snapshot", "b4qa_console", "b4qa_act", "b4qa_screenshot", "b4qa_chat_send", "b4qa_chat_read"]);
+  for (const tool of qa.tools) assert.deepEqual(qaToolProblems(tool), [], tool.name);
+});
+
+test("standard mode tests one plugin, any plugin, with nothing needed from that plugin", async () => {
+  const { call } = setup();
+  const started = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal(started.ok, true);
+  assert.equal(started.scope.elevated, false);
+  assert.equal((await call("b4qa_open", { sessionId: started.sessionId, kind: "plugin_page", pluginId: "other.plugin", pageId: "x" })).denied, "surface_outside_session");
+  assert.equal((await call("b4qa_open", { sessionId: started.sessionId, kind: "plugin_page", pluginId: "example.plugin", pageId: "home" })).ok, true);
+  const shot = await call("b4qa_snapshot", { sessionId: started.sessionId });
+  assert.equal(shot.ok, true);
+  assert.equal(shot.route.pluginId, "example.plugin");
+});
+
+test("several plugins or * need a person to turn on Staff Elevated Mode, which ends itself after 30 minutes", async () => {
+  const { policy, call, advance } = setup();
+  assert.equal((await call("b4qa_session_start", { targetPluginIds: ["example.plugin", "buzz.agents"] })).denied, "elevation_required");
+  assert.equal(policy.describe(driver).profile, "standard");
+  policy.elevate();
+  assert.equal(policy.describe(driver).profile, "elevated");
+  const started = await call("b4qa_session_start", { targetPluginIds: "*" });
+  assert.equal(started.ok, true);
+  assert.equal(started.scope.elevated, true);
+  assert.equal((await call("b4qa_open", { sessionId: started.sessionId, kind: "plugin_page", pluginId: "buzz.agents", pageId: "agents" })).ok, true);
+  advance(QA_ELEVATION_MS);
+  assert.equal(policy.elevation(), null);
+  assert.equal(policy.session(), null, "the elevated run ended with the elevation");
+  assert.equal(policy.audit().some((entry) => entry.reason === "elevation_expired"), true);
+});
+
+test("no agent tool can turn on elevation, and QA can never target, open or reload itself", async () => {
+  const { policy, qa, call } = setup();
+  assert.equal(qa.tools.some((tool) => /elevat|setting/.test(tool.name)), false);
+  assert.equal((await call("b4qa_session_start", { targetPluginId: QA_SELF_ID })).denied, "self_target");
+  policy.elevate();
+  assert.equal((await call("b4qa_session_start", { targetPluginIds: ["example.plugin", QA_SELF_ID] })).denied, "self_target");
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*" });
+  assert.equal((await call("b4qa_open", { sessionId, kind: "settings_card", pluginId: QA_SELF_ID, cardId: "plugin-qa" })).denied, "hard_denied");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: QA_SELF_ID, pageId: "dashboard" })).denied, "hard_denied");
+  assert.equal(policy.inScope(sessionId, QA_SELF_ID), false, "* never includes QA itself");
+  assert.equal((await call("b4qa_audit_plugin", { pluginId: QA_SELF_ID, reload: true })).denied, "self_reload");
+  assert.equal((await call("b4qa_audit_plugin", { pluginId: QA_SELF_ID })).ok, true, "reading QA's own status is fine");
+});
+
+test("the hard-denied floor holds in Elevated Mode", async () => {
+  const { policy, call } = setup();
+  policy.elevate();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*", mode: "full", channelId: QA_CHANNEL });
+  for (const [pluginId, cardId] of [["buzz.settings", "identity"], ["buzz.settings", "keychain"], ["buzz.settings", "private-key"]]) {
+    const result = await call("b4qa_open", { sessionId, kind: "settings_card", pluginId, cardId });
+    assert.equal(result.denied, "hard_denied", cardId);
+  }
+  assert.equal((await call("b4qa_open", { sessionId, kind: "channel", channelId: DM_CHANNEL })).denied, "dm_blocked", "a listed DM is still a DM");
+});
+
+test("elevation that ends while Buzz is still navigating returns nothing and kills earlier refs", async () => {
+  const { policy, qa, call, advance, nav } = setup();
+  policy.elevate();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*" });
+  await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin", pageId: "home" });
+  const first = await call("b4qa_snapshot", { sessionId });
+  assert.equal(first.ok, true);
+  assert.ok(qa.element(driver, sessionId, "e1"), "a fresh ref resolves");
+  let release;
+  nav.pending = new Promise((resolve) => { release = resolve; });
+  const opening = qa.tools.find((tool) => tool.name === "b4qa_open").call(driver, {}, { sessionId, kind: "plugin_page", pluginId: "buzz.agents", pageId: "agents" });
+  await Promise.resolve();
+  advance(QA_ELEVATION_MS);
+  release();
+  const result = JSON.parse(await opening);
+  assert.equal(result.ok, false);
+  assert.equal(result.denied, "session_ended");
+  assert.equal(qa.element(driver, sessionId, "e1"), null, "old refs are gone");
+  assert.equal((await call("b4qa_snapshot", { sessionId })).denied, "no_session");
+  assert.equal((await call("b4qa_console", { sessionId })).denied, "no_session");
+});
+
+test("audit_plugin reports any installed plugin's parts and tool problems", async () => {
+  const { call } = setup();
+  const report = await call("b4qa_audit_plugin", { pluginId: "example.plugin" });
+  assert.equal(report.installed, true);
+  assert.equal(report.enabled, true);
+  assert.equal(report.revision, "r7");
+  assert.equal(report.active, true);
+  assert.deepEqual(report.registered.pages, [{ id: "home", title: "Example", placement: null }]);
+  assert.equal(report.registered.panels.length, 1);
+  assert.deepEqual(report.registered.agentTools.map((tool) => tool.name), ["example_lookup", "Bad-Name"]);
+  assert.equal(report.checks.toolProblems.length, 1);
+  assert.ok(report.checks.toolProblems[0].problems.length >= 3);
+  const reload = await call("b4qa_audit_plugin", { pluginId: "example.plugin", reload: true });
+  assert.equal(reload.reload.status, "not_available_to_plugins");
+  const missing = await call("b4qa_audit_plugin", { pluginId: "clickup.example" });
+  assert.equal(missing.installed, false);
+  assert.equal(missing.checks.registersSomething, false);
+});
+
+test("snapshots redact secrets, skip hidden things, report theme and usability problems", () => {
+  const { doc, root } = screen();
+  const shot = qaSnapshotDom(root, { doc });
+  const byName = Object.fromEntries(shot.nodes.map((node) => [node.name, node]));
+  assert.equal(byName.Password.value, "[REDACTED]");
+  assert.equal(byName["API token"].value, "[REDACTED]");
+  assert.equal(byName.Search.value, "find [REDACTED] now");
+  assert.equal(byName["Secret menu"], undefined, "aria-hidden content is skipped");
+  assert.ok(byName["Example settings"], "headings are included");
+  assert.deepEqual(shot.nodes.map((node) => node.ref), shot.nodes.map((_, index) => `e${index + 1}`));
+  assert.equal(shot.diagnostics.unnamed.length, 1);
+  assert.equal(shot.diagnostics.zeroArea.length, 1);
+  assert.deepEqual(shot.diagnostics.alerts, ["This page couldn't open"]);
+  assert.equal(shot.diagnostics.overflow[0].by, 40);
+});
+
+test("snapshot tool returns the theme and logs alerts; another driver can't read the run", async () => {
+  const { policy, call } = setup({ settings: { ...open, allowedDriverAgentPubkeys: [DRIVER, OTHER] } });
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const shot = await call("b4qa_snapshot", { sessionId });
+  assert.equal(shot.theme, "dark");
+  assert.equal((await call("b4qa_snapshot", { sessionId }, { pubkey: OTHER, owner: VIEWER })).denied, "session_owner_mismatch");
+  assert.equal((await call("b4qa_console", { sessionId }, { pubkey: OTHER, owner: VIEWER })).denied, "session_owner_mismatch");
+  const log = await call("b4qa_console", { sessionId, level: "error" });
+  assert.equal(log.entries.some((entry) => entry.source === "alert"), true);
+  assert.ok(policy.audit().length > 0);
+});
+
+test("snapshot refuses a screen outside the run", async () => {
+  const { call } = setup({ route: { kind: "page", pluginId: "other.plugin", pageId: "x" } });
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await call("b4qa_snapshot", { sessionId })).denied, "surface_outside_session");
+});
+
+test("channel kind and the viewer come from Buzz, not from the tool's arguments", async () => {
+  const { policy, call } = setup();
+  assert.equal((await call("b4qa_session_start", { targetPluginId: "example.plugin", mode: "chat", channelId: DM_CHANNEL, channelKind: "channel" })).denied, "dm_blocked");
+  assert.equal((await call("b4qa_session_start", { targetPluginId: "example.plugin", mode: "chat", channelId: "unknown-room" })).denied, "channel_kind_unknown");
+  assert.equal((await call("b4qa_policy", {}, { pubkey: DRIVER, owner: OTHER })).caller, "owner_mismatch", "the viewer is read from Buzz's relay");
+  const started = await call("b4qa_session_start", { targetPluginId: "example.plugin", mode: "chat", channelId: QA_CHANNEL });
+  assert.equal(started.ok, true);
+  assert.equal(policy.audit().at(-1).viewer, VIEWER);
+});
+
+test("console capture scrubs secrets, filters by level and sequence, and restores console", () => {
+  const listeners = {};
+  const win = { addEventListener: (name, fn) => { listeners[name] = fn; }, removeEventListener: (name) => { delete listeners[name]; } };
+  const calls = [];
+  const con = { error: (...args) => calls.push(["error", ...args]), warn: (...args) => calls.push(["warn", ...args]) };
+  const original = con.error;
+  const log = createQaConsole({ win, con, now: () => 1 });
+  log.start();
+  con.warn("slow render");
+  con.error(new Error("boom with sk-ABCDEFGHIJKLMNOPQRSTUV"));
+  listeners.error({ message: "window broke", error: new Error("window broke") });
+  listeners.unhandledrejection({ reason: new Error("promise broke") });
+  assert.equal(calls.length, 2, "the real console still logs");
+  const all = () => true;
+  assert.equal(log.read().length, 0, "nothing is readable without an ownership rule");
+  assert.deepEqual(log.read({ owned: all }).map((entry) => entry.source), ["console", "console", "window.error", "unhandledrejection"]);
+  assert.ok(log.read({ owned: all }).every((entry) => entry.pluginId === null), "window and console entries carry no owner");
+  assert.equal(log.read({ level: "error", owned: all }).length, 3);
+  assert.match(log.read({ owned: all })[1].message, /\[REDACTED\]/);
+  assert.equal(log.read({ sinceSeq: 3, owned: all }).length, 1);
+  log.stop();
+  assert.equal(log.read({ owned: all }).length, 0, "stop clears the buffer");
+  assert.equal(con.error, original);
+  assert.equal(Object.keys(listeners).length, 0);
+  assert.equal(qaScrub("ghp_ABCDEFGHIJKLMNOPQRSTUVWX"), "[REDACTED]");
+});
+
+test("Accept-assistant runs keep who accepted apart from who executed, and would-deny apart from refused", async () => {
+  const { policy, call } = setup();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin", claimedAcceptedBy: TARGET_AGENT });
+  assert.equal(policy.session().claimedAcceptedBy, TARGET_AGENT);
+  assert.equal(policy.session().verifiedAcceptedBy, null, "a caller's say-so is never recorded as verified");
+  assert.equal(policy.recordObservation(driver, { sessionId, observed: "would_deny", check: "agent_bindings report-only", executionIdentity: { pubkey: OTHER } }).ok, true);
+  assert.equal(policy.recordObservation(driver, { sessionId, observed: "refused", check: "tool_cap", executionIdentity: { pubkey: OTHER } }).ok, true);
+  assert.equal(policy.recordObservation(driver, { sessionId, observed: "maybe" }).denied, "bad_observation");
+  const [wouldDeny, refused] = policy.audit().filter((entry) => entry.tool === "observe" && entry.reason !== "bad_observation");
+  assert.equal(wouldDeny.outcome, "would_deny");
+  assert.equal(refused.outcome, "refused");
+  assert.equal(wouldDeny.claimedAcceptedBy, TARGET_AGENT);
+  assert.equal(wouldDeny.executionPubkey, OTHER);
+  const ended = await call("b4qa_session_end", { sessionId });
+  assert.equal(ended.summary.claimedAcceptedBy, TARGET_AGENT);
+});
+
+test("snapshots read only the target's host-marked container, never nested or sibling plugins", async () => {
+  const { call } = setup();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const shot = await call("b4qa_snapshot", { sessionId });
+  assert.equal(shot.ok, true);
+  assert.equal(shot.scope, "host_container");
+  const names = shot.nodes.map((node) => node.name);
+  assert.ok(names.includes("Save"));
+  const text = JSON.stringify(shot);
+  for (const fixture of ["OTHER FIXTURE", "CONTRIBUTION FIXTURE", "SIBLING FIXTURE", "PANEL FIXTURE", "SIDE PANEL FIXTURE", "View Example details"]) assert.equal(text.includes(fixture), false, fixture);
+  assert.ok(names.includes("Row label"), "a parent keeps its own text without its skipped children's");
+});
+
+test("without a host boundary a snapshot is scope_unavailable, except for a * run", async () => {
+  const { policy, call } = setup({ unmarked: true });
+  const standard = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await call("b4qa_snapshot", { sessionId: standard.sessionId })).denied, "scope_unavailable");
+  await call("b4qa_session_end", { sessionId: standard.sessionId });
+  policy.elevate();
+  const listed = await call("b4qa_session_start", { targetPluginIds: ["example.plugin", "buzz.agents"] });
+  assert.equal((await call("b4qa_snapshot", { sessionId: listed.sessionId })).denied, "scope_unavailable", "an elevated list still needs a boundary");
+  await call("b4qa_session_end", { sessionId: listed.sessionId });
+  const everything = await call("b4qa_session_start", { targetPluginIds: "*" });
+  const shot = await call("b4qa_snapshot", { sessionId: everything.sessionId });
+  assert.equal(shot.scope, "all_surfaces");
+  assert.equal(JSON.stringify(shot).includes("SIDE PANEL FIXTURE"), false, "side panels stay out even under *");
+});
+
+test("a background plugin's error reaches neither console nor audit, in standard or elevated lists", async () => {
+  const listeners = {};
+  const fakeWin = { addEventListener: (n, fn) => { listeners[n] = fn; }, removeEventListener: (n) => { delete listeners[n]; } };
+  for (const elevatedList of [false, true]) {
+    const { policy, call, host } = setup();
+    host.win = fakeWin;
+    const qa = createQaTools(policy, host);
+    const run = async (name, args) => JSON.parse(await qa.tools.find((t) => t.name === name).call({ ...driver, plugins: { list: async () => ({ plugins: [] }) } }, {}, args));
+    if (elevatedList) policy.elevate();
+    const { sessionId } = await run("b4qa_session_start", elevatedList ? { targetPluginIds: ["example.plugin", "buzz.agents"] } : { targetPluginId: "example.plugin" });
+    listeners.error({ message: "BACKGROUND FIXTURE ERROR", error: new Error("BACKGROUND FIXTURE ERROR") });
+    await run("b4qa_snapshot", { sessionId });
+    const log = await run("b4qa_console", { sessionId });
+    assert.equal(JSON.stringify(log).includes("BACKGROUND"), false);
+    assert.ok(log.unattributedCount >= 1, "the background error is only counted");
+    assert.equal(log.entries.some((entry) => entry.source === "alert" && entry.pluginId === "example.plugin"), true, "the target's own alert is kept");
+    const audit = await run("b4qa_audit_plugin", { sessionId, pluginId: "example.plugin" });
+    assert.equal(JSON.stringify(audit).includes("BACKGROUND"), false);
+    qa.dispose();
+  }
+});
+
+test("case or spaces can't sneak QA itself past * or the deny list, and Manage plugins is off limits", async () => {
+  const { policy, call } = setup();
+  for (const id of ["AI.BLACK4.PLUGIN-QA", " ai.black4.plugin-qa ", "Ai.Black4.Plugin-QA"]) {
+    assert.equal(qaId(id), QA_SELF_ID);
+    assert.equal((await call("b4qa_session_start", { targetPluginId: id })).denied, "self_target", id);
+    assert.equal((await call("b4qa_audit_plugin", { pluginId: id, reload: true })).denied, "self_reload", id);
+  }
+  policy.elevate();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*" });
+  for (const id of ["AI.BLACK4.PLUGIN-QA", "ai.black4.plugin-qa "]) {
+    assert.equal(policy.inScope(sessionId, id), false, id);
+    assert.equal((await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: id, pageId: "x" })).denied, "hard_denied", id);
+  }
+  for (const label of ["Manage plugins", "Plugins", "Plugin QA"]) assert.equal(qaIsHardDenied({ label }), true, label);
+  assert.equal((await call("b4qa_open", { sessionId, kind: "settings_card", pluginId: "buzz.settings", cardId: "plugins" })).denied, "hard_denied");
+});
+
+test("open checks the caller first, validates arguments, and keeps panels beside the run's own channel", async () => {
+  const { policy, call } = setup({ settings: { ...open, allowedChannelIds: [QA_CHANNEL, DM_CHANNEL, "qa-sandbox-2"] } });
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin", mode: "full", channelId: QA_CHANNEL });
+  assert.equal((await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin" }, { pubkey: OTHER, owner: VIEWER })).denied, "driver_not_allowed", "an outsider learns nothing about the session");
+  assert.equal((await call("b4qa_open", { sessionId: "guess", kind: "plugin_page", pluginId: "example.plugin" }, { pubkey: OTHER, owner: VIEWER })).denied, "driver_not_allowed");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "settings_card", pluginId: "example.plugin" })).denied, "cardId_required");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "panel", pluginId: "example.plugin" })).denied, "panel_required");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "channel" })).denied, "channelId_required");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "plugin_page" })).denied, "pluginId_required");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "panel", pluginId: "example.plugin", panel: "side", channelId: DM_CHANNEL })).denied, "dm_blocked");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "panel", pluginId: "example.plugin", panel: "side", channelId: "qa-sandbox-2" })).denied, "channel_outside_session");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "panel", pluginId: "example.plugin", panel: "side", channelId: QA_CHANNEL })).ok, true);
+  policy.stop();
+  const ui = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await call("b4qa_open", { sessionId: ui.sessionId, kind: "panel", pluginId: "example.plugin", panel: "side", channelId: QA_CHANNEL })).denied, "mode_forbids_chat");
+});
+
+test("a plugin opens by id alone, and audit lists its Settings cards", async () => {
+  const { call, nav } = setup();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "Example.Plugin" });
+  assert.equal((await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin" })).ok, true);
+  assert.deepEqual(nav.opened.at(-1), { version: 1, kind: "plugin", pluginId: "example.plugin" });
+  await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin", pageId: "home" });
+  assert.deepEqual(nav.opened.at(-1), { version: 1, kind: "page", pluginId: "example.plugin", pageId: "home" });
+  const audit = await call("b4qa_audit_plugin", { pluginId: "example.plugin" });
+  assert.deepEqual(audit.registered.settingsCards, [{ id: "connection", title: "Example", section: "example.plugin/connection" }]);
+});
+
+test("refs check the viewer as well as the driver", async () => {
+  const { qa, call } = setup();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  await call("b4qa_snapshot", { sessionId });
+  assert.ok(qa.element(driver, sessionId, "e1"));
+  assert.equal(qa.element({ pubkey: DRIVER, owner: OTHER }, sessionId, "e1"), null);
+});
+
+test("an error naming the target in its text or stack is still unattributed, even under *", async () => {
+  const listeners = {};
+  const { policy, host } = setup();
+  host.win = { addEventListener: (n, fn) => { listeners[n] = fn; }, removeEventListener: (n) => { delete listeners[n]; } };
+  const qa = createQaTools(policy, host);
+  const run = async (name, args) => JSON.parse(await qa.tools.find((t) => t.name === name).call({ ...driver, plugins: { list: async () => ({ plugins: [] }) } }, {}, args));
+  policy.elevate();
+  const { sessionId } = await run("b4qa_session_start", { targetPluginIds: "*" });
+  const error = new Error("example.plugin sync failed for Example Customer");
+  error.stack = "Error: example.plugin sync failed\n    at example.plugin (blob:buzz/abc)";
+  listeners.error({ message: error.message, error });
+  const log = await run("b4qa_console", { sessionId });
+  assert.equal(JSON.stringify(log).includes("Example Customer"), false);
+  assert.equal(log.unattributedCount, 1);
+  qa.dispose();
+});
+
+test("inside a verified boundary, retained pages and dialogs are left out; a covering dialog or unsettled route refuses", async () => {
+  const { policy, call } = setup({ unmarked: true });
+  policy.elevate();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*" });
+  const shot = await call("b4qa_snapshot", { sessionId });
+  assert.equal(JSON.stringify(shot).includes("RETAINED FIXTURE"), false, "a display:none retained page stays out");
+  const covered = setup({ dialog: true });
+  const run = await covered.call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await covered.call("b4qa_snapshot", { sessionId: run.sessionId })).denied, "covered");
+  const opening = setup({ navStatus: "waiting" });
+  const second = await opening.call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await opening.call("b4qa_snapshot", { sessionId: second.sessionId })).denied, "not_settled");
+});
+
+test("Settings never falls back to the workspace behind it", async () => {
+  const { policy, call } = setup({ unmarked: true, route: { kind: "settings", section: "buzz.settings/appearance" } });
+  policy.elevate();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginIds: "*" });
+  assert.equal((await call("b4qa_snapshot", { sessionId })).denied, "scope_unavailable");
+  const marked = setup({ route: { kind: "settings", section: "example.plugin/connection" } });
+  const run = await marked.call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await marked.call("b4qa_snapshot", { sessionId: run.sessionId })).denied, "scope_unavailable", "a marked card counts only inside the open Settings dialog");
+});
+
+test("a run's summary reports audit, navigation, snapshot and console coverage separately", async () => {
+  const { call } = setup({ unmarked: true });
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  await call("b4qa_audit_plugin", { sessionId, pluginId: "example.plugin" });
+  await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin" });
+  await call("b4qa_snapshot", { sessionId });
+  const ended = await call("b4qa_session_end", { sessionId });
+  assert.deepEqual(ended.summary.coverage, { audit: "ran", navigation: "ran", snapshot: "scope_unavailable", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" });
+});

@@ -4,6 +4,7 @@
 // and people, no network.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { fakeAuthKit, fakeMcp, fakeDoor, https, freshPlugin, settle, until, AUTHKIT } from "./fakes.mjs";
 
 import { apply as applyStaff } from "../plugins/staff/plugin.js";
@@ -1092,4 +1093,32 @@ test("Black 4 Staff moved: staff on the old Git copy get one card, and Update in
   t.after(() => bridge.dispose());
   await until(() => bridge.active(), { what: "staff bridge active" });
   assert.deepEqual({ ...(await bridge.staffPluginRelease()) }, { id: "ai.black4.staff", url: releaseUrl, sha256: sha });
+});
+
+// contracts/panel-tools.json is a byte-identical copy of the Black 4 side panel's tool contract
+// (canonical in joeyblack4/black4-buzz-staff). Every tool the panel calls must pass the Staff bridge.
+test("black4Staff.call lets through every tool in the side panel's contract", async (t) => {
+  const contract = JSON.parse(readFileSync(new URL("../contracts/panel-tools.json", import.meta.url), "utf8"));
+  const black4 = server({ kind: "staff", listed: ["whoami", "find_tools", "call_tool"] });
+  const ui = await harness(t, black4, { staff: false });
+  const staffBridge = ui.services.get("black4Staff").attach({ hosts: [], request: async () => { throw new Error("unused"); } });
+  t.after(() => staffBridge.dispose());
+  await until(() => staffBridge.active(), { what: "staff bridge active" });
+  const names = Object.keys(contract.tools);
+  assert.ok(names.length >= 20, "the contract lists the panel's tools");
+  for (const name of names) {
+    let pending;
+    assert.doesNotThrow(() => { pending = staffBridge.call(name, {}); }, `the Staff bridge lets ${name} through`);
+    await Promise.resolve(pending).catch(() => {});
+  }
+  assert.throws(() => staffBridge.call("query_warehouse", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("call_provider", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("call_tool", { name: "query_warehouse" }), /unavailable/i);
+  assert.throws(() => staffBridge.call("apply_approved_change", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("delete_something", {}), /unavailable/i);
+  assert.throws(() => staffBridge.call("bad-tool-name!", {}), /unavailable/i);
+  // Future Staff panel tools work without requiring a Core release.
+  let futureCall;
+  assert.doesNotThrow(() => { futureCall = staffBridge.call("save_future_staff_panel_item", { id: "1" }); });
+  await Promise.resolve(futureCall).catch(() => {});
 });

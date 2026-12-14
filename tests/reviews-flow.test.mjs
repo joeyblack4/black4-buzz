@@ -71,7 +71,11 @@ async function app(t, options = {}) {
       ...(options.legacyConversation ? {} : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
     },
     browser: options.browser ?? { available: false },
-    ...(options.navigation ? { reflect: { get: (name) => (name === "navigation" ? options.navigation : undefined) } } : {}),
+    ...(options.navigation || options.sidebarSections ? {
+      reflect: {
+        get: (name) => (name === "navigation" ? options.navigation : name === "sidebarSections" ? options.sidebarSections : undefined),
+      },
+    } : {}),
     ...(options.relay ? { relay: options.relay } : {}),
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
     host: { request: net.request },
@@ -227,7 +231,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   const queueReads = () => a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args);
   options.find((option) => option.props["data-value"] === SPRING.path).props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path, embed: false }, "the server filters: the queue is capped");
+  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path, embed: false, kind: "review" }, "the server filters: the queue is capped");
   view = a.page();
   assert.match(a.label(view), /1 of 1/, "the count is the filtered count");
   assert.match(a.label(view), /Change the hero\?/);
@@ -239,7 +243,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(JSON.stringify(badge), /2 decisions waiting/, "the dock badge still counts the whole queue");
   options.find((option) => option.props["data-value"] === "none").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: "none", embed: false });
+  assert.deepEqual(queueReads().at(-1), { goal: "none", embed: false, kind: "review" });
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
@@ -582,7 +586,7 @@ test("the Customer menu: every business the server counts, with its count; choos
     "the server's counts, including a business the capped list doesn't hold");
   options.find((option) => option.props["data-value"] === "business-crumb").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb", embed: false }, "the server filters by business");
+  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb", embed: false, kind: "review" }, "the server filters by business");
   assert.match(a.label(a.page()), /Change the hero\?/, "its first decision opens");
 });
 
@@ -733,4 +737,18 @@ test("Black 4 system object reviews show the Black 4 logo and target label in bo
   assert.match(a.label(queueView), /Updates Black 4 · Jobs/, "queue shows the Black 4 system object label");
   const queueLogos = a.all(queueView, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
   assert.ok(queueLogos.length >= 1, "queue renders the Black 4 logo");
+});
+
+test("Reviews does not register a redundant Decisions sidebar section", async (t) => {
+  const sidebarSections = [];
+  const a = await app(t, {
+    sidebarSections: {
+      register: (section) => { sidebarSections.push(section); return () => {}; },
+      registerCard: (section) => { sidebarSections.push(section); return () => {}; },
+    },
+  });
+  assert.equal(sidebarSections.find((s) => s.id === "decisions"), undefined, "Decisions sidebar section is not registered");
+  assert.ok(a.registered.page, "Reviews page remains registered");
+  assert.ok(a.registered.panel, "Reviews panel remains registered");
+  assert.ok(a.registered.accessory, "inline review cards remain registered");
 });

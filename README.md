@@ -12,6 +12,7 @@ a plugin in this repository, one folder each under `plugins/`:
 | --- | --- | --- |
 | **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
 | **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Subscriptions, Waiting on you, Roadmap, and Black 4 machines. |
+| **Black 4 Plugin QA** (`ai.black4.plugin-qa`) | `plugins/plugin-qa` | Black 4 staff only. Lets allowlisted agents test plugins and chats inside hard limits. Off by default; installed from this folder, not offered to customers. |
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
 There are no other Black 4 plugins. The old per-provider subscription plugins
@@ -258,6 +259,43 @@ sign-in.
 
 Windows: nothing in the plugin is Mac-specific any more, but nobody has tried
 it on Windows yet.
+
+## Plugin QA (staff)
+
+**Black 4 Plugin QA** lets an allowlisted agent test any installed Buzz plugin, and chats with test agents, inside hard limits. It is staff only and is never offered to customers.
+
+1. Add `plugins/plugin-qa` through **Settings → Plugins → Manage plugins → Add → Browse**, signed in as staff.
+2. In **Settings → Black 4 Plugin QA**:
+   - Turn on **Enable Plugin QA**.
+   - Add the **driver** agent's hex pubkey under **Allowed driver agents**. This is the agent that runs tests.
+   - Add a test channel's id under **Allowed QA channels**. Add the driver to that channel too.
+   - Add each **test agent's** hex pubkey under **Allowed test agents**, and add those agents to the channel. These are the agents a test may mention, and each mention costs that agent a turn.
+3. Ask the driver to test a plugin by its id. It uses the `b4qa_*` tools:
+   - `b4qa_policy`: what QA allows right now.
+   - `b4qa_session_start` and `b4qa_session_end`: start and end a run.
+   - `b4qa_audit_plugin`: check what a plugin registers.
+   - `b4qa_open`: open one of the plugin's screens.
+   - `b4qa_snapshot`: read what is on screen.
+   - `b4qa_screenshot`: take a picture of the screen.
+   - `b4qa_console`: read errors from the run.
+   - `b4qa_act`: click and type on screen.
+   - `b4qa_chat_send` and `b4qa_chat_read`: send a test message and read the test agents' replies.
+
+**What is always true:**
+- QA is off until a person turns it on.
+- The allowlists only narrow what Buzz and Black 4 already allow. They never grant anything.
+- DMs and protected Settings screens are never touched.
+- Every run has limits on actions, chat sends per run, per minute and per day, and time.
+- **Stop & Restore** on the Plugin QA page or the sidebar card ends a run at once and puts Buzz back where it was.
+- The audit log on the Plugin QA page records every call.
+
+**Staff Elevated Mode** is a 30-minute switch only a person can turn on. While it is on, one run may cover several plugins and Buzz screens, and may read screens Buzz has not labelled.
+
+**Clicking and typing on unclassified screens** is a separate switch, also off by default, that only works while Elevated is on. Actions it allows run with the signed-in person's own access. They are logged as `staff_viewer_session_unclassified`, apart from writes verified under an agent's own connection (`agent_connection_verified`).
+
+QA never posts through the Buzz composer, because that would post as the signed-in person. Test messages go out as the driver.
+
+`node scripts/plugin-qa-pixel-check.mjs` draws a fixture with the screenshot code in Chrome and checks its pixels: media is replaced, and permitted content stays visible.
 
 ## Admin
 

@@ -728,7 +728,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false }));
+        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false, kind: "review" }));
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
@@ -745,7 +745,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", { embed: false }));
+      const data = reviewQueueOf(await read("review_queue", { embed: false, kind: "review" }));
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;

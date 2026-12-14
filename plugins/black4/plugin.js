@@ -47,7 +47,8 @@ const RETRY_DELAYS_MS = [5000, 15000, 60000, 300000];
 const QUEUE_POLL_MS = 60 * 1000; // the Reviews badge refreshes this often while connected
 const QUEUE_TIMEOUT_MS = 30 * 1000;
 // The badge reads the queue every minute and Reviews opens each review itself: no reviews opened whole.
-const QUEUE_ARGS = Object.freeze({ embed: false });
+// Reviews counts changes to decide; reports have their own place (kind "review", Joey 2026-12-13).
+const QUEUE_ARGS = Object.freeze({ embed: false, kind: "review" });
 const LINK_TIMEOUT_MS = 30 * 1000;
 const LINK_UNAVAILABLE = "This Black 4 server can't link agents yet.";
 const PASS_TOOL = "sign_hardware_request";
@@ -687,10 +688,12 @@ export function reviewUrl(target) {
 // "Later" hides it until Buzz restarts. This watch serves it again: a notice
 // with Update now, back an hour after it is closed (every 15 minutes once the
 // update is overdue), and on every launch. Buzz still installs only what the
-// person approves, so the strongest step left is refusal: a day after the
-// update first showed on this device, Black 4's agent tools answer "update
-// first" until it is installed. The clock is kept on the device, by installed
-// revision, so a restart neither resets it nor forgives it.
+// person approves. A day after the update first showed on this device, the
+// reminder comes back every 15 minutes. Agent tools never pause on an old
+// version (Joey, 2026-12-13): an agent machine nobody is sitting at would stop
+// working, and Platform Control's tools only grow, so an older Core still works.
+// The clock is kept on the device, by installed revision, so a restart neither
+// resets it nor forgives it.
 
 export const UPDATE_SEEN_KEY = "ai.black4.update-seen";
 /** How often the watch asks Buzz to look for a new release itself. */
@@ -698,12 +701,8 @@ export const UPDATE_CHECK_MS = 30 * 60 * 1000;
 /** A closed reminder comes back after this; sooner once the update is overdue. */
 export const UPDATE_REMIND_MS = 60 * 60 * 1000;
 export const UPDATE_OVERDUE_REMIND_MS = 15 * 60 * 1000;
-/** From the first sight of an update on this device to agent tools refusing. */
+/** From the first sight of an update on this device to the more frequent reminders. */
 export const UPDATE_GRACE_MS = 24 * 60 * 60 * 1000;
-export const UPDATE_REQUIRED_TEXT =
-  "The Black 4 plugin in this Buzz is out of date, so Black 4's tools are paused here until it is updated. " +
-  "Ask the person to update it in Buzz: choose Update now on the \"Update Black 4 Core now\" notice or in Settings → Black 4, " +
-  "or Update next to Black 4 in Settings → Plugins. Buzz installs it in a few seconds; then try again.";
 
 /**
  * The update watch for one activation. `updates` is Buzz's
@@ -711,13 +710,13 @@ export const UPDATE_REQUIRED_TEXT =
  * either may be missing on an older Buzz, and then the watch does nothing.
  * `storage` is the device's localStorage.
  */
-export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", deferInitialNotice = false, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
   const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
   let pending = null; // { token, installed, candidate, since }
   let showing = null; // AbortController of the notice on screen
   let closedAt = null;
   let remindTimer = null;
-  let graceTimer = null; // fires when the day is up, so the screen flips as the tools pause
+  let graceTimer = null; // fires when the day is up, so the reminder turns urgent
   let checkTimer = null;
   let stopped = false;
 
@@ -753,10 +752,8 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     schedule();
   };
 
-  /** The moment the tools pause is the moment the screen says so: when the
-   * day runs out while Buzz is open, Settings flips to "Update required" and
-   * the notice on screen is replaced by the one that says the tools are
-   * paused, without a restart. Timed in hops of at most an hour, so a laptop
+  /** When the day runs out while Buzz is open, the notice on screen is
+   * replaced by the urgent one, without a restart. Timed in hops of at most an hour, so a laptop
    * asleep past the deadline catches up on its first hop. */
   const disarmGrace = () => { if (graceTimer) { timers.clearTimeout(graceTimer); graceTimer = null; } };
   const armGrace = () => {
@@ -794,9 +791,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     try {
       shown = notices.show({
         title: `Update ${label}${late ? " now" : ""}`,
-        description: pauseTools && late
-          ? `This Buzz is on an old version of ${label}, so Black 4's tools are paused here until you update. It takes a few seconds.`
-          : `A new version of ${label} is ready. Update now so you and your team work on the same version.${pauseTools ? " Black 4's tools pause on old versions after a day." : ""}`,
+        description: `A new version of ${label} is ready. Update now so you and your team work on the same version. It takes a few seconds.`,
         actions: [{ id: "update", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
       }, { signal: controller.signal });
     } catch { showing = null; return; }
@@ -814,7 +809,9 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     if (stopped || !pending) return;
     if (remindTimer) { timers.clearTimeout(remindTimer); remindTimer = null; }
     if (showing) return;
-    const wait = closedAt === null ? 0 : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
+    const wait = closedAt === null
+      ? (deferInitialNotice && !overdue() ? Math.max(0, pending.since + UPDATE_REMIND_MS - now()) : 0)
+      : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
     if (wait <= 0) return show();
     remindTimer = timers.setTimeout(() => { remindTimer = null; show(); }, Math.min(wait, UPDATE_REMIND_MS));
   };
@@ -845,8 +842,6 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     },
     /** null when current (or unknown); else the update and whether it is overdue. */
     status: () => (pending ? { since: pending.since, overdue: overdue() } : null),
-    /** The refusal agent tools answer with once the update is overdue. */
-    refusal: () => (pauseTools && overdue() ? UPDATE_REQUIRED_TEXT : null),
     install,
   };
 }
@@ -1081,12 +1076,15 @@ export function apply(ctx) {
   const stockUpdates = stockUpdateChecks({ installer: stockInstaller, request: hostRequest });
   const isStockInstall = STOCK_BUZZ_DOWNLOAD && stockInstaller?.getInstallationSource?.("ai.black4") === "url";
   const stockSubscriptions = isStockInstall && stockUpdates ? createUpdateWatch({
-    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions", pauseTools: false,
+    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions",
     updates: stockUpdates, notices: reflected("notices"),
   }) : null;
+  const updatePluginId = ctx.pluginOwner?.id ?? "ai.black4";
+  const isGitInstall = (() => { try { return reflected("pluginInstaller")?.getInstallationSource?.(updatePluginId) === "git"; } catch { return false; } })();
   const updateWatch = createUpdateWatch({
-    pluginId: ctx.pluginOwner?.id ?? "ai.black4",
+    pluginId: updatePluginId,
     updates: (isStockInstall && stockUpdates) || (() => { try { return reflected("pluginInstaller")?.updates; } catch { return undefined; } })(),
+    deferInitialNotice: !(isStockInstall && stockUpdates) && isGitInstall,
     notices: reflected("notices"),
     storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
     onChange: () => update({ updateNeeded: updateWatch.status() }),
@@ -1187,9 +1185,6 @@ export function apply(ctx) {
   let deferredTools = new Map();
 
   const toolCall = (name) => async (client, context, args) => {
-    // Everyone on the released plugin: an overdue update pauses the tools here.
-    const outdated = updateWatch.refusal();
-    if (outdated) throw new Error(outdated);
     // Only this plugin's own hardware provider mints door passes. An agent's
     // call carries the person's sign-in, so Black 4 cannot tell it apart.
     if (mintsPass(name, args)) throw new Error(PASS_REFUSED);
@@ -1234,9 +1229,29 @@ export function apply(ctx) {
     // this agent here (the server stores it; the feed below hands it back).
     const place = review && typeof review === "object" ? reviewBuzzPlaceMeta(runningAgents(), client, context) : null;
     client.signal?.throwIfAborted?.();
-    const result = await request("tools/call", { name, arguments: input, ...(place ? { _meta: { [REVIEW_PLACE_META]: place } } : {}) }, { signal: client.signal });
+    const called = name === "call_tool" ? String(input?.name ?? "").trim().toLowerCase() : name;
+    // Passively stamp the Buzz channel/thread on non-read-only Black 4 calls so Platform Control
+    // links work across threads without requiring Core edits when new tools ship.
+    const isPassivePlaceCandidate = Boolean(called) && !/^(whoami|find_tools|list_|get_|read_)/.test(called);
+    const jobPlace = (context?.channel || context?.root) && isPassivePlaceCandidate
+      ? {
+          ...(typeof context?.channel === "string" && context.channel ? { channel: context.channel } : {}),
+          ...(typeof context?.root === "string" && context.root ? { root: context.root } : {}),
+          ...(typeof client?.agent === "string" && client.agent ? { agent: client.agent } : {}),
+        }
+      : null;
+    const result = await request(
+      "tools/call",
+      {
+        name,
+        arguments: input,
+        // A review carries its verified place (the running agent's pubkey) so a decision
+        // made on any device can wake that agent here; other writes carry the passive one.
+        ...(place ? { _meta: { [REVIEW_PLACE_META]: place } } : jobPlace && Object.keys(jobPlace).length ? { _meta: { [REVIEW_PLACE_META]: jobPlace } } : {}),
+      },
+      { signal: client.signal },
+    );
     const text = textOf(result) || "(no content)";
-    const called = name === "call_tool" ? String(input?.name ?? "") : name;
     if (result?.isError) {
       let code;
       try { readAnswer(result); } catch (error) { code = error.serverCode; }
@@ -2436,27 +2451,23 @@ export function apply(ctx) {
         },
         call(name, args) {
           staffOnly();
-          const STAFF_TOOLS = [
-            "list_businesses", "list_agent_owner_keys", "list_standing_work", "get_standing_work",
-            "list_reviews", "review_feedback", "list_standing_work_labels",
-            "get_business_context", "get_context_defaults", "get_context_document",
-            "save_context_document", "archive_context_document", "get_context_history",
-            "get_context_references", "get_context_bundle", "get_context_deliveries",
-            "recall_context", "get_context_about", "get_context_source",
-            // The Black 4 side panel's tabs (Jobs, Skills, Goals & Metrics, Roadmap, Tools & Team).
-            // Platform Control decides who may do what; this list only says what the panel uses.
-            "create_standing_work", "update_standing_work", "create_standing_work_label", "update_standing_work_label",
-            "list_skills", "get_skill", "get_business_skills", "set_business_skills", "save_skill",
-            "get_goals_and_jobs", "save_goal", "inspect_warehouse", "query_metric",
-            "list_roadmap_items", "save_roadmap_item",
-            "discover_business_tools", "list_agent_bindings",
-          ];
-          if (!STAFF_TOOLS.includes(name))
+          // Decoupled staff bridge: Platform Control enforces exact staff/customer permissions
+          // on every tool, so Staff can ship new panel tools without Core releases. Keep only
+          // a tight boundary blocking raw customer-data execution, destructive delete tools,
+          // and call_tool nesting at the bridge.
+          const STAFF_BLOCKED_TOOLS = new Set([
+            "call_tool",
+            "call_provider",
+            "query_warehouse",
+            "run_sql",
+            "apply_approved_change",
+            "execute_approved_change",
+            "record_review_decision",
+            "approve_review",
+          ]);
+          if (typeof name !== "string" || !/^[a-z][a-z0-9_]{1,99}$/i.test(name) || STAFF_BLOCKED_TOOLS.has(name) || /^delete_/i.test(name))
             throw new Error("That tool is unavailable in Black 4 Staff.");
-          const timeoutMs = ["save_context_document", "archive_context_document", "recall_context", "create_standing_work", "update_standing_work",
-            "set_business_skills", "save_skill", "save_goal", "save_roadmap_item", "inspect_warehouse", "query_metric"].includes(name)
-            ? CALL_TIMEOUT_MS
-            : LINK_TIMEOUT_MS;
+          const timeoutMs = /^(list_|get_|read_|whoami$)/.test(name) ? LINK_TIMEOUT_MS : CALL_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))
             return request("tools/call", { name, arguments: args }, { timeoutMs });
           return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });
@@ -2672,10 +2683,8 @@ export function apply(ctx) {
     const status = updateWatch.status();
     if (!status) return null;
     return h(ui.Group, null,
-      h(ui.Row, { title: status.overdue ? "Update required" : "Update ready",
-        description: status.overdue
-          ? ui.Alert("This Buzz is on an old version of Black 4, so Black 4's tools are paused here until you update.")
-          : "A new version of Black 4 is ready. Update so you and your team work on the same version.",
+      h(ui.Row, { title: "Update ready",
+        description: "A new version of Black 4 is ready. Update so you and your team work on the same version.",
         trailing: h(ui.Button, { size: "sm", onClick: () => void updateWatch.install() }, "Update now") }));
   }
 
@@ -7701,7 +7710,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false }));
+        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false, kind: "review" }));
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
@@ -7718,7 +7727,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", { embed: false }));
+      const data = reviewQueueOf(await read("review_queue", { embed: false, kind: "review" }));
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;
@@ -9241,14 +9250,190 @@ function reviewDecisionFeed({ call, waker, awake = () => waker?.awake?.() ?? fal
   };
 }
 
+// ---- Reports: what jobs tell you, apart from the Reviews you decide ----------
+// A report (list_reviews kind "report") is only read: nothing to approve. Each
+// person marks a report read by opening it and Done to take it off their own
+// list (mark_report); a newer version comes back. "For me" holds the reports
+// whose job sends to you or names nobody; "Everyone" holds every report.
+
+/** Unread for you: not yet read or marked Done. */
+function coreReportIsNew(report) {
+  return !!report && !report.voided && report.read !== true && report.done !== true;
+}
+
+/** Reports of every business, newest first; Done ones only with `showDone`. */
+function coreReportsShown(lists, { showDone = false } = {}) {
+  const time = (report) => Date.parse(report?.updatedAt ?? "") || 0;
+  return lists.flatMap((list) => list.reports.map((report) => ({ ...report, businessId: list.businessId, businessName: list.businessName })))
+    .filter((report) => !report.voided && (showDone || report.done !== true))
+    .sort((a, b) => time(b) - time(a));
+}
+
+/** One store per bridge call: the signed-in person's businesses, and each one's reports for "me" or "all". */
+function coreReportsData(call, { maxBusinesses = 8 } = {}) {
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  // readAnswer throws Black 4's own refusal.
+  const dataOf = (result) => {
+    const data = readAnswer(result);
+    return data?.data && data.kind === undefined ? data.data : data;
+  };
+  let businesses = null;
+  const lists = new Map(); // who -> { lists: [{ businessId, businessName, reports }], loading, error, loaded }
+  const flights = new Map();
+  const state = (who) => lists.get(who) ?? { lists: [], loading: false, error: null, loaded: false };
+
+  const load = (who = "me", { force = false } = {}) => {
+    const now = state(who);
+    if (now.loaded && !force) return Promise.resolve(now);
+    if (flights.has(who)) return flights.get(who);
+    lists.set(who, { ...now, loading: true, error: null });
+    emit();
+    const flight = (async () => {
+      try {
+        if (!businesses || force) {
+          const answer = dataOf(await call("list_businesses", {}));
+          businesses = (answer?.businesses ?? []).filter((row) => typeof row?.businessId === "string").slice(0, maxBusinesses);
+        }
+        const read = await Promise.all(businesses.map(async (business) => {
+          const answer = dataOf(await call("list_reviews", { businessId: business.businessId, kind: "report", limit: 30, ...(who === "me" ? { to: "me" } : {}) }));
+          // An older Platform Control ignores kind: keep only what it marks a report.
+          const reports = (answer?.reviews ?? []).filter((report) => report && (!report.kind || report.kind === "report"));
+          return { businessId: business.businessId, businessName: business.name ?? "", reports };
+        }));
+        lists.set(who, { lists: read, loading: false, error: null, loaded: true });
+      } catch (error) {
+        lists.set(who, { ...state(who), loading: false, error });
+      } finally {
+        flights.delete(who);
+        emit();
+      }
+      return state(who);
+    })();
+    flights.set(who, flight);
+    return flight;
+  };
+
+  /** Your own read, Done or back on your list: shown at once, put back if Black 4 refuses. */
+  const mark = async (businessId, reportId, as) => {
+    const before = new Map([...lists].map(([who, entry]) => [who, entry]));
+    const patch = (report) => report.id !== reportId ? report
+      : as === "new" ? { ...report, read: false, done: false }
+      : { ...report, read: true, done: as === "done" ? true : !!report.done };
+    for (const [who, entry] of lists) {
+      lists.set(who, { ...entry, lists: entry.lists.map((list) => list.businessId !== businessId ? list : { ...list, reports: list.reports.map(patch) }) });
+    }
+    emit();
+    try {
+      return dataOf(await call("mark_report", { businessId, reviewId: reportId, as }));
+    } catch (error) {
+      for (const [who, entry] of before) lists.set(who, entry);
+      emit();
+      throw error;
+    }
+  };
+
+  return {
+    load,
+    mark,
+    state,
+    unread: () => coreReportsShown(state("me").lists).filter(coreReportIsNew).length,
+    reset() { businesses = null; lists.clear(); flights.clear(); emit(); },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+/** The Reports dock page and its badge. `ReviewItem` draws the report's own page; its footer is Done, never Approve. */
+function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {} }) {
+  const h = React.createElement;
+  const useReports = () => {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => reports.subscribe(() => setTick((n) => n + 1)), []);
+  };
+  const markAs = (report, as) => { void reports.mark(report.businessId, report.id, as).catch((error) => say(String(error?.message ?? "Couldn't save that. Try again."))); };
+  const age = (iso) => {
+    const ms = Date.now() - (Date.parse(iso ?? "") || 0);
+    if (!iso || !Number.isFinite(ms)) return "";
+    const minutes = Math.round(ms / 60000);
+    if (minutes < 60) return `${Math.max(1, minutes)} min ago`;
+    const hours = Math.round(minutes / 60);
+    return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
+  };
+
+  function ReportsPage() {
+    useReports();
+    const link = useConnection();
+    const [who, setWho] = React.useState("me");
+    const [showDone, setShowDone] = React.useState(false);
+    const [openId, setOpenId] = React.useState(null);
+    const connected = link.status === "connected";
+    React.useEffect(() => { if (connected) void reports.load(who); }, [who, connected]);
+    const now = reports.state(who);
+    const all = coreReportsShown(now.lists, { showDone: true });
+    const shown = coreReportsShown(now.lists, { showDone });
+    const doneCount = all.filter((report) => report.done === true).length;
+    const several = now.lists.length > 1;
+    const open = all.find((report) => report.id === openId) ?? null;
+    const openReport = (report) => {
+      setOpenId(report.id);
+      if (!report.read && !report.done) markAs(report, "read");
+    };
+
+    let list;
+    if (!connected) list = h(NotConnected, { link });
+    else if (now.error && !now.loaded) list = h(ui.Failure, { message: String(now.error.message ?? now.error).slice(0, 300), retry: () => void reports.load(who, { force: true }), retryLabel: "Try again" });
+    else if (!now.loaded) list = h(ui.Skeleton, { layout: "list" });
+    else if (!shown.length) list = h(ui.EmptyState, { glyph: "inbox", title: all.length ? "All done" : "No reports yet",
+      description: all.length ? "Every report here is off your list." : who === "me" ? "Reports your jobs send to you show here." : "Reports from your jobs show here.", frame: "none" });
+    else list = h(ui.ListGroup, null, ...shown.map((report) => h(ui.SelectRow, {
+      key: `${report.businessId}/${report.id}`,
+      title: report.title || "Report",
+      subtitle: [report.job?.name, several ? report.businessName : null].filter(Boolean).join(" · ") || undefined,
+      meta: age(report.updatedAt),
+      selected: report.id === openId,
+      chips: coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : report.done ? [{ label: "Done" }] : undefined,
+      onOpen: () => openReport(report),
+    })));
+
+    const listHeader = connected ? h(ui.Stack, { gap: 2 },
+      h(ui.Tabs, { label: "Whose reports", value: who, items: [{ value: "me", label: "For me" }, { value: "all", label: "Everyone" }],
+        onChange: (value) => { setWho(value); setOpenId(null); } }),
+      doneCount ? h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`) : null) : null;
+
+    const bar = open ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
+      h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done")) : null;
+    const detail = open
+      ? h(ReviewItem, { key: `${open.businessId}/${open.id}`, entry: { businessId: open.businessId, assetId: open.id }, bar, onBack: () => setOpenId(null) })
+      : h(ui.EmptyState, { glyph: "inbox", title: shown.length ? "Choose a report" : "Nothing to read", description: "Reports are what your jobs tell you. There's nothing to approve here.", frame: "none" });
+    const unread = reports.unread();
+    return h(ui.Page, { label: "Reports", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reports", glyph: "inbox", transparent: true,
+      meta: connected && now.loaded ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
+      actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => void reports.load(who, { force: true }) })] }) },
+      h(ui.Split, { key: "split", label: "Reports", list, listHeader, detail, showing: !!open }));
+  }
+
+  /** New reports for you; nothing while not connected (Reviews' badge already asks you to sign in). */
+  function ReportsBadge() {
+    useReports();
+    const link = useConnection();
+    React.useEffect(() => { if (link.status === "connected") void reports.load("me"); }, [link.status]);
+    const unread = link.status === "connected" ? reports.unread() : 0;
+    return unread ? ui.CountBadge({ count: unread, label: `${unread} new Black 4 report${unread === 1 ? "" : "s"}` }) : null;
+  }
+
+  return { ReportsPage, ReportsBadge };
+}
+
+export { coreReportIsNew, coreReportsShown, coreReportsData, coreReportsScreens };
+
 // ---- Reviews: what it gives Buzz -----------------------------------------------
 // The dock page (Activity's list and preview), the side panel, the message
-// card, the Team sidebar's Decisions section, key commands and OS
-// notifications. Started in its own scope (reviewsSlot), so a fault here is
-// reported in Settings and never stops the MCP connection or the agent tools.
+// card, key commands and OS notifications. Started in its own scope
+// (reviewsSlot), so a fault here is reported in Settings and never stops the
+// MCP connection or the agent tools.
 
-/** Services Reviews needs. The rest (navigation, shortcuts, notifications,
- * sidebarSections) it reads with ctx.reflect.get and uses when Buzz has them:
+/** Services Reviews needs. The rest (navigation, shortcuts, notifications)
+ * it reads with ctx.reflect.get and uses when Buzz has them:
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
@@ -9596,6 +9781,18 @@ function reviewsPart(ctx, bridge, services = {}) {
   }
 
   ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: true, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
+  // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
+  const reportsData = coreReportsData(bridge.call);
+  const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
+    say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
+  ctx.pages.register({ id: "reports", title: "Reports", placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
+  // New reports arrive with the queue's poll, at most every five minutes.
+  let reportsReadAt = 0;
+  own(bridge.queue.subscribe(() => {
+    if (Date.now() - reportsReadAt < 5 * 60 * 1000) return;
+    reportsReadAt = Date.now();
+    void reportsData.load("me", { force: true });
+  }));
   ctx.panels.register({
     id: "reviews", title: "Black 4 Reviews", order: 0,
     matches: (target) => Boolean(reviewUrl(target)),
@@ -9713,26 +9910,6 @@ function reviewsPart(ctx, bridge, services = {}) {
     });
   }
 
-  // ---- the Team sidebar: Decisions, one row per business --------------------------
-  let sidebarRows = [];
-  let sidebarRevision = -1;
-  const rowsNow = () => {
-    if (sidebarRevision !== store.revision) {
-      sidebarRevision = store.revision;
-      // The server's counts for every business, not what the capped list holds.
-      const next = reviewBusinessCounts(store.queue).map((business) => ({ id: business.businessId, label: business.businessName, count: business.count }));
-      if (JSON.stringify(next) !== JSON.stringify(sidebarRows)) sidebarRows = next;
-    }
-    return sidebarRows;
-  };
-  try {
-    optional("sidebarSections")?.register?.({
-      version: 1, id: "decisions", title: "Decisions", icon: h(ui.Glyph, { name: "decisions" }),
-      rows: { snapshot: rowsNow, subscribe: (listener) => store.subscribe(listener) },
-      select: (row) => pageTarget({ business: row.id }),
-    });
-  } catch (error) { bridge.report?.(error); }
-
   // ---- key commands: J/K or arrows to move, A approve, C ask for changes ----------
   const navigationService = optional("navigation");
   const onReviewsPage = () => {
@@ -9821,6 +9998,8 @@ function reviewsPart(ctx, bridge, services = {}) {
       setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
       placed = { host: null, filter: null };
       businessNames.clear();
+      reportsData.reset();
+      reportsReadAt = 0;
     }
     lastStatus = status;
     if (status === "connected") void placeCommunity();

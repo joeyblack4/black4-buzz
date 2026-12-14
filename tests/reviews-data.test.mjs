@@ -285,6 +285,23 @@ test("captures: the page's picture (and its before) from _meta, through get_revi
   assert.equal(store.queuePicture({ businessId: "b", assetId: "a" }), null, "an older queue sends none");
 });
 
+test("the queue's picture is read once per version's file, though each queue read signs a new link", async () => {
+  const { store, calls } = data({ get_review_file: () => imagePart });
+  const entry = (grant, version = 1) => ({ businessId: "business-crumb", assetId: "rv_bakery", version,
+    capture: { url: `https://content.example.test/v/${grant}/_captures/hero-1440.jpg?e=${grant}`, contentType: "image/jpeg" } });
+  assert.equal(store.queuePicture(entry("g1")), null);
+  await settle();
+  const shown = store.queuePicture(entry("g1"));
+  assert.match(shown, /^data:image\//);
+  // The next minute's queue: a new signed link to the same file.
+  assert.equal(store.queuePicture(entry("g2")), shown, "kept by the file, not the link");
+  assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 1);
+  // A new version is new work: its picture is read again.
+  assert.equal(store.queuePicture(entry("g3", 2)), null);
+  await settle();
+  assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 2);
+});
+
 test("a 25-row queue uses one thumbnail slot and foreground reads go before the next row", async () => {
   const firstImage = Promise.withResolvers();
   const open = Promise.withResolvers();
@@ -406,18 +423,18 @@ test("a goal is asked of the server; its answer is kept beside the whole queue, 
   await store.readQueue();
   assert.equal(store.queue.total, 44, "the whole queue: what the badge counts");
   await store.readScoped({ goal: SPRING.path });
-  assert.deepEqual(calls.filter((call) => call.name === "review_queue").map((call) => call.args), [{ embed: false }, { goal: SPRING.path, embed: false }]);
+  assert.deepEqual(calls.filter((call) => call.name === "review_queue").map((call) => call.args), [{ embed: false, kind: "review" }, { goal: SPRING.path, embed: false, kind: "review" }]);
   const spring = store.scopedQueue({ goal: SPRING.path });
   assert.equal(spring.goal, SPRING.path);
   assert.deepEqual(reviewShown(spring).map((entry) => entry.id), ["business-crumb/rv_menu/a", "business-crumb/rv_menu/b", "business-crumb/rv_mail/a"]);
   assert.equal(store.queue.total, 44, "the whole queue is not narrowed");
   await store.readScoped({ businessId: "business-crumb", goal: REVIEW_NO_GOAL });
-  assert.deepEqual(calls.at(-1).args, { businessId: "business-crumb", goal: "none", embed: false });
+  assert.deepEqual(calls.at(-1).args, { businessId: "business-crumb", goal: "none", embed: false, kind: "review" });
   assert.equal(store.scopedQueue({ goal: LOYAL.path }), null, "not asked for: not read");
   // The badge's poll brings the narrower answers along.
   store.noteQueue(goalServer());
   await settle();
-  assert.deepEqual(calls.slice(-2).map((call) => call.args), [{ goal: SPRING.path, embed: false }, { businessId: "business-crumb", goal: "none", embed: false }]);
+  assert.deepEqual(calls.slice(-2).map((call) => call.args), [{ goal: SPRING.path, embed: false, kind: "review" }, { businessId: "business-crumb", goal: "none", embed: false, kind: "review" }]);
   store.reset();
   assert.equal(store.scopedQueue({ goal: SPRING.path }), null, "a new connection forgets them");
 });

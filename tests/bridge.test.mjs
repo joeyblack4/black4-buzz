@@ -235,7 +235,8 @@ test("the Reviews badge hides after a failed refresh and ignores an answer from 
   assert.equal(app.page.badge(), null);
   assert.ok(h_queue(app).length, "the badge asks the queue once connected");
   // Reviews opens each review itself: the minute-by-minute badge read never asks for reviews opened whole.
-  assert.deepEqual(h_queue(app)[0].params.arguments, { embed: false });
+  // It counts changes to decide only: reports have their own place.
+  assert.deepEqual(h_queue(app)[0].params.arguments, { embed: false, kind: "review" });
   app.reconnect();
   app.held.release({ result: queueText({ total: 42 }) });
   await settle();
@@ -351,7 +352,11 @@ test("large catalogs register only direct entry tools plus black4_find_tools and
   assert.deepEqual(h.mcp.calls.at(-1).params, { name: "search_shopify_products", arguments: { query: "tree" } });
 
   await h.registered.get("black4_call_tool").call({ key: "agent" }, { channel: "ch-1", root: "thread-1" }, { name: "start_review", arguments: { title: "Check" } });
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "start_review", arguments: { title: "Check", threadId: "thread-1" } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, {
+    name: "start_review",
+    arguments: { title: "Check", threadId: "thread-1" },
+    _meta: { "ai.black4/buzz-place": { channel: "ch-1", root: "thread-1" } },
+  });
 
   await assert.rejects(
     h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "sign_hardware_request", arguments: {} }),
@@ -482,4 +487,32 @@ test("tool disposers clear registered tools on reconnect/account switch, idle, a
   button(settings(), "Sign out").props.onClick();
   await settle();
   assert.equal(registered.size, 0, "sign-out disposes all registered tools");
+});
+
+test("non-read-only Black 4 tools carry ai.black4/buzz-place metadata from the Buzz thread context", async (t) => {
+  const jobTools = ["whoami", "list_standing_work", "create_standing_work", "record_job_activity", "save_context_document", "call_tool"].map((name) => ({
+    name, description: name, inputSchema: { type: "object" },
+  }));
+  const app = await harness(t, { tools: jobTools });
+  await settle();
+  const channel = "1e0fbad5-34d9-457f-9715-20b984d3c2af";
+  const root = "a".repeat(64);
+  const agent = "b".repeat(64);
+
+  await app.registered.get("black4_create_standing_work").call({ agent }, { channel, root }, { name: "UX", instructions: "Ship" });
+  await app.registered.get("black4_record_job_activity").call({ agent }, { channel, root }, { standingWorkId: "sw_1", body: "Started" });
+  await app.registered.get("black4_save_context_document").call({ agent }, { channel, root }, { businessId: "biz", path: "NOTES.md", body: "hi" });
+  await app.registered.get("black4_call_tool").call({ agent }, { channel, root }, { name: "update_standing_work", arguments: { standingWorkId: "sw_1", expectedVersion: 1 } });
+  await app.registered.get("black4_list_standing_work").call({ agent }, { channel, root }, {});
+  await app.registered.get("black4_whoami").call({ agent }, { channel, root }, {});
+
+  const toolCalls = calls(app.mcp, "tools/call").filter((call) => call.params?.name !== "review_queue");
+  const byName = (n) => toolCalls.find((call) => call.params?.name === n);
+  assert.deepEqual(byName("create_standing_work").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
+  assert.deepEqual(byName("record_job_activity").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
+  assert.deepEqual(byName("save_context_document").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
+  assert.deepEqual(byName("call_tool").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
+  assert.equal(byName("list_standing_work").params._meta, undefined);
+  const lastWhoami = toolCalls.filter((call) => call.params?.name === "whoami").at(-1);
+  assert.equal(lastWhoami.params._meta, undefined);
 });

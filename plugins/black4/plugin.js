@@ -47,7 +47,8 @@ const RETRY_DELAYS_MS = [5000, 15000, 60000, 300000];
 const QUEUE_POLL_MS = 60 * 1000; // the Reviews badge refreshes this often while connected
 const QUEUE_TIMEOUT_MS = 30 * 1000;
 // The badge reads the queue every minute and Reviews opens each review itself: no reviews opened whole.
-const QUEUE_ARGS = Object.freeze({ embed: false });
+// Reviews counts changes to decide; reports have their own place (kind "review", Joey 2026-12-13).
+const QUEUE_ARGS = Object.freeze({ embed: false, kind: "review" });
 const LINK_TIMEOUT_MS = 30 * 1000;
 const LINK_UNAVAILABLE = "This Black 4 server can't link agents yet.";
 const PASS_TOOL = "sign_hardware_request";
@@ -687,10 +688,12 @@ export function reviewUrl(target) {
 // "Later" hides it until Buzz restarts. This watch serves it again: a notice
 // with Update now, back an hour after it is closed (every 15 minutes once the
 // update is overdue), and on every launch. Buzz still installs only what the
-// person approves, so the strongest step left is refusal: a day after the
-// update first showed on this device, Black 4's agent tools answer "update
-// first" until it is installed. The clock is kept on the device, by installed
-// revision, so a restart neither resets it nor forgives it.
+// person approves. A day after the update first showed on this device, the
+// reminder comes back every 15 minutes. Agent tools never pause on an old
+// version (Joey, 2026-12-13): an agent machine nobody is sitting at would stop
+// working, and Platform Control's tools only grow, so an older Core still works.
+// The clock is kept on the device, by installed revision, so a restart neither
+// resets it nor forgives it.
 
 export const UPDATE_SEEN_KEY = "ai.black4.update-seen";
 /** How often the watch asks Buzz to look for a new release itself. */
@@ -698,12 +701,8 @@ export const UPDATE_CHECK_MS = 30 * 60 * 1000;
 /** A closed reminder comes back after this; sooner once the update is overdue. */
 export const UPDATE_REMIND_MS = 60 * 60 * 1000;
 export const UPDATE_OVERDUE_REMIND_MS = 15 * 60 * 1000;
-/** From the first sight of an update on this device to agent tools refusing. */
+/** From the first sight of an update on this device to the more frequent reminders. */
 export const UPDATE_GRACE_MS = 24 * 60 * 60 * 1000;
-export const UPDATE_REQUIRED_TEXT =
-  "The Black 4 plugin in this Buzz is out of date, so Black 4's tools are paused here until it is updated. " +
-  "Ask the person to update it in Buzz: choose Update now on the \"Update Black 4 Core now\" notice or in Settings → Black 4, " +
-  "or Update next to Black 4 in Settings → Plugins. Buzz installs it in a few seconds; then try again.";
 
 /**
  * The update watch for one activation. `updates` is Buzz's
@@ -711,13 +710,13 @@ export const UPDATE_REQUIRED_TEXT =
  * either may be missing on an older Buzz, and then the watch does nothing.
  * `storage` is the device's localStorage.
  */
-export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", pauseTools = true, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
+export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", deferInitialNotice = false, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
   const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
   let pending = null; // { token, installed, candidate, since }
   let showing = null; // AbortController of the notice on screen
   let closedAt = null;
   let remindTimer = null;
-  let graceTimer = null; // fires when the day is up, so the screen flips as the tools pause
+  let graceTimer = null; // fires when the day is up, so the reminder turns urgent
   let checkTimer = null;
   let stopped = false;
 
@@ -753,10 +752,8 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     schedule();
   };
 
-  /** The moment the tools pause is the moment the screen says so: when the
-   * day runs out while Buzz is open, Settings flips to "Update required" and
-   * the notice on screen is replaced by the one that says the tools are
-   * paused, without a restart. Timed in hops of at most an hour, so a laptop
+  /** When the day runs out while Buzz is open, the notice on screen is
+   * replaced by the urgent one, without a restart. Timed in hops of at most an hour, so a laptop
    * asleep past the deadline catches up on its first hop. */
   const disarmGrace = () => { if (graceTimer) { timers.clearTimeout(graceTimer); graceTimer = null; } };
   const armGrace = () => {
@@ -794,9 +791,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     try {
       shown = notices.show({
         title: `Update ${label}${late ? " now" : ""}`,
-        description: pauseTools && late
-          ? `This Buzz is on an old version of ${label}, so Black 4's tools are paused here until you update. It takes a few seconds.`
-          : `A new version of ${label} is ready. Update now so you and your team work on the same version.${pauseTools ? " Black 4's tools pause on old versions after a day." : ""}`,
+        description: `A new version of ${label} is ready. Update now so you and your team work on the same version. It takes a few seconds.`,
         actions: [{ id: "update", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
       }, { signal: controller.signal });
     } catch { showing = null; return; }
@@ -814,7 +809,9 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     if (stopped || !pending) return;
     if (remindTimer) { timers.clearTimeout(remindTimer); remindTimer = null; }
     if (showing) return;
-    const wait = closedAt === null ? 0 : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
+    const wait = closedAt === null
+      ? (deferInitialNotice && !overdue() ? Math.max(0, pending.since + UPDATE_REMIND_MS - now()) : 0)
+      : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
     if (wait <= 0) return show();
     remindTimer = timers.setTimeout(() => { remindTimer = null; show(); }, Math.min(wait, UPDATE_REMIND_MS));
   };
@@ -845,8 +842,6 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     },
     /** null when current (or unknown); else the update and whether it is overdue. */
     status: () => (pending ? { since: pending.since, overdue: overdue() } : null),
-    /** The refusal agent tools answer with once the update is overdue. */
-    refusal: () => (pauseTools && overdue() ? UPDATE_REQUIRED_TEXT : null),
     install,
   };
 }
@@ -917,6 +912,112 @@ export function stockUpdateChecks({ installer, request }) {
     },
   };
 }
+
+// Black 4 Staff moved out of this public repository into its own private release
+// (black4-buzz-staff), served to signed-in staff by Platform Control as a
+// checksum-pinned download. A staff Buzz still on the old Git copy gets one card
+// saying so, and its button installs the new release over the old one in place.
+
+export const STAFF_PLUGIN_ID = "ai.black4.staff";
+export const STAFF_MOVE_SEEN_KEY = "ai.black4.staff-move-seen";
+export const STAFF_MOVE_REMIND_MS = 24 * 60 * 60 * 1000;
+const STAFF_DOWNLOAD = /^\/api\/v1\/agent-hosts\/buzz\/staff-plugin\/download\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\/black4-staff\.json$/;
+
+/** Platform Control's answer as an install source, or null when it isn't one we trust. */
+export function staffReleaseSource(body) {
+  if (!body || body.id !== STAFF_PLUGIN_ID || typeof body.url !== "string" || !/^[a-f0-9]{64}$/.test(body.sha256 ?? "")) return null;
+  let url;
+  try { url = new URL(body.url); } catch { return null; }
+  if (url.origin !== "https://api.black4.ai" || url.username || url.password || url.search || url.hash || !STAFF_DOWNLOAD.test(url.pathname)) return null;
+  return Object.freeze({ id: STAFF_PLUGIN_ID, url: url.href, sha256: body.sha256 });
+}
+
+/** The newest Black 4 Staff release for this signed-in staff member (`GET /v1/agent-hosts/buzz/staff-plugin`).
+ * Throws Platform Control's own words when it refuses. */
+export async function fetchStaffPluginRelease({ request, session, apiOrigin = "https://api.black4.ai", timeoutMs = 12_000 } = {}) {
+  if (typeof request !== "function" || typeof session?.accessToken !== "function") throw new Error("This Buzz can't reach Black 4.");
+  const ask = async (retried) => {
+    const token = await session.accessToken({ force: retried });
+    const response = await request({
+      url: `${apiOrigin}/v1/agent-hosts/buzz/staff-plugin`,
+      method: "GET",
+      timeoutMs,
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+    });
+    if (response.status === 401 && !retried) return ask(true);
+    let body;
+    try { body = JSON.parse(response.body ?? ""); } catch { body = null; }
+    if (response.status !== 200) throw new Error(body?.message || `Black 4 didn't return the Staff release (HTTP ${response.status}).`);
+    const source = staffReleaseSource(body);
+    if (!source) throw new Error("Black 4 returned a Staff release this Buzz can't verify.");
+    return source;
+  };
+  return ask(false);
+}
+
+/** True when Black 4 Staff is installed here from Git (the old public copy) and this Buzz can install the new release. */
+export function staffNeedsMove(installer) {
+  try {
+    return Array.isArray(installer?.sources) && installer.sources.includes("url")
+      && typeof installer.requestInstall === "function"
+      && installer.getInstallationSource?.(STAFF_PLUGIN_ID) === "git";
+  } catch { return false; }
+}
+
+/** The "Black 4 Staff moved" card: shown while `eligible()` (a staff sign-in) and the old copy is installed,
+ * at most once a day after it's closed. */
+export function createStaffMove({ installer, notices, fetchRelease, eligible, storage, now = () => Date.now(), onError = () => {} }) {
+  let showing = null;
+  let installing = false;
+  let stopped = false;
+  const seenAt = () => { try { return Number(storage?.getItem?.(STAFF_MOVE_SEEN_KEY)) || 0; } catch { return 0; } };
+  const markSeen = () => { try { storage?.setItem?.(STAFF_MOVE_SEEN_KEY, String(now())); } catch {} };
+
+  async function move() {
+    if (installing) return "busy";
+    installing = true;
+    try {
+      const source = await fetchRelease();
+      return await installer.requestInstall(source);
+    } catch (error) {
+      onError(error);
+      return "failed";
+    } finally {
+      installing = false;
+    }
+  }
+
+  function check() {
+    if (stopped) return;
+    const due = Boolean(eligible?.()) && staffNeedsMove(installer);
+    if (!due) { showing?.abort(); showing = null; return; }
+    if (showing || installing || typeof notices?.show !== "function") return;
+    const seen = seenAt();
+    if (seen && now() - seen < STAFF_MOVE_REMIND_MS) return;
+    const controller = new AbortController();
+    showing = controller;
+    let shown;
+    try {
+      shown = notices.show({
+        title: "Black 4 Staff moved",
+        description: "Black 4 Staff now comes from its own private release, with the new Black 4 side panel. Update once to switch; after that it updates itself.",
+        actions: [{ id: "move", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
+      }, { signal: controller.signal });
+    } catch { showing = null; return; }
+    Promise.resolve(shown).then((picked) => {
+      if (showing === controller) showing = null;
+      if (controller.signal.aborted || stopped) return;
+      markSeen();
+      if (picked === "move") void move();
+    }, () => { if (showing === controller) showing = null; });
+  }
+
+  return {
+    check,
+    move,
+    stop() { stopped = true; showing?.abort(); showing = null; },
+  };
+}
 // ---- end updates ----
 
 export function apply(ctx) {
@@ -975,12 +1076,15 @@ export function apply(ctx) {
   const stockUpdates = stockUpdateChecks({ installer: stockInstaller, request: hostRequest });
   const isStockInstall = STOCK_BUZZ_DOWNLOAD && stockInstaller?.getInstallationSource?.("ai.black4") === "url";
   const stockSubscriptions = isStockInstall && stockUpdates ? createUpdateWatch({
-    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions", pauseTools: false,
+    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions",
     updates: stockUpdates, notices: reflected("notices"),
   }) : null;
+  const updatePluginId = ctx.pluginOwner?.id ?? "ai.black4";
+  const isGitInstall = (() => { try { return reflected("pluginInstaller")?.getInstallationSource?.(updatePluginId) === "git"; } catch { return false; } })();
   const updateWatch = createUpdateWatch({
-    pluginId: ctx.pluginOwner?.id ?? "ai.black4",
+    pluginId: updatePluginId,
     updates: (isStockInstall && stockUpdates) || (() => { try { return reflected("pluginInstaller")?.updates; } catch { return undefined; } })(),
+    deferInitialNotice: !(isStockInstall && stockUpdates) && isGitInstall,
     notices: reflected("notices"),
     storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
     onChange: () => update({ updateNeeded: updateWatch.status() }),
@@ -1062,13 +1166,14 @@ export function apply(ctx) {
   const openInBrowser = openLink;
 
   // ---- agent tools --------------------------------------------------------
-  const relayFor = (client) => {
+  const runningAgents = () => {
     try {
-      return ctx.agents.snapshot?.().running?.find((agent) => agent.key === client.key)?.relay;
+      return ctx.agents.snapshot?.().running ?? [];
     } catch {
-      return undefined;
+      return [];
     }
   };
+  const relayFor = (client) => runningAgents().find((agent) => agent.key === client.key)?.relay;
 
   // What an agent reads of a result: its text, never its `_meta`.
   const textOf = agentText;
@@ -1080,9 +1185,6 @@ export function apply(ctx) {
   let deferredTools = new Map();
 
   const toolCall = (name) => async (client, context, args) => {
-    // Everyone on the released plugin: an overdue update pauses the tools here.
-    const outdated = updateWatch.refusal();
-    if (outdated) throw new Error(outdated);
     // Only this plugin's own hardware provider mints door passes. An agent's
     // call carries the person's sign-in, so Black 4 cannot tell it apart.
     if (mintsPass(name, args)) throw new Error(PASS_REFUSED);
@@ -1123,10 +1225,33 @@ export function apply(ctx) {
         ...input,
       };
     }
+    // Where the review is posted, so a decision made on any device can wake
+    // this agent here (the server stores it; the feed below hands it back).
+    const place = review && typeof review === "object" ? reviewBuzzPlaceMeta(runningAgents(), client, context) : null;
     client.signal?.throwIfAborted?.();
-    const result = await request("tools/call", { name, arguments: input }, { signal: client.signal });
+    const called = name === "call_tool" ? String(input?.name ?? "").trim().toLowerCase() : name;
+    // Passively stamp the Buzz channel/thread on non-read-only Black 4 calls so Platform Control
+    // links work across threads without requiring Core edits when new tools ship.
+    const isPassivePlaceCandidate = Boolean(called) && !/^(whoami|find_tools|list_|get_|read_)/.test(called);
+    const jobPlace = (context?.channel || context?.root) && isPassivePlaceCandidate
+      ? {
+          ...(typeof context?.channel === "string" && context.channel ? { channel: context.channel } : {}),
+          ...(typeof context?.root === "string" && context.root ? { root: context.root } : {}),
+          ...(typeof client?.agent === "string" && client.agent ? { agent: client.agent } : {}),
+        }
+      : null;
+    const result = await request(
+      "tools/call",
+      {
+        name,
+        arguments: input,
+        // A review carries its verified place (the running agent's pubkey) so a decision
+        // made on any device can wake that agent here; other writes carry the passive one.
+        ...(place ? { _meta: { [REVIEW_PLACE_META]: place } } : jobPlace && Object.keys(jobPlace).length ? { _meta: { [REVIEW_PLACE_META]: jobPlace } } : {}),
+      },
+      { signal: client.signal },
+    );
     const text = textOf(result) || "(no content)";
-    const called = name === "call_tool" ? String(input?.name ?? "") : name;
     if (result?.isError) {
       let code;
       try { readAnswer(result); } catch (error) { code = error.serverCode; }
@@ -1560,6 +1685,15 @@ export function apply(ctx) {
   // it, including an approval retry or a token refresh. Staff supplies the
   // direct-door transport permission; the Core manifest only has cloud access.
   let staffExtension = null;
+  // Staff's Black 4 side panel has its own [4] in the top bar; while it's there
+  // the web link below steps aside so there's one Black 4 button.
+  let staffPanelShown = false;
+  const staffPanelListeners = new Set();
+  const setStaffPanelShown = (on) => {
+    if (staffPanelShown === on) return;
+    staffPanelShown = on;
+    for (const listener of [...staffPanelListeners]) { try { listener(); } catch {} }
+  };
   let resolvedHosts = [];
   let discoveredHosts = [];
   let signingOut = false;
@@ -2191,6 +2325,13 @@ export function apply(ctx) {
   };
   function Black4AppLauncher() {
     const target = useAppLaunchTarget();
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => {
+      const listener = () => setTick((n) => n + 1);
+      staffPanelListeners.add(listener);
+      return () => staffPanelListeners.delete(listener);
+    }, []);
+    if (staffPanelShown) return null;
     return h(ui.Button, {
       variant: "outline",
       size: "sm",
@@ -2251,12 +2392,37 @@ export function apply(ctx) {
     },
     // A decision's wake that Buzz refused (agent stopped, queue full): the decision stands.
     reportWake: (error) => console.warn("[black4]", String(error?.message ?? error).slice(0, 200)),
+    // Where Reviews keeps its small state on this computer (the decision feed's cursor).
+    storage: () => { try { return globalThis.localStorage; } catch { return undefined; } },
     report: (error) => {
       console.warn("[black4] Reviews failed:", error);
       update({ reviewsError: `Reviews is unavailable in this Buzz: ${String(error?.message ?? error).slice(0, 200)}` });
     },
   });
   ctx.effect(() => () => reviews.dispose());
+
+  // Black 4 Staff ships from its own private release now (src/updates/staff-move.js):
+  // staff still on the old Git copy get one "Black 4 Staff moved" card.
+  const staffRelease = () => fetchStaffPluginRelease({ request: hostRequest, session, apiOrigin: API_ORIGIN });
+  const isStaffSignedIn = () => !signingOut && !stopped && state.status === "connected" && state.account?.kind === "staff";
+  if (ctx.pluginOwner?.id === "ai.black4") {
+    const staffMove = createStaffMove({
+      installer: reflected("pluginInstaller"),
+      notices: reflected("notices"),
+      fetchRelease: staffRelease,
+      eligible: isStaffSignedIn,
+      storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
+      onError: (error) => console.warn("[black4] Black 4 Staff move:", String(error?.message ?? error).slice(0, 200)),
+    });
+    listeners.add(staffMove.check);
+    let offStaffStatus;
+    try { offStaffStatus = reflected("pluginInstaller")?.subscribeInstallationStatus?.(STAFF_PLUGIN_ID, staffMove.check); } catch {}
+    ctx.effect(() => () => {
+      listeners.delete(staffMove.check);
+      try { if (typeof offStaffStatus === "function") offStaffStatus(); } catch {}
+      staffMove.stop();
+    });
+  }
 
   // Staff adds the machine transport and its own pages. Core registers the existing
   // machine type on Staff's behalf because Buzz saves its plugin ID on every agent.
@@ -2276,15 +2442,35 @@ export function apply(ctx) {
         dispose() {
           if (staffExtension !== extension) return;
           staffExtension = null;
+          setStaffPanelShown(false);
           applyHostScope();
+        },
+        /** Staff's side panel is in the top bar (true) or gone (false). */
+        panelShown(on) {
+          if (staffExtension === extension) setStaffPanelShown(on === true);
         },
         call(name, args) {
           staffOnly();
-          if (!["list_businesses", "list_agent_owner_keys", "list_standing_work", "get_standing_work", "list_reviews", "review_feedback", "list_standing_work_labels"].includes(name))
-            throw new Error("That tool is unavailable in Command Center.");
+          // Decoupled staff bridge: Platform Control enforces exact staff/customer permissions
+          // on every tool, so Staff can ship new panel tools without Core releases. Keep only
+          // a tight boundary blocking raw customer-data execution, destructive delete tools,
+          // and call_tool nesting at the bridge.
+          const STAFF_BLOCKED_TOOLS = new Set([
+            "call_tool",
+            "call_provider",
+            "query_warehouse",
+            "run_sql",
+            "apply_approved_change",
+            "execute_approved_change",
+            "record_review_decision",
+            "approve_review",
+          ]);
+          if (typeof name !== "string" || !/^[a-z][a-z0-9_]{1,99}$/i.test(name) || STAFF_BLOCKED_TOOLS.has(name) || /^delete_/i.test(name))
+            throw new Error("That tool is unavailable in Black 4 Staff.");
+          const timeoutMs = /^(list_|get_|read_|whoami$)/.test(name) ? LINK_TIMEOUT_MS : CALL_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))
-            return request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
-          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs: LINK_TIMEOUT_MS });
+            return request("tools/call", { name, arguments: args }, { timeoutMs });
+          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });
         },
         deviceReportingKey() {
           const email = state.account?.email;
@@ -2302,6 +2488,11 @@ export function apply(ctx) {
           staffOnly();
           if (started !== generation) throw new Error("Black 4 sign-in changed. Try again.");
           return readAnswer(result);
+        },
+        // The newest Black 4 Staff release ({ id, url, sha256 }) for Staff's own update checks.
+        staffPluginRelease() {
+          staffOnly();
+          return staffRelease();
         },
         hosts: () => allowed() ? resolvedHosts.slice() : [],
         async refreshHosts() {
@@ -2492,10 +2683,8 @@ export function apply(ctx) {
     const status = updateWatch.status();
     if (!status) return null;
     return h(ui.Group, null,
-      h(ui.Row, { title: status.overdue ? "Update required" : "Update ready",
-        description: status.overdue
-          ? ui.Alert("This Buzz is on an old version of Black 4, so Black 4's tools are paused here until you update.")
-          : "A new version of Black 4 is ready. Update so you and your team work on the same version.",
+      h(ui.Row, { title: "Update ready",
+        description: "A new version of Black 4 is ready. Update so you and your team work on the same version.",
         trailing: h(ui.Button, { size: "sm", onClick: () => void updateWatch.install() }, "Update now") }));
   }
 
@@ -2718,7 +2907,11 @@ export function apply(ctx) {
       if (route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId) { openPlugins(); return; }
       setBusy(entry.pluginId); setError("");
       try {
-        const outcome = await installer.requestInstall(entry.source);
+        // Black 4 Staff installs from its private release, checksum-pinned, when this Buzz takes URL installs.
+        const source = entry.pluginId === STAFF_PLUGIN.pluginId && installer?.sources?.includes?.("url")
+          ? await staffRelease()
+          : entry.source;
+        const outcome = await installer.requestInstall(source);
         if (outcome === "unavailable") {
           setError(`Open Settings → Plugins to install ${entry.pluginName}.`);
         }
@@ -4921,17 +5114,23 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
   const Pill = nativeSelect ? Native : Popup;
 
-  /** Field.tsx around Textarea.tsx (AgentInstructions): label, the text, a
-   * muted description or the error. */
+  /** Field.tsx around Textarea.tsx (AgentInstructions), or around Input.tsx
+   * when `rows` is 1: label, the text, a muted description or the error. */
   const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown }) => {
     const id = React.useId();
     return h("div", { "data-buzz-ui": "", className: "buzz-field" },
       h("label", { className: "buzz-field-label", htmlFor: id }, label,
         optional ? h(Fragment, null, " ", h("span", { className: "buzz-field-optional" }, "Optional")) : null),
-      h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
-        "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
-        "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
-        onChange: (event) => onChange(event.target.value) }),
+      rows === 1
+        // One line: Field around Input.tsx (ComposerLinkDialog's Text and URL).
+        ? h("input", { id, type: "text", maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          "data-buzz-ui": "", className: "buzz-input",
+          "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
+          onChange: (event) => onChange(event.target.value) })
+        : h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
+          "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
+          onChange: (event) => onChange(event.target.value) }),
       description && !error ? h("p", { className: "buzz-field-description" }, description) : null,
       error ? h("div", { className: "buzz-field-error-track" }, h("div", { role: "alert", className: "buzz-field-error" }, error)) : null);
   };
@@ -7511,7 +7710,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false }));
+        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false, kind: "review" }));
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
@@ -7528,7 +7727,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", { embed: false }));
+      const data = reviewQueueOf(await read("review_queue", { embed: false, kind: "review" }));
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;
@@ -7760,9 +7959,24 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const queuePicture = (entry) => {
     const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
     if (typeof link?.url !== "string") return null;
+    // The queue signs a fresh link on every read (the badge reads it each minute), but the file behind it is
+    // the same: a picture read through get_review_file is kept by the version's file, so it is read once, not
+    // once a minute. A picture shown from its own link stays keyed by that link, which expires.
+    const file = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/([^?#]+)/)?.[1];
+    const fileKey = file && Number.isInteger(entry.version) ? `${entry.businessId}/${entry.assetId}/${entry.version}/queue-file/${file}` : null;
+    const kept = fileKey ? pictures.get(fileKey) : null;
+    if (kept) return kept;
     const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
     const ready = pictures.get(cacheKey);
-    if (!ready) void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true });
+    if (!ready) {
+      const at = epoch;
+      void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
+        .then((src) => {
+          if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
+          if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
+          pictures.set(fileKey, src);
+        });
+    }
     return ready ?? null;
   };
 
@@ -8780,11 +8994,39 @@ function reviewScreens(React, store, bridge) {
 // Buzz's `agents.wake`, the way member mentions do. The wake is only a nudge: it
 // tells the agent to read the decision back from Black 4 before acting, so it
 // grants nothing a forged one could misuse.
+//
+// A decision made on another device (the approver's own Buzz) never reaches
+// this copy's store (Chris approved from his Mac, 2026-12-12; the agent on
+// Joey's never heard). So start_review carries the review's Buzz place to the
+// server in `_meta["ai.black4/buzz-place"]`, and this copy reads the server's
+// decision feed (`review_decision_feed`) on the badge's poll while one of the
+// viewer's agents runs here, waking the agent each decision names.
 
 const REVIEW_WAKE_BATCH_MS = 1500; // a bulk approval wakes each agent once
 const REVIEW_WAKE_PLACES = 200;
+const REVIEW_WAKE_WOKEN = 2000; // decision ids remembered as handed over
 const REVIEW_WAKE_FEEDBACK = 600;
 const REVIEW_WAKE_HEX = /^[0-9a-f]{64}$/;
+/** The start_review `_meta` key the server stores a review's Buzz place under. */
+const REVIEW_PLACE_META = "ai.black4/buzz-place";
+/** The plugin-only feed of decisions on this sign-in's reviews, and its cursor on this computer. */
+const REVIEW_FEED_TOOL = "review_decision_feed";
+const REVIEW_FEED_SEEN_KEY = "ai.black4.review-decisions-seen";
+const REVIEW_FEED_PAGES = 20; // pages read in one poll (50 decisions each)
+
+/** What start_review from `client` (an agent Buzz runs here) in `context` (its
+ * conversation) tells the server about where the review is posted:
+ * `{ channel, root, agent }` for `_meta["ai.black4/buzz-place"]`, or null when
+ * the caller is not an agent running here or sits in no channel. `root` is
+ * null outside a thread; the server keeps each part it can verify. */
+function reviewBuzzPlaceMeta(running, client, context) {
+  const channel = typeof context?.channel === "string" ? context.channel.trim() : "";
+  if (!channel || channel.length > 200) return null;
+  const agent = String((running ?? []).find((entry) => entry?.key && entry.key === client?.key)?.pubkey ?? "").toLowerCase();
+  if (!REVIEW_WAKE_HEX.test(agent)) return null;
+  const root = String(context?.root ?? "").toLowerCase();
+  return { channel, root: REVIEW_WAKE_HEX.test(root) ? root : null, agent };
+}
 
 /** Where a chat message carrying a review sits: `{ agent, channel, root }`, or
  * null. `agent` is its author; `root` its thread's root (the message itself
@@ -8806,6 +9048,22 @@ function reviewWakeAgent(running, pubkey, viewer, origin) {
   const match = (running ?? []).find((agent) => agent?.pubkey === pubkey && typeof agent.key === "string" && agent.key
     && agent.owner === viewer && host(agent.relay) === here);
   return match?.key ?? null;
+}
+
+/** The viewer's agent called `name` (as the server recorded the review's
+ * producer or executor), running here in the community at `origin`:
+ * `{ key, pubkey }`, or null. `agents` is Buzz's list of agents here (with
+ * names); `running` the ones running now. */
+function reviewWakeNamed(agents, running, name, viewer, origin) {
+  const wanted = typeof name === "string" ? name.trim().toLowerCase() : "";
+  if (!wanted || wanted.length > 200) return null;
+  for (const agent of agents ?? []) {
+    if (!agent || typeof agent.name !== "string" || agent.name.trim().toLowerCase() !== wanted || (viewer && agent.owner !== viewer)) continue;
+    const pubkey = String(agent.pubkey ?? "").toLowerCase();
+    const key = REVIEW_WAKE_HEX.test(pubkey) ? reviewWakeAgent(running, pubkey, viewer, origin) : null;
+    if (key) return { key, pubkey };
+  }
+  return null;
 }
 
 const REVIEW_WAKE_VERBS = Object.freeze({ approved: "approved", changes_requested: "asked for changes on", rejected: "rejected" });
@@ -8834,7 +9092,7 @@ function reviewWakeText(decisions) {
 /** Remembers where each review was posted and, when a decision on it is saved,
  * wakes the agent that posted it there. `agents` and `relay`: the plugin's own
  * services (getters, so a missing one is only no wake); `report` hears a refused wake. */
-function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
+function reviewWaker({ agents, relay, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
   const places = new Map();
   const placeId = (assetId, agent, root) => JSON.stringify([assetId, agent, root]);
   let disposed = false;
@@ -8843,12 +9101,17 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
   const viewing = () => {
     try {
       const connection = relay?.()?.snapshot?.();
-      return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", session: connection?.session, running: agents?.()?.snapshot?.()?.running ?? [] };
+      const snapshot = agents?.()?.snapshot?.();
+      return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", session: connection?.session, running: snapshot?.running ?? [], agents: snapshot?.agents ?? [] };
     } catch { return { viewer: null, origin: "", running: [] }; }
   };
   const current = (view, batch) => view.session && view.session === batch.session
     && view.viewer === batch.viewer && view.origin === batch.origin
     && reviewWakeAgent(view.running, batch.place.agent, view.viewer, view.origin) === batch.place.key;
+  const remembered = (id, view) => {
+    const seen = places.get(id);
+    return seen && current(view, seen) ? seen.place : null;
+  };
   const flush = async (id) => {
     const batch = batches.get(id);
     batches.delete(id);
@@ -8864,6 +9127,25 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       report?.(Object.assign(new Error(`Could not wake ${batch.place.key.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
     }
   };
+  const enqueue = (place, saved, once, { viewer, origin, running, session }) => {
+    const key = reviewWakeAgent(running, place.agent, viewer, origin);
+    if (!key || !session || disposed || woken.has(once)) return;
+    woken.add(once);
+    while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
+    const id = JSON.stringify([viewer, origin, key, place.channel, place.root]);
+    let batch = batches.get(id);
+    if (batch && batch.session !== session) {
+      clearTimer(batch.timer);
+      batches.delete(id);
+      batch = null;
+    }
+    if (!batch) {
+      batch = { viewer, origin, session, place: { ...place, key }, decisions: [], timer: null };
+      batches.set(id, batch);
+      batch.timer = setTimer(() => flush(id), batchMs);
+    }
+    batch.decisions.push(saved);
+  };
   return {
     /** A chat message carries review `assetId`: remembered when its author is
      * one of the viewer's agents running here. Distinct threads keep distinct locations. */
@@ -8871,35 +9153,63 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       if (typeof assetId !== "string" || !assetId) return;
       const place = reviewWakePlace(message);
       if (!place) return;
-      const { viewer, origin, running } = viewing();
+      const { viewer, origin, running, session } = viewing();
       const key = reviewWakeAgent(running, place.agent, viewer, origin);
       if (!key) return;
       const id = placeId(assetId, place.agent, place.root);
       places.delete(id);
-      places.set(id, { ...place, key });
+      places.set(id, { viewer, origin, session, place: { ...place, key } });
       while (places.size > REVIEW_WAKE_PLACES) places.delete(places.keys().next().value);
     },
     /** A decision this copy saved (the store's `onDecided`). */
     decided(saved) {
       const source = saved?.wakeOrigin;
       if (!source || !REVIEW_WAKE_HEX.test(source.agent) || !REVIEW_WAKE_HEX.test(source.root)) return;
-      const place = places.get(placeId(saved.assetId, source.agent, source.root));
+      const view = viewing();
+      const place = remembered(placeId(saved.assetId, source.agent, source.root), view);
       if (!place || !REVIEW_WAKE_VERBS[saved.verdict]) return;
       const once = saved.decision?.id ?? `${saved.businessId}/${saved.assetId}/${saved.key}/${saved.verdict}`;
-      if (woken.has(once)) return;
-      woken.add(once);
-      // The agent may have stopped since the card showed: ask again now.
-      const { viewer, origin, running, session } = viewing();
-      const key = reviewWakeAgent(running, place.agent, viewer, origin);
-      if (!key || !session) return;
-      const id = JSON.stringify([viewer, origin, key, place.channel, place.root]);
-      let batch = batches.get(id);
-      if (!batch) {
-        batch = { viewer, origin, session, place: { ...place, key }, decisions: [], timer: null };
-        batches.set(id, batch);
-        batch.timer = setTimer(() => flush(id), batchMs);
+      enqueue(place, saved, once, view);
+    },
+    /** The publishing metadata is a hint. Confirm the version's producer and
+     * thread, then require an observed Review link from that agent there. */
+    async heard(entry) {
+      if (!entry?.decisionId || woken.has(entry.decisionId) || !REVIEW_WAKE_VERBS[entry.verdict]) return;
+      const view = viewing();
+      const buzz = entry.buzz ?? {};
+      const named = reviewWakeNamed(view.agents, view.running, entry.producerAgent, view.viewer, view.origin)
+        ?? reviewWakeNamed(view.agents, view.running, entry.executorAgent, view.viewer, view.origin);
+      const agent = buzz.agent || named?.pubkey;
+      const key = reviewWakeAgent(view.running, agent, view.viewer, view.origin);
+      if (!key || !view.session || !REVIEW_WAKE_HEX.test(agent)) return;
+      const review = await openReview?.({ businessId: entry.businessId, assetId: entry.assetId });
+      if (!review || review.assetId !== entry.assetId || review.businessId !== entry.businessId) return;
+      const item = review.items?.find(it => it.key === entry.itemKey && it.version === entry.version);
+      const root = item?.threadId;
+      if (item?.producer?.verified?.agentKey !== true || item.producer.agentKey !== agent || !REVIEW_WAKE_HEX.test(root)) return;
+      if (buzz.root && buzz.root !== root) return;
+      const observed = remembered(placeId(entry.assetId, agent, root), view);
+      const channel = observed?.channel ?? buzz.channel;
+      if (!channel || typeof channel !== "string" || channel.length > 200 || (buzz.channel && buzz.channel !== channel)) return;
+      const place = { agent, channel, root, key };
+      const batch = { ...view, place };
+      if (disposed || !current(viewing(), batch)) return;
+      if (!observed) {
+        const scope = { kinds: [9], authors: [agent], "#h": [channel] };
+        const posts = await view.session.readRemote([{ ...scope, ids: [root], limit: 1 }, { ...scope, "#e": [root], limit: 20 }]);
+        const posted = posts.some(event => event.kind === 9 && event.pubkey === agent
+          && event.tags?.find(tag => tag[0] === "h")?.[1] === channel
+          && (event.id === root || event.tags.some(tag => tag[0] === "e" && tag[1] === root && tag[3] === "root"))
+          && reviewLinksIn(event.content).some(url => reviewLocator(url)?.assetId === entry.assetId));
+        if (!posted || disposed || !current(viewing(), batch)) return;
       }
-      batch.decisions.push(saved);
+      enqueue(place, { businessId: entry.businessId, businessName: entry.businessName, assetId: entry.assetId,
+        key: entry.itemKey, verdict: entry.verdict, title: entry.title, decision: { id: entry.decisionId, reviewer: entry.reviewer } }, entry.decisionId, view);
+    },
+    /** Whether one of the viewer's agents runs here: when none does, there is nothing to wake. */
+    awake() {
+      const { viewer, running } = viewing();
+      return running.some((agent) => agent?.key && (!viewer || agent.owner === viewer));
     },
     dispose() {
       disposed = true;
@@ -8910,14 +9220,244 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
   };
 }
 
+/** Reads the server's decision feed for the waker, from a cursor kept on this
+ * computer (localStorage, as the plugin keeps its other small state). `call`
+ * is the plugin's own MCP call as the signed-in person; `awake` says whether
+ * any agent here could be woken (nothing is read otherwise). The first read
+ * only takes `latestSeq`, so decisions from before never wake anyone; a server
+ * without the tool, or any refusal, is silently nothing. One read in flight. */
+function reviewDecisionFeed({ call, waker, awake = () => waker?.awake?.() ?? false, storage = () => globalThis.localStorage, key = REVIEW_FEED_SEEN_KEY, pages = REVIEW_FEED_PAGES } = {}) {
+  let flight = null;
+  const disk = () => { try { return storage?.(); } catch { return undefined; } };
+  const cursor = () => {
+    try {
+      const value = JSON.parse(disk()?.getItem(key) ?? "null");
+      return Number.isSafeInteger(value?.seq) && value.seq >= 0 ? value.seq : null;
+    } catch { return null; }
+  };
+  const remember = (seq) => { try { disk()?.setItem(key, JSON.stringify({ v: 1, seq })); } catch {} };
+  const seqOf = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const read = async (args) => {
+    const data = readAnswer(await call(REVIEW_FEED_TOOL, args));
+    const latestSeq = seqOf(data?.latestSeq);
+    if (latestSeq === null) return null;
+    return { latestSeq, more: data.more === true, decisions: Array.isArray(data.decisions) ? data.decisions : [] };
+  };
+  const run = async () => {
+    if (!awake()) return;
+    let seq = cursor();
+    if (seq === null) {
+      const start = await read({});
+      if (start) remember(start.latestSeq);
+      return;
+    }
+    for (let page = 0; page < pages; page++) {
+      const feed = await read({ afterSeq: seq });
+      if (!feed) return;
+      for (const entry of feed.decisions) {
+        try { await waker.heard(entry); } catch {}
+        seq = Math.max(seq, seqOf(entry?.seq) ?? seq);
+      }
+      if (!feed.more) seq = Math.max(seq, feed.latestSeq);
+      remember(seq);
+      if (!feed.more) return;
+    }
+  };
+  return {
+    /** One read of everything new, on the badge's poll. Never throws. */
+    poll() {
+      if (!flight) flight = run().catch(() => {}).finally(() => { flight = null; });
+      return flight;
+    },
+    /** The cursor on this computer, or null before the first read. */
+    get cursor() { return cursor(); },
+  };
+}
+
+// ---- Reports: what jobs tell you, apart from the Reviews you decide ----------
+// A report (list_reviews kind "report") is only read: nothing to approve. Each
+// person marks a report read by opening it and Done to take it off their own
+// list (mark_report); a newer version comes back. "For me" holds the reports
+// whose job sends to you or names nobody; "Everyone" holds every report.
+
+/** Unread for you: not yet read or marked Done. */
+function coreReportIsNew(report) {
+  return !!report && !report.voided && report.read !== true && report.done !== true;
+}
+
+/** Reports of every business, newest first; Done ones only with `showDone`. */
+function coreReportsShown(lists, { showDone = false } = {}) {
+  const time = (report) => Date.parse(report?.updatedAt ?? "") || 0;
+  return lists.flatMap((list) => list.reports.map((report) => ({ ...report, businessId: list.businessId, businessName: list.businessName })))
+    .filter((report) => !report.voided && (showDone || report.done !== true))
+    .sort((a, b) => time(b) - time(a));
+}
+
+/** One store per bridge call: the signed-in person's businesses, and each one's reports for "me" or "all". */
+function coreReportsData(call, { maxBusinesses = 8 } = {}) {
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  // readAnswer throws Black 4's own refusal.
+  const dataOf = (result) => {
+    const data = readAnswer(result);
+    return data?.data && data.kind === undefined ? data.data : data;
+  };
+  let businesses = null;
+  const lists = new Map(); // who -> { lists: [{ businessId, businessName, reports }], loading, error, loaded }
+  const flights = new Map();
+  const state = (who) => lists.get(who) ?? { lists: [], loading: false, error: null, loaded: false };
+
+  const load = (who = "me", { force = false } = {}) => {
+    const now = state(who);
+    if (now.loaded && !force) return Promise.resolve(now);
+    if (flights.has(who)) return flights.get(who);
+    lists.set(who, { ...now, loading: true, error: null });
+    emit();
+    const flight = (async () => {
+      try {
+        if (!businesses || force) {
+          const answer = dataOf(await call("list_businesses", {}));
+          businesses = (answer?.businesses ?? []).filter((row) => typeof row?.businessId === "string").slice(0, maxBusinesses);
+        }
+        const read = await Promise.all(businesses.map(async (business) => {
+          const answer = dataOf(await call("list_reviews", { businessId: business.businessId, kind: "report", limit: 30, ...(who === "me" ? { to: "me" } : {}) }));
+          // An older Platform Control ignores kind: keep only what it marks a report.
+          const reports = (answer?.reviews ?? []).filter((report) => report && (!report.kind || report.kind === "report"));
+          return { businessId: business.businessId, businessName: business.name ?? "", reports };
+        }));
+        lists.set(who, { lists: read, loading: false, error: null, loaded: true });
+      } catch (error) {
+        lists.set(who, { ...state(who), loading: false, error });
+      } finally {
+        flights.delete(who);
+        emit();
+      }
+      return state(who);
+    })();
+    flights.set(who, flight);
+    return flight;
+  };
+
+  /** Your own read, Done or back on your list: shown at once, put back if Black 4 refuses. */
+  const mark = async (businessId, reportId, as) => {
+    const before = new Map([...lists].map(([who, entry]) => [who, entry]));
+    const patch = (report) => report.id !== reportId ? report
+      : as === "new" ? { ...report, read: false, done: false }
+      : { ...report, read: true, done: as === "done" ? true : !!report.done };
+    for (const [who, entry] of lists) {
+      lists.set(who, { ...entry, lists: entry.lists.map((list) => list.businessId !== businessId ? list : { ...list, reports: list.reports.map(patch) }) });
+    }
+    emit();
+    try {
+      return dataOf(await call("mark_report", { businessId, reviewId: reportId, as }));
+    } catch (error) {
+      for (const [who, entry] of before) lists.set(who, entry);
+      emit();
+      throw error;
+    }
+  };
+
+  return {
+    load,
+    mark,
+    state,
+    unread: () => coreReportsShown(state("me").lists).filter(coreReportIsNew).length,
+    reset() { businesses = null; lists.clear(); flights.clear(); emit(); },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+  };
+}
+
+/** The Reports dock page and its badge. `ReviewItem` draws the report's own page; its footer is Done, never Approve. */
+function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, NotConnected, accountActions = () => [], say = () => {} }) {
+  const h = React.createElement;
+  const useReports = () => {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => reports.subscribe(() => setTick((n) => n + 1)), []);
+  };
+  const markAs = (report, as) => { void reports.mark(report.businessId, report.id, as).catch((error) => say(String(error?.message ?? "Couldn't save that. Try again."))); };
+  const age = (iso) => {
+    const ms = Date.now() - (Date.parse(iso ?? "") || 0);
+    if (!iso || !Number.isFinite(ms)) return "";
+    const minutes = Math.round(ms / 60000);
+    if (minutes < 60) return `${Math.max(1, minutes)} min ago`;
+    const hours = Math.round(minutes / 60);
+    return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
+  };
+
+  function ReportsPage() {
+    useReports();
+    const link = useConnection();
+    const [who, setWho] = React.useState("me");
+    const [showDone, setShowDone] = React.useState(false);
+    const [openId, setOpenId] = React.useState(null);
+    const connected = link.status === "connected";
+    React.useEffect(() => { if (connected) void reports.load(who); }, [who, connected]);
+    const now = reports.state(who);
+    const all = coreReportsShown(now.lists, { showDone: true });
+    const shown = coreReportsShown(now.lists, { showDone });
+    const doneCount = all.filter((report) => report.done === true).length;
+    const several = now.lists.length > 1;
+    const open = all.find((report) => report.id === openId) ?? null;
+    const openReport = (report) => {
+      setOpenId(report.id);
+      if (!report.read && !report.done) markAs(report, "read");
+    };
+
+    let list;
+    if (!connected) list = h(NotConnected, { link });
+    else if (now.error && !now.loaded) list = h(ui.Failure, { message: String(now.error.message ?? now.error).slice(0, 300), retry: () => void reports.load(who, { force: true }), retryLabel: "Try again" });
+    else if (!now.loaded) list = h(ui.Skeleton, { layout: "list" });
+    else if (!shown.length) list = h(ui.EmptyState, { glyph: "inbox", title: all.length ? "All done" : "No reports yet",
+      description: all.length ? "Every report here is off your list." : who === "me" ? "Reports your jobs send to you show here." : "Reports from your jobs show here.", frame: "none" });
+    else list = h(ui.ListGroup, null, ...shown.map((report) => h(ui.SelectRow, {
+      key: `${report.businessId}/${report.id}`,
+      title: report.title || "Report",
+      subtitle: [report.job?.name, several ? report.businessName : null].filter(Boolean).join(" · ") || undefined,
+      meta: age(report.updatedAt),
+      selected: report.id === openId,
+      chips: coreReportIsNew(report) ? [{ label: "New", tone: "blue" }] : report.done ? [{ label: "Done" }] : undefined,
+      onOpen: () => openReport(report),
+    })));
+
+    const listHeader = connected ? h(ui.Stack, { gap: 2 },
+      h(ui.Tabs, { label: "Whose reports", value: who, items: [{ value: "me", label: "For me" }, { value: "all", label: "Everyone" }],
+        onChange: (value) => { setWho(value); setOpenId(null); } }),
+      doneCount ? h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`) : null) : null;
+
+    const bar = open ? h(ui.DecisionBar, { status: ui.Caption(open.done ? "Done: off your list until a newer report" : "A report: nothing to approve") },
+      h(ui.Button, { key: "done", variant: open.done ? "outline" : "prominent", onClick: () => markAs(open, open.done ? "new" : "done") }, open.done ? "Back on my list" : "Done")) : null;
+    const detail = open
+      ? h(ReviewItem, { key: `${open.businessId}/${open.id}`, entry: { businessId: open.businessId, assetId: open.id }, bar, onBack: () => setOpenId(null) })
+      : h(ui.EmptyState, { glyph: "inbox", title: shown.length ? "Choose a report" : "Nothing to read", description: "Reports are what your jobs tell you. There's nothing to approve here.", frame: "none" });
+    const unread = reports.unread();
+    return h(ui.Page, { label: "Reports", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reports", glyph: "inbox", transparent: true,
+      meta: connected && now.loaded ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
+      actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => void reports.load(who, { force: true }) })] }) },
+      h(ui.Split, { key: "split", label: "Reports", list, listHeader, detail, showing: !!open }));
+  }
+
+  /** New reports for you; nothing while not connected (Reviews' badge already asks you to sign in). */
+  function ReportsBadge() {
+    useReports();
+    const link = useConnection();
+    React.useEffect(() => { if (link.status === "connected") void reports.load("me"); }, [link.status]);
+    const unread = link.status === "connected" ? reports.unread() : 0;
+    return unread ? ui.CountBadge({ count: unread, label: `${unread} new Black 4 report${unread === 1 ? "" : "s"}` }) : null;
+  }
+
+  return { ReportsPage, ReportsBadge };
+}
+
+export { coreReportIsNew, coreReportsShown, coreReportsData, coreReportsScreens };
+
 // ---- Reviews: what it gives Buzz -----------------------------------------------
 // The dock page (Activity's list and preview), the side panel, the message
-// card, the Team sidebar's Decisions section, key commands and OS
-// notifications. Started in its own scope (reviewsSlot), so a fault here is
-// reported in Settings and never stops the MCP connection or the agent tools.
+// card, key commands and OS notifications. Started in its own scope
+// (reviewsSlot), so a fault here is reported in Settings and never stops the
+// MCP connection or the agent tools.
 
-/** Services Reviews needs. The rest (navigation, shortcuts, notifications,
- * sidebarSections) it reads with ctx.reflect.get and uses when Buzz has them:
+/** Services Reviews needs. The rest (navigation, shortcuts, notifications)
+ * it reads with ctx.reflect.get and uses when Buzz has them:
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
@@ -8989,8 +9529,10 @@ function reviewsPart(ctx, bridge, services = {}) {
   const store = reviewData(bridge.call, bridge.timing ?? {});
   // A decision saved here wakes the agent that posted the review (its own thread).
   const service = (name) => () => { try { return ctx[name]; } catch { return undefined; } };
-  const waker = reviewWaker({ agents: services.agents ?? service("agents"), relay: services.relay ?? service("relay"), report: bridge.reportWake, ...(bridge.wakeTiming ?? {}) });
+  const waker = reviewWaker({ openReview: locator => store.open(locator, { fresh: true }), agents: services.agents ?? service("agents"), relay: services.relay ?? service("relay"), report: bridge.reportWake, ...(bridge.wakeTiming ?? {}) });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
+  // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
+  const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });
   /** A service Buzz may not have: undefined when it is missing. */
   const optional = (name) => { try { return ctx.reflect?.get?.(name) ?? undefined; } catch { return undefined; } };
   const pluginId = ctx.pluginOwner?.id ?? "ai.black4";
@@ -9263,6 +9805,18 @@ function reviewsPart(ctx, bridge, services = {}) {
   }
 
   ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: true, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
+  // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
+  const reportsData = coreReportsData(bridge.call);
+  const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
+    say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
+  ctx.pages.register({ id: "reports", title: "Reports", placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
+  // New reports arrive with the queue's poll, at most every five minutes.
+  let reportsReadAt = 0;
+  own(bridge.queue.subscribe(() => {
+    if (Date.now() - reportsReadAt < 5 * 60 * 1000) return;
+    reportsReadAt = Date.now();
+    void reportsData.load("me", { force: true });
+  }));
   ctx.panels.register({
     id: "reviews", title: "Black 4 Reviews", order: 0,
     matches: (target) => Boolean(reviewUrl(target)),
@@ -9380,26 +9934,6 @@ function reviewsPart(ctx, bridge, services = {}) {
     });
   }
 
-  // ---- the Team sidebar: Decisions, one row per business --------------------------
-  let sidebarRows = [];
-  let sidebarRevision = -1;
-  const rowsNow = () => {
-    if (sidebarRevision !== store.revision) {
-      sidebarRevision = store.revision;
-      // The server's counts for every business, not what the capped list holds.
-      const next = reviewBusinessCounts(store.queue).map((business) => ({ id: business.businessId, label: business.businessName, count: business.count }));
-      if (JSON.stringify(next) !== JSON.stringify(sidebarRows)) sidebarRows = next;
-    }
-    return sidebarRows;
-  };
-  try {
-    optional("sidebarSections")?.register?.({
-      version: 1, id: "decisions", title: "Decisions", icon: h(ui.Glyph, { name: "decisions" }),
-      rows: { snapshot: rowsNow, subscribe: (listener) => store.subscribe(listener) },
-      select: (row) => pageTarget({ business: row.id }),
-    });
-  } catch (error) { bridge.report?.(error); }
-
   // ---- key commands: J/K or arrows to move, A approve, C ask for changes ----------
   const navigationService = optional("navigation");
   const onReviewsPage = () => {
@@ -9447,7 +9981,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     waitingNotes = notifications?.register?.({ id: "decisions", label: "Black 4 decisions waiting" }) ?? null;
     blockedNotes = notifications?.register?.({ id: "decisions-blocked", label: "Black 4 approved work blocked" }) ?? null;
   } catch (error) { bridge.report?.(error); }
-  own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); }));
+  own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); void feed.poll(); }));
   // ---- the open community: its one business is what Reviews shows first ------
   // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
   // community recorded for exactly one business, Reviews opens on that
@@ -9488,6 +10022,8 @@ function reviewsPart(ctx, bridge, services = {}) {
       setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
       placed = { host: null, filter: null };
       businessNames.clear();
+      reportsData.reset();
+      reportsReadAt = 0;
     }
     lastStatus = status;
     if (status === "connected") void placeCommunity();
@@ -9547,7 +10083,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent };
+export { reviewScreens, reviewReplaces, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Agents Work: bundled explainer guide & setup summary ----------------
@@ -11737,8 +12273,7 @@ export { agentBuilderScreens };
 // Pure helpers and Buzz UI kit screens (kit/buzz-ui.js only) for the
 // admin-prepared personal assistant handoff:
 // 1. Admin / Black 4 staff creates a pending cloud_agent_assignment for a
-//    teammate on <Company> Cloud (funded by the company cloud pool, optional
-//    tool cap, private owner-only DM/Bestie).
+//    teammate on <Company> Cloud (funded by the company cloud pool by default).
 // 2. Teammate sees "Your personal assistant is ready" at the top of Black 4
 //    Team Agents (and Settings), clicks Accept, and Buzz creates the agent
 //    under their own Buzz key so stock Buzz lets them DM it and set it as
@@ -12159,7 +12694,7 @@ function personalAssignmentScreens(React) {
             tone: "green",
             title: "Uses their Black 4 access",
             lead: "Runs under their own Buzz identity and uses their existing Black 4 account access once accepted.",
-          }, Caption("Only they can DM it or set it as their Bestie. Personal Gmail and Calendar stay off until they allow them on My profile.")),
+          }, Caption("The assistant can answer DMs from your teammate and from other agents they own. Your teammate can set it as their Bestie and approve access to personal Gmail and Calendar in My profile.")),
           h(Disclosure, { title: "Advanced options (runtime & funding)" },
             h(Group, null,
               h(Row, {

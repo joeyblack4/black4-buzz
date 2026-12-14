@@ -12,7 +12,7 @@ const GRANT = "https://review-content.example.test/v/grant-secret/hero.png";
 const META = { "ai.black4/review-card": { decisionTokens: { hero: { token: TOKEN, version: 1, expiresAt: "2099-01-01T00:00:00Z" } }, previews: { hero: { url: GRANT, contentType: "image/png" } } } };
 const review = { kind: "black4_review", businessId: "business-sample", assetId: "rv_sample", items: [] };
 
-async function harness(t, { tools, answer, kind = "staff" } = {}) {
+async function harness(t, { tools, answer, kind = "staff", running = [] } = {}) {
   const { apply, signInStore } = await freshPlugin();
   const registered = new Map();
   const authkit = fakeAuthKit();
@@ -29,7 +29,7 @@ async function harness(t, { tools, answer, kind = "staff" } = {}) {
   const h = (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() }, children: children.flat() });
   const ctx = {
     react: { createElement: h, useState: (v) => [v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: () => "id", useMemo: (fn) => fn(), useCallback: (fn) => fn, Fragment: "f", Component: class { constructor(props) { this.props = props; } } },
-    agents: { snapshot: () => ({ running: [] }), addTool: (tool) => { registered.set(tool.name, tool); return () => registered.delete(tool.name); }, register: () => {} },
+    agents: { snapshot: () => ({ running }), addTool: (tool) => { registered.set(tool.name, tool); return () => registered.delete(tool.name); }, register: () => {} },
     settingsCards: { register() {} }, pages: { register() {} }, panels: { register() {} },
     conversation: { registerLink() {}, registerLinkPreview() {} },
     browser: { available: false },
@@ -122,6 +122,32 @@ test("a review an agent raises points back to its conversation: start_review def
   assert.equal(args[2].threadId, "chosen", "the agent's own choice stands");
   assert.equal(args[3].arguments.threadId, "root-9", "through call_tool too");
   assert.equal("threadId" in args[4], false, "outside a conversation, nothing is added");
+});
+
+test("start_review from an agent running here tells the server where the review is posted, in _meta, so a decision from any device can wake it", async (t) => {
+  const AGENT = "b".repeat(64);
+  const ROOT = "d".repeat(64);
+  const seen = [];
+  const answer = (message) => {
+    if (message.method === "tools/call") seen.push({ name: message.params.name, meta: message.params._meta ?? null });
+    return { result: { content: [{ type: "text", text: "ok" }] } };
+  };
+  const app = await harness(t, { tools: [listed("start_review"), listed("call_tool"), listed("get_review")], answer, running: [{ key: "agent", pubkey: AGENT, owner: "a".repeat(64), relay: "wss://example.test" }] });
+  const place = { channel: "chan-1", root: ROOT, agent: AGENT };
+  await app.registered.get("black4_start_review").call({ key: "agent" }, { channel: "chan-1", root: ROOT }, { businessId: "b" });
+  await app.registered.get("black4_call_tool").call({ key: "agent" }, { channel: "chan-1", root: ROOT }, { name: "start_review", arguments: { businessId: "b" } });
+  await app.registered.get("black4_start_review").call({ key: "agent" }, { channel: "chan-1" }, { businessId: "b" });
+  await app.registered.get("black4_start_review").call({ key: "stranger" }, { channel: "chan-1", root: ROOT }, { businessId: "b" });
+  await app.registered.get("black4_start_review").call({ key: "agent" }, {}, { businessId: "b" });
+  await app.registered.get("black4_get_review").call({ key: "agent" }, { channel: "chan-1", root: ROOT }, { assetId: "rv_1" });
+  const calls = seen.filter((entry) => ["start_review", "call_tool", "get_review"].includes(entry.name));
+  assert.deepEqual(calls[0], { name: "start_review", meta: { "ai.black4/buzz-place": place } }, "its channel, thread and key");
+  assert.deepEqual(calls[1], { name: "call_tool", meta: { "ai.black4/buzz-place": place } }, "through call_tool too");
+  assert.deepEqual(calls[2].meta, { "ai.black4/buzz-place": { ...place, root: null } }, "outside a thread: the channel and key alone");
+  assert.deepEqual(calls[3].meta, { "ai.black4/buzz-place": { channel: "chan-1", root: ROOT } }, "a caller Buzz is not running here: only the passive place every write carries, no key");
+  assert.equal(calls[4].meta, null, "outside a conversation: nothing");
+  assert.equal(calls[5].meta, null, "only start_review carries it");
+  assert.deepEqual(app.mcp.calls.filter((call) => call.method === "tools/call" && call.params?.name === "start_review").map((call) => call.params.arguments.threadId), [ROOT, "chan-1", ROOT, undefined], "the thread routing is as before");
 });
 
 test("customer review publication omits Buzz thread routing and keeps the job and review inputs", async (t) => {

@@ -91,6 +91,7 @@ for (const plugin of plugins as { id: string; title: string; file: string }[]) {
     expect(failedChildren, `${plugin.title} had failed child scopes: ${failedChildren.join(", ")}`).toEqual([]);
     const contributed = registered.some((entry) => entry.plugin === plugin.id);
     if (plugin.id === "ai.black4.staff") expect(contributed, "signed-out Staff stays hidden").toBe(false);
+    else if (plugin.id === "ai.black4.plugin-qa") expect(contributed, "signed-out Plugin QA stays hidden").toBe(false);
     else expect(contributed, `${plugin.title} registered nothing`).toBe(true);
     if (plugin.id === "ai.black4") {
       expect(

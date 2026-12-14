@@ -206,6 +206,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
   let origin = initialOrigin;
   const relayListeners = new Set();
   const panels = new Map();
+  const services = new Map();
   let settingsCard = null;
   let cleanup = null;
 
@@ -213,6 +214,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
   const ctx = {
     react: ui.React,
     pluginOwner: { id: "ai.black4", revision: "test" },
+    provide: (name, value) => services.set(name, value),
     host: { request: net.request },
     agents: {
       snapshot: () => ({ running: [], agents: [] }),
@@ -244,7 +246,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
     for (const listener of [...relayListeners]) listener();
   };
 
-  return { ui, panels, settingsCard, setOrigin };
+  return { ui, panels, services, settingsCard, setOrigin };
 }
 
 test("Black 4 Core registers a global top-bar toolbar launcher that works signed out and updates for the customer's business", async (t) => {
@@ -335,4 +337,24 @@ test("top-bar launcher follows Buzz community switches live for staff", async (t
   const larkLink = staff.ui.find(second.tree, (n) => n.type === "a");
   assert.equal(larkLink.props.href, `${BLACK4_APP_URL}/businesses/biz_larkfield`);
   assert.equal(larkLink.props.title, "Open Larkfield in Black 4");
+});
+
+test("one Black 4 button: the web link steps aside while Staff's side panel is in the top bar", async (t) => {
+  const staff = await mountPlugin(t, { account: { kind: "staff", email: "operator@black4.example" }, businesses: [] });
+  const panel = staff.panels.get("black4-app");
+  const link = () => {
+    staff.ui.reset();
+    const view = staff.ui.render(panel.toolbar);
+    view.cleanup();
+    return staff.ui.find(view.tree, (n) => n.type === "a") ?? null;
+  };
+  assert.ok(link(), "the web link shows on its own");
+  const bridge = staff.services.get("black4Staff").attach({ hosts: [], request: async () => { throw new Error("unused"); } });
+  bridge.panelShown(true);
+  assert.equal(link(), null, "Staff's panel has the [4]; no second one");
+  bridge.panelShown(false);
+  assert.ok(link(), "back when the panel goes");
+  bridge.panelShown(true);
+  bridge.dispose();
+  assert.ok(link(), "and when Staff disconnects");
 });

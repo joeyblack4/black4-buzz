@@ -388,6 +388,36 @@
         "agents.register(0).tabs[].role": "settings"
       }
     },
+    "ai.black4.plugin-qa": {
+      "title": "Black 4 Plugin QA",
+      "dir": "plugins/plugin-qa",
+      "inject": ["react", "navigation"],
+      "aliases": {},
+      "manifest": ["id", "name", "apiVersion", "description", "updates.defaultEnabled"],
+      "uses": [
+        "react", "effect", "on", "reflect.get", "plugin",
+        "navigation.open", "navigation.snapshot", "navigation.snapshot=>.entry", "navigation.snapshot=>.status",
+        "settingsCards.register",
+        "agents.addTool", "agents.addTool(0).call(0).pubkey", "agents.addTool(0).call(0).key", "agents.addTool(0).call(0).owner",
+        "agents.addTool(0).call(0).signal", "agents.addTool(0).call(0).plugins", "agents.tools",
+        "pages.snapshot", "panels.snapshot", "panels.requestOpen", "settingsCards.snapshot",
+        "pages.register", "sidebarSections.register", "agents.addTool(0).call(0).publishChecked", "agents.addTool(0).call(0).query",
+        "relay.snapshot", "relay.snapshot=>.viewer", "relay.snapshot=>.scope",
+        "relay.snapshot=>.session.channels.list", "relay.snapshot=>.session.channels.list=>.channels"
+      ],
+      "provides": {
+        "settingsCards.register(0)": ["id", "title", "component"],
+        "agents.addTool(0)": ["name", "description", "inputSchema", "call"],
+        "pages.register(0)": ["id", "title", "primary", "placement", "layout", "icon", "component"],
+        "sidebarSections.register(0)": ["version", "id", "title", "icon", "rows", "select", "actions"],
+        "sidebarSections.register(0).rows": ["snapshot", "subscribe"]
+      },
+      "accepts": {
+        "pages.register(0).placement": "dock",
+        "pages.register(0).layout": "workspace",
+        "sidebarSections.register(0).version": 1
+      }
+    },
     "ai.black4.staff": {
       "title": "Black 4 Staff",
       "dir": "plugins/staff",

@@ -19,7 +19,6 @@
     "get_context_deliveries": { "tabs": ["context"], "sends": ["businessId", "limit"] },
     "recall_context": { "tabs": ["context"], "sends": ["businessId", "query"] },
     "save_context_document": { "tabs": ["context"], "sends": ["businessId", "path", "newPath", "title", "description", "body", "audience", "note", "expectedRevision", "contextMetadata", "file", "agent", "model", "requestedBy"] },
-    "prepare_context_upload": { "tabs": ["context"], "sends": ["businessId", "path", "name", "contentType", "sizeBytes", "sha256"] },
     "archive_context_document": { "tabs": ["context"], "sends": ["businessId", "path", "expectedRevision", "note", "agent", "model", "requestedBy"] },
     "list_reviews": { "tabs": ["reviews", "reports"], "sends": ["businessId", "limit", "kind", "job", "label", "goal", "agent", "for", "approver", "decidedBy", "to"] },
     "list_standing_work_labels": { "tabs": ["reviews"], "sends": [] },

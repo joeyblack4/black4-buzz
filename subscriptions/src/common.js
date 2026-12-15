@@ -1169,20 +1169,28 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           border: tone === "attention" ? undefined : "1px solid var(--border-standard)" } }, String(count)) : null) : null,
       h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: spaced ? "0.625rem" : "var(--space-1)" } }, ...each(children)));
 
+  /** Whether the element is narrower than `width`, measured itself: a panel can be narrow in a wide window. */
+  const useNarrow = (box, width) => {
+    const [narrow, setNarrow] = React.useState(false);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const measure = () => setNarrow(node.clientWidth < width);
+      measure();
+      const watch = new ResizeObserver(measure);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    return narrow;
+  };
+
   /** Activity's workspace: the list pane beside the preview (Inbox.module.css
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
    * bottom of the queue rail (e.g. keyboard shortcuts). */
   const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
     const box = React.useRef(null);
-    const [narrow, setNarrow] = React.useState(false);
-    React.useLayoutEffect(() => {
-      const node = box.current;
-      if (!node || typeof ResizeObserver !== "function") return undefined;
-      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 720));
-      watch.observe(node);
-      return () => watch.disconnect();
-    }, []);
+    const narrow = useNarrow(box, 720);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
       // `collapsed`: the detail takes the whole width (Reviews' focus on one item).
@@ -1545,6 +1553,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const agentPaneCss = `
 .b4copy-page-side { position: relative; min-height: 0; min-width: 0; border-inline-start: 1px solid var(--border-standard); }
 @media (max-width: 52rem) { .b4copy-page-side { border-inline-start: 0; } }
+.b4copy-page-browse[data-narrow][data-side] { grid-template-columns: minmax(0, 1fr); }
+.b4copy-page-browse[data-narrow][data-side] > .b4copy-page-main { display: none; }
+.b4copy-page-browse[data-narrow] > .b4copy-page-side { border-inline-start: 0; }
 `;
   const CopiedStyles = () => h("style", null, COPIED_CSS + agentPaneCss);
 
@@ -1612,10 +1623,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       : h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
           h("div", { className: "panel-header-title" }, lead));
   };
-  const AgentBrowse = ({ label, art, tabs, action, side, children }) =>
-    h("div", { className: "h-full min-h-0" },
+  // Buzz's own rule gives `side` the whole page in a narrow window; here the page can also be a narrow
+  // panel in a wide one, so its own width decides. Closing `side` brings the list back as it was.
+  const AgentBrowse = ({ label, art, tabs, action, side, children }) => {
+    const box = React.useRef(null);
+    const narrow = useNarrow(box, 720);
+    return h("div", { ref: box, className: "h-full min-h-0" },
       h(CopiedStyles),
-      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined },
+      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined, "data-narrow": narrow ? "" : undefined },
         h("div", { className: copied("page", "main") },
           h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label },
             h("div", { className: "flex h-full min-h-0 flex-col" },
@@ -1626,6 +1641,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                     tabs || action ? h("div", { className: "flex flex-wrap items-center justify-between gap-3" }, tabs ?? null, action ?? null) : null,
                     ...each(children))))))),
         side ?? null));
+  };
 
   /** Agents grid gap and the design system's auto-fit component tracks. */
   const Columns = ({ label, min = "14rem", children }) =>
@@ -1637,14 +1653,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * right-hand Buzz card inspector (collapsing cleanly on narrow windows). */
   const BoardWorkspace = ({ label, board, detail, showing = false }) => {
     const box = React.useRef(null);
-    const [narrow, setNarrow] = React.useState(false);
-    React.useLayoutEffect(() => {
-      const node = box.current;
-      if (!node || typeof ResizeObserver !== "function") return undefined;
-      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 840));
-      watch.observe(node);
-      return () => watch.disconnect();
-    }, []);
+    const narrow = useNarrow(box, 840);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     const renderedDetail = typeof detail === "function" ? detail(narrow) : detail;
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },

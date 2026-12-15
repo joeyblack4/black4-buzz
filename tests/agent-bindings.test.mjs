@@ -38,19 +38,19 @@ function walkText(node, out = []) {
 }
 const JARGON = /\b(binding|principal|owner key|seat|inEffect|workos|agentKey|delegated)\b/i;
 
-test("each Larkfield agent reads as the spec says: Working, waiting, after the pilot, revoked", () => {
+test("each Larkfield agent reads as the spec says: Working, waiting, recorded, revoked", () => {
   const f = fixture();
   const c = context(f);
   assert.equal(bindingStatus(by(f, "Front Desk"), c).label, "Working");
   assert.equal(bindingStatus(by(f, "Dana's assistant"), c).label, "Waiting for Dana to accept");
   const helper = bindingStatus(by(f, "Maya's helper"), c);
-  assert.equal(helper.label, "Starts after the pilot");
-  assert.equal(helper.detail, "Recorded, starts when the new permissions are enabled.");
-  assert.equal(helper.more, "Until then: acts as Maya everywhere Maya works. After: only Larkfield, only what Maya chose.");
-  assert.equal(helper.rowNote, "until the pilot ends, it acts as Maya everywhere Maya works");
+  assert.equal(helper.label, "Recorded");
+  assert.equal(helper.detail, "Saved, but not in effect yet.");
+  assert.equal(helper.more, "For now it acts as Maya everywhere Maya works.");
+  assert.equal(helper.rowNote, "for now it acts as Maya everywhere Maya works");
   // The viewer is "you", never their own name in the third person.
   const mine = bindingStatus(by(f, "Maya's helper"), context(f, f.viewers.admin));
-  assert.equal(mine.more, "Until then: acts as you everywhere you work. After: only Larkfield, only what you chose.");
+  assert.equal(mine.more, "For now it acts as you everywhere you work.");
   assert.equal(bindingStatus(by(f, "Dana's assistant"), context(f, f.viewers.dana)).label, "Waiting for you to accept");
   assert.equal(bindingWorksFor(by(f, "Dana's assistant"), context(f, f.viewers.dana)).sentence, "Works for you at Larkfield");
   assert.equal(bindingStatus(by(f, "Front Desk"), c).detail, null);
@@ -60,8 +60,8 @@ test("each Larkfield agent reads as the spec says: Working, waiting, after the p
   for (const screenText of [helper.more, ...(danaPersonal ? Object.values(danaPersonal) : [])]) assert.doesNotMatch(String(screenText), /\b(her|his|she|he)\b/i);
   // A staff agent is recorded but inert until Platform Control enforces the new permissions.
   const coder = bindingStatus(by(f, "Coder"), context(f, f.viewers.dana));
-  assert.equal(coder.label, "Starts after the pilot");
-  assert.equal(coder.more, "Until then: acts as Alex.");
+  assert.equal(coder.label, "Recorded");
+  assert.equal(coder.more, "For now it acts as Alex.");
   assert.equal(bindingStatus(by(f, "Coder"), c).more, "Until then: acts as you.");
   assert.equal(bindingStatus(by(fixture({ enforce: true }), "Coder"), c).label, "Working");
   assert.equal(bindingStatus(by(f, "Old intake bot"), c).label, "Revoked");
@@ -111,8 +111,8 @@ test("accepting is not approving personal accounts: the two stay separate steps,
     assert.equal(dana.personalAccess, null, "Accept never touches personal accounts");
     // Platform Control's answer says whether it is in effect: not until the new permissions are enabled.
     assert.equal(result.binding.inEffect, false);
-    assert.equal(bindingStatus(result.binding, context(f)).label, "Starts after the pilot");
-    assert.equal(bindingStatus(result.binding, context(f)).detail, "Recorded, starts when the new permissions are enabled.");
+    assert.equal(bindingStatus(result.binding, context(f)).label, "Recorded");
+    assert.equal(bindingStatus(result.binding, context(f)).detail, "Saved, but not in effect yet.");
   });
 });
 
@@ -184,7 +184,7 @@ test("what happens next names the person and keeps personal accounts apart; the 
   const f = fixture();
   const draft = { worksFor: "person", personEmail: "dana@larkfield.example", businessId: "biz_larkfield", label: "Stockroom", tools: ["shopify", "ga"], readOnly: true };
   const lines = bindingNextSteps(draft, context(f));
-  assert.equal(lines[0], "Dana gets a request to accept.");
+  assert.equal(lines[0], "Dana gets a request to accept. Until then it keeps working as it does now.");
   assert.equal(lines[2], "Dana's own email and calendar stay closed until Dana approves them in their profile.");
   // Nobody accepts for themselves.
   const own = bindingNextSteps(draft, context(f, f.viewers.dana));
@@ -231,10 +231,10 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   const staffScreens = agentBuilderScreens(React, { ...source, viewer: f.viewers.staff });
   assert.ok(walkText(h(staffScreens.AgentBuilder, { agent, initial: { step: 1 } })).join(" ").includes("Black 4 staff only"));
   const list = walkText(screens.at(-1)).join(" ");
-  for (const expected of ["Working", "Waiting for Dana to accept", "Starts after the pilot", "Works for you at Larkfield · until the pilot ends, it acts as you everywhere you work", "Revoked", "Answers Black 4 staff only · by Alex", "Shopify (read), Google Analytics (read) · by Maya"]) assert.ok(list.includes(expected), expected);
+  for (const expected of ["Working", "Waiting for Dana to accept", "Recorded", "Works for you at Larkfield · for now it acts as you everywhere you work", "Revoked", "Answers Black 4 staff only · by Alex", "Shopify (read), Google Analytics (read) · by Maya"]) assert.ok(list.includes(expected), expected);
   const request = walkText(screens[6]).join(" ");
   assert.ok(request.includes("set up an assistant for you") && request.includes("Accept") && request.includes("Not now"));
-  assert.ok(request.includes("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately."));
+  assert.ok(request.includes("Accept the assistant and it can use the company tools shown here. Your personal accounts stay locked until you approve them separately."));
   assert.ok(!request.includes("Your own accounts"), "nothing about personal accounts to manage before it is accepted");
   // An Admin who didn't build it may still stop it; the person's own waiting profile shows no personal-accounts row.
   const sam = { email: "sam@larkfield.example", name: "Sam Ortega", staff: false, admin: true };
@@ -247,7 +247,19 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   const ownBuilder = walkText(h(danaScreens.AgentBuilder, { agent })).join(" ");
   assert.ok(ownBuilder.includes("Step 1 of 2") && ownBuilder.includes("within your access") && !ownBuilder.includes("Who does it work for?"), ownBuilder.slice(0, 300));
   const ownConfirm = walkText(h(danaScreens.AgentBuilder, { agent, initial: { step: 3 } })).join(" ");
-  assert.ok(ownConfirm.includes("It's yours: nobody needs to accept it.") && !ownConfirm.includes("Waiting for") && ownConfirm.includes("Create"), ownConfirm.slice(0, 300));
+  assert.ok(ownConfirm.includes("It's yours: nobody needs to accept it.") && !ownConfirm.includes("Waiting for") && ownConfirm.includes("Save") && !ownConfirm.includes("New agent"), ownConfirm.slice(0, 300));
+  // A person's assistant opens on whoever is setting it up, with everything they can use; limiting it says what that costs.
+  const drawn = (viewer, draft) => { const built = []; const spy = { ...React, createElement: (type, props, ...children) => { const node = React.createElement(type, props, ...children); built.push(node); return node; } };
+    const text = walkText(spy.createElement(agentBuilderScreens(spy, { ...source, viewer }).AgentBuilder, { agent, initial: { step: 2, draft: { worksFor: "person", ...draft } } })).join(" ");
+    return { text, works: built.find((node) => node.props?.label === "Works for" && Array.isArray(node.props.options))?.props, next: built.find((node) => walkText(node.props?.children).join("") === "Continue")?.props }; };
+  const admins = drawn(f.viewers.admin, {});
+  assert.equal(admins.works.value, f.viewers.admin.email);
+  assert.equal(admins.works.options[0].id, f.viewers.admin.email, "you come first");
+  assert.ok(admins.text.includes("Nobody needs to accept it.") && !admins.text.includes("Jobs it already runs can stop") && admins.text.includes("Who Stockroom works for"), admins.text);
+  assert.ok(drawn(f.viewers.admin, { allTools: false }).text.includes("Jobs it already runs can stop"));
+  // Black 4 staff belong to no business: they choose, and can't go on until they have.
+  const staffs = drawn(f.viewers.staff, {});
+  assert.deepEqual([staffs.works.value, staffs.works.options[0].label, staffs.next.disabled], ["", "Choose a person", true]);
   const teamStep = walkText(screens[1]).join(" ");
   assert.ok(teamStep.includes("All team tools") && teamStep.includes("Larkfield") && !teamStep.includes("Who can ask it"), "team step only shows persisted tool access, no unpersisted audience dropdown");
   const teamNoneStep = walkText(screens[3]).join(" ");
@@ -393,6 +405,7 @@ test("viewer permissions stay scoped to the active business, and loadLiveBinding
         tools: [
           { connectionId: "conn_shop_live", connector: "shopify", catalogId: "shopify" },
           { connectionId: "conn_gm_live", connector: "google-marketing", catalogId: "google-marketing" },
+          { connectionId: "conn_mdw_live", connector: "mdw-warehouse", catalogId: "catalog-mdw-warehouse" },
         ],
       };
     }
@@ -404,6 +417,9 @@ test("viewer permissions stay scoped to the active business, and loadLiveBinding
   assert.equal(adminLive.names.conn_shop_live, "Northwind Shopify", "toolAccess.tools[].label wins over connector slug");
   assert.equal(adminLive.names.conn_qb_live, "QuickBooks Online");
   assert.equal(adminLive.names.conn_gm_live, "Google Marketing", "discover_business_tools connector slug becomes readable label, never conn_...");
+  // Only what Platform Control would accept is offered: anything else it finds made saving fail (2026-12-15).
+  assert.deepEqual(adminLive.tools.map((t) => t.id), ["conn_shop_live", "conn_qb_live"]);
+  assert.deepEqual(adminLive.seatTools, ["conn_shop_live", "conn_qb_live"]);
   assert.ok(adminLive.tools.every((t) => !t.name.startsWith("conn_")), "no tool checkbox ever renders a raw connectionId");
 
   // Non-Admin path with EXACT discover_business_tools contract: { tools: [{ connectionId, connector, catalogId }] }
@@ -421,6 +437,7 @@ test("viewer permissions stay scoped to the active business, and loadLiveBinding
         tools: [
           { connectionId: "conn_shop_9", connector: "shopify", catalogId: "shopify" },
           { connectionId: "conn_gm_9", connector: "google-marketing", catalogId: "google-marketing" },
+          { connectionId: "conn_mdw_9", connector: "mdw-warehouse", catalogId: "catalog-mdw-warehouse" },
         ],
       };
     }
@@ -428,6 +445,7 @@ test("viewer permissions stay scoped to the active business, and loadLiveBinding
   }, { viewer: viewerBuilder, businessId: "biz_northwind" });
   assert.equal(live.supported, true);
   assert.equal(live.bindings.length, 1);
+  assert.deepEqual(live.tools.map((t) => [t.id, t.name]), [["conn_shop_9", "Shopify"], ["conn_gm_9", "Google Marketing"]], "the warehouse is never offered on its own");
   assert.equal(live.names.conn_shop_9, "Shopify");
   assert.equal(live.names.conn_gm_9, "Google Marketing");
   assert.ok(!called.some(([name]) => name === "list_customer_access"), "non-Admin never calls Admin-only list_customer_access");

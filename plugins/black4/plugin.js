@@ -5874,20 +5874,28 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           border: tone === "attention" ? undefined : "1px solid var(--border-standard)" } }, String(count)) : null) : null,
       h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: spaced ? "0.625rem" : "var(--space-1)" } }, ...each(children)));
 
+  /** Whether the element is narrower than `width`, measured itself: a panel can be narrow in a wide window. */
+  const useNarrow = (box, width) => {
+    const [narrow, setNarrow] = React.useState(false);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const measure = () => setNarrow(node.clientWidth < width);
+      measure();
+      const watch = new ResizeObserver(measure);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    return narrow;
+  };
+
   /** Activity's workspace: the list pane beside the preview (Inbox.module.css
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
    * bottom of the queue rail (e.g. keyboard shortcuts). */
   const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
     const box = React.useRef(null);
-    const [narrow, setNarrow] = React.useState(false);
-    React.useLayoutEffect(() => {
-      const node = box.current;
-      if (!node || typeof ResizeObserver !== "function") return undefined;
-      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 720));
-      watch.observe(node);
-      return () => watch.disconnect();
-    }, []);
+    const narrow = useNarrow(box, 720);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
       // `collapsed`: the detail takes the whole width (Reviews' focus on one item).
@@ -6250,6 +6258,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const agentPaneCss = `
 .b4copy-page-side { position: relative; min-height: 0; min-width: 0; border-inline-start: 1px solid var(--border-standard); }
 @media (max-width: 52rem) { .b4copy-page-side { border-inline-start: 0; } }
+.b4copy-page-browse[data-narrow][data-side] { grid-template-columns: minmax(0, 1fr); }
+.b4copy-page-browse[data-narrow][data-side] > .b4copy-page-main { display: none; }
+.b4copy-page-browse[data-narrow] > .b4copy-page-side { border-inline-start: 0; }
 `;
   const CopiedStyles = () => h("style", null, COPIED_CSS + agentPaneCss);
 
@@ -6317,10 +6328,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       : h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
           h("div", { className: "panel-header-title" }, lead));
   };
-  const AgentBrowse = ({ label, art, tabs, action, side, children }) =>
-    h("div", { className: "h-full min-h-0" },
+  // Buzz's own rule gives `side` the whole page in a narrow window; here the page can also be a narrow
+  // panel in a wide one, so its own width decides. Closing `side` brings the list back as it was.
+  const AgentBrowse = ({ label, art, tabs, action, side, children }) => {
+    const box = React.useRef(null);
+    const narrow = useNarrow(box, 720);
+    return h("div", { ref: box, className: "h-full min-h-0" },
       h(CopiedStyles),
-      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined },
+      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined, "data-narrow": narrow ? "" : undefined },
         h("div", { className: copied("page", "main") },
           h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label },
             h("div", { className: "flex h-full min-h-0 flex-col" },
@@ -6331,6 +6346,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                     tabs || action ? h("div", { className: "flex flex-wrap items-center justify-between gap-3" }, tabs ?? null, action ?? null) : null,
                     ...each(children))))))),
         side ?? null));
+  };
 
   /** Agents grid gap and the design system's auto-fit component tracks. */
   const Columns = ({ label, min = "14rem", children }) =>
@@ -6342,14 +6358,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * right-hand Buzz card inspector (collapsing cleanly on narrow windows). */
   const BoardWorkspace = ({ label, board, detail, showing = false }) => {
     const box = React.useRef(null);
-    const [narrow, setNarrow] = React.useState(false);
-    React.useLayoutEffect(() => {
-      const node = box.current;
-      if (!node || typeof ResizeObserver !== "function") return undefined;
-      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 840));
-      watch.observe(node);
-      return () => watch.disconnect();
-    }, []);
+    const narrow = useNarrow(box, 840);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     const renderedDetail = typeof detail === "function" ? detail(narrow) : detail;
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
@@ -12888,25 +12897,21 @@ function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, provi
 }
 
 /** The agent's status, in Buzz's words. `tone` is a kit StatusBadge tone; a wait is never a warning colour.
- *  working — in effect. waiting — delegated, the person hasn't accepted. later — recorded but not in effect yet
- *  (Platform Control keeps a person's or staff agent inert until the new permissions are enabled): `detail` is the
- *  one line under the badge, `more` says what is true until then and after. revoked — refused from its next request. */
-function bindingStatus(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
+ *  working — in effect. waiting — delegated, the person hasn't accepted; the agent works as it did before until they do.
+ *  later — recorded but not in effect yet (Platform Control does this for staff agents): `detail` is the one line
+ *  under the badge, `more` says what is true until then. revoked — refused from its next request. */
+function bindingStatus(binding, { people = [], viewerEmail = null } = {}) {
   const none = { detail: null, more: null, rowNote: null };
   if (binding.revokedAt) return { ...none, id: "revoked", label: "Revoked", tone: "stopped", detail: "Stopped. Black 4 can turn it back on." };
   if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) {
     const who = bindingWho(binding.principal?.email, { people, viewerEmail });
-    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown" };
+    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown", detail: "It keeps working as it did before until then." };
   }
   if (binding.inEffect === false) {
     const builder = bindingWho(binding.builtBy, { people, viewerEmail, displayName: binding.builtByName ?? null });
-    const person = binding.worksFor === "person" ? bindingWho(binding.principal?.email, { people, viewerEmail }) : builder;
-    const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
-    const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
-    const until = binding.worksFor === "staff" ? `Until then: acts as ${builder.name}.` : `Until then: acts as ${builder.name} everywhere ${builder.works}. After: ${only}, only what ${person.name} chose.`;
-    return { id: "later", label: "Starts after the pilot", tone: "unknown",
-      detail: "Recorded, starts when the new permissions are enabled.", more: until,
-      rowNote: binding.worksFor === "staff" ? `until the pilot ends, it acts as ${builder.name}` : `until the pilot ends, it acts as ${builder.name} everywhere ${builder.works}` };
+    const acts = binding.worksFor === "staff" ? `acts as ${builder.name}` : `acts as ${builder.name} everywhere ${builder.works}`;
+    return { id: "later", label: "Recorded", tone: "unknown",
+      detail: "Saved, but not in effect yet.", more: `For now it ${acts}.`, rowNote: `for now it ${acts}` };
   }
   return { ...none, id: "working", label: "Working", tone: "ok", detail: null };
 }
@@ -13061,7 +13066,7 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
   if (draft.worksFor === "staff") return [
     `${draft.label || "It"} answers Black 4 staff only and never a customer.`,
-    "It starts after the pilot. Until then it acts as you.",
+    "For now it acts as you.",
   ];
   if (draft.worksFor === "team") {
     const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
@@ -13082,12 +13087,12 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   const tools = draft.allTools === true ? [] : (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: toolNames }));
   if (who.you) return [
     "It's yours: nobody needs to accept it.",
-    draft.allTools === true ? "It can use everything you can use, starting when the new permissions are enabled."
-      : tools.length ? `It can use ${tools.join(" and ")} within your access, starting when the new permissions are enabled.` : "It works within your access, starting when the new permissions are enabled.",
+    draft.allTools === true ? "It can use everything you can use, from its next request."
+      : tools.length ? `It can use ${tools.join(" and ")} within your access, from its next request.` : "It works within your access, from its next request.",
     "Your own email and calendar stay closed until you approve them in your profile.",
   ];
   return [
-    `${first} gets a request to accept.`,
+    `${first} gets a request to accept. Until then it keeps working as it does now.`,
     draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
       : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
     `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
@@ -13170,8 +13175,9 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   if (viewer.email) {
     peopleByEmail.set(viewer.email.toLowerCase(), { email: viewer.email, name: viewer.name ?? null, staff: !!viewer.staff });
   }
-  const toolsById = new Map();
-  const seatTools = [];
+  // What can be chosen one by one: the list Platform Control checks a choice against (list_customer_access), or what
+  // it finds when this viewer can't read that. The data warehouse is never chosen on its own: "all tools" carries it.
+  const listed = new Map(), found = new Map();
 
   if (businessId) {
     const reads = [];
@@ -13204,8 +13210,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
           const label = conn.label || bindingConnectorLabel(conn.provider) || id;
           names[id] = label;
           if (conn.provider) providers[id] = conn.provider;
-          toolsById.set(id, { id, name: label, provider: conn.provider ?? undefined, description: bindingConnectorLabel(conn.provider) ?? undefined });
-          if (!seatTools.includes(id)) seatTools.push(id);
+          listed.set(id, { id, name: label, provider: conn.provider ?? undefined, description: bindingConnectorLabel(conn.provider) ?? undefined });
         }
       }, () => {}));
     }
@@ -13219,20 +13224,21 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
         const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
         if (!names[id]) names[id] = fallbackLabel;
         if (provider && !providers[id]) providers[id] = provider;
-        if (!toolsById.has(id)) toolsById.set(id, { id, name: names[id], provider, description: conn.brand ?? undefined });
-        else if (provider && !toolsById.get(id).provider) toolsById.get(id).provider = provider;
-        if (!seatTools.includes(id)) seatTools.push(id);
+        if ([conn.connector, conn.catalogId].some((kind) => /mdw-warehouse$/.test(kind ?? ""))) continue;
+        found.set(id, { id, provider, description: conn.brand ?? undefined });
       }
     }, () => {}));
     await Promise.all(reads);
   }
 
+  const tools = listed.size ? [...listed.values()].map((tool) => ({ ...tool, provider: tool.provider ?? found.get(tool.id)?.provider }))
+    : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
     bindings,
     people: [...peopleByEmail.values()],
-    tools: [...toolsById.values()],
-    seatTools,
+    tools,
+    seatTools: tools.map((tool) => tool.id),
     names,
     providers,
   };
@@ -13321,8 +13327,10 @@ function agentBuilderScreens(React, sourceInput) {
     const firstStep = canChoose ? 1 : 2;
     const [step, setStep] = React.useState(initial.step ?? firstStep);
     const [draft, setDraft] = React.useState(() => ({
-      agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: canChoose ? null : src.viewer?.email ?? null,
-      allTools: canChoose ? true : companyTools().length === 0, tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
+      // Whoever is setting it up, as the person it works for; Black 4 staff belong to no business, so they choose. All
+      // tools keeps what the agent can do today: fewer is a choice someone makes, and is told what it costs.
+      agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: staff ? null : src.viewer?.email ?? null,
+      allTools: true, tools: companyTools().map((t) => t.id), readOnly: false, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
     }));
     const [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState(null);
@@ -13361,12 +13369,7 @@ function agentBuilderScreens(React, sourceInput) {
       h(ChoiceCards, { label: "Who it works for", value: draft.worksFor, options: choices, disabled: busy,
         onChange: (worksFor) => patch({
           worksFor,
-          ...(worksFor === "team" ? { allTools: true } : {}),
-          ...(worksFor === "person" ? {
-            allTools: companyTools().length === 0,
-            tools: companyTools().map((t) => t.id),
-            ...(!draft.personEmail ? { personEmail: people().find((p) => !p.staff && !isYou(p.email))?.email ?? null } : {}),
-          } : {}),
+          allTools: true, tools: companyTools().map((t) => t.id), readOnly: false,
         }) }));
 
     const toolRows = companyTools().map((tool) => h(Row, { key: tool.id, title: tool.name, description: tool.description,
@@ -13380,9 +13383,9 @@ function agentBuilderScreens(React, sourceInput) {
         : h(Group, null,
             h(Row, { title: "Business", trailing: h(Pill, { label: "Business", value: draft.businessId ?? "", disabled: busy,
               options: businesses().map((b) => ({ id: b.id, label: b.name })), onChange: (businessId) => patch({ businessId, ...(draft.worksFor === "team" ? { allTools: true } : {}) }) }) }),
-            draft.worksFor === "person" ? h(Row, { title: "Works for", description: self ? "Your own assistant. Nobody needs to accept it." : "They get a request to accept it.",
+            draft.worksFor === "person" ? h(Row, { title: "Works for", description: self ? "Your own assistant. Nobody needs to accept it." : draft.personEmail ? "They get a request to accept it." : "Whose assistant is it?",
               trailing: canChoose ? h(Pill, { label: "Works for", value: draft.personEmail ?? "", disabled: busy,
-                options: people().filter((p) => !p.staff).map((p) => ({ id: p.email, label: isYou(p.email) ? `${p.name ?? p.email} (you)` : p.name ?? p.email, detail: p.role })), onChange: (personEmail) => patch({ personEmail }) })
+                options: [...(draft.personEmail ? [] : [{ id: "", label: "Choose a person" }]), ...people().filter((p) => !p.staff).sort((a, b) => Number(isYou(b.email)) - Number(isYou(a.email))).map((p) => ({ id: p.email, label: isYou(p.email) ? `${p.name ?? p.email} (you)` : p.name ?? p.email, detail: p.role }))], onChange: (personEmail) => patch({ personEmail: personEmail || null }) })
                 : Caption("You") }) : null),
       draft.worksFor === "team" ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: "What it can use" }),
@@ -13413,6 +13416,8 @@ function agentBuilderScreens(React, sourceInput) {
             ...toolRows,
             h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) }),
           ])),
+        draft.allTools === true ? null
+          : h(QuietLine, { glyph: "warning" }, "Jobs it already runs can stop if they need a tool you leave off, the data warehouse, or to make changes."),
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null })),
         h(QuietLine, { glyph: "lock" }, self
           ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
@@ -13448,7 +13453,7 @@ function agentBuilderScreens(React, sourceInput) {
       // The record as Platform Control returned it; nothing about its state is assumed here.
       const view = bindingView(made, context());
       return h(Stack, { gap: 4 },
-        h(AgentGrid, { label: "The new agent", rows: true }, h(WorksForRow, { agent, view })),
+        h(AgentGrid, { label: "The agent", rows: true }, h(WorksForRow, { agent, view })),
         view.status.detail ? Caption(view.status.detail) : null,
         h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i }))),
         h(Actions, null, h(Button, { variant: "prominent", size: "sm", onClick: onClose }, "Done"),
@@ -13457,7 +13462,7 @@ function agentBuilderScreens(React, sourceInput) {
 
     const body = step === 1 ? stepOne : step === 2 ? stepTwo : step === 3 ? stepThree : done;
     const header = h(PanelHeader, {
-      title: step === "done" ? `${agent.name} is set up` : "New agent",
+      title: step === "done" ? `${agent.name} is set up` : `Who ${agent.name} works for`,
       meta: step === "done" ? null : Caption(`${stepNumber} · ${STEPS[step - 1]}`),
       navigation: h(IconButton, { glyph: "back", label: step === firstStep || step === "done" ? "Back to agents" : "Previous step", disabled: busy,
         onClick: () => (step === firstStep || step === "done" ? onClose?.() : setStep(step - 1)) }),
@@ -13465,7 +13470,7 @@ function agentBuilderScreens(React, sourceInput) {
     const footer = step === "done" ? null : h(DecisionBar, { status: Caption(step === 1 ? "Pick one. You can stop it later from the agent's profile." : step === 2 ? worksForLine : runsOn.line) },
       step > firstStep ? h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => setStep(step - 1) }, "Back") : h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: onClose }, "Cancel"),
       step < 3 ? h(Button, { variant: "prominent", size: "sm", disabled: !ready || busy, onClick: () => setStep(step + 1) }, "Continue")
-        : h(Button, { variant: "prominent", size: "sm", disabled: !ready, loading: busy, onClick: create }, delegated ? `Send to ${first}` : "Create"));
+        : h(Button, { variant: "prominent", size: "sm", disabled: !ready, loading: busy, onClick: create }, delegated ? `Send to ${first}` : "Save"));
     return h(Subview, { header, footer }, h(PanelBody, { narrow: true }, h(Stack, { gap: 4 },
       step === "done" ? null : h(Identity, { agent, under: agent.madeIn ? `Made in Buzz · ${agent.madeIn}` : "Made in Buzz" }), body)));
   };
@@ -13503,12 +13508,12 @@ function agentBuilderScreens(React, sourceInput) {
     };
     const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builderName, picture: builder?.picture, size: "tiny" }), name: builderName,
       detail: state === "accepted" ? "set up an assistant for you · you accepted" : state === "declined" ? "set up an assistant for you · not now" : "set up an assistant for you" })];
-    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately.") },
+    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant and it can use the company tools shown here. Your personal accounts stay locked until you approve them separately.") },
       h(Button, { variant: "prominent", size: "sm", loading: busy, onClick: () => run("accept") }, "Accept"),
       h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => run("decline") }, "Not now"))
       : h(DecisionBar, { status: state === "accepted"
         ? h(ChipRow, null, h(StatusBadge, { tone: view.status.tone }, view.status.label),
-            Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Recorded, starts when the new permissions are enabled."))
+            Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Saved, but not in effect yet."))
         : Caption("Hidden for now. It stays in Team Agents until you accept.") });
     return h(DecisionCard, { label: `${agent.name}: a request to accept`, header, footer },
       h(Identity, { agent, under: state === "accepted" ? `Works for you${business ? ` at ${business}` : ""}` : `Would work for you${business ? ` at ${business}` : ""}` }),
@@ -13542,7 +13547,7 @@ function agentBuilderScreens(React, sourceInput) {
     const row = (r) => h(WorksForRow, { key: r.binding.agentKey, agent: r.agent, view: r.view, selected: r.binding.agentKey === selectedKey,
       onSelect: () => onSelect?.(r.binding.agentKey), onOpen: () => onSelect?.(r.binding.agentKey),
       action: r.view.revoked && staff && onRestore ? h(Button, { size: "sm", variant: "outline", onClick: () => onRestore(r.binding) }, "Restore") : undefined });
-    if (!rows.length) return h(EmptyState, { glyph: "robot", title: "No agents yet", description: "New agent sets one up and says who it works for." });
+    if (!rows.length) return h(EmptyState, { glyph: "robot", title: "No agents yet", description: "Agents show here once you set who they work for." });
     return h(Stack, { gap: 4 },
       h(AgentGrid, { label: "Agents", rows: true }, ...live.map(row)),
       revoked.length ? h(Stack, { gap: 2 }, h(SectionTitle, { title: "Revoked", subtitle: "Refused from their next request. They never fall back to anyone's access." }),
@@ -13581,7 +13586,7 @@ function agentBuilderScreens(React, sourceInput) {
     const restore = canRestore ? h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
       onClick: () => act("restore", () => src.client.restore(current.agentKey), () => ({ ...current, revokedAt: null })) }, "Restore") : null;
     const consequence = view.revoked ? (staff ? "Stopped. Turn it back on to let it answer again." : "Stopped. Black 4 can turn it back on.")
-      : accept ? "Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Stopping stops it right away; Black 4 can turn it back on."
+      : accept ? "Accept the assistant and it can use the company tools shown here. Stopping stops it right away; Black 4 can turn it back on."
       : "Stops it right away. Black 4 can turn it back on.";
     const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
     const title = view.worksFor.kind === "staff" ? "Works for Black 4 staff"

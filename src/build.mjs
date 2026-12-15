@@ -10,6 +10,24 @@ import { BEGIN, END } from "../kit/build.mjs";
 /** Each module: its marker name and its source files, stamped in order. */
 const sharedFleet = ["src/fleet/team.js", "src/fleet/businesses.js", "src/fleet/roster.js", "src/fleet/navigation.js"];
 export const MODULES = [
+  { name: "workspace", files: [
+    "src/workspace/home-model.js",
+    "src/workspace/home-data.js",
+    "src/workspace/home-ui.js",
+    "src/workspace/jobs-ui.js",
+    "src/workspace/context-model.js",
+    "src/workspace/context-data.js",
+    "src/workspace/context-ui.js",
+    "src/workspace/reviews-tab-model.js",
+    "src/workspace/reviews-tab-data.js",
+    "src/workspace/reports-tab-model.js",
+    "src/workspace/reports-tab-data.js",
+    "src/workspace/reports-tab-ui.js",
+    "src/workspace/team-tab-model.js",
+    "src/workspace/team-tab-data.js",
+    "src/workspace/team-tab-ui.js",
+    "src/workspace/part.js",
+  ] },
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/reports.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js", "src/updates/stock.js", "src/updates/staff-move.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
@@ -49,7 +67,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const coreRoadmapBody = roadmapSource.slice(roadmapStart)
     .replace('const PLUGIN = "black4.roadmap";', 'const PLUGIN = "ai.black4";')
     .replace(/^export /gm, "");
-  text = stampModule(text, "roadmap", `function applyCoreRoadmap(ctx) {\n${coreRoadmapBody.trimEnd()}\napply(ctx);\n}`);
+  text = stampModule(text, "roadmap", `function applyCoreRoadmap(ctx, mount) {\n${coreRoadmapBody.trimEnd()}\napply(ctx, mount);\n}`);
   if (text === null) { console.error(`${TARGET} has no roadmap block (${begin("roadmap")})`); process.exit(1); }
   const roadmap = roadmapSource.slice(roadmapStart)
     .replace('const PLUGIN = "black4.roadmap";', 'const PLUGIN = "ai.black4.staff";')

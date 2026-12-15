@@ -801,6 +801,11 @@ class Start(Base):
         self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], "900")
         self.assertEqual(env["BUZZ_ACP_AGENTS"], "2")
         prompt = Path(env["BUZZ_ACP_HEARTBEAT_PROMPT_FILE"]).read_text()
+        self.assertIn("review_inbox", prompt, "heartbeat checks open review decisions as a fallback for web approvals")
+        self.assertIn("businessId", prompt, "review_inbox requires businessId")
+        self.assertIn("in_progress", prompt, "unpinned work is claimed before starting so heartbeat and thread wake never race")
+        self.assertIn("apply_approved_change", prompt)
+        self.assertIn("report_review_progress", prompt)
         self.assertIn("start_next_standing_run", prompt)
         self.assertIn("post nothing", prompt)
         self.assertIn("call_tool", prompt, "the core toolset reaches start_next_standing_run through call_tool")
@@ -3470,7 +3475,7 @@ class SetupPins(unittest.TestCase):
     def test_adapters_are_the_known_good_versions(self):
         self.assertEqual(self.pins["CLAUDE_ACP_VERSION"], "0.94.0")
         self.assertEqual(self.pins["CODEX_ACP_VERSION"], "2.2.2")
-        self.assertEqual(self.pins["CODEX_CLI_VERSION"], "0.177.0")
+        self.assertEqual(self.pins["CODEX_CLI_VERSION"], "0.177.3")
         self.assertEqual(self.pins["GROK_VERSION"], "1.0.70")
         self.assertEqual(self.pins["QWEN_CODE_VERSION"], "0.27.4")
 
@@ -3839,15 +3844,14 @@ class ModelAndEffort(DeviceBase):
     def test_stale_codex_models_cache_refreshes_once_after_cli_upgrade(self):
         pkg = self.a.VENDOR / "acp" / "node_modules" / "@openai" / "codex"
         pkg.mkdir(parents=True, exist_ok=True)
-        (pkg / "package.json").write_text(json.dumps({"version": "0.177.0"}))
-        stale = {"client_version": "0.160.1", "models": [
-            {"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list", "priority": 1,
-             "supported_reasoning_levels": [{"effort": "high"}]},
-        ]}
-        (self.a.HOMES / "codex" / "models_cache.json").write_text(json.dumps(stale))
-        (self.home / "codex-fresh-models.json").write_text(json.dumps(CODEX_MODELS))
+        (pkg / "package.json").write_text(json.dumps({"version": "0.177.3"}))
+        (self.a.HOMES / "codex" / "models_cache.json").write_text(json.dumps(CODEX_MODELS))
+        astra = {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list", "priority": 0,
+                 "supported_reasoning_levels": [{"effort": "high"}]}
+        fresh = {"client_version": "0.177.3", "models": [astra, *CODEX_MODELS["models"]]}
+        (self.home / "codex-fresh-models.json").write_text(json.dumps(fresh))
         row = next(h for h in self.req(op="models")["harnesses"] if h["id"] == "codex")
-        self.assertEqual([m["id"] for m in row["models"]][:2], ["gpt-6.2-sol", "gpt-6.2-astra"])
+        self.assertEqual(row["models"][0], {"id": "gpt-6.3-astra", "label": "GPT-6.3-Astra", "efforts": ["high"]})
         self.assertEqual(row["model"], "gpt-6.2-astra")
         calls = (self.home / "codex-calls.txt").read_text().splitlines()
         ml_calls = [c for c in calls if '"model/list"' in c]
@@ -5277,6 +5281,104 @@ class SignInEnrollment(Base):
         self.assertFalse(self.a.requires_signin("https://relay.example.com", now=t + 3600 + 301))
         self.assertEqual(answers, [])
         self.assertIsNone(self.a.requires_signin("https://bad host"))
+
+    def test_rejected_grant_stops_zombie_agent_and_marks_needs_signin(self):
+        d = self.make_agent()
+        self.a.fetch_requires_signin = lambda host: True
+        now = time.time()
+        self.grant_ending(d, now + 5 * 86400)  # days before clock expiry
+        self.a.start(d)
+        self.assertTrue(self.a.running(d))
+        mtime_ms = int(round((d / "fi-grant.json").stat().st_mtime * 1000))
+        (d / "fi-grant-rejected.json").write_text(json.dumps({"code": "invalid_grant", "status": 401, "at": int(now), "grantMtime": mtime_ms}))
+        self.assertIsNotNone(self.a.grant_rejected(d, now))
+        self.assertIsNone(self.a.signin_view(d, self.a.read_settings(d))["expiresAt"], "UI sees Connect immediately")
+        # Supervisor spawns recovery even though expiresAt is days away.
+        spawned = []
+        self.a.REJECTED_SPAWNED.clear()
+        orig_spawn = self.a.spawn_renew
+        self.a.spawn_renew = lambda target, ts: spawned.append(target.name)
+        try:
+            self.a.supervise_pass(now=now)
+        finally:
+            self.a.spawn_renew = orig_spawn
+        self.assertEqual(spawned, [d.name])
+        # When Builderlab refuses the kept session (400 invalid_grant), stop the zombie and mark waiting_for_signin.
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        (self.home / "enroll-refuse.txt").write_text("invalid_grant")
+        self.a.renew_signin(d, now=now)
+        self.assertFalse(self.a.running(d), "zombie agent must be stopped")
+        self.assertFalse((d / "fi-grant.json").exists(), "dead grant must be dropped")
+        self.assertFalse((d / "fi-grant-rejected.json").exists())
+        self.assertTrue(self.a.restarts(d).get("signin"), "marked as waiting for sign-in")
+        self.assertEqual(self.a.renew_state(d).get("stopped"), "invalid_grant")
+        # signin_ready must not spam Builderlab again while stopped is set.
+        calls_before = len(self.calls())
+        with self.assertRaises(self.a.NeedsSignin):
+            self.a.signin_ready(d, self.a.read_settings(d), now=now + 400)
+        self.assertEqual(len(self.calls()), calls_before)
+
+    def test_rejected_grant_recovers_and_restarts_when_kept_session_still_valid(self):
+        d = self.make_agent()
+        self.a.fetch_requires_signin = lambda host: True
+        now = time.time()
+        self.grant_ending(d, now + 5 * 86400)
+        self.a.start(d)
+        first_pid = self.a.running(d)
+        self.assertTrue(first_pid)
+        mtime_ms = int(round((d / "fi-grant.json").stat().st_mtime * 1000))
+        (d / "fi-grant-rejected.json").write_text(json.dumps({"code": "invalid_grant", "status": 401, "at": int(now), "grantMtime": mtime_ms}))
+        self.a.keep_session("a" * 64, SESSION, now + 20 * 86400, now=now)
+        self.a.renew_signin(d, now=now)
+        self.assertTrue(self.a.running(d))
+        self.assertNotEqual(self.a.running(d), first_pid, "restarted immediately to clear reconnect backoff")
+        self.assertEqual(json.loads((d / "fi-grant.json").read_text())["expiresAt"], 1900000000)
+        self.assertFalse((d / "fi-grant-rejected.json").exists())
+
+    def test_rejected_grant_fallback_detects_fi_gate_log_without_marker_file(self):
+        d = self.make_agent()
+        now = time.time()
+        self.grant_ending(d, now + 5 * 86400)
+        old_ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - 120))
+        os.utime(d / "fi-grant.json", (now - 120, now - 120))
+        recent_ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - 5))
+        (d / "fi-gate.log").write_text(f"{old_ts} listening on 127.0.0.1:40404\n{recent_ts} websocket failed: sign-in server refused: 401 invalid_grant\n")
+        rej = self.a.grant_rejected(d, now=now)
+        self.assertIsNotNone(rej)
+        self.assertEqual(rej["code"], "invalid_grant")
+        # After a newer grant is written, the older log line no longer triggers rejection.
+        os.utime(d / "fi-grant.json", (now, now))
+        self.assertIsNone(self.a.grant_rejected(d, now=now))
+
+    def test_signin_grant_reconnects_all_waiting_and_rejected_siblings_of_same_owner(self):
+        a1 = self.make_agent()
+        a2 = self.make_agent()
+        a3 = self.make_agent()
+        other_owner = self.make_agent()
+        s_other = self.a.read_settings(other_owner)
+        s_other["auth"] = ["auth", "b" * 64, "1", "00" * 64]
+        self.a.write_settings(other_owner, s_other)
+        self.a.fetch_requires_signin = lambda host: True
+        now = time.time()
+        # a1 and a2 are stopped waiting for sign-in; a3 is a live zombie with rejected grant; other_owner belongs to someone else.
+        self.a.waiting_for_signin(a1, now)
+        self.a.waiting_for_signin(a2, now)
+        self.a.waiting_for_signin(other_owner, now)
+        self.grant_ending(a3, now + 5 * 86400)
+        self.a.start(a3)
+        a3_old_pid = self.a.running(a3)
+        mtime_ms = int(round((a3 / "fi-grant.json").stat().st_mtime * 1000))
+        (a3 / "fi-grant-rejected.json").write_text(json.dumps({"code": "invalid_grant", "status": 401, "at": int(now), "grantMtime": mtime_ms}))
+
+        r = self.req(op="signin.grant", pubkey=a1.name, session=SESSION, sessionExpiresAt=int(now) + 20 * 86400)
+        self.assertTrue(r["ok"])
+        self.assertTrue(self.a.running(a1), "primary started")
+        self.assertTrue(self.a.running(a2), "waiting sibling started")
+        self.assertTrue(self.a.running(a3), "rejected sibling restarted")
+        self.assertNotEqual(self.a.running(a3), a3_old_pid)
+        self.assertEqual(set(r.get("reconnected", [])), {a2.name, a3.name})
+        self.assertFalse(self.a.running(other_owner), "other owner's agent untouched")
+        self.assertFalse((other_owner / "fi-grant.json").exists())
 
 
 REPO = Path(__file__).resolve().parent.parent.parent

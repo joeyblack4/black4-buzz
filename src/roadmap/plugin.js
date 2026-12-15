@@ -53,6 +53,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"],
     // external-link, pin, server, radar (Command Center), terminal, copy
     external: ["M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6", "M11 13l9 -9", "M15 4h5v5"],
+    expand: ["M16 4l4 0l0 4", "M14 10l6 -6", "M8 20l-4 0l0 -4", "M4 20l6 -6"],
     pin: ["M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4", "M9 15l-4.5 4.5", "M14.5 4l5.5 5.5"],
     server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
     radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
@@ -64,6 +65,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
+  // Every screen's kit shares one frame per React, so a screen's bar can find its panel's.
+  const frames = (buzzUi.frames ??= new WeakMap());
+  if (!frames.has(React)) frames.set(React, React.createContext?.(null) ?? null);
+  const FRAME = frames.get(React);
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
    * lists the same; the canary checks them). Anything else draws the first. */
   const VARIANTS = {
@@ -160,7 +165,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * the pill. Arrow keys move, Enter picks, Escape and a click outside close.
    * Options: { id, label, detail?, unavailable? } (unavailable: shown, not
    * pickable, unless it is the current one). */
-  const Popup = ({ label, value, options, onChange, disabled, shape = "capsule", title, placeholder = "Choose", describedBy }) => {
+  const Popup = ({ navigationIcon, label, value, options, onChange, disabled, shape = "capsule", title, placeholder = "Choose", describedBy }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(false);
     const trigger = React.useRef(null);
@@ -171,6 +176,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       const at = trigger.current;
       if (!list || !at || typeof document === "undefined") return undefined;
       if (!open) { try { list.hidePopover?.(); } catch {} return undefined; }
+      // A selected sidebar card changes its descendants' text to white.
+      // A top-layer popover still inherits that ink, unlike a portalled menu.
+      if (navigationIcon) list.style.setProperty("--text-standard", getComputedStyle(document.documentElement).getPropertyValue("--text-standard"));
       const gap = 4;
       list.setAttribute("data-starting-style", "");
       Object.assign(list.style, { position: "fixed", margin: "0", inset: "auto", top: "0px", left: "0px" });
@@ -213,14 +221,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       trigger.current?.focus?.();
       if (option.id !== value) onChange(option.id);
     };
-    return h("div", { "data-buzz-ui": "", className: "buzz-select text-body", "data-variant": "compact", "data-appearance": "outlined" },
+    const control = { ref: trigger, disabled, title, role: "combobox", "aria-haspopup": "listbox",
+      "aria-expanded": open, "aria-controls": `${id}-list`, "aria-label": label,
+      "aria-describedby": describedBy, "data-popup-open": open ? "" : undefined,
+      onClick: () => setOpen(value => !value),
+      onKeyDown: event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); }
+      } };
+    return h(navigationIcon ? Fragment : "div", navigationIcon ? null :
+      { "data-buzz-ui": "", className: "buzz-select text-body", "data-variant": "compact", "data-appearance": "outlined" },
       h("span", { id: `${id}-label`, className: "sr-only" }, label),
-      h(Button, { ref: trigger, variant: "outline", size: "sm", shape, disabled, title,
-          role: "combobox", "aria-haspopup": "listbox", "aria-expanded": open, "aria-controls": `${id}-list`, "aria-label": label,
-          "aria-describedby": describedBy, "data-popup-open": open ? "" : undefined,
-          onClick: () => setOpen((value) => !value),
-          onKeyDown: (event) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); } } },
-        shown(current, placeholder), chevron()),
+      navigationIcon
+        ? h(NavItem, { ...control, icon: navigationIcon, label: current?.label ?? placeholder, trailing: chevron() })
+        : h(Button, { ...control, variant: "outline", size: "sm", shape }, shown(current, placeholder), chevron()),
       h("div", { ref: popup, id: `${id}-list`, role: "listbox", popover: "manual", "aria-labelledby": `${id}-label`,
           "data-buzz-ui": "", className: "buzz-select-popup text-body", "data-variant": "compact",
           onKeyDown: (event) => {
@@ -344,19 +357,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * IconButton) first, the title (or custom `lead`), optional `meta` pill,
    * then `actions`. `glyph`: a dock page's own title, drawn as Buzz's pages
    * draw theirs (PanelHeaderLabel: inset, with its icon). `transparent` sits
-   * cleanly over a Page's aurora wash. */
-  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false }) =>
-    h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
+   * cleanly over a Page's aurora wash. `hideTrailing`: a form leaves out the
+   * frame's full-page button, which would drop what was typed. */
+  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
+    const frame = FRAME && React.useContext ? React.useContext(FRAME) : null;
+    React.useLayoutEffect?.(() => frame?.claim(), [frame?.claim]);
+    const trailing = hideTrailing ? null : frame?.trailing ?? null;
+    return h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
         style: transparent ? { background: "transparent", borderBottom: "none" } : undefined },
       navigation ?? null,
       h("div", { className: "panel-header-title", style: lead || meta ? { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } : undefined },
-        ...(lead != null ? each(lead) : [glyph
+        ...(lead != null ? each(lead) : title == null ? [] : [glyph
           ? h("div", { className: "panel-header-label" },
               ICON[glyph] ? h("span", { className: "panel-header-label-icon", "aria-hidden": true }, icon(ICON[glyph], 16)) : null,
               h("h2", null, title))
           : h("h2", { className: "text-label text-primary" }, title)]),
         meta ?? null),
-      actions ? h("div", { className: "panel-header-actions" }, ...each(actions)) : null);
+      actions || trailing ? h("div", { className: "panel-header-actions" }, ...each(actions ?? null), trailing) : null);
+  };
+  /** One bar per panel: `header` is the panel's own bar until a screen inside draws a PanelHeader, which
+   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing. */
+  const PanelFrame = ({ header, trailing, children }) => {
+    const [claims, setClaims] = React.useState(0);
+    const claim = React.useCallback(() => { setClaims((n) => n + 1); return () => setClaims((n) => n - 1); }, []);
+    const value = React.useMemo(() => ({ claim, trailing }), [claim, trailing]);
+    return h(Subview, { header: claims ? null : header },
+      FRAME ? h(FRAME.Provider, { value }, ...each(children)) : children);
+  };
+  /** Back, saying where it goes ("All jobs"): a PanelHeader's `navigation`. */
+  const BackButton = ({ label, onClick, ...props }) =>
+    h(Button, { size: "sm", variant: "ghost", onClick, ...props }, icon(ICON.back, 16), label);
 
   /** A dock page's surface (Panel.tsx, laid out as Shared notes' page):
    * `header` (a PanelHeader) above a scrolling body. `fill`: the body has no
@@ -502,11 +532,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           description ? h("p", { className: "buzz-empty-state-description" }, description) : null),
         action ? h("div", { className: "buzz-empty-state-action" }, action) : null));
 
+  // Host sidebar rows and kit rows reserve the same space for a 16px glyph.
+  const navigationSlot = leading => h("span", { style: { display: "inline-flex", flex: "0 0 1.25rem", justifyContent: "center", alignItems: "center" } }, leading);
+
   /** NavigationItem.tsx (variant row): a list row that opens something.
    * `multiline` lets the label wrap. */
-  const NavItem = ({ label, trailing, selected = false, multiline = false, onClick, ...props }) =>
+  const NavItem = ({ label, icon: leading, trailing, selected = false, multiline = false, onClick, ...props }) =>
     h("button", { type: "button", ...props, "data-buzz-ui": "", className: "navigation-item", "data-variant": "row",
         "data-selected": selected ? "" : undefined, "aria-current": selected ? "page" : undefined, "data-multiline": multiline ? "" : undefined, onClick },
+      leading ? navigationSlot(leading) : null,
       h("span", { className: "navigation-item-label" }, label),
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
@@ -627,8 +661,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
   };
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
-   * eyebrow, a title and its body (a step in a flow, a question's answer). */
-  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
+   * eyebrow, a title and its body (a step in a flow, a question's answer).
+   * With `onClick`, draws as a real button so keyboard and focus rings work. */
+  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, onClick, children }) => {
     // `number` ("01") sits top right, across from the glyph's tile; `tone`
     // tints the tile with one of Buzz's categorical pairs; `accent` adds a
     // left highlight rule; `badge` sits beside `title`; `lead` is the
@@ -636,14 +671,25 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const tile = glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
       borderRadius: "var(--radius-control)", background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)", color: CATEGORICAL[tone]?.mark ?? "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null;
     const accentBorder = accent && CATEGORICAL[accent] ? { borderInlineStart: `3px solid ${CATEGORICAL[accent].mark}` } : undefined;
-    return h("article", { "data-buzz-ui": "", style: { ...card, ...accentBorder, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
-      number ? h("span", { className: "flex items-start justify-between gap-2" }, tile ?? h("span"), h("span", { className: "text-caption text-subtle tabular-nums" }, number)) : tile,
-      eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
+    const baseStyle = { ...card, ...accentBorder, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" };
+    const content = [
+      number ? h("span", { key: "num", className: "flex items-start justify-between gap-2" }, tile ?? h("span"), h("span", { className: "text-caption text-subtle tabular-nums" }, number)) : tile,
+      eyebrow ? h("span", { key: "eye", className: "text-caption text-subtle" }, eyebrow) : null,
       title ? (badge
-        ? h("div", { className: "flex flex-wrap items-center gap-2" }, h("h3", { className: "m-0 text-label text-standard" }, title), badge)
-        : h("h3", { className: "m-0 text-label text-standard" }, title)) : null,
-      lead ? h("p", { className: "m-0 text-label-sm text-standard" }, lead) : null,
-      ...each(children));
+        ? h("div", { key: "title", className: "flex flex-wrap items-center gap-2" }, h("h3", { className: "m-0 text-label text-standard" }, title), badge)
+        : h("h3", { key: "title", className: "m-0 text-label text-standard" }, title)) : null,
+      lead ? h("p", { key: "lead", className: "m-0 text-label-sm text-standard" }, lead) : null,
+      ...each(children),
+    ];
+    if (typeof onClick === "function") {
+      return h("button", {
+        type: "button",
+        "data-buzz-ui": "",
+        onClick,
+        style: { ...baseStyle, width: "100%", textAlign: "start", cursor: "pointer", font: "inherit", color: "inherit" },
+      }, ...content);
+    }
+    return h("article", { "data-buzz-ui": "", style: baseStyle }, ...content);
   };
   /** Chips in a row that wraps. */
   const ChipRow = ({ children }) => h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children));
@@ -670,22 +716,22 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * behind the first, and a Human gate (a Switch, set, that no one can flip
    * here) before the last. `stages`: { title, detail, name, picture, glyph,
    * tone, below }; `gate`: { label }. */
-  const FlowStrip = ({ label, stages = [], gate }) => {
-    const callout = (stage) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)",
+  const FlowStrip = ({ label, stages = [], gate, compact = false }) => {
+    const callout = (stage) => h("span", { style: { position: "relative", zIndex: 1, display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)",
         border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" } },
       h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: CATEGORICAL[stage.tone]?.mark ?? "var(--text-subtle)" } }),
       h("span", { style: { display: "grid", textAlign: "start" } },
         h("span", { className: "text-label-sm text-standard" }, stage.title),
         stage.detail ? h("span", { className: "text-caption text-subtle" }, stage.detail) : null));
     const node = (stage, index) => h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "3.75rem", height: "3.75rem" } },
-      index === 0 ? h("span", { "aria-hidden": true, style: { position: "absolute", inset: "-2rem", color: "var(--text-subtle)", "--sonar-ring-opacity": 0.2 } },
+      index === 0 ? h("span", { "aria-hidden": true, style: { position: "absolute", inset: "-0.75rem", color: "var(--text-subtle)", "--sonar-ring-opacity": 0.2 } },
         ...[0, 1, 2].map((ring) => h("span", { key: ring, className: copied("sonar", "attention-sonar-ring"), style: { inset: `${ring * 15}%` } }))) : null,
       h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "100%", height: "100%", borderRadius: "50%", background: "var(--surface-panel)",
           border: `1px solid ${index === 0 ? CATEGORICAL[stage.tone]?.mark ?? "var(--border-prominent)" : "var(--border-standard)"}`, boxShadow: "var(--shadow-xs)" } },
         h("span", { "aria-hidden": true, style: { display: "grid", width: "2.5rem", height: "2.5rem" } }, h(AgentPortrait, { name: stage.name, picture: stage.picture })),
         stage.glyph && ICON[stage.glyph] ? h("span", { "aria-hidden": true, style: { position: "absolute", right: "-0.25rem", bottom: "-0.25rem", display: "grid", placeItems: "center", width: "1.375rem", height: "1.375rem",
           borderRadius: "var(--radius-pill)", background: "var(--surface-panel)", border: "1px solid var(--border-standard)", boxShadow: "var(--shadow-xs)", color: "var(--text-secondary)" } }, icon(ICON[stage.glyph], 12)) : null));
-    const rows = { display: "grid", gridTemplateRows: "3.25rem 3.75rem 3.25rem", rowGap: "var(--space-2)", justifyItems: "center", minWidth: 0 };
+    const rows = { display: "grid", gridTemplateRows: "3.25rem 3.75rem 3.25rem", rowGap: "var(--space-4)", justifyItems: "center", minWidth: 0 };
     const gateMark = gate ? h("span", { style: rows },
       h("span"),
       h("span", { role: "img", "aria-label": gate.label, style: { alignSelf: "center", display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1) var(--space-3) var(--space-1) var(--space-1h)",
@@ -693,6 +739,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { "aria-hidden": true, style: { display: "grid", pointerEvents: "none" } }, h(Switch, { checked: true, onCheckedChange: () => {}, tabIndex: -1, "aria-hidden": true })),
         h("span", { className: "text-label-sm text-standard" }, gate.label)),
       h("span")) : null;
+    if (compact) return h("div", { role: "list", "aria-label": label,
+      style: { display: "grid", gap: "var(--space-3)", marginInline: "auto", width: "fit-content", textAlign: "start" } },
+      ...stages.map((stage, index) => h("div", { key: stage.title, role: "listitem",
+        style: { display: "flex", alignItems: "center", gap: "var(--space-3)" } },
+        h(Picture, { src: stage.picture, size: 32, name: stage.name }),
+        h("div", null, h("div", { className: "text-label text-standard" }, stage.title),
+          h("div", { className: "text-label-sm text-secondary" }, stage.detail)),
+        gate && index === stages.length - 1 ? h(Chip, { label: gate.label, glyph: "user" }) : null)));
     const columns = stages.map((stage, index) => (gate && index === stages.length - 1 ? "auto minmax(0, 1fr)" : "minmax(0, 1fr)")).join(" ");
     return h("div", { role: "group", "aria-label": label, style: { position: "relative", width: "100%", minWidth: "38rem" } },
       h("svg", { "aria-hidden": true, xmlns: "http://www.w3.org/2000/svg", style: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" } },
@@ -843,8 +897,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * NavigationCard, so a Checkbox can sit beside it without nesting controls:
    * `title` (the sender's place), `subtitle` (the preview's), `meta` (the
    * date's). `picked`/`onPick`: an explicit selection; `quiet`: muted;
-   * `chips`: optional quiet metadata chips rendered beneath the subtitle. */
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false }) =>
+   * `chips`: optional quiet metadata chips rendered beneath the subtitle;
+   * `trailing`: one quick action beside the row, outside its button. */
+  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? "1px solid var(--border-prominent)" : "1px solid transparent",
@@ -853,7 +908,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
               "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen },
             // MessageListRow's avatar slot (`.rowAvatar`): who made it.
-            avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: "flex-start", marginBlockStart: "var(--space-row-gap)" } }, avatar) : null,
+            avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: subtitle || chips?.length || thumbnail ? "flex-start" : "center", marginBlockStart: subtitle || chips?.length || thumbnail ? "var(--space-row-gap)" : undefined } }, avatar) : null,
             h("span", { className: "navigation-item-label" },
               h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-row-gap)" } },
                 h("span", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--space-1) var(--space-control-inset)" } },
@@ -864,7 +919,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
-            h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
+            h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null,
+          trailing ? h("span", { style: { flex: "none", display: "grid", placeItems: "center", paddingInlineEnd: "var(--space-control-inset)" } }, trailing) : null)));
 
   /** A titled list of rows (Activity's list): `label`, a quiet `count` pill,
    * optional `spaced`, and optional `tone` ("attention" tints the dot and count softly amber). */
@@ -1055,7 +1111,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "v1.0.12-preview.5-98-g8be3bc7c5";
+  const COPIED_FROM = "40f64b35";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -1096,7 +1152,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".browse {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  height: 100%;\n  min-height: 0;\n}",
      ".browse[data-side] {\n  grid-template-columns: minmax(0, 1fr) minmax(\n      20rem,\n      var(--secondary-panel-width, 28rem)\n    );\n}",
      ".main {\n  container-type: inline-size;\n  min-width: 0;\n  min-height: 0;\n}",
-     ".inventory {\n  height: 100%;\n  min-height: 0;\n  overflow: auto;\n}",
+     ".inventory {\n  height: 100%;\n  min-height: 0;\n  overflow: auto;\n  \n  scrollbar-gutter: stable;\n}",
      ".build {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  min-width: 0;\n}",
      ".detailsScroll {\n  --profile-content-inset: var(--space-5);\n  --agent-footer-height: 0px;\n  flex: 1;\n  min-height: 0;\n  overflow: auto;\n  display: flex;\n  flex-direction: column;\n  gap: var(--space-4);\n  padding: var(--space-5) var(--profile-content-inset);\n  padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n  scroll-padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n}",
      "@media (max-width: 30rem) {\n.detailsScroll {\n    --profile-content-inset: var(--space-2);\n  }\n}",
@@ -1297,6 +1353,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** The Agents page (AgentsPage.tsx): the page's header tab, a centred
    * column with `tabs` (and `action` beside them) over the content, and
    * `side` (an AgentPanel) beside it when something is open. */
+  const BrowseHeader = ({ label, art }) => {
+    const frame = FRAME && React.useContext ? React.useContext(FRAME) : null;
+    const lead = h(HeaderTab, { label, art, main: true });
+    return frame ? h(PanelHeader, { lead })
+      : h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
+          h("div", { className: "panel-header-title" }, lead));
+  };
   const AgentBrowse = ({ label, art, tabs, action, side, children }) =>
     h("div", { className: "h-full min-h-0" },
       h(CopiedStyles),
@@ -1304,8 +1367,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("div", { className: copied("page", "main") },
           h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label },
             h("div", { className: "flex h-full min-h-0 flex-col" },
-              h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
-                h("div", { className: "panel-header-title" }, h(HeaderTab, { label, art, main: true }))),
+              h(BrowseHeader, { label, art }),
               h("div", { className: "min-h-0 flex-1" },
                 h("div", { className: copied("page", "inventory") },
                   h("div", { className: copied("page", "content") },
@@ -1448,7 +1510,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A picture (a logo) at a glyph's size, for a tab icon or a card's mark. */
   const Picture = ({ src, size = 16 }) => h("img", { src, alt: "", width: size, height: size, style: { display: "block" } });
   /** One of the kit's ICONs at Buzz's glyph size. */
-  const Glyph = ({ name, size = 16 }) => icon(ICON[name] ?? ICON.check, size);
+  const Glyph = ({ name, size = 16, navigation = false }) => {
+    const glyph = icon(ICON[name] ?? ICON.check, size);
+    return navigation ? navigationSlot(glyph) : glyph;
+  };
   /** The same glyph as a data URL for Buzz's dock and page search. */
   const glyphImage = (name) => {
     const paths = [].concat(ICON[name] ?? ICON.check).map((d) => `<path d="${d}"/>`).join("");
@@ -1483,7 +1548,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h(Backdrop, { name, picture }),
           h("div", { className: copied("page", "identityPortrait") }, h(AgentPortrait, { name, picture })),
           h("div", { className: copied("page", "identityName") },
-            h("h2", { className: "m-0 text-body-lg text-center break-words", style: editing ? { visibility: "hidden" } : undefined }, name),
+            h("h2", { className: "m-0 text-body-lg text-center break-words", style: editing ? { visibility: "hidden", textAlign: "center" } : { textAlign: "center" } }, name),
             editing ? h("div", { className: copied("page", "nameEditor") }, editing) : null),
           under ?? null,
           actions ? h("div", { className: copied("hero", "actions") }, ...each(actions)) : null),
@@ -1528,6 +1593,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           onClick: () => setOpen((value) => !value) },
         h("span", { className: "buzz-button-label" }, icon(ICON.dots, 16))),
       h("div", { ref: popup, popover: "manual", role: "menu", "aria-label": label, "data-buzz-ui": "", className: "buzz-menu-popup text-body-sm",
+          // The menu sits inside its card: a pick must not also click the card under it.
+          onClick: (event) => event.stopPropagation(), onDoubleClick: (event) => event.stopPropagation(),
           onKeyDown: (event) => {
             const rows = [...event.currentTarget.querySelectorAll('[role="menuitem"]')];
             const at = rows.indexOf(document.activeElement);
@@ -2075,8 +2142,190 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
 
-  return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+  /** 32x32 rounded icon tile matching SelectRow's avatar slot, so rows with and
+   * without avatars align on one clean vertical axis and kinds read at a glance. */
+  const GlyphTile = ({ glyph, tone, label }) =>
+    h("span", {
+      "data-buzz-ui": "",
+      role: label ? "img" : undefined,
+      "aria-label": label,
+      "aria-hidden": label ? undefined : true,
+      style: {
+        display: "grid",
+        placeItems: "center",
+        width: "var(--space-8)",
+        height: "var(--space-8)",
+        borderRadius: "var(--radius-control)",
+        background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)",
+        color: CATEGORICAL[tone]?.mark ?? "var(--text-secondary)",
+        border: CATEGORICAL[tone] ? undefined : "1px solid var(--border-standard)",
+      },
+    }, icon(ICON[glyph] ?? ICON.clock, 16));
+
+  /** Unwrapped full-width detail title block for narrow right panels: optional
+   * eyebrow/status line, natural wrapping heading, and quiet subtitle/metadata. */
+  const TitleBlock = ({ title, subtitle, eyebrow, children }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0 } },
+      eyebrow ?? null,
+      h("h2", { className: "m-0 text-body-lg text-standard", style: { fontWeight: 600, lineHeight: 1.3, overflowWrap: "anywhere", textWrap: "pretty" } }, title),
+      subtitle ? h("p", { className: "m-0 text-caption text-subtle", style: { overflowWrap: "anywhere", lineHeight: 1.4 } }, subtitle) : null,
+      ...each(children));
+
+  /** Full-width stacked item card (e.g. open questions, blockers): text always
+   * gets 100% of the column width and actions sit cleanly below it. */
+  const ItemCard = ({ title, meta, glyph, tone, actions, children }) =>
+    h("div", {
+      "data-buzz-ui": "",
+      style: {
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-2)",
+        minWidth: 0,
+        padding: "var(--space-3)",
+        borderRadius: "var(--radius-container)",
+        border: "1px solid var(--border-standard)",
+        background: "var(--surface-panel)",
+      },
+    },
+      h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
+        glyph && ICON[glyph]
+          ? h("span", { "aria-hidden": true, style: { flex: "none", marginTop: "2px", color: CATEGORICAL[tone]?.mark ?? "var(--text-secondary)" } }, icon(ICON[glyph], 15))
+          : null,
+        h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+          h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere", lineHeight: 1.45 } }, title),
+          meta ? h("span", { className: "text-caption text-subtle", style: { overflowWrap: "anywhere" } }, meta) : null)),
+      ...each(children),
+      actions ? h("div", { className: "flex flex-wrap items-center gap-2", style: { paddingTop: "var(--space-1)" } }, ...each(actions)) : null);
+
+  /** Full-width labeled segmented field (replaces squeezing Tabs into Row.trailing
+   * at narrow widths, so labels like Customer never wrap mid-word). */
+  const SegmentedField = ({ label, description, value, items = [], onChange, disabled = false }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1h)", minWidth: 0, opacity: disabled ? 0.65 : 1 } },
+      label ? h("span", { className: "text-label-sm text-standard" }, label) : null,
+      h(Tabs, {
+        variant: "segmented",
+        label: label || "Options",
+        value,
+        items,
+        fullWidth: true,
+        onChange: (next) => { if (!disabled) onChange?.(next); },
+      }),
+      description ? h("span", { className: "text-caption text-subtle", style: { lineHeight: 1.4 } }, description) : null);
+
+  /** Clean Buzz-styled file drop & picker for Context uploads (PDF, Word, Markdown, CSV, text). */
+  const FileDropZone = ({ label = "Upload a document", description = "PDF, Word (.docx), Markdown, CSV, or text — searchable text is extracted automatically.", accept = ".pdf,.docx,.md,.markdown,.txt,.csv,.json", file = null, onPick, onClear, disabled = false, error = "" }) => {
+    const inputRef = React.useRef(null);
+    const [dragOver, setDragOver] = React.useState(false);
+    const handleFiles = (files) => {
+      const picked = files?.[0];
+      if (!picked || disabled) return;
+      onPick?.(picked);
+    };
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("input", {
+        ref: inputRef,
+        type: "file",
+        accept,
+        disabled,
+        style: { display: "none" },
+        onChange: (event) => {
+          handleFiles(event.target?.files);
+          if (event.target) event.target.value = "";
+        },
+      }),
+      file
+        ? h("div", {
+            style: {
+              display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+              padding: "var(--space-3)", borderRadius: "var(--radius-container)",
+              border: "1px solid var(--border-prominent)", background: "var(--surface-panel)", minWidth: 0,
+            },
+          },
+            h("div", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0, flex: 1 } },
+              h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, file.name),
+              h("span", { className: "text-caption text-subtle" }, `${file.contentType || "Document"} · ${file.sizeLabel || ""}`)),
+            h(Button, { size: "sm", variant: "subtle", disabled, onClick: onClear }, "Remove"))
+        : h("button", {
+            type: "button",
+            disabled,
+            onClick: () => inputRef.current?.click?.(),
+            onDragOver: (event) => { event.preventDefault(); if (!disabled) setDragOver(true); },
+            onDragLeave: () => setDragOver(false),
+            onDrop: (event) => { event.preventDefault(); setDragOver(false); handleFiles(event.dataTransfer?.files); },
+            style: {
+              display: "grid", gap: "var(--space-1h)", placeItems: "center", textAlign: "center", width: "100%",
+              padding: "var(--space-5) var(--space-4)", borderRadius: "var(--radius-container)",
+              border: `1.5px dashed ${dragOver ? "var(--border-prominent)" : "var(--border-standard)"}`,
+              background: dragOver ? "var(--surface-panel)" : "var(--surface-inset)",
+              color: "inherit", cursor: disabled ? "default" : "pointer",
+            },
+          },
+            h(GlyphTile, { glyph: "pin", tone: dragOver ? "blue" : undefined }),
+            h("span", { className: "text-label-sm text-standard" }, label),
+            h("span", { className: "text-caption text-subtle", style: { maxWidth: "36ch", lineHeight: 1.4 } }, description)),
+      error ? ErrorLine(error) : null);
+  };
+
+  /** Notion-style borderless reading page: breadcrumb, single H1 title, optional
+   * summary, compact property strip, collapsible outline with keyboard-accessible
+   * heading jump buttons, and distraction-free body. */
+  const DocCanvas = ({ breadcrumb, title, description, properties, outline = [], children }) => {
+    const [outlineOpen, setOutlineOpen] = React.useState(false);
+    const bodyRef = React.useRef(null);
+    const normHeading = (text) => String(text ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+    const jumpToHeading = (targetText, occurrence = 0) => {
+      const container = bodyRef.current;
+      if (!container || typeof container.querySelectorAll !== "function") return;
+      const needle = normHeading(targetText);
+      const headings = Array.from(container.querySelectorAll("h1, h2, h3, h4"));
+      const matches = headings.filter((el) => normHeading(el.textContent) === needle);
+      const hit = matches[occurrence] ?? matches[0]
+        ?? headings.find((el) => normHeading(el.textContent).includes(needle));
+      if (!hit) return;
+      try { hit.scrollIntoView({ behavior: "smooth", block: "start" }); } catch { try { hit.scrollIntoView(); } catch {} }
+      try {
+        if (!hit.hasAttribute("tabindex")) hit.setAttribute("tabindex", "-1");
+        hit.focus({ preventScroll: true });
+      } catch {}
+    };
+    const seenCounts = new Map();
+    const outlineWithOcc = outline.map((item) => {
+      const key = normHeading(item.text);
+      const occ = seenCounts.get(key) ?? 0;
+      seenCounts.set(key, occ + 1);
+      return { ...item, occurrence: occ };
+    });
+    return h("article", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("header", { style: { display: "grid", gap: "var(--space-2)", minWidth: 0, paddingBottom: "var(--space-3)", borderBottom: "1px solid var(--border-standard)" } },
+        breadcrumb ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, breadcrumb) : null,
+        h("h1", { className: "m-0 text-heading text-standard", style: { fontWeight: 650, lineHeight: 1.25, overflowWrap: "anywhere", textWrap: "pretty" } }, title),
+        description ? h("p", { className: "m-0 text-body-sm text-secondary", style: { lineHeight: 1.45, overflowWrap: "anywhere" } }, description) : null,
+        properties ? h("div", { className: "flex flex-wrap items-center gap-1.5", style: { paddingTop: "var(--space-half)" } }, properties) : null),
+      outlineWithOcc.length >= 2
+        ? h("nav", { "aria-label": "On this page", style: { borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-inset)", padding: "var(--space-2) var(--space-3)" } },
+            h("button", {
+              type: "button",
+              "aria-expanded": outlineOpen,
+              onClick: () => setOutlineOpen((v) => !v),
+              style: { all: "unset", cursor: "pointer", width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" },
+            },
+              h("span", { className: "text-caption text-subtle", style: { fontWeight: "var(--type-weight-medium)" } }, `On this page · ${outlineWithOcc.length} sections`),
+              h("span", { "aria-hidden": true, style: { display: "inline-flex", transform: outlineOpen ? "rotate(0deg)" : "rotate(-90deg)", color: "var(--text-subtle)" } }, icon(ICON.chevron, 12))),
+            outlineOpen
+              ? h("ol", { style: { margin: "var(--space-2) 0 0", padding: 0, listStyle: "none", display: "grid", gap: "var(--space-1)" } },
+                  ...outlineWithOcc.map((item, idx) => h("li", { key: `${item.text}-${idx}`, style: { paddingInlineStart: item.level >= 3 ? "var(--space-3)" : 0, minWidth: 0 } },
+                    h(Button, {
+                      variant: "link",
+                      size: "text",
+                      onClick: () => jumpToHeading(item.text, item.occurrence),
+                    }, item.text))))
+              : null)
+        : null,
+      h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
+  };
+
+  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
@@ -2619,6 +2868,37 @@ function abortablePause(delay, signal) {
   });
 }
 
+// Customer roadmap tickets sort by an integer position within each stage
+// (0 to 100,000). Placing a ticket takes the midpoint of its new neighbours
+// when there is room, so one save does it. Otherwise the whole column is
+// renumbered with even gaps, which leaves room for later moves.
+const ROADMAP_MAX_POSITION = 100_000;
+const ROADMAP_POSITION_STEP = 1024;
+
+/** The saves that put `moved` into `column` (that stage's tickets in board
+ * order) before the ticket `beforeId`, or last when `beforeId` is null. */
+export function planRoadmapOrder(column, moved, beforeId = null) {
+  const rest = column.filter((item) => item.id !== moved.id);
+  const found = beforeId ? rest.findIndex((item) => item.id === beforeId) : -1;
+  const at = found < 0 ? rest.length : found;
+  const order = [...rest.slice(0, at), moved, ...rest.slice(at)];
+  const sameSpot = column.length === order.length && column.every((item, index) => item.id === order[index].id);
+  if (sameSpot) return [];
+  const prev = at > 0 ? rest[at - 1].position : null;
+  const next = at < rest.length ? rest[at].position : null;
+  const ascending = rest.every((item, index) => index === 0 || item.position >= rest[index - 1].position);
+  if (ascending) {
+    const low = prev ?? -1;
+    const high = next ?? Math.min(ROADMAP_MAX_POSITION + 1, low + 2 * ROADMAP_POSITION_STEP);
+    if (high - low >= 2) return [{ id: moved.id, position: Math.floor((low + high) / 2) }];
+  }
+  const step = Math.max(1, Math.min(ROADMAP_POSITION_STEP, Math.floor(ROADMAP_MAX_POSITION / order.length)));
+  return order
+    .map((item, index) => ({ item, position: index * step }))
+    .filter(({ item, position }) => item.id === moved.id || item.position !== position)
+    .map(({ item, position }) => ({ id: item.id, position }));
+}
+
 // All callers write objects against the latest Canvas revision. A local queue
 // also avoids competing with this device's own unresolved Canvas outbox item.
 export function createStore(session, active, lifetime) {
@@ -2873,6 +3153,14 @@ function createRuntime(ctx, connected, relayService = ctx.relay) {
     if (!active()) throw new Error("Open Roadmap again in the original community.");
     const nav = ctx.navigation ?? (() => { try { return ctx.reflect?.get?.("navigation"); } catch { return undefined; } })();
     if (!nav?.open) throw new Error("Buzz couldn’t open that conversation.");
+    // Buzz replaces the whole page with "This page isn't available" when it can't
+    // open a channel. Look the channel up first, and keep the card open if it isn't here.
+    const channels = session.channels;
+    if (channels?.get && channels.resolve && !channels.get(link.channel)) {
+      try { await channels.resolve([link.channel], { priority: "foreground" }); } catch { /* still unknown below */ }
+      if (!active()) throw new Error("Open Roadmap again in the original community.");
+      if (!channels.get(link.channel)) throw new Error("This conversation is in a channel you can’t open from this community.");
+    }
     const result = await nav.open({
       version: 1, kind: "conversation", scope: { viewer, communityOrigin: origin },
       channelId: link.channel, messageId: link.id, threadRootId: link.root,
@@ -2905,7 +3193,7 @@ const originKey = (value) => {
   }
 };
 
-export function apply(ctx) {
+export function apply(ctx, mountWorkspace = null) {
   const React = ctx.react;
   const h = React.createElement;
   const { useEffect, useState, useSyncExternalStore } = React;
@@ -3995,6 +4283,7 @@ export function apply(ctx) {
     const [addingStage, setAddingStage] = useState(null);
     const [dragId, setDragId] = useState(null);
     const [dropCol, setDropCol] = useState(null);
+    const [dropBeforeId, setDropBeforeId] = useState(null);
     const [loadingMore, setLoadingMore] = useState(false);
     const searchRef = React.useRef(null);
     const sequence = React.useRef(0);
@@ -4076,6 +4365,48 @@ export function apply(ctx) {
       : selected;
     const current = items.find((item) => item.id === effectiveSelected) ?? null;
     const step = stepFor(ordered, effectiveSelected, setSelected);
+    // Order within a column only when the board shows every ticket of one
+    // business: a search, quick filter or unloaded page hides tickets whose
+    // positions a reorder would have to step around.
+    const canReorder = canWrite && !query.trim() && quickFilter === "all" && !data?.hasMore
+      && items.length > 0 && items.every((item) => item.businessId === items[0].businessId);
+
+    const handleReorder = React.useCallback(async (item, nextStage, beforeId) => {
+      if (!canWrite || !item) return;
+      const column = items.filter((row) => row.stage === nextStage);
+      const moves = canReorder ? planRoadmapOrder(column, item, beforeId) : [];
+      const stageChange = item.stage !== nextStage;
+      if (!moves.length && !stageChange) return;
+      if (stageChange && !moves.some((move) => move.id === item.id)) moves.push({ id: item.id });
+      const stageFields = stageChange ? { stage: nextStage, ...(nextStage === "done" ? { waitingOn: "none" } : {}) } : {};
+      const planned = new Map(moves.map((move) => [move.id, move.position]));
+      const rank = (row) => COLUMNS.findIndex((col) => col.id === row.stage);
+      setData((prev) => prev ? {
+        ...prev,
+        items: prev.items
+          .map((row) => !planned.has(row.id) ? row : {
+            ...row,
+            // A stage change the server places sits last until the refresh.
+            position: planned.get(row.id) ?? Number.MAX_SAFE_INTEGER,
+            ...(row.id === item.id ? stageFields : {}),
+          })
+          .sort((a, b) => rank(a) - rank(b) || a.position - b.position),
+      } : prev);
+      try {
+        for (const move of moves) {
+          await bridge.call(identity, "save_roadmap_item", {
+            businessId: item.businessId,
+            id: move.id,
+            ...(move.position === undefined ? {} : { position: move.position }),
+            ...(move.id === item.id ? stageFields : {}),
+          });
+        }
+        await refresh();
+      } catch (reason) {
+        setError(errorText(reason));
+        await refresh();
+      }
+    }, [canWrite, canReorder, items, bridge, identity, refresh]);
 
     const handleMove = React.useCallback(async (item, nextStage) => {
       if (!canWrite || !item || item.stage === nextStage) return;
@@ -4123,7 +4454,6 @@ export function apply(ctx) {
       ? (scopedBusiness ? `${scopedBusiness.name} Roadmap` : "Customer Roadmaps")
       : (activeBusiness ? `${activeBusiness.name} Roadmap` : "Customer Roadmap");
     const customerFilterLabel = scopedBusiness ? `Waiting on ${scopedBusiness.name}` : "Waiting on customer";
-    const activeCount = counts ? (counts.now + counts.next + counts.later) : items.filter((i) => i.stage !== "done").length;
     const waitB4Count = counts?.waitingOnBlack4 ?? 0;
 
     const filterItems = [
@@ -4237,9 +4567,9 @@ export function apply(ctx) {
     }
 
     const header = h(ui.PanelHeader, {
-      title: boardTitle, glyph: "route", transparent: true,
-      meta: data ? h(ui.TonePill, { tone: waitB4Count > 0 ? "amber" : "teal", dot: true },
-        waitB4Count > 0 ? `${activeCount} active · ${waitB4Count} waiting on Black 4` : `${activeCount} active · ${counts?.done ?? 0} done`) : null,
+      // The tab below says whose it is, and the columns carry their own counts: only a wait is worth a pill.
+      title: navTabs ? "Roadmap" : boardTitle, glyph: "route", transparent: true,
+      meta: data && waitB4Count > 0 ? h(ui.TonePill, { tone: "amber", dot: true }, `${waitB4Count} waiting on Black 4`) : null,
       actions: [
         h(ui.Tabs, {
           key: "layout", variant: "segmented", label: "View layout", value: layout,
@@ -4247,7 +4577,7 @@ export function apply(ctx) {
           onChange: setLayout,
         }),
         h(ui.IconButton, { key: "refresh", label: "Refresh roadmap", glyph: "refresh", onClick: refresh }),
-        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingStage("later") }, "+ New ticket"),
+        canWrite && h(ui.Button, { key: "add", size: "sm", variant: "prominent", onClick: () => setAddingStage("later") }, "New ticket"),
       ].filter(Boolean),
     });
 
@@ -4381,26 +4711,39 @@ export function apply(ctx) {
                 tone: column.tone,
                 glyph: column.glyph,
                 count: colItems.length,
-                dropActive: canWrite && dropCol === column.id,
-                onDragOver: canWrite ? (event) => { event.preventDefault(); if (dropCol !== column.id) setDropCol(column.id); } : undefined,
+                dropActive: canWrite && dropCol === column.id && !dropBeforeId,
+                onDragOver: canWrite ? (event) => {
+                  event.preventDefault();
+                  if (dropCol !== column.id) setDropCol(column.id);
+                  if (dropBeforeId !== null) setDropBeforeId(null);
+                } : undefined,
                 onDragLeave: canWrite ? (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDropCol((prev) => prev === column.id ? null : prev); } : undefined,
                 onDrop: canWrite ? (event) => {
                   event.preventDefault();
                   const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
                   setDragId(null);
                   setDropCol(null);
+                  setDropBeforeId(null);
                   const moved = items.find((i) => i.id === movedId);
-                  if (moved) void handleMove(moved, column.id);
+                  if (moved) void handleReorder(moved, column.id, null);
                 } : undefined,
                 action: canWrite
                   ? h(ui.IconButton, { label: `Add ticket to ${column.label}`, glyph: "plus", onClick: () => setAddingStage(column.id) })
                   : null,
-              }, colItems.map((item) => {
+              }, colItems.map((item, index) => {
                 const menuItems = canWrite ? [
                   ...COLUMNS.filter((c) => c.id !== item.stage).map((c) => ({
                     label: `Move to ${c.label}`,
                     onSelect: () => handleMove(item, c.id),
                   })),
+                  ...(canReorder && index > 0 ? [
+                    { label: "Move to top", onSelect: () => handleReorder(item, item.stage, colItems[0].id) },
+                    { label: "Move up", onSelect: () => handleReorder(item, item.stage, colItems[index - 1].id) },
+                  ] : []),
+                  ...(canReorder && index < colItems.length - 1 ? [
+                    { label: "Move down", onSelect: () => handleReorder(item, item.stage, colItems[index + 2]?.id ?? null) },
+                    { label: "Move to bottom", onSelect: () => handleReorder(item, item.stage, null) },
+                  ] : []),
                 ] : [];
                 return h(ui.BoardCard, {
                   key: item.id,
@@ -4410,11 +4753,29 @@ export function apply(ctx) {
                   trailing: canWrite ? h(ui.Menu, { label: `Actions for ${item.title}`, variant: "ghost", items: menuItems }) : null,
                   selected: effectiveSelected === item.id,
                   draggable: canWrite,
+                  dropBefore: canReorder && dropBeforeId === item.id && dragId !== item.id,
                   onDragStart: canWrite ? (event) => {
                     setDragId(item.id);
                     try { event.dataTransfer?.setData?.("text/plain", item.id); } catch {}
                   } : undefined,
-                  onDragEnd: canWrite ? () => { setDragId(null); setDropCol(null); } : undefined,
+                  onDragEnd: canWrite ? () => { setDragId(null); setDropCol(null); setDropBeforeId(null); } : undefined,
+                  onDragOver: canReorder ? (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (dropCol !== column.id) setDropCol(column.id);
+                    if (dropBeforeId !== item.id) setDropBeforeId(item.id);
+                  } : undefined,
+                  onDragLeave: canReorder ? () => { setDropBeforeId((prev) => prev === item.id ? null : prev); } : undefined,
+                  onDrop: canReorder ? (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const movedId = dragId || event.dataTransfer?.getData?.("text/plain");
+                    setDragId(null);
+                    setDropCol(null);
+                    setDropBeforeId(null);
+                    const moved = items.find((i) => i.id === movedId);
+                    if (moved && moved.id !== item.id) void handleReorder(moved, column.id, item.id);
+                  } : undefined,
                   onOpen: () => setSelected(item.id),
                 });
               }));
@@ -5063,7 +5424,7 @@ export function apply(ctx) {
       }));
   }
 
-  function Board({ panel = false }) {
+  function Board({ panel = false, workspaceBusiness = null }) {
     const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
     const bridge = useSyncExternalStore(observeBridge, connection, connection);
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
@@ -5110,6 +5471,15 @@ export function apply(ctx) {
 
     const viewKey = `${snapshot.scope ?? ""}:${identity?.generation ?? "signed-out"}`;
 
+    // A workspace choice never becomes the staff portfolio or a public board.
+    if (workspaceBusiness) {
+      if (!identity || !customerCapable) return h(ui.EmptyState, { title: "Business roadmap unavailable", frame: "none" });
+      const business = { ...workspaceBusiness, id: workspaceBusiness.businessId };
+      return h(CustomerRoadmapBoard, {
+        key: viewKey + business.id, bridge, identity, target: connected ? target : null, panel,
+        isBlack4Community: false, activeBusiness: business, businesses, navTabs: null, tab: "customer", onTab: select,
+      });
+    }
     if (panel && customerCapable && !isBlack4Community && identity && activeBusiness) {
       return h(CustomerRoadmapBoard, {
         key: `${viewKey}:panel`, bridge, identity, target: connected ? target : null, panel: true,
@@ -5132,8 +5502,9 @@ export function apply(ctx) {
       h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
   }
 
+  mountWorkspace?.(Board);
   ctx.pages.register({
-    id: "board", title: "Roadmap", primary: true, placement: "dock", layout: "workspace",
+    id: "board", title: "Roadmap", primary: !mountWorkspace, conversationNavigation: !!mountWorkspace, placement: "dock", layout: "workspace",
     icon: ui.glyphImage("route"), component: Board,
   });
   ctx.panels.register({

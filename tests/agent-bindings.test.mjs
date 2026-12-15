@@ -4,9 +4,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   BINDING_OPERATIONS, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail,
-  bindingStatus, bindingWorksFor, bindingCanUse, bindingPersonalAccess, bindingView, bindingWorksForChoices,
+  bindingStatus, bindingWorksFor, bindingToolLogo, bindingToolEntries, bindingCanUse, bindingPersonalAccess, bindingView, bindingWorksForChoices,
   bindingAskedByChoices, bindingAudienceOptions, bindingRunsOn, bindingDraftToOperation, bindingNextSteps,
   bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate, agentBuilderScreens, buzzUi,
+  fleetHostsForBusiness, fleetAgentBelongsToBusiness, fleetRetainedProfiles, fleetResolveAgentPicture, fleetAgentCardDetail,
+  machineOf, askMachine,
 } from "../plugins/black4/plugin.js";
 import { larkfieldFixture, fixtureBindingsCall } from "../src/fleet/bindings-fixtures.js";
 
@@ -51,7 +53,7 @@ test("each Larkfield agent reads as the spec says: Working, waiting, after the p
   assert.equal(mine.more, "Until then: acts as you everywhere you work. After: only Larkfield, only what you chose.");
   assert.equal(bindingStatus(by(f, "Dana's assistant"), context(f, f.viewers.dana)).label, "Waiting for you to accept");
   assert.equal(bindingWorksFor(by(f, "Dana's assistant"), context(f, f.viewers.dana)).sentence, "Works for you at Larkfield");
-  assert.equal(bindingStatus(by(f, "Front Desk"), c).detail, "In effect.");
+  assert.equal(bindingStatus(by(f, "Front Desk"), c).detail, null);
   assert.ok(f.people.find((p) => p.name === "Maya Okafor").businessIds.length > 1, "Maya works somewhere besides Larkfield, so 'everywhere Maya works' is true");
   // No copy guesses a pronoun from a name.
   const danaPersonal = bindingPersonalAccess(by(f, "Dana's assistant"), c);
@@ -71,7 +73,7 @@ test("works for and can use, in Buzz's words", () => {
   const f = fixture();
   const c = context(f);
   assert.equal(bindingWorksFor(by(f, "Front Desk"), c).sentence, "Works for the team at Larkfield");
-  assert.equal(bindingWorksFor(by(f, "Front Desk"), c).chip, "The team");
+  assert.equal(bindingWorksFor(by(f, "Front Desk"), c).chip, "Team agent");
   assert.equal(bindingWorksFor(by(f, "Dana's assistant"), c).sentence, "Works for Dana at Larkfield");
   assert.equal(bindingWorksFor(by(f, "Coder"), c).chip, "Black 4 staff");
   assert.equal(bindingCanUse(by(f, "Dana's assistant"), c).line, "Within Dana's access: Shopify (read), Google Analytics (read)");
@@ -153,11 +155,22 @@ test("a customer Admin never sees the staff choice; the team comes first and is 
   assert.match(asked[0].description, /can see what those tools can see/);
 });
 
-test("the draft becomes set_agent_binding's shape, and a person's assistant needs a cap", () => {
+test("the draft becomes set_agent_binding's shape, and a person's assistant needs a cap", async () => {
   const f = fixture();
   const key = f.newAgent.key;
-  assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield" }),
-    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom" });
+  const teamOp = bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield" });
+  assert.deepEqual(teamOp,
+    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: true } });
+  assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield", allTools: false, tools: ["shopify", "ga"] }),
+    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: false, allowed: ["shopify", "ga"] } });
+  assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield", allTools: false, tools: [] }),
+    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: false, allowed: [] } });
+  // Platform Control requires explicit tools on a new team binding; fixtureBindingsCall enforces the same contract.
+  const client = bindingsClient(fixtureBindingsCall(f));
+  await assert.rejects(client.set({ agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom" }), (err) => err.code === "customer_tools_required");
+  const created = await client.set(teamOp);
+  assert.equal(created.created, true);
+  assert.deepEqual(created.binding.tools, { all: true });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", tools: ["shopify", "ga"], readOnly: true }),
     { agentKey: key, worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", label: "Stockroom", tools: { all: false, allowed: ["shopify", "ga"], readOnly: ["shopify", "ga"] } });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", tools: ["shopify"], readOnly: false }).tools,
@@ -199,6 +212,8 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   const screens = [
     h(AgentBuilder, { agent, initial: { step: 1 } }),
     h(AgentBuilder, { agent, initial: { step: 2, draft: { worksFor: "team" } } }),
+    h(AgentBuilder, { agent, initial: { step: 2, draft: { worksFor: "team", allTools: false, tools: ["shopify"] } } }),
+    h(AgentBuilder, { agent, initial: { step: 3, draft: { worksFor: "team", allTools: false, tools: [] } } }),
     h(AgentBuilder, { agent, initial: { step: 2, draft: person } }),
     h(AgentBuilder, { agent, initial: { step: 3, draft: person } }),
     h(AgentRequestCard, { binding: by(f, "Dana's assistant") }),
@@ -217,7 +232,7 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   assert.ok(walkText(h(staffScreens.AgentBuilder, { agent, initial: { step: 1 } })).join(" ").includes("Black 4 staff only"));
   const list = walkText(screens.at(-1)).join(" ");
   for (const expected of ["Working", "Waiting for Dana to accept", "Starts after the pilot", "Works for you at Larkfield · until the pilot ends, it acts as you everywhere you work", "Revoked", "Answers Black 4 staff only · by Alex", "Shopify (read), Google Analytics (read) · by Maya"]) assert.ok(list.includes(expected), expected);
-  const request = walkText(screens[4]).join(" ");
+  const request = walkText(screens[6]).join(" ");
   assert.ok(request.includes("set up an assistant for you") && request.includes("Accept") && request.includes("Not now"));
   assert.ok(request.includes("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately."));
   assert.ok(!request.includes("Your own accounts"), "nothing about personal accounts to manage before it is accepted");
@@ -227,15 +242,17 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   assert.ok(asAdmin.includes("Stop this agent"));
   const danaScreens = agentBuilderScreens(React, { ...source, viewer: f.viewers.dana });
   const asDana = walkText(h(danaScreens.AgentWorksForCard, { binding: by(f, "Dana's assistant") })).join(" ");
-  assert.ok(asDana.includes("You at Larkfield") && asDana.includes("Waiting for you to accept") && !asDana.includes("Your own accounts"), asDana);
+  assert.ok(asDana.includes("Works for you at Larkfield") && asDana.includes("Waiting for you to accept") && !asDana.includes("Your own accounts"), asDana);
   // Someone who isn't an Admin opens the builder on their own assistant: no who-it-works-for step.
   const ownBuilder = walkText(h(danaScreens.AgentBuilder, { agent })).join(" ");
   assert.ok(ownBuilder.includes("Step 1 of 2") && ownBuilder.includes("within your access") && !ownBuilder.includes("Who does it work for?"), ownBuilder.slice(0, 300));
   const ownConfirm = walkText(h(danaScreens.AgentBuilder, { agent, initial: { step: 3 } })).join(" ");
   assert.ok(ownConfirm.includes("It's yours: nobody needs to accept it.") && !ownConfirm.includes("Waiting for") && ownConfirm.includes("Create"), ownConfirm.slice(0, 300));
   const teamStep = walkText(screens[1]).join(" ");
-  assert.ok(teamStep.includes("Who can ask it") && teamStep.includes("People at Larkfield"), "the audience sits beside the team-tool choice");
-  const confirm = walkText(screens[3]).join(" ");
+  assert.ok(teamStep.includes("All team tools") && teamStep.includes("Larkfield") && !teamStep.includes("Who can ask it"), "team step only shows persisted tool access, no unpersisted audience dropdown");
+  const teamNoneStep = walkText(screens[3]).join(" ");
+  assert.ok(teamNoneStep.includes("No connected tools.") && teamNoneStep.includes("with no connected tools yet."), teamNoneStep);
+  const confirm = walkText(screens[5]).join(" ");
   assert.ok(confirm.includes("Dana gets a request to accept.") && confirm.includes("Accepting an agent never moves anyone's model sign-in."));
   assert.ok(confirm.includes("When anyone other than Dana asks, it only uses what both of them can use."));
 });
@@ -462,4 +479,148 @@ test("bindingShouldUpdate keeps Accept on equal revision, allows personalAccess 
   assert.equal(bindingShouldUpdate(accepted, allowed), true, "personalAccess pending -> allowed at same revision flows through");
   assert.equal(bindingShouldUpdate(accepted, edited), true, "strictly higher revision replaces current");
   assert.equal(bindingShouldUpdate(edited, accepted), false, "lower revision never overwrites current");
+});
+
+test("machineOf and askMachine preserve a staff hardware host's door when hosts is omitted", async () => {
+  const staffHost = { id: "commerce", label: "Commerce Mac", kind: "hardware", transport: "direct_door", door: "https://commerce.example.ts.net", canManage: true };
+  assert.equal(machineOf(staffHost), staffHost, "does not overwrite a complete host object with doorless default MACHINES");
+  let received = null;
+  const reply = await askMachine(async (target) => { received = target; return { ok: true }; }, staffHost, { op: "status" });
+  assert.equal(reply.ok, true);
+  assert.equal(received.door, staffHost.door, "askMachine passes the live host door through to hardwareProxy");
+});
+
+test("tool logos deduplicate duplicate connections (e.g. two WordPress sites), expose hover + screen-reader names, and fall back cleanly", () => {
+  assert.equal(bindingToolLogo("conn-wp-1", "WordPress", "wordpress")?.key, "wordpress");
+  assert.equal(bindingToolLogo("ga", "Google Analytics")?.key, "google-analytics");
+  assert.equal(bindingToolLogo("conn-gads", "Google Ads", "google-ads")?.key, "google-ads");
+  assert.equal(bindingToolLogo("conn-custom-erp", "Custom ERP", "custom-erp"), null);
+
+  const items = bindingToolEntries(["conn-wp-1", "conn-wp-2", "conn-shop", "conn-erp"], {
+    names: { "conn-wp-1": "WordPress", "conn-wp-2": "WordPress", "conn-shop": "Shopify", "conn-erp": "Custom ERP" },
+    providers: { "conn-wp-1": "wordpress", "conn-wp-2": "wordpress", "conn-shop": "shopify", "conn-erp": "custom-erp" },
+  });
+  assert.deepEqual(items.map((i) => i.label), ["WordPress", "Shopify", "Custom ERP"], "WordPress is never listed twice");
+  assert.equal(items[0].count, 2);
+  assert.equal(items[0].title, "WordPress (2 connections)");
+  assert.ok(items[0].logo?.startsWith("data:image/svg+xml"), "WordPress resolves a real bundled logo");
+  assert.ok(items[1].logo?.startsWith("data:image/svg+xml"), "Shopify resolves a real bundled logo");
+  assert.equal(items[2].logo, null, "Unknown tool has no logo and triggers the fallback");
+
+  const React = stubReact();
+  const f = fixture();
+  const source = {
+    client: bindingsClient(fixtureBindingsCall(f)),
+    viewer: f.viewers.staff,
+    people: f.people,
+    businesses: f.businesses,
+    tools: [
+      { id: "conn-wp-1", name: "WordPress", provider: "wordpress" },
+      { id: "conn-wp-2", name: "WordPress", provider: "wordpress" },
+      { id: "conn-shop", name: "Shopify", provider: "shopify" },
+      { id: "conn-erp", name: "Custom ERP", provider: "custom-erp" },
+    ],
+    seatTools: ["conn-wp-1", "conn-wp-2", "conn-shop", "conn-erp"],
+    names: { "conn-wp-1": "WordPress", "conn-wp-2": "WordPress", "conn-shop": "Shopify", "conn-erp": "Custom ERP" },
+    providers: { "conn-wp-1": "wordpress", "conn-wp-2": "wordpress", "conn-shop": "shopify", "conn-erp": "custom-erp" },
+    policy: "black4",
+    agentOf: (key) => ({ key, name: f.agents[key]?.name ?? "Agent" }),
+  };
+  const { AgentWorksForCard } = agentBuilderScreens(React, source);
+  const expand = (node) => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map(expand);
+    if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+    return { ...node, props: { ...(node.props ?? {}), children: (node.props?.children ?? []).map(expand) } };
+  };
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (Array.isArray(node)) { for (const item of node) findAll(item, pred, acc); return acc; }
+    if (pred(node)) acc.push(node);
+    for (const c of node.props?.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const tree = expand(React.createElement(AgentWorksForCard, { binding: by(f, "Front Desk") }));
+  const logoWrappers = findAll(tree, (n) => n.type === "span" && n.props?.role === "img");
+  assert.deepEqual(logoWrappers.map((n) => [n.props["aria-label"], n.props.title]), [
+    ["WordPress (2 connections)", "WordPress (2 connections)"],
+    ["Shopify", "Shopify"],
+  ], "known tools render as accessible icon tiles with hover + screen-reader names");
+  const fallbackChips = findAll(tree, (n) => n.props?.className === "buzz-value-chip-text" && n.props?.children?.[0] === "Custom ERP");
+  assert.equal(fallbackChips.length, 1, "unknown tool falls back to a named chip");
+  const cardText = walkText(tree).join(" ");
+  assert.ok(cardText.includes("Works for Larkfield"), "profile card says Works for <Business>");
+  assert.ok(cardText.includes("Can use"), "profile card labels logos Can use");
+  assert.ok(cardText.includes("Stops it right away. Black 4 can turn it back on."), "plain stop consequence copy");
+  assert.ok(!cardText.includes("In effect."), "no In effect. jargon");
+  assert.ok(!cardText.includes("Working"), "normal active state omits green Working chip");
+});
+
+test("fleetHostsForBusiness, fleetResolveAgentPicture, and fleetAgentCardDetail keep Black 4 scoped, restore Buzz avatars, and avoid truncated card lines", () => {
+  const hosts = [
+    { id: "commerce", label: "Commerce Mac", kind: "hardware" },
+    { id: "cloud-b4", label: "Black 4 Cloud", kind: "cloud", businessId: "business-black4" },
+    { id: "cloud-lark", label: "Larkfield Cloud", kind: "cloud", businessId: "business-larkfield" },
+  ];
+  const staff = { kind: "staff" };
+  assert.deepEqual(
+    fleetHostsForBusiness(hosts, { account: staff, business: { businessId: "business-black4" } }).map((h) => h.id),
+    ["commerce", "cloud-b4"],
+    "selecting Black 4 excludes customer cloud hosts",
+  );
+  assert.deepEqual(
+    fleetHostsForBusiness(hosts, { account: staff, business: { businessId: "business-larkfield" } }).map((h) => h.id),
+    ["cloud-lark"],
+    "selecting a customer business shows only that business's hosts",
+  );
+
+  // Unbound hardware host carrying both Black 4 staff agents and an unrelated customer agent:
+  const b4 = { businessId: "business-black4" };
+  const lark = { businessId: "business-larkfield" };
+  const unboundHost = { id: "commerce", label: "Commerce Mac", kind: "hardware" };
+  assert.equal(fleetAgentBelongsToBusiness({ machine: unboundHost, team: { kind: "staff", business: null } }, { account: staff, business: b4 }), true);
+  assert.equal(fleetAgentBelongsToBusiness({ machine: unboundHost, team: { kind: "customer", business: { id: "business-larkfield", name: "Larkfield" } } }, { account: staff, business: b4 }), false, "customer agent on unbound host stays off Black 4 page");
+  assert.equal(fleetAgentBelongsToBusiness({ machine: unboundHost, audience: { businessId: "business-larkfield" }, team: { kind: "unconfirmed", business: null } }, { account: staff, business: b4 }), false, "audience-scoped customer agent on unbound host stays off Black 4 page");
+  assert.equal(fleetAgentBelongsToBusiness({ machine: unboundHost, team: { kind: "unconfirmed", business: null } }, { account: staff, business: b4, binding: { worksFor: "team", businessIds: ["business-larkfield"], revokedAt: null } }), false, "binding-scoped customer agent on unbound host stays off Black 4 page");
+  assert.equal(fleetAgentBelongsToBusiness({ machine: unboundHost, team: { kind: "staff", business: null } }, { account: staff, business: lark }), false, "staff agent stays off customer business page");
+  assert.equal(fleetAgentBelongsToBusiness({ machine: unboundHost, team: { kind: "customer", business: { id: "business-larkfield", name: "Larkfield" } } }, { account: staff, business: lark }), true);
+
+  const pk = "a".repeat(64);
+  const retained = fleetRetainedProfiles({
+    relay: { snapshot: () => ({ session: { profiles: { snapshot: () => new Map([[pk, { name: "Scout", picture: "https://media.example/scout.png" }]]) } } }) },
+  }, [pk]);
+  assert.equal(fleetResolveAgentPicture({ pubkey: pk, picture: null }, { profilesByKey: retained }), "https://media.example/scout.png");
+  assert.equal(fleetResolveAgentPicture({ pubkey: pk, picture: "" }, { member: { picture: "https://media.example/member.png" }, profilesByKey: retained }), "https://media.example/member.png");
+  assert.equal(fleetResolveAgentPicture({ pubkey: pk, picture: "https://media.example/host.png" }, { member: { picture: "https://media.example/member.png" } }), "https://media.example/host.png");
+
+  const detail = fleetAgentCardDetail({ isCloud: true, machine: { label: "Larkfield Cloud" } }, {
+    isCustomer: false,
+    bView: { revoked: false, worksFor: { chip: "Team agent" }, status: { id: "working", label: "Working" } },
+    activity: "Running",
+    harnessLabel: "Claude",
+  });
+  assert.equal(detail, "Running · Claude", "does not repeat Team agent or double-state Running · Working");
+  assert.ok(!detail.includes("Team agent") && !detail.includes("Working"));
+});
+
+test("retained avatar lookup ignores old viewers and reads only missing roster keys", () => {
+  const viewer = "a".repeat(64), old = "b".repeat(64), key = "c".repeat(64);
+  const queried = [];
+  const source = (viewer, picture) => ({
+    viewer, session: { profiles: { snapshot: () => ({
+      get(pubkey) { queried.push([viewer, pubkey]); return { picture }; },
+    }) } },
+  });
+  const reader = {
+    snapshot: () => ({ viewer, memberships: [{ id: "old" }, { id: "current" }, { id: "unused" }] }),
+    retained: ({ communityOrigin }) => communityOrigin === "old"
+      ? source(old, "old.png") : source(viewer, "current.png"),
+  };
+  const profiles = fleetRetainedProfiles({
+    relay: { snapshot: () => source(old, "stale.png") },
+    reflect: { get: () => reader },
+    agents: { snapshot: () => ({ agents: [{ pubkey: key, picture: "local.png" }] }) },
+  }, [key]);
+  assert.deepEqual(queried, [[viewer, key]]);
+  assert.equal(profiles.get(key)?.picture, "current.png");
 });

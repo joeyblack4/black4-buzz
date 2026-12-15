@@ -88,12 +88,15 @@ function fixtureBindingsCall(fixture, { delayMs = 0, fail = null } = {}) {
         Object.assign(existing, { acceptedAt: now(), inEffect: !!fixture.enforce, updatedAt: now() });
         return { binding: { ...existing }, created: false };
       }
+      if (!existing && args.worksFor === "team" && (!args.tools || typeof args.tools.all !== "boolean")) {
+        throw refuse("Choose which connected tools the agent's seat gets: all tools, or selected ones (none is fine).", "customer_tools_required", 400);
+      }
       const binding = {
         agentKey: args.agentKey, worksFor: args.worksFor, label: args.label,
         principal: args.worksFor === "person" ? { workosUserId: `user_${args.personEmail.split("@")[0]}`, email: args.personEmail } : args.worksFor === "staff" ? { workosUserId: "user_viewer", email: fixture.viewers.staff.email } : null,
         organizationId: args.worksFor === "staff" ? "org_black4" : "org_larkfield",
         businessIds: args.businessIds ?? (args.businessId ? [args.businessId] : []),
-        tools: args.worksFor === "team" ? { all: true } : args.tools ?? null,
+        tools: args.worksFor === "team" ? (args.tools ?? existing?.tools ?? { all: true }) : args.tools ?? null,
         builtBy: me,
         delegated: args.worksFor === "person" && args.personEmail !== me,
         acceptedAt: args.worksFor === "person" && args.personEmail !== me ? null : now(),

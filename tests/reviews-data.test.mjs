@@ -6,7 +6,7 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const { reviewData, reviewReplaces, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, wordDiff, REVIEW_UNDO_MS,
-  reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens } = await freshPlugin();
+  reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy } = await freshPlugin();
 
 const token = (n) => `b4rd_${String(n).padEnd(43, "x")}`;
 const tool = (data, meta) => ({ structuredContent: { data }, content: [{ type: "text", text: JSON.stringify({ data }) }], ...(meta ? { _meta: { "ai.black4/review-card": meta } } : {}) });
@@ -159,6 +159,17 @@ test("a conflict reads the review again and offers its new state; a token near e
   await advance(8000);
   assert.equal(store.receipt(receipt.id).state, "conflict");
   assert.equal(store.receipt(receipt.id).code, "stale_review");
+  // A decision with the same verdict on a newer version cannot confirm the original receipt.
+  let revision = bakery();
+  const stale = data({ review: () => revision, decide_review_item: () => refusal("decision_exists") });
+  const original = await stale.store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+  const waiting = stale.store.propose({ review: original, item: original.items[0], verdict: "approved" });
+  const notifications = [];
+  stale.store.onDecided(saved => notifications.push(saved));
+  revision = bakery({ version: 2, decided: { hero: { id: "d-next", verdict: "approved" } } });
+  await stale.advance(8000);
+  assert.equal(stale.store.receipt(waiting.id).code, "stale_review");
+  assert.deepEqual(notifications, []);
   // A renewed token naming a version the person has not seen sends nothing.
   const second = data({ review: () => bakery({ version }) });
   version = 1;
@@ -768,4 +779,18 @@ test("the page as it is now: the review's own before page opens live; an image o
     await other.store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
     assert.equal(other.store.beforePreview("business-crumb", "rv_bakery", "hero"), null, link.url);
   }
+});
+
+test("approved work that stalled says whether its change already ran, so nobody reruns a write that landed", () => {
+  const entry = (more) => ({ decisionId: "d1", title: "Close the bakery's renewal", waitingOn: "Bakery Helper", status: "pending", ...more });
+  assert.equal(reviewStalledWhy(entry({})), "Not started · waiting on Bakery Helper");
+  assert.equal(reviewStalledWhy(entry({ waitingOn: null })), "Not started · nobody has picked it up");
+  assert.equal(reviewStalledWhy(entry({ status: "in_progress" })), "Started, no report since · waiting on Bakery Helper");
+  // Platform Control says its pinned change ran: the work left is a read-back and a report.
+  assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: "ran" })), "Ran, not reported · waiting on Bakery Helper");
+  assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: "uncertain" })), "Ran, outcome unclear · waiting on Bakery Helper");
+  // A change still running is not yet a result.
+  assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: "running" })), "Started, no report since · waiting on Bakery Helper");
+  // An older Platform Control sends no attempt: it reads as before, by status.
+  assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: undefined })), "Started, no report since · waiting on Bakery Helper");
 });

@@ -24,6 +24,8 @@ const REVIEW_PLACE_META = "ai.black4/buzz-place";
 /** The plugin-only feed of decisions on this sign-in's reviews, and its cursor on this computer. */
 const REVIEW_FEED_TOOL = "review_decision_feed";
 const REVIEW_FEED_SEEN_KEY = "ai.black4.review-decisions-seen";
+// Exported for compatibility with earlier Core builds. Disk hints cannot authorize a wake.
+const REVIEW_PLACES_KEY = "ai.black4.review-places";
 const REVIEW_FEED_PAGES = 20; // pages read in one poll (50 decisions each)
 
 /** What start_review from `client` (an agent Buzz runs here) in `context` (its
@@ -101,15 +103,93 @@ function reviewWakeText(decisions) {
   return lines.join("\n");
 }
 
-/** Remembers where each review was posted and, when a decision on it is saved,
- * wakes the agent that posted it there. `agents` and `relay`: the plugin's own
- * services (getters, so a missing one is only no wake); `report` hears a refused wake. */
-function reviewWaker({ agents, relay, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
+/** Short human-readable thread reply mentioning a cloud/hardware agent for a
+ * batch of saved decisions. Kept brief so Buzz chat stays clean; never includes
+ * the reviewer's private note (people in the thread may not have access to the
+ * review) and always directs the agent to read the saved decision back from
+ * Black 4 (`review_inbox`). */
+function reviewCloudWakeText(decisions, agentName = "") {
+  const quote = (value, max) => plain(value, max) || "";
+  const who = quote(agentName, 80);
+  const mention = who ? `@${who} ` : "";
+  const items = Array.isArray(decisions) ? decisions.filter(Boolean) : [];
+  if (!items.length) return `${mention}Decided in Black 4 Reviews — check review_inbox and follow up here.`;
+  const titleOf = (entry) => quote(entry.title, 120) || "this item";
+  if (items.length === 1) {
+    const [only] = items;
+    const title = titleOf(only);
+    if (only.verdict === "approved") {
+      return `${mention}Approved “${title}” — check review_inbox, carry out the approved change, and report back here.`;
+    }
+    if (only.verdict === "changes_requested") {
+      return `${mention}Asked for changes on “${title}” — check review_inbox for the note and post an updated review.`;
+    }
+    return `${mention}Rejected “${title}” — check review_inbox for the note; don't carry this out.`;
+  }
+  const verdicts = new Set(items.map((entry) => entry.verdict));
+  const shownTitles = items.slice(0, 3).map((entry) => `“${titleOf(entry)}”`).join(", ");
+  const more = items.length > 3 ? ` + ${items.length - 3} more` : "";
+  const list = `${shownTitles}${more}`;
+  if (verdicts.size === 1) {
+    const [verdict] = verdicts;
+    if (verdict === "approved") {
+      return `${mention}Approved ${items.length} items (${list}) — check review_inbox, carry out the approved changes, and report back here.`;
+    }
+    if (verdict === "changes_requested") {
+      return `${mention}Asked for changes on ${items.length} items (${list}) — check review_inbox for the notes and post updated reviews.`;
+    }
+    return `${mention}Rejected ${items.length} items (${list}) — check review_inbox for the notes; don't carry these out.`;
+  }
+  const summary = items.slice(0, 3).map((entry) => `${REVIEW_WAKE_VERBS[entry.verdict] ?? entry.verdict} “${titleOf(entry)}”`).join("; ");
+  return `${mention}Decided ${items.length} items in Black 4 Reviews (${summary}${more}) — check review_inbox and follow up here.`;
+}
+
+/** True when `host` identifies a Black 4 cloud or hardware machine (never a local desktop). */
+function reviewHostedMachine(host) {
+  return Boolean(host && (host.kind === "cloud" || host.kind === "hardware"));
+}
+
+/** Stable 32-bit FNV-1a hex fingerprint for long multi-decision recovery keys. */
+function reviewWakeHash(text) {
+  let hash = 0x811c9dc5;
+  const value = String(text ?? "");
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/** Reload-safe Buzz outbox recovery key derived from the batch's decision ID(s),
+ * so an earlier failed send in the same thread never blocks later decisions. */
+function reviewWakeRecovery(decisions, fallbackAgent) {
+  const ids = [...new Set((decisions ?? [])
+    .map((entry) => entry?.decision?.id ?? `${entry?.assetId ?? ""}:${entry?.key ?? ""}:${entry?.verdict ?? ""}`)
+    .filter(Boolean))].sort();
+  const joined = ids.join(",") || String(fallbackAgent ?? "wake");
+  const suffix = joined.length <= 64 ? joined : `${ids[0].slice(0, 24)}-${ids.length}-${reviewWakeHash(joined)}`;
+  return { key: `black4-review-wake:${suffix}`.slice(0, 120), value: joined.slice(0, 200) };
+}
+
+/** A single unambiguous channel and thread on a relay chat event. */
+function reviewEventPlace(event) {
+  if (event?.kind !== 9 || !REVIEW_WAKE_HEX.test(event.id) || !Array.isArray(event.tags)) return null;
+  const tags = event.tags.filter(Array.isArray);
+  const channels = tags.filter(tag => tag[0] === "h");
+  const roots = tags.filter(tag => tag[0] === "e" && tag[3] === "root");
+  const replies = tags.filter(tag => tag[0] === "e" && tag[3] === "reply");
+  if (channels.length !== 1 || roots.length > 1 || replies.length > 1) return null;
+  return reviewWakePlace({ authorId: event.pubkey, channelId: channels[0][1], id: event.id,
+    threadRootId: roots[0]?.[1] ?? replies[0]?.[1] });
+}
+
+/** Bind each saved decision to a publisher and original thread. The feed only
+ * wakes local agents. A decision saved here can also mention a hosted publisher. */
+function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
   const places = new Map();
-  const placeId = (assetId, agent, root) => JSON.stringify([assetId, agent, root]);
+  const batches = new Map();
+  const woken = new Set();
   let disposed = false;
-  const batches = new Map(); // one burst per viewer, community, agent and thread
-  const woken = new Set(); // decisions already handed over
   const viewing = () => {
     try {
       const connection = relay?.()?.snapshot?.();
@@ -117,111 +197,145 @@ function reviewWaker({ agents, relay, openReview, setTimer = (fn, ms) => setTime
       return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", session: connection?.session, running: snapshot?.running ?? [], agents: snapshot?.agents ?? [] };
     } catch { return { viewer: null, origin: "", running: [] }; }
   };
-  const current = (view, batch) => view.session && view.session === batch.session
-    && view.viewer === batch.viewer && view.origin === batch.origin
-    && reviewWakeAgent(view.running, batch.place.agent, view.viewer, view.origin) === batch.place.key;
-  const remembered = (id, view) => {
-    const seen = places.get(id);
-    return seen && current(view, seen) ? seen.place : null;
+  const sameView = (view) => {
+    const now = viewing();
+    return !disposed && Boolean(view.session && view.viewer && communityHost(view.origin))
+      && now.session === view.session && now.viewer === view.viewer && now.origin === view.origin;
   };
-  const flush = async (id) => {
-    const batch = batches.get(id);
-    batches.delete(id);
-    if (!batch || disposed || !current(viewing(), batch)) return;
+  const localKey = (view, agent) => reviewWakeAgent(view.running, agent, view.viewer, view.origin);
+  const matches = (link, saved) => link?.assetId === saved.assetId && (!link.businessId || link.businessId === saved.businessId)
+    && (!link.itemKey || link.itemKey === saved.key) && (!link.version || link.version === saved.version);
+  const hostOf = async agent => hosted?.hostOf?.(agent) ?? await hosted?.ensureHostOf?.(agent);
+  const executorMatches = (executor, name) => !executor || (typeof name === "string" && typeof executor === "string"
+    && name.trim().toLowerCase() === executor.trim().toLowerCase());
+  const eligibleHost = (host, saved) => reviewHostedMachine(host) && (!host.businessId || host.businessId === saved.businessId)
+    && executorMatches(saved.wakeOrigin.executor, host.name);
+  const sendCloud = (batch, host) => {
+    const { session } = batch;
+    const outbox = session?.outbox;
+    if (!outbox?.supports?.(9) || typeof outbox.sendHeld !== "function") return;
+    const content = reviewCloudWakeText(batch.decisions, host.name);
+    const tags = [
+      ["h", batch.place.channel],
+      ["e", batch.place.root, "", "reply"],
+      ["p", batch.place.agent],
+    ];
+    const recovery = reviewWakeRecovery(batch.decisions, batch.place.agent);
+    let eventId;
     try {
-      const { root, channel } = batch.place;
-      const events = await batch.session.readRemote([{ ids: [root], "#h": [channel], limit: 1 }]);
-      const found = events.some(event => event.id === root && event.tags?.find(tag => tag[0] === "h")?.[1] === channel);
-      if (!found || disposed || !current(viewing(), batch)) return;
-      await agents?.()?.wake?.(batch.place.key, { channel: batch.place.channel, root: batch.place.root, text: reviewWakeText(batch.decisions) });
+      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, () => sameView(batch));
     } catch (error) {
-      // Not running here any more, or its queue is full: the decision stands either way.
-      report?.(Object.assign(new Error(`Could not wake ${batch.place.key.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+      report?.(Object.assign(new Error(`Could not wake cloud agent ${batch.place.agent.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+      return;
+    }
+    if (session?.channelWrites?.delivered) {
+      void Promise.resolve(session.channelWrites.delivered(eventId, () => sameView(batch), false, false))
+        .then(() => outbox.acknowledge?.(eventId))
+        .catch((error) => {
+          report?.(Object.assign(new Error(`Could not deliver cloud wake to ${batch.place.agent.slice(0, 8)}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+        });
+    } else if (typeof outbox.acknowledge === "function") {
+      void Promise.resolve(outbox.acknowledge(eventId)).catch(() => {});
     }
   };
-  const enqueue = (place, saved, once, { viewer, origin, running, session }) => {
-    const key = reviewWakeAgent(running, place.agent, viewer, origin);
-    if (!key || !session || disposed || woken.has(once)) return;
+  const flush = async id => {
+    const batch = batches.get(id);
+    batches.delete(id);
+    if (!batch || !sameView(batch)) return;
+    try {
+      const { agent, channel, root, key } = batch.place;
+      const events = await batch.session.readRemote([{ kinds: [9], ids: [root], "#h": [channel], limit: 1 }]);
+      const found = events.some(event => {
+        const place = reviewEventPlace(event);
+        return event.id === root && place?.channel === channel && place.root === root;
+      });
+      if (!found || !sameView(batch)) return;
+      if (key) {
+        if (localKey(viewing(), agent) === key) await agents?.()?.wake?.(key, { channel, root, text: reviewWakeText(batch.decisions) });
+      } else {
+        const host = await hostOf(agent);
+        if (sameView(batch) && !localKey(viewing(), agent) && batch.decisions.every(saved => eligibleHost(host, saved))) sendCloud(batch, host);
+      }
+    } catch (error) {
+      report?.(Object.assign(new Error(`Could not notify the Review agent: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+    }
+  };
+  const resolveChannel = async (saved, view, searchRelay) => {
+    const { agent, root, buzz } = saved.wakeOrigin;
+    for (const seen of places.values()) {
+      if (seen.session === view.session && seen.viewer === view.viewer && seen.origin === view.origin
+        && seen.place.agent === agent && seen.place.root === root && matches(seen.link, saved)
+        && (!buzz?.channel || buzz.channel === seen.place.channel)) return seen.place.channel;
+    }
+    if (!searchRelay) return null;
+    const scope = { kinds: [9], authors: [agent], ...(buzz?.channel ? { "#h": [buzz.channel] } : {}) };
+    const events = await view.session.readRemote([{ ...scope, ids: [root], limit: 1 }, { ...scope, "#e": [root], limit: 50 }]);
+    for (const event of events) {
+      const place = reviewEventPlace(event);
+      if (place?.agent === agent && place.root === root && (!buzz?.channel || buzz.channel === place.channel)
+        && reviewLinksIn(event.content).some(url => matches(reviewLocator(url), saved))) return place.channel;
+    }
+    return null;
+  };
+  const route = async (saved, once, view, feed = false) => {
+    const { agent, root, buzz } = saved.wakeOrigin ?? {};
+    if (!REVIEW_WAKE_HEX.test(agent) || !REVIEW_WAKE_HEX.test(root) || !sameView(view) || agent === view.viewer
+      || !Number.isSafeInteger(saved.version) || saved.version < 1 || woken.has(once)) return;
+    if ((buzz?.agent && buzz.agent !== agent) || (buzz?.root && buzz.root !== root)) return;
+    const key = localKey(view, agent);
+    if (key && !executorMatches(saved.wakeOrigin.executor, view.agents?.find(entry => entry.pubkey === agent)?.name)) return;
+    if (!key && (feed || !hosted || !eligibleHost(await hostOf(agent), saved))) return;
+    if (!sameView(view)) return;
+    const channel = await resolveChannel(saved, view, !key || (feed && buzz?.channel));
+    if (!channel || !sameView(view) || localKey(viewing(), agent) !== key || woken.has(once)) return;
     woken.add(once);
     while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
-    const id = JSON.stringify([viewer, origin, key, place.channel, place.root]);
+    const id = JSON.stringify([view.viewer, view.origin, agent, key, channel, root]);
     let batch = batches.get(id);
-    if (batch && batch.session !== session) {
+    if (batch && batch.session !== view.session) {
       clearTimer(batch.timer);
-      batches.delete(id);
       batch = null;
     }
     if (!batch) {
-      batch = { viewer, origin, session, place: { ...place, key }, decisions: [], timer: null };
+      batch = { viewer: view.viewer, origin: view.origin, session: view.session, place: { agent, key, channel, root }, decisions: [] };
       batches.set(id, batch);
       batch.timer = setTimer(() => flush(id), batchMs);
     }
     batch.decisions.push(saved);
   };
   return {
-    /** A chat message carries review `assetId`: remembered when its author is
-     * one of the viewer's agents running here. Distinct threads keep distinct locations. */
-    note(assetId, message) {
-      if (typeof assetId !== "string" || !assetId) return;
+    note(link, message) {
       const place = reviewWakePlace(message);
-      if (!place) return;
-      const { viewer, origin, running, session } = viewing();
-      const key = reviewWakeAgent(running, place.agent, viewer, origin);
-      if (!key) return;
-      const id = placeId(assetId, place.agent, place.root);
+      const { viewer, origin, session } = viewing();
+      if (!link?.assetId || !place || !viewer || !session) return;
+      const id = JSON.stringify([viewer, origin, place.agent, place.channel, place.root, link]);
       places.delete(id);
-      places.set(id, { viewer, origin, session, place: { ...place, key } });
+      places.set(id, { viewer, origin, session, place, link });
       while (places.size > REVIEW_WAKE_PLACES) places.delete(places.keys().next().value);
     },
-    /** A decision this copy saved (the store's `onDecided`). */
     decided(saved) {
-      const source = saved?.wakeOrigin;
-      if (!source || !REVIEW_WAKE_HEX.test(source.agent) || !REVIEW_WAKE_HEX.test(source.root)) return;
-      const view = viewing();
-      const place = remembered(placeId(saved.assetId, source.agent, source.root), view);
-      if (!place || !REVIEW_WAKE_VERBS[saved.verdict]) return;
-      const once = saved.decision?.id ?? `${saved.businessId}/${saved.assetId}/${saved.key}/${saved.verdict}`;
-      enqueue(place, saved, once, view);
+      if (!saved?.decision?.id || !REVIEW_WAKE_VERBS[saved.verdict]) return;
+      void route(saved, saved.decision.id, viewing()).catch(() => {});
     },
-    /** The publishing metadata is a hint. Confirm the version's producer and
-     * thread, then require an observed Review link from that agent there. */
     async heard(entry) {
       if (!entry?.decisionId || woken.has(entry.decisionId) || !REVIEW_WAKE_VERBS[entry.verdict]) return;
       const view = viewing();
-      const buzz = entry.buzz ?? {};
       const named = reviewWakeNamed(view.agents, view.running, entry.producerAgent, view.viewer, view.origin)
         ?? reviewWakeNamed(view.agents, view.running, entry.executorAgent, view.viewer, view.origin);
-      const agent = buzz.agent || named?.pubkey;
-      const key = reviewWakeAgent(view.running, agent, view.viewer, view.origin);
-      if (!key || !view.session || !REVIEW_WAKE_HEX.test(agent)) return;
+      const agent = entry.buzz?.agent || named?.pubkey;
+      if (!localKey(view, agent) || !sameView(view)) return;
       const review = await openReview?.({ businessId: entry.businessId, assetId: entry.assetId });
       if (!review || review.assetId !== entry.assetId || review.businessId !== entry.businessId) return;
       const item = review.items?.find(it => it.key === entry.itemKey && it.version === entry.version);
-      const root = item?.threadId;
-      if (item?.producer?.verified?.agentKey !== true || item.producer.agentKey !== agent || !REVIEW_WAKE_HEX.test(root)) return;
-      if (buzz.root && buzz.root !== root) return;
-      const observed = remembered(placeId(entry.assetId, agent, root), view);
-      const channel = observed?.channel ?? buzz.channel;
-      if (!channel || typeof channel !== "string" || channel.length > 200 || (buzz.channel && buzz.channel !== channel)) return;
-      const place = { agent, channel, root, key };
-      const batch = { ...view, place };
-      if (disposed || !current(viewing(), batch)) return;
-      if (!observed) {
-        const scope = { kinds: [9], authors: [agent], "#h": [channel] };
-        const posts = await view.session.readRemote([{ ...scope, ids: [root], limit: 1 }, { ...scope, "#e": [root], limit: 20 }]);
-        const posted = posts.some(event => event.kind === 9 && event.pubkey === agent
-          && event.tags?.find(tag => tag[0] === "h")?.[1] === channel
-          && (event.id === root || event.tags.some(tag => tag[0] === "e" && tag[1] === root && tag[3] === "root"))
-          && reviewLinksIn(event.content).some(url => reviewLocator(url)?.assetId === entry.assetId));
-        if (!posted || disposed || !current(viewing(), batch)) return;
-      }
-      enqueue(place, { businessId: entry.businessId, businessName: entry.businessName, assetId: entry.assetId,
-        key: entry.itemKey, verdict: entry.verdict, title: entry.title, decision: { id: entry.decisionId, reviewer: entry.reviewer } }, entry.decisionId, view);
+      if (item?.producer?.verified?.agentKey !== true || item.producer.agentKey !== agent) return;
+      await route({ businessId: entry.businessId, businessName: entry.businessName, assetId: entry.assetId, version: entry.version,
+        key: entry.itemKey, verdict: entry.verdict, title: entry.title, decision: { id: entry.decisionId, reviewer: entry.reviewer },
+        wakeOrigin: { agent, root: item.threadId, executor: item.executorAgent ?? review.executorAgent, buzz: entry.buzz } }, entry.decisionId, view, true);
     },
     /** Whether one of the viewer's agents runs here: when none does, there is nothing to wake. */
     awake() {
-      const { viewer, running } = viewing();
-      return running.some((agent) => agent?.key && (!viewer || agent.owner === viewer));
+      const view = viewing();
+      return sameView(view) && view.running.some(agent => localKey(view, agent?.pubkey));
     },
     dispose() {
       disposed = true;

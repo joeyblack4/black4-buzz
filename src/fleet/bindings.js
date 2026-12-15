@@ -212,7 +212,7 @@ function bindingWorksForChoices({ staff = false, admin = false, businessName = "
     { id: "team", title: `The team at ${businessName}`, description: `Belongs to ${businessName} and stays when people leave. Everyone there can ask it, and it uses the team's tools.` },
     { id: "person", title: "A person's own assistant", description: "For an assistant that really is theirs. They accept it, you choose what it can use within their access, and it ends when they leave the company." },
   ];
-  if (staff) choices.push({ id: "staff", title: "Me — Black 4 staff only", description: "Answers Black 4 staff only. Never a customer." });
+  if (staff) choices.push({ id: "staff", title: "Black 4 staff", description: "Works across Black 4 under your staff account. Answers Black 4 staff only — never a customer." });
   return choices;
 }
 

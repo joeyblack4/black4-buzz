@@ -7,6 +7,7 @@ import {
   bindingStatus, bindingWorksFor, bindingCanUse, bindingPersonalAccess, bindingView, bindingWorksForChoices,
   bindingAskedByChoices, bindingAudienceOptions, bindingRunsOn, bindingDraftToOperation, bindingNextSteps,
   bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate, agentBuilderScreens, buzzUi,
+  machineOf, askMachine,
 } from "../plugins/black4/plugin.js";
 import { larkfieldFixture, fixtureBindingsCall } from "../src/fleet/bindings-fixtures.js";
 
@@ -247,7 +248,7 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   const ownConfirm = walkText(h(danaScreens.AgentBuilder, { agent, initial: { step: 3 } })).join(" ");
   assert.ok(ownConfirm.includes("It's yours: nobody needs to accept it.") && !ownConfirm.includes("Waiting for") && ownConfirm.includes("Create"), ownConfirm.slice(0, 300));
   const teamStep = walkText(screens[1]).join(" ");
-  assert.ok(teamStep.includes("All team tools") && teamStep.includes("Who can ask it") && teamStep.includes("People at Larkfield"), "the audience sits beside the team-tool choice");
+  assert.ok(teamStep.includes("All team tools") && teamStep.includes("Larkfield") && !teamStep.includes("Who can ask it"), "team step only shows persisted tool access, no unpersisted audience dropdown");
   const teamNoneStep = walkText(screens[3]).join(" ");
   assert.ok(teamNoneStep.includes("No connected tools.") && teamNoneStep.includes("with no connected tools yet."), teamNoneStep);
   const confirm = walkText(screens[5]).join(" ");
@@ -477,4 +478,13 @@ test("bindingShouldUpdate keeps Accept on equal revision, allows personalAccess 
   assert.equal(bindingShouldUpdate(accepted, allowed), true, "personalAccess pending -> allowed at same revision flows through");
   assert.equal(bindingShouldUpdate(accepted, edited), true, "strictly higher revision replaces current");
   assert.equal(bindingShouldUpdate(edited, accepted), false, "lower revision never overwrites current");
+});
+
+test("machineOf and askMachine preserve a staff hardware host's door when hosts is omitted", async () => {
+  const staffHost = { id: "commerce", label: "Commerce Mac", kind: "hardware", transport: "direct_door", door: "https://commerce.example.ts.net", canManage: true };
+  assert.equal(machineOf(staffHost), staffHost, "does not overwrite a complete host object with doorless default MACHINES");
+  let received = null;
+  const reply = await askMachine(async (target) => { received = target; return { ok: true }; }, staffHost, { op: "status" });
+  assert.equal(reply.ok, true);
+  assert.equal(received.door, staffHost.door, "askMachine passes the live host door through to hardwareProxy");
 });

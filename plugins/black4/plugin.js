@@ -3929,10 +3929,11 @@ export const hardwareDefaults = () => ({
 
 /** The machine an id or a config names. Unknown or missing (an agent made
  * before machines were a choice) resolves to the default machine. */
-export function machineOf(value, hosts = MACHINES) {
-  const list = Array.isArray(hosts) && hosts.length ? hosts : MACHINES;
+export function machineOf(value, hosts) {
+  const explicit = Array.isArray(hosts) && hosts.length > 0;
+  const list = explicit ? hosts : MACHINES;
   if (value && typeof value === "object" && typeof value.id === "string" && typeof value.label === "string") {
-    return list.find((entry) => entry.id === value.id) ?? value;
+    return explicit ? (list.find((entry) => entry.id === value.id) ?? value) : value;
   }
   const id = typeof value === "string" ? value : value?.id ?? value?.machine;
   return list.find((entry) => entry.id === id) ?? list.find((entry) => entry.id === DEFAULT_MACHINE) ?? list[0];
@@ -4046,7 +4047,7 @@ export function doorTransport({ request, sign }) {
 /** One request to a machine's agentctl through `ask` (see `doorTransport`):
  * `machine` is a machine, its id or a config. Rejects with the machine's own
  * error text, or with what kept the request from reaching it. */
-export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS, hosts = MACHINES, approve = false } = {}) {
+export async function askMachine(ask, machine, request, { signal, timeoutMs = MACHINE_TIMEOUT_MS, hosts, approve = false } = {}) {
   const target = machineOf(machine, hosts);
   if (typeof ask !== "function") throw new Error(`Could not reach the ${target.label}: sign in to Black 4 first.`);
   signal?.throwIfAborted?.();
@@ -11679,7 +11680,7 @@ function bindingWorksForChoices({ staff = false, admin = false, businessName = "
     { id: "team", title: `The team at ${businessName}`, description: `Belongs to ${businessName} and stays when people leave. Everyone there can ask it, and it uses the team's tools.` },
     { id: "person", title: "A person's own assistant", description: "For an assistant that really is theirs. They accept it, you choose what it can use within their access, and it ends when they leave the company." },
   ];
-  if (staff) choices.push({ id: "staff", title: "Me — Black 4 staff only", description: "Answers Black 4 staff only. Never a customer." });
+  if (staff) choices.push({ id: "staff", title: "Black 4 staff", description: "Works across Black 4 under your staff account. Answers Black 4 staff only — never a customer." });
   return choices;
 }
 
@@ -12085,11 +12086,7 @@ function agentBuilderScreens(React, sourceInput) {
           ...(draft.allTools === false ? toolRows : [])),
         draft.allTools !== false && (src.seatTools ?? []).length
           ? h(ChipRow, null, ...(src.seatTools ?? []).map((id) => h(Chip, { key: id, label: names()[id] ?? id })))
-          : null) : null,
-      draft.worksFor === "team" ? h(Stack, { gap: 2 },
-        h(SectionTitle, { title: "Who can ask it" }),
-        h(Group, null, h(Row, { title: "Who can ask it", description: "In a shared channel, who may ask it to use those tools.",
-          trailing: h(Pill, { label: "Who can ask it", value: draft.audience ?? "", disabled: busy, options: bindingAudienceOptions(business), onChange: (audience) => patch({ audience }) }) })),
+          : null,
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, worksFor: "team" }, business?.name ?? "the business"))) : null,
       draft.worksFor === "person" ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
@@ -12121,7 +12118,6 @@ function agentBuilderScreens(React, sourceInput) {
     const worksForLine = draft.worksFor === "staff" ? "Works for Black 4 staff"
       : draft.worksFor === "person" ? `Works for ${who?.name ?? first}${business ? ` at ${business.name}` : ""}` : `Works for the team${business ? ` at ${business.name}` : ""}`;
     const askedLine = bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null }, business?.name);
-    const audienceLine = bindingAudienceLine(draft, business);
     const stepThree = h(Stack, { gap: 4 },
       Heading("What happens next"),
       h(InfoCard, null,
@@ -12129,7 +12125,6 @@ function agentBuilderScreens(React, sourceInput) {
         summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(emptySummaryLine),
         Caption(runsOn.line)),
       h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i })),
-        audienceLine ? Line(audienceLine, { key: "audience" }) : null,
         askedLine ? Line(askedLine, { key: "asked" }) : null),
       runsOn.choice ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: "Whose subscription it runs on" }),
@@ -16880,7 +16875,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         if (signal.aborted) return;
         setMachineId(machine.id);
         const [status, instructions, heartbeat] = await Promise.allSettled([
-          askMachine(ask, machine, { op: "status", pubkey }, { signal, timeoutMs: STATUS_TIMEOUT_MS }),
+          askMachine(ask, machine, { op: "status", pubkey }, { signal, timeoutMs: STATUS_TIMEOUT_MS, hosts: activeHosts }),
           remote.instructions.get({ pubkey, signal }),
           beats.get({ pubkey, signal }),
         ]);
@@ -17423,10 +17418,25 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const [, setNamesRead] = React.useState(false);
     React.useEffect(() => { if (!businessList) void readBusinesses().then(() => setNamesRead(true)); }, [reachable]);
     const businessNameOf = (id) => (businessList ?? []).find((b) => b.id === id)?.name ?? null;
-    const teamFor = (agent) => teams?.teamOf?.(agent.pubkey, { agent: true, relay: community.session ?? undefined })
-      ?? (agent.isCloud ? fleetTeam({ host: { kind: agent.machine.kind === "cloud" ? "cloud" : "hardware", businessId: agent.machine.businessId },
-        businessId: agent.respondTo === "business" ? agent.audience?.businessId ?? agent.businessId : null, businessName: businessNameOf }) : null)
-      ?? { kind: "unconfirmed", business: null, why: "Black 4 can't confirm whose computer runs it" };
+    const bindingByKey = new Map();
+    for (const b of liveBindings.bindings) {
+      if (b?.agentKey) bindingByKey.set(String(b.agentKey).toLowerCase(), b);
+    }
+    const teamFor = (agent) => {
+      const liveBinding = bindingByKey.get(String(agent.pubkey).toLowerCase()) ?? null;
+      if (liveBinding && !liveBinding.revokedAt) {
+        if (liveBinding.worksFor === "team" && liveBinding.businessIds?.[0]) {
+          return fleetTeam({ businessId: liveBinding.businessIds[0], businessName: businessNameOf });
+        }
+        if (liveBinding.worksFor === "staff") {
+          return { kind: "staff", business: null, why: "Works for Black 4 staff" };
+        }
+      }
+      return teams?.teamOf?.(agent.pubkey, { agent: true, relay: community.session ?? undefined })
+        ?? (agent.isCloud ? fleetTeam({ host: { kind: agent.machine.kind === "cloud" ? "cloud" : "hardware", businessId: agent.machine.businessId },
+          businessId: agent.respondTo === "business" ? agent.audience?.businessId ?? agent.businessId : null, businessName: businessNameOf }) : null)
+        ?? { kind: "unconfirmed", business: null, why: "Black 4 can't confirm whose computer runs it" };
+    };
     const all = [...cloudList, ...communityOnly].map((agent) => ({ ...agent, team: teamFor(agent) }));
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const shown = !isCustomer || !words.length ? all : all.filter((agent) => {
@@ -17507,10 +17517,6 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       }
     };
 
-    const bindingByKey = new Map();
-    for (const b of liveBindings.bindings) {
-      if (b?.agentKey) bindingByKey.set(String(b.agentKey).toLowerCase(), b);
-    }
     const bindingContext = {
       people: liveBindings.people,
       businesses: bindingBusinesses,
@@ -17542,12 +17548,22 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const extraBindings = liveBindings.bindings.filter((b) => b?.agentKey && !knownAgentByKey.has(String(b.agentKey).toLowerCase()));
     const canBindAgent = (agent) => Boolean(liveBindings.supported && bindingScreens && viewer
       && (viewer.staff || viewer.admin || (viewer.canBuild && agent?.yours)));
-    const startBindingFor = (agent) => setBuilding({
-      key: agent.pubkey,
-      name: agent.name || agent.pubkey.slice(0, 8),
-      picture: agent.picture,
-      madeIn: agent.machine?.label,
-    });
+    const startBindingFor = (agent) => {
+      const staffHost = viewer?.staff && agent.team?.kind === "staff";
+      const hostBusinessId = agent.machine?.businessId ?? (agent.team?.kind === "customer" ? agent.team.business?.id : null);
+      const initialDraft = staffHost
+        ? { worksFor: "staff" }
+        : hostBusinessId
+          ? { worksFor: "team", businessId: hostBusinessId, allTools: true }
+          : undefined;
+      setBuilding({
+        key: agent.pubkey,
+        name: agent.name || agent.pubkey.slice(0, 8),
+        picture: agent.picture,
+        madeIn: agent.machine?.label,
+        ...(initialDraft ? { initial: { draft: initialDraft } } : {}),
+      });
+    };
     const label = isCustomer && community.name
       ? `Agents in ${community.name}`
       : customerCloudOnly
@@ -17638,8 +17654,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         art: robot(),
         badge: bView
           ? h(Chip, { label: bView.worksFor.chip, glyph: bView.worksFor.kind === "team" ? "people" : bView.worksFor.kind === "staff" ? "lock" : "user" })
-          : isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
-            : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
+          : liveBindings.supported && canBindAgent(agent)
+            ? h(Chip, { label: "Not set yet", glyph: "clock" })
+            : isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
+              : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
         menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
         onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
         onOpen: () => setSelected(agent.pubkey),
@@ -17775,7 +17793,12 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     }
     if (building && bindingScreens) {
       return h(Page, { label, fill: true },
-        h(bindingScreens.AgentBuilder, { agent: building, onClose: () => { setBuilding(null); refresh(); }, onDone: () => refresh() }));
+        h(bindingScreens.AgentBuilder, {
+          agent: building,
+          ...(building.initial ? { initial: building.initial } : {}),
+          onClose: () => { setBuilding(null); refresh(); },
+          onDone: () => refresh(),
+        }));
     }
     const headerAction = assignableHosts.length > 0 && assignments?.create
       ? h(Actions, null,

@@ -37,6 +37,9 @@ Not requests (run from cron or by agentctl itself):
                               "a mention the gate drops")
   agentctl alerts <pubkey>    relays an agent's Cloud Monitoring alerts into its
                               Buzz channel, one pass (see "alerts")
+  agentctl schedule <pubkey>  checks Platform Control for due jobs or Reviews
+                              (zero tokens) and runs a one-shot ACP turn only
+                              when work is due (see "zero-token schedule wake")
   agentctl self-update [--now | --detach | --manual <label>]
                               installs the machine's release channel when it
                               has moved (see "self-update"); the door starts it
@@ -94,7 +97,7 @@ Black 4 MCP: when setup.sh has installed the connector (mcp/black4), every agent
 gets it as buzz-acp's MCP server. It signs each request with the agent's own key
 and owner attestation, so there is nothing to sign in to and no per-agent setting.
 """
-import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, shutil, signal, socket, statistics, subprocess, sys, time
+import calendar, contextlib, fcntl, hashlib, json, os, re, secrets, select, shutil, signal, socket, statistics, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1806,7 +1809,7 @@ You can read and change your own setup with agentctl: one JSON request on stdin,
 
 A change you make to yourself is saved at once and applies after your current turn ends (the reply says "applies": "after this turn"): finish your answer first.
 
-Your heartbeat only sets how often you wake and ask start_next_standing_run. Which jobs run, and when, lives in Platform Control: change that with the Black 4 tools create_standing_work and update_standing_work.
+Platform Control schedules wake you automatically (via start_next_standing_run) at the exact minute a job or approved Review is due — you do not need a heartbeat timer for scheduled jobs. Which jobs run, and when, lives in Platform Control: create or change schedules with the Black 4 tools create_standing_work and update_standing_work. Only set heartbeat.set if you explicitly need a custom periodic prompt outside Platform Control schedules.
 """
 
 
@@ -2370,12 +2373,415 @@ def exact_model(picked):
     return model if "-" in model else ""
 
 
-def heartbeat_view(s):
+def heartbeat_view(s, d=None):
     """What the agent form shows: on or off, how often, and what each heartbeat does."""
     s = {**s, "model": exact_model(choice(s.get("harness") or "claude", s))}
     return {"heartbeat": heartbeat_minutes(s), "prompt": heartbeat_prompt(s).strip(),
             "custom": bool((s.get("heartbeatPrompt") or "").strip()),
-            "defaultPrompt": heartbeat_prompt({**s, "heartbeatPrompt": ""}).strip()}
+            "defaultPrompt": heartbeat_prompt({**s, "heartbeatPrompt": ""}).strip(),
+            "scheduleWake": schedule_view(d, s)}
+
+
+# ---------------------------------------------------------------- zero-token schedule wake
+# Platform Control owns every job's schedule (docs/roadmap/job-schedules.md).
+# Instead of waking an LLM every N minutes just to ask start_next_standing_run,
+# the supervisor asks Platform Control every minute via `mcp/black4 --call
+# start_next_standing_run` with `checkOnly: true` (zero LLM tokens) and launches
+# a one-shot ACP turn only when a job slot or actionable Review is actually due.
+
+SCHEDULE_EVERY = 60           # seconds between zero-token checks per agent
+SCHEDULE_LOG_CAP = 1 << 20    # schedule.log rolls at 1 MB
+SCHEDULE_TURN_TIMEOUT = 1800  # 30-minute default cap for one scheduled wake
+SCHEDULE_SPAWNED = {}         # pubkey -> last supervisor spawn timestamp
+SCHEDULE_WAKE_MODES = ("auto", "on", "off")
+SCHEDULE_SCOPES = ("all", "private", "shared")
+
+
+def schedule_wake_mode(s):
+    mode = (s.get("scheduleWake") or "auto").strip().lower() if isinstance(s.get("scheduleWake"), str) else "auto"
+    return mode if mode in SCHEDULE_WAKE_MODES else "auto"
+
+
+def checked_schedule_wake(value):
+    if value in (None, ""): return "auto"
+    mode = str(value).strip().lower()
+    if mode not in SCHEDULE_WAKE_MODES: fail("scheduleWake is auto, on or off")
+    return mode
+
+
+def schedule_scope(s):
+    explicit = (s.get("scheduleScope") or "").strip().lower() if isinstance(s.get("scheduleScope"), str) else ""
+    if explicit in SCHEDULE_SCOPES: return explicit
+    mode = respond_to(s)
+    if mode == "business": return "shared"
+    if mode == "owner-only" and customer_vm_runner(): return "private"
+    return "all"
+
+
+def checked_schedule_scope(value):
+    if value in (None, ""): return ""
+    scope = str(value).strip().lower()
+    if scope not in SCHEDULE_SCOPES: fail("scheduleScope is all, private or shared")
+    return scope
+
+
+def schedule_wake_active(s):
+    """Whether this agent uses zero-token Platform Control schedule checks."""
+    if not s.get("auth") or not os.access(BLACK4_MCP, os.X_OK): return False
+    mode = schedule_wake_mode(s)
+    if mode == "off": return False
+    if mode == "on": return True
+    if customer_vm_runner() or respond_to(s) == "business": return True
+    return heartbeat_minutes(s) > 0 and not (s.get("heartbeatPrompt") or "").strip()
+
+
+def uses_legacy_heartbeat(s):
+    """Whether buzz-acp's blind interval heartbeat stays on for this agent."""
+    if heartbeat_minutes(s) <= 0: return False
+    if not schedule_wake_active(s): return True
+    return bool((s.get("heartbeatPrompt") or "").strip())
+
+
+def schedule_state(d):
+    return (read_json(d / "schedule.json", {}) or {}) if d else {}
+
+
+def schedule_view(d, s):
+    state = schedule_state(d)
+    view = {"mode": schedule_wake_mode(s), "active": schedule_wake_active(s), "scope": schedule_scope(s)}
+    if state.get("checkedAt"): view["checkedAt"] = int(state["checkedAt"])
+    if state.get("nextSlotAt"): view["nextSlotAt"] = state["nextSlotAt"]
+    if state.get("lastWakeAt"): view["lastWakeAt"] = int(state["lastWakeAt"])
+    if state.get("lastOutcome"): view["lastOutcome"] = state["lastOutcome"]
+    if state.get("error") and (state.get("tried") or 0) > (state.get("checkedAt") or 0): view["lastError"] = state["error"]
+    return view
+
+
+def schedule_due(d, s, now=None):
+    if not schedule_wake_active(s): return False
+    now = now or time.time()
+    state = schedule_state(d)
+    jitter = int(d.name[:4], 16) % 15 if len(d.name) >= 4 and HEX64.match(d.name) else 0
+    return now - (state.get("tried") or 0) >= SCHEDULE_EVERY + jitter
+
+
+def spawn_schedule(d):
+    """Starts `agentctl schedule <pubkey>` detached; it outlives the supervisor's pass."""
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "schedule", d.name], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def extract_mcp_data(result):
+    """Unwrap an MCP tool call result into its plain JSON data dict, or None."""
+    data = result.get("structuredContent") if isinstance(result, dict) else None
+    if not isinstance(data, dict) and isinstance(result, dict):
+        for part in result.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "text":
+                try: data = json.loads(part.get("text") or "")
+                except ValueError: continue
+                break
+    if isinstance(data, dict) and isinstance(data.get("data"), dict): data = data["data"]
+    return data if isinstance(data, dict) else None
+
+
+def build_schedule_wake_prompt(s, picked, check_data):
+    """Focused one-shot prompt built from what Platform Control just reported as due."""
+    name = (s.get("name") or "a Black 4 agent").replace('"', "'")
+    model = exact_model(picked) or (s.get("model") or "").replace('"', "'")
+    model_str = f'"{model}"' if model else "(your exact model id)"
+    compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
+    compact = f"compact at {compact_at:,} tokens" if compact_at else "compaction at your harness's default"
+    scope = schedule_scope(s)
+    business_id = s.get("businessId") if respond_to(s) == "business" else None
+    due_jobs = check_data.get("dueJobs") or []
+    actionable_reviews = int(check_data.get("actionableReviews") or 0)
+    review_businesses = check_data.get("reviewBusinessIds") or ([] if not business_id else [business_id])
+
+    parts = []
+    standing_instructions = (s.get("instructions") or "").strip()
+    if standing_instructions:
+        parts.append(f"Your standing agent instructions:\n{standing_instructions}")
+
+    lines = ["Black 4 scheduled wake: Platform Control reported due work for you right now."]
+    if actionable_reviews > 0:
+        biz_hint = f" for businessId {', '.join(review_businesses)}" if review_businesses else ""
+        lines.append(
+            f"1. Handle open review decisions ({actionable_reviews} waiting{biz_hint}): call review_inbox with businessId and agent \"{name}\" "
+            "(via tool_search or call_tool if deferred). For a pinned approved decision still pending, run apply_approved_change, verify, call report_review_progress, "
+            "and reply in its Buzz thread if you know it. For unpinned approved work still pending, claim it first by calling report_review_progress with status \"in_progress\" "
+            "before starting, then carry out only what was approved, verify, and report completed. Skip any decision already in_progress or completed, and never repeat an attempt "
+            "that already exists. For changes_requested, publish a new version; for rejected, do not run it."
+        )
+    if due_jobs:
+        job_lines = ", ".join(f'{j.get("name") or j.get("id")} ({j.get("id")})' for j in due_jobs[:5])
+        target_biz = business_id or (due_jobs[0].get("businessIds", [None])[0] if isinstance(due_jobs[0], dict) else None)
+        biz_arg = f', onlyBusinessId "{target_biz}"' if target_biz else ""
+        lines.append(
+            f"2. Run due standing jobs ({job_lines}): call start_next_standing_run with agent \"{name}\", model {model_str}, scope \"{scope}\"{biz_arg} "
+            "(via tool_search or call_tool if deferred). If due is false (another agent already claimed the slot), end cleanly and post nothing."
+        )
+        lines.append(
+            "3. Otherwise do the run completely, exactly as its instructions say, for every business marked run: read its skills and goals, do the work, and publish what it asks for. "
+            "Post in Buzz only where the instructions say (buzz messages send)."
+        )
+        lines.append(
+            f"4. Finish with finish_standing_run (the same way): runId, agent \"{name}\", model {model_str}, and businesses: one entry per business marked run, each with businessId, "
+            f"outcome (done, no_action or failed), a one-line summary and its reviewIds. Use failed only when you truly cannot do the work, and say why. "
+            f"End the run's summary with your context setting ({compact}) and, if your harness shows them, the tokens this run used."
+        )
+        lines.append(
+            f"5. Call start_next_standing_run again with the same filters (scope \"{scope}\"{biz_arg}) and repeat until due is false. "
+            "Do not start another run after 30 minutes of work, but never close a run undone to move on."
+        )
+    parts.append("\n\n".join(lines))
+    return "\n\n---\n\n".join(parts) + "\n"
+
+
+def acp_permission_option(params):
+    """Pick the auto-approve option id from an ACP session/request_permission request."""
+    options = params.get("options") if isinstance(params, dict) else None
+    if not isinstance(options, list): return None
+    for preferred in ("allow_always", "allow_once"):
+        for opt in options:
+            if isinstance(opt, dict) and opt.get("kind") == preferred and opt.get("optionId"):
+                return opt["optionId"]
+    for opt in options:
+        if isinstance(opt, dict) and opt.get("optionId"):
+            return opt["optionId"]
+    return None
+
+
+def schedule_log(d, line):
+    cap_log(d / "schedule.log", SCHEDULE_LOG_CAP)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with open(d / "schedule.log", "a") as f:
+        f.write(f"{stamp} {line}\n")
+    try: os.chmod(d / "schedule.log", 0o600)
+    except OSError: pass
+
+
+def build_harness_env(d, s, picked):
+    """Shared credentials, harness env, and args for running one agent turn."""
+    harness, pays = s.get("harness") or "claude", pays_of(s)
+    slot, label = slot_of(harness, pays), LABEL.get(harness, harness)
+    if pays == "key":
+        key = stored_key(harness) if harness in KEYS else None
+        if not key or known_bad(slot): fail(f"{label} has no working API key for {ACCOUNT}")
+        env = slot_env(slot)
+        env.update(KEYS[harness]["env"](key, key_base(harness)))
+    elif harness == "claude":
+        token = claude_token()
+        if not token or known_bad("claude"): fail(f"Claude Code is not signed in for {ACCOUNT}")
+        env = slot_env("claude")
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    elif harness in DEVICE or harness in MEMBER or harness == "antigravity":
+        if known_bad(harness): fail(f"{label} is not signed in for {ACCOUNT}")
+        env = slot_env(harness)
+    else:
+        env = base_env()
+    compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
+    model_env, args = launch(harness, picked, pays, compact_at)
+    (d / "work").mkdir(exist_ok=True)
+    model_env.update(compact_levers(harness, picked.get("model"), compact_at, d / "work"))
+    env.update(runner_env())
+    env.update({
+        "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(),
+        "BUZZ_RELAY_URL": relay_url(d, s, "https"),
+        "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
+    })
+    if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
+    if access_of(s) == "platform":
+        env[KEYS["claude"]["home_env"]] = str(platform_home(d))
+        permission_mode = "default"
+    else:
+        env.update(FULL_ACCESS[harness])
+        permission_mode = FULL_ACCESS[harness].get("BUZZ_ACP_PERMISSION_MODE")
+    if os.access(BLACK4_MCP, os.X_OK):
+        env.setdefault("BLACK4_MCP_TOOLS", os.environ["BLACK4_MCP_TOOLS"] if "BLACK4_MCP_TOOLS" in os.environ else "core")
+        env["BUZZ_ASKER_STRIP_MODEL_META"] = "1"
+    env.update(model_env)
+    return env, HARNESS[harness][0], [a for a in args.split(",") if a], model_env, permission_mode
+
+
+def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
+    """Run one headless ACP turn directly against this agent's harness adapter,
+    attaching Black 4 MCP and the agent's exact credentials and buzz CLI env."""
+    env, command, arg_list, model_env, permission_mode = build_harness_env(d, s, picked)
+    if timeout is None:
+        max_turn = s.get("maxTurnDuration")
+        timeout = max_turn if isinstance(max_turn, int) and not isinstance(max_turn, bool) and max_turn > 0 else SCHEDULE_TURN_TIMEOUT
+    started = time.time()
+    deadline = started + timeout
+    mcp_servers = []
+    if os.access(BLACK4_MCP, os.X_OK):
+        mcp_env_keys = ("BUZZ_PRIVATE_KEY", "BUZZ_AUTH_TAG", "BUZZ_ACP_DISPLAY_NAME", "BLACK4_MCP_TOOLS", "BLACK4_MCP_URL", "BUZZ_ASKER_STRIP_MODEL_META")
+        mcp_servers.append({
+            "name": "black4",
+            "command": str(BLACK4_MCP),
+            "args": [],
+            "env": [{"name": k, "value": env[k]} for k in mcp_env_keys if env.get(k) is not None],
+        })
+    cap_log(d / "schedule.log", SCHEDULE_LOG_CAP)
+    err_log = open(d / "schedule.log", "ab")
+    try: os.chmod(d / "schedule.log", 0o600)
+    except OSError: pass
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [command, *arg_list],
+            cwd=str(d / "work"), env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_log,
+            start_new_session=True,
+        )
+        next_id = 1
+
+        def send_msg(obj):
+            proc.stdin.write((json.dumps(obj) + "\n").encode())
+            proc.stdin.flush()
+
+        def rpc(method, params):
+            nonlocal next_id
+            req_id = next_id
+            next_id += 1
+            send_msg({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError(f"ACP {method} timed out after {timeout}s")
+                ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 2.0))
+                if not ready:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"ACP adapter exited ({proc.returncode}) during {method}")
+                    continue
+                raw = proc.stdout.readline()
+                if not raw:
+                    raise RuntimeError(f"ACP adapter closed stdout during {method}")
+                try: msg = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError: continue
+                if not isinstance(msg, dict): continue
+                if msg.get("id") == req_id and "method" not in msg:
+                    if "error" in msg and msg["error"] is not None:
+                        err = msg["error"]
+                        detail = err.get("message") if isinstance(err, dict) else str(err)
+                        raise RuntimeError(f"ACP {method} error: {detail}")
+                    return msg.get("result") or {}
+                # Handle adapter-to-client requests (permission prompts) cleanly.
+                if "method" in msg and "id" in msg:
+                    if msg["method"] == "session/request_permission":
+                        opt_id = acp_permission_option(msg.get("params"))
+                        outcome = {"outcome": "selected", "optionId": opt_id} if opt_id else {"outcome": "cancelled"}
+                        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}})
+                    else:
+                        send_msg({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": f"Unsupported method {msg['method']}"}})
+
+        rpc("initialize", {
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientInfo": {"name": "black4-agentctl", "version": "1.0.0"},
+        })
+        created = rpc("session/new", {"cwd": str(d / "work"), "mcpServers": mcp_servers})
+        session_id = created.get("sessionId")
+        if not session_id: raise RuntimeError("ACP session/new returned no sessionId")
+        available_modes = [m.get("id") for m in ((created.get("modes") or {}).get("availableModes") or []) if isinstance(m, dict)]
+        if permission_mode and permission_mode in available_modes:
+            try: rpc("session/set_mode", {"sessionId": session_id, "modeId": permission_mode})
+            except Exception: pass
+        if model_env.get("BUZZ_ACP_MODEL"):
+            try: rpc("session/set_model", {"sessionId": session_id, "modelId": model_env["BUZZ_ACP_MODEL"]})
+            except Exception: pass
+        prompt_res = rpc("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]})
+        stop_reason = prompt_res.get("stopReason") if isinstance(prompt_res, dict) else None
+        return {"ok": True, "stopReason": stop_reason or "end_turn", "durationSec": round(time.time() - started, 1)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:300], "durationSec": round(time.time() - started, 1)}
+    finally:
+        err_log.close()
+        if proc is not None:
+            try: proc.stdin.close()
+            except OSError: pass
+            try: proc.stdout.close()
+            except OSError: pass
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try: os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    try: proc.terminate()
+                    except OSError: pass
+                try: proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try: os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        try: proc.kill()
+                        except OSError: pass
+
+
+def run_schedule_pass(d, now=None):
+    """Zero-token check against Platform Control; wakes the agent with a one-shot
+    ACP turn only when a scheduled job slot or actionable Review is due."""
+    now = now or time.time()
+    s = read_settings(d)
+    if not schedule_wake_active(s) or applying(d): return None
+    as_agent(d, s)
+    harness, pays = s.get("harness") or "claude", pays_of(s)
+    if known_bad(slot_of(harness, pays)): return None
+    if access_of(s) == "platform" and seated_problem(d, s): return None
+    if customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK) and customer_vm_principal_problem(d, s): return None
+    lock = open(d / "schedule.lock", "a")
+    try:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: return None  # a scheduled turn is already running for this agent
+        picked = choice(harness, s)
+        if picked.get("problem"): return None
+        name = (s.get("name") or d.name[:8]).strip()
+        model = exact_model(picked) or (s.get("model") or "").strip() or "host-check"
+        scope = schedule_scope(s)
+        args = {"agent": name, "model": model, "harness": LABEL.get(harness, harness), "checkOnly": True, "scope": scope, "checkReviews": True}
+        if respond_to(s) == "business" and s.get("businessId"):
+            args["onlyBusinessId"] = s["businessId"]
+        state = schedule_state(d)
+        status, value = ask_black4(d, s, "start_next_standing_run", args)
+        if status != "ok":
+            next_state = {**state, "tried": now, "error": str(value)[:200]}
+            write_private(d / "schedule.json", json.dumps(next_state))
+            return next_state
+        data = extract_mcp_data(value) or {}
+        due = bool(data.get("due"))
+        due_jobs = data.get("dueJobs") if isinstance(data.get("dueJobs"), list) else []
+        actionable_reviews = int(data.get("actionableReviews") or 0)
+        next_slot = data.get("nextSlotAt")
+        if not due:
+            next_state = {**state, "tried": now, "checkedAt": now, "due": False, "nextSlotAt": next_slot, "error": None}
+            write_private(d / "schedule.json", json.dumps(next_state))
+            return next_state
+        schedule_log(d, f"wake due: {len(due_jobs)} job(s), {actionable_reviews} review(s), scope={scope}")
+        log_line("supervisor", f"schedule wake for {d.name[:8]} ({name}): {len(due_jobs)} due job(s), {actionable_reviews} review(s)")
+        prompt_text = build_schedule_wake_prompt(s, picked, data)
+        outcome = run_acp_oneshot(d, s, picked, prompt_text)
+        schedule_log(d, f"wake finished: ok={outcome.get('ok')} stop={outcome.get('stopReason')} dur={outcome.get('durationSec')}s err={outcome.get('error')}")
+        if not outcome.get("ok"):
+            log_line("supervisor", f"schedule wake for {d.name[:8]} failed: {str(outcome.get('error'))[:200]}")
+        next_state = {
+            **state,
+            "tried": time.time(),
+            "checkedAt": now,
+            "due": True,
+            "nextSlotAt": next_slot,
+            "lastWakeAt": now,
+            "lastOutcome": "ok" if outcome.get("ok") else f"failed: {outcome.get('error')}",
+            "lastDurationSec": outcome.get("durationSec"),
+            "lastDueJobs": [j.get("id") for j in due_jobs if isinstance(j, dict) and j.get("id")],
+            "lastActionableReviews": actionable_reviews,
+            "error": None if outcome.get("ok") else outcome.get("error"),
+        }
+        write_private(d / "schedule.json", json.dumps(next_state))
+        return next_state
+    finally:
+        lock.close()
 
 
 # ---------------------------------------------------------------- buzz-acp's own levers, per agent
@@ -3968,18 +4374,15 @@ def _start(d):
     # buzz-acp forwards this to the Black 4 connector, which sends it as the
     # agent's name: the agent and every worker it fans out log as this agent.
     if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
-    minutes = heartbeat_minutes(s)
-    if minutes:
-        # A heartbeat agent wakes on its own and asks Black 4 what is due
-        # (docs/roadmap/job-schedules.md in the platform repository). buzz-acp
-        # skips a heartbeat while its model process sleeps, so a heartbeat
-        # agent keeps it on, and runs two turns so a person can still talk
-        # to it while a scheduled run is going.
+    if uses_legacy_heartbeat(s):
+        # Legacy interval heartbeat (custom prompt, no Black 4 connector, or
+        # scheduleWake explicitly off). Standard Platform Control schedules use
+        # zero-token host wake (run_schedule_pass) so buzz-acp stays lazy.
         (d / "heartbeat.md").write_text(heartbeat_prompt({**s, "model": exact_model(picked)}))
         env.update({
             "BUZZ_ACP_LAZY_POOL": "false",
             "BUZZ_ACP_IDLE_POOL_SLEEP": "0",
-            "BUZZ_ACP_HEARTBEAT_INTERVAL": str(minutes * 60),
+            "BUZZ_ACP_HEARTBEAT_INTERVAL": str(heartbeat_minutes(s) * 60),
             "BUZZ_ACP_HEARTBEAT_PROMPT_FILE": str(d / "heartbeat.md"),
             "BUZZ_ACP_AGENTS": "2",
         })
@@ -4919,6 +5322,10 @@ def supervise_pass(now=None):
         if alerts_of(s) and alerts_due(d, now) and now - ALERTS_SPAWNED.get(d.name, 0) >= ALERTS_EVERY:
             ALERTS_SPAWNED[d.name] = now
             spawn_alerts(d)
+        # Zero-token Platform Control schedule check, about every minute, out of band.
+        if schedule_wake_active(s) and schedule_due(d, s, now) and now - SCHEDULE_SPAWNED.get(d.name, 0) >= SCHEDULE_EVERY:
+            SCHEDULE_SPAWNED[d.name] = now
+            spawn_schedule(d)
         if applying(d): continue  # a self-change's waiter restarts it
         as_agent(d, s)
         r = restarts(d)
@@ -6208,7 +6615,7 @@ def handle(req):
                          "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s), "audience": audience_view(d, s), "activated": bool(s.get("auth")), "running": bool(running(d)),
                          "keepsStopping": keeps_stopping(d), "createdBy": s.get("createdBy"), "billingAccount": s.get("billingAccount") or "",
                          "managers": s.get("managers") or [], **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),
-                         "heartbeat": heartbeat_minutes(s),
+                         "heartbeat": heartbeat_minutes(s), "scheduleWake": schedule_view(d, s),
                          "picture": s.get("picture"), "owner": owner_of(s), "yours": bool(CALLER) and s.get("createdBy") == CALLER,
                          "access": access_of(s), "signin": signin_view(d, s), "community": s.get("community"),
                          "definition": definition_view(d, s), **model_fields(s, cache.setdefault(ACCOUNT, {}), d),
@@ -6306,7 +6713,7 @@ def handle(req):
         return {"ok": True, **applied}
 
     if op == "heartbeat.get":
-        return {"ok": True, **heartbeat_view(s)}
+        return {"ok": True, **heartbeat_view(s, d)}
     if op == "heartbeat.set":
         # minutes: 0 turns it off; prompt: what each heartbeat does, "" for the default.
         if "minutes" in req:
@@ -6321,7 +6728,7 @@ def handle(req):
             s["heartbeatPrompt"] = (prompt or "").strip()[:HEARTBEAT_PROMPT_MAX]
         write_settings(d, s)
         applied = apply_change(d, me) if s.get("auth") else {}
-        return {"ok": True, **heartbeat_view(s), **applied}
+        return {"ok": True, **heartbeat_view(s, d), **applied}
 
     if op == "instructions.get":
         return {"ok": True, "instructions": s.get("instructions") or ""}
@@ -6430,6 +6837,15 @@ def handle(req):
                 alerts = checked_alerts(req["alerts"])
                 if alerts: s["alerts"] = alerts
                 else: s.pop("alerts", None)
+            prev_legacy_hb = uses_legacy_heartbeat(s)
+            if "scheduleWake" in req:
+                mode = checked_schedule_wake(req["scheduleWake"])
+                if mode == "auto": s.pop("scheduleWake", None)
+                else: s["scheduleWake"] = mode
+            if "scheduleScope" in req:
+                scope = checked_schedule_scope(req["scheduleScope"])
+                if scope: s["scheduleScope"] = scope
+                else: s.pop("scheduleScope", None)
             if "respondTo" in req or "businessId" in req:
                 if (audience, business) != (respond_to(s), s.get("businessId")): (d / "audience.json").unlink(missing_ok=True)
                 s["respondTo"] = audience
@@ -6439,12 +6855,13 @@ def handle(req):
                 s["dmRespondTo"] = next_dm
             if "allow" in req: s["allow"] = list(dict.fromkeys(str(k) for k in req["allow"]))
             write_settings(d, s)
-            # The alerts relay is agentctl's own work, not buzz-acp's: changing
-            # it alone restarts nothing.
-            alerts_only = set(req) <= {"op", "pubkey", "alerts"}
-            applied = apply_change(d, me, locked=True) if s.get("auth") and not alerts_only else {}
+            # The alerts relay and zero-token schedule wake are agentctl's own work,
+            # not buzz-acp's: changing them restarts nothing unless legacy heartbeat toggled.
+            host_only = set(req) <= {"op", "pubkey", "alerts", "scheduleWake", "scheduleScope"} and uses_legacy_heartbeat(s) == prev_legacy_hb
+            applied = apply_change(d, me, locked=True) if s.get("auth") and not host_only else {}
         return {"ok": True, "pays": pays, "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
                 "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
+                "scheduleWake": schedule_view(d, s),
                 "audience": audience_view(d, s), "allow": s.get("allow") or [], **model_fields(s, d=d), **applied}
 
     if op == "signin.grant":
@@ -6837,6 +7254,8 @@ def main(argv=None):
         return handle_dropped(AGENTS / argv[1])
     if argv[:1] == ["alerts"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return relay_alerts(AGENTS / argv[1]) and None
+    if argv[:1] == ["schedule"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
+        return run_schedule_pass(AGENTS / argv[1]) and None
     if argv[:1] == ["list"] and len(argv) == 1: sys.exit(print_list())
     if argv == ["self-update"]: return print(json.dumps(self_update()))
     if argv == ["self-update", "--now"]: return print(json.dumps(self_update(force=True)))

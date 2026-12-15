@@ -44,6 +44,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 export const BUILDERLAB = "https://app.builderlab.xyz/api/goose";
 const ASSERTION_PATH = "/v1/nip-fi/agent-assertion";
 const GRANT_PATH = "/v1/nip-fi/agent-grant";
+const SESSION_PATH = "/v1/session";
 const TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SESSION_TOKEN = "urn:nostr:params:oauth:token-type:nip-fa-session";
 const GRANT_TOKEN = "urn:nostr:params:oauth:token-type:nip-fi-agent-grant";
@@ -115,10 +116,24 @@ function claims(jws) {
 }
 
 /** Assertions for one agent on one community, minted from its grant. */
-export function assertions({ key, relay, grantFile, fetchImpl = fetch, now = () => Date.now() / 1000 }) {
+export function assertions({ key, relay, grantFile, rejectedFile = path.join(path.dirname(grantFile), "fi-grant-rejected.json"), fetchImpl = fetch, now = () => Date.now() / 1000 }) {
   let cached = null;
   let pending = null;
+  function markRejected(code, status, grantMtime) {
+    if (!rejectedFile) return;
+    try {
+      const tmp = `${rejectedFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ code, status, at: Math.floor(now()), grantMtime: Math.round(grantMtime) }), { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, rejectedFile);
+    } catch {}
+  }
+  function clearRejected() {
+    if (!rejectedFile) return;
+    try { fs.unlinkSync(rejectedFile); } catch {}
+  }
   async function mint() {
+    const grantStat = fs.statSync(grantFile);
     const grant = JSON.parse(fs.readFileSync(grantFile, "utf8"));
     if (!grant?.grant || !grant?.issuer) throw Object.assign(new Error("no agent grant"), { code: "no_grant" });
     const url = grant.issuer.replace(/\/+$/, "") + ASSERTION_PATH;
@@ -132,12 +147,15 @@ export function assertions({ key, relay, grantFile, fetchImpl = fetch, now = () 
     let json = null;
     try { json = JSON.parse(text); } catch {}
     if (response.status !== 200) {
-      throw Object.assign(new Error(`sign-in server refused: ${response.status} ${json?.error || ""}`.trim()), { code: json?.error || `http_${response.status}`, status: response.status });
+      const code = json?.error || `http_${response.status}`;
+      if (code === "invalid_grant" || response.status === 401) markRejected(code, response.status, grantStat.mtimeMs);
+      throw Object.assign(new Error(`sign-in server refused: ${response.status} ${json?.error || ""}`.trim()), { code, status: response.status });
     }
     const { header, payload } = claims(json.assertion);
     if (json.nostr_pubkey !== key.pubkey || payload.nostr_pubkey !== key.pubkey || header.typ !== AGENT_JWT) {
       throw Object.assign(new Error("sign-in server answered for another key"), { code: "mismatch" });
     }
+    clearRejected();
     return { assertion: json.assertion, expiresAt: Number(json.expires_at) || payload.exp };
   }
   return async function current() {
@@ -151,8 +169,11 @@ export function assertions({ key, relay, grantFile, fetchImpl = fetch, now = () 
 /**
  * The agent grant for `key` under the owner's sign-in `session` and NIP-OA
  * `authTag` (block/buzz docs/nips/NIP-FA.md "Agent grant"): the session goes
- * only in the form, never in an Authorization header, and every attempt
- * carries a fresh NIP-98 proof. Errors never carry the session.
+ * only in the form on the grant exchange, never in an Authorization header,
+ * and every attempt carries a fresh NIP-98 proof. If the exchange fails with
+ * `invalid_grant`, checks `/v1/session` once so a revoked or expired owner
+ * session reports `session_required`/`session_expired` instead of looking like
+ * an agent refusal. Errors never carry the session.
  */
 export async function enroll({ key, authTag, session, issuer = BUILDERLAB, fetchImpl = fetch, now = () => Date.now() / 1000 }) {
   const refuse = (code, message) => Object.assign(new Error(message), { code });
@@ -174,6 +195,22 @@ export async function enroll({ key, authTag, session, issuer = BUILDERLAB, fetch
   try { json = JSON.parse(text); } catch {}
   if (response.status !== 200) {
     const code = typeof json?.error === "string" && /^[a-z_]{1,40}$/.test(json.error) ? json.error : `http_${response.status}`;
+    if (code === "invalid_grant") {
+      let sessionCode = null;
+      try {
+        const check = await fetchImpl(base + SESSION_PATH, {
+          method: "GET", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT),
+          headers: { authorization: `Bearer ${session}`, accept: "application/json" },
+        });
+        if (check.status === 401) {
+          let checkJson = null;
+          try { checkJson = JSON.parse(await check.text()); } catch {}
+          sessionCode = typeof checkJson?.error === "string" && /^(session_required|session_expired|invalid_session)$/.test(checkJson.error)
+            ? checkJson.error : "session_expired";
+        }
+      } catch {}
+      if (sessionCode) throw refuse(sessionCode, `Builderlab refused the sign-in session (${response.status} ${code})`);
+    }
     throw refuse(code, `Builderlab refused the agent grant (${response.status} ${code})`);
   }
   if (json?.issued_token_type !== GRANT_TOKEN || json?.token_type !== "N_A") throw refuse("bad_grant", "Builderlab answered with another kind of token");
@@ -192,6 +229,7 @@ export function saveGrant(dir, { grant, issuer, expiresAt }) {
   fs.writeFileSync(tmp, JSON.stringify({ grant, issuer, expiresAt }), { mode: 0o600 });
   fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, file);
+  try { fs.unlinkSync(path.join(dir, "fi-grant-rejected.json")); } catch {}
 }
 
 // ------------------------------------------------------------- WebSocket frames

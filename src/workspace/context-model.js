@@ -312,7 +312,18 @@ function contextFormatBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** Human-readable provenance summary for one revision row. */
+// History can contain internal actor references. Never show those as names.
+function contextAuthorLabel(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return !text || /[@|:]|^[a-f0-9]{64}$|^npub1/i.test(text) ? "" : text;
+}
+
+function contextManualAuthor(name, staff) {
+  const author = contextAuthorLabel(name);
+  const team = staff ? "Black 4" : "Business team";
+  return author ? author.slice(0, 100) + " · " + team : team;
+}
+
 function contextRevisionByline(rev) {
   if (!rev) return { actor: "Unknown", badge: "Edit", detail: "" };
   if (rev.changeSource === "sync") {
@@ -322,24 +333,29 @@ function contextRevisionByline(rev) {
       detail: rev.origin?.version ? `v${rev.origin.version}` : "",
     };
   }
+  const name = contextAuthorLabel(rev.changedBy);
+  const requester = contextAuthorLabel(rev.requestedBy);
+  // The MCP transport records manual Buzz saves as agent operations too.
+  // Older revisions have the person's name but no team affiliation.
+  if (rev.agent === "Black 4 in Buzz" && rev.model === "Manual edit (no AI)") {
+    return { actor: requester || "Signed-in Buzz user", badge: "Manual edit", detail: "" };
+  }
+  if (rev.changeSource === "import") return { actor: name || "Import", badge: "Import", detail: "" };
   if (rev.changeSource === "agent" || rev.agent) {
-    const parts = [];
-    if (rev.model) parts.push(rev.model);
-    if (rev.requestedBy) parts.push(`asked by ${rev.requestedBy}`);
     return {
-      actor: rev.agent || rev.changedBy || "Agent",
+      actor: contextAuthorLabel(rev.agent) || name || "Agent",
       badge: "Agent",
-      detail: parts.join(" · "),
+      detail: [rev.model, requester && `asked by ${requester}`].filter(Boolean).join(" · "),
     };
   }
-  if (rev.changeSource === "import") {
-    return { actor: rev.changedBy || "Import", badge: "Import", detail: "" };
-  }
-  return {
-    actor: rev.changedBy || (rev.changeSource === "customer" ? "Customer" : "Black 4 staff"),
-    badge: rev.changeSource === "customer" ? "Customer" : "Staff",
-    detail: "",
-  };
+  const customer = rev.changeSource === "customer";
+  return { actor: name || (customer ? "Business team" : "Black 4 staff"), badge: customer ? "Customer" : "Staff", detail: "" };
+}
+
+function contextDocAuthor(doc, history) {
+  if (!doc?.revision || !Array.isArray(history?.revisions)) return "";
+  const rev = history.revisions.find(r => r.revision === doc.revision && (!r.path || r.path === doc.path));
+  return rev ? contextRevisionByline(rev).actor : "";
 }
 
 /** Summarize agent delivery receipts for a specific document id. */

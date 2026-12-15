@@ -506,6 +506,50 @@ function reviewDestination(item) {
   return null;
 }
 
+/** One short line of `text`: its first sentence when that says enough, else
+ * cut at a word. The whole of it is on the opened item. */
+function reviewShort(text, max = 80) {
+  const line = plain(text, 1000).replace(/\s+/g, " ");
+  const sentence = /^.{12,}?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+  if (sentence.length <= max) return sentence.replace(/(?<!\.)\.$/, "");
+  const cut = sentence.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  // Never ends on a dangling "and the".
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/(?:[\s,;:·–—-]+(?:and|or|the|a|an|of|to|for|in|on|with|by|from))*[\s,;:·–—-]*$/i, "")}…`;
+}
+/** What a decision is about when no system's logo says it: a glyph for its
+ * tile and a word for its line. First match on the kind of work. */
+const REVIEW_KINDS = Object.freeze([
+  [/document|report|feedback/, "list", "Document"],
+  [/email|newsletter|message|sms/, "message", "Message"],
+  [/paid|media|_ads?\b|ads?_|campaign|bid/, "radar", "Ads"],
+  [/seo|search|keyword/, "search", "Search"],
+  [/storefront|content|page|site|product|catalog|post|social/, "edit", "Content"],
+  [/price|pricing|invoice|billing|payment|budget/, "money", "Money"],
+  [/contact|crm|lead|customer/, "people", "Contacts"],
+  [/data|warehouse|metric|query/, "server", "Data"],
+  [/code|release|deploy|pull_request/, "terminal", "Code"],
+  [/skill|job|standing_work/, "robot", "Agents"],
+]);
+/** A queue row, the same shape whatever the item: `title` (two lines at
+ * most), `line` (where it lands, then which work it belongs to or why, or who
+ * it waits on), and its tile: the system's `logo` or a `glyph`, never neither.
+ * `twin`: another row has this title, so approved work names its review too.
+ * Built from the queue alone, so opening an item never reshuffles its row. */
+function reviewRow(entry, { twin = false } = {}) {
+  const destination = reviewDestination(entry);
+  const known = destination?.state === "known" ? destination : null;
+  const work = String(entry.workType ?? "").toLowerCase();
+  const [, glyph = "decisions", word = null] = REVIEW_KINDS.find(([kind]) => work && kind.test(work)) ?? [];
+  const full = reviewHeadline({ question: entry.question, title: entry.title, reviewTitle: entry.reviewTitle }) || "Untitled decision";
+  // "Job review: Weekly sweep (v3)" is, for a person, the weekly sweep: it tells two decisions with one title apart.
+  const parent = plain(entry.reviewTitle, 300).replace(/^(?:job|skill) review:\s*/i, "").replace(/\s*\(v\d+\)$/i, "");
+  const within = parent && parent.toLowerCase() !== full.toLowerCase() ? reviewShort(parent, 56) : null;
+  // Approved work says who it waits on (`why`, from reviewFollowUps); a decision, its reason.
+  const about = "stuck" in entry ? [twin ? within : null, entry.why ?? "No agent assigned"] : [within ?? reviewShort(entry.brief, 64)];
+  return { title: reviewShort(full, 72), full, line: [known?.shortLabel ?? word, ...about].filter(Boolean).join(" · "), logo: known?.logo ?? null, destination: known, glyph };
+}
+
 /** Where a review came from, when the server says (staff only): the Buzz
  * thread and the job run that made it. Flat fields: `threadId`, and `job`
  * { jobId, jobName, runId, startedAt }. */

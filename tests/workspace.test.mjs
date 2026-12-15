@@ -580,7 +580,7 @@ test("Reports expansion and return use the current selection and drop cleared fi
     const node = page.component({ route: { params }, compact });
     const content = node.type(node.props);
     content.children[0].props.registerCommands({ getParams: () => selection });
-    const button = content.props.header.children.at(-1);
+    const button = content.props.header.props.actions.children.at(-1);
     return button.props.onClick();
   };
   const base = { tab: "reports", business: a.businessId };
@@ -620,5 +620,32 @@ test("linked report threads use the selected business mapping and never borrow a
   assert.equal((await jump(request)).ok, true);
   nav.open = () => { throw new Error("Unavailable"); };
   assert.equal((await jump(request)).ok, false);
+  scope.dispose();
+});
+
+test("one gear and a persistent sidebar business picker switch a shared workspace before opening a view", async () => {
+  const other = { ...b, buzzCommunity: a.buzzCommunity };
+  const sim = harness({ kind: "customer", businesses: [{...a,admin:true},{...other,admin:true}] });
+  let card;
+  const ctx = { ...sim.ctx, pages:{register(){},snapshot:()=>[]}, effect(){},
+    react:{createElement:(type,props,...children)=>({type,props,children}),useSyncExternalStore:(_,read)=>read(),
+      useReducer:()=>[0,()=>{}],useEffect(){}} };
+  const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [other,a] }),
+    sections: { registerCard(c){card=c;} } });
+  await tick();
+  const draw = node => node.type(node.props);
+  const picker = () => {
+    const first = card.component({ Row:"row" }).children[0];
+    return draw(scope.snapshot().current ? draw(first).children[0] : first).props;
+  };
+  assert.deepEqual(picker().options.map(o => o.id), [a.businessId,b.businessId]);
+  picker().onChange(a.businessId);
+  assert.equal(card.title, "Business");
+  assert.equal(picker().value,a.businessId);
+  assert.equal(card.actions.filter(x => x.icon.props.name === "settings").length,1);
+  const first = scope.snapshot();
+  picker().onChange(b.businessId);
+  assert.ok(!scope.valid(first));
+  assert.equal(picker().value,b.businessId);
   scope.dispose();
 });

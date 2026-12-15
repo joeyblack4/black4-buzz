@@ -3,10 +3,334 @@
 // threads, reviews, reports, pause/resume, and skill folders). Drawn strictly
 // with kit/buzz-ui.js.
 
-const JOBS_RUN_WORD = Object.freeze({
-  running: "Running", expired: "Timed out", succeeded: "Done", partial: "Partly done",
-  failed: "Failed", skipped: "Skipped", stopped: "Stopped",
-});
+/** Strip raw internal IDs (run_id=..., sw_..., UUIDs, long hex hashes) from at-a-glance lines
+ * while keeping plain human words readable. */
+export function jobsSanitizeLine(text, max = 140) {
+  const raw = jobsNoteLine(text, max * 2).line;
+  if (!raw) return "";
+  const cleaned = raw
+    .replace(/\b(?:run|job|asset|review|business|standing_work|thread|event|message|channel|user|actor)_?id\s*[:=]\s*[a-zA-Z0-9._-]+/gi, "")
+    .replace(/\b(?:sw|swt|swr|swu|swl|run|rv|rev|rva|biz|usr|act|evt)_[a-zA-Z0-9]{4,}\b/g, "")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\b[a-f0-9]{16,}\b/gi, "")
+    .replace(/\(\s*(?:[,;:\-·]\s*)*\)/g, "")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .replace(/^[\s\-–—·,:;]+|[\s\-–—·,:;]+$/g, "")
+    .trim();
+  if (!cleaned) return "";
+  return workUpdateHeadline(cleaned, max);
+}
+
+/** Human local date and time ("Today, 9:04 AM", "Yesterday, 4:15 PM", "Tomorrow, 9:00 AM", "Dec 12, 9:04 AM").
+ * Returns null for missing or invalid timestamps. Never fabricates a date. */
+export function jobsFormatLocalTime(iso, nowMs = Date.now(), { timeZone } = {}) {
+  const ms = typeof iso === "number" ? iso : Date.parse(iso ?? "");
+  if (!Number.isFinite(ms)) return null;
+  try {
+    const zoneOpt = timeZone ? { timeZone } : {};
+    const dayParts = (val) => {
+      const parts = new Intl.DateTimeFormat("en-CA", { ...zoneOpt, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(val));
+      const pick = (type) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+      return { y: pick("year"), m: pick("month"), d: pick("day") };
+    };
+    const t = dayParts(ms);
+    const n = dayParts(nowMs);
+    const dayDiff = Math.round((Date.UTC(t.y, t.m - 1, t.d) - Date.UTC(n.y, n.m - 1, n.d)) / 86400000);
+    const clock = new Intl.DateTimeFormat(undefined, { ...zoneOpt, hour: "numeric", minute: "2-digit" }).format(new Date(ms));
+    if (dayDiff === 0) return `Today, ${clock}`;
+    if (dayDiff === -1) return `Yesterday, ${clock}`;
+    if (dayDiff === 1) return `Tomorrow, ${clock}`;
+    const dateFmt = new Intl.DateTimeFormat(undefined, {
+      ...zoneOpt,
+      month: "short",
+      day: "numeric",
+      ...(t.y !== n.y ? { year: "numeric" } : {}),
+    }).format(new Date(ms));
+    return `${dateFmt}, ${clock}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Readable, business-scoped outcome for a single run. Never implies success unless completed. */
+export function jobsRunOutcome(run, businessId = null) {
+  const rows = Array.isArray(run?.businesses) ? run.businesses : [];
+  const scoped = businessId ? (rows.find((entry) => entry?.businessId === businessId) ?? null) : (rows.length === 1 ? rows[0] : null);
+  const state = run?.state ?? null;
+  if (state === "running") {
+    return { label: "Running now", shortLabel: "Running", tone: "working", completed: false, succeeded: false, failed: false };
+  }
+  if (scoped?.decision === "skip" || state === "skipped") {
+    const reason = WORK_SKIP[scoped?.skipReason ?? run?.skipReason] || "";
+    return {
+      label: reason ? `Skipped (${reason})` : "Skipped",
+      shortLabel: "Skipped",
+      tone: "stopped",
+      completed: false,
+      succeeded: false,
+      failed: false,
+    };
+  }
+  if (scoped?.outcome === "failed" || state === "failed") {
+    return { label: "Failed", shortLabel: "Failed", tone: "down", completed: false, succeeded: false, failed: true };
+  }
+  if (state === "expired") {
+    return { label: "Timed out", shortLabel: "Timed out", tone: "warning", completed: false, succeeded: false, failed: true };
+  }
+  if (state === "stopped") {
+    return { label: "Stopped", shortLabel: "Stopped", tone: "stopped", completed: false, succeeded: false, failed: false };
+  }
+  if (scoped?.outcome === "no_action") {
+    return { label: "Completed · nothing needed", shortLabel: "Nothing needed", tone: "ok", completed: true, succeeded: true, failed: false };
+  }
+  if (state === "partial") {
+    return { label: "Partly completed", shortLabel: "Partly done", tone: "warning", completed: true, succeeded: false, failed: false };
+  }
+  if (scoped?.outcome === "done" || state === "succeeded") {
+    return { label: "Completed", shortLabel: "Completed", tone: "ok", completed: true, succeeded: true, failed: false };
+  }
+  return { label: "Outcome unknown", shortLabel: "Unknown", tone: "unknown", completed: false, succeeded: false, failed: false };
+}
+
+const JOBS_RUN_HISTORY_CAP = 20;
+
+/** Honest one-line subtitle for a job row in Jobs lists and link cards.
+ * Platform Control's get_goals_and_jobs `lastResult.at` records when the run started
+ * (not when it finished), so never phrase it as a completion time unless an explicit
+ * `finishedAt` timestamp is present. */
+export function jobsListSubtitle(job, nowMs = Date.now(), channel = null) {
+  if (workIsProject(job)) {
+    return workBriefSummary(job, 140) || workResultText(job, nowMs);
+  }
+  return [workResultText(job, nowMs), channel?.label].filter(Boolean).join(" · ");
+}
+
+/** Honest, separate Last finished and Next run status for a recurring job.
+ * Strictly requires a real `finishedAt` timestamp and completed state to report Last finished;
+ * never implies success or completion from scheduled, started, or job updatedAt timestamps,
+ * and never claims no run ever finished when only a capped recent-runs window is available. */
+export function jobsRecurringStatus(job, full, runs = [], businessId = null, nowMs = Date.now(), { loading = false, timeZone } = {}) {
+  const isIsoValid = (val) => typeof val === "string" && Number.isFinite(Date.parse(val));
+  const fmt = (val) => jobsFormatLocalTime(val, nowMs, { timeZone });
+  const runList = Array.isArray(runs) ? runs : [];
+  const lastRun = full?.lastRun ?? null;
+  const allCandidates = [...runList, ...(lastRun && !runList.some((r) => r?.id && r.id === lastRun.id) ? [lastRun] : [])];
+  const historyWindowed = runList.length >= JOBS_RUN_HISTORY_CAP || Boolean(full?.runsTruncated);
+  const historyComplete = Boolean(full) && runList.length > 0 && !historyWindowed;
+
+  const completedRun = allCandidates.find((r) => isIsoValid(r?.finishedAt) && jobsRunOutcome(r, businessId).completed) ?? null;
+  const latestRun = allCandidates[0] ?? null;
+  const latestOutcome = latestRun ? jobsRunOutcome(latestRun, businessId) : null;
+  const completedOutcome = completedRun ? jobsRunOutcome(completedRun, businessId) : null;
+
+  let lastFinished;
+  let latestAttempt = null;
+
+  if (completedRun) {
+    const headline = jobsSanitizeLine(completedRun.summary, 90);
+    const ago = workAgo(completedRun.finishedAt, nowMs);
+    lastFinished = {
+      title: "Last finished",
+      value: fmt(completedRun.finishedAt),
+      description: [completedOutcome.label, ago, headline].filter(Boolean).join(" · "),
+      glyph: completedOutcome.succeeded ? "circleCheck" : "alert",
+      alert: false,
+    };
+    if (latestRun && latestRun !== completedRun && latestRun.id !== completedRun.id) {
+      const latestWhen = isIsoValid(latestRun.finishedAt)
+        ? `Ended ${fmt(latestRun.finishedAt)}`
+        : isIsoValid(latestRun.startedAt)
+          ? `Started ${fmt(latestRun.startedAt)}`
+          : null;
+      const latestHeadline = jobsSanitizeLine(latestRun.summary, 90);
+      latestAttempt = {
+        title: latestOutcome.tone === "working" ? "Running now" : "Latest run",
+        value: latestOutcome.tone === "working" ? "In progress" : latestOutcome.shortLabel,
+        description: [latestOutcome.tone === "working" ? null : latestOutcome.label, latestWhen, latestHeadline].filter(Boolean).join(" · "),
+        glyph: latestOutcome.failed ? "alert" : "clock",
+        alert: latestOutcome.failed,
+      };
+    }
+  } else if (latestRun) {
+    const started = isIsoValid(latestRun.startedAt) ? fmt(latestRun.startedAt) : null;
+    const ended = isIsoValid(latestRun.finishedAt) ? fmt(latestRun.finishedAt) : null;
+    const headline = jobsSanitizeLine(latestRun.summary, 90);
+    const scopeNote = historyWindowed
+      ? `No completed run in the last ${runList.length} runs`
+      : historyComplete
+        ? "No completed run yet"
+        : "Earlier run history not loaded";
+    if (latestOutcome.tone === "working") {
+      lastFinished = {
+        title: "Last finished",
+        value: "In progress",
+        description: [started ? `Started ${started}` : "Running now", scopeNote].join(" · "),
+        glyph: "clock",
+        alert: false,
+      };
+    } else if (latestOutcome.completed && !ended) {
+      // Completed state recorded without a completion timestamp: never show startedAt as finishedAt.
+      lastFinished = {
+        title: "Last finished",
+        value: "Time not recorded",
+        description: [latestOutcome.label, started ? `Started ${started}` : null, "Completion time not recorded"].filter(Boolean).join(" · "),
+        glyph: "clock",
+        alert: false,
+      };
+    } else {
+      lastFinished = {
+        title: "Last finished",
+        value: historyWindowed ? "None in recent runs" : historyComplete ? "None yet" : "Not in latest run",
+        description: [latestOutcome.label, ended ? `Ended ${ended}` : started ? `Started ${started}` : null, headline, scopeNote].filter(Boolean).join(" · "),
+        glyph: latestOutcome.failed ? "alert" : "clock",
+        alert: latestOutcome.failed,
+      };
+    }
+  } else if (loading && !full) {
+    lastFinished = {
+      title: "Last finished",
+      value: "Loading…",
+      description: job?.lastResult?.state === "running" ? "Running now" : "Checking run history",
+      glyph: "clock",
+      alert: false,
+    };
+  } else if (job?.lastResult) {
+    // get_goals_and_jobs lastResult.at is started_at (not finished_at): never claim completion time from it,
+    // and never treat a single non-completed latest result as proof no earlier run ever completed.
+    const state = job.lastResult.state;
+    const stateWord = WORK_RESULT[state] ?? WORK_RESULT.unknown;
+    const skip = state === "skipped" && job.lastResult.skipReason ? WORK_SKIP[job.lastResult.skipReason] : "";
+    const label = skip ? `${stateWord} (${skip})` : stateWord;
+    const started = isIsoValid(job.lastResult.at) ? fmt(job.lastResult.at) : null;
+    const failed = ["failed", "expired"].includes(state);
+    const completed = ["done", "no_action", "succeeded", "partial"].includes(state);
+    lastFinished = {
+      title: "Last finished",
+      value: state === "running" ? "In progress" : completed ? "Time not recorded" : "Not in latest run",
+      description: [
+        label,
+        started ? `Started ${started}` : null,
+        completed ? "Completion time not recorded" : "Earlier run history not loaded",
+      ].filter(Boolean).join(" · "),
+      glyph: failed ? "alert" : "clock",
+      alert: failed,
+    };
+  } else if (!full) {
+    lastFinished = {
+      title: "Last finished",
+      value: "No recent run",
+      description: job?.status === "paused" ? "Paused · no recent run" : "Run history not loaded",
+      glyph: "clock",
+      alert: false,
+    };
+  } else {
+    lastFinished = {
+      title: "Last finished",
+      value: "Not yet",
+      description: job?.status === "paused" ? "Paused before its first run" : "Hasn't finished a run yet",
+      glyph: "clock",
+      alert: false,
+    };
+  }
+
+  const scheduleText = full?.scheduleText || null;
+  const nextIso = isIsoValid(full?.nextSlotAt) ? full.nextSlotAt : (isIsoValid(full?.dueBy) ? full.dueBy : null);
+  let nextRun;
+  if (job?.status === "paused") {
+    nextRun = {
+      title: "Next run",
+      value: "Paused",
+      description: scheduleText ? `${scheduleText} · Paused until resumed` : "Paused until resumed",
+      glyph: "clock",
+    };
+  } else if (job?.status === "done") {
+    nextRun = {
+      title: "Next run",
+      value: "Stopped",
+      description: "Job is marked done",
+      glyph: "clock",
+    };
+  } else if (nextIso) {
+    nextRun = {
+      title: "Next run",
+      value: fmt(nextIso),
+      description: scheduleText || "Scheduled run",
+      glyph: "clock",
+    };
+  } else if (loading && !full) {
+    nextRun = {
+      title: "Next run",
+      value: "Loading…",
+      description: "Checking schedule",
+      glyph: "clock",
+    };
+  } else if (scheduleText) {
+    nextRun = {
+      title: "Next run",
+      value: scheduleText,
+      description: "Next run time not provided",
+      glyph: "clock",
+    };
+  } else {
+    nextRun = {
+      title: "Next run",
+      value: "On demand",
+      description: "Runs when asked",
+      glyph: "clock",
+    };
+  }
+
+  return { lastFinished, latestAttempt, nextRun };
+}
+
+/** At-a-glance display model for a recent run row: readable outcome, local timestamp,
+ * sanitized headline (no raw IDs or model IDs), and explicit chat-thread cue. */
+export function jobsRunRowInfo(run, businessId, nowMs = Date.now(), { agentName = null, reviewCount = 0, canOpenThread = false, timeZone } = {}) {
+  const outcome = jobsRunOutcome(run, businessId);
+  const finished = typeof run?.finishedAt === "string" && Number.isFinite(Date.parse(run.finishedAt)) ? run.finishedAt : null;
+  const started = typeof run?.startedAt === "string" && Number.isFinite(Date.parse(run.startedAt)) ? run.startedAt : null;
+  const finishedText = finished ? jobsFormatLocalTime(finished, nowMs, { timeZone }) : null;
+  const startedText = started ? jobsFormatLocalTime(started, nowMs, { timeZone }) : null;
+  const timePhrase = finishedText
+    ? `${outcome.completed ? "Finished" : "Ended"} ${finishedText}`
+    : startedText
+      ? (outcome.tone === "working" ? `Started ${startedText}` : `Started ${startedText} · completion time not recorded`)
+      : "Time not recorded";
+  const ageText = workAgo(finished ?? started, nowMs);
+  const note = jobsNoteLine(run?.summary);
+  const headline = jobsSanitizeLine(run?.summary, 110);
+  const threads = Array.isArray(run?.threads) ? run.threads : [];
+  const directThread = Boolean(canOpenThread && threads.length === 1 && !note.more && reviewCount === 0);
+  const title = headline || outcome.label;
+  const subtitle = [
+    headline ? outcome.shortLabel : null,
+    timePhrase,
+    agentName || null,
+  ].filter(Boolean).join(" · ");
+  const chips = [];
+  if (outcome.failed) chips.push({ label: outcome.shortLabel, tone: "amber", glyph: "alert" });
+  else if (outcome.tone === "working") chips.push({ label: outcome.shortLabel, tone: "blue", glyph: "clock" });
+  else if (outcome.tone === "warning") chips.push({ label: outcome.shortLabel, tone: "amber" });
+  if (directThread) {
+    chips.push({ label: threads[0].name ? `Opens ${threads[0].label}` : "Opens chat thread", glyph: "message", tone: "blue" });
+  } else if (threads.length === 1) {
+    chips.push({ label: threads[0].name ? `Chat in ${threads[0].label}` : "Chat thread", glyph: "message" });
+  } else if (threads.length > 1) {
+    chips.push({ label: `${threads.length} chat threads`, glyph: "message" });
+  }
+  if (reviewCount > 0) {
+    chips.push({ label: `${reviewCount} review${reviewCount === 1 ? "" : "s"}`, glyph: "decisions" });
+  }
+  const detailTiming = [
+    outcome.label,
+    finishedText ? `${outcome.completed ? "Finished" : "Ended"} ${finishedText}` : null,
+    startedText && (!finishedText || startedText !== finishedText) ? `Started ${startedText}` : null,
+    !finishedText && startedText && outcome.tone !== "working" ? "Completion time not recorded" : null,
+    agentName || null,
+  ].filter(Boolean).join(" · ");
+  return { outcome, title, subtitle, ageText, chips, directThread, detailTiming, hasMore: note.more };
+}
 
 // Remember the viewer's last-opened job & filter per business so navigating to a
 // Buzz channel and hitting Back returns to the exact job they were working on.
@@ -171,9 +495,7 @@ function jobsScreens(React, store, helpers = {}) {
     const goalLabels = workGoalLabelsForJob(goalsData, job);
     const threads = Number(job.threadCount ?? (channel ? 1 : 0));
     const links = Number(job.linkCount ?? 0);
-    const subtitle = isProject
-      ? (workBriefSummary(job, 140) || workResultText(job, now()))
-      : [workResultText(job, now()), channel ? channel.label : null].filter(Boolean).join(" · ");
+    const subtitle = jobsListSubtitle(job, now(), channel);
     const chips = [];
     if (isProject) {
       chips.push({ label: "Project", tone: "blue" });
@@ -365,8 +687,10 @@ function jobsScreens(React, store, helpers = {}) {
       setError("");
     }, [businessId, jobId]);
 
-    const runs = (Array.isArray(fullState.data?.runs) ? fullState.data.runs : []).slice(0, compact ? 5 : 10)
+    // The list is shorter than the history used to find the last completion.
+    const historyRuns = (Array.isArray(fullState.data?.runs) ? fullState.data.runs : [])
       .map((run) => workRunResult(run, businessId, session));
+    const runs = historyRuns.slice(0, compact ? 5 : 10);
     const updates = Array.isArray(fullState.data?.updates) ? fullState.data.updates : [];
     const links = Array.isArray(fullState.data?.links) ? fullState.data.links : [];
     const threads = workJobThreads(fullState.data, businessId, session, jobId);
@@ -723,6 +1047,7 @@ function jobsScreens(React, store, helpers = {}) {
         : (uLink && openExternal ? () => openExternal(uLink.url) : undefined);
       const note = jobsNoteLine(u.body);
       const open = openNote === u.id;
+      const directThread = Boolean(!note.more && uThread && openAction);
       // Ordinary progress is the norm: only a decision or a release is worth a chip.
       const marked = u.kind !== "moving" && WORK_UPDATE_TONES[u.kind];
       // A note longer than its line opens in place; a short one goes where it points.
@@ -730,42 +1055,56 @@ function jobsScreens(React, store, helpers = {}) {
         h(ui.SelectRow, {
           title: note.line || WORK_UPDATE_LABELS[u.kind] || "Update",
           subtitle: [marked ? null : WORK_UPDATE_LABELS[u.kind] ?? "Update", u.agent, uThread?.label].filter(Boolean).join(" · ") || undefined,
-          meta: workAgo(u.createdAt, now()) ?? undefined,
+          meta: directThread ? "Opens chat" : (workAgo(u.createdAt, now()) ?? undefined),
           selected: open,
           chips: [marked ? { label: WORK_UPDATE_LABELS[u.kind] ?? u.kind, tone: WORK_UPDATE_TONES[u.kind] } : null,
+            directThread ? { label: `Opens ${uThread.label}`, glyph: "message" } : null,
             uLink ? { label: uLink.shortLabel || uLink.label, glyph: "link" } : null].filter(Boolean),
           onOpen: note.more ? () => setOpenNote(open ? null : u.id) : openAction,
         }),
         open ? h(ui.ContextBox, { label: "Full note" }, h(ui.Stack, { gap: 2 }, fullNote(u.body, session),
-          openAction ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: openAction }, uThread ? "Open thread" : "Open link")) : null)) : null);
+          openAction ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: openAction }, uThread ? "Open chat thread" : "Open link")) : null)) : null);
     };
     const brief = workBriefSummary(full ?? job);
-    // A run in one line; its full result, threads and reviews open below it.
+    const recurringStatus = !isProject
+      ? jobsRecurringStatus(job, full, historyRuns, businessId, now(), { loading: fullState.loading })
+      : null;
+    // A run in one useful line: readable outcome, human local date/time, no raw IDs,
+    // and an explicit cue whenever clicking opens a chat thread directly.
     const runRow = (run) => {
       const agent = agents.find(run.agent);
+      const agentName = agent?.name || (run.agent && !/^(?:act|usr|agent)_[a-zA-Z0-9]{4,}$/.test(run.agent) ? run.agent : null);
       const expanded = expandedRun === run.id;
       const reviews = jobRev.items.filter((rev) => run.reviewIds.includes(rev.id));
+      const canOpenThread = Boolean(openChannel || openChannelBesidePanel || canEmbedThread);
+      const info = jobsRunRowInfo(run, businessId, now(), { agentName, reviewCount: reviews.length, canOpenThread });
       return h(React.Fragment, { key: run.id },
         h(ui.SelectRow, {
-          avatar: agent ? agentAvatar(agent) : h(ui.GlyphTile, { glyph: "clock" }),
-          title: JOBS_RUN_WORD[run.state] ?? run.state,
-          subtitle: expanded ? agent?.name || run.agent : jobsNoteLine(run.summary).line || run.model,
-          meta: workAgo(run.finishedAt ?? run.startedAt, now()) ?? undefined,
+          avatar: agent ? agentAvatar(agent) : h(ui.GlyphTile, { glyph: info.outcome.succeeded ? "circleCheck" : info.outcome.failed ? "alert" : "clock" }),
+          title: info.title,
+          subtitle: info.subtitle,
+          meta: info.directThread ? "Opens chat" : (expanded ? "Hide" : info.ageText ?? undefined),
           selected: expanded,
-          chips: [run.threads.length ? { label: `${run.threads.length} thread${run.threads.length === 1 ? "" : "s"}` } : null,
-            reviews.length ? { label: `${reviews.length} review${reviews.length === 1 ? "" : "s"}`, glyph: "decisions" } : null].filter(Boolean),
-          onOpen: () => setExpandedRun(expanded ? null : run.id),
+          chips: info.chips.length ? info.chips : undefined,
+          onOpen: info.directThread
+            ? () => openThreadOrEmbed(run.threads[0])
+            : () => setExpandedRun(expanded ? null : run.id),
         }),
         expanded ? h(ui.ContextBox, { label: "Run result" },
-          run.summary ? fullNote(run.summary, session) : ui.Paragraph("No summary was recorded for this run."),
-          ...run.threads.map((ref, i) => h(ui.SelectRow, {
-            key: ref.key, title: ref.name ? `Open thread in ${ref.label}` : "Open thread", subtitle: ref.hasCustomTitle ? ref.title : undefined, meta: run.threads.length > 1 ? String(i + 1) : undefined,
-            onOpen: () => openThreadOrEmbed(ref),
-          })),
-          ...reviews.map((rev) => h(ui.SelectRow, {
-            key: rev.id, title: rev.title, meta: "Review", onOpen: () => openReview(rev),
-          })),
-          !run.threads.length ? ui.Caption("No thread recorded for this run.") : null) : null);
+          h(ui.Stack, { gap: 2 },
+            h(ui.QuietLine, { glyph: info.outcome.succeeded ? "circleCheck" : info.outcome.failed ? "alert" : "clock" }, info.detailTiming),
+            run.summary ? fullNote(run.summary, session) : ui.Paragraph("No summary was recorded for this run."),
+            ...run.threads.map((ref, i) => h(ui.SelectRow, {
+              key: ref.key,
+              title: ref.name ? `Open chat in ${ref.label}` : "Open chat thread",
+              subtitle: ref.hasCustomTitle ? ref.title : "Opens chat thread",
+              meta: run.threads.length > 1 ? `Opens chat · ${i + 1}` : "Opens chat",
+              onOpen: () => openThreadOrEmbed(ref),
+            })),
+            ...reviews.map((rev) => h(ui.SelectRow, {
+              key: rev.id, title: rev.title, meta: "Review", onOpen: () => openReview(rev),
+            })),
+            !run.threads.length ? ui.Caption("No chat thread recorded for this run.") : null)) : null);
     };
     const openReview = (rev) => {
       if (!rev?.id) return;
@@ -855,7 +1194,6 @@ function jobsScreens(React, store, helpers = {}) {
             eyebrow: h(ui.ChipRow, null,
               h(ui.StatusBadge, { tone: health.tone }, health.word),
               h(ui.Chip, { label: isProject ? "Project" : "Recurring", tone: isProject ? "blue" : undefined, glyph: isProject ? "sparkles" : "clock" }),
-              !isProject && full?.scheduleText ? h(ui.Chip, { label: full.scheduleText, glyph: "clock" }) : null,
               jobRev.waiting > 0 ? h(ui.Chip, { label: `${jobRev.waiting} review${jobRev.waiting === 1 ? "" : "s"} waiting`, tone: "amber", glyph: "decisions" }) : null),
           })
         : h(ui.ChipRow, null,
@@ -863,11 +1201,40 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.Chip, { label: isProject ? "Project" : "Recurring", tone: isProject ? "blue" : undefined, glyph: isProject ? "sparkles" : "clock" }),
             ...goalLabels.map((goal) => h(ui.Chip, { key: goal.id, label: goal.shortTitle, title: goal.title, glyph: "radar" })),
             !isProject ? (job.approval === "auto" ? h(ui.Chip, { label: "Acts on its own", glyph: "robot" }) : h(ui.Chip, { label: "Asks before acting", glyph: "decisions" })) : null,
-            full?.scheduleText ? h(ui.Chip, { label: full.scheduleText, glyph: "clock" }) : null,
             jobRev.waiting > 0 ? h(ui.Chip, { label: `${jobRev.waiting} review${jobRev.waiting === 1 ? "" : "s"} waiting`, tone: "amber", glyph: "decisions" }) : (jobRev.total > 0 ? h(ui.Chip, { label: `${jobRev.total} review${jobRev.total === 1 ? "" : "s"}`, glyph: "decisions" }) : null),
             resolvedThreads.length > 0 ? h(ui.Chip, { label: `${resolvedThreads.length} thread${resolvedThreads.length === 1 ? "" : "s"}`, glyph: "message" }) : null,
             links.length > 0 ? h(ui.Chip, { label: `${links.length} link${links.length === 1 ? "" : "s"}` }) : null,
             job.assigneeName ? h(ui.Chip, { label: job.assigneeName, glyph: "user" }) : null),
+      recurringStatus
+        ? h(ui.Group, null,
+            recurringStatus.latestAttempt
+              ? h(ui.Row, {
+                  key: "latest-attempt",
+                  icon: h(ui.Glyph, { name: recurringStatus.latestAttempt.glyph }),
+                  title: recurringStatus.latestAttempt.title,
+                  description: recurringStatus.latestAttempt.description,
+                  trailing: recurringStatus.latestAttempt.alert
+                    ? ui.Alert(recurringStatus.latestAttempt.value)
+                    : ui.Value(recurringStatus.latestAttempt.value),
+                })
+              : null,
+            h(ui.Row, {
+              key: "last-finished",
+              icon: h(ui.Glyph, { name: recurringStatus.lastFinished.glyph }),
+              title: recurringStatus.lastFinished.title,
+              description: recurringStatus.lastFinished.description,
+              trailing: recurringStatus.lastFinished.alert
+                ? ui.Alert(recurringStatus.lastFinished.value)
+                : ui.Value(recurringStatus.lastFinished.value),
+            }),
+            h(ui.Row, {
+              key: "next-run",
+              icon: h(ui.Glyph, { name: recurringStatus.nextRun.glyph }),
+              title: recurringStatus.nextRun.title,
+              description: recurringStatus.nextRun.description,
+              trailing: ui.Value(recurringStatus.nextRun.value),
+            }))
+        : null,
       goalLabels.length > 0 && openTab
         ? h(ui.ListGroup, null,
             ...goalLabels.map((goal) => h(ui.SelectRow, {
@@ -1051,6 +1418,7 @@ function jobsScreens(React, store, helpers = {}) {
                       key: item.key,
                       title: item.title || item.label,
                       subtitle: threadSubtitle(item),
+                      meta: isHere ? undefined : (openChannel || openChannelBesidePanel ? "Opens chat" : undefined),
                       selected: isHere,
                       chips: threadChips(item, isHere),
                       onOpen: openChannel || openChannelBesidePanel
@@ -1158,13 +1526,13 @@ function jobsScreens(React, store, helpers = {}) {
         : fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
       !isProject
         ? (() => {
-            const agent = agents.find(job.lastResult?.agent);
-            if (!agent) return ui.Line(workResultText(job, now()));
+            const agent = agents.find(full?.lastRun?.agent ?? job.lastResult?.agent);
+            if (!agent) return null;
             return h(ui.ListGroup, { label: "Assigned agent" },
               h(ui.SelectRow, {
                 avatar: agentAvatar(agent),
                 title: agent.name,
-                subtitle: workResultText(job, now()),
+                subtitle: "Runs this recurring job",
                 meta: "Profile",
                 onOpen: () => agents.open(agent.pubkey),
               }));
@@ -1478,12 +1846,16 @@ function jobsScreens(React, store, helpers = {}) {
     useAgents();
     const currentConv = useActiveConversation();
     const businessReviews = useReviews(businessId);
-    const remembered = params.view === "list" ? null : jobsReadRemembered(businessId);
+    const isListVisit = params?.view === "list" && !params?.job;
+    const remembered = isListVisit ? null : jobsReadRemembered(businessId);
+    const hasParamFilter = Boolean(params?.type || params?.state);
     const [view, setView] = React.useState(params?.view === "skills" ? "skills" : "jobs");
-    const [jobId, setJobId] = React.useState(compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null));
-    const [filter, setFilter] = React.useState(() => jobsFilterFrom(remembered)); // { type: all|projects|recurring, state: any|attention|paused }
+    const [jobId, setJobId] = React.useState(isListVisit ? null : (compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null)));
+    const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered)); // { type: all|projects|recurring, state: any|attention|paused }
     const visibleJob = React.useRef(null);
     visibleJob.current = jobId;
+    const filterRef = React.useRef(filter);
+    filterRef.current = filter;
     const [goalFilter, setGoalFilter] = React.useState(params?.goal ?? null);
     const [search, setSearch] = React.useState("");
     const [threadPaneOpen, setThreadPaneOpen] = React.useState(false);
@@ -1501,7 +1873,8 @@ function jobsScreens(React, store, helpers = {}) {
     const selectJob = React.useCallback((nextId) => {
       setJobId(nextId);
       setForceShowList(false);
-      if (businessId && nextId) jobsWriteRemembered(businessId, { jobId: nextId });
+      if (!nextId) setThreadPaneOpen(false);
+      if (businessId && nextId) jobsWriteRemembered(businessId, { jobId: nextId, ...filterRef.current, filter: undefined });
     }, [businessId]);
 
     const selectFilter = (patch) => {
@@ -1510,22 +1883,42 @@ function jobsScreens(React, store, helpers = {}) {
       if (businessId) jobsWriteRemembered(businessId, { ...next, filter: undefined });
     };
 
+    const routeParamsFor = React.useCallback((selectedId) => {
+      const activeFilter = filterRef.current;
+      return {
+        ...(selectedId ? { job: selectedId } : { view: "list" }),
+        ...(goalFilter ? { goal: goalFilter } : {}),
+        ...(activeFilter.type !== "all" ? { type: activeFilter.type } : {}),
+        ...(activeFilter.state !== "any" ? { state: activeFilter.state } : {}),
+      };
+    }, [goalFilter]);
+
     React.useEffect(() => { if (params?.linkThread) { setLinkDraft({ url: params.linkThread, channelName: params.linkChannel ?? "", title: params.linkTitle ?? "" }); setView("jobs"); setForceShowList(true); } }, [params?.linkThread, params?.linkChannel, params?.linkTitle]);
     React.useEffect(() => { if (params?.newJob) { setCreating({ goalPath: params.newJob === "1" ? null : params.newJob }); setJobId(null); } }, [params?.newJob]);
     React.useEffect(() => {
       if (params?.goal) {
         setGoalFilter(params.goal);
-        setFilter(jobsFilterFrom(null));
+        if (!params?.type && !params?.state) setFilter(jobsFilterFrom(null));
         setSearch("");
         setView("jobs");
         setCreating(null);
         if (!params?.job) setJobId(null);
       }
-    }, [params?.goal, params?.job]);
+    }, [params?.goal, params?.job, params?.type, params?.state]);
+    React.useEffect(() => {
+      if (params?.type || params?.state) setFilter(jobsFilterFrom(params));
+    }, [params?.type, params?.state]);
     React.useEffect(() => {
       if (params?.job) { selectJob(params.job); setView("jobs"); setCreating(null); }
-      else if (compact && params?.view === "list") { setJobId(null); setView("jobs"); setCreating(null); }
-    }, [params?.job, params?.view, compact, selectJob]);
+      else if (params?.view === "list") {
+        setJobId(null);
+        setThreadPaneOpen(false);
+        setView("jobs");
+        setCreating(null);
+        if (!params?.goal) setGoalFilter(null);
+        if (!params?.type && !params?.state) setFilter(jobsFilterFrom(null));
+      }
+    }, [params?.job, params?.view, params?.goal, params?.type, params?.state, selectJob]);
     React.useEffect(() => { if (params?.view === "skills") { setView("skills"); setCreating(null); } }, [params?.view]);
     React.useEffect(() => {
       if (!businessId) return;
@@ -1535,16 +1928,13 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({
-        getParams: () => view === "skills" ? { view } : {
-          ...(visibleJob.current ? { job: visibleJob.current } : { view: "list" }),
-          ...(goalFilter ? { goal: goalFilter } : {}),
-        },
+        getParams: () => view === "skills" ? { view } : routeParamsFor(visibleJob.current),
         create: () => { setCreating({ goalPath: null }); setView("jobs"); },
         openSkills: () => { setCreating(null); setView("skills"); },
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
       });
       return () => registerCommands(null);
-    }, [registerCommands, view, goalFilter]);
+    }, [registerCommands, view, routeParamsFor]);
 
     // Query only the selected business and only when opening Jobs from a
     // thread. Summaries carry a count, but only the detail has all roots.
@@ -1659,7 +2049,10 @@ function jobsScreens(React, store, helpers = {}) {
         return h(JobDetail, {
           businessId, jobId, session, compact: true, openTab, openExternal,
           linkDraft, onClearLinkDraft: () => setLinkDraft(null),
-          onBack: () => setJobId(null), onSkills: () => { setJobId(null); setView("skills"); },
+          onBack: () => {
+            selectJob(null);
+            keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(null) }));
+          }, onSkills: () => { selectJob(null); setView("skills"); },
         });
       }
       if (view === "skills") {
@@ -1713,7 +2106,7 @@ function jobsScreens(React, store, helpers = {}) {
                     tone: group.jobs.some(workNeedsAttention) ? "attention" : undefined,
                   }, ...group.jobs.map((job) => jobRow(job, (picked) => {
                     selectJob(picked.id);
-                    keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: { job: picked.id } }));
+                    keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }));
                   }, false, session, businessReviews, data, { compact: true }))))));
     }
 
@@ -1734,8 +2127,7 @@ function jobsScreens(React, store, helpers = {}) {
       }))
       .filter((group) => group.jobs.length > 0);
 
-    const flatJobs = groups.flatMap((group) => group.jobs);
-    const effectiveJobId = jobId && (params?.job === jobId || workFindJob(data, jobId)) ? jobId : (flatJobs[0]?.id ?? null);
+    const effectiveJobId = jobId && (params?.job === jobId || !data || workFindJob(data, jobId)) ? jobId : null;
     visibleJob.current = effectiveJobId;
 
     const listHeader = h(ui.Stack, { gap: 2 },
@@ -1786,7 +2178,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     // Auto-collapse the outer Jobs list when an embedded Buzz thread is open so the
     // Job Brief + Live Thread split uses 100% of the screen cleanly.
-    const autoCollapseForThread = Boolean(view === "jobs" && !creating && !linkDraft && threadPaneOpen && !forceShowList);
+    const autoCollapseForThread = Boolean(view === "jobs" && !creating && !linkDraft && effectiveJobId && threadPaneOpen && !forceShowList);
     const effectiveListCollapsed = Boolean(listCollapsed || autoCollapseForThread);
 
     const detailNode = (narrow) => {
@@ -1817,17 +2209,19 @@ function jobsScreens(React, store, helpers = {}) {
           onClearLinkDraft: () => setLinkDraft(null),
           openTab,
           openExternal,
-          onBack: narrow ? () => setJobId(null) : undefined,
+          onBack: narrow ? () => selectJob(null) : undefined,
           onSkills: () => { setCreating(null); setView("skills"); },
         });
       }
       return h(ui.PanelBody, { narrow: true },
         h(ui.EmptyState, {
           glyph: "clock",
-          title: "Select a job",
-          description: "Choose a project or recurring job on the left to see its brief, live threads, reviews, and runs.",
+          title: "Choose a job",
+          description: counts.all > 0
+            ? "Pick a project or recurring job on the left to see its brief, live threads, reviews, and runs."
+            : "Create a project for active multi-thread work, or a recurring job on a schedule.",
           frame: "none",
-          action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+          action: h(ui.Button, { variant: counts.all > 0 ? "outline" : "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
         }));
     };
 
@@ -1856,7 +2250,7 @@ function jobsScreens(React, store, helpers = {}) {
     let subtitle = "Open in the Black 4 panel";
     if (matched.params?.job) {
       const job = workFindJob(data, matched.params.job);
-      if (job) { title = job.name; subtitle = `${workHealth(job).word} · ${workResultText(job, now())}`; }
+      if (job) { title = job.name; subtitle = `${workHealth(job).word} · ${jobsListSubtitle(job, now())}`; }
     } else if (matched.params?.goal) {
       const goal = workFindGoal(data, matched.params.goal);
       if (goal) { title = goal.title || goal.path; subtitle = [goal.description, workGoalSummary(goal)].filter(Boolean).join(" · "); }

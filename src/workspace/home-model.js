@@ -48,14 +48,9 @@ function workIsProject(job) {
 }
 
 const WORK_RESULT = Object.freeze({
-  running: "Running now",
-  skipped: "Skipped",
-  done: "Done",
-  no_action: "Nothing to do",
-  failed: "Failed",
-  stopped: "Stopped",
-  expired: "Timed out",
-  unknown: "Finished",
+  running: "Running now", skipped: "Skipped", done: "Completed", succeeded: "Completed",
+  no_action: "Nothing needed", partial: "Partly completed", failed: "Failed",
+  stopped: "Stopped", expired: "Timed out", unknown: "Result unknown",
 });
 
 const WORK_SKIP = Object.freeze({
@@ -180,12 +175,15 @@ function workResultText(job, now = Date.now()) {
     return job?.status === "done" ? "Completed project" : job?.status === "blocked" ? "Blocked · needs attention" : "Active project";
   }
   const last = job?.lastResult;
-  if (!last) return job?.status === "paused" ? "Paused · hasn't run" : "Hasn't run yet";
-  const word = WORK_RESULT[last.state] ?? WORK_RESULT.unknown;
+  // The summary covers a limited window. Its timestamp is the start of the
+  // overall run. Only the job detail has a recorded completion time.
+  if (!last) return job?.health === "never_run" ? "Hasn’t run yet" : "Run history in details";
+  const result = WORK_RESULT[last.state] ?? WORK_RESULT.unknown;
   const reason = last.state === "skipped" && last.skipReason ? WORK_SKIP[last.skipReason] : "";
+  const finished = ["done", "no_action", "partial", "succeeded"].includes(last.state) && workAgo(last.finishedAt, now);
   const ago = workAgo(last.at, now);
-  const who = last.agent ? ` by ${last.agent}` : "";
-  return `${word}${reason ? ` (${reason})` : ""}${ago ? ` ${ago}` : ""}${who}`;
+  if (finished) return [result, "Finished " + finished, last.agent].filter(Boolean).join(" · ");
+  return [reason ? `${result} (${reason})` : result, ago && `Started ${ago}`, last.agent].filter(Boolean).join(" · ");
 }
 
 /** The goals and the jobs toward each, plus jobs serving no goal, filtered for a list. */

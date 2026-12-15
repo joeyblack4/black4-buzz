@@ -179,20 +179,23 @@ function contextStore(call, { now = () => Date.now() } = {}) {
     });
   }
 
-  async function loadHistory(businessId, path, { force = false } = {}) {
+  async function loadHistory(businessId, path, { force = false, revision } = {}) {
     if (!businessId || !path) return null;
     const key = docKey(businessId, path);
     const cached = historyCache.get(key);
-    if (!force && cached?.data && !cached.error) return cached.data;
-    return dedup(`hist:${key}`, async () => {
-      historyCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+    if (!force && cached?.data && !cached.error && (!revision || cached.data.revision === revision)) return cached.data;
+    return dedup(`hist:${key}:${revision ?? ""}`, async () => {
+      const pending = { data: cached?.data ?? null, loading: true, error: null };
+      historyCache.set(key, pending);
       emit();
       try {
         const data = await invoke("get_context_history", { businessId, path });
+        if (historyCache.get(key) !== pending) return data;
         historyCache.set(key, { data, loading: false, error: null });
         emit();
         return data;
       } catch (error) {
+        if (historyCache.get(key) !== pending) throw error;
         historyCache.set(key, { data: cached?.data ?? null, loading: false, error: contextErrorText(error) });
         emit();
         throw error;

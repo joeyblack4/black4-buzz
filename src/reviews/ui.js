@@ -11,11 +11,11 @@ function reviewScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
     Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
-    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs, LogoTile } = ui;
+    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs, LogoTile, GlyphTile } = ui;
 
   /** Shared chip props for the underlying tool / Black 4 system object being updated. */
-  const destinationChipProps = (destination, compact = false) => ({
-    label: compact && destination.shortLabel ? destination.shortLabel : destination.name,
+  const destinationChipProps = (destination) => ({
+    label: destination.name,
     picture: destination.logos?.length > 1 ? undefined : (destination.logo ?? undefined),
     pictures: destination.logos?.length > 1 ? destination.logos : undefined,
     tone: destination.systemObject ? "green" : undefined,
@@ -90,8 +90,6 @@ function reviewScreens(React, store, bridge) {
       onOrigin: canOpen ? () => bridge.openThread(origin) : undefined,
     });
   }
-  /** The same, as one line of words (queue rows, message cards). */
-  const bylineWords = (review, item) => { const { maker, origin } = reviewByline(review, item); return `${maker.name}${maker.signed ? " (signed)" : ""} · ${origin.text}`; };
 
   // ---- the work itself: a canvas, by kind of work -------------------------------------
   /** An image of the work (or the platform's capture of a page), loaded through the MCP. */
@@ -377,7 +375,7 @@ function reviewScreens(React, store, bridge) {
       });
     }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar]);
 
-    // What approving writes to, from the pinned request: top right, beside the position.
+    // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
     const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
     const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
@@ -385,7 +383,7 @@ function reviewScreens(React, store, bridge) {
       navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
       actions: [
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
-        destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+        destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
@@ -611,11 +609,8 @@ function reviewScreens(React, store, bridge) {
   }
 
   // ---- the queue -----------------------------------------------------------------
-  /** A row's line: the question, else the title. */
-  const questionOf = (entry) => {
-    const cached = store.cachedReview(entry.businessId, entry.assetId)?.items?.find((item) => item.key === entry.key);
-    return { question: reviewHeadline({ question: cached?.card?.question || entry.question, title: entry.title, reviewTitle: entry.reviewTitle }), stake: cached?.card?.stake?.text || entry.stake?.text || entry.brief || "" };
-  };
+  /** Every row's leading tile, one size and shape: the system's logo, else a mark for the kind of work. */
+  const rowTile = ({ destination, glyph }) => destinationTile(destination, 32) ?? h(GlyphTile, { glyph });
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
   /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
@@ -670,15 +665,18 @@ function reviewScreens(React, store, bridge) {
   function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee }) {
     const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
     const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
+    const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
     const lane = (label, { entries, total: count }) => (entries.length ? h(Stack, { key: label, gap: 2 },
-      h(ListGroup, { label, count }, ...entries.map((entry) => h(SelectRow, { key: entry.decisionId, title: entry.title,
-        subtitle: [named ? entry.businessName : null, entry.why].filter(Boolean).join(" · "), meta: entry.age,
-        avatar: destinationTile(reviewDestination(entry), 28), selected: selectedId === entry.id,
-        onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) }))),
+      h(ListGroup, { label, count }, ...entries.map((entry) => {
+        const row = reviewRow(entry, { twin: titles.filter((title) => title === entry.title).length > 1 });
+        return h(SelectRow, { key: entry.decisionId, title: row.title, subtitle: [named ? entry.businessName : null, row.line].filter(Boolean).join(" · "), meta: entry.age,
+          avatar: rowTile(row), selected: selectedId === entry.id,
+          onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
+      })),
       count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
     if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
     return h(Stack, { gap: 4 },
-      Note("Already approved, so there's nothing to decide. An agent still has to finish these."),
+      Note("Already approved. An agent still has to finish these."),
       lane("Couldn't finish", stuck), lane("Waiting on an agent", open));
   }
 
@@ -695,27 +693,19 @@ function reviewScreens(React, store, bridge) {
     if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee }));
     return h(Stack, { gap: 4 },
       menus,
-      ...groups.map((group) => h(ListGroup, { key: group.businessId, label: group.businessName, count: group.items.length },
+      // One business chosen: its name and count are already above the list.
+      ...groups.map((group) => h(ListGroup, { key: group.businessId, ...(filter ? {} : { label: group.businessName, count: group.items.length }) },
         ...group.items.map((entry) => {
-          const { question, stake } = questionOf(entry);
+          const row = reviewRow(entry);
           const receipt = store.receipt(entry.id);
-          const { maker } = reviewByline(null, entry);
-          const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
-          const cachedItem = store.cachedReview(entry.businessId, entry.assetId)?.items?.find((candidate) => candidate.key === entry.key);
-          const entryDestination = reviewDestination(cachedItem ?? entry);
           const assigned = reviewAssigneeLabel(entry);
-          const rowChips = [
-            entryDestination?.state === "known" ? destinationChipProps(entryDestination, true) : null,
-            assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null,
-            stake ? { label: stake, glyph: STAKE_GLYPH[entry.stakeKind] ?? undefined, tone: entry.stakeKind === "risk" ? "amber" : undefined } : null,
-          ].filter(Boolean);
-          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || bylineWords(null, entry), meta: entry.age,
-            chips: rowChips,
-            avatar: destinationTile(entryDestination, 32) ?? h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
+          return h(SelectRow, { key: entry.id, title: row.title, subtitle: notes?.get(entry.id) || receiptWords(receipt) || row.line, meta: entry.age,
+            chips: assigned ? [{ label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined }] : undefined,
+            avatar: rowTile(row),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
-            picked: onPick ? picked?.has(entry.id) : undefined, pickLabel: `Select ${question}`,
+            picked: onPick ? picked?.has(entry.id) : undefined, pickLabel: `Select ${row.full}`,
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
@@ -755,5 +745,5 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords };
 }

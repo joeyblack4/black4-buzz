@@ -404,12 +404,12 @@ function contextScreens(React, store, helpers = {}) {
 
     React.useEffect(() => {
       if (!businessId || !doc?.path) return;
-      if (tab === "history") void store.loadHistory(businessId, doc.path).catch(() => {});
+      void store.loadHistory(businessId, doc.path, { revision: doc.revision }).catch(() => {});
       if (tab === "links") {
         void store.loadReferences(businessId).catch(() => {});
         void store.loadDeliveries(businessId).catch(() => {});
       }
-    }, [businessId, doc?.path, tab]);
+    }, [businessId, doc?.path, doc?.revision, tab]);
 
     if (editing && doc) {
       return h(ContextDocEditor, {
@@ -474,7 +474,7 @@ function contextScreens(React, store, helpers = {}) {
       meta: !compact ? ui.Caption(doc ? `${doc.path} · v${doc.revision}` : path) : undefined,
       navigation: onBack ? h(ui.IconButton, { label: "Back to context list", glyph: "back", onClick: onBack }) : null,
       actions: h(ui.Actions, null,
-        doc ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setEditing(true) }, "Edit") : null,
+        doc ? h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setEditing(true) }, "Edit document") : null,
         !compact ? h(ui.IconButton, { label: copied ? "Link copied" : "Copy context link", glyph: copied ? "check" : "copy", onClick: handleCopy }) : null,
         h(ui.Menu, { label: "Document actions", items: menuItems })),
     });
@@ -496,10 +496,12 @@ function contextScreens(React, store, helpers = {}) {
     }
 
     const internal = contextIsInternal(doc);
+    const author = contextDocAuthor(doc, histState?.data);
+    const edited = [doc.updatedAt && "Edited " + contextFormatAge(doc.updatedAt), author && "by " + author].filter(Boolean).join(" ");
     const chips = compact
       ? [
           h(ui.Chip, { key: "aud", label: internal ? "Staff only" : "Shared with business", tone: internal ? "amber" : "green", glyph: internal ? "lock" : "people" }),
-          h(ui.Chip, { key: "rev-age", label: `Edited ${contextFormatAge(doc.updatedAt)} · v${doc.revision}`, glyph: "clock", tone: "neutral" }),
+          h(ui.Chip, { key: "rev", label: `v${doc.revision}`, tone: "neutral" }),
           ...(doc.origin ? [h(ui.Chip, { key: "origin", label: "SharePoint", glyph: "link", tone: "blue" })] : []),
           ...(doc.file ? [h(ui.Chip, { key: "file", label: doc.file.name, glyph: "pin", tone: "purple" })] : []),
         ]
@@ -507,7 +509,6 @@ function contextScreens(React, store, helpers = {}) {
           h(ui.Chip, { key: "aud", label: internal ? "Staff only" : "Shared with business", tone: internal ? "amber" : "green", glyph: internal ? "lock" : "people" }),
           h(ui.Chip, { key: "rev", label: `v${doc.revision}`, tone: "neutral" }),
           h(ui.Chip, { key: "size", label: contextFormatBytes(doc.bodyBytes), tone: "neutral" }),
-          h(ui.Chip, { key: "age", label: `Updated ${contextFormatAge(doc.updatedAt)}`, glyph: "clock", tone: "neutral" }),
           ...(doc.origin ? [h(ui.Chip, { key: "origin", label: "SharePoint synced", glyph: "link", tone: "blue" })] : []),
           ...(doc.file ? [h(ui.Chip, { key: "file", label: `${doc.file.name} (${contextFormatBytes(doc.file.sizeBytes)})`, glyph: "pin", tone: "purple" })] : []),
         ];
@@ -600,7 +601,9 @@ function contextScreens(React, store, helpers = {}) {
           breadcrumb,
           title: doc.title || path,
           description: doc.description || undefined,
-          properties: h(ui.ChipRow, null, ...chips),
+          properties: h(ui.Stack, { gap: 2 },
+            edited ? h(ui.QuietLine, { glyph: "clock" }, edited) : null,
+            h(ui.ChipRow, null, ...chips)),
           outline,
         },
           h(ContextMarkdown, { content: cleanBody, session })),
@@ -626,10 +629,10 @@ function contextScreens(React, store, helpers = {}) {
               ? h(ui.ListGroup, { label: "Revisions", count: revisions.length },
                   ...revisions.map((rev) => {
                     const by = contextRevisionByline(rev);
-                    const sub = [by.actor, rev.changeNote].filter(Boolean).join(" — ");
+                    const sub = [by.detail, rev.changeNote].filter(Boolean).join(" — ");
                     return h(ui.SelectRow, {
                       key: rev.revision,
-                      title: `v${rev.revision} · ${rev.title || rev.path}`,
+                      title: `${by.actor} · v${rev.revision}`,
                       subtitle: sub || undefined,
                       meta: contextFormatAge(rev.changedAt),
                       chips: [{ label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" }],
@@ -638,10 +641,10 @@ function contextScreens(React, store, helpers = {}) {
               : h(ui.Group, null,
                   ...revisions.map((rev) => {
                     const by = contextRevisionByline(rev);
-                    const descParts = [by.actor, by.detail, rev.changeNote].filter(Boolean);
+                    const descParts = [by.detail, rev.changeNote].filter(Boolean);
                     return h(ui.Row, {
                       key: rev.revision,
-                      title: `v${rev.revision} · ${rev.title || rev.path}`,
+                      title: `${by.actor} · v${rev.revision}`,
                       description: descParts.join(" — "),
                       trailing: h(ui.ChipRow, null,
                         h(ui.Badge, { tone: by.badge === "Agent" ? "success" : "neutral" }, by.badge),
@@ -753,6 +756,8 @@ function contextScreens(React, store, helpers = {}) {
     onStartFoundation,
     onCreateNew,
     onUploadNew,
+    openTab,
+    showRecent,
     openExternal,
     compact = false,
   }) {
@@ -794,6 +799,25 @@ function contextScreens(React, store, helpers = {}) {
       ? selectedSection
       : null;
 
+    const recentDocs = [...(biz?.documents ?? [])]
+      .filter((doc) => {
+        if (filter === "internal") return contextIsInternal(doc);
+        if (filter === "customer") return !contextIsInternal(doc);
+        return true;
+      })
+      .sort((a, b) => (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0))
+      .slice(0, 3);
+    // The index doesn't carry editor names. Only request the three recent
+    // summaries, never fan out over a business or read history from a new form.
+    const recentKey = showRecent && !activeTopic && !search.trim() && !recallMode
+      ? JSON.stringify(recentDocs.map(d => [d.path, d.revision])) : "";
+    React.useEffect(() => {
+      if (!recentKey || !businessId) return;
+      for (const [path, revision] of JSON.parse(recentKey)) {
+        void store.loadHistory(businessId, path, { revision }).catch(() => {});
+      }
+    }, [businessId, recentKey]);
+
     const selectedGroup = !search.trim() && CONTEXT_GROUP_DEFS.some(g => g.id === activeTopic) ? activeTopic : null;
     const draft = {
       ...(selectedGroup ? { group: selectedGroup } : {}),
@@ -801,9 +825,9 @@ function contextScreens(React, store, helpers = {}) {
     };
     const newDocument = () => onCreateNew(draft);
     const upload = () => onUploadNew({ ...draft, upload: true });
-    const createActions = h(React.Fragment, null,
+    const createActions = h(ui.Actions, null,
       h(ui.Button, { size: "sm", variant: "ghost", "aria-label": "New document", onClick: newDocument },
-        h(ui.Chip, { label: "New document", glyph: "plus", tone: "blue" })),
+        h(ui.Chip, { label: compact ? "New" : "New document", glyph: "plus", tone: "blue" })),
       onUploadNew ? h(ui.Button, { size: "sm", variant: "outline", onClick: upload }, "Upload") : null);
     const headerControls = compact
       ? h(ui.Stack, { gap: 2 },
@@ -951,13 +975,14 @@ function contextScreens(React, store, helpers = {}) {
         const internal = contextIsInternal(doc);
         const desc = typeof doc.description === "string" && doc.description.trim() ? doc.description.trim() : null;
         const kind = doc.file ? "File" : "Document";
+        const author = contextDocAuthor(doc, store.historyState(businessId, doc.path)?.data);
         const detail = doc.file?.name || (desc && desc !== doc.title ? desc.split(/\r?\n/)[0] : "");
         return h(ui.SelectRow, {
           key: doc.id || doc.path,
           avatar: h(ui.GlyphTile, { glyph: doc.file ? "pin" : "edit", tone: doc.file ? "purple" : "blue", label: kind }),
           title: doc.title || doc.path,
-          subtitle: [showTopic, doc.file ? (doc.file.name !== doc.title && detail) : !showTopic && detail,
-            helpers.staff && !internal && filter === "all" && "Shared"].filter(Boolean).join(" · ") || kind,
+          subtitle: [author, showTopic, doc.file ? (doc.file.name !== doc.title && detail) : !showTopic && detail,
+            helpers.staff && !internal && !author && filter === "all" && "Shared"].filter(Boolean).join(" · ") || kind,
           meta: doc.updatedAt ? "Edited " + contextFormatAge(doc.updatedAt) : null,
           chips: [
             ...(internal ? [{ label: "Staff only", glyph: "lock", tone: "amber" }] : []),
@@ -1027,17 +1052,15 @@ function contextScreens(React, store, helpers = {}) {
                   description: desc || undefined,
                   count: pickedGroup.documents.length,
                 }, ...pickedGroup.documents.map((doc) => renderDocRow(doc)))
-              : null);
+              : null,
+          pickedGroup && openTab ? h(ui.ListGroup, null, h(ui.SelectRow, {
+            avatar: h(ui.GlyphTile, { glyph: "clock", tone: "blue" }),
+            title: "View jobs",
+            subtitle: "This topic lists saved documents. Find projects and recurring work in Jobs.",
+            onOpen: () => openTab("jobs", { businessId, params: { view: "list" } }),
+          })) : null);
       } else if (useTopicsHome) {
         // Put the latest edits in view before the folders, including newly uploaded files.
-        const recentDocs = [...(biz?.documents ?? [])]
-          .filter((doc) => {
-            if (filter === "internal") return contextIsInternal(doc);
-            if (filter === "customer") return !contextIsInternal(doc);
-            return true;
-          })
-          .sort((a, b) => (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0))
-          .slice(0, 3);
         const foundationPresent = organized.foundations.filter((f) => f.coverageState !== "missing").length;
         listContent = h(ui.Stack, { gap: 4 },
           recentDocs.length
@@ -1245,6 +1268,8 @@ function contextScreens(React, store, helpers = {}) {
       onStartFoundation: startFoundation,
       onCreateNew: setCreating,
       onUploadNew: setCreating,
+      openTab,
+      showRecent: !creating && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });

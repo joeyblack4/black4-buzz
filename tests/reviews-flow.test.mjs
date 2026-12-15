@@ -328,7 +328,7 @@ test("the message card: 1-2 review links start expanded with inline Approve, Und
   assert.match(words, /Goal: More spring orders/, "goal chip in header");
   assert.match(words, /copy-bot · Mira/, "maker byline in header");
   assert.match(words, /Asked by Weekly refresh/, "origin in header");
-  assert.match(words, /Updates Shopify/, "destination chip in header");
+  assert.match(words, /Updates Shopify/, "destination chip under the title");
   assert.match(words, /Waiting for you/, "live state badge in header");
   assert.match(words, /Change the hero\?/, "first review headline");
   assert.match(words, /Change the price\?/, "second review headline");
@@ -730,7 +730,8 @@ test("Black 4 system object reviews show the Black 4 logo and target label in bo
   const detail = await a.shown();
   assert.match(a.label(detail), /Updates Black 4 · Jobs/, "detail view explicitly identifies the Black 4 system object");
   const detailLogos = a.all(detail, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
-  assert.ok(detailLogos.length >= 2, "detail view renders the Black 4 logo in header and context chip");
+  assert.equal(a.label(detail).match(/Updates Black 4 · Jobs/g).length, 1, "said once, under the title");
+  assert.ok(detailLogos.length >= 1, "with the Black 4 logo");
 
   a.page();
   await settle();
@@ -774,10 +775,34 @@ test("nothing to decide: the list says so and points to the unfinished approved 
   assert.match(a.label(view), /19 approved items aren't finished yet\./);
   a.button(view, "See follow-up").props.onClick();
   view = a.page();
-  assert.match(a.label(view), /Already approved, so there's nothing to decide/);
+  assert.match(a.label(view), /Already approved\. An agent still has to finish these\./);
   assert.equal(a.all(view, (node) => /^Approved change \d+$/.test(a.label(node)) && !node.children.some((child) => child?.type)).length > 18, true, "every one listed");
   assert.match(a.label(view), /Waiting on Menu agent/);
   assert.doesNotMatch(a.label(view), /metafield|409/, "the technical report stays out of the list");
+});
+
+test("both lists: every row leads with a tile, and the long text stays for the opened item", async (t) => {
+  const long = "Publish the spring menu page with the new sourdough range, updated allergens and the catering call to action";
+  const brief = "The spring menu changed on Monday and the page still shows winter items, so customers ask for bread the bakery no longer makes and leave.";
+  const item = (key, title, extra) => ({ key, version: 1, title, action: "x", age: "2d", brief, ...extra });
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, reviews: [{ ...queue.reviews[0], assetId: "rv_rows", title: "Spring menu", items: [
+    item("a", long, { workType: "storefront_content", targets: [{ key: "shopify", name: "Shopify" }] }), item("b", "Import contacts", { workType: "crm_update" }), item("c", "No kind at all", {}) ] }],
+  blocked: followUps(3).map((entry, n) => ({ ...entry, title: n ? "Same title" : long, reviewTitle: `Job review: Sweep ${n} (v2)`, ...(n ? {} : { targets: [{ key: "shopify", name: "Shopify" }] }) })), blockedTotal: 3 }) });
+  await settle();
+  a.page(); await settle();
+  const tiles = (view, count) => {
+    const rows = a.all(view, (node) => node.type === "button" && a.all(node, (child) => child.type === "strong").length === 1 && /2d|\dd/.test(a.label(node)));
+    assert.equal(rows.length, count);
+    for (const row of rows) assert.ok(a.all(row, (node) => node.type === "img" || node.type === "svg").length >= 1, `a leading tile: ${a.label(row)}`);
+    return rows.map((row) => a.label(row)).join("\n");
+  };
+  const decide = tiles(a.page(), 3);
+  assert.match(decide, /Publish the spring menu page with the new sourdough range, updated…/);
+  assert.doesNotMatch(decide, /no longer makes|call to action/, "the rest is on the opened item");
+  lane(a, a.page(), "Follow-up").props.onClick();
+  const follow = tiles(a.page(), 3);
+  assert.match(follow, /Sweep 1 · No agent assigned/); assert.match(follow, /Sweep 2 · No agent assigned/, "two with one title are told apart");
+  assert.doesNotMatch(follow, /Sweep 0|call to action|409/);
 });
 
 test("only finished work: All caught up, and no Follow-up tab", async (t) => {

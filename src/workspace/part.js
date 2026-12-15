@@ -197,7 +197,9 @@ export function workspaceCall(scope, current, invoke) {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId) throw stale();
     } else if (args.businessId !== businessId) throw stale();
     const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
-      model: "Manual edit (no AI)", requestedBy: current.account.name || "Signed-in Buzz user" } : args;
+      model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
+        ? contextManualAuthor(current.account.name, current.staff)
+        : current.account.name || "Signed-in Buzz user" } : args;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -347,8 +349,8 @@ export function installWorkspace(ctx, options) {
       return h(ui.Button, { size: "sm", variant: "outline", onClick: () => scope.choose(s, business) },
         "Open " + (business.name || "business"));
     }
-    return h(ui.Pill, { label: "Business", value: s.current?.businessId ?? "", placeholder: "Select business",
-      options: s.choices.map(b => ({ id: b.businessId, label: b.name || b.businessId })),
+    return h(ui.Pill, { label: "Business", title: "Switch business", value: s.current?.businessId ?? "", placeholder: "Select business",
+      options: s.choices.map(b => ({ id: b.businessId, label: b.name || b.businessId })).sort((a, b) => a.label.localeCompare(b.label)),
       onChange: id => scope.choose(s, s.choices.find(b => b.businessId === id)) });
   }
   function BusinessRows({ s, Row, conversation, open }) {
@@ -367,6 +369,7 @@ export function installWorkspace(ctx, options) {
     const counts = { jobs: data && workCounts(data).attention,
       reports: reports.unreadCount(businessId) };
     return h(React.Fragment, null,
+      ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
       ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
         const count = id === "reviews" ? waiting : counts[id];
         const trailing = count ? String(count) : undefined;
@@ -464,13 +467,15 @@ export function installWorkspace(ctx, options) {
       // On a mapped customer's full page the original board owns its tabs,
       // including the public roadmap. The compact reader stays business-specific.
       workspaceBusiness: tab === "roadmap" && !compact && !s.staff && !s.choices.length ? null : business };
-    return h(ui.Subview, { header: h(ui.Toolbar, { singleLine: true },
-      s.choices.length > 1 ? h(BusinessPicker, { s }) : ui.Caption(workspaceHeading(s)),
+    const section = WORKSPACE_ROWS.find(([id]) => id === tab)?.[1] ?? "Business tools";
+    const actions = h(ui.Actions, null,
       tab === "context" ? h(ui.IconButton, { label: "Refresh documents", glyph: "refresh", onClick: () => {
         void context.loadBusiness(businessId, { force: true }).catch(() => {});
       } }) : null,
-      compact ? h(ui.IconButton, { glyph: "external", label: "Expand workspace", onClick: moveWorkspace })
-        : last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open in side panel") : null) },
+      compact ? h(ui.Button, { size: "sm", variant: "outline", "aria-label": "Expand workspace",
+        title: "Open " + section + " as a full page", onClick: moveWorkspace }, "Expand")
+        : last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open in side panel") : null);
+    return h(ui.Subview, { header: h(ui.PanelHeader, { title: section, meta: ui.Caption(workspaceHeading(s)), actions }) },
       h(Component, { ...shared, key: JSON.stringify(args) }));
   }
   function Workspace({ route, navigation, compact = false }) {
@@ -544,14 +549,14 @@ export function installWorkspace(ctx, options) {
     if (s.staff && options.legacyStaff?.()) { card?.(); card = null; return; }
     // Platform Control lists a business's agent access to its Admins only.
     const tools = workspaceCanSee(s.account, s.current?.businessId, "team");
-    const title = workspaceHeading(s);
+    const title = s.choices.length > 1 ? "Business" : workspaceHeading(s);
     if (card && cardTitle === title && cardTools === tools) return;
     card?.();
     cardTitle = title;
     cardTools = tools;
     const register = bar => bar.registerCard({ id: "black4", title,
       component: Card, actions: [
-        ...(tools ? [{ id: "tools", label: "Business tools", icon: h(ui.Glyph, { name: "settings" }),
+        ...(tools ? [{ id: "tools", label: "Business tools", icon: h(ui.Glyph, { name: "key" }),
           onSelect: () => navigate(target("team")) }] : []),
         { id: "guide", label: "How Agents Work", icon: h(ui.Glyph, { name: "bulb" }),
         onSelect: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "how-agents-work" }) },

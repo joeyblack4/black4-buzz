@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { jobsFilterCounts, jobsFilterFrom, jobsNoteLine } from "../plugins/black4/plugin.js";
 
-const { jobsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("return { jobsScreens };").join("\n"))();
+const { jobsScreens, workResultText } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("return { jobsScreens, workResultText };").join("\n"))();
 const job = (id, kind, extra = {}) => ({ id, name: `Job ${id}`, kind, status: "active", health: "on_time", goalPaths: [], skills: [], ...extra });
 const NOTE = "## Weekly sweep result\n\n**Done:** checked 214 pages and fixed 9 titles. Two pages still return 404 after the redirect rule `/breads/*` was removed.\n\n- run_id=8f2c19d0";
 
@@ -118,4 +118,13 @@ test("a job's long notes are one line each until opened, and its reviews are nam
   assert.equal(now.match(/run_id=8f2c19d0/g).length, 1, "only the opened note shows in full");
   press(view.draw(), "Done: checked 214 pages");
   assert.doesNotMatch(words(view.draw()), /run_id/);
+});
+
+test("the recurring index labels a start time and makes no claim outside its history window", () => {
+  const now = Date.parse("2026-12-10T12:00Z");
+  const recurring = job("a","recurring");
+  assert.match(workResultText(recurring, now), /Run history in details/);
+  const lastResult = { state:"done", at:"2026-12-10T09:45Z", agent:"Menu agent" };
+  assert.equal(workResultText({ ...recurring, lastResult }, now), "Completed · Started 2 h ago · Menu agent");
+  assert.match(workResultText({ ...recurring, lastResult:{ state:"unknown" } }, now), /Result unknown/);
 });

@@ -402,7 +402,7 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   assert.match(a.label(view), /Crumb & Co · copy-bot · Mira/, "quiet context line in collapsed strip");
   assert.match(a.label(view), /Updates Shopify/, "underlying tool chip in collapsed strip");
   assert.ok(a.all(view, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml")).length >= 2, "collapsed strip renders the underlying tool logo tile and chip mark");
-  assert.match(a.label(view), /Waiting for you/, "status badge in collapsed strip");
+  assert.doesNotMatch(a.label(view), /Waiting for you/, "only waiting reviews show in chat, so a strip doesn't repeat it");
 
   // Full view navigates to the Reviews dock page directly for this review (without opening the side panel).
   a.button(view, "Full view").props.onClick();

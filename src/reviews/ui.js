@@ -603,7 +603,8 @@ function reviewScreens(React, store, bridge) {
           expands: !openBeside,
           actions: [
             destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
-            h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
+            // Only what waits shows in chat, so a card says its state once there is something to say.
+            receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null,
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
             onFullView ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view") : null,
           ].filter(Boolean),

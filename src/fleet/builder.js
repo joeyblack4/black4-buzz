@@ -127,11 +127,7 @@ function agentBuilderScreens(React, sourceInput) {
           ...(draft.allTools === false ? toolRows : [])),
         draft.allTools !== false && (src.seatTools ?? []).length
           ? h(ChipRow, null, ...(src.seatTools ?? []).map((id) => h(Chip, { key: id, label: names()[id] ?? id })))
-          : null) : null,
-      draft.worksFor === "team" ? h(Stack, { gap: 2 },
-        h(SectionTitle, { title: "Who can ask it" }),
-        h(Group, null, h(Row, { title: "Who can ask it", description: "In a shared channel, who may ask it to use those tools.",
-          trailing: h(Pill, { label: "Who can ask it", value: draft.audience ?? "", disabled: busy, options: bindingAudienceOptions(business), onChange: (audience) => patch({ audience }) }) })),
+          : null,
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, worksFor: "team" }, business?.name ?? "the business"))) : null,
       draft.worksFor === "person" ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
@@ -163,7 +159,6 @@ function agentBuilderScreens(React, sourceInput) {
     const worksForLine = draft.worksFor === "staff" ? "Works for Black 4 staff"
       : draft.worksFor === "person" ? `Works for ${who?.name ?? first}${business ? ` at ${business.name}` : ""}` : `Works for the team${business ? ` at ${business.name}` : ""}`;
     const askedLine = bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null }, business?.name);
-    const audienceLine = bindingAudienceLine(draft, business);
     const stepThree = h(Stack, { gap: 4 },
       Heading("What happens next"),
       h(InfoCard, null,
@@ -171,7 +166,6 @@ function agentBuilderScreens(React, sourceInput) {
         summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(emptySummaryLine),
         Caption(runsOn.line)),
       h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i })),
-        audienceLine ? Line(audienceLine, { key: "audience" }) : null,
         askedLine ? Line(askedLine, { key: "asked" }) : null),
       runsOn.choice ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: "Whose subscription it runs on" }),

@@ -159,7 +159,8 @@ test("the draft becomes set_agent_binding's shape, and a person's assistant need
   const key = f.newAgent.key;
   const teamOp = bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield" });
   assert.deepEqual(teamOp,
-    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: true } });
+    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: false, allowed: [] } });
+  assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield", allTools: true }).tools, { all: true });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield", allTools: false, tools: ["shopify", "ga"] }),
     { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: false, allowed: ["shopify", "ga"] } });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield", allTools: false, tools: [] }),
@@ -169,7 +170,7 @@ test("the draft becomes set_agent_binding's shape, and a person's assistant need
   await assert.rejects(client.set({ agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom" }), (err) => err.code === "customer_tools_required");
   const created = await client.set(teamOp);
   assert.equal(created.created, true);
-  assert.deepEqual(created.binding.tools, { all: true });
+  assert.deepEqual(created.binding.tools, { all: false, allowed: [] });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", tools: ["shopify", "ga"], readOnly: true }),
     { agentKey: key, worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", label: "Stockroom", tools: { all: false, allowed: ["shopify", "ga"], readOnly: ["shopify", "ga"] } });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", tools: ["shopify"], readOnly: false }).tools,
@@ -197,6 +198,26 @@ test("what happens next names the person and keeps personal accounts apart; the 
   assert.equal(mix.choice.length, 2);
   assert.equal(mix.chosen, null);
   assert.equal(bindingRunsOn({ ...draft, runsOn: "own" }, "mix", context(f)).line, "Runs on Dana's own Claude subscription");
+});
+
+test("opening a new team seat on a business grants no tools until the admin chooses them", async () => {
+  const f = fixture();
+  for (const tools of [[], f.tools]) {
+    const saves = [];
+    const { AgentBuilder } = agentBuilderScreens(stubReact(), {
+      viewer: f.viewers.admin, people: f.people, businesses: f.businesses, tools, policy: "black4",
+      client: { set: async (operation) => { saves.push(operation); return {}; } },
+    });
+    const screen = AgentBuilder({
+      agent: { key: f.newAgent.key, name: "Stockroom" },
+      initial: { step: 3, draft: { worksFor: "team", businessId: "biz_larkfield" } },
+    });
+    assert.match(walkText(screen).join(" "), /No connected tools/);
+    const create = screen.props.footer.props.children.find((button) => button.props?.children.includes("Create"));
+    assert.equal(create.props.disabled, false);
+    await create.props.onClick();
+    assert.deepEqual(saves.map((operation) => operation.tools), [{ all: false, allowed: [] }]);
+  }
 });
 
 test("the screens draw with the kit only and never say binding, principal, seat or inEffect", () => {

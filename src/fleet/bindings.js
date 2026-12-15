@@ -276,7 +276,7 @@ function bindingDraftToOperation(draft) {
   if (draft.worksFor === "staff") return { agentKey: draft.agentKey, worksFor: "staff", label };
   if (!draft.businessId) throw new Error("Choose a business.");
   if (draft.worksFor === "team") {
-    const tools = draft.allTools === false
+    const tools = draft.allTools !== true
       ? { all: false, allowed: [...new Set(draft.tools ?? [])] }
       : { all: true };
     return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label, tools };
@@ -306,9 +306,9 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   ];
   if (draft.worksFor === "team") {
     const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
-    const selected = draft.allTools === false ? [...new Set(draft.tools ?? [])].map((id) => toolNames[id] ?? id) : null;
+    const selected = draft.allTools !== true ? [...new Set(draft.tools ?? [])].map((id) => toolNames[id] ?? id) : null;
     const usesLine = selected === null
-      ? `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`
+      ? `${draft.label || "It"} joins the team at ${business} and can use all current and future connected tools.`
       : selected.length
         ? `${draft.label || "It"} joins the team at ${business} and uses ${selected.join(" and ")}.`
         : `${draft.label || "It"} joins the team at ${business} with no connected tools yet.`;

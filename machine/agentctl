@@ -2389,12 +2389,23 @@ def heartbeat_view(s, d=None):
 # start_next_standing_run` with `checkOnly: true` (zero LLM tokens) and launches
 # a one-shot ACP turn only when a job slot or actionable Review is actually due.
 
-SCHEDULE_EVERY = 60           # seconds between zero-token checks per agent
-SCHEDULE_LOG_CAP = 1 << 20    # schedule.log rolls at 1 MB
-SCHEDULE_TURN_TIMEOUT = 1800  # 30-minute default cap for one scheduled wake
-SCHEDULE_SPAWNED = {}         # pubkey -> last supervisor spawn timestamp
+SCHEDULE_EVERY = 60                # seconds between zero-token checks per agent
+SCHEDULE_LOG_CAP = 1 << 20         # schedule.log rolls at 1 MB
+SCHEDULE_TURN_TIMEOUT = 1800       # 30-minute default cap for one scheduled wake
+SCHEDULE_CLAIM_TTL = 600           # VM-level dedup window so two agents never double-wake a slot
+SCHEDULE_SAME_SIG_COOLDOWN = 300   # wait 5m before re-waking on the exact same due signature
+SCHEDULE_FAIL_BACKOFF_BASE = 120   # exponential backoff on failed wakes (2m..30m)
+SCHEDULE_FAIL_BACKOFF_MAX = 1800
+SCHEDULE_SPAWNED = {}              # pubkey -> last supervisor spawn timestamp
+HB_MIGRATE_TRIED = {}              # pubkey -> last heartbeat-mode migration attempt
 SCHEDULE_WAKE_MODES = ("auto", "on", "off")
 SCHEDULE_SCOPES = ("all", "private", "shared")
+
+STANDING_IDS_RE = re.compile(r'standingWorkIds["\']?\s*[:=]?\s*\[([^\]]+)\]', re.I)
+STANDING_ID_TOKEN_RE = re.compile(r'\bsw_[A-Za-z0-9_-]{4,}\b')
+LABEL_ID_RE = re.compile(r'labelId["\']?\s*[:=]?\s*["\'](jl_[A-Za-z0-9_-]{4,})["\']', re.I)
+ONLY_BIZ_RE = re.compile(r'onlyBusinessId["\']?\s*[:=]?\s*["\']([a-z0-9][a-z0-9_-]{2,})["\']', re.I)
+ALWAYS_RUN_PROMPT_RE = re.compile(r'\beven when no job is due\b', re.I)
 
 
 def schedule_wake_mode(s):
@@ -2409,12 +2420,83 @@ def checked_schedule_wake(value):
     return mode
 
 
+def parse_heartbeat_standing_spec(prompt):
+    """Inspect a custom heartbeatPrompt to see whether it is purely a Platform
+    Control standing-work / review-inbox runner whose filters (standingWorkIds,
+    labelId, onlyBusinessId) can be checked at zero token cost.
+    Returns:
+      None  - no custom prompt (standard default Platform Control runner)
+      False - non-standing-work prompt or one explicitly marked to run even when idle
+      dict  - parsed zero-token check spec ({passes, onlyBusinessId, checkReviews, specialist, useCustomPrompt})
+    """
+    custom = (prompt or "").strip()
+    if not custom: return None
+    if "start_next_standing_run" not in custom: return False
+    if ALWAYS_RUN_PROMPT_RE.search(custom): return False
+    sw_ids = []
+    for m in STANDING_IDS_RE.finditer(custom):
+        for sw in STANDING_ID_TOKEN_RE.findall(m.group(1)):
+            if sw not in sw_ids: sw_ids.append(sw)
+    label_ids = []
+    for m in LABEL_ID_RE.finditer(custom):
+        lbl = m.group(1)
+        if lbl not in label_ids: label_ids.append(lbl)
+    biz_match = ONLY_BIZ_RE.search(custom)
+    only_biz = biz_match.group(1) if biz_match else None
+    check_reviews = "review_inbox" in custom
+    passes = []
+    for lbl in label_ids:
+        passes.append({"labelId": lbl})
+    if sw_ids:
+        passes.append({"standingWorkIds": sw_ids})
+    if not passes:
+        passes.append({})
+    return {
+        "passes": passes,
+        "onlyBusinessId": only_biz,
+        "checkReviews": check_reviews,
+        "specialist": bool(sw_ids or label_ids),
+        "useCustomPrompt": True,
+    }
+
+
+def schedule_check_spec(s):
+    """Resolve the zero-token check spec for an agent from explicit scheduleFilters
+    or (when heartbeat > 0) its custom standing-work heartbeatPrompt."""
+    explicit = s.get("scheduleFilters")
+    if isinstance(explicit, dict):
+        sw_ids = [x for x in (explicit.get("standingWorkIds") or []) if isinstance(x, str) and x.strip()]
+        label_ids = [x for x in (explicit.get("labelIds") or ([explicit["labelId"]] if explicit.get("labelId") else [])) if isinstance(x, str) and x.strip()]
+        passes = [{"labelId": lbl} for lbl in label_ids] + ([{"standingWorkIds": sw_ids}] if sw_ids else [])
+        if not passes: passes = [{}]
+        return {
+            "passes": passes,
+            "onlyBusinessId": explicit.get("onlyBusinessId") if isinstance(explicit.get("onlyBusinessId"), str) else None,
+            "checkReviews": bool(explicit.get("checkReviews", True)),
+            "specialist": bool(sw_ids or label_ids),
+            "useCustomPrompt": bool((s.get("heartbeatPrompt") or "").strip()),
+        }
+    if heartbeat_minutes(s) > 0:
+        return parse_heartbeat_standing_spec(s.get("heartbeatPrompt"))
+    # Chat-only agents (heartbeat == 0) ignore stale custom prompts and watch
+    # their owner's private jobs cleanly in private scope.
+    return None
+
+
 def schedule_scope(s):
     explicit = (s.get("scheduleScope") or "").strip().lower() if isinstance(s.get("scheduleScope"), str) else ""
     if explicit in SCHEDULE_SCOPES: return explicit
     mode = respond_to(s)
-    if mode == "business": return "shared"
-    if mode == "owner-only" and customer_vm_runner(): return "private"
+    spec = schedule_check_spec(s)
+    if heartbeat_minutes(s) > 0 or schedule_wake_mode(s) == "on":
+        if isinstance(spec, dict) and spec.get("specialist"): return "all"
+        if mode == "business": return "shared"
+        if mode == "owner-only" and customer_vm_runner(): return "private"
+        return "all"
+    # Agents with heartbeat == 0 never stampede shared business jobs; they only
+    # wake for their own owner's private jobs (plus Platform Control's 3-min
+    # solo-owner fallback) and reviews addressed to them by name.
+    if customer_vm_runner() or mode in ("business", "owner-only"): return "private"
     return "all"
 
 
@@ -2431,15 +2513,18 @@ def schedule_wake_active(s):
     mode = schedule_wake_mode(s)
     if mode == "off": return False
     if mode == "on": return True
+    spec = schedule_check_spec(s)
+    if spec is False: return False
+    if heartbeat_minutes(s) > 0: return True
     if customer_vm_runner() or respond_to(s) == "business": return True
-    return heartbeat_minutes(s) > 0 and not (s.get("heartbeatPrompt") or "").strip()
+    return False
 
 
 def uses_legacy_heartbeat(s):
     """Whether buzz-acp's blind interval heartbeat stays on for this agent."""
     if heartbeat_minutes(s) <= 0: return False
     if not schedule_wake_active(s): return True
-    return bool((s.get("heartbeatPrompt") or "").strip())
+    return schedule_check_spec(s) is False
 
 
 def schedule_state(d):
@@ -2448,11 +2533,14 @@ def schedule_state(d):
 
 def schedule_view(d, s):
     state = schedule_state(d)
+    spec = schedule_check_spec(s)
     view = {"mode": schedule_wake_mode(s), "active": schedule_wake_active(s), "scope": schedule_scope(s)}
+    if isinstance(spec, dict) and spec.get("specialist"): view["filtered"] = True
     if state.get("checkedAt"): view["checkedAt"] = int(state["checkedAt"])
     if state.get("nextSlotAt"): view["nextSlotAt"] = state["nextSlotAt"]
     if state.get("lastWakeAt"): view["lastWakeAt"] = int(state["lastWakeAt"])
     if state.get("lastOutcome"): view["lastOutcome"] = state["lastOutcome"]
+    if state.get("backoffUntil") and state["backoffUntil"] > time.time(): view["backoffUntil"] = int(state["backoffUntil"])
     if state.get("error") and (state.get("tried") or 0) > (state.get("checkedAt") or 0): view["lastError"] = state["error"]
     return view
 
@@ -2461,8 +2549,75 @@ def schedule_due(d, s, now=None):
     if not schedule_wake_active(s): return False
     now = now or time.time()
     state = schedule_state(d)
+    if now < (state.get("backoffUntil") or 0): return False
     jitter = int(d.name[:4], 16) % 15 if len(d.name) >= 4 and HEX64.match(d.name) else 0
     return now - (state.get("tried") or 0) >= SCHEDULE_EVERY + jitter
+
+
+def schedule_claim_keys(d, s, due_jobs, actionable_reviews, review_businesses, scope, specialist):
+    """Local VM dedup keys for due items so multiple agents on one machine
+    never launch duplicate ACP turns for the same slot."""
+    keys = []
+    for j in due_jobs:
+        if not isinstance(j, dict) or not j.get("id"): continue
+        if j.get("competingRuns"): continue
+        keys.append(f"job:{j['id']}:{j.get('slotAt') or ''}")
+    if actionable_reviews > 0:
+        biz_key = ",".join(sorted(str(b) for b in review_businesses if b)) or "any"
+        if scope == "shared" and not specialist:
+            keys.append(f"review-shared:{biz_key}")
+        else:
+            keys.append(f"review-agent:{d.name}:{biz_key}")
+    return keys
+
+
+def claim_schedule_items(d, keys, now):
+    """Atomically claim unclaimed keys in RUN/schedule-claims.json.
+    Returns (claimed_keys, all_already_claimed_by_others)."""
+    if not keys: return [], False
+    private_dir(RUN)
+    lock = open(RUN / "schedule-claims.lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = RUN / "schedule-claims.json"
+        claims = read_json(path, {}) or {}
+        if not isinstance(claims, dict): claims = {}
+        claims = {k: v for k, v in claims.items() if isinstance(v, dict) and now - (v.get("at") or 0) < SCHEDULE_CLAIM_TTL}
+        unclaimed = [k for k in keys if k not in claims or claims[k].get("agent") == d.name]
+        if not unclaimed:
+            write_private(path, json.dumps(claims))
+            return [], True
+        for k in unclaimed:
+            claims[k] = {"agent": d.name, "at": now}
+        write_private(path, json.dumps(claims))
+        return unclaimed, False
+    finally:
+        lock.close()
+
+
+def release_schedule_claims(d, keys):
+    if not keys: return
+    private_dir(RUN)
+    lock = open(RUN / "schedule-claims.lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = RUN / "schedule-claims.json"
+        claims = read_json(path, {}) or {}
+        if not isinstance(claims, dict): return
+        changed = False
+        for k in keys:
+            if isinstance(claims.get(k), dict) and claims[k].get("agent") == d.name:
+                claims.pop(k, None)
+                changed = True
+        if changed: write_private(path, json.dumps(claims))
+    finally:
+        lock.close()
+
+
+def schedule_due_signature(due_jobs, actionable_reviews, review_businesses):
+    jobs_sig = sorted((str(j.get("id") or ""), str(j.get("slotAt") or "")) for j in due_jobs if isinstance(j, dict))
+    rev_sig = (int(actionable_reviews or 0), sorted(str(b) for b in review_businesses if b))
+    return json.dumps({"jobs": jobs_sig, "reviews": rev_sig}, sort_keys=True)
 
 
 def spawn_schedule(d):
@@ -2489,7 +2644,7 @@ def extract_mcp_data(result):
     return data if isinstance(data, dict) else None
 
 
-def build_schedule_wake_prompt(s, picked, check_data):
+def build_schedule_wake_prompt(s, picked, check_data, spec=None):
     """Focused one-shot prompt built from what Platform Control just reported as due."""
     name = (s.get("name") or "a Black 4 agent").replace('"', "'")
     model = exact_model(picked) or (s.get("model") or "").replace('"', "'")
@@ -2497,7 +2652,7 @@ def build_schedule_wake_prompt(s, picked, check_data):
     compact_at = s.get("compactAt") if isinstance(s.get("compactAt"), int) and not isinstance(s.get("compactAt"), bool) else None
     compact = f"compact at {compact_at:,} tokens" if compact_at else "compaction at your harness's default"
     scope = schedule_scope(s)
-    business_id = s.get("businessId") if respond_to(s) == "business" else None
+    business_id = (spec or {}).get("onlyBusinessId") or (s.get("businessId") if respond_to(s) == "business" else None)
     due_jobs = check_data.get("dueJobs") or []
     actionable_reviews = int(check_data.get("actionableReviews") or 0)
     review_businesses = check_data.get("reviewBusinessIds") or ([] if not business_id else [business_id])
@@ -2506,6 +2661,16 @@ def build_schedule_wake_prompt(s, picked, check_data):
     standing_instructions = (s.get("instructions") or "").strip()
     if standing_instructions:
         parts.append(f"Your standing agent instructions:\n{standing_instructions}")
+
+    if isinstance(spec, dict) and spec.get("useCustomPrompt") and (s.get("heartbeatPrompt") or "").strip():
+        summary_bits = []
+        if due_jobs:
+            summary_bits.append("due jobs: " + ", ".join(f'{j.get("name") or j.get("id")} ({j.get("id")})' for j in due_jobs[:5]))
+        if actionable_reviews > 0:
+            summary_bits.append(f"{actionable_reviews} open review decision(s)")
+        parts.append(f"Scheduled wake trigger (zero-token host check): {'; '.join(summary_bits) or 'work due now'}.")
+        parts.append(s["heartbeatPrompt"].strip())
+        return "\n\n---\n\n".join(parts) + "\n"
 
     lines = ["Black 4 scheduled wake: Platform Control reported due work for you right now."]
     if actionable_reviews > 0:
@@ -2593,6 +2758,7 @@ def build_harness_env(d, s, picked):
         "BUZZ_PRIVATE_KEY": (d / "key").read_text().strip(),
         "BUZZ_RELAY_URL": relay_url(d, s, "https"),
         "BUZZ_AUTH_TAG": json.dumps(s["auth"]),
+        "BUZZ_OUTPUT_FORMAT": "agent",
     })
     if (s.get("name") or "").strip(): env["BUZZ_ACP_DISPLAY_NAME"] = s["name"].strip()
     if access_of(s) == "platform":
@@ -2693,7 +2859,9 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
             except Exception: pass
         if model_env.get("BUZZ_ACP_MODEL"):
             try: rpc("session/set_model", {"sessionId": session_id, "modelId": model_env["BUZZ_ACP_MODEL"]})
-            except Exception: pass
+            except Exception:
+                try: rpc("session/set_config_option", {"sessionId": session_id, "configId": "model", "value": model_env["BUZZ_ACP_MODEL"]})
+                except Exception: pass
         prompt_res = rpc("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]})
         stop_reason = prompt_res.get("stopReason") if isinstance(prompt_res, dict) else None
         return {"ok": True, "stopReason": stop_reason or "end_turn", "durationSec": round(time.time() - started, 1)}
@@ -2740,34 +2908,106 @@ def run_schedule_pass(d, now=None):
         name = (s.get("name") or d.name[:8]).strip()
         model = exact_model(picked) or (s.get("model") or "").strip() or "host-check"
         scope = schedule_scope(s)
-        args = {"agent": name, "model": model, "harness": LABEL.get(harness, harness), "checkOnly": True, "scope": scope, "checkReviews": True}
-        if respond_to(s) == "business" and s.get("businessId"):
-            args["onlyBusinessId"] = s["businessId"]
+        spec = schedule_check_spec(s)
+        specialist = bool(isinstance(spec, dict) and spec.get("specialist"))
+        passes = spec["passes"] if isinstance(spec, dict) and spec.get("passes") else [{}]
+        check_reviews = spec["checkReviews"] if isinstance(spec, dict) else True
+        only_biz = ((spec.get("onlyBusinessId") if isinstance(spec, dict) else None)
+                    or (s.get("businessId") if respond_to(s) == "business" else None)
+                    or (runner().get("businessId") if customer_vm_runner() else None))
         state = schedule_state(d)
-        status, value = ask_black4(d, s, "start_next_standing_run", args)
-        if status != "ok":
-            next_state = {**state, "tried": now, "error": str(value)[:200]}
-            write_private(d / "schedule.json", json.dumps(next_state))
-            return next_state
-        data = extract_mcp_data(value) or {}
-        due = bool(data.get("due"))
-        due_jobs = data.get("dueJobs") if isinstance(data.get("dueJobs"), list) else []
-        actionable_reviews = int(data.get("actionableReviews") or 0)
-        next_slot = data.get("nextSlotAt")
+
+        due_jobs = []
+        seen_jobs = set()
+        actionable_reviews = 0
+        review_businesses = []
+        next_slots = []
+        for idx, extra_filter in enumerate(passes):
+            args = {
+                "agent": name,
+                "model": model,
+                "harness": LABEL.get(harness, harness),
+                "checkOnly": True,
+                "scope": scope,
+                "checkReviews": check_reviews if idx == 0 else False,
+                **extra_filter,
+            }
+            if only_biz: args["onlyBusinessId"] = only_biz
+            status, value = ask_black4(d, s, "start_next_standing_run", args)
+            if status != "ok":
+                next_state = {**state, "tried": now, "error": str(value)[:200]}
+                write_private(d / "schedule.json", json.dumps(next_state))
+                return next_state
+            part = extract_mcp_data(value) or {}
+            for j in (part.get("dueJobs") if isinstance(part.get("dueJobs"), list) else []):
+                if not isinstance(j, dict): continue
+                jid = (j.get("id"), j.get("slotAt"))
+                if jid not in seen_jobs:
+                    seen_jobs.add(jid)
+                    due_jobs.append(j)
+            if idx == 0:
+                actionable_reviews = int(part.get("actionableReviews") or 0)
+                if isinstance(part.get("reviewBusinessIds"), list):
+                    review_businesses = [str(b) for b in part["reviewBusinessIds"] if b]
+            if part.get("nextSlotAt"): next_slots.append(str(part["nextSlotAt"]))
+
+        next_slot = min(next_slots) if next_slots else None
+        due = bool(due_jobs) or actionable_reviews > 0
         if not due:
-            next_state = {**state, "tried": now, "checkedAt": now, "due": False, "nextSlotAt": next_slot, "error": None}
+            next_state = {
+                **state,
+                "tried": now,
+                "checkedAt": now,
+                "due": False,
+                "nextSlotAt": next_slot,
+                "consecutiveFailures": 0,
+                "backoffUntil": 0,
+                "lastWakeSig": None,
+                "sameSigWakes": 0,
+                "sameSigCooldownUntil": 0,
+                "error": None,
+            }
             write_private(d / "schedule.json", json.dumps(next_state))
             return next_state
+
+        due_sig = schedule_due_signature(due_jobs, actionable_reviews, review_businesses)
+        if state.get("lastWakeSig") == due_sig and now < (state.get("sameSigCooldownUntil") or 0):
+            next_state = {**state, "tried": now, "checkedAt": now, "due": True, "nextSlotAt": next_slot, "cooldown": True}
+            write_private(d / "schedule.json", json.dumps(next_state))
+            return next_state
+
+        claim_keys = schedule_claim_keys(d, s, due_jobs, actionable_reviews, review_businesses, scope, specialist)
+        claimed, already_claimed = claim_schedule_items(d, claim_keys, now)
+        if already_claimed:
+            schedule_log(d, f"skipped wake: due item(s) already claimed on this VM (scope={scope})")
+            next_state = {**state, "tried": now, "checkedAt": now, "due": False, "nextSlotAt": next_slot, "skippedClaimed": True, "error": None}
+            write_private(d / "schedule.json", json.dumps(next_state))
+            return next_state
+
+        merged_data = {"due": True, "dueJobs": due_jobs, "actionableReviews": actionable_reviews, "reviewBusinessIds": review_businesses, "nextSlotAt": next_slot}
         schedule_log(d, f"wake due: {len(due_jobs)} job(s), {actionable_reviews} review(s), scope={scope}")
         log_line("supervisor", f"schedule wake for {d.name[:8]} ({name}): {len(due_jobs)} due job(s), {actionable_reviews} review(s)")
-        prompt_text = build_schedule_wake_prompt(s, picked, data)
+        prompt_text = build_schedule_wake_prompt(s, picked, merged_data, spec=spec)
         outcome = run_acp_oneshot(d, s, picked, prompt_text)
         schedule_log(d, f"wake finished: ok={outcome.get('ok')} stop={outcome.get('stopReason')} dur={outcome.get('durationSec')}s err={outcome.get('error')}")
-        if not outcome.get("ok"):
-            log_line("supervisor", f"schedule wake for {d.name[:8]} failed: {str(outcome.get('error'))[:200]}")
+        finished_at = time.time()
+        if outcome.get("ok"):
+            failures = 0
+            backoff_until = 0
+            same_sig_wakes = (int(state.get("sameSigWakes") or 0) + 1) if state.get("lastWakeSig") == due_sig else 1
+            cooldown_sec = min(SCHEDULE_FAIL_BACKOFF_MAX, SCHEDULE_SAME_SIG_COOLDOWN * (2 ** min(same_sig_wakes - 1, 3)))
+            cooldown_until = finished_at + cooldown_sec
+        else:
+            release_schedule_claims(d, claimed)
+            failures = int(state.get("consecutiveFailures") or 0) + 1
+            backoff = min(SCHEDULE_FAIL_BACKOFF_MAX, SCHEDULE_FAIL_BACKOFF_BASE * (2 ** (failures - 1)))
+            backoff_until = finished_at + backoff
+            same_sig_wakes = 0
+            cooldown_until = 0
+            log_line("supervisor", f"schedule wake for {d.name[:8]} failed (backoff {backoff}s): {str(outcome.get('error'))[:200]}")
         next_state = {
             **state,
-            "tried": time.time(),
+            "tried": finished_at,
             "checkedAt": now,
             "due": True,
             "nextSlotAt": next_slot,
@@ -2776,6 +3016,12 @@ def run_schedule_pass(d, now=None):
             "lastDurationSec": outcome.get("durationSec"),
             "lastDueJobs": [j.get("id") for j in due_jobs if isinstance(j, dict) and j.get("id")],
             "lastActionableReviews": actionable_reviews,
+            "consecutiveFailures": failures,
+            "backoffUntil": backoff_until,
+            "lastWakeSig": due_sig if outcome.get("ok") else None,
+            "sameSigWakes": same_sig_wakes,
+            "sameSigCooldownUntil": cooldown_until,
+            "skippedClaimed": False,
             "error": None if outcome.get("ok") else outcome.get("error"),
         }
         write_private(d / "schedule.json", json.dumps(next_state))
@@ -4437,6 +4683,7 @@ def _start(d):
     # BUZZ_ACP_MODEL only for Antigravity: see "model and effort" above.
     env.update(model_env)
     write_private(d / "launch.json", json.dumps({**{k: picked.get(k) for k in ("model", "effort", "note", "checked")}, "compactAt": compact_at,
+                                                 "legacyHeartbeat": uses_legacy_heartbeat(s),
                                                  "audience": gate["fingerprint"], "gate": {"respondTo": gate["respondTo"], "dmRespondTo": dm_mode, "keys": len(gate["keys"])},
                                                  **({"definition": s["definition"]} if s.get("definition") else {})}))
     cap_log(d / "agent.log", AGENT_LOG_CAP)
@@ -5272,9 +5519,27 @@ def recheck_launch(d, s):
     should now is marked checked; one that should run another model or effort
     is restarted on it; one whose own choice is not offered is stopped, so it
     does not fail every turn unseen (status says why, and start refuses it
-    until the choice is changed)."""
+    until the choice is changed). Also migrates already-running agents cleanly
+    off legacy interval heartbeats once zero-token schedule wake is active."""
     launched = read_json(d / "launch.json")
-    if not isinstance(launched, dict) or launched.get("checked", True): return
+    if not isinstance(launched, dict): return
+    want_legacy = uses_legacy_heartbeat(s)
+    have_legacy = launched.get("legacyHeartbeat")
+    needs_hb_migration = (
+        (have_legacy is None and heartbeat_minutes(s) > 0 and not want_legacy)
+        or (have_legacy is not None and bool(have_legacy) != want_legacy)
+    )
+    if needs_hb_migration:
+        now = time.time()
+        if now - HB_MIGRATE_TRIED.get(d.name, 0) >= 60:
+            HB_MIGRATE_TRIED[d.name] = now
+            try:
+                applied = apply_change(d, None)
+                log_line("supervisor", f"migrated {d.name[:8]} heartbeat mode (legacy={want_legacy}){' (deferred)' if applied else ''}")
+            except Exception as e:
+                log_line("supervisor", f"heartbeat migration for {d.name[:8]} failed: {str(e)[:200]}")
+        return
+    if launched.get("checked", True): return
     harness = s.get("harness") or "claude"
     models = offered(slot_of(harness, pays_of(s)))
     if models is None: return

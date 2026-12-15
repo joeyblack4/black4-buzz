@@ -5925,10 +5925,12 @@ print(json.dumps({response_payload!r}))
             "result": {"structuredContent": {"data": {"due": False, "dueJobs": [], "actionableReviews": 0}}},
         })
         d_personal = self.make_agent()
+        d_chat_biz = self.make_agent()
         d_shared = self.make_agent()
         self.a.RUNNER_FILE.parent.mkdir(parents=True, exist_ok=True)
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-meadowlark"}))
         self.a.customer_vm_principal_problem = lambda d, s: None
+
         s_personal = self.a.read_settings(d_personal)
         s_personal["respondTo"] = "owner-only"
         self.a.write_settings(d_personal, s_personal)
@@ -5936,9 +5938,22 @@ print(json.dumps({response_payload!r}))
         self.assertEqual(self.a.schedule_scope(s_personal), "private")
         self.a.run_schedule_pass(d_personal)
 
+        # Chat-only business agent (heartbeat=0) watches private scope only so
+        # customer VMs with many agents never stampede shared business jobs.
+        s_chat_biz = self.a.read_settings(d_chat_biz)
+        s_chat_biz["respondTo"] = "business"
+        s_chat_biz["businessId"] = "biz-meadowlark"
+        s_chat_biz["heartbeat"] = 0
+        self.a.write_settings(d_chat_biz, s_chat_biz)
+        self.assertTrue(self.a.schedule_wake_active(s_chat_biz))
+        self.assertEqual(self.a.schedule_scope(s_chat_biz), "private")
+        self.a.run_schedule_pass(d_chat_biz)
+
+        # General shared worker (heartbeat > 0) polls shared scope.
         s_shared = self.a.read_settings(d_shared)
         s_shared["respondTo"] = "business"
         s_shared["businessId"] = "biz-meadowlark"
+        s_shared["heartbeat"] = 30
         self.a.write_settings(d_shared, s_shared)
         self.assertTrue(self.a.schedule_wake_active(s_shared))
         self.assertEqual(self.a.schedule_scope(s_shared), "shared")
@@ -5946,9 +5961,133 @@ print(json.dumps({response_payload!r}))
 
         calls = [json.loads(line)["body"] for line in calls_file.read_text().splitlines()]
         self.assertEqual(calls[0]["scope"], "private")
-        self.assertNotIn("onlyBusinessId", calls[0])
-        self.assertEqual(calls[1]["scope"], "shared")
+        self.assertEqual(calls[0]["onlyBusinessId"], "biz-meadowlark")
+        self.assertEqual(calls[1]["scope"], "private")
         self.assertEqual(calls[1]["onlyBusinessId"], "biz-meadowlark")
+        self.assertEqual(calls[2]["scope"], "shared")
+        self.assertEqual(calls[2]["onlyBusinessId"], "biz-meadowlark")
+
+    def test_specialist_standing_work_prompt_converts_to_zero_token_and_respects_always_run(self):
+        self.sign_in()
+        calls_file = self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {
+                "due": True,
+                "dueJobs": [{"id": "sw_ads1234", "name": "Ads check", "slotAt": "2026-12-16T14:00:00Z", "businessIds": ["business-meadowlark"]}],
+                "actionableReviews": 0,
+                "reviewBusinessIds": [],
+            }}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d = self.make_agent()
+        specialist_prompt = (
+            'Black 4 heartbeat for Specialist.\n'
+            '1. Call review_inbox for businessId "business-meadowlark".\n'
+            '2. Call start_next_standing_run with onlyBusinessId "business-meadowlark", labelId: "jl_adsLabel1", '
+            'and standingWorkIds ["sw_ads1234", "sw_ads5678"].\n'
+            '3. Keep custom reporting rules intact.'
+        )
+        r = self.req(op="heartbeat.set", pubkey=d.name, minutes=15, prompt=specialist_prompt)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["scheduleWake"]["active"])
+        self.assertTrue(r["scheduleWake"].get("filtered"))
+        env = self.wait_env(d)
+        self.assertEqual(env["BUZZ_ACP_LAZY_POOL"], "true")
+        self.assertNotIn("BUZZ_ACP_HEARTBEAT_INTERVAL", env)
+
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["lastOutcome"], "ok")
+        calls = [c["body"] for c in (json.loads(line) for line in calls_file.read_text().splitlines()) if c["args"] == ["--call", "start_next_standing_run"]]
+        self.assertEqual(len(calls), 2, "two-pass zero-token check for labelId + standingWorkIds")
+        self.assertEqual(calls[0]["labelId"], "jl_adsLabel1")
+        self.assertTrue(calls[0]["checkReviews"])
+        self.assertEqual(calls[1]["standingWorkIds"], ["sw_ads1234", "sw_ads5678"])
+        self.assertFalse(calls[1]["checkReviews"])
+        trace = json.loads((self.home / "acp-trace.json").read_text())
+        prompt_text = trace["calls"][3]["params"]["prompt"][0]["text"]
+        self.assertIn("Keep custom reporting rules intact.", prompt_text)
+
+        # Prompts explicitly marked "even when no job is due" stay on legacy heartbeat.
+        always_prompt = '0. Post daily date header. Do this step even when no job is due.\n1. Call start_next_standing_run with standingWorkIds ["sw_ads1234"].'
+        (d / "work" / "env.json").unlink()
+        r2 = self.req(op="heartbeat.set", pubkey=d.name, minutes=30, prompt=always_prompt)
+        self.assertTrue(r2["ok"])
+        self.assertFalse(r2["scheduleWake"]["active"])
+        env2 = self.wait_env(d)
+        self.assertEqual(env2["BUZZ_ACP_HEARTBEAT_INTERVAL"], "1800")
+
+    def test_vm_claim_dedup_and_same_signature_cooldown_prevent_duplicate_wakes(self):
+        self.sign_in()
+        self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {
+                "due": True,
+                "dueJobs": [{"id": "sw_shared1", "name": "Shared job", "slotAt": "2026-12-16T14:40:00Z", "businessIds": ["business-meadowlark"]}],
+                "actionableReviews": 0,
+                "reviewBusinessIds": [],
+            }}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d1 = self.make_agent()
+        d2 = self.make_agent()
+        for d in (d1, d2):
+            self.assertTrue(self.req(op="heartbeat.set", pubkey=d.name, minutes=15)["ok"])
+        t0 = time.time()
+        st1 = self.a.run_schedule_pass(d1, now=t0)
+        self.assertEqual(st1["lastOutcome"], "ok")
+        self.assertTrue((self.home / "acp-trace.json").exists())
+
+        # Second agent on the same VM skips the already-claimed slot at $0 tokens.
+        (self.home / "acp-trace.json").unlink()
+        st2 = self.a.run_schedule_pass(d2, now=t0 + 5)
+        self.assertTrue(st2.get("skippedClaimed"))
+        self.assertFalse((self.home / "acp-trace.json").exists(), "second agent must not spawn ACP for claimed slot")
+
+        # First agent also stays in cooldown if the exact same signature is still due 65s later.
+        st1_again = self.a.run_schedule_pass(d1, now=t0 + 65)
+        self.assertTrue(st1_again.get("cooldown"))
+        self.assertFalse((self.home / "acp-trace.json").exists(), "same-signature cooldown must not spin every 60s")
+
+    def test_failed_wake_releases_claim_and_backs_off(self):
+        self.sign_in()
+        self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {
+                "due": True,
+                "dueJobs": [{"id": "sw_retry1", "name": "Retry job", "slotAt": "2026-12-16T15:00:00Z", "businessIds": ["business-meadowlark"]}],
+                "actionableReviews": 0,
+                "reviewBusinessIds": [],
+            }}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", f"#!{PY}\nimport sys\nsys.exit(1)\n")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="heartbeat.set", pubkey=d.name, minutes=15)["ok"])
+        t0 = time.time()
+        st = self.a.run_schedule_pass(d, now=t0)
+        self.assertTrue(st["lastOutcome"].startswith("failed:"))
+        self.assertEqual(st["consecutiveFailures"], 1)
+        self.assertGreater(st["backoffUntil"], t0 + 100)
+        self.assertFalse(self.a.schedule_due(d, self.a.read_settings(d), now=t0 + 70), "must respect failure backoff")
+        claims = json.loads((self.a.RUN / "schedule-claims.json").read_text())
+        self.assertEqual(claims, {}, "failed wake must release VM claim")
+
+    def test_recheck_launch_migrates_legacy_heartbeat_process(self):
+        self.sign_in()
+        self.install_fake_mcp({"ok": True, "result": {"structuredContent": {"data": {"due": False}}}})
+        d = self.make_agent()
+        self.assertTrue(self.req(op="heartbeat.set", pubkey=d.name, minutes=30)["ok"])
+        # Simulate an older pre-migration launch.json (missing legacyHeartbeat).
+        launched = json.loads((d / "launch.json").read_text())
+        launched.pop("legacyHeartbeat", None)
+        (d / "launch.json").write_text(json.dumps(launched))
+        (d / "work" / "env.json").unlink()
+        self.a.HB_MIGRATE_TRIED.clear()
+        self.a.recheck_launch(d, self.a.read_settings(d))
+        env = self.wait_env(d)
+        self.assertEqual(env["BUZZ_ACP_LAZY_POOL"], "true")
+        self.assertNotIn("BUZZ_ACP_HEARTBEAT_INTERVAL", env)
+        migrated = json.loads((d / "launch.json").read_text())
+        self.assertIs(migrated.get("legacyHeartbeat"), False)
 
     def test_schedule_lock_prevents_overlapping_wakes(self):
         import fcntl

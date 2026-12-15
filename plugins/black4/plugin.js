@@ -2400,6 +2400,7 @@ export function apply(ctx) {
 
   reviews = reviewsSlot(ctx, {
     workspace: !!businessWorkspace,
+    openJob: (businessId, jobId) => businessWorkspace?.jobOpener?.(businessId, jobId) ?? null,
     use: () => { const current = useBridgeState(); return { status: current.status, detail: current.detail, waiting: current.waiting, connect: reconnect,
       account: current.account?.email ? { email: String(current.account.email) } : null }; },
     // The person's own Sign out, the same one Settings → Black 4 runs: on every Reviews surface, not only there.
@@ -7894,6 +7895,46 @@ function reviewOrigin(review, item) {
   return Object.fromEntries(Object.entries(out).filter(([, value]) => value));
 }
 
+/** The job behind a review, `{ id, name }`, when the answer names it. Black 4 staff get it on every
+ * review; a customer's answer leaves it out, and reviewJobs finds it. */
+function reviewJobOf(review, item) {
+  const job = item?.job ?? review?.job ?? item?.origin?.job ?? review?.origin?.job;
+  const id = job?.jobId ?? job?.id;
+  if (typeof id !== "string" || !id.trim()) return null;
+  return { id: id.trim(), name: plain(job.jobName ?? job.name ?? "", 200) || "Job" };
+}
+
+/** Finds the job behind a review from the business's own list (list_reviews names it for everyone who
+ * may see the review). One read per business, again after a minute only for a review it doesn't hold. */
+function reviewJobs(call, { now = () => Date.now(), keepMs = 60_000 } = {}) {
+  let held = new Map(); // businessId -> { at, jobs, reading }
+  const of = (businessId) => { if (!held.has(businessId)) held.set(businessId, { at: 0, jobs: new Map(), reading: null }); return held.get(businessId); };
+  return {
+    note(businessId, assetId, job) { if (businessId && assetId && job?.id) of(businessId).jobs.set(assetId, { id: job.id, name: job.name || "Job" }); },
+    peek: (businessId, assetId) => held.get(businessId)?.jobs.get(assetId) ?? null,
+    async find(businessId, assetId) {
+      const known = held, entry = of(businessId);
+      if (entry.jobs.has(assetId)) return entry.jobs.get(assetId);
+      if (entry.reading || now() - entry.at >= keepMs) {
+        entry.reading ??= (async () => {
+          try {
+            const answer = await call("list_reviews", { businessId, limit: 100 });
+            const value = answer?.isError ? null : readAnswer(answer);
+            for (const row of (value?.data ?? value)?.reviews ?? []) {
+              if (typeof row?.id !== "string" || entry.jobs.has(row.id)) continue;
+              entry.jobs.set(row.id, reviewJobOf({ job: row.job ?? row.producer?.job }));
+            }
+          } catch { /* the review reads fine without it */ } finally { entry.at = now(); entry.reading = null; }
+        })();
+        await entry.reading;
+      }
+      // Signed out meanwhile: nothing of the last account comes back.
+      return known === held ? entry.jobs.get(assetId) ?? null : null;
+    },
+    reset() { held = new Map(); },
+  };
+}
+
 /** `madeBy` as words: the agent key Platform Control appends
  * (" [nostr:<hex>]") is left out; the key is shown as the agent's profile. */
 function reviewMadeBy(value) {
@@ -8812,19 +8853,33 @@ function reviewScreens(React, store, bridge) {
 
   // ---- who made it -----------------------------------------------------------------
   const ORIGIN_GLYPH = { job: "clock", request: "message", unknown: null };
+  /** The job behind a review and what opens it: `{ id, name, open }`, or null. */
+  function useJob(review, item) {
+    const told = reviewJobOf(review, item);
+    const { businessId, assetId } = review;
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => {
+      let live = true;
+      if (!told && bridge.jobs) void bridge.jobs.find(businessId, assetId).then((found) => { if (live && found) setTick((n) => n + 1); });
+      return () => { live = false; };
+    }, [businessId, assetId, !!told]);
+    const job = told ?? bridge.jobs?.peek(businessId, assetId) ?? null;
+    return job ? { ...job, open: bridge.openJob?.(businessId, job.id) ?? null } : null;
+  }
   /** The maker (a Buzz identity when the review names an agent key) and what
    * set it off. `size`: the avatar's. */
   function Byline({ review, item, size = "small" }) {
     const { maker, origin } = reviewByline(review, item);
     const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
     const name = profile?.name || maker.name;
+    const job = useJob(review, item);
     const canOpen = origin.threadId && bridge.openThread;
     return h(BylineLine, {
       avatar: h(Avatar, { name, picture: profile?.picture, size, shape: maker.agent ? "squircle" : "circle" }),
       name, badge: maker.signed ? "Signed" : undefined,
       detail: [maker.app, maker.person ? `for ${maker.person}` : null].filter(Boolean).join(" · ") || undefined,
-      origin: origin.text, originGlyph: ORIGIN_GLYPH[origin.kind],
-      onOrigin: canOpen ? () => bridge.openThread(origin) : undefined,
+      origin: job ? `From the job: ${job.name}` : origin.text, originGlyph: ORIGIN_GLYPH[job ? "job" : origin.kind],
+      onOrigin: job ? (job.open ?? undefined) : canOpen ? () => bridge.openThread(origin) : undefined,
     });
   }
 
@@ -10415,7 +10470,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   const pageTarget = (params) => ({ version: 1, kind: "page", pluginId, pageId: REVIEWS_PAGE, ...(params && Object.keys(params).length ? { route: { version: 1, params } } : {}) });
   // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
   const businessNames = new Map();
-  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const jobs = reviewJobs(bridge.call);
+  const screens = reviewScreens(React, store, { jobs, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   const disposers = [];
@@ -10964,6 +11020,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   own(bridge.status?.subscribe?.((status) => {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
+      jobs.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
       placed = { host: null, filter: null };
@@ -10980,6 +11037,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     ReviewsPage,
     ReviewPanel,
     waker,
+    noteJob: jobs.note,
     dispose() {
       for (const dispose of disposers.splice(0)) { try { dispose(); } catch {} }
       offDecided();
@@ -11031,7 +11089,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { pageView, reviewScreens, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
+export { pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Black 4 Works: bundled system explainer guide & setup summary -------
@@ -21332,6 +21390,7 @@ function jobsScreens(React, store, helpers = {}) {
     const [expandedRun, setExpandedRun] = React.useState(null);
     const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
     const [allReviews, setAllReviews] = React.useState(false);
+    const [reviewLane, setReviewLane] = React.useState(null); // null: the first list with anything in it
     const [showBrief, setShowBrief] = React.useState(false);
     const [allThreads, setAllThreads] = React.useState(false);
     // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
@@ -21367,6 +21426,7 @@ function jobsScreens(React, store, helpers = {}) {
       setExpandedRun(null);
       setOpenNote(null);
       setAllReviews(false);
+      setReviewLane(null);
       const pane = compact ? null : jobsReadRemembered(businessId)?.pane;
       setActivePane(pane?.jobId === jobId ? { kind: "thread", key: pane.key } : null);
       setNavFailure(null);
@@ -21835,11 +21895,10 @@ function jobsScreens(React, store, helpers = {}) {
     const openReview = (rev) => {
       if (!rev?.id) return;
       const url = rev.reviewUrl || `${WORK_ORIGIN}/r/${encodeURIComponent(rev.id)}`;
-      if (helpers.openCoreReview) void helpers.openCoreReview(url, rev.id, businessId);
+      if (helpers.openCoreReview) void helpers.openCoreReview(url, rev.id, businessId, { id: job.id, name: job.name });
       else openTab?.("reviews", { businessId, params: { asset: rev.id, job: job.id } });
     };
     const reviewGroup = (label, reviews, { count = reviews.length, tone, chips } = {}) => {
-      if (!reviews.length) return null;
       const shown = allReviews ? reviews : reviews.slice(0, compact ? 5 : 10);
       return h(ui.Stack, { gap: 2 },
         h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => h(ui.SelectRow, {
@@ -21853,6 +21912,23 @@ function jobsScreens(React, store, helpers = {}) {
         shown.length < reviews.length
           ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllReviews(true) }, `Show all ${reviews.length}`)) : null);
     };
+    // The job's reviews, split as the Reviews page splits them (Rocha, 2026-12-15): what's yours to
+    // decide, what was approved and isn't finished, and what's over. A list with nothing in it has no tab.
+    const reviewLanes = [
+      { value: "decide", label: "To decide", reviews: waiting, count: jobRev.waiting || waiting.length, tone: "attention",
+        chips: (rev) => Number(rev.pendingDecisions) > 1 ? [{ label: `${rev.pendingDecisions} to decide`, tone: "amber" }] : undefined },
+      { value: "follow", label: "Not finished", reviews: inMotionReviews, count: inMotionReviews.length },
+      { value: "decided", label: "Decided", reviews: decidedReviews, count: decidedReviews.length },
+    ].filter((entry) => entry.reviews.length);
+    const shownLane = reviewLanes.find((entry) => entry.value === reviewLane) ?? reviewLanes[0];
+    const reviewsSection = shownLane ? h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Reviews" }),
+      reviewLanes.length > 1 ? h(ui.Tabs, { variant: "segmented", label: "Show reviews", value: shownLane.value, onChange: (value) => { setReviewLane(value); setAllReviews(false); },
+        items: reviewLanes.map((entry) => ({ value: entry.value, label: `${entry.label} · ${entry.count}` })) }) : null,
+      reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane),
+      openTab ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost",
+        onClick: () => openTab("reviews", { businessId, params: shownLane.value === "follow" ? { lane: "follow" } : {} }) }, "Open all Reviews")) : null) : null;
+    const reviewsNeedYou = waiting.length > 0 || inMotionReviews.length > 0;
     const openReportItem = (rep) => {
       if (!rep?.id) return;
       openTab?.("reports", { businessId, params: { job: job.id, reportId: rep.id } });
@@ -21882,7 +21958,7 @@ function jobsScreens(React, store, helpers = {}) {
     const newestRun = runs[0] ?? null;
     const shownRun = newestRun && !(latest && newestRun.reviewIds?.includes(latest.id)) ? newestRun : null;
     const olderRuns = runs.slice(1);
-    const historyCount = timeline.length + olderRuns.length + decidedReviews.length + resolvedQuestions.length;
+    const historyCount = timeline.length + olderRuns.length + resolvedQuestions.length;
     const nothingYet = Boolean(isProject && full && !done && !fullState.loading && !fullState.error && !logging
       && !updates.length && !resolvedThreads.length && !links.length && !jobRev.items.length && !reports.count && !runs.length);
     const linkButton = quickLink && quickLink !== pendingThread && !nothingYet
@@ -21986,13 +22062,8 @@ function jobsScreens(React, store, helpers = {}) {
             ui.Line(`It won't run until ${missing.map((skill) => skill.name).join(", ")} ${missing.length === 1 ? "is" : "are"} on${missing.some((skill) => skill.missing?.length) ? ` (waiting on ${[...new Set(missing.flatMap((skill) => skill.missing ?? []))].join(", ")})` : ""}.`),
             h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills")))
         : null,
-      // What needs a decision, then what was approved but isn't finished. Decided ones fold with the history below.
-      waiting.length || inMotionReviews.length
-        ? h(ui.Stack, { gap: 2 },
-            reviewGroup("Waiting for your OK", waiting, { count: jobRev.waiting || waiting.length, tone: "attention",
-              chips: (rev) => Number(rev.pendingDecisions) > 1 ? [{ label: `${rev.pendingDecisions} to decide`, tone: "amber" }] : undefined }),
-            reviewGroup("Approved, not finished yet", inMotionReviews))
-        : null,
+      // Reviews lead while one needs a decision or a finish; once all are decided they sit below the latest news.
+      reviewsNeedYou ? reviewsSection : null,
       // Open questions & blockers: full-width cards with actions cleanly below the text,
       // resolved ones fold with the history below.
       (openQuestions.length > 0 || resolving || recentResolved)
@@ -22094,6 +22165,7 @@ function jobsScreens(React, store, helpers = {}) {
       // A run that published the report above would only say it again.
       shownRun ? h(ui.ListGroup, { label: "Latest result" }, runRow(shownRun))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
+      reviewsNeedYou ? null : reviewsSection,
       // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
       resolvedThreads.length > 0
         ? h(ui.Stack, { gap: 2 },
@@ -22183,7 +22255,6 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.Stack, { gap: 4 },
               timeline.length ? h(ui.ListGroup, { label: "Earlier updates" }, ...timeline.map(activityRow)) : null,
               olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null,
-              reviewGroup("Reviews you decided", decidedReviews),
               resolvedQuestions.length ? h(ui.ListGroup, { label: "Answered questions" },
                 ...resolvedQuestions.slice(0, 10).map((u) => h(ui.ItemCard, {
                   key: u.id,
@@ -27556,9 +27627,11 @@ export function installWorkspace(ctx, options) {
         return threads.openChannelBesidePanel({ channelId, messageId,
           panelUrl: panelUrlFor({ tab: "reports", businessId, params: request.params }) });
       };
-      const openCoreReview = (url, asset, id) => {
+      const openCoreReview = (url, asset, id, job) => {
         if (id && id !== businessId) return;
         const locator = reviewLocator(url);
+        // The review names its job at once, and links back to it, however old it is.
+        if (job) options.getReviews?.()?.noteJob?.(businessId, asset || locator?.assetId, job);
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
@@ -27849,6 +27922,18 @@ Start each job update, run summary, review title and report takeaway with one pl
   const dispose = () => { off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
   try { syncCard(); } catch (error) { dispose(); throw error; }
   ctx.effect(() => dispose);
-  return { ...scope, dispose, syncCard, Launcher };
+  /** What opens a job of this business, or null where this person has no Jobs to open here. Beside the
+   * conversation on screen when there is one, so a reader never loses the chat; otherwise its page. */
+  function jobOpener(businessId, jobId) {
+    const s = scope.snapshot();
+    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId, "jobs")) return null;
+    return async () => {
+      if (!scope.valid(s) || editing(s)) return;
+      const dest = target("jobs", { job: jobId, business: businessId });
+      const screen = nav.snapshot?.()?.entry?.target;
+      if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
+    };
+  }
+  return { ...scope, dispose, syncCard, jobOpener, Launcher };
 }
 // ---- end workspace ----

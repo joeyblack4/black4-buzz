@@ -464,6 +464,33 @@ test("Core opens beside the last scoped chat from a feature page and forgets it 
   assert.equal(change, null);
 });
 
+test("a review's job opens beside the chat on screen, else on its page, and only in its own business", async () => {
+  const sim = harness();
+  let target = null, panel;
+  const seen = [], viewer = "a".repeat(64), origin = a.buzzCommunity.communityId;
+  const navigation = { snapshot: () => ({ entry: { target } }), subscribe: () => () => {}, async open(t) { seen.push(t); return { status: "opened" }; } };
+  const ctx = { ...sim.ctx, effect() {}, relay: { snapshot: () => ({ viewer, origin }) },
+    react: { createElement: (type, props) => ({ type, props }), useSyncExternalStore: (_, read) => read() },
+    pages: { register() {} }, panels: { register(p) { panel = p; } } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: k => k === "navigation" ? navigation : undefined,
+    call: async () => ({ businesses: [a, b] }), sections: { registerCard() {} } });
+  await tick();
+  assert.equal(scope.jobOpener(b.businessId, "sw_1"), null, "another business's job is not opened here");
+  assert.equal(scope.jobOpener(a.businessId, ""), null);
+  target = { kind: "conversation", channelId: "one", scope: { viewer, communityOrigin: origin } };
+  await scope.jobOpener(a.businessId, "sw_1")();
+  const chat = seen.pop();
+  assert.equal(chat.channelId, "one", "the reader keeps the chat");
+  assert.equal(panel.matches(chat.detail.target), true);
+  assert.equal(new URL(chat.detail.target).searchParams.get("job"), "sw_1");
+  target = { kind: "page", pluginId: "ai.black4", pageId: "workspace" };
+  await scope.jobOpener(a.businessId, "sw_1")();
+  const page = seen.pop();
+  assert.equal(page.pageId, "workspace");
+  assert.deepEqual(page.route.params, { job: "sw_1", business: a.businessId, tab: "jobs" });
+  scope.dispose();
+});
+
 test("unmapped customer members choose explicitly, never over a conflicting, retired or forbidden mapping", async () => {
   const origin = a.buzzCommunity.communityId;
   const unbound = { businessId: "own", name: "Orchard", status: "active" };

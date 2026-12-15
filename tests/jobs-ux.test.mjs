@@ -107,12 +107,17 @@ test("a job's long notes are one line each until opened, and its reviews are nam
       runs: [1, 2, 3, 4, 5].map((n) => ({ id: `run${n}`, state: "succeeded", summary: NOTE, finishedAt: "2026-12-13T00:00:00Z" })) } } });
   let now = words(view.draw());
   assert.doesNotMatch(now, /run_id|##|\*\*/, "no raw note on the page");
-  assert.match(now, /Waiting for your OK 1 Publish the menu/);
-  assert.match(now, /Approved, not finished yet 1 Restore the redirect/);
-  assert.doesNotMatch(now, /Old titles/);
-  press(view.draw(), "History (5)"); // four older runs and the decided review
-  assert.match(words(view.draw()), /History \(5\) Earlier results .*Reviews you decided 1 Old titles/);
-  press(view.draw(), "History (5)");
+  // Split as the Reviews page splits them, each one a click away from its job.
+  assert.match(now, /Reviews To decide · 1 Not finished · 1 Decided · 1 Publish the menu/);
+  assert.doesNotMatch(now, /Old titles|Restore the redirect/);
+  press(view.draw(), "Not finished · 1");
+  assert.match(words(view.draw()), /Decided · 1 Restore the redirect/);
+  press(view.draw(), "Decided · 1");
+  assert.match(words(view.draw()), /Decided · 1 Old titles/);
+  press(view.draw(), "To decide · 1");
+  press(view.draw(), "History (4)"); // four older runs
+  assert.match(words(view.draw()), /History \(4\) Earlier results/);
+  press(view.draw(), "History (4)");
   press(view.draw(), "Publish the menu");
   assert.deepEqual(view.opened, ["rv_1"]);
   press(view.draw(), "Done: checked 214 pages"); // the update
@@ -154,4 +159,13 @@ test("the word Project is gone from what people read in Goals and Jobs", () => {
     const said = [...code.matchAll(/"([^"\n]*)"|`([^`\n]*)`/g)].map((m) => (m[1] ?? m[2]).replace(/\$\{[^}]*\}/g, "")).filter((words) => /\bprojects?\b/i.test(words) && !/^(projects?)$/.test(words));
     assert.deepEqual(said, [], name);
   }
+});
+
+test("a job whose reviews are all decided still shows them, and leads to Reviews", () => {
+  const sweep = job("a", "recurring");
+  const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
+    reviews: [{ id: "rv_3", title: "Old titles", pendingDecisions: 0, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" }] });
+  assert.match(words(view.draw()), /Reviews Decided 1 Old titles .*Open all Reviews/);
+  press(view.draw(), "Old titles");
+  assert.deepEqual(view.opened, ["rv_3"]);
 });

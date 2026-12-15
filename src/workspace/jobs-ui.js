@@ -585,12 +585,10 @@ function jobsScreens(React, store, helpers = {}) {
     const [logBody, setLogBody] = React.useState("");
     const [pendingThread, setPendingThread] = React.useState(null);
     const [logLinkUrl, setLogLinkUrl] = React.useState("");
-    const [resolving, setResolving] = React.useState(null); // { id, body, kind, threadUrl }
-    const [resolveNote, setResolveNote] = React.useState("");
-    const [recentResolved, setRecentResolved] = React.useState(null); // { item, note }
-    const [showResolved, setShowResolved] = React.useState(false);
+    const [resolving, setResolving] = React.useState(null); // open question id awaiting confirmation
+    const [recentResolved, setRecentResolved] = React.useState(null);
     const [expandedRun, setExpandedRun] = React.useState(null);
-    const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
+    const [openNote, setOpenNote] = React.useState(null); // the update shown in full
     const [allReviews, setAllReviews] = React.useState(false);
     const [reviewLane, setReviewLane] = React.useState(null); // null: the first list with anything in it
     const [showBrief, setShowBrief] = React.useState(false);
@@ -606,7 +604,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
-    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || (resolving && resolveNote.trim()) || adding.trim()));
+    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
 
@@ -620,9 +618,7 @@ function jobsScreens(React, store, helpers = {}) {
       setLogLinkUrl("");
       setAdding("");
       setResolving(null);
-      setResolveNote("");
       setRecentResolved(null);
-      setShowResolved(false);
       setShowBrief(false);
       setAllThreads(false);
       setExpandedRun(null);
@@ -744,6 +740,8 @@ function jobsScreens(React, store, helpers = {}) {
     const openThreadOrEmbed = (target) => {
       if (!target?.channelId) return;
       if (canEmbedThread && target.messageId) {
+        navReqRef.current++;
+        setNavFailure(null);
         const key = `${target.channelId}:${target.messageId}`;
         setActivePane({ kind: "thread", key });
         // Back from Channels returns to the thread that was being read.
@@ -850,22 +848,15 @@ function jobsScreens(React, store, helpers = {}) {
         setBusy(false);
       }
     };
-    const confirmResolve = async (event) => {
-      event?.preventDefault?.();
-      if (!resolving?.id) return;
+    // A reply belongs to Buzz. Resolving only closes the existing job update.
+    const confirmResolve = async (target) => {
+      if (busy || !target?.id || target.id !== resolving) return;
       setBusy(true);
       setError("");
-      const target = resolving;
-      const note = resolveNote.trim();
       try {
-        await store.recordActivity(businessId, jobId, {
-          resolveUpdateId: target.id,
-          ...(note ? { updateKind: "decision", body: `Resolved: ${target.body} — ${note}` } : {}),
-          ...(target.threadUrl ? { threadUrl: target.threadUrl } : {}),
-        });
+        await store.recordActivity(businessId, jobId, { resolveUpdateId: target.id });
         setResolving(null);
-        setResolveNote("");
-        setRecentResolved({ item: target, note });
+        setRecentResolved(target);
         const short = target.body.length > 56 ? `${target.body.slice(0, 55)}…` : target.body;
         toast?.({
           message: `Resolved: ${short}`,
@@ -1270,55 +1261,62 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       // Reviews lead while one needs a decision or a finish; once all are decided they sit below the latest news.
       reviewsNeedYou ? reviewsSection : null,
-      // Open questions & blockers: full-width cards with actions cleanly below the text,
-      // resolved ones fold with the history below.
-      (openQuestions.length > 0 || resolving || recentResolved)
-        ? h(ui.Stack, { gap: 2 },
-            recentResolved
-              ? h(ui.QuietLine, { glyph: "circleCheck" },
-                  `Answered: ${jobsNoteLine(recentResolved.item.body, 80).line}`,
-                  " ",
-                  h(ui.Button, { size: "text", variant: "link", disabled: busy, onClick: () => void reopenQuestion(recentResolved.item) }, "Reopen"))
-              : null,
-            resolving
-              ? h(ui.Notice, { title: resolving.kind === "blocker" ? "Is this sorted out?" : "Is this answered?" },
-                  ui.Line(jobsNoteLine(resolving.body, 220).line),
-                  h(ui.TextField, {
-                    label: resolving.kind === "blocker" ? "What fixed it" : "Your answer",
-                    optional: true,
-                    rows: 1,
-                    maxLength: 500,
-                    value: resolveNote,
-                    onChange: setResolveNote,
-                    disabled: busy,
-                  }),
-                  h(ui.Actions, null,
-                    h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmResolve }, "Save"),
-                    h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(null); setResolveNote(""); } }, "Cancel")))
-              : null,
-            openQuestions.length > 0
-              ? h(ui.Section, { title: "Needs an answer", glyph: "alert", count: openQuestions.length }, h(ui.ListGroup, { spaced: true },
-                  ...openQuestions.map((u) => {
-                    const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
-                    const note = jobsNoteLine(u.body, 220);
-                    const open = openNote === u.id;
-                    return h(ui.ItemCard, {
-                      key: u.id,
-                      glyph: "alert",
-                      tone: "amber",
-                      title: note.line,
-                      meta: [WORK_UPDATE_LABELS[u.kind] ?? u.kind, u.agent, uThread?.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
-                      children: open ? fullNote(u.body, session) : null,
-                      actions: [
-                        note.more ? h(ui.Button, { key: "note", size: "sm", variant: "subtle", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Show less" : "Show more") : null,
-                        uThread
-                          ? h(ui.Button, { key: "thread", size: "sm", variant: "subtle", onClick: () => openThreadOrEmbed(uThread) }, uThread.label || "Thread")
-                          : null,
-                        h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, u.kind === "blocker" ? "Sorted" : "Answer"),
-                      ],
-                    });
-                  })))
-              : null)
+      // Keep navigation errors near the question that led here.
+      navFailure
+        ? h(ui.Notice, {
+            title: navFailure.reason === "malformed_thread"
+              ? "That link is broken"
+              : "Couldn't open that conversation",
+          },
+            h(ui.Stack, { gap: 2 },
+              ui.Line(
+                navFailure.reason === "malformed_thread"
+                  ? `${navFailure.target.title || navFailure.target.label} can't be found. Nothing here has changed.`
+                  : `${navFailure.target.title || navFailure.target.label} didn't open. You may not be in that channel.`,
+              ),
+              h(ui.Actions, null,
+                h(ui.Button, { size: "sm", variant: "outline", onClick: () => openChannelKeepJob(navFailure.target) }, "Retry"),
+                navFailure.canOpenChannel
+                  ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openChannelKeepJob(navFailure.target, { channelOnly: true }) }, `Open ${navFailure.target.label || "channel"}`)
+                  : null,
+                h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
+        : null,
+      recentResolved
+        ? h(ui.QuietLine, { glyph: "circleCheck" },
+            `Resolved: ${jobsNoteLine(recentResolved.body, 80).line}`,
+            " ",
+            h(ui.Button, { size: "text", variant: "link", disabled: busy, onClick: () => void reopenQuestion(recentResolved) }, "Reopen"))
+        : null,
+      openQuestions.length > 0
+        ? h(ui.Section, { title: "Needs an answer", glyph: "alert", count: openQuestions.length }, h(ui.ListGroup, { spaced: true },
+            ...openQuestions.map((u) => {
+              const thread = workResolveThread(u.threadUrl, session);
+              const linked = /^[a-f0-9]{64}$/i.test(thread?.messageId ?? "") && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(thread.channelId);
+              const canReply = linked && (canEmbedThread || openChannelBesidePanel || openChannel);
+              const body = jobsWithoutIds(u.body).trim();
+              const note = jobsNoteLine(body, 220);
+              const headline = note.line && body.startsWith(note.line) ? note.line : "";
+              const rest = body.slice(headline.length).trim();
+              const confirming = resolving === u.id;
+              return h(ui.ItemCard, {
+                key: u.id,
+                glyph: "alert",
+                tone: "amber",
+                title: headline || WORK_UPDATE_LABELS[u.kind],
+                meta: [headline && WORK_UPDATE_LABELS[u.kind], u.agent, linked && thread.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
+                children: rest || !canReply || confirming ? h(ui.Stack, { gap: 2 },
+                  rest ? fullNote(rest, session) : null,
+                  !canReply ? ui.Line(linked ? "Open this job in Buzz to reply." : "No thread linked. Ask the agent in chat.") : null,
+                  confirming ? ui.Line("Move this to history without sending a reply?") : null) : null,
+                actions: confirming ? [
+                  h(ui.Button, { key: "confirm", size: "sm", variant: "outline", loading: busy, onClick: () => confirmResolve(u) }, "Move to history"),
+                  h(ui.Button, { key: "cancel", size: "sm", variant: "subtle", disabled: busy, onClick: () => setResolving(null) }, "Cancel"),
+                ] : [
+                  canReply ? h(ui.Button, { key: "thread", size: "sm", variant: "outline", onClick: () => openThreadOrEmbed(thread) }, "Reply in thread") : null,
+                  h(ui.Button, { key: "resolve", size: "text", variant: "link", disabled: busy, onClick: () => setResolving(u.id) }, "Mark resolved"),
+                ],
+              });
+            })))
         : null,
       quickLink && quickLink === pendingThread
         ? h(ui.Notice, { title: "Add this conversation to " + job.name + "?" },
@@ -1373,25 +1371,6 @@ function jobsScreens(React, store, helpers = {}) {
       // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
       resolvedThreads.length > 0
         ? h(ui.Section, { title: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel", glyph: "message" },
-            navFailure
-              ? h(ui.Notice, {
-                  title: navFailure.reason === "malformed_thread"
-                    ? "That link is broken"
-                    : "Couldn't open that conversation",
-                },
-                  h(ui.Stack, { gap: 2 },
-                    ui.Line(
-                      navFailure.reason === "malformed_thread"
-                        ? `${navFailure.target.title || navFailure.target.label} can't be found. Nothing here has changed.`
-                        : `${navFailure.target.title || navFailure.target.label} didn't open. You may not be in that channel.`,
-                    ),
-                    h(ui.Actions, null,
-                      h(ui.Button, { size: "sm", variant: "outline", onClick: () => openChannelKeepJob(navFailure.target) }, "Retry"),
-                      navFailure.canOpenChannel
-                        ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openChannelKeepJob(navFailure.target, { channelOnly: true }) }, `Open ${navFailure.target.label || "channel"}`)
-                        : null,
-                      h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
-              : null,
             h(ui.ListGroup, null,
               ...(canEmbedThread && embeddable.length > 0
                 ? shownThreads.map((item) => {
@@ -1452,11 +1431,11 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       // Everything older in one place, closed until someone wants it.
       historyCount
-        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock", defaultOpen: showResolved },
+        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock" },
             h(ui.Stack, { gap: 4 },
               timeline.length ? h(ui.ListGroup, { label: "Earlier updates" }, ...timeline.map(activityRow)) : null,
               olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null,
-              resolvedQuestions.length ? h(ui.ListGroup, { label: "Answered questions" },
+              resolvedQuestions.length ? h(ui.ListGroup, { label: "Resolved questions and blockers" },
                 ...resolvedQuestions.slice(0, 10).map((u) => h(ui.ItemCard, {
                   key: u.id,
                   glyph: "check",

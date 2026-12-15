@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { jobsFilterCounts, jobsFilterFrom, jobsNoteLine, jobsSanitizeLine, jobsScheduleWords, jobsWithoutIds } from "../plugins/black4/plugin.js";
 
-const { jobsScreens, workResultText, reviewsTabStore, reportsStore } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "reviews-tab-data", "reports-tab-data", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobsScreens, workResultText, reviewsTabStore, reportsStore };").join("\n"))();
+const { jobsScreens, workResultText, reviewsTabStore, reportsStore } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "reviews-tab-data", "reports-tab-data", "jobs-ui", "part"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("return { jobsScreens, workResultText, reviewsTabStore, reportsStore };").join("\n"))();
 const job = (id, kind, extra = {}) => ({ id, name: `Job ${id}`, kind, status: "active", health: "on_time", goalPaths: [], skills: [], ...extra });
 const NOTE = "## Weekly sweep result\n\n**Done:** checked 214 pages and fixed 9 titles. Two pages still return 404 after the redirect rule `/breads/*` was removed.\n\n- run_id=8f2c19d0";
 
@@ -36,7 +36,7 @@ test("a note's line is plain words; `more` says when there is something left to 
 });
 
 // The Jobs screen over a store that already has its answers. `draw` renders it whole, keeping each component's state.
-function screen(jobs, { details = {}, reviews = [], compact = true, params = {}, businessId = `biz-${Math.random()}`, helpers = {} } = {}) {
+function screen(jobs, { details = {}, reviews = [], compact = true, params = {}, businessId = `biz-${Math.random()}`, helpers = {}, session = null, recordActivity } = {}) {
   const slots = new Map();
   let slot = null, at = 0;
   const cell = (first) => { const mine = slot, i = at++; if (!mine.has(i)) mine.set(i, first()); return [mine, i]; };
@@ -47,7 +47,7 @@ function screen(jobs, { details = {}, reviews = [], compact = true, params = {},
     useEffect: (fn) => { cell(() => { fn(); return true; }); },
     useCallback: (fn) => fn, useMemo: (fn) => fn(), useLayoutEffect() {}, useId: () => "id" };
   const none = () => () => {}, done = async () => {};
-  const work = { subscribe: none, goals: () => ({ data: { goals: [], unlinkedJobs: jobs } }), skills: () => ({ data: null }), agents: () => ({ data: null }),
+  const work = { subscribe: none, recordActivity, goals: () => ({ data: { goals: [], unlinkedJobs: jobs } }), skills: () => ({ data: null }), agents: () => ({ data: null }),
     job: (_, id) => ({ data: details[id] ?? null }), loadGoals: done, loadSkills: done, loadJob: done, loadAgents: done };
   const opened = [];
   const { JobsView } = jobsScreens(React, work, { reviewsStore: { subscribe: none, load: done, stateOf: () => ({ loaded: true, reviews }) }, openCoreReview: (url, id) => opened.push(id), ...helpers });
@@ -62,7 +62,7 @@ function screen(jobs, { details = {}, reviews = [], compact = true, params = {},
     try { drawn = node.type(node.props); } finally { [slot, at] = held; }
     return expand(drawn, key);
   };
-  const draw = () => expand(h(JobsView, { businessId, params, compact, openTab() {} }), "root");
+  const draw = () => expand(h(JobsView, { businessId, params, compact, session, openTab() {} }), "root");
   return { draw, opened };
 }
 const text = (node) => Array.isArray(node) ? node.map(text).join(" ") : node && typeof node === "object" ? text(node.children) : node === null || node === undefined || node === false || node === true ? "" : String(node);
@@ -208,4 +208,68 @@ test("a job's review names the system it changes, with Reviews' own mark beside 
     reviews: [one("rv_1", "Add two keywords"), one("rv_2", "Something else")],
     helpers: { reviewMark: (review) => review.id === "rv_1" ? { tile: "LOGO", system: "Google Ads" } : { tile: "MARK", system: null } } });
   assert.match(words(view.draw()), /Reviews .*LOGO Add two keywords .*Google Ads · Two new keywords\. MARK Something else [^·]*Two new keywords\./);
+});
+
+const rootId = "a".repeat(64);
+const question = {
+  id: "q1", kind: "question", body: "Can we start preparing the launch?\n\nThe draft is ready to review.",
+  threadUrl: `buzz://message?channel=plans&id=${"b".repeat(64)}&thread=${rootId}`,
+};
+function questionScreen(update, options, threads = []) {
+  const plan = job("plan", "project");
+  return screen([plan], { params: { job: plan.id }, businessId: "bakery",
+    details: { plan: { job: plan, threads, updates: [update] } }, ...options });
+}
+
+test("Reply in thread keeps the job beside the exact conversation and never resolves the question", async () => {
+  const requests = [], writes = [];
+  const view = questionScreen(question, {
+    helpers: { openChannelBesidePanel: async (req) => { requests.push(req); return { ok: false }; } },
+    recordActivity: (...args) => writes.push(args),
+  });
+  const before = words(view.draw());
+  assert.match(before, /Can we start preparing the launch.*The draft is ready to review/);
+  assert.doesNotMatch(before, /Show more|Your answer|Is this answered/);
+  press(view.draw(), "Reply in thread");
+  await Promise.resolve();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].channelId, "plans");
+  assert.equal(requests[0].messageId, rootId);
+  assert.equal(new URL(requests[0].panelUrl).searchParams.get("job"), "plan");
+  assert.match(words(view.draw()), /Couldn't open that conversation.*Retry.*Needs an answer/);
+  assert.deepEqual(writes, []);
+});
+
+test("the full page opens the native thread for a blocker without adding job activity", () => {
+  const writes = [];
+  const view = questionScreen({ ...question, kind: "blocker" }, {
+    compact: false, session: {}, helpers: { Thread: ({ channelId, messageId }) => `Composer in ${channelId} ${messageId}` },
+    recordActivity: (...args) => writes.push(args),
+  }, [{ channelId: "other", threadId: "f".repeat(64) }]);
+  assert.match(words(view.draw()), /Composer in other/);
+  press(view.draw(), "Reply in thread");
+  assert.ok(words(view.draw()).includes(`Composer in plans ${rootId}`));
+  assert.deepEqual(writes, []);
+});
+
+test("a missing, channel-only or invalid thread cannot send people to another conversation", () => {
+  for (const threadUrl of [null, "buzz://channel/plans", "buzz://message?channel=plans&id=broken"]) {
+    const view = questionScreen({ ...question, threadUrl }, { helpers: { openChannelBesidePanel: assert.fail } });
+    assert.doesNotMatch(words(view.draw()), /Reply in thread/);
+    assert.match(words(view.draw()), /No thread linked.*Mark resolved/);
+  }
+});
+
+test("resolution requires confirmation and closes only the question, without a Decision or a reply", async () => {
+  const writes = [];
+  const view = questionScreen(question, { recordActivity: async (...args) => writes.push(args) });
+  press(view.draw(), "Mark resolved");
+  assert.match(words(view.draw()), /without sending a reply/);
+  press(view.draw(), "Cancel");
+  assert.deepEqual(writes, []);
+  press(view.draw(), "Mark resolved");
+  press(view.draw(), "Move to history");
+  await Promise.resolve();
+  assert.deepEqual(writes, [["bakery", "plan", { resolveUpdateId: "q1" }]]);
+  assert.match(words(view.draw()), /Reopen/);
 });

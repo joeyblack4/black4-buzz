@@ -11,29 +11,13 @@ function reportsScreens(React, store, helpers = {}) {
   }
 
   function ReportDetail({
-    compact, group, report, businessId, route, warning, undoNotice = null,
-    position = 0, total = 0, onStep = null, onMarked = null,
+    compact, group, report, businessId, route, warning, undoNotice = null, markFailure = null,
+    position = 0, total = 0, onStep = null, onMark = null,
     session = null, onBack, openTab, copyText,
   }) {
-    const [failedMark, setFailedMark] = React.useState(null);
     const [navError, setNavError] = React.useState(false);
     const saving = store.saving?.(businessId, report.id);
-    const markReport = (as) => {
-      setFailedMark(null);
-      const snapshot = {
-        id: report.id,
-        title: report.title || "Report",
-        version: report.latestVersion,
-        wasRead: report.read === true,
-      };
-      void store.mark(businessId, report.id, as, report.latestVersion).then(
-        () => { onMarked?.(as, snapshot); },
-        () => {
-          setFailedMark(as);
-          say("Couldn't save the report change.");
-        },
-      );
-    };
+    const markReport = (as) => { onMark?.(report, as); };
     const fresh = reportsIsNew(report);
     const done = reportsIsDone(report);
     const agent = reportsAgentOf(report);
@@ -101,7 +85,7 @@ function reportsScreens(React, store, helpers = {}) {
     const footer = h(ui.Stack, { gap: 1 },
       warning,
       undoNotice,
-      failedMark ? h(ui.Failure, { message: "Couldn't save. Your previous status is restored.", retry: () => markReport(failedMark) }) : null,
+      markFailure,
       navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
       h(ui.DecisionBar, { stacked: !!compact, status: ui.Caption(statusLabel) },
         h(ui.Button, { key: "web", variant: "outline", onClick: () => openExternal?.(url) }, "Open on web"),
@@ -161,12 +145,14 @@ function reportsScreens(React, store, helpers = {}) {
     const [who, setWho] = React.useState(params.who === "all" ? "all" : "me");
     const [showDone, setShowDone] = React.useState(false);
     const [undoItem, setUndoItem] = React.useState(null);
+    const [markError, setMarkError] = React.useState(null);
 
     React.useEffect(() => {
       setWho(params.who === "all" ? "all" : "me");
       setJobId(params?.job ?? null);
       setReportId(params?.reportId ?? null);
       setUndoItem(null);
+      setMarkError(null);
       if (businessId) void workStore?.loadGoals?.(businessId).catch(() => {});
     }, [businessId, params?.job, params?.reportId, params.who]);
 
@@ -176,12 +162,6 @@ function reportsScreens(React, store, helpers = {}) {
       if (businessId) void load(true);
     }, [businessId, audience, jobId]);
 
-    const route = { ...(jobId ? { job: jobId } : who === "all" ? { who } : {}), ...(reportId ? { reportId } : {}) };
-    React.useEffect(() => {
-      if (!registerCommands) return;
-      registerCommands({ getParams: () => route });
-      return () => registerCommands(null);
-    }, [registerCommands, jobId, who, reportId]);
     React.useEffect(() => workStore?.subscribe?.(() => setWorkRevision((n) => n + 1)), []);
     const [, setWorkRevision] = React.useState(0);
 
@@ -189,10 +169,20 @@ function reportsScreens(React, store, helpers = {}) {
     const all = (state?.reports ?? []).filter((r) => !r.voided);
     const doneCount = all.filter(reportsIsDone).length;
     const shown = reportsFilter(all, { showDone, query: search });
+    const shownKey = shown.map((r) => r.id).join("\u0000");
     const sections = reportsSections(shown);
     const picked = all.find((r) => r.id === reportId);
     // A missing deep link must never silently open a different report.
     const report = picked ?? (!reportId && !compact ? shown[0] : null);
+    // Wide view opens the first report before a row is clicked. Keep that
+    // report when returning to chat, and preserve unresolved deep links.
+    const routeId = report?.id ?? reportId;
+    const route = { ...(jobId ? { job: jobId } : who === "all" ? { who } : {}), ...(routeId ? { reportId: routeId } : {}) };
+    React.useEffect(() => {
+      if (!registerCommands) return;
+      registerCommands({ getParams: () => route });
+      return () => registerCommands(null);
+    }, [registerCommands, jobId, who, routeId]);
     const currentIndex = report ? shown.findIndex((r) => r.id === report.id) : -1;
     const stepReport = (delta) => {
       if (!shown.length) return;
@@ -201,23 +191,88 @@ function reportsScreens(React, store, helpers = {}) {
       if (next) setReportId(next.id);
     };
 
-    const handleMarked = (as, snapshot) => {
+    const handleMarked = (as, snapshot, nextIdAfterDone) => {
       if (as === "done" && !showDone) {
         setUndoItem(snapshot);
-        setReportId(compact ? null : reportsNextIdAfterDone(shown, snapshot.id));
+        setReportId((cur) => (cur === snapshot.id || cur == null ? nextIdAfterDone : cur));
       } else if (undoItem?.id === snapshot.id) {
         setUndoItem(null);
       }
     };
 
-    const undoDone = () => {
-      if (!undoItem || !businessId) return;
-      const target = undoItem;
-      setUndoItem(null);
-      void store.mark(businessId, target.id, target.wasRead ? "read" : "new", target.version).then(
-        () => { setReportId(target.id); },
+    const performMark = (target, as) => {
+      if (!businessId || !target || store.saving?.(businessId, target.id)) return;
+      setMarkError(null);
+      const snapshot = {
+        id: target.id,
+        title: target.title || "Report",
+        version: target.latestVersion,
+        wasRead: target.read === true,
+      };
+      const nextIdAfterDone = compact ? null : reportsNextIdAfterDone(shown, snapshot.id);
+      // Lock selection to the report being saved while in flight so wide view doesn't
+      // unmount ReportDetail before a refusal can surface, and rollback keeps context.
+      if (reportId !== snapshot.id) setReportId(snapshot.id);
+      void store.mark(businessId, snapshot.id, as, snapshot.version).then(
         () => {
+          handleMarked(as, snapshot, nextIdAfterDone);
+        },
+        (err) => {
+          if (err?.partialState === "new") {
+            if (undoItem?.id === snapshot.id) setUndoItem(null);
+            setReportId(snapshot.id);
+            const message = `Restored "${snapshot.title}" from Done, but couldn't mark it read.`;
+            setMarkError({
+              reportId: snapshot.id,
+              message,
+              retryLabel: "Mark read",
+              retry: () => performMark({ ...target, read: false, done: false }, "read"),
+            });
+            say(message);
+            return;
+          }
+          const message = "Couldn't save. Your previous status is restored.";
+          setMarkError({
+            reportId: snapshot.id,
+            message,
+            retryLabel: "Retry",
+            retry: () => performMark(target, as),
+          });
+          say("Couldn't save the report change.");
+        },
+      );
+    };
+
+    const undoDone = (target = undoItem) => {
+      if (!target || !businessId || store.saving?.(businessId, target.id)) return;
+      setMarkError(null);
+      setUndoItem(null);
+      const restoreAs = target.wasRead ? "read" : "new";
+      void store.mark(businessId, target.id, restoreAs, target.version).then(
+        () => { setReportId(target.id); },
+        (err) => {
+          if (err?.partialState === "new") {
+            // Step 1 ("new") succeeded on the server while step 2 ("read") failed.
+            // Local state now matches the server (New / not Done); retry only marks Read.
+            setReportId(target.id);
+            const message = `Restored "${target.title}" from Done, but couldn't restore its Read status.`;
+            setMarkError({
+              reportId: target.id,
+              message,
+              retryLabel: "Mark read",
+              retry: () => performMark({ id: target.id, title: target.title, latestVersion: target.version, read: false, done: false }, "read"),
+            });
+            say(message);
+            return;
+          }
           setUndoItem(target);
+          const message = `Couldn't undo "${target.title}". It's still marked done.`;
+          setMarkError({
+            reportId: target.id,
+            message,
+            retryLabel: "Retry undo",
+            retry: () => undoDone(target),
+          });
           say("Couldn't undo. Try Show done to restore this report.");
         },
       );
@@ -275,20 +330,15 @@ function reportsScreens(React, store, helpers = {}) {
           stepReport(-1);
         } else if (key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
-          const as = reportsIsDone(report) ? "new" : "done";
-          const snapshot = { id: report.id, title: report.title || "Report", version: report.latestVersion, wasRead: report.read === true };
-          void store.mark(businessId, report.id, as, report.latestVersion).then(
-            () => handleMarked(as, snapshot),
-            () => say("Couldn't save the report change."),
-          );
+          performMark(report, reportsIsDone(report) ? "new" : "done");
         } else if (key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
           event.preventDefault();
-          void store.mark(businessId, report.id, "read", report.latestVersion).catch(() => say("Couldn't save the report change."));
+          performMark(report, "read");
         }
       };
       globalThis.addEventListener("keydown", onKey);
       return () => globalThis.removeEventListener("keydown", onKey);
-    }, [compact, businessId, report?.id, report?.latestVersion, report?.read, report?.done, shown.length, currentIndex, showDone]);
+    }, [compact, businessId, report?.id, report?.latestVersion, report?.read, report?.done, shownKey, currentIndex, showDone]);
 
     if (!businessId) {
       return h(ui.PanelBody, null,
@@ -305,8 +355,14 @@ function reportsScreens(React, store, helpers = {}) {
     const undoNotice = undoItem ? h(ui.Notice, { title: "Marked done" },
       ui.Caption(undoItem.title),
       h(ui.Actions, null,
-        h(ui.Button, { size: "sm", variant: "outline", onClick: undoDone }, "Undo"),
+        h(ui.Button, { size: "sm", variant: "outline", onClick: () => undoDone() }, "Undo"),
         h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setUndoItem(null) }, "Dismiss"))) : null;
+    const markFailure = markError ? h(ui.Failure, {
+      message: markError.message,
+      retry: markError.retry,
+      retryLabel: markError.retryLabel || "Retry",
+    }) : null;
+    const showMarkFailureInList = Boolean(markFailure) && !listCollapsed && (!report || markError.reportId !== report.id);
 
     let listNode;
     if (state?.loading && !state.loaded) {
@@ -369,14 +425,15 @@ function reportsScreens(React, store, helpers = {}) {
     const listHeader = h(ui.Stack, { gap: 2 },
       warning,
       !listCollapsed ? undoNotice : null,
+      showMarkFailureInList ? markFailure : null,
       state?.truncated ? ui.Caption(`Showing the ${all.length} most recent reports.`) : null,
-      jobId ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setJobId(null); setReportId(null); setSearch(""); setUndoItem(null); } }, "All jobs"))
+      jobId ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setJobId(null); setReportId(null); setSearch(""); setUndoItem(null); setMarkError(null); } }, "All jobs"))
         : h(ui.Tabs, {
             label: "Whose reports",
             value: who,
             variant: compact ? "segmented" : "panel",
             items: [{ value: "me", label: "For me" }, { value: "all", label: "Everyone" }],
-            onChange: (value) => { setWho(value); setReportId(null); setSearch(""); setUndoItem(null); },
+            onChange: (value) => { setWho(value); setReportId(null); setSearch(""); setUndoItem(null); setMarkError(null); },
           }),
       all.length > 4 || search ? h(ui.SearchField, { width: "100%", label: "Search reports", value: search, onChange: setSearch, placeholder: "Search reports" }) : null,
       doneCount
@@ -394,11 +451,12 @@ function reportsScreens(React, store, helpers = {}) {
         return h(ReportDetail, {
           compact, group, report, businessId, session, openTab, copyText, warning,
           undoNotice,
+          markFailure,
           position: currentIndex + 1,
           total: shown.length,
           onStep: stepReport,
-          onMarked: handleMarked,
-          route: { ...route, reportId: report.id },
+          onMark: performMark,
+          route,
           onBack: () => setReportId(null),
           key: `${businessId}/${report.id}/${report.latestVersion}/${state.version}`,
         });
@@ -413,11 +471,12 @@ function reportsScreens(React, store, helpers = {}) {
       ? h(ReportDetail, {
           compact: narrow, group, report, businessId, session, openTab, copyText, warning,
           undoNotice: listCollapsed || narrow ? undoNotice : null,
+          markFailure: (narrow || listCollapsed || markError?.reportId === report.id) ? markFailure : null,
           position: currentIndex + 1,
           total: shown.length,
           onStep: stepReport,
-          onMarked: handleMarked,
-          route: { ...route, reportId: report.id },
+          onMark: performMark,
+          route,
           onBack: narrow ? () => setReportId(null) : undefined,
           key: `${businessId}/${report.id}/${report.latestVersion}/${state.version}`,
         })
@@ -425,6 +484,7 @@ function reportsScreens(React, store, helpers = {}) {
           h(ui.Stack, { gap: 3 },
             warning,
             listCollapsed ? undoNotice : null,
+            listCollapsed ? markFailure : null,
             state?.loading ? h(ui.Skeleton, { layout: "item" }) : h(ui.EmptyState, {
               glyph: "inbox",
               title: doneCount && !shown.length ? "All caught up" : all.length ? "Pick a report" : "No reports yet",

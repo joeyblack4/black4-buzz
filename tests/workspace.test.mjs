@@ -528,3 +528,64 @@ test("every role in a business sees the same workspace, and nobody sees a busine
   assert.equal(workspaceCanSee(staff, b.businessId, "context"), true);
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId, "jobs"), false);
 });
+
+test("Reports expansion and return use the current selection and drop cleared filters", async () => {
+  const sim = harness(admin);
+  const viewer = "d".repeat(64), origin = a.buzzCommunity.communityId;
+  const chat = { kind: "conversation", channelId: "project", inline: "a".repeat(64), inlineMessage: "b".repeat(64),
+    scope: { viewer, communityOrigin: origin } };
+  let page, target = chat;
+  const nav = { snapshot: () => ({ entry: { target } }), open(t) { target = t; return { status: "opened" }; } };
+  const ctx = { ...sim.ctx, relay: { snapshot: () => ({ viewer, origin }) },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }), useRef: v => ({ current: v }),
+      useMemo: f => f(), useCallback: f => f, useSyncExternalStore: (_, read) => read() },
+    pages: { register(p) { page = p; } }, panels: { register() {} }, effect() {} };
+  const scope = installWorkspace(ctx, { ...sim, lookup: k => k === "navigation" ? nav : undefined,
+    call: async () => ({ businesses: [a,b] }), sections: { registerCard() {} } });
+  await tick();
+  const move = (compact, params, selection) => {
+    const node = page.component({ route: { params }, compact });
+    const content = node.type(node.props);
+    content.children[0].props.registerCommands({ getParams: () => selection });
+    const button = content.props.header.children.at(-1);
+    return button.props.onClick();
+  };
+  const base = { tab: "reports", business: a.businessId };
+  await move(true, { ...base, job: "old", reportId: "first" }, { who: "all", reportId: "second" });
+  assert.deepEqual(target.route.params, { ...base, who: "all", reportId: "second" });
+  const wide = target;
+  await move(false, wide.route.params, { reportId: "third" });
+  assert.equal(target.inlineMessage, chat.inlineMessage);
+  assert.equal(target.inline, chat.inline);
+  assert.deepEqual(Object.fromEntries(new URL(target.detail.target).searchParams), { ...base, reportId: "third" });
+  await move(true, wide.route.params, {});
+  assert.deepEqual(target.route.params, base);
+  scope.dispose();
+});
+
+test("linked report threads use the selected business mapping and never borrow another relay's panel", async () => {
+  const sim = harness(staff);
+  const origin = "wss://black4.communities.buzz.xyz";
+  sim.switchTo({ buzzCommunity: { communityId: origin } });
+  const scope = workspaceSession(sim);
+  await tick();
+  scope.choose(scope.snapshot(), b);
+  const s = scope.snapshot(), viewer = "f".repeat(64), root = "a".repeat(64);
+  const ctx = { relay: { snapshot: () => ({ origin, viewer }) } };
+  const seen = [];
+  let response = { status: "failed", reason: "denied" };
+  const nav = { open(t) { seen.push(t); return response; } };
+  const jump = workspaceThreadNavigation(ctx, nav, scope, s).openChannelBesidePanel;
+  const request = { channelId: "reports", messageId: root,
+    panelUrl: "https://app.black4.ai/buzz-workspace?tab=reports&business=brook&reportId=second" };
+  assert.equal((await jump(request)).ok, false);
+  assert.deepEqual(seen[0], { version: 1, kind: "conversation", channelId: "reports", threadRootId: root,
+    messageId: root, scope: { viewer, communityOrigin: b.buzzCommunity.communityId } });
+  response = { status: "superseded" };
+  assert.equal((await jump(request)).superseded, true);
+  response = { status: "opened" };
+  assert.equal((await jump(request)).ok, true);
+  nav.open = () => { throw new Error("Unavailable"); };
+  assert.equal((await jump(request)).ok, false);
+  scope.dispose();
+});

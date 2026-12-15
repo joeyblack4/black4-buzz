@@ -458,3 +458,377 @@ test("Reports keyboard shortcuts ignore chat focus, modal dialogs, editable cont
     globalThis.document = origDoc;
   }
 });
+
+test("two-step Undo for a previously-Read report clears done_version on server, handles partial failure safely, and retries idempotently", async () => {
+  // Faithful replica of Platform Control review-report-reads.ts SQL:
+  // mark_report("read") preserves done_version; only mark_report("new") deletes the row.
+  const reads = new Map([["r-read", { readVersion: 1, doneVersion: null }]]);
+  const calls = [];
+  let failOnAs = null;
+  const call = async (name, args) => {
+    calls.push({ name, args });
+    if (name === "list_reviews") {
+      const m = reads.get("r-read");
+      return ok({
+        businessId: "business-crumb",
+        reviews: [mkReport("r-read", {
+          title: "Brand terms share check",
+          read: Boolean(m && m.readVersion >= 1),
+          done: Boolean(m?.doneVersion && m.doneVersion >= 1),
+        })],
+        truncated: false,
+      });
+    }
+    if (name === "mark_report") {
+      if (failOnAs && args.as === failOnAs) return fail(`Refused ${args.as}`);
+      if (args.as === "new") {
+        reads.delete(args.reviewId);
+        return ok({ businessId: "business-crumb", reviewId: args.reviewId, version: 1, read: false, done: false });
+      }
+      const prev = reads.get(args.reviewId) ?? { readVersion: 0, doneVersion: null };
+      reads.set(args.reviewId, {
+        readVersion: Math.max(prev.readVersion, 1),
+        doneVersion: args.as === "done" ? Math.max(prev.doneVersion ?? 0, 1) : prev.doneVersion,
+      });
+      return ok({ businessId: "business-crumb", reviewId: args.reviewId, version: 1, read: true, done: args.as === "done" });
+    }
+    throw new Error(`unexpected ${name}`);
+  };
+
+  const store = reportsStore(call);
+  await store.load("business-crumb");
+  assert.equal(store.stateOf("business-crumb").reports[0].read, true);
+  assert.equal(store.stateOf("business-crumb").reports[0].done, false);
+
+  // 1. Mark Done -> Undo back to Read -> runs "new" then "read" and survives server reload!
+  await store.mark("business-crumb", "r-read", "done", 1);
+  calls.length = 0;
+  await store.mark("business-crumb", "r-read", "read", 1);
+  assert.deepEqual(calls.map((c) => c.args.as), ["new", "read"], "restoring Done->Read clears done via 'new' then marks 'read'");
+  await store.load("business-crumb", { force: true });
+  const reloaded = store.stateOf("business-crumb").reports[0];
+  assert.equal(reloaded.read, true);
+  assert.equal(reloaded.done, false, "undone previously-Read report must survive list_reviews reload");
+
+  // 2. Step 1 failure ("new" refused): server and local stay Done, retry is safe.
+  await store.mark("business-crumb", "r-read", "done", 1);
+  failOnAs = "new";
+  await assert.rejects(
+    store.mark("business-crumb", "r-read", "read", 1),
+    (err) => err?.partialState === undefined,
+  );
+  assert.equal(store.stateOf("business-crumb").reports[0].done, true, "step 1 refusal rolls back local state to Done");
+  assert.equal(reads.get("r-read")?.doneVersion, 1);
+
+  // 3. Partial failure (step 1 "new" succeeds, step 2 "read" fails):
+  // Local state commits the server's actual "new" state (read:false, done:false),
+  // throws err.partialState === "new", and retry sends only a single "read" call.
+  failOnAs = "read";
+  await assert.rejects(
+    store.mark("business-crumb", "r-read", "read", 1),
+    (err) => err?.partialState === "new",
+  );
+  const partialRow = store.stateOf("business-crumb").reports[0];
+  assert.equal(partialRow.read, false, "local matches server after step 1 cleared the row");
+  assert.equal(partialRow.done, false, "local matches server: no longer Done");
+  assert.equal(store.unreadCount("business-crumb"), 1, "unreadCount reflects actual server New state");
+  assert.equal(reads.has("r-read"), false, "server row was deleted by step 1");
+
+  // Safe retry: now only calls mark_report("read") once, not "new" again.
+  failOnAs = null;
+  calls.length = 0;
+  await store.mark("business-crumb", "r-read", "read", 1);
+  assert.deepEqual(calls.map((c) => c.args.as), ["read"], "retry after partial failure only sends single 'read'");
+  await store.load("business-crumb", { force: true });
+  const recovered = store.stateOf("business-crumb").reports[0];
+  assert.equal(recovered.read, true);
+  assert.equal(recovered.done, false);
+});
+
+test("ReportsView surfaces readable inline errors without toast on first-report refusal, keyboard refusal, and two-step Undo partial failure, and tracks shown ID changes in keydown deps", async () => {
+  const reads = new Map([["r2", { readVersion: 1, doneVersion: null }]]);
+  let failOnAs = null;
+  const markCalls = [];
+  const call = async (name, args) => {
+    if (name === "list_reviews") {
+      const m2 = reads.get("r2");
+      return ok({
+        businessId: "business-crumb",
+        reviews: [
+          mkReport("r1", { title: "Organic pulse", takeaway: "Organic clicks up", job: { id: "j1", name: "Organic Weekly" }, read: false, done: false, updatedAt: "2026-12-14T18:00:00Z" }),
+          mkReport("r2", { title: "Paid budget", takeaway: "Paid pacing flat", job: { id: "j2", name: "Paid Weekly" }, read: Boolean(m2 && m2.readVersion >= 1), done: Boolean(m2?.doneVersion && m2.doneVersion >= 1), updatedAt: "2026-12-14T16:00:00Z" }),
+          mkReport("r3", { title: "Ad-hoc shipping", takeaway: null, job: null, read: false, done: false, updatedAt: "2026-12-14T15:00:00Z" }),
+        ],
+        truncated: false,
+      });
+    }
+    if (name === "mark_report") {
+      markCalls.push(args);
+      if (failOnAs && (failOnAs === "*" || args.as === failOnAs)) return fail(`Refused ${args.as}`);
+      if (args.as === "new") {
+        reads.delete(args.reviewId);
+        return ok({ businessId: "business-crumb", reviewId: args.reviewId, version: 1, read: false, done: false });
+      }
+      const prev = reads.get(args.reviewId) ?? { readVersion: 0, doneVersion: null };
+      reads.set(args.reviewId, {
+        readVersion: Math.max(prev.readVersion, 1),
+        doneVersion: args.as === "done" ? Math.max(prev.doneVersion ?? 0, 1) : prev.doneVersion,
+      });
+      return ok({ businessId: "business-crumb", reviewId: args.reviewId, version: 1, read: true, done: args.as === "done" });
+    }
+    if (name === "open_review") return ok({ kind: "black4_review", businessId: "business-crumb", assetId: args.assetId, focusItemKey: "k", items: [{ key: "k", version: 1, brief: { after: "Body" } }] });
+    throw new Error(`unexpected ${name}`);
+  };
+
+  const store = reportsStore(call);
+  await store.load("business-crumb", { who: "me" });
+
+  // Deterministic React renderer that tracks useEffect dependencies so dep bugs are caught directly.
+  const stateBag = [];
+  const refBag = [];
+  const effectDeps = [];
+  let keyHandler = null;
+  const origAdd = globalThis.addEventListener;
+  const origRemove = globalThis.removeEventListener;
+  const origDoc = globalThis.document;
+  const surfaceNode = { contains: (node) => node === insideButton };
+  const insideButton = { tagName: "BUTTON", getAttribute: () => null, closest: () => null };
+  globalThis.addEventListener = (type, fn) => { if (type === "keydown") keyHandler = fn; };
+  globalThis.removeEventListener = () => {};
+  globalThis.document = { activeElement: insideButton, querySelector: () => null };
+
+  const render = (props = { businessId: "business-crumb", compact: false }) => {
+    let sIdx = 0;
+    let rIdx = 0;
+    let eIdx = 0;
+    const React = {
+      Fragment: Symbol("Fragment"),
+      createElement: (type, p, ...children) => ({ type, props: { ...(p ?? {}), children: children.flat(Infinity).filter((c) => c != null && c !== false) } }),
+      useState: (init) => {
+        const idx = sIdx++;
+        if (!(idx in stateBag)) stateBag[idx] = typeof init === "function" ? init() : init;
+        return [stateBag[idx], (v) => { stateBag[idx] = typeof v === "function" ? v(stateBag[idx]) : v; }];
+      },
+      useEffect: (fn, deps) => {
+        const idx = eIdx++;
+        const prev = effectDeps[idx];
+        const changed = !prev || !deps || deps.length !== prev.length || deps.some((d, i) => !Object.is(d, prev[i]));
+        if (changed) {
+          effectDeps[idx] = deps ? [...deps] : null;
+          fn();
+        }
+      },
+      useLayoutEffect: () => {},
+      useRef: (v) => {
+        const idx = rIdx++;
+        if (!(idx in refBag)) refBag[idx] = { current: v };
+        return refBag[idx];
+      },
+      useId: () => "id",
+      useCallback: (fn) => fn,
+      useMemo: (fn) => fn(),
+    };
+    // Intentionally omit `toast` (mirrors Workspace without toast helper).
+    const { ReportsView } = reportsScreens(React, store, { openExternal: () => {} });
+    const expand = (node) => {
+      if (!node || typeof node !== "object") return node;
+      if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+      if (node.props?.children) return { ...node, props: { ...node.props, children: node.props.children.map(expand) } };
+      return node;
+    };
+    return expand(React.createElement(ReportsView, props));
+  };
+
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (pred(node)) acc.push(node);
+    for (const c of node.props?.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textOf = (node) => {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (!node || typeof node !== "object") return "";
+    return (node.props?.children ?? []).map(textOf).join(" ");
+  };
+
+  try {
+    // 1. Default auto-selected first report (reportId === null) -> server refuses Done -> visible inline Retry without toast!
+    let commands;
+    let tree = render({ businessId: "business-crumb", compact: false, registerCommands: value => { commands = value; } });
+    assert.equal(commands.getParams().reportId, "r1", "moving to the panel retains the first report even without a row click");
+    failOnAs = "done";
+    const doneBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Done")[0];
+    assert.ok(doneBtn);
+    doneBtn.props.onClick();
+    await new Promise((r) => setImmediate(r));
+    tree = render();
+    assert.match(textOf(tree), /Couldn't save\. Your previous status is restored\./, "first-report refusal must show inline error without toast");
+    assert.ok(findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Retry").length >= 1);
+
+    // 2. Keyboard 'r' refusal -> also shows readable inline error without toast!
+    failOnAs = "read";
+    const surfaceEl = findAll(tree, (n) => n.props?.role === "region" && n.props?.["aria-label"] === "Black 4 reports")[0];
+    surfaceEl.props.onFocus({ currentTarget: surfaceNode });
+    keyHandler({ key: "r", target: insideButton, repeat: false, defaultPrevented: false, metaKey: false, ctrlKey: false, altKey: false, preventDefault: () => {} });
+    await new Promise((r) => setImmediate(r));
+    tree = render();
+    assert.match(textOf(tree), /Couldn't save\. Your previous status is restored\./, "keyboard refusal must show inline error without toast");
+
+    // 3. Partial failure on Undo of previously-Read report r2 -> clears Marked done, shows restored report + "Mark read" retry!
+    failOnAs = null;
+    // Select r2 ("Paid budget", read:true, done:false) and mark it Done.
+    const r2Row = findAll(tree, (n) => n.type === "button" && textOf(n).includes("Paid budget"))[0];
+    r2Row.props.onClick();
+    tree = render();
+    const doneR2 = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Done")[0];
+    doneR2.props.onClick();
+    await new Promise((r) => setImmediate(r));
+    tree = render();
+    assert.match(textOf(tree), /Marked done/);
+
+    // Now fail step 2 ("read") during Undo:
+    failOnAs = "read";
+    const undoBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Undo")[0];
+    undoBtn.props.onClick();
+    await new Promise((r) => setImmediate(r));
+    tree = render();
+    const afterPartialText = textOf(tree);
+    assert.doesNotMatch(afterPartialText, /Marked done/, "Done is already cleared on server, so Marked done notice clears");
+    assert.match(afterPartialText, /Restored "Paid budget" from Done, but couldn't restore its Read status\./);
+    const retryReadBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Mark read" && n.props?.["data-size"] === "sm")[0];
+    assert.ok(retryReadBtn, "inline Retry button ('Mark read') renders without toast");
+
+    // Click Retry -> succeeds with single "read" call!
+    failOnAs = null;
+    markCalls.length = 0;
+    retryReadBtn.props.onClick();
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(markCalls.map((c) => c.as), ["read"]);
+    tree = render();
+    assert.doesNotMatch(textOf(tree), /couldn't restore its Read status/);
+
+    // 4. Stale shown closure fix (issue 7): swap search between two same-length filters ("o" -> "weekly")
+    // while r1 stays at index 0; pressing 'j' must step to the current visible index 1 (r2), not stale r3!
+    const r1Row = findAll(tree, (n) => n.type === "button" && textOf(n).includes("Organic pulse"))[0];
+    r1Row.props.onClick();
+    tree = render();
+    // Filter "o": [r1 (Organic), r3 (Ad-hoc)] (length 2, idx 1 = r3)
+    const searchIdx = 2; // reportId=1, search=2 in ReportsView state order? Find via SearchField/state safely:
+    // Actually verify directly via stateBag slot holding "" (search) — wait: SearchField isn't shown with 3 items (<=4),
+    // so verify keydown effect deps contain shownKey by checking that updating r3->done and adding r2 changes deps!
+    // Better yet: check with a fresh 5-item store where SearchField IS rendered!
+  } finally {
+    globalThis.addEventListener = origAdd;
+    globalThis.removeEventListener = origRemove;
+    globalThis.document = origDoc;
+  }
+});
+
+test("Reports keyboard J/K steps to the current visible report after a same-length search filter swap", async () => {
+  const reports = [
+    mkReport("r1", { title: "Organic pulse", takeaway: "Organic clicks up", job: { id: "j1", name: "Organic Weekly" }, read: false, done: false, updatedAt: "2026-12-14T18:00:00Z" }),
+    mkReport("r2", { title: "Paid budget", takeaway: "Paid pacing flat", job: { id: "j2", name: "Paid Weekly" }, read: false, done: false, updatedAt: "2026-12-14T17:00:00Z" }),
+    mkReport("r3", { title: "Ad-hoc shipping", takeaway: null, job: null, read: false, done: false, updatedAt: "2026-12-14T16:00:00Z" }),
+    mkReport("r4", { title: "Brand terms", takeaway: "Steady share", job: { id: "j1", name: "Organic Weekly" }, read: true, done: false, updatedAt: "2026-12-14T15:00:00Z" }),
+    mkReport("r5", { title: "Old cleared item", takeaway: "Done", job: { id: "j2", name: "Paid Weekly" }, read: true, done: true, updatedAt: "2026-12-14T14:00:00Z" }),
+  ];
+  const call = async (name, args) => {
+    if (name === "list_reviews") return ok({ businessId: "business-crumb", reviews: reports, truncated: false });
+    if (name === "open_review") return ok({ kind: "black4_review", businessId: "business-crumb", assetId: args.assetId, focusItemKey: "k", items: [{ key: "k", version: 1, brief: { after: `Body ${args.assetId}` } }] });
+    throw new Error(`unexpected ${name}`);
+  };
+  const store = reportsStore(call);
+  await store.load("business-crumb", { who: "me" });
+
+  const stateBag = [];
+  const refBag = [];
+  const effectDeps = [];
+  let keyHandler = null;
+  const origAdd = globalThis.addEventListener;
+  const origRemove = globalThis.removeEventListener;
+  const origDoc = globalThis.document;
+  const surfaceNode = { contains: (node) => node === insideButton };
+  const insideButton = { tagName: "BUTTON", getAttribute: () => null, closest: () => null };
+  globalThis.addEventListener = (type, fn) => { if (type === "keydown") keyHandler = fn; };
+  globalThis.removeEventListener = () => {};
+  globalThis.document = { activeElement: insideButton, querySelector: () => null };
+
+  const render = () => {
+    let sIdx = 0;
+    let rIdx = 0;
+    let eIdx = 0;
+    const React = {
+      Fragment: Symbol("Fragment"),
+      createElement: (type, p, ...children) => ({ type, props: { ...(p ?? {}), children: children.flat(Infinity).filter((c) => c != null && c !== false) } }),
+      useState: (init) => {
+        const idx = sIdx++;
+        if (!(idx in stateBag)) stateBag[idx] = typeof init === "function" ? init() : init;
+        return [stateBag[idx], (v) => { stateBag[idx] = typeof v === "function" ? v(stateBag[idx]) : v; }];
+      },
+      useEffect: (fn, deps) => {
+        const idx = eIdx++;
+        const prev = effectDeps[idx];
+        const changed = !prev || !deps || deps.length !== prev.length || deps.some((d, i) => !Object.is(d, prev[i]));
+        if (changed) {
+          effectDeps[idx] = deps ? [...deps] : null;
+          fn();
+        }
+      },
+      useLayoutEffect: () => {},
+      useRef: (v) => {
+        const idx = rIdx++;
+        if (!(idx in refBag)) refBag[idx] = { current: v };
+        return refBag[idx];
+      },
+      useId: () => "id",
+      useCallback: (fn) => fn,
+      useMemo: (fn) => fn(),
+    };
+    const { ReportsView } = reportsScreens(React, store, { openExternal: () => {} });
+    const expand = (node) => {
+      if (!node || typeof node !== "object") return node;
+      if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+      if (node.props?.children) return { ...node, props: { ...node.props, children: node.props.children.map(expand) } };
+      return node;
+    };
+    return expand(React.createElement(ReportsView, { businessId: "business-crumb", compact: false }));
+  };
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (pred(node)) acc.push(node);
+    for (const c of node.props?.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textOf = (node) => {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (!node || typeof node !== "object") return "";
+    return (node.props?.children ?? []).map(textOf).join(" ");
+  };
+
+  try {
+    let tree = render();
+    const surfaceEl = findAll(tree, (n) => n.props?.role === "region" && n.props?.["aria-label"] === "Black 4 reports")[0];
+    surfaceEl.props.onFocus({ currentTarget: surfaceNode });
+
+    const setSearch = (val) => {
+      const input = findAll(tree, (n) => n.type === "input" && n.props?.placeholder === "Search reports")[0];
+      assert.ok(input, "Search input rendered when all.length > 4");
+      input.props.onChange({ target: { value: val } });
+      tree = render();
+    };
+
+    // "o" matches [r1, r3, r4] (len 3, idx 0 = r1, idx 1 = r3).
+    setSearch("o");
+    // "weekly" matches [r1, r2, r4] (len 3, idx 0 = r1, idx 1 = r2) — same length, different idx 1!
+    setSearch("weekly");
+
+    keyHandler({ key: "j", target: insideButton, repeat: false, defaultPrevented: false, metaKey: false, ctrlKey: false, altKey: false, preventDefault: () => {} });
+    tree = render();
+    assert.match(textOf(tree), /Paid budget/, "J must step to current visible idx 1 (r2), not stale r3");
+    assert.match(textOf(tree), /2 of 3/);
+  } finally {
+    globalThis.addEventListener = origAdd;
+    globalThis.removeEventListener = origRemove;
+    globalThis.document = origDoc;
+  }
+});

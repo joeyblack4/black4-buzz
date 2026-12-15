@@ -105,27 +105,70 @@ function reportsStore(call) {
     };
   };
 
+  const confirmMark = (businessId, reportId, result, expectedAs) => {
+    if (
+      result?.reviewId !== reportId
+      || result.ok === false
+      || typeof result.read !== "boolean"
+      || typeof result.done !== "boolean"
+      || result.done !== (expectedAs === "done")
+      || result.read !== (expectedAs !== "new")
+      || (result.businessId && result.businessId !== businessId)
+    ) {
+      throw new Error("Couldn't confirm this change.");
+    }
+    return result;
+  };
+
   // Your own read or Done on one report (mark_report): shown at once, put back if Platform Control refuses.
+  // Platform Control's mark_report("read") keeps done_version intact, so restoring a Done report to Read
+  // runs two steps: "new" (clears done_version) then "read". If step 2 fails after step 1 succeeded,
+  // local state commits the server's actual "new" state and flags err.partialState = "new" so retry is safe.
   const mark = async (businessId, reportId, as, selectedVersion) => {
     const key = markKey(businessId, reportId);
-    if (marks.get(key)?.pending) throw new Error("Already saving this report.");
+    const prevMark = marks.get(key);
+    if (prevMark?.pending) throw new Error("Already saving this report.");
     const lists = [...byBusiness.values()].filter((entry) => entry.businessId === businessId);
-    const version = selectedVersion ?? lists.flatMap((entry) => entry.reports).find((r) => r.id === reportId)?.latestVersion;
+    const matching = lists.flatMap((entry) => entry.reports).filter((r) => r.id === reportId);
+    const version = selectedVersion ?? matching[0]?.latestVersion;
+    const clearThenRead = as === "read" && (matching.some(reportsIsDone) || (prevMark?.as === "done" && prevMark.version === version));
     const edit = { as, version, pending: true, before: new Map() };
     marks.set(key, edit);
     for (const entry of lists) entry.reports = entry.reports.map((r) => r.id === reportId ? apply(businessId, r, revision) : r);
     emit();
+    let clearedOnServer = false;
     try {
-      const result = panelUnwrap(await call("mark_report", { businessId, reviewId: reportId, as }));
-      if (result?.reviewId !== reportId || result.ok === false || typeof result.read !== "boolean" || typeof result.done !== "boolean" || result.done !== (as === "done") || (result.businessId && result.businessId !== businessId)) {
-        throw new Error("Couldn't confirm this change.");
+      if (clearThenRead) {
+        confirmMark(businessId, reportId, panelUnwrap(await call("mark_report", { businessId, reviewId: reportId, as: "new" })), "new");
+        clearedOnServer = true;
       }
+      const result = confirmMark(businessId, reportId, panelUnwrap(await call("mark_report", { businessId, reviewId: reportId, as })), as);
       edit.pending = false;
       edit.revision = ++revision;
       edit.before.clear();
       return result;
     } catch (err) {
-      marks.delete(key);
+      if (clearedOnServer) {
+        edit.as = "new";
+        edit.pending = false;
+        edit.revision = ++revision;
+        for (const entry of byBusiness.values()) {
+          if (entry.businessId !== businessId) continue;
+          entry.reports = entry.reports.map((r) => {
+            if (r.id !== reportId) return r;
+            const base = edit.before.get(r) ?? r;
+            return edit.version !== undefined && base.latestVersion !== edit.version
+              ? base
+              : { ...base, read: false, done: false };
+          });
+        }
+        edit.before.clear();
+        const partial = err instanceof Error ? err : new Error(String(err ?? "Couldn't confirm this change."));
+        partial.partialState = "new";
+        throw partial;
+      }
+      if (prevMark) marks.set(key, prevMark);
+      else marks.delete(key);
       for (const entry of byBusiness.values()) entry.reports = entry.reports.map((r) => edit.before.get(r) ?? r);
       throw err;
     } finally {

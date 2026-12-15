@@ -10,13 +10,26 @@ function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
 
-// The inline conversation and the adjacent job belong to the same visit.
+// Resolve thread destinations only from the signed-in business directory.
+// Never use a report URL or a route parameter to select a different relay.
+function workspaceThreadOrigin(s) {
+  const mapping = s.current?.buzzCommunity;
+  if (!mapping) return s.origin;
+  const raw = String(mapping.communityId || mapping.host || "").trim().replace(/^relay:/, "");
+  const origin = raw.includes("://") ? raw : "https://" + raw;
+  if (!/^(?:wss|https):\/\/[^/?#\\\s@]+\/?$/i.test(origin) || !workspaceHost(origin)) return null;
+  return workspaceHost(origin) === workspaceHost(s.origin) ? s.origin : origin;
+}
+
+// The inline conversation and its workspace belong to the same visit.
 // A second requestOpen would replace the visit and discard the reply composer.
 export function workspaceThreadNavigation(ctx, nav, scope, s) {
   let sequence = 0;
+  const origin = workspaceThreadOrigin(s);
   const activeConversation = () => {
     const t = nav?.snapshot?.()?.entry?.target;
-    if (t?.kind !== "conversation" || !scope.valid(s)) return null;
+    if (t?.kind !== "conversation" || !scope.valid(s) || origin !== s.origin) return null;
+    if (t.scope?.viewer && t.scope.viewer !== ctx.relay?.snapshot?.()?.viewer) return null;
     if (t.scope?.communityOrigin && workspaceHost(t.scope.communityOrigin) !== workspaceHost(s.origin)) return null;
     return { channelId: t.inlineChannel || t.channelId, rootId: t.inline || t.threadRootId || null };
   };
@@ -24,21 +37,27 @@ export function workspaceThreadNavigation(ctx, nav, scope, s) {
     const attempt = ++sequence;
     const relay = ctx.relay?.snapshot?.();
     const refusal = { ok: false, reason: "inaccessible", canOpenChannel: !!messageId };
-    if (!scope.valid(s) || !relay?.viewer || !s.origin || workspaceHost(relay.origin) !== workspaceHost(s.origin)
+    if (!scope.valid(s) || !relay?.viewer || !origin || !s.origin || workspaceHost(relay.origin) !== workspaceHost(s.origin)
         || !nav?.open || !panelUrl || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(channelId || "")) return refusal;
     if (messageId && !/^[a-f0-9]{64}$/i.test(messageId)) return { ...refusal, reason: "malformed_thread" };
     const root = messageId?.toLowerCase();
     try {
-      const result = await nav.open({ version: 1, kind: "conversation", channelId,
-        scope: { viewer: relay.viewer, communityOrigin: s.origin },
-        ...(root ? { inline: root } : {}),
-        detail: { target: panelUrl, ...(root ? { rootId: root } : {}) } });
+      // Across communities, let Buzz check membership and open the thread
+      // without carrying a panel from the previous business into the next.
+      const destination = origin !== s.origin
+        ? fleetOpenTarget({ communityId: origin, channelId, threadId: root }, relay.viewer)
+        : { version: 1, kind: "conversation", channelId,
+          scope: { viewer: relay.viewer, communityOrigin: origin },
+          ...(root ? { inline: root } : {}),
+          detail: { target: panelUrl, ...(root ? { rootId: root } : {}) } };
+      const result = await nav.open(destination);
       if (attempt !== sequence || !scope.valid(s) || result?.status === "superseded") return { superseded: true };
       if (result !== true && result?.status !== "opened") return refusal;
+      if (origin !== s.origin) return { ok: true };
       const seen = activeConversation();
       if (nav.snapshot && (seen?.channelId !== channelId || (root && seen.rootId !== root))) return refusal;
       return { ok: true };
-    } catch { return attempt === sequence ? refusal : { superseded: true }; }
+    } catch { return attempt === sequence && scope.valid(s) ? refusal : { superseded: true }; }
   }
   return { openChannelBesidePanel, activeConversation,
     subscribeConversation: notify => nav?.subscribe?.(notify) ?? (() => {}) };
@@ -372,35 +391,45 @@ export function installWorkspace(ctx, options) {
     };
     const views = React.useMemo(() => {
       const hostUi = ctx.conversation?.ui ?? {};
-      const openChannel = ({ channelId, messageId }) => {
-        if (!channelId || !scope.valid(s)) return false;
-        const viewer = ctx.relay?.snapshot?.()?.viewer;
-        if (!viewer || !s.origin) return false;
-        void navigate(fleetOpenTarget({ communityId: s.origin, channelId, threadId: messageId }, viewer));
-        return true;
+      const threads = workspaceThreadNavigation(ctx, nav, scope, s);
+      const openReportChannel = ({ channelId, messageId }, request = {}) => {
+        if (request.businessId !== businessId) return { ok: false };
+        return threads.openChannelBesidePanel({ channelId, messageId,
+          panelUrl: panelUrlFor({ tab: "reports", businessId, params: request.params }) });
       };
       const openCoreReview = (url, asset, id) => {
         if (id && id !== businessId) return;
         const locator = reviewLocator(url);
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
-      const helpers = { workStore: work, agents, openChannel, openCoreReview, reviewsStore: reviews, reportsStore: reports,
-        Thread: hostUi.Thread, BrowserView: ctx.browser?.View, openExternal: external };
+      const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
+        Thread: hostUi.Thread, BrowserView: ctx.browser?.View, openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...workspaceThreadNavigation(ctx, lookup("navigation"), scope, s) }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff }).ContextWorkspace,
-        reports: reportsScreens(React, reports, helpers).ReportsView,
+        reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
     const show = !params.business || params.business === businessId;
     const args = show ? params : { tab };
+    // The child owns the current selection. Its complete route replaces
+    // the initial one, including when Back cleared a selection or filter.
+    const commands = React.useRef(null);
+    const registerCommands = React.useCallback(value => { commands.current = value; }, []);
+    const moveWorkspace = () => {
+      if (!scope.valid(s)) return;
+      const current = commands.current?.getParams?.() ?? args;
+      const next = target(tab, { ...current, business: businessId });
+      return compact ? navigate(next) : beside(null, next.route.params);
+    };
     const Component = tab === "reviews" ? options.getReviews?.()?.[compact ? "ReviewPanel" : "ReviewsPage"]
       : tab === "roadmap" ? options.getBoard?.() : views[tab];
     if (!Component) return h(ui.Failure, { message: "This view is unavailable.", retry: scope.reload });
-    const shared = { business, businessId, session: session(), communityOrigin: s.origin, params: args, openTab,
+    const shared = { business, businessId, registerCommands, params: args, openTab,
+      session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
       initialPath: args.path, initialDocRef: args.doc, initialMode: args.mode,
@@ -412,8 +441,8 @@ export function installWorkspace(ctx, options) {
       tab === "context" ? h(ui.IconButton, { label: "Refresh documents", glyph: "refresh", onClick: () => {
         void context.loadBusiness(businessId, { force: true }).catch(() => {});
       } }) : null,
-      compact ? h(ui.IconButton, { glyph: "external", label: "Expand workspace", onClick: () => navigate(target(tab, { ...args, business: businessId })) })
-        : last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => beside(null, { ...args, tab, business: businessId }) }, "Open in side panel") : null) },
+      compact ? h(ui.IconButton, { glyph: "external", label: "Expand workspace", onClick: moveWorkspace })
+        : last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open in side panel") : null) },
       h(Component, { ...shared, key: JSON.stringify(args) }));
   }
   function Workspace({ route, navigation, compact = false }) {

@@ -378,10 +378,44 @@ test("enroll refuses a grant for another owner, of another type, or empty, and i
 test("saveGrant writes fi-grant.json for the agent's user only, in the shape assertions() reads", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fi-enroll-"));
   try {
+    fs.writeFileSync(path.join(dir, "fi-grant-rejected.json"), JSON.stringify({ code: "invalid_grant" }), { mode: 0o600 });
     saveGrant(dir, { grant: "g-1", issuer: ISSUER, expiresAt: 42 });
     const file = path.join(dir, "fi-grant.json");
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { grant: "g-1", issuer: ISSUER, expiresAt: 42 });
-    assert.deepEqual(fs.readdirSync(dir), ["fi-grant.json"], "no temporary file left");
+    assert.deepEqual(fs.readdirSync(dir), ["fi-grant.json"], "no temporary or stale rejection file left");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("assertions records fi-grant-rejected.json on 401 invalid_grant, ignores 503, and clears on success", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fi-rej-"));
+  try {
+    const grantFile = path.join(dir, "fi-grant.json");
+    const rejectedFile = path.join(dir, "fi-grant-rejected.json");
+    saveGrant(dir, { grant: "g-1", issuer: ISSUER, expiresAt: 1900000000 });
+    let answer = { status: 503, body: { error: "temporarily_unavailable" } };
+    const next = assertions({
+      key: agent, relay: RELAY, grantFile, now: () => 1700000000,
+      fetchImpl: async () => new Response(JSON.stringify(answer.body), { status: answer.status }),
+    });
+    await assert.rejects(next(), /503/);
+    assert.equal(fs.existsSync(rejectedFile), false, "transient 503 never marks the grant rejected");
+
+    answer = { status: 401, body: { error: "invalid_grant" } };
+    await assert.rejects(next(), /401 invalid_grant/);
+    assert.equal(fs.existsSync(rejectedFile), true, "401 invalid_grant records fi-grant-rejected.json");
+    assert.equal(fs.statSync(rejectedFile).mode & 0o777, 0o600);
+    const rec = JSON.parse(fs.readFileSync(rejectedFile, "utf8"));
+    assert.equal(rec.code, "invalid_grant");
+    assert.equal(rec.status, 401);
+    assert.equal(rec.at, 1700000000);
+    assert.equal(rec.grantMtime, Math.round(fs.statSync(grantFile).mtimeMs));
+
+    const header = Buffer.from(JSON.stringify({ typ: "nip-fi-agent+jwt", alg: "ES256" })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify({ nostr_pubkey: agent.pubkey, exp: 1700000600 })).toString("base64url");
+    answer = { status: 200, body: { assertion: `${header}.${payload}.sig`, nostr_pubkey: agent.pubkey, expires_at: 1700000600 } };
+    const token = await next();
+    assert.equal(token, `${header}.${payload}.sig`);
+    assert.equal(fs.existsSync(rejectedFile), false, "a successful mint clears fi-grant-rejected.json");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

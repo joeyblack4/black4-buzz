@@ -115,10 +115,24 @@ function claims(jws) {
 }
 
 /** Assertions for one agent on one community, minted from its grant. */
-export function assertions({ key, relay, grantFile, fetchImpl = fetch, now = () => Date.now() / 1000 }) {
+export function assertions({ key, relay, grantFile, rejectedFile = path.join(path.dirname(grantFile), "fi-grant-rejected.json"), fetchImpl = fetch, now = () => Date.now() / 1000 }) {
   let cached = null;
   let pending = null;
+  function markRejected(code, status, grantMtime) {
+    if (!rejectedFile) return;
+    try {
+      const tmp = `${rejectedFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ code, status, at: Math.floor(now()), grantMtime: Math.round(grantMtime) }), { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, rejectedFile);
+    } catch {}
+  }
+  function clearRejected() {
+    if (!rejectedFile) return;
+    try { fs.unlinkSync(rejectedFile); } catch {}
+  }
   async function mint() {
+    const grantStat = fs.statSync(grantFile);
     const grant = JSON.parse(fs.readFileSync(grantFile, "utf8"));
     if (!grant?.grant || !grant?.issuer) throw Object.assign(new Error("no agent grant"), { code: "no_grant" });
     const url = grant.issuer.replace(/\/+$/, "") + ASSERTION_PATH;
@@ -132,12 +146,15 @@ export function assertions({ key, relay, grantFile, fetchImpl = fetch, now = () 
     let json = null;
     try { json = JSON.parse(text); } catch {}
     if (response.status !== 200) {
-      throw Object.assign(new Error(`sign-in server refused: ${response.status} ${json?.error || ""}`.trim()), { code: json?.error || `http_${response.status}`, status: response.status });
+      const code = json?.error || `http_${response.status}`;
+      if (code === "invalid_grant" || response.status === 401) markRejected(code, response.status, grantStat.mtimeMs);
+      throw Object.assign(new Error(`sign-in server refused: ${response.status} ${json?.error || ""}`.trim()), { code, status: response.status });
     }
     const { header, payload } = claims(json.assertion);
     if (json.nostr_pubkey !== key.pubkey || payload.nostr_pubkey !== key.pubkey || header.typ !== AGENT_JWT) {
       throw Object.assign(new Error("sign-in server answered for another key"), { code: "mismatch" });
     }
+    clearRejected();
     return { assertion: json.assertion, expiresAt: Number(json.expires_at) || payload.exp };
   }
   return async function current() {
@@ -192,6 +209,7 @@ export function saveGrant(dir, { grant, issuer, expiresAt }) {
   fs.writeFileSync(tmp, JSON.stringify({ grant, issuer, expiresAt }), { mode: 0o600 });
   fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, file);
+  try { fs.unlinkSync(path.join(dir, "fi-grant-rejected.json")); } catch {}
 }
 
 // ------------------------------------------------------------- WebSocket frames

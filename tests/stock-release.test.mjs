@@ -34,7 +34,8 @@ esac
   const result = pack(previous);
   assert.equal(result.status, 0, result.stderr);
   const code = readFileSync(join(dir, core));
-  assert.ok(code.includes("const STOCK_BUZZ_DOWNLOAD = true;"));
+  assert.ok(code.includes(previous), "packed minified Core pins the previous production SHA-256");
+  assert.ok(code.length < readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url)).length, "packed Core is minified");
   const { stockUpdateChecks } = await import("data:text/javascript;base64," + code.toString("base64"));
   const base = "https://github.com/joeyblack4/black4-buzz/releases/download/stable-2026-12-01-0123456/";
   const feed = {

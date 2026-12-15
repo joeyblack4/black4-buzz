@@ -101,8 +101,9 @@ jobs:
           previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "black4-core.json") | .digest | ltrimstr("sha256:")')
           mkdir "$RUNNER_TEMP/source"
           git archive "$TARGET_SHA" plugins/black4 plugins/subscriptions | tar -x -C "$RUNNER_TEMP/source"
+          npm install --prefix "$RUNNER_TEMP/esbuild" --no-fund --no-audit esbuild@0.25.5
           cd "$RUNNER_TEMP/source"
-          node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
+          ESBUILD_BIN="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
       - name: Publish and verify the two pinned downloads
         if: steps.resolve.outputs.stock == 'true'
         env:

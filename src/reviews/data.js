@@ -7,6 +7,14 @@
 // a person's click or key press) and its Undo window; disposing the module
 // cancels every decision still waiting, so nothing is sent after that.
 
+
+/** Buzz's web view, where it can show a page, else null. Buzz calls it available
+ * only on a Mac, but the desktop app draws it on Windows too, and there a still
+ * picture of the page is all a review has without it: no text to copy, no links,
+ * nothing to open. Linux and Buzz in a web browser have no such view. */
+const pageView = (browser, { navigator = globalThis.navigator, desktop = globalThis.isTauri } = {}) =>
+  browser?.View && (browser.available || (desktop && /^Win/i.test(navigator?.platform ?? ""))) ? browser.View : null;
+
 /** The Black 4 review card's private part of a tool result (Platform Control
  * REVIEW_CARD_META_KEY). */
 const REVIEW_CARD_META = "ai.black4/review-card";
@@ -93,6 +101,7 @@ function reviewQueueOf(result) {
 function reviewOrder(queue) {
   return reviewGroups(queue).flatMap((group) => group.items);
 }
+const reviewSaysWhose = (entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName);
 /** Every waiting item in the order the server listed them. */
 function reviewListed(queue) {
   const out = [];
@@ -110,6 +119,8 @@ function reviewListed(queue) {
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
   }
+  // Once the server says whose some are, one it says nothing about is nobody's yet.
+  if (out.some(reviewSaysWhose)) for (const entry of out) if (!reviewSaysWhose(entry)) entry.assignedToMe = false;
   return out;
 }
 
@@ -151,14 +162,36 @@ function reviewAssigneeLabel(entry) {
 function reviewHasAssignees(queue) {
   if (!queue || typeof queue !== "object") return false;
   if (Number.isInteger(queue.assignedToMe) || Number.isInteger(queue.assignedToMeCount)) return true;
-  return reviewListed(queue).some((entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName));
+  return reviewListed(queue).some(reviewSaysWhose);
 }
 
-/** Whether an entry matches the active assignee filter ("all" or "mine"). */
+/** Whether an entry matches the active assignee filter ("all" or "mine"). One that doesn't say whose it is (approved
+ * work to follow up) is never hidden by the filter. */
 function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
-  if (!assignee || assignee === REVIEW_ASSIGNEE_ALL) return true;
-  if (assignee === REVIEW_ASSIGNEE_MINE) return entry?.assignedToMe === true;
-  return true;
+  if (assignee !== REVIEW_ASSIGNEE_MINE) return true;
+  const whose = reviewAssigneeOf(null, entry);
+  return whose.assignedToMe === true || (whose.assignedToMe === null && !whose.userId && !whose.name);
+}
+
+/** Whose decisions Reviews shows: mine unless the person chose everyone's, remembered on this computer. The page, the
+ * side panel, the sidebar's count and the dock's badge all read this one choice, so they always agree. */
+const REVIEW_ASSIGNEE_KEY = "black4.reviews.assignee.v1";
+function reviewAssigneeChoice(storage) {
+  const disk = () => { try { return (typeof storage === "function" ? storage() : storage) ?? null; } catch { return null; } };
+  const listeners = new Set();
+  let value = REVIEW_ASSIGNEE_MINE;
+  try { if (disk()?.getItem(REVIEW_ASSIGNEE_KEY) === REVIEW_ASSIGNEE_ALL) value = REVIEW_ASSIGNEE_ALL; } catch {}
+  return {
+    get: () => value,
+    set(next) {
+      const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : REVIEW_ASSIGNEE_MINE;
+      if (chosen === value) return;
+      value = chosen;
+      try { disk()?.setItem(REVIEW_ASSIGNEE_KEY, chosen); } catch {}
+      for (const listener of [...listeners]) listener();
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  };
 }
 
 /** Whether a review item should trigger an unread notification for the current
@@ -187,6 +220,8 @@ function reviewGoalsOf(value) {
   }
   return out;
 }
+/** How many reviews wait behind a choice, and how many of them are mine (left out by an older server, which doesn't say). */
+const reviewChoiceCounts = (row) => ({ count: Number.isInteger(row?.reviews) && row.reviews > 0 ? row.reviews : 0, ...(Number.isInteger(row?.mine) && row.mine >= 0 ? { mine: row.mine } : {}) });
 /** The Goal filter's choices, as the server counts them for this queue
  * (Platform Control's top-level `goals` and `noGoal`, which ignore the goal
  * asked for): `{ goals: [{ path, title, count }], noGoal }`. The queue is
@@ -195,8 +230,8 @@ function reviewGoalChoices(queue) {
   const goals = [];
   for (const goal of Array.isArray(queue?.goals) ? queue.goals : []) {
     const [known] = reviewGoalsOf([goal]);
-    const count = Number.isInteger(goal?.reviews) && goal.reviews > 0 ? goal.reviews : 0;
-    if (known && count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, count });
+    const counts = reviewChoiceCounts(goal);
+    if (known && counts.count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, ...counts });
   }
   return { goals, noGoal: Number.isInteger(queue?.noGoal) && queue.noGoal > 0 ? queue.noGoal : 0 };
 }
@@ -206,6 +241,35 @@ function reviewGoalNow(choices, chosen) {
   if (!choices.goals.length || !chosen || chosen === REVIEW_ALL_GOALS) return REVIEW_ALL_GOALS;
   if (chosen === REVIEW_NO_GOAL) return choices.noGoal ? REVIEW_NO_GOAL : REVIEW_ALL_GOALS;
   return choices.goals.some((goal) => goal.path === chosen) ? chosen : REVIEW_ALL_GOALS;
+}
+/** The Job or Label filter's choices, as the server counts them (`jobs` and `labels`): `[{ id, name, count, mine }]`.
+ * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. */
+function reviewNamedChoices(rows) {
+  const out = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = typeof row?.id === "string" ? row.id.trim().slice(0, 200) : "";
+    const counts = reviewChoiceCounts(row);
+    if (id && id !== REVIEW_ANY && counts.count && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
+  }
+  return out;
+}
+const REVIEW_ANY = "all";
+/** The job or label in force: the one chosen, while the queue still has it; else all. */
+const reviewNamedNow = (choices, chosen) => (chosen && choices.some((choice) => choice.id === chosen) ? chosen : REVIEW_ANY);
+/** What one menu offers: the counts of the list on screen (`now`), which follow the other menus' choices, plus the one
+ * chosen when nothing is left behind it. Null when the queue has none at all, so a menu doesn't come and go with the others. */
+function reviewMenuChoices(all, now, chosen) {
+  if (!all.length) return null;
+  if (!now || now.some((choice) => choice.id === chosen)) return now ?? all;
+  const gone = all.find((choice) => choice.id === chosen);
+  return gone ? [...now, { ...gone, count: 0, mine: 0 }] : now;
+}
+/** The Goal menu's choices in the same shape as the others, "No goal" last. */
+function reviewGoalOptions({ goals, noGoal } = { goals: [], noGoal: 0 }) {
+  if (!goals.length && !noGoal) return [];
+  // Only how many serve no goal is known, not whose: beside counts of your own it shows none.
+  const whose = goals.some((goal) => goal.mine !== undefined) ? { mine: 0 } : {};
+  return [...goals.map(({ path, title, ...counts }) => ({ id: path, name: title, ...counts })), ...(noGoal ? [{ id: REVIEW_NO_GOAL, name: "No goal", count: noGoal, ...whose }] : [])];
 }
 /** Whether an entry serves `goal` (a path, "none" or "all"). */
 function reviewServes(entry, goal) {
@@ -242,7 +306,8 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
   const lane = (entries, count, stuck) => {
     const all = Array.isArray(entries) ? entries : [];
     const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
-      && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+      // The server narrows approved work by the goal asked for and doesn't list each one's goals.
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
       total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
@@ -293,19 +358,27 @@ function reviewGroups(queue) {
  * businessName, count }]`. The queue lists at most 50 items, so counting what
  * it lists shows too few and drops businesses: the server's own `businesses`
  * counts come first. An older server sends none; then what is listed is
- * counted, which is all there is. */
+ * counted, which is all there is. `mine`: those assigned to this person. */
 function reviewBusinessCounts(queue) {
+  const listedMine = new Map(), told = reviewHasAssignees(queue);
+  for (const entry of reviewListed(queue)) if (reviewMatchesAssignee(entry, REVIEW_ASSIGNEE_MINE)) listedMine.set(entry.businessId, (listedMine.get(entry.businessId) ?? 0) + 1);
   if (Array.isArray(queue?.businesses)) {
     const out = [];
     for (const business of queue.businesses) {
       const businessId = typeof business?.businessId === "string" ? business.businessId : "";
       const count = Number.isInteger(business?.decisions) && business.decisions > 0 ? business.decisions : 0;
       if (!businessId || !count || out.some((known) => known.businessId === businessId) || out.length >= 200) continue;
-      out.push({ businessId, businessName: plain(business.businessName, 120) || businessId, count });
+      const mine = Number.isInteger(business.mine) && business.mine >= 0 ? business.mine : told ? listedMine.get(businessId) ?? 0 : count;
+      out.push({ businessId, businessName: plain(business.businessName, 120) || businessId, count, mine });
     }
     return out;
   }
-  return reviewGroups(queue).map((group) => ({ businessId: group.businessId, businessName: group.businessName, count: group.items.length }));
+  return reviewGroups(queue).map((group) => ({ businessId: group.businessId, businessName: group.businessName, count: group.items.length, mine: listedMine.get(group.businessId) ?? 0 }));
+}
+/** How many decisions wait across every business, for the assignee scope in force. */
+function reviewWaitingCount(queue, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (Number.isInteger(queue?.total) && (assignee !== REVIEW_ASSIGNEE_MINE || !reviewHasAssignees(queue))) return Math.max(0, queue.total);
+  return reviewBusinessCounts(queue).reduce((sum, business) => sum + (assignee === REVIEW_ASSIGNEE_MINE ? business.mine : business.count), 0);
 }
 
 /** A title that names no decision ("Review this document"): the review's own
@@ -565,6 +638,46 @@ function reviewOrigin(review, item) {
   return Object.fromEntries(Object.entries(out).filter(([, value]) => value));
 }
 
+/** The job behind a review, `{ id, name }`, when the answer names it. Black 4 staff get it on every
+ * review; a customer's answer leaves it out, and reviewJobs finds it. */
+function reviewJobOf(review, item) {
+  const job = item?.job ?? review?.job ?? item?.origin?.job ?? review?.origin?.job;
+  const id = job?.jobId ?? job?.id;
+  if (typeof id !== "string" || !id.trim()) return null;
+  return { id: id.trim(), name: plain(job.jobName ?? job.name ?? "", 200) || "Job" };
+}
+
+/** Finds the job behind a review from the business's own list (list_reviews names it for everyone who
+ * may see the review). One read per business, again after a minute only for a review it doesn't hold. */
+function reviewJobs(call, { now = () => Date.now(), keepMs = 60_000 } = {}) {
+  let held = new Map(); // businessId -> { at, jobs, reading }
+  const of = (businessId) => { if (!held.has(businessId)) held.set(businessId, { at: 0, jobs: new Map(), reading: null }); return held.get(businessId); };
+  return {
+    note(businessId, assetId, job) { if (businessId && assetId && job?.id) of(businessId).jobs.set(assetId, { id: job.id, name: job.name || "Job" }); },
+    peek: (businessId, assetId) => held.get(businessId)?.jobs.get(assetId) ?? null,
+    async find(businessId, assetId) {
+      const known = held, entry = of(businessId);
+      if (entry.jobs.has(assetId)) return entry.jobs.get(assetId);
+      if (entry.reading || now() - entry.at >= keepMs) {
+        entry.reading ??= (async () => {
+          try {
+            const answer = await call("list_reviews", { businessId, limit: 100 });
+            const value = answer?.isError ? null : readAnswer(answer);
+            for (const row of (value?.data ?? value)?.reviews ?? []) {
+              if (typeof row?.id !== "string" || entry.jobs.has(row.id)) continue;
+              entry.jobs.set(row.id, reviewJobOf({ job: row.job ?? row.producer?.job }));
+            }
+          } catch { /* the review reads fine without it */ } finally { entry.at = now(); entry.reading = null; }
+        })();
+        await entry.reading;
+      }
+      // Signed out meanwhile: nothing of the last account comes back.
+      return known === held ? entry.jobs.get(assetId) ?? null : null;
+    },
+    reset() { held = new Map(); },
+  };
+}
+
 /** `madeBy` as words: the agent key Platform Control appends
  * (" [nostr:<hex>]") is left out; the key is shown as the agent's profile. */
 function reviewMadeBy(value) {
@@ -702,6 +815,16 @@ async function retryReviewRead(run, current, { now = Date.now, setTimer = setTim
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   undoMs = REVIEW_UNDO_MS, timeoutMs = REVIEW_DECIDE_TIMEOUT_MS } = {}) {
+  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 80, pictures: 40 };
+  const setBounded = (map, key, value, max) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
@@ -820,40 +943,48 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const entry of [...(value.blocked ?? []), ...(value.stalled ?? [])]) remember(entry.assetId, entry.businessId);
     changed();
     // The narrower answers follow the whole queue's poll.
-    for (const key of scoped.keys()) {
-      const [businessId, goal] = key.split("|");
-      readScoped({ businessId: businessId || null, goal: goal || REVIEW_ALL_GOALS }).catch(() => {});
-    }
+    for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
-  const scopeKey = ({ businessId, goal } = {}) => `${businessId ?? ""}|${goal && goal !== REVIEW_ALL_GOALS ? goal : ""}`;
-  /** Reads the queue for one business and/or one goal (the server filters
-   * and counts: the queue is capped). Neither: the whole queue. */
-  const readScoped = ({ businessId = null, goal = REVIEW_ALL_GOALS } = {}) => {
-    const key = scopeKey({ businessId, goal });
-    if (key === "|") return readQueue();
-    const known = scoped.get(key) ?? { queue: null, error: null, flight: null };
+  /** One way to write each narrowing: nothing chosen is left out. */
+  const scopeOf = ({ businessId, goal, job, label } = {}) => ({ ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+    ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
+  const WHOLE = "{}";
+  const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
+  /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
+   * the capped list and "Assigned to me" never says there are none. */
+  const listed = async (scope) => reviewQueueOf(await read("review_queue", { ...scope, ...QUEUE_ARGS }));
+  /** Reads the queue for one business, goal, job and/or job label (the server filters
+   * and counts: the queue is capped). None: the whole queue. */
+  const readScoped = (asked) => {
+    const scope = scopeOf(asked);
+    const key = scopeKey(scope);
+    if (key === WHOLE) return readQueue();
+    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null };
     if (known.flight) return known.flight;
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false, kind: "review" }));
+        const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
+        // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
+        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
       finally { known.flight = null; if (at === epoch) changed(); }
     })();
-    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(scoped.keys().next().value);
+    // A menu's answer makes room first: a business's own list is what its menus are read from.
+    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(([...scoped].find(([, kept]) => Object.keys(kept.scope).some((part) => part !== "businessId")) ?? [...scoped][0])[0]);
     scoped.set(key, known);
     return known.flight;
   };
-  /** The last answer for one business and/or goal, or null before it is read. */
-  const scopedQueue = (scope) => (scopeKey(scope) === "|" ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
+  /** The last answer for one narrowing, or null before it is read. */
+  const scopedQueue = (scope) => (scopeKey(scope) === WHOLE ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
   const scopedError = (scope) => scoped.get(scopeKey(scope))?.error ?? null;
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", { embed: false, kind: "review" }));
+      const data = await listed({});
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;
@@ -876,19 +1007,19 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       } else tokens.delete(id);
       const after = meta?.previews?.[item.key];
       const before = meta?.beforePreviews?.[item.key];
-      if (after || before) previews.set(id, { after, before }); else previews.delete(id);
+      if (after || before) setBounded(previews, id, { after, before }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
       // Captures of the item's page (and of its before page), desktop width.
       const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
-      if (capture || beforeCapture) captures.set(id, { capture, beforeCapture }); else captures.delete(id);
+      if (capture || beforeCapture) setBounded(captures, id, { capture, beforeCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
       else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
     }
-    reviews.set(key, { data, readAt: now() });
+    setBounded(reviews, key, { data, readAt: now() }, REVIEW_CACHE_LIMITS.reviews);
     changed();
     return data;
   };
@@ -1055,11 +1186,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     pending.then((src) => {
       if (!isCurrent(at)) return;
       imageFlights.delete(cacheKey);
-      if (images.size >= 80) images.delete(images.keys().next().value);
-      images.set(cacheKey, pending);
+      setBounded(images, cacheKey, pending, REVIEW_CACHE_LIMITS.images);
       if (!src) return;
-      if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
-      pictures.set(cacheKey, src);
+      setBounded(pictures, cacheKey, src, REVIEW_CACHE_LIMITS.pictures);
       changed();
     });
     return pending;
@@ -1099,8 +1228,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
         .then((src) => {
           if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
-          if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
-          pictures.set(fileKey, src);
+          setBounded(pictures, fileKey, src, REVIEW_CACHE_LIMITS.pictures);
         });
     }
     return ready ?? null;

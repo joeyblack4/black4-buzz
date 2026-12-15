@@ -256,25 +256,21 @@ function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, provi
 }
 
 /** The agent's status, in Buzz's words. `tone` is a kit StatusBadge tone; a wait is never a warning colour.
- *  working — in effect. waiting — delegated, the person hasn't accepted. later — recorded but not in effect yet
- *  (Platform Control keeps a person's or staff agent inert until the new permissions are enabled): `detail` is the
- *  one line under the badge, `more` says what is true until then and after. revoked — refused from its next request. */
-function bindingStatus(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
+ *  working — in effect. waiting — delegated, the person hasn't accepted; the agent works as it did before until they do.
+ *  later — recorded but not in effect yet (Platform Control does this for staff agents): `detail` is the one line
+ *  under the badge, `more` says what is true until then. revoked — refused from its next request. */
+function bindingStatus(binding, { people = [], viewerEmail = null } = {}) {
   const none = { detail: null, more: null, rowNote: null };
   if (binding.revokedAt) return { ...none, id: "revoked", label: "Revoked", tone: "stopped", detail: "Stopped. Black 4 can turn it back on." };
   if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) {
     const who = bindingWho(binding.principal?.email, { people, viewerEmail });
-    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown" };
+    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown", detail: "It keeps working as it did before until then." };
   }
   if (binding.inEffect === false) {
     const builder = bindingWho(binding.builtBy, { people, viewerEmail, displayName: binding.builtByName ?? null });
-    const person = binding.worksFor === "person" ? bindingWho(binding.principal?.email, { people, viewerEmail }) : builder;
-    const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
-    const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
-    const until = binding.worksFor === "staff" ? `Until then: acts as ${builder.name}.` : `Until then: acts as ${builder.name} everywhere ${builder.works}. After: ${only}, only what ${person.name} chose.`;
-    return { id: "later", label: "Starts after the pilot", tone: "unknown",
-      detail: "Recorded, starts when the new permissions are enabled.", more: until,
-      rowNote: binding.worksFor === "staff" ? `until the pilot ends, it acts as ${builder.name}` : `until the pilot ends, it acts as ${builder.name} everywhere ${builder.works}` };
+    const acts = binding.worksFor === "staff" ? `acts as ${builder.name}` : `acts as ${builder.name} everywhere ${builder.works}`;
+    return { id: "later", label: "Recorded", tone: "unknown",
+      detail: "Saved, but not in effect yet.", more: `For now it ${acts}.`, rowNote: `for now it ${acts}` };
   }
   return { ...none, id: "working", label: "Working", tone: "ok", detail: null };
 }
@@ -429,7 +425,7 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
   if (draft.worksFor === "staff") return [
     `${draft.label || "It"} answers Black 4 staff only and never a customer.`,
-    "It starts after the pilot. Until then it acts as you.",
+    "For now it acts as you.",
   ];
   if (draft.worksFor === "team") {
     const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
@@ -450,12 +446,12 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   const tools = draft.allTools === true ? [] : (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: toolNames }));
   if (who.you) return [
     "It's yours: nobody needs to accept it.",
-    draft.allTools === true ? "It can use everything you can use, starting when the new permissions are enabled."
-      : tools.length ? `It can use ${tools.join(" and ")} within your access, starting when the new permissions are enabled.` : "It works within your access, starting when the new permissions are enabled.",
+    draft.allTools === true ? "It can use everything you can use, from its next request."
+      : tools.length ? `It can use ${tools.join(" and ")} within your access, from its next request.` : "It works within your access, from its next request.",
     "Your own email and calendar stay closed until you approve them in your profile.",
   ];
   return [
-    `${first} gets a request to accept.`,
+    `${first} gets a request to accept. Until then it keeps working as it does now.`,
     draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
       : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
     `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
@@ -538,8 +534,9 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   if (viewer.email) {
     peopleByEmail.set(viewer.email.toLowerCase(), { email: viewer.email, name: viewer.name ?? null, staff: !!viewer.staff });
   }
-  const toolsById = new Map();
-  const seatTools = [];
+  // What can be chosen one by one: the list Platform Control checks a choice against (list_customer_access), or what
+  // it finds when this viewer can't read that. The data warehouse is never chosen on its own: "all tools" carries it.
+  const listed = new Map(), found = new Map();
 
   if (businessId) {
     const reads = [];
@@ -572,8 +569,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
           const label = conn.label || bindingConnectorLabel(conn.provider) || id;
           names[id] = label;
           if (conn.provider) providers[id] = conn.provider;
-          toolsById.set(id, { id, name: label, provider: conn.provider ?? undefined, description: bindingConnectorLabel(conn.provider) ?? undefined });
-          if (!seatTools.includes(id)) seatTools.push(id);
+          listed.set(id, { id, name: label, provider: conn.provider ?? undefined, description: bindingConnectorLabel(conn.provider) ?? undefined });
         }
       }, () => {}));
     }
@@ -587,20 +583,21 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
         const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
         if (!names[id]) names[id] = fallbackLabel;
         if (provider && !providers[id]) providers[id] = provider;
-        if (!toolsById.has(id)) toolsById.set(id, { id, name: names[id], provider, description: conn.brand ?? undefined });
-        else if (provider && !toolsById.get(id).provider) toolsById.get(id).provider = provider;
-        if (!seatTools.includes(id)) seatTools.push(id);
+        if ([conn.connector, conn.catalogId].some((kind) => /mdw-warehouse$/.test(kind ?? ""))) continue;
+        found.set(id, { id, provider, description: conn.brand ?? undefined });
       }
     }, () => {}));
     await Promise.all(reads);
   }
 
+  const tools = listed.size ? [...listed.values()].map((tool) => ({ ...tool, provider: tool.provider ?? found.get(tool.id)?.provider }))
+    : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
     bindings,
     people: [...peopleByEmail.values()],
-    tools: [...toolsById.values()],
-    seatTools,
+    tools,
+    seatTools: tools.map((tool) => tool.id),
     names,
     providers,
   };

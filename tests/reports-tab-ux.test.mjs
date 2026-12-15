@@ -966,8 +966,10 @@ test("marking an older report Keep as read preserves its position and visible Re
   assert.equal(store.stateOf("business-crumb", "me").reports.find((r) => r.id === "r-old-new").read, true, "opening an unread report automatically marks it read");
   assert.doesNotMatch(textOf(tree), /Fresh report 1/);
 
-  // Clicking Next report inside the overflow menu advances cleanly to 6 of 13 (Recent read 1), not bottom of list!
-  findAll(tree, (n) => n.props?.role === "menuitem" && textOf(n).trim() === "Next report")[0].props.onClick();
+  // Next report, in the bar, advances cleanly to 6 of 13 (Recent read 1), not bottom of list!
+  const step = (label) => findAll(tree, (n) => n.type === "button" && n.props?.["aria-label"] === label);
+  assert.equal(step("Previous report").length, 1);
+  step("Next report")[0].props.onClick();
   tree = renderCompact();
   assert.match(textOf(tree), /6 of 13/);
   assert.match(textOf(tree), /Recent read 1/);

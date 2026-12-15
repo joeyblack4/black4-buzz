@@ -435,15 +435,15 @@ function jobsScreens(React, store, helpers = {}) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const off = agents.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
   }
+  // New reviews show while the screen is open, and a decision made beside it shows at once.
+  function useLiveReviews(refresh, deps) {
+    useWorkRefresh(React, refresh, deps);
+    React.useEffect(() => helpers.onReviewDecided?.(() => { void Promise.resolve(refresh()).catch(() => {}); }), deps);
+  }
   function useReviews(businessId) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const off = reviewsStore?.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
-    React.useEffect(() => {
-      if (!businessId || !reviewsStore) return;
-      const refresh = () => { void reviewsStore.load(businessId, { force: true }).catch(() => {}); };
-      refresh();
-      return helpers.onReviewReturn?.(refresh);
-    }, [businessId]);
+    useLiveReviews(() => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
     return businessId && reviewsStore ? (reviewsStore.stateOf(businessId)?.reviews ?? []) : [];
   }
 
@@ -455,15 +455,13 @@ function jobsScreens(React, store, helpers = {}) {
       const offs = [reviewsStore?.subscribe?.(() => setTick((n) => n + 1)), reportsStore?.subscribe?.(() => setTick((n) => n + 1))];
       return () => { for (const off of offs) { try { if (typeof off === "function") off(); } catch {} } };
     }, []);
-    const refresh = () => {
+    const read = (quiet) => {
       if (!businessId || !jobId) return;
-      if (reviewsStore) void reviewsStore.load(businessId, { force: true, kind: "review", filters: { job: jobId } }).catch(() => {});
-      if (reportsStore) void reportsStore.load(businessId, { force: true, who: "all", job: jobId }).catch(() => {});
+      if (reviewsStore) void reviewsStore.load(businessId, { force: true, quiet, kind: "review", filters: { job: jobId } }).catch(() => {});
+      if (reportsStore) void reportsStore.load(businessId, { force: true, quiet, who: "all", job: jobId }).catch(() => {});
     };
-    React.useEffect(() => {
-      refresh();
-      return helpers.onReviewReturn?.(refresh);
-    }, [businessId, jobId]);
+    const refresh = () => read(false);
+    useLiveReviews(() => read(true), [businessId, jobId]);
     const reviews = businessId && jobId ? reviewsStore?.stateOf?.(businessId, { kind: "review", filters: { job: jobId } }) ?? null : null;
     const reports = businessId && jobId ? reportsStore?.stateOf?.(businessId, "all", jobId) ?? null : null;
     return {
@@ -594,6 +592,7 @@ function jobsScreens(React, store, helpers = {}) {
     const [expandedRun, setExpandedRun] = React.useState(null);
     const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
     const [allReviews, setAllReviews] = React.useState(false);
+    const [reviewLane, setReviewLane] = React.useState(null); // null: the first list with anything in it
     const [showBrief, setShowBrief] = React.useState(false);
     const [allThreads, setAllThreads] = React.useState(false);
     // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
@@ -629,6 +628,7 @@ function jobsScreens(React, store, helpers = {}) {
       setExpandedRun(null);
       setOpenNote(null);
       setAllReviews(false);
+      setReviewLane(null);
       const pane = compact ? null : jobsReadRemembered(businessId)?.pane;
       setActivePane(pane?.jobId === jobId ? { kind: "thread", key: pane.key } : null);
       setNavFailure(null);
@@ -1097,24 +1097,44 @@ function jobsScreens(React, store, helpers = {}) {
     const openReview = (rev) => {
       if (!rev?.id) return;
       const url = rev.reviewUrl || `${WORK_ORIGIN}/r/${encodeURIComponent(rev.id)}`;
-      if (helpers.openCoreReview) void helpers.openCoreReview(url, rev.id, businessId);
+      if (helpers.openCoreReview) void helpers.openCoreReview(url, rev.id, businessId, { id: job.id, name: job.name });
       else openTab?.("reviews", { businessId, params: { asset: rev.id, job: job.id } });
     };
     const reviewGroup = (label, reviews, { count = reviews.length, tone, chips } = {}) => {
-      if (!reviews.length) return null;
       const shown = allReviews ? reviews : reviews.slice(0, compact ? 5 : 10);
       return h(ui.Stack, { gap: 2 },
-        h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => h(ui.SelectRow, {
-          key: rev.id,
-          title: rev.title || "Untitled review",
-          subtitle: jobsSanitizeLine(rev.latestNote, 90) || reviewsTabProducerLine(rev.producer) || undefined,
-          meta: reviewsTabFormatAge(rev.updatedAt),
-          chips: chips?.(rev),
-          onOpen: () => openReview(rev),
-        }))),
+        h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => {
+          // The system it changes, by logo and by name, as the Reviews page shows it.
+          const mark = helpers.reviewMark?.(rev);
+          return h(ui.SelectRow, {
+            key: rev.id,
+            avatar: mark?.tile ?? h(ui.GlyphTile, { glyph: "decisions" }),
+            title: rev.title || "Untitled review",
+            subtitle: [mark?.system, jobsSanitizeLine(rev.latestNote, 90) || reviewsTabProducerLine(rev.producer)].filter(Boolean).join(" · ") || undefined,
+            meta: reviewsTabFormatAge(rev.updatedAt),
+            chips: chips?.(rev),
+            onOpen: () => openReview(rev),
+          });
+        })),
         shown.length < reviews.length
           ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllReviews(true) }, `Show all ${reviews.length}`)) : null);
     };
+    // The job's reviews, split as the Reviews page splits them (Rocha, 2026-12-15): what's yours to
+    // decide, what was approved and isn't finished, and what's over. A list with nothing in it has no tab.
+    const reviewLanes = [
+      { value: "decide", label: "To decide", reviews: waiting, count: jobRev.waiting || waiting.length, tone: "attention",
+        chips: (rev) => Number(rev.pendingDecisions) > 1 ? [{ label: `${rev.pendingDecisions} to decide`, tone: "amber" }] : undefined },
+      { value: "follow", label: "Not finished", reviews: inMotionReviews, count: inMotionReviews.length },
+      { value: "decided", label: "Decided", reviews: decidedReviews, count: decidedReviews.length },
+    ].filter((entry) => entry.reviews.length);
+    const shownLane = reviewLanes.find((entry) => entry.value === reviewLane) ?? reviewLanes[0];
+    const reviewsSection = shownLane ? h(ui.Section, { title: "Reviews", glyph: "decisions",
+      action: openTab ? h(ui.Button, { size: "sm", variant: "ghost",
+        onClick: () => openTab("reviews", { businessId, params: shownLane.value === "follow" ? { lane: "follow" } : {} }) }, "Open all Reviews") : null },
+      reviewLanes.length > 1 ? h(ui.Tabs, { variant: "segmented", label: "Show reviews", value: shownLane.value, onChange: (value) => { setReviewLane(value); setAllReviews(false); },
+        items: reviewLanes.map((entry) => ({ value: entry.value, label: `${entry.label} · ${entry.count}` })) }) : null,
+      reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane)) : null;
+    const reviewsNeedYou = waiting.length > 0 || inMotionReviews.length > 0;
     const openReportItem = (rep) => {
       if (!rep?.id) return;
       openTab?.("reports", { businessId, params: { job: job.id, reportId: rep.id } });
@@ -1144,7 +1164,7 @@ function jobsScreens(React, store, helpers = {}) {
     const newestRun = runs[0] ?? null;
     const shownRun = newestRun && !(latest && newestRun.reviewIds?.includes(latest.id)) ? newestRun : null;
     const olderRuns = runs.slice(1);
-    const historyCount = timeline.length + olderRuns.length + decidedReviews.length + resolvedQuestions.length;
+    const historyCount = timeline.length + olderRuns.length + resolvedQuestions.length;
     const nothingYet = Boolean(isProject && full && !done && !fullState.loading && !fullState.error && !logging
       && !updates.length && !resolvedThreads.length && !links.length && !jobRev.items.length && !reports.count && !runs.length);
     const linkButton = quickLink && quickLink !== pendingThread && !nothingYet
@@ -1248,13 +1268,8 @@ function jobsScreens(React, store, helpers = {}) {
             ui.Line(`It won't run until ${missing.map((skill) => skill.name).join(", ")} ${missing.length === 1 ? "is" : "are"} on${missing.some((skill) => skill.missing?.length) ? ` (waiting on ${[...new Set(missing.flatMap((skill) => skill.missing ?? []))].join(", ")})` : ""}.`),
             h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills")))
         : null,
-      // What needs a decision, then what was approved but isn't finished. Decided ones fold with the history below.
-      waiting.length || inMotionReviews.length
-        ? h(ui.Stack, { gap: 2 },
-            reviewGroup("Waiting for your OK", waiting, { count: jobRev.waiting || waiting.length, tone: "attention",
-              chips: (rev) => Number(rev.pendingDecisions) > 1 ? [{ label: `${rev.pendingDecisions} to decide`, tone: "amber" }] : undefined }),
-            reviewGroup("Approved, not finished yet", inMotionReviews))
-        : null,
+      // Reviews lead while one needs a decision or a finish; once all are decided they sit below the latest news.
+      reviewsNeedYou ? reviewsSection : null,
       // Open questions & blockers: full-width cards with actions cleanly below the text,
       // resolved ones fold with the history below.
       (openQuestions.length > 0 || resolving || recentResolved)
@@ -1282,7 +1297,7 @@ function jobsScreens(React, store, helpers = {}) {
                     h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(null); setResolveNote(""); } }, "Cancel")))
               : null,
             openQuestions.length > 0
-              ? h(ui.ListGroup, { label: "Needs an answer", count: openQuestions.length, tone: "attention", spaced: true },
+              ? h(ui.Section, { title: "Needs an answer", glyph: "alert", count: openQuestions.length }, h(ui.ListGroup, { spaced: true },
                   ...openQuestions.map((u) => {
                     const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
                     const note = jobsNoteLine(u.body, 220);
@@ -1302,7 +1317,7 @@ function jobsScreens(React, store, helpers = {}) {
                         h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, u.kind === "blocker" ? "Sorted" : "Answer"),
                       ],
                     });
-                  }))
+                  })))
               : null)
         : null,
       quickLink && quickLink === pendingThread
@@ -1312,14 +1327,14 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmThread }, "Add it"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setPendingThread(null) }, "Cancel")))
         : null,
-      said || recent.length ? h(ui.ListGroup, { label: "Latest" },
+      said || recent.length ? h(ui.Section, { title: "Latest update", glyph: "circleDot" }, h(ui.ListGroup, null,
         said ? h(ui.SelectRow, {
           key: "said",
           title: jobsSanitizeLine(said.live.text, 90) || "New message",
           subtitle: [said.live.name, said.title, workAgo(said.live.at, now())].filter(Boolean).join(" · "),
           onOpen: () => openThreadOrEmbed(said),
         }) : null,
-        ...recent.map(activityRow)) : null,
+        ...recent.map(activityRow))) : null,
       nothingYet
         ? h(ui.Stack, { gap: 4 },
             full.instructions && jobsNoteLine(full.instructions, 4000).line !== brief
@@ -1337,8 +1352,10 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       // What the job last told people: its newest report, read in Reports.
       latest
-        ? h(ui.Stack, { gap: 2 },
-            h(ui.ListGroup, { label: "Latest report", tone: reports.unread > 0 ? "attention" : undefined },
+        ? h(ui.Section, { title: "Latest report", glyph: "inbox",
+            action: reports.count > 1 && openTab
+              ? h(ui.Button, { size: "sm", variant: "ghost", onClick: () => openTab("reports", { businessId, params: { job: job.id } }) }, "All its reports") : null },
+            h(ui.ListGroup, null,
               h(ui.SelectRow, {
                 key: latest.id,
                 avatar: h(ui.GlyphTile, { glyph: "inbox", tone: "blue" }),
@@ -1347,18 +1364,15 @@ function jobsScreens(React, store, helpers = {}) {
                 meta: reviewsTabFormatAge(latest.updatedAt),
                 chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
                 onOpen: () => openReportItem(latest),
-              })),
-            reports.count > 1 && openTab
-              ? h(ui.Actions, null,
-                  h(ui.Button, { size: "sm", variant: "ghost", onClick: () => openTab("reports", { businessId, params: { job: job.id } }) }, "All its reports"))
-              : null)
+              })))
         : null,
       // A run that published the report above would only say it again.
-      shownRun ? h(ui.ListGroup, { label: "Latest result" }, runRow(shownRun))
+      shownRun ? h(ui.Section, { title: "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
+      reviewsNeedYou ? null : reviewsSection,
       // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
       resolvedThreads.length > 0
-        ? h(ui.Stack, { gap: 2 },
+        ? h(ui.Section, { title: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel", glyph: "message" },
             navFailure
               ? h(ui.Notice, {
                   title: navFailure.reason === "malformed_thread"
@@ -1378,9 +1392,7 @@ function jobsScreens(React, store, helpers = {}) {
                         : null,
                       h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
               : null,
-            h(ui.ListGroup, {
-              label: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel",
-            },
+            h(ui.ListGroup, null,
               ...(canEmbedThread && embeddable.length > 0
                 ? shownThreads.map((item) => {
                     const isActive = Boolean(activeThread && activeThread.key === item.key);
@@ -1431,13 +1443,12 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       linkButton,
       goalLabels.length > 0 && openTab
-        ? h(ui.ListGroup, { label: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps" },
-            ...goalLabels.map((goal) => h(ui.SelectRow, {
+        ? h(ui.Section, { title: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps", glyph: "radar" },
+            h(ui.ListGroup, null, ...goalLabels.map((goal) => h(ui.SelectRow, {
               key: goal.id || goal.path,
-              avatar: h(ui.GlyphTile, { glyph: "radar", tone: "green" }),
               title: goal.title,
               onOpen: () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }),
-            })))
+            }))))
         : null,
       // Everything older in one place, closed until someone wants it.
       historyCount
@@ -1445,7 +1456,6 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.Stack, { gap: 4 },
               timeline.length ? h(ui.ListGroup, { label: "Earlier updates" }, ...timeline.map(activityRow)) : null,
               olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null,
-              reviewGroup("Reviews you decided", decidedReviews),
               resolvedQuestions.length ? h(ui.ListGroup, { label: "Answered questions" },
                 ...resolvedQuestions.slice(0, 10).map((u) => h(ui.ItemCard, {
                   key: u.id,

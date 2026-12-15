@@ -83,9 +83,13 @@ function reviewsPart(ctx, bridge, services = {}) {
     hosted: services.hosted ?? bridge.hosted,
     openReview: locator => store.open(locator, { fresh: true }),
     report: bridge.reportWake,
+    // Decisions the person could still take now: the ones in the list they have open, without one saved already.
+    moreToDecide: () => !store.queue || reviewShown(store.queue, { businessId: view.filter, assignee: view.assignee }).some((entry) => store.receipt(entry.id)?.state !== "saved"),
     ...(bridge.wakeTiming ?? {}),
   });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
+  const closing = () => waker.flush();
+  globalThis.window?.addEventListener?.("pagehide", closing);
   // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
   const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });
   /** A service Buzz may not have: undefined when it is missing. */
@@ -94,7 +98,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   const pageTarget = (params) => ({ version: 1, kind: "page", pluginId, pageId: REVIEWS_PAGE, ...(params && Object.keys(params).length ? { route: { version: 1, params } } : {}) });
   // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
   const businessNames = new Map();
-  const screens = reviewScreens(React, store, { use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const jobs = reviewJobs(bridge.call);
+  const screens = reviewScreens(React, store, { jobs, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   const disposers = [];
@@ -116,25 +121,44 @@ function reviewsPart(ctx, bridge, services = {}) {
   }
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
-  // `goals`: the goal chosen per business ("" for all of them), for the session.
+  // `goals`, `jobs` and `labels`: the one chosen per business ("" for all of them), for the session.
   // `focus`: with a decision open, the list hides so the work takes the whole width.
   // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
-  let view = { filter: null, entry: null, goals: {}, assignee: REVIEW_ASSIGNEE_ALL, focus: false };
+  const assigneeChoice = bridge.assignee ?? reviewAssigneeChoice(bridge.storage);
+  let view = { filter: null, entry: null, goals: {}, jobs: {}, labels: {}, assignee: assigneeChoice.get(), focus: false };
   const viewListeners = new Set();
-  const setView = (patch) => { view = { ...view, ...patch }; for (const listener of [...viewListeners]) listener(); };
+  const setView = (patch) => {
+    view = { ...view, ...patch };
+    if (patch.assignee) assigneeChoice.set(patch.assignee);
+    for (const listener of [...viewListeners]) listener();
+  };
   /** What a person works through with this business filter (null: every
-   * business): the Goal filter's choices, the goal in force and the order of
-   * what it shows. Next, previous, bulk approve and the counts all use it. */
+   * business): what the Goal, Job and Label menus offer, the ones in force and
+   * the order of what they show. Next, previous, bulk approve and the counts all use it. */
   // The server filters and counts (the queue is capped): one answer for the
-  // business, one for the goal. Until the goal's answer arrives, what is loaded
-  // is narrowed by each review's own goals; the counts are always the server's.
+  // business, one for what is chosen. Until that one arrives, what is loaded is
+  // narrowed by each review's own goals; a job or label waits for its answer,
+  // so a list never shows (or approves) work from outside it.
   const worked = (businessId, assignee = view.assignee) => {
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
-    const choices = reviewGoalChoices(base);
-    const goal = reviewGoalNow(choices, view.goals[businessId ?? ""]);
-    const exact = goal === REVIEW_ALL_GOALS ? base : store.scopedQueue({ businessId, goal });
-    const queue = exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal, assignee }) };
+    const at = businessId ?? "";
+    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: reviewNamedChoices(base?.labels) };
+    const goal = reviewGoalNow(all.goals, view.goals[at]);
+    const job = reviewNamedNow(all.jobs, view.jobs[at]);
+    const label = reviewNamedNow(all.labels, view.labels[at]);
+    const named = job !== REVIEW_ANY || label !== REVIEW_ANY;
+    const scope = { businessId, goal, job, label };
+    const exact = !named && goal === REVIEW_ALL_GOALS ? base : store.scopedQueue(scope);
+    const now = exact && exact !== base ? exact : null;
+    const choices = {
+      // With no goal anywhere there is nothing to choose between.
+      goals: all.goals.goals.length ? reviewMenuChoices(reviewGoalOptions(all.goals), now && reviewGoalOptions(reviewGoalChoices(now)), goal) : null,
+      jobs: reviewMenuChoices(all.jobs, now && reviewNamedChoices(now.jobs), job),
+      labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels), label),
+    };
+    const waiting = named && !exact;
+    const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);
+    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
   const useWorked = (businessId, connected, assignee = view.assignee) => {
@@ -142,11 +166,19 @@ function reviewsPart(ctx, bridge, services = {}) {
     React.useEffect(() => {
       if (!connected) return;
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
-      if (work.goal !== REVIEW_ALL_GOALS) store.readScoped({ businessId, goal: work.goal }).catch(() => {});
-    }, [businessId ?? "", work.goal, connected]);
+      if (work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
+    }, [businessId ?? "", work.goal, work.job, work.label, connected]);
     return work;
   };
-  const chooseGoal = (businessId, goal) => setView({ goals: { ...view.goals, [businessId ?? ""]: goal } });
+  /** Chooses a goal, job or label (`kind`: "goals", "jobs" or "labels") for one business. */
+  const choose = (kind, businessId, id) => setView({ [kind]: { ...view[kind], [businessId ?? ""]: id } });
+  /** What the menus need, the same for the page and the side panel. `change(kind)`: the handler for one menu. */
+  const menusOf = (work, change) => ({ goal: work.goal, goals: work.choices.goals, onGoal: change("goals"), job: work.job, jobs: work.choices.jobs, onJob: change("jobs"),
+    label: work.label, labels: work.choices.labels, onLabel: change("labels") });
+  /** Where the list goes while a job's or label's answer is on its way, or didn't arrive. */
+  const narrowing = (work) => (!work.waiting ? null : work.error
+    ? h(ui.Failure, { message: "Could not load decisions.", retry: () => store.readScoped(work.scope).catch(() => {}), retryLabel: "Try again" })
+    : h(ui.Skeleton, { layout: "list" }));
   const useView = () => {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const listener = () => setTick((n) => n + 1); viewListeners.add(listener); return () => viewListeners.delete(listener); }, []);
@@ -194,6 +226,60 @@ function reviewsPart(ctx, bridge, services = {}) {
     return { link, queue: link.status === "connected" ? store.queue : null, error, retry: () => store.readQueue().then(() => setError(null), setError) };
   }
 
+  /** Deciding several at once, the same in the page and the side panel: what is picked, Approve N and Reject N (one
+   * reason for all), their countdown and Undo. `bar` takes the place of the open item's own decision bar: one Approve
+   * on screen, never two. `clear` drops the picks, as any change of what is listed does. */
+  function usePicks(order) {
+    const [picked, setPicked] = React.useState(() => new Set());
+    // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
+    const [bulk, setBulk] = React.useState(null);
+    // Reject N asks why first: one reason, sent with each.
+    const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
+    const clear = () => { setPicked(new Set()); setBulkReject(null); };
+    // Picks that left the queue (decided) drop out of the selection.
+    const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
+    const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
+    const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
+    const [, tick] = React.useState(0);
+    React.useEffect(() => {
+      if (!pending.length) return undefined;
+      const timer = setInterval(() => tick((n) => n + 1), 250);
+      return () => clearInterval(timer);
+    }, [pending.length > 0]);
+    const decideAll = async (verdict, feedback = "") => {
+      const ids = new Set(live);
+      setBulk({ ids: [], refused: [], preparing: verdict, verdict });
+      const { proposed, refused } = await decideTogether(ids, order, verdict, feedback);
+      clear();
+      setBulk({ ids: proposed, refused, preparing: false, verdict });
+    };
+    const undoAll = () => { for (const receipt of pending) store.undo(receipt.id); };
+    const words = bulk?.verdict === "rejected" ? { doing: "Rejecting", done: "rejected" } : { doing: "Approving", done: "approved" };
+    const notes = new Map((bulk?.refused ?? []).map((id) => [id, `Can't be ${words.done} here: open it to see why`]));
+    let bulkBar = null;
+    if (pending.length) {
+      bulkBar = h(ui.DecisionBar, { status: ui.Status(`${words.doing} ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((receipt) => receipt.deadline)) - Date.now()) / 1000))} s`) },
+        h(ui.Button, { key: "undo", variant: "outline", autoFocus: true, onClick: undoAll }, "Undo"));
+    } else if (bulk?.refused?.length && !live.size) {
+      bulkBar = h(ui.DecisionBar, { status: ui.Line(`${bulk.refused.length} couldn't be ${words.done} here.`) },
+        h(ui.Button, { key: "dismiss", variant: "ghost", onClick: () => setBulk(null) }, "Dismiss"));
+    } else if (live.size && bulkReject !== null) {
+      const send = () => { if (bulkReject.trim()) void decideAll("rejected", bulkReject); };
+      bulkBar = h(ui.DecisionBar, { stacked: true },
+        h(ui.TextField, { key: "why", label: live.size === 1 ? "Why reject it?" : `Why reject these ${live.size}?`, value: bulkReject, onChange: setBulkReject, rows: 3, maxLength: 8000, autoFocus: true,
+          onKeyDown: (event) => { if (event.key === "Escape") { event.stopPropagation(); setBulkReject(null); } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) send(); } }),
+        h(ui.Actions, { key: "actions" },
+          h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
+          h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
+    } else if (live.size) {
+      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`) },
+        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved", onClick: () => void decideAll("approved") }, `Approve ${live.size}`),
+        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
+        h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
+    }
+    return { live, pick, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
+  }
+
   // ---- the dock page: the list beside the item, as Activity -------------------
   // Move only the visible review between the page and panel. Never carry
   // a standalone review into a different business or put its contents in a URL.
@@ -232,16 +318,13 @@ function reviewsPart(ctx, bridge, services = {}) {
     const [opened, setOpened] = React.useState(!!workspaceParams?.asset);
     const focused = !!current.entry && current.focus === true;
     const showing = !!current.entry && (opened || focused);
-    const [picked, setPicked] = React.useState(() => new Set());
-    // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
-    const [bulk, setBulk] = React.useState(null);
-    // Reject N asks why first: one reason, sent with each.
-    const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
     const [unsaved, setUnsaved] = React.useState(false);
-    useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || !!bulkReject?.trim());
     const setEntry = (entry) => locked ? setLocal(entry) : setView({ entry });
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
+    const picks = usePicks(work.order);
+    const { live, pick, notes, bar: bulkBar } = picks;
+    useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || picks.editing);
     const first = work.order[0];
     React.useEffect(() => {
       // Nothing open, or a customer chosen whose decisions aren't the one open.
@@ -259,84 +342,40 @@ function reviewsPart(ctx, bridge, services = {}) {
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
     const here = reviewStep(order, current.entry);
-    // A new goal: its first decision opens, and picks from the old one drop.
-    const onGoal = (goal) => {
-      chooseGoal(current.filter, goal);
-      setPicked(new Set());
+    // A new goal, job or label: its first decision opens, and picks from the old one drop.
+    const onNarrow = (kind) => (id) => {
+      choose(kind, current.filter, id);
+      picks.clear();
       const next = worked(current.filter, current.assignee).order[0];
       setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
     };
     const onAssignee = (assignee) => {
-      setPicked(new Set());
-      setBulkReject(null);
+      picks.clear();
       const next = worked(current.filter, assignee).order[0];
       setView({ assignee });
       setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
     };
-    const onFilter = locked ? null : (filter) => { setPicked(new Set()); setBulkReject(null); setView({ filter, entry: null }); };
-    // Picks that left the queue (decided) drop out of the selection.
-    const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
-    const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
-    const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
-    const [, tick] = React.useState(0);
-    React.useEffect(() => {
-      if (!pending.length) return undefined;
-      const timer = setInterval(() => tick((n) => n + 1), 250);
-      return () => clearInterval(timer);
-    }, [pending.length > 0]);
-    const decideAll = async (verdict, feedback = "") => {
-      const ids = new Set(live);
-      setBulk({ ids: [], refused: [], preparing: verdict, verdict });
-      const { proposed, refused } = await decideTogether(ids, order, verdict, feedback);
-      setPicked(new Set());
-      setBulkReject(null);
-      setBulk({ ids: proposed, refused, preparing: false, verdict });
-    };
-    const undoAll = () => { for (const receipt of pending) store.undo(receipt.id); };
-    const words = bulk?.verdict === "rejected" ? { doing: "Rejecting", done: "rejected" } : { doing: "Approving", done: "approved" };
-    const notes = new Map((bulk?.refused ?? []).map((id) => [id, `Can't be ${words.done} here: open it to see why`]));
-    // Picked items take the one decision bar at the bottom, in place of the
-    // open item's own: one Approve on screen, never two.
-    let bulkBar = null;
-    if (pending.length) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Status(`${words.doing} ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((receipt) => receipt.deadline)) - Date.now()) / 1000))} s`) },
-        h(ui.Button, { key: "undo", variant: "outline", autoFocus: true, onClick: undoAll }, "Undo"));
-    } else if (bulk?.refused?.length && !live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Line(`${bulk.refused.length} couldn't be ${words.done} here.`) },
-        h(ui.Button, { key: "dismiss", variant: "ghost", onClick: () => setBulk(null) }, "Dismiss"));
-    } else if (live.size && bulkReject !== null) {
-      const send = () => { if (bulkReject.trim()) void decideAll("rejected", bulkReject); };
-      bulkBar = h(ui.DecisionBar, { stacked: true },
-        h(ui.TextField, { key: "why", label: live.size === 1 ? "Why reject it?" : `Why reject these ${live.size}?`, value: bulkReject, onChange: setBulkReject, rows: 3, maxLength: 8000, autoFocus: true,
-          onKeyDown: (event) => { if (event.key === "Escape") { event.stopPropagation(); setBulkReject(null); } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) send(); } }),
-        h(ui.Actions, { key: "actions" },
-          h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
-          h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
-    } else if (live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`) },
-        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved", onClick: () => void decideAll("approved") }, `Approve ${live.size}`),
-        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
-        h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: () => { setPicked(new Set()); setBulkReject(null); } }, "Clear"));
-    }
+    const onFilter = locked ? null : (filter) => { picks.clear(); setView({ filter, entry: null }); };
     // Picks belong to the decisions on screen: they don't follow you to the other list.
-    const onLane = (next) => { setPicked(new Set()); setBulkReject(null); setLane(next); };
+    const onLane = (next) => { picks.clear(); setLane(next); };
     let list;
     if (link.status !== "connected") list = h(NotConnected, { link });
     else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
     else if (!queue && locked && store.scopedError({ businessId: locked })) list = h(ui.Failure, {
       message: "Could not load decisions.", retry: () => store.readScoped({ businessId: locked }).catch(() => {}) });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
+    else if (work.waiting) list = narrowing(work);
     else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const following = reviewFollowUps(work.queue ?? queue, { businessId: current.filter, goal: work.goal, assignee: current.assignee }).total;
     const listHeader = link.status === "connected" && queue
       ? h(ui.Stack, { gap: 2 },
-        h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following }),
-        h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee })) : null;
+        h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following, counting: work.waiting }),
+        h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, counting: work.waiting, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee })) : null;
     // With nothing to open, the list says so once; this side stays quiet.
     const empty = lane === "follow" ? (following ? h(ui.EmptyState, { glyph: "clock", title: "Choose an item", description: "See what was approved and what's left to finish.", frame: "none" }) : null)
       : order.length ? h(ui.EmptyState, { glyph: "decisions", title: "Choose a decision", frame: "none" }) : null;
@@ -347,11 +386,12 @@ function reviewsPart(ctx, bridge, services = {}) {
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [focused ? listToggle : null, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setView({ focus: false }); } : null })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
-    const headerBadge = link.status === "connected" && queue
+    const headerBadge = link.status === "connected" && queue && !work.waiting
       ? (waitingCount > 0
         ? h(ui.Chip, { label: `${waitingCount} waiting`, tone: "blue" })
         // Approved work still open: the list's own counts say so, and "All caught up" would not be true.
-        : following ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
+        // Nor when the team's decisions wait and none is this person's.
+        : following || reviewShown(work.queue ?? queue, { businessId: current.filter, goal: work.goal }).length ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
     const listFooter = !locked && link.status === "connected" && order.length && lane === "decide"
@@ -374,16 +414,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     // The queue opens where Reviews is (the open community's business), unless the link names one.
     const [chosen, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
     const filter = workspaceBusiness?.businessId ?? chosen;
-    const [assignee, setAssignee] = React.useState(view.assignee);
     const [lane, setLane] = React.useState(params?.lane === "follow" ? "follow" : "decide");
     const [unsaved, setUnsaved] = React.useState(false);
-    useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
       if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
     }, [target]);
     const current = useView();
+    const assignee = current.assignee;
     // Opening another community moves the panel's queue with it.
     // Only a community the panel saw change: on mount, the link's business or the page's choice stands.
     const seenHost = React.useRef(current.community?.host);
@@ -396,6 +435,12 @@ function reviewsPart(ctx, bridge, services = {}) {
     const { link, queue: fullQueue, error, retry } = useQueue();
     const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
     const work = useWorked(filter, link.status === "connected", assignee);
+    const picks = usePicks(work.order);
+    useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
+    // What is picked belongs to the list on screen.
+    const relist = (change) => (value) => { picks.clear(); change(value); };
+    const onLane = relist(setLane);
+    const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
     if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, !!workspaceBusiness) });
     else {
@@ -405,15 +450,17 @@ function reviewsPart(ctx, bridge, services = {}) {
       else if (!queue && workspaceBusiness && store.scopedError({ businessId: filter })) list = h(ui.Failure, {
         message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-      else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane: setLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
+      else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
+        ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
+      else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
       const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
-        actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }) },
+        actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }), footer: lane === "decide" ? picks.bar : null },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
-          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane: setLane, waiting: waiting ?? 0, follow }) : null, list)));
+          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow, counting: work.waiting }) : null, list)));
     }
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
@@ -425,8 +472,12 @@ function reviewsPart(ctx, bridge, services = {}) {
     const current = useConnection();
     if (current.status === "idle") return ui.Dot({ label: "Approve your Black 4 sign-in in your browser" });
     if (current.status === "signed-out") return ui.Dot({ label: current.detail ? `Sign in to Black 4. ${current.detail}` : "Sign in to Black 4" });
-    if (current.status !== "connected" || !current.waiting) return null;
-    return ui.CountBadge({ count: current.waiting, label: `${current.waiting} decisions waiting for the connected Black 4 account` });
+    useStore();
+    const { assignee } = useView();
+    // The same number the list opens on: yours, or everyone's when that is what you chose to see.
+    const waiting = store.queue ? reviewWaitingCount(store.queue, assignee) : current.waiting;
+    if (current.status !== "connected" || !waiting) return null;
+    return ui.CountBadge({ count: waiting, label: assignee === REVIEW_ASSIGNEE_MINE && reviewHasAssignees(store.queue) ? `${waiting} decisions waiting for you` : `${waiting} decisions waiting for the connected Black 4 account` });
   }
 
   ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: !bridge.workspace, conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
@@ -511,19 +562,20 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
-   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
-   * Already-decided or shelved reviews are never attached as inline cards. */
-  function ReviewMessageCard({ message, open }) {
-    useStore();
-    const link = useConnection();
-    const allUrls = reviewLinksIn(message?.content);
-    const urls = reviewCardLinksIn(message?.content);
-    // Where each review was posted (including `card=0` references), so deciding it wakes the agent that posted it.
+  /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
+  function ReviewWakerNote({ allUrls, message }) {
     React.useEffect(() => {
       for (const url of allUrls) waker.note(reviewLocator(url), message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
-    if (!urls.length) return null;
+    return null;
+  }
+  /** Subscribed decision cards rendered ONLY for messages that contain expandable `/r/...` links. */
+  function ReviewMessageCardBody({ allUrls, urls, message, open }) {
+    useStore();
+    const link = useConnection();
+    React.useEffect(() => {
+      for (const url of allUrls) waker.note(reviewLocator(url), message);
+    }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
     const visibleUrls = urls.filter((url) => {
@@ -547,6 +599,20 @@ function reviewsPart(ctx, bridge, services = {}) {
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     })));
+  }
+  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
+   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
+   * Already-decided or shelved reviews are never attached as inline cards.
+   * Zero-hook fast path for messages with no `/r/` links so plain chat never
+   * subscribes to the global Reviews or connection store. */
+  function ReviewMessageCard({ message, open }) {
+    const content = message?.content;
+    if (typeof content !== "string" || !content.includes("https://app.black4.ai/r/")) return null;
+    const allUrls = reviewLinksIn(content);
+    if (!allUrls.length) return null;
+    const urls = reviewCardLinksIn(content);
+    if (!urls.length) return h(ReviewWakerNote, { allUrls, message });
+    return h(ReviewMessageCardBody, { allUrls, urls, message, open });
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });
@@ -643,8 +709,9 @@ function reviewsPart(ctx, bridge, services = {}) {
   own(bridge.status?.subscribe?.((status) => {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
+      jobs.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
-      setView({ entry: null, filter: null, community: null, assignee: REVIEW_ASSIGNEE_ALL });
+      setView({ entry: null, filter: null, community: null });
       placed = { host: null, filter: null };
       businessNames.clear();
       reportsData.reset();
@@ -659,9 +726,13 @@ function reviewsPart(ctx, bridge, services = {}) {
     ReviewsPage,
     ReviewPanel,
     waker,
+    noteJob: jobs.note,
+    onDecided: store.onDecided,
+    rowMark: screens.rowMark,
     dispose() {
       for (const dispose of disposers.splice(0)) { try { dispose(); } catch {} }
       offDecided();
+      globalThis.window?.removeEventListener?.("pagehide", closing);
       waker.dispose();
       store.dispose();
       viewListeners.clear();

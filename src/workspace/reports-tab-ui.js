@@ -46,8 +46,6 @@ function reportsScreens(React, store, helpers = {}) {
     const metaText = [group.name, reviewsTabFormatAge(report.updatedAt), positionLabel].filter(Boolean).join(" · ");
     const menuItems = [
       { label: details ? "Show report" : "Details", onSelect: () => setDetails(!details) },
-      total > 1 && onStep && position > 1 ? { label: "Previous report", onSelect: () => onStep(-1) } : null,
-      total > 1 && onStep && position < total ? { label: "Next report", onSelect: () => onStep(1) } : null,
       openExternal ? { label: "Open on web", onSelect: () => openExternal(url) } : null,
       copyText ? { label: "Copy report link", onSelect: () => copyText(url, "Report link copied") } : null,
     ].filter(Boolean);
@@ -61,7 +59,13 @@ function reportsScreens(React, store, helpers = {}) {
     const header = h(ui.PanelHeader, {
       title: null,
       navigation: backNav,
-      actions: menuItems.length ? h(ui.Menu, { label: "More report actions", variant: "ghost", items: menuItems }) : null,
+      actions: [
+        ...(total > 1 && position > 0 && onStep ? [
+          h(ui.IconButton, { key: "previous", label: "Previous report", glyph: "up", disabled: position <= 1, onClick: () => onStep(-1) }),
+          h(ui.IconButton, { key: "next", label: "Next report", glyph: "down", disabled: position >= total, onClick: () => onStep(1) }),
+        ] : []),
+        menuItems.length ? h(ui.Menu, { key: "more", label: "More report actions", variant: "ghost", items: menuItems }) : null,
+      ],
     });
     // Who can see a private report, beside its title; yours alone can be opened to everyone, after one clear question.
     const [sharing, setSharing] = React.useState(null);
@@ -137,7 +141,7 @@ function reportsScreens(React, store, helpers = {}) {
         !workState ? h(ui.PanelBody, null, h(ui.Stack, { gap: 3 }, headingBlock, h(ui.Skeleton, { layout: "item" })))
           : preview ? h(React.Fragment, null,
               h(ui.Toolbar, null, headingBlock),
-              h(ui.Fill, null, h(BrowserView, { key: preview, url: preview, storage: "black4-review-work", label: report.title || "Report" })))
+              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report" })))
           : h(ui.PanelBody, null,
               h(ui.Stack, { gap: 3 },
                 headingBlock,

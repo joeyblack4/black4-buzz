@@ -551,7 +551,8 @@ shelved, or superseded, its inline card disappears and the link still opens
 Reviews. Append `card=0` to show only the clickable link. After a decision,
 the plugin can notify the verified review agent in the original thread. When
 the publisher runs on Black 4 cloud or hardware, the thread reply names the
-decision and keeps reviewer feedback in Reviews. If the publisher or thread
+decision and keeps reviewer feedback in Reviews. Decisions for the same
+publisher and thread can share one reply. If the publisher or thread
 cannot be verified, the decision stays available in the review inbox.
 
 - **Work first.** The question, the stake and facts as chips, then the change

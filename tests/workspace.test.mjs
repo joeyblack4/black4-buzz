@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceSession, installWorkspace } from "../plugins/black4/plugin.js";
+import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -464,6 +464,33 @@ test("Core opens beside the last scoped chat from a feature page and forgets it 
   assert.equal(change, null);
 });
 
+test("a review's job opens beside the chat on screen, else on its page, and only in its own business", async () => {
+  const sim = harness();
+  let target = null, panel;
+  const seen = [], viewer = "a".repeat(64), origin = a.buzzCommunity.communityId;
+  const navigation = { snapshot: () => ({ entry: { target } }), subscribe: () => () => {}, async open(t) { seen.push(t); return { status: "opened" }; } };
+  const ctx = { ...sim.ctx, effect() {}, relay: { snapshot: () => ({ viewer, origin }) },
+    react: { createElement: (type, props) => ({ type, props }), useSyncExternalStore: (_, read) => read() },
+    pages: { register() {} }, panels: { register(p) { panel = p; } } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: k => k === "navigation" ? navigation : undefined,
+    call: async () => ({ businesses: [a, b] }), sections: { registerCard() {} } });
+  await tick();
+  assert.equal(scope.jobOpener(b.businessId, "sw_1"), null, "another business's job is not opened here");
+  assert.equal(scope.jobOpener(a.businessId, ""), null);
+  target = { kind: "conversation", channelId: "one", scope: { viewer, communityOrigin: origin } };
+  await scope.jobOpener(a.businessId, "sw_1")();
+  const chat = seen.pop();
+  assert.equal(chat.channelId, "one", "the reader keeps the chat");
+  assert.equal(panel.matches(chat.detail.target), true);
+  assert.equal(new URL(chat.detail.target).searchParams.get("job"), "sw_1");
+  target = { kind: "page", pluginId: "ai.black4", pageId: "workspace" };
+  await scope.jobOpener(a.businessId, "sw_1")();
+  const page = seen.pop();
+  assert.equal(page.pageId, "workspace");
+  assert.deepEqual(page.route.params, { job: "sw_1", business: a.businessId, tab: "jobs" });
+  scope.dispose();
+});
+
 test("unmapped customer members choose explicitly, never over a conflicting, retired or forbidden mapping", async () => {
   const origin = a.buzzCommunity.communityId;
   const unbound = { businessId: "own", name: "Orchard", status: "active" };
@@ -792,4 +819,33 @@ test("opening a job's conversation in another channel puts the job back when Buz
   assert.deepEqual([fine.repairs.length, fine.asked.length], [0, 0], "a job that stayed is left alone");
   const left = await jump({ during: (go) => go({ kind: "conversation", channelId: "alpha", scope: { viewer, communityOrigin: origin } }) });
   assert.deepEqual([left.repairs.length, left.asked.length], [0, 0], "never pulls back someone who moved on");
+});
+
+test("the Reviews row counts what Reviews opens on: yours, or everyone's once that is chosen", async () => {
+  const sim = harness();
+  let card, hear;
+  const createElement = (type, props, ...children) => ({ type, props: props ?? {}, children });
+  const ctx = { ...sim.ctx, react: { createElement, useState: value => [value, () => {}], useReducer: () => [0, () => {}], useEffect() {}, useSyncExternalStore: (_, read) => read() },
+    pages: { register() {}, snapshot: () => [] }, effect() {} };
+  const assignee = reviewAssigneeChoice(null);
+  const scope = installWorkspace(ctx, { ...sim, assignee, onQueue: fn => { hear = fn; return () => {}; }, call: async () => ({ businesses: [a,b] }),
+    sections: { registerCard: c => { card = c; } }, lookup: () => null });
+  await tick();
+  const find = node => {
+    if (Array.isArray(node)) { for (const child of node) { const found = find(child); if (found) return found; } return null; }
+    if (!node?.props) return null;
+    if (node.props.label === "Reviews") return node;
+    if (node.type?.name === "BusinessRows") return find(node.type(node.props));
+    return find(node.children);
+  };
+  const row = () => String(find(card.component({ Row: "row", target: { kind: "page" } })).props.trailing);
+  const none = row();
+  hear({ kind: "black4_review_queue", total: 49, reviews: [], businesses: [{ businessId: a.businessId, businessName: a.name, decisions: 40, mine: 3 }, { businessId: b.businessId, businessName: b.name, decisions: 9, mine: 9 }] });
+  assert.equal(row(), "3");
+  assignee.set("all");
+  assert.equal(row(), "40");
+  assignee.set("mine");
+  hear({ kind: "black4_review_queue", total: 40, reviews: [], businesses: [{ businessId: a.businessId, businessName: a.name, decisions: 40, mine: 0 }] });
+  assert.equal(row(), none, "none of yours: no number, though the team has 40");
+  scope.dispose();
 });

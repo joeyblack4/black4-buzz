@@ -15,6 +15,10 @@
 // viewer's agents runs here, waking the agent each decision names.
 
 const REVIEW_WAKE_BATCH_MS = 1500; // a bulk approval wakes each agent once
+// Batch hosted replies within the verified thread while the reviewer is still deciding.
+const REVIEW_WAKE_QUIET_MS = 20_000;
+const REVIEW_WAKE_LONGEST_MS = 90_000;
+const REVIEW_WAKE_ELSEWHERE_MS = 30 * 60_000; // kept this long while another community is open
 const REVIEW_WAKE_PLACES = 200;
 const REVIEW_WAKE_WOKEN = 2000; // decision ids remembered as handed over
 const REVIEW_WAKE_FEEDBACK = 600;
@@ -185,7 +189,8 @@ function reviewEventPlace(event) {
 
 /** Bind each saved decision to a publisher and original thread. The feed only
  * wakes local agents. A decision saved here can also mention a hosted publisher. */
-function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
+function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS,
+  quietMs = REVIEW_WAKE_QUIET_MS, longestMs = REVIEW_WAKE_LONGEST_MS, now = () => Date.now(), moreToDecide = () => true, report } = {}) {
   const places = new Map();
   const batches = new Map();
   const woken = new Set();
@@ -197,10 +202,10 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", session: connection?.session, running: snapshot?.running ?? [], agents: snapshot?.agents ?? [] };
     } catch { return { viewer: null, origin: "", running: [] }; }
   };
-  const sameView = (view) => {
-    const now = viewing();
-    return !disposed && Boolean(view.session && view.viewer && communityHost(view.origin))
-      && now.session === view.session && now.viewer === view.viewer && now.origin === view.origin;
+  const sameView = (view, closing = false) => {
+    const current = viewing();
+    return (!disposed || closing) && Boolean(view.session && view.viewer && communityHost(view.origin))
+      && current.session === view.session && current.viewer === view.viewer && current.origin === view.origin;
   };
   const localKey = (view, agent) => reviewWakeAgent(view.running, agent, view.viewer, view.origin);
   const matches = (link, saved) => link?.assetId === saved.assetId && (!link.businessId || link.businessId === saved.businessId)
@@ -210,7 +215,7 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
     && name.trim().toLowerCase() === executor.trim().toLowerCase());
   const eligibleHost = (host, saved) => reviewHostedMachine(host) && (!host.businessId || host.businessId === saved.businessId)
     && executorMatches(saved.wakeOrigin.executor, host.name);
-  const sendCloud = (batch, host) => {
+  const sendCloud = (batch, host, active) => {
     const { session } = batch;
     const outbox = session?.outbox;
     if (!outbox?.supports?.(9) || typeof outbox.sendHeld !== "function") return;
@@ -223,13 +228,13 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
     const recovery = reviewWakeRecovery(batch.decisions, batch.place.agent);
     let eventId;
     try {
-      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, () => sameView(batch));
+      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, active);
     } catch (error) {
       report?.(Object.assign(new Error(`Could not wake cloud agent ${batch.place.agent.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
       return;
     }
     if (session?.channelWrites?.delivered) {
-      void Promise.resolve(session.channelWrites.delivered(eventId, () => sameView(batch), false, false))
+      void Promise.resolve(session.channelWrites.delivered(eventId, active, false, false))
         .then(() => outbox.acknowledge?.(eventId))
         .catch((error) => {
           report?.(Object.assign(new Error(`Could not deliver cloud wake to ${batch.place.agent.slice(0, 8)}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
@@ -238,10 +243,18 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       void Promise.resolve(outbox.acknowledge(eventId)).catch(() => {});
     }
   };
-  const flush = async id => {
+  const flush = async (id, closing = false) => {
     const batch = batches.get(id);
+    if (!batch) return;
+    const current = viewing();
+    if (!batch.place.key && !closing && !disposed && current.origin !== batch.origin
+      && now() - batch.since < REVIEW_WAKE_ELSEWHERE_MS) {
+      batch.timer = setTimer(() => flush(id), quietMs);
+      return;
+    }
     batches.delete(id);
-    if (!batch || !sameView(batch)) return;
+    const active = () => sameView(batch, closing);
+    if (!active()) return;
     try {
       const { agent, channel, root, key } = batch.place;
       const events = await batch.session.readRemote([{ kinds: [9], ids: [root], "#h": [channel], limit: 1 }]);
@@ -249,12 +262,12 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
         const place = reviewEventPlace(event);
         return event.id === root && place?.channel === channel && place.root === root;
       });
-      if (!found || !sameView(batch)) return;
+      if (!found || !active()) return;
       if (key) {
         if (localKey(viewing(), agent) === key) await agents?.()?.wake?.(key, { channel, root, text: reviewWakeText(batch.decisions) });
       } else {
         const host = await hostOf(agent);
-        if (sameView(batch) && !localKey(viewing(), agent) && batch.decisions.every(saved => eligibleHost(host, saved))) sendCloud(batch, host);
+        if (active() && !localKey(viewing(), agent) && batch.decisions.every(saved => eligibleHost(host, saved))) sendCloud(batch, host, active);
       }
     } catch (error) {
       report?.(Object.assign(new Error(`Could not notify the Review agent: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
@@ -297,11 +310,19 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       batch = null;
     }
     if (!batch) {
-      batch = { viewer: view.viewer, origin: view.origin, session: view.session, place: { agent, key, channel, root }, decisions: [] };
+      batch = { viewer: view.viewer, origin: view.origin, session: view.session, place: { agent, key, channel, root }, decisions: [], since: now(), timer: null };
       batches.set(id, batch);
-      batch.timer = setTimer(() => flush(id), batchMs);
     }
     batch.decisions.push(saved);
+    if (key && batch.timer !== null) return;
+    let delay = batchMs;
+    if (!key) {
+      if (batch.timer !== null) clearTimer(batch.timer);
+      let more = true;
+      try { more = moreToDecide() !== false; } catch {}
+      delay = Math.max(0, Math.min(more ? quietMs : batchMs, batch.since + longestMs - now()));
+    }
+    batch.timer = setTimer(() => flush(id), delay);
   };
   return {
     note(link, message) {
@@ -337,9 +358,20 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       const view = viewing();
       return sameView(view) && view.running.some(agent => localKey(view, agent?.pubkey));
     },
+    /** On page hide or shutdown, deliver queued hosted replies while their relay session is still valid. */
+    flush() {
+      for (const [id, batch] of batches) {
+        if (batch.place.key) continue;
+        clearTimer(batch.timer);
+        void flush(id, true);
+      }
+    },
     dispose() {
       disposed = true;
-      for (const batch of batches.values()) clearTimer(batch.timer);
+      for (const [id, batch] of batches) {
+        clearTimer(batch.timer);
+        if (!batch.place.key) void flush(id, true);
+      }
       batches.clear();
       places.clear();
     },

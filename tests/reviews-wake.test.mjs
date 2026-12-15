@@ -426,8 +426,9 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
   asyncHostLookup = false,
   origin = ORIGIN, outboxSupports = true, reviewBuzz = null, threadId = ROOT, rootChannel = "chan-ads",
   producer = { agent: "Cloud Helper", agentKey: CLOUD_AGENT, verified: { person: true, agentKey: true } },
-  executorAgent = null, relayEvents = [] } = {}) {
+  executorAgent = null, relayEvents = [], roots = [ROOT] } = {}) {
   let clock = 2_000_000;
+  let more = false; // whether the person still has decisions in front of them
   const timers = new Map();
   let serial = 0;
   let minted = 0;
@@ -458,7 +459,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
     readRemote: async (filters) => {
       readRemoteCalls.push(filters);
       if (filters[0].authors) return relayEvents;
-      return [{ id: ROOT, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] }];
+      return roots.filter(root => filters[0].ids.includes(root)).map(id => ({ id, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] }));
     },
     outbox: {
       supports: (kind) => outboxSupports && kind === 9,
@@ -475,12 +476,13 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
   };
   const agents = { snapshot: () => ({ running, agents: [] }), wake: (key, wake) => { wakes.push({ key, ...wake }); } };
   let currentOrigin = origin;
-  const relay = { snapshot: () => ({ status: "ready", viewer: OWNER, origin: currentOrigin, session }) };
+  let currentSession = session;
+  const relay = { snapshot: () => ({ status: "ready", viewer: OWNER, origin: currentOrigin, session: currentSession }) };
   const hosted = {
     hostOf: (pk) => (asyncHostLookup ? null : (hostedMap.get(String(pk ?? "").toLowerCase()) ?? null)),
     ensureHostOf: async (pk) => hostedMap.get(String(pk ?? "").toLowerCase()) ?? null,
   };
-  const waker = reviewWaker({ agents: () => agents, relay: () => relay, hosted, setTimer, clearTimer });
+  const waker = reviewWaker({ agents: () => agents, relay: () => relay, hosted, setTimer, clearTimer, now: () => clock, moreToDecide: () => more });
   store.onDecided((saved) => waker.decided(saved));
   const advance = async (ms) => {
     clock += ms;
@@ -493,7 +495,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
     assert.ok(store.propose({ review, item, verdict, feedback }), `proposed ${key}`);
   };
   const finish = async () => { await advance(REVIEW_UNDO_MS); await advance(1500); };
-  return { store, waker, wakes, sent, acknowledged, readRemoteCalls, advance, decide, finish, setOrigin: (next) => { currentOrigin = next; } };
+  return { store, waker, wakes, sent, acknowledged, readRemoteCalls, advance, decide, finish, setOrigin: (next) => { currentOrigin = next; }, replaceSession: () => { currentSession = { ...session }; }, setMore: (next) => { more = next; } };
 }
 
 test("cloud agent bulk approval sends one short batched kind-9 reply with NIP-10 reply tag in the review thread", async () => {
@@ -513,6 +515,92 @@ test("cloud agent bulk approval sends one short batched kind-9 reply with NIP-10
   assert.match(sent[0].content, /check review_inbox/);
   assert.match(sent[0].content, /Change the hero\?/);
   assert.match(sent[0].content, /Change the price\?/);
+});
+
+function queueCloudDecision(rig, n, root = ROOT) {
+  const assetId = `rv_${n}`;
+  rig.waker.note({ assetId }, { ...posted(CLOUD_AGENT), threadRootId: root });
+  rig.waker.decided({ businessId: "business-crumb", assetId, version: 1, key: "hero", title: `Change ${n}`, verdict: "approved",
+    decision: { id: `d-${n}` }, wakeOrigin: { agent: CLOUD_AGENT, root } });
+}
+
+test("deciding one after another sends a cloud agent one message, once the person pauses, and soon after the last one", async () => {
+  const rig = cloudRig();
+  rig.setMore(true);
+  for (let n = 1; n <= 4; n++) { queueCloudDecision(rig, n); await rig.advance(0); await rig.advance(15_000); }
+  assert.equal(rig.sent.length, 0, "still going");
+  rig.setMore(false);
+  queueCloudDecision(rig, 5); await rig.advance(0);
+  await rig.advance(0);
+  await rig.advance(1500);
+  assert.equal(rig.sent.length, 1, "the last one sends them without the wait");
+  assert.match(rig.sent[0].content, /^@Cloud Helper Approved 5 items .*report back here\.$/);
+
+  // A pause of 20 seconds sends them, with more still to decide; someone who never pauses waits 90 seconds at most.
+  const paused = cloudRig();
+  paused.setMore(true);
+  queueCloudDecision(paused, 1); await paused.advance(0);
+  await paused.advance(19_000);
+  assert.equal(paused.sent.length, 0);
+  await paused.advance(1000);
+  assert.equal(paused.sent.length, 1);
+  const steady = cloudRig();
+  steady.setMore(true);
+  for (let n = 1; n <= 10; n++) { queueCloudDecision(steady, n); await steady.advance(0); await steady.advance(10_000); }
+  assert.equal(steady.sent.length, 1, "told within 90 seconds");
+  assert.match(steady.sent[0].content, /Approved 9 items/);
+});
+
+test("cloud replies for one publisher in two verified threads contain only that thread's decisions", async () => {
+  const otherRoot = "c".repeat(64);
+  const threads = cloudRig({ roots: [ROOT, otherRoot] });
+  queueCloudDecision(threads, 1);
+  queueCloudDecision(threads, 2, otherRoot);
+  await threads.advance(0);
+  await threads.advance(1500);
+  assert.equal(threads.sent.length, 2);
+  for (const [n, root] of [[1, ROOT], [2, otherRoot]]) {
+    const reply = threads.sent.find(event => event.tags.some(tag => tag[0] === "e" && tag[1] === root));
+    assert.deepEqual(reply.tags, [["h", "chan-ads"], ["e", root, "", "reply"], ["p", CLOUD_AGENT]]);
+    assert.match(reply.content, new RegExp(`Approved “Change ${n}”`));
+    assert.doesNotMatch(reply.content, new RegExp(`Change ${3 - n}`));
+  }
+});
+
+test("a message being held back is sent when Buzz closes or the plugin stops, and waits for its own community", async () => {
+  for (const end of ["flush", "dispose"]) {
+    const rig = cloudRig();
+    rig.setMore(true);
+    queueCloudDecision(rig, 1); await rig.advance(0);
+    await rig.advance(1000);
+    rig.waker[end]();
+    await settle();
+    assert.equal(rig.sent.length, 1, end);
+    await rig.advance(60_000);
+    assert.equal(rig.sent.length, 1, `${end}: never twice`);
+  }
+  const away = cloudRig();
+  away.setMore(true);
+  queueCloudDecision(away, 1); await away.advance(0);
+  await away.advance(1000);
+  away.setOrigin("wss://elsewhere.example");
+  await away.advance(40_000);
+  assert.equal(away.sent.length, 0, "never posted in another community");
+  away.setOrigin(ORIGIN);
+  await away.advance(20_000);
+  assert.equal(away.sent.length, 1);
+});
+
+test("closing during a relay check cannot send a decision after the session changes", async () => {
+  for (const end of ["flush", "dispose"]) {
+    const rig = cloudRig();
+    queueCloudDecision(rig, 1);
+    await rig.advance(0);
+    rig.waker[end]();
+    rig.replaceSession();
+    await settle();
+    assert.equal(rig.sent.length, 0, end);
+  }
 });
 
 test("cloud wake never double-wakes a local agent running here or on another person's desktop", async () => {

@@ -403,6 +403,26 @@ test("legacy Staff owns the old business card only while attached, compatible St
   assert.equal(cards.size, 1);
 });
 
+test("legacy Staff letting go while Core closes does not break Core's shutdown", async t => {
+  const cards = new Set();
+  let closing = false;
+  // Buzz refuses new contributions from a plugin it is closing.
+  const sidebar = { registerCard(card) {
+    if (closing) throw new Error("cannot create effect on inactive context");
+    cards.add(card); return () => cards.delete(card);
+  } };
+  const app = await mountPlugin(t, { sidebar, account: { kind:"staff", email:"operator@example.test" } });
+  const service = app.services.get("black4Staff");
+  await until(() => service && cards.size === 1);
+  const old = service.attach({ hosts: [] });
+  await until(() => cards.size === 0);
+  closing = true;
+  assert.doesNotThrow(() => old.dispose());
+  // The rest of the detach still ran: another Staff can connect.
+  closing = false;
+  service.attach({ hosts: [], workspaceVersion: 1 }).dispose();
+});
+
 test("cold start keeps one sign-in path and falls back to Reviews if the card fails", async t => {
   const cards = new Set();
   const app = await mountPlugin(t, { signedIn: false, sidebar: {

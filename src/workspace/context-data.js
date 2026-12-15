@@ -40,6 +40,17 @@ function contextStore(call, { now = () => Date.now() } = {}) {
 
   // Per-business state: { documents, loadedAt, loading, error, defaults, source, references, deliveries, ... }
   const byBusiness = new Map();
+  const CONTEXT_DOCS_CACHE_MAX = 80;
+  const CONTEXT_HISTORY_CACHE_MAX = 40;
+  const setBounded = (map, key, value, max) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   // Full document bodies keyed by `${businessId}|${path.toLowerCase()}`
   const docsCache = new Map();
   // Revision history keyed by `${businessId}|${path.toLowerCase()}`
@@ -151,12 +162,12 @@ function contextStore(call, { now = () => Date.now() } = {}) {
     const cached = docsCache.get(key);
     if (!force && cached?.doc && !cached.error) return cached.doc;
     return dedup(`doc:${key}`, async () => {
-      docsCache.set(key, { doc: cached?.doc ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 });
+      setBounded(docsCache, key, { doc: cached?.doc ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_DOCS_CACHE_MAX);
       emit();
       try {
         const doc = await invoke("get_context_document", { businessId, path });
         const finalKey = docKey(businessId, doc?.path ?? path);
-        docsCache.set(finalKey, { doc, loading: false, error: null, loadedAt: now() });
+        setBounded(docsCache, finalKey, { doc, loading: false, error: null, loadedAt: now() }, CONTEXT_DOCS_CACHE_MAX);
         if (finalKey !== key) docsCache.delete(key);
         // Keep the business index fresh with the latest metadata/revision.
         if (doc?.path) {
@@ -172,7 +183,7 @@ function contextStore(call, { now = () => Date.now() } = {}) {
         emit();
         return doc;
       } catch (error) {
-        docsCache.set(key, { doc: cached?.doc ?? null, loading: false, error: contextErrorText(error), loadedAt: cached?.loadedAt ?? 0 });
+        setBounded(docsCache, key, { doc: cached?.doc ?? null, loading: false, error: contextErrorText(error), loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_DOCS_CACHE_MAX);
         emit();
         throw error;
       }
@@ -186,17 +197,17 @@ function contextStore(call, { now = () => Date.now() } = {}) {
     if (!force && cached?.data && !cached.error && (!revision || cached.data.revision === revision)) return cached.data;
     return dedup(`hist:${key}:${revision ?? ""}`, async () => {
       const pending = { data: cached?.data ?? null, loading: true, error: null };
-      historyCache.set(key, pending);
+      setBounded(historyCache, key, pending, CONTEXT_HISTORY_CACHE_MAX);
       emit();
       try {
         const data = await invoke("get_context_history", { businessId, path });
         if (historyCache.get(key) !== pending) return data;
-        historyCache.set(key, { data, loading: false, error: null });
+        setBounded(historyCache, key, { data, loading: false, error: null }, CONTEXT_HISTORY_CACHE_MAX);
         emit();
         return data;
       } catch (error) {
         if (historyCache.get(key) !== pending) throw error;
-        historyCache.set(key, { data: cached?.data ?? null, loading: false, error: contextErrorText(error) });
+        setBounded(historyCache, key, { data: cached?.data ?? null, loading: false, error: contextErrorText(error) }, CONTEXT_HISTORY_CACHE_MAX);
         emit();
         throw error;
       }
@@ -258,7 +269,7 @@ function contextStore(call, { now = () => Date.now() } = {}) {
       docsCache.delete(oldKey);
       historyCache.delete(oldKey);
     }
-    docsCache.set(nextKey, { doc: saved, loading: false, error: null, loadedAt: now() });
+    setBounded(docsCache, nextKey, { doc: saved, loading: false, error: null, loadedAt: now() }, CONTEXT_DOCS_CACHE_MAX);
     historyCache.delete(nextKey);
     const entry = ensureBiz(businessId);
     const summary = { ...saved };

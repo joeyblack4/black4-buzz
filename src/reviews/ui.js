@@ -658,12 +658,13 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
+  /** The Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
+   * and `labels` are each menu's choices, or null for no menu; `counting`: the list is on its way, so nothing counts it. */
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
-    const mineCount = hasAssignees
+    const mineCount = hasAssignees && !counting
       ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
       : 0;
     const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
@@ -678,33 +679,40 @@ function reviewScreens(React, store, bridge) {
         ],
       })
       : null;
-    // The Goal filter, only when some review here serves a goal.
-    const goalPicker = goals?.goals?.length && onGoal ? h(ui.Pill, { key: "goal", label: "Goal", value: goal, onChange: onGoal, title: "Work the decisions behind one goal first",
-      options: [{ id: REVIEW_ALL_GOALS, label: "All goals" },
-        ...goals.goals.map((option) => ({ id: option.path, label: `${option.title} · ${option.count}` })),
-        ...(goals.noGoal ? [{ id: REVIEW_NO_GOAL, label: `No goal · ${goals.noGoal}` }] : [])] }) : null;
-    const goalName = goal === REVIEW_NO_GOAL ? "no goal" : goals?.goals?.find((option) => option.path === goal)?.title;
+    // Counted as the list is: yours, or everyone's.
+    const counted = (name, count) => count ? `${name} · ${count}` : name;
+    // Each only when the reviews here have one: a goal they serve, a job that made them, a label on that job.
+    const narrow = (key, name, every, value, choices, onChange, title) => (choices && onChange ? h(ui.Pill, { key, label: name, value, onChange, title,
+      options: [{ id: "all", label: every }, ...choices.map((choice) => ({ id: choice.id, label: counted(choice.name, assignee === REVIEW_ASSIGNEE_MINE && choice.mine !== undefined ? choice.mine : choice.count) }))] }) : null);
+    const narrowers = [
+      narrow("goal", "Goal", "All goals", goal, goals, onGoal, "Work the decisions behind one goal first"),
+      narrow("job", "Job", "All jobs", job, jobs, onJob, "Only what one job made"),
+      narrow("label", "Label", "All labels", label, labels, onLabel, "Only what jobs with one label made"),
+    ].filter(Boolean);
+    const nameOf = (choices, value) => choices?.find((choice) => choice.id === value)?.name;
+    // What the menus narrowed to, for an empty list's words.
+    const chosenNames = [goal === REVIEW_NO_GOAL ? "no goal" : nameOf(goals, goal), nameOf(jobs, job), nameOf(labels, label)].filter(Boolean);
     // The Customer menu: every business with decisions waiting, as the server
     // counts them (the list itself is capped), and the one chosen even when
     // its last decision has just gone.
     const businesses = reviewBusinessCounts(store.queue);
-    // Counted as the list is: yours, or everyone's.
-    const counted = (name, count) => count ? `${name} · ${count}` : name;
     const customerOptions = [{ id: REVIEW_ALL_CUSTOMERS, label: counted("All customers", reviewWaitingCount(store.queue, assignee)) },
       ...businesses.map((business) => ({ id: business.businessId, label: counted(business.businessName, assignee === REVIEW_ASSIGNEE_MINE ? business.mine : business.count) })),
       ...(filter && !businesses.some((business) => business.businessId === filter) ? [{ id: filter, label: `${filterName} · 0` }] : [])];
     // A menu only when there is another business to switch to.
     const customerPicker = onFilter && (businesses.length > 1 || filter) && businesses.some((business) => business.businessId !== filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    return { filterName, goalName, assigneePicker, customerPicker, goalPicker };
+    // Whose first, then what: each on its own line, so a long job name never splits them up.
+    const rows = [[assigneePicker, customerPicker].filter(Boolean), narrowers].filter((row) => row.length);
+    return { filterName, chosenNames, menus: rows.length ? h(Stack, { key: "menus", gap: 2 }, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
   }
 
   /** To decide, or Follow-up: shown once there is approved work to follow up,
    * so finished decisions never sit among the ones still waiting. */
-  function QueueLanes({ lane, onLane, waiting, follow }) {
+  function QueueLanes({ lane, onLane, waiting, follow, counting = false }) {
     if (!follow && lane !== "follow") return null;
     return h(Tabs, { variant: "segmented", label: "Show", value: lane, onChange: onLane,
-      items: [{ value: "decide", label: `To decide · ${waiting}` }, { value: "follow", label: `Not finished · ${follow}` }] });
+      items: [{ value: "decide", label: counting ? "To decide" : `To decide · ${waiting}` }, { value: "follow", label: counting ? "Not finished" : `Not finished · ${follow}` }] });
   }
 
   /** Approved work that isn't finished. One short line each; opening an item
@@ -729,14 +737,14 @@ function reviewScreens(React, store, bridge) {
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane }) {
+  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
     const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee });
-    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee,
+    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee,
       attention: [...follow.stuck.entries, ...follow.open.entries] });
-    const menus = filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, { key: "menus" }, assigneePicker, customerPicker, goalPicker) : null;
+    const menus = filters ? every : null;
     // What "Assigned to me" leaves out, so an empty list never reads as nothing waiting.
     const team = assignee === REVIEW_ASSIGNEE_MINE ? reviewShown(queue, { businessId: filter, goal }).length - groups.reduce((sum, group) => sum + group.items.length, 0) : 0;
     const showAll = team && onAssignee ? h(Button, { size: "sm", variant: "outline", onClick: () => onAssignee(REVIEW_ASSIGNEE_ALL) }, "Show all") : undefined;
@@ -760,17 +768,16 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length ? h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : goalName ? `Nothing to decide for ${goalName}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
+      !groups.length ? h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
         description: team ? `${team}${queue.truncated ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
         action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined }) : null,
       queue.truncated ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
-  /** The Assignee, Customer, and Goal menus alone, for a page that keeps them above its scrolling list. */
-  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee }) {
+  /** The menus alone, for a page that keeps them above its scrolling list, or while the list is on its way. */
+  function QueueFilters(props) {
     useStore();
-    const { assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee });
-    return assigneePicker || customerPicker || goalPicker ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null;
+    return queueMenus(props).menus;
   }
 
   /** Decides the picked items together (approve, or reject with one reason

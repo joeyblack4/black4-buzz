@@ -57,3 +57,9 @@ test("a row has the same shape whatever the item, and always a logo or a glyph",
   assert.equal(reviewRow(stuck).line, "Waiting on Menu agent");
   assert.equal(reviewRow(stuck, { twin: true }).line, "Weekly sweep · Waiting on Menu agent");
 });
+
+test("approved work follows the goal the server was asked for, though it lists no goals itself", () => {
+  const blocked = [{ decisionId: "d1", businessId: "b", assetId: "rv_1", key: "a", title: "One" }];
+  assert.equal(reviewFollowUps({ goal: "goals/more.md", blocked }, { goal: "goals/more.md" }).total, 1, "already narrowed by the server");
+  assert.equal(reviewFollowUps({ blocked }, { goal: "goals/more.md" }).total, 0, "a whole queue's answer says nothing about the goal");
+});

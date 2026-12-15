@@ -423,18 +423,18 @@ test("a goal is asked of the server; its answer is kept beside the whole queue, 
   await store.readQueue();
   assert.equal(store.queue.total, 44, "the whole queue: what the badge counts");
   await store.readScoped({ goal: SPRING.path });
-  assert.deepEqual(calls.filter((call) => call.name === "review_queue").map((call) => call.args), [{ embed: false, kind: "review" }, { goal: SPRING.path, embed: false, kind: "review" }]);
+  assert.deepEqual(calls.filter((call) => call.name === "review_queue").map((call) => call.args), [{ embed: false, kind: "review", sort: "assigned_first" }, { goal: SPRING.path, embed: false, kind: "review", sort: "assigned_first" }]);
   const spring = store.scopedQueue({ goal: SPRING.path });
   assert.equal(spring.goal, SPRING.path);
   assert.deepEqual(reviewShown(spring).map((entry) => entry.id), ["business-crumb/rv_menu/a", "business-crumb/rv_menu/b", "business-crumb/rv_mail/a"]);
   assert.equal(store.queue.total, 44, "the whole queue is not narrowed");
   await store.readScoped({ businessId: "business-crumb", goal: REVIEW_NO_GOAL });
-  assert.deepEqual(calls.at(-1).args, { businessId: "business-crumb", goal: "none", embed: false, kind: "review" });
+  assert.deepEqual(calls.at(-1).args, { businessId: "business-crumb", goal: "none", embed: false, kind: "review", sort: "assigned_first" });
   assert.equal(store.scopedQueue({ goal: LOYAL.path }), null, "not asked for: not read");
   // The badge's poll brings the narrower answers along.
   store.noteQueue(goalServer());
   await settle();
-  assert.deepEqual(calls.slice(-2).map((call) => call.args), [{ goal: SPRING.path, embed: false, kind: "review" }, { businessId: "business-crumb", goal: "none", embed: false, kind: "review" }]);
+  assert.deepEqual(calls.slice(-2).map((call) => call.args), [{ goal: SPRING.path, embed: false, kind: "review", sort: "assigned_first" }, { businessId: "business-crumb", goal: "none", embed: false, kind: "review", sort: "assigned_first" }]);
   store.reset();
   assert.equal(store.scopedQueue({ goal: SPRING.path }), null, "a new connection forgets them");
 });

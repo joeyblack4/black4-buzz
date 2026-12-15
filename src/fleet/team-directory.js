@@ -225,6 +225,23 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       const entry = ownerKey ? remote?.audience?.get(String(ownerKey).toLowerCase()) : null;
       return entry ? { staff: entry.kind === "staff", ...(entry.businessId ? { businessId: entry.businessId } : {}) } : null;
     },
+    /** The Black 4 cloud or hardware host currently known to run `pubkey`, or null. */
+    hostOf(pubkey) {
+      fresh();
+      const key = String(pubkey ?? "").toLowerCase();
+      return FLEET_HEX64.test(key) ? (remote?.hostAgents?.get(key)?.host ?? null) : null;
+    },
+    /** Like `hostOf`, awaiting the first host list read for this community if it has not completed yet. */
+    async ensureHostOf(pubkey) {
+      const key = String(pubkey ?? "").toLowerCase();
+      if (!FLEET_HEX64.test(key)) return null;
+      const hit = remote?.hostAgents?.get(key)?.host ?? null;
+      if (hit) return hit;
+      const where = fleetHost(community());
+      if (reading) await reading;
+      else if ((!remote || remote.community !== where) && (!failedAt || now() - failedAt >= FLEET_TEAM_RETRY_MS)) await readRemote();
+      return remote?.hostAgents?.get(key)?.host ?? null;
+    },
     /** The team of `pubkey`, or null when nothing is known yet or it isn't an agent (`agent` false). */
     teamOf(pubkey, { agent = true, relay } = {}) {
       fresh();
@@ -268,6 +285,8 @@ function fleetTeamSession() {
     teamOf: (...args) => current?.teamOf(...args) ?? null,
     ownerOf: (...args) => current?.ownerOf(...args),
     ownerTeam: (...args) => current?.ownerTeam(...args) ?? null,
+    hostOf: (...args) => current?.hostOf?.(...args) ?? null,
+    ensureHostOf: (...args) => current?.ensureHostOf?.(...args) ?? Promise.resolve(null),
   };
 }
 

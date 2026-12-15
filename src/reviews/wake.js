@@ -13,17 +13,26 @@
 // server in `_meta["ai.black4/buzz-place"]`, and this copy reads the server's
 // decision feed (`review_decision_feed`) on the badge's poll while one of the
 // viewer's agents runs here, waking the agent each decision names.
+//
+// Remote cloud/hardware agents (run via `agentctl` + `buzz-acp`, never inside
+// Buzz Desktop's `agents.snapshot().running`) can't be woken with `agents.wake`.
+// When the review's author is a known Black 4 cloud or hardware agent (never a
+// local desktop agent, to avoid double wakes), saving a decision posts one
+// short batched kind-9 reply mentioning that agent in the review's thread via
+// Buzz's native `session.outbox`.
 
 const REVIEW_WAKE_BATCH_MS = 1500; // a bulk approval wakes each agent once
 const REVIEW_WAKE_PLACES = 200;
 const REVIEW_WAKE_WOKEN = 2000; // decision ids remembered as handed over
 const REVIEW_WAKE_FEEDBACK = 600;
+const REVIEW_CLOUD_FEEDBACK = 240;
 const REVIEW_WAKE_HEX = /^[0-9a-f]{64}$/;
 /** The start_review `_meta` key the server stores a review's Buzz place under. */
 const REVIEW_PLACE_META = "ai.black4/buzz-place";
 /** The plugin-only feed of decisions on this sign-in's reviews, and its cursor on this computer. */
 const REVIEW_FEED_TOOL = "review_decision_feed";
 const REVIEW_FEED_SEEN_KEY = "ai.black4.review-decisions-seen";
+const REVIEW_PLACES_KEY = "ai.black4.review-places";
 const REVIEW_FEED_PAGES = 20; // pages read in one poll (50 decisions each)
 
 /** What start_review from `client` (an agent Buzz runs here) in `context` (its
@@ -100,19 +109,110 @@ function reviewWakeText(decisions) {
   return lines.join("\n");
 }
 
+/** Short human-readable thread reply mentioning a cloud/hardware agent for a
+ * batch of saved decisions. Kept brief so Buzz chat stays clean; the agent
+ * reads the exact decision back from Black 4 (`review_inbox` / `get_review`). */
+function reviewCloudWakeText(decisions, agentName = "") {
+  const quote = (value, max) => plain(value, max) || "";
+  const who = quote(agentName, 80);
+  const mention = who ? `@${who} ` : "";
+  const items = Array.isArray(decisions) ? decisions.filter(Boolean) : [];
+  if (!items.length) return `${mention}Decided in Black 4 Reviews — check review_inbox and follow up here.`;
+  const titleOf = (entry) => quote(entry.title, 120) || "this item";
+  if (items.length === 1) {
+    const [only] = items;
+    const title = titleOf(only);
+    const note = quote(only.feedback, REVIEW_CLOUD_FEEDBACK);
+    if (only.verdict === "approved") {
+      return `${mention}Approved “${title}” — please carry out the approved change and report back here.`;
+    }
+    if (only.verdict === "changes_requested") {
+      return `${mention}Asked for changes on “${title}”${note ? `: ${note}` : ""} — please post an updated review.`;
+    }
+    return `${mention}Rejected “${title}”${note ? `: ${note}` : ""} — don't carry this out.`;
+  }
+  const verdicts = new Set(items.map((entry) => entry.verdict));
+  const shownTitles = items.slice(0, 3).map((entry) => `“${titleOf(entry)}”`).join(", ");
+  const more = items.length > 3 ? ` + ${items.length - 3} more` : "";
+  const list = `${shownTitles}${more}`;
+  if (verdicts.size === 1) {
+    const [verdict] = verdicts;
+    if (verdict === "approved") {
+      return `${mention}Approved ${items.length} items (${list}) — please carry out the approved changes and report back here.`;
+    }
+    if (verdict === "changes_requested") {
+      return `${mention}Asked for changes on ${items.length} items (${list}) — check review_inbox and post an updated review.`;
+    }
+    return `${mention}Rejected ${items.length} items (${list}) — don't carry these out.`;
+  }
+  const summary = items.slice(0, 3).map((entry) => `${REVIEW_WAKE_VERBS[entry.verdict] ?? entry.verdict} “${titleOf(entry)}”`).join("; ");
+  return `${mention}Decided ${items.length} items in Black 4 Reviews (${summary}${more}) — check review_inbox and follow up here.`;
+}
+
+/** True when `host` identifies a Black 4 cloud or hardware machine (never a local desktop). */
+function reviewHostedMachine(host) {
+  return Boolean(host && (host.kind === "cloud" || host.kind === "hardware"));
+}
+
 /** Remembers where each review was posted and, when a decision on it is saved,
  * wakes the agent that posted it there. `agents` and `relay`: the plugin's own
- * services (getters, so a missing one is only no wake); `report` hears a refused wake. */
-function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
-  const places = new Map(); // assetId -> { agent, channel, root, key }
-  const batches = new Map(); // `${key} ${channel} ${root}` -> { place, decisions, timer }
+ * services (getters, so a missing one is only no wake); `hosted`: optional
+ * Black 4 team directory (`hostOf` / `ensureHostOf`) so known cloud/hardware
+ * agents get one batched thread `@mention` without double-waking local desktop
+ * agents; `report` hears a refused wake. */
+function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES_KEY, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
+  const places = new Map(); // assetId -> { agent, channel, root, origin, key?, confirmed? }
+  const batches = new Map(); // `${mode}:${keyOrAgent} ${channel} ${root}` -> { mode, place, decisions, timer }
   const woken = new Set(); // decisions already handed over
+  let hydrated = false;
+  let disposed = false;
+  let cloudSeq = 0;
+  const disk = () => { try { return typeof storage === "function" ? storage() : storage; } catch { return undefined; } };
+  const hydrate = () => {
+    if (hydrated) return;
+    hydrated = true;
+    try {
+      const raw = JSON.parse(disk()?.getItem?.(placesKey) ?? "null");
+      if (!raw || raw.v !== 1 || !Array.isArray(raw.entries)) return;
+      for (const pair of raw.entries) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [assetId, entry] = pair;
+        if (typeof assetId !== "string" || !assetId || !entry || typeof entry !== "object") continue;
+        const agent = String(entry.agent ?? "").toLowerCase();
+        const channel = typeof entry.channel === "string" ? entry.channel.trim() : "";
+        const root = String(entry.root ?? "").toLowerCase();
+        const origin = typeof entry.origin === "string" ? entry.origin : "";
+        if (!REVIEW_WAKE_HEX.test(agent) || !channel || channel.length > 200 || !REVIEW_WAKE_HEX.test(root)) continue;
+        if (!places.has(assetId)) places.set(assetId, { agent, channel, root, origin, confirmed: entry.confirmed === true });
+      }
+      while (places.size > REVIEW_WAKE_PLACES) places.delete(places.keys().next().value);
+    } catch {}
+  };
+  const persist = () => {
+    const store = disk();
+    if (!store?.setItem) return;
+    try {
+      const entries = [...places.entries()].map(([assetId, p]) => [assetId, {
+        agent: p.agent, channel: p.channel, root: p.root, ...(p.origin ? { origin: p.origin } : {}), ...(p.confirmed ? { confirmed: true } : {}),
+      }]);
+      store.setItem(placesKey, JSON.stringify({ v: 1, entries }));
+    } catch {}
+  };
   const viewing = () => {
     try {
       const connection = relay?.()?.snapshot?.();
       const snapshot = agents?.()?.snapshot?.();
-      return { viewer: connection?.viewer ?? null, origin: connection?.origin ?? "", running: snapshot?.running ?? [], agents: snapshot?.agents ?? [] };
-    } catch { return { viewer: null, origin: "", running: [], agents: [] }; }
+      return {
+        viewer: connection?.viewer ?? null,
+        origin: connection?.origin ?? "",
+        session: connection?.session ?? null,
+        running: snapshot?.running ?? [],
+        agents: snapshot?.agents ?? [],
+      };
+    } catch { return { viewer: null, origin: "", session: null, running: [], agents: [] }; }
+  };
+  const profileOf = (session, pubkey) => {
+    try { return session?.profiles?.snapshot?.()?.get?.(pubkey) ?? null; } catch { return null; }
   };
   /** True once for each decision id; false when it was handed over already. */
   const first = (once) => {
@@ -121,21 +221,75 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
     while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
     return true;
   };
-  /** Puts `saved` in the batch for agent `key` at `place`. */
+  /** Puts `saved` in the batch for local agent `key` at `place`. */
   const enqueue = (key, place, saved) => {
-    const id = `${key} ${place.channel} ${place.root}`;
+    const id = `local:${key} ${place.channel} ${place.root}`;
     let batch = batches.get(id);
     if (!batch) {
-      batch = { place: { ...place, key }, decisions: [], timer: null };
+      batch = { mode: "local", place: { ...place, key }, decisions: [], timer: null };
       batches.set(id, batch);
       batch.timer = setTimer(() => flush(id), batchMs);
     }
     batch.decisions.push(saved);
   };
+  /** Puts `saved` in the batch for a cloud/hardware agent at `place`. */
+  const enqueueCloud = (place, saved) => {
+    const id = `cloud:${place.agent} ${place.channel} ${place.root || ""}`;
+    let batch = batches.get(id);
+    if (!batch) {
+      batch = { mode: "cloud", place: { ...place }, decisions: [], timer: null };
+      batches.set(id, batch);
+      batch.timer = setTimer(() => flush(id), batchMs);
+    }
+    batch.decisions.push(saved);
+  };
+  const sendCloudWake = (batch) => {
+    if (disposed) return;
+    const { viewer, origin, session, running } = viewing();
+    const here = communityHost(origin);
+    if (batch.place.origin && here && batch.place.origin !== here) return;
+    // Never double-wake if the agent is actually running locally on this computer now.
+    if (reviewWakeAgent(running, batch.place.agent, viewer, origin)) return;
+    const outbox = session?.outbox;
+    if (!outbox?.supports?.(9) || typeof outbox.sendHeld !== "function") return;
+    const profile = profileOf(session, batch.place.agent);
+    const agentName = profile?.name || batch.decisions.find((entry) => entry.producerAgent)?.producerAgent || "";
+    const content = reviewCloudWakeText(batch.decisions, agentName);
+    const tags = [
+      ["h", batch.place.channel],
+      ...(REVIEW_WAKE_HEX.test(batch.place.root ?? "") ? [["e", batch.place.root, "", "root"]] : []),
+      ["p", batch.place.agent],
+    ];
+    const ids = batch.decisions.map((entry) => entry.decision?.id ?? `${entry.assetId}:${entry.key}`).filter(Boolean);
+    const recovery = {
+      key: `black4-review-wake:${batch.place.channel}:${batch.place.root || "root"}:${++cloudSeq}`.slice(0, 120),
+      value: ids.join(",").slice(0, 200) || batch.place.agent,
+    };
+    let eventId;
+    try {
+      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, () => !disposed);
+    } catch (error) {
+      report?.(Object.assign(new Error(`Could not wake cloud agent ${batch.place.agent.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+      return;
+    }
+    if (session?.channelWrites?.delivered) {
+      void Promise.resolve(session.channelWrites.delivered(eventId, () => !disposed, false, false))
+        .then(() => outbox.acknowledge?.(eventId))
+        .catch((error) => {
+          report?.(Object.assign(new Error(`Could not deliver cloud wake to ${batch.place.agent.slice(0, 8)}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+        });
+    } else if (typeof outbox.acknowledge === "function") {
+      void Promise.resolve(outbox.acknowledge(eventId)).catch(() => {});
+    }
+  };
   const flush = (id) => {
     const batch = batches.get(id);
     batches.delete(id);
-    if (!batch) return;
+    if (!batch || disposed) return;
+    if (batch.mode === "cloud") {
+      sendCloudWake(batch);
+      return;
+    }
     try {
       agents?.()?.wake?.(batch.place.key, { channel: batch.place.channel, root: batch.place.root, text: reviewWakeText(batch.decisions) });
     } catch (error) {
@@ -143,31 +297,91 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       report?.(Object.assign(new Error(`Could not wake ${batch.place.key.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
     }
   };
+  /** Remember `place` for `assetId` when we saw a chat message carrying it. */
+  const rememberPlace = (assetId, next) => {
+    hydrate();
+    const existing = places.get(assetId);
+    // Never let an unconfirmed quote overwrite a confirmed agent's post for the same review.
+    if (existing?.confirmed && !next.confirmed && (!existing.origin || !next.origin || existing.origin === next.origin)) return;
+    places.delete(assetId);
+    places.set(assetId, next);
+    while (places.size > REVIEW_WAKE_PLACES) places.delete(places.keys().next().value);
+    persist();
+  };
+  /** Resolve the Buzz place for `saved`: what chat saw in this community, else server-supplied `saved.buzz`. */
+  const placeForDecision = (saved, here) => {
+    hydrate();
+    const remembered = places.get(saved?.assetId);
+    if (remembered && (!remembered.origin || !here || remembered.origin === here)) return remembered;
+    const buzz = saved?.buzz && typeof saved.buzz === "object" ? saved.buzz : null;
+    if (!buzz) return null;
+    const agent = String(buzz.agent ?? "").toLowerCase();
+    const channel = typeof buzz.channel === "string" ? buzz.channel.trim() : "";
+    const root = String(buzz.root ?? "").toLowerCase();
+    if (!REVIEW_WAKE_HEX.test(agent) || !channel || channel.length > 200) return null;
+    return { agent, channel, root: REVIEW_WAKE_HEX.test(root) ? root : null, origin: here };
+  };
+  /** Enqueue a cloud wake once `host` is confirmed as a Black 4 cloud or hardware machine. */
+  const scheduleCloud = (place, saved, once) => {
+    if (disposed || woken.has(once)) return;
+    const syncHost = hosted?.hostOf?.(place.agent) ?? null;
+    if (reviewHostedMachine(syncHost)) {
+      if (!first(once)) return;
+      enqueueCloud(place, saved);
+      return;
+    }
+    if (typeof hosted?.ensureHostOf !== "function") return;
+    void Promise.resolve(hosted.ensureHostOf(place.agent)).then((host) => {
+      if (disposed || !reviewHostedMachine(host)) return;
+      const { viewer, origin, running } = viewing();
+      const here = communityHost(origin);
+      if (place.origin && here && place.origin !== here) return;
+      if (place.agent === viewer || reviewWakeAgent(running, place.agent, viewer, origin)) return;
+      if (!first(once)) return;
+      enqueueCloud(place, saved);
+    }).catch(() => {});
+  };
   return {
     /** A chat message carries review `assetId`: remembered when its author is
-     * one of the viewer's agents running here. The newest such message wins. */
+     * one of the viewer's agents running here, or a candidate remote/cloud
+     * agent (verified against Black 4's host list before waking). */
     note(assetId, message) {
       if (typeof assetId !== "string" || !assetId) return;
       const place = reviewWakePlace(message);
       if (!place) return;
-      const { viewer, origin, running } = viewing();
+      const { viewer, origin, session, running } = viewing();
+      const here = communityHost(origin);
       const key = reviewWakeAgent(running, place.agent, viewer, origin);
-      if (!key) return;
-      places.delete(assetId);
-      places.set(assetId, { ...place, key });
-      while (places.size > REVIEW_WAKE_PLACES) places.delete(places.keys().next().value);
+      if (key) {
+        rememberPlace(assetId, { ...place, origin: here, key, confirmed: true });
+        return;
+      }
+      if (!hosted || (viewer && place.agent === viewer)) return;
+      const profile = profileOf(session, place.agent);
+      const knownHosted = reviewHostedMachine(hosted?.hostOf?.(place.agent));
+      const confirmed = knownHosted || message?.agentEnvelope === true || profile?.isAgent === true;
+      if (!confirmed && (message?.agentEnvelope === false || profile?.isAgent === false)) return;
+      rememberPlace(assetId, { ...place, origin: here, confirmed });
     },
     /** A decision this copy saved (the store's `onDecided`). */
     decided(saved) {
-      const place = places.get(saved?.assetId);
-      if (!place || !REVIEW_WAKE_VERBS[saved.verdict]) return;
-      const once = saved.decision?.id ?? `${saved.businessId}/${saved.assetId}/${saved.key}/${saved.verdict}`;
-      if (!first(once)) return;
-      // The agent may have stopped since the card showed: ask again now.
+      if (!saved || !REVIEW_WAKE_VERBS[saved.verdict]) return;
       const { viewer, origin, running } = viewing();
+      const here = communityHost(origin);
+      const place = placeForDecision(saved, here);
+      if (!place) return;
+      const once = saved.decision?.id ?? `${saved.businessId}/${saved.assetId}/${saved.key}/${saved.verdict}`;
+      if (woken.has(once)) return;
+      // The agent may have stopped since the card showed: ask again now.
       const key = reviewWakeAgent(running, place.agent, viewer, origin);
-      if (!key) return;
-      enqueue(key, place, saved);
+      if (key) {
+        if (!REVIEW_WAKE_HEX.test(place.root ?? "") || !first(once)) return;
+        enqueue(key, place, saved);
+        return;
+      }
+      if (hosted && (!viewer || place.agent !== viewer)) {
+        scheduleCloud(place, saved, once);
+      }
     },
     /** A decision the server's feed lists (made on any device): wakes the agent
      * it names when that agent is one of the viewer's running here. The agent
@@ -181,6 +395,7 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       const once = typeof entry.decisionId === "string" ? entry.decisionId : "";
       if (!assetId || !once || woken.has(once)) return;
       const { viewer, origin, running, agents: known } = viewing();
+      const here = communityHost(origin);
       const buzz = entry.buzz && typeof entry.buzz === "object" ? entry.buzz : {};
       let pubkey = String(buzz.agent ?? "").toLowerCase();
       let key = REVIEW_WAKE_HEX.test(pubkey) ? reviewWakeAgent(running, pubkey, viewer, origin) : null;
@@ -191,9 +406,11 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       }
       const channel = typeof buzz.channel === "string" ? buzz.channel.trim() : "";
       const root = String(buzz.root ?? "").toLowerCase();
+      hydrate();
       const remembered = places.get(assetId);
+      const sameOrigin = remembered && (!remembered.origin || !here || remembered.origin === here);
       const place = channel && channel.length <= 200 && REVIEW_WAKE_HEX.test(root) ? { agent: pubkey, channel, root }
-        : remembered ? { agent: pubkey, channel: remembered.channel, root: remembered.root } : null;
+        : sameOrigin ? { agent: pubkey, channel: remembered.channel, root: remembered.root } : null;
       if (!place || !first(once)) return;
       enqueue(key, place, { businessId: entry.businessId, businessName: entry.businessName, assetId, key: entry.itemKey, verdict: entry.verdict,
         title: entry.title, decision: { id: once, reviewer: entry.reviewer } });
@@ -204,6 +421,7 @@ function reviewWaker({ agents, relay, setTimer = (fn, ms) => setTimeout(fn, ms),
       return running.some((agent) => agent?.key && (!viewer || agent.owner === viewer));
     },
     dispose() {
+      disposed = true;
       for (const batch of batches.values()) clearTimer(batch.timer);
       batches.clear();
       places.clear();

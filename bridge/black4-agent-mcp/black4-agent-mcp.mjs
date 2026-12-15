@@ -44,10 +44,32 @@ export { schnorr };
 export const DEFAULT_URL = "https://api.black4.ai/mcp";
 export const STATUS_TOOL = "black4_status";
 export const ASKER_META_KEY = "ai.black4/asker";
+export const BUZZ_PLACE_META_KEY = "ai.black4/buzz-place";
 const ASKER_METHODS = new Set(["tools/call", "resources/read"]);
 const TURN_SCOPED_AUTH_CODES = new Set(["asker_required", "asker_invalid"]);
 const VERSION = "1.0.0";
 const HEX64 = /^[0-9a-f]{64}$/;
+const READ_ONLY_TOOL_RE = /^(whoami|find_tools|list_|get_|read_)/;
+
+/** Derive `{ channel, root, agent }` for `_meta["ai.black4/buzz-place"]` from
+ * the host-provided triggering Nostr event (`BUZZ_ASKER_EVENT_FILE` /
+ * `BUZZ_ASKER_EVENT`) and this agent's own x-only hex pubkey, or null when the
+ * triggering event is not a single-channel Buzz message (e.g. a DM or missing). */
+export function buzzPlaceFromAskerEvent(event, agentPubkey) {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return null;
+  const agent = String(agentPubkey ?? "").toLowerCase();
+  if (!HEX64.test(agent)) return null;
+  const tags = Array.isArray(event.tags) ? event.tags : [];
+  const homes = tags.filter((tag) => Array.isArray(tag) && tag[0] === "h" && typeof tag[1] === "string" && tag[1].trim());
+  if (homes.length !== 1) return null;
+  const channel = homes[0][1].trim();
+  if (!channel || channel.length > 200) return null;
+  const rawRoot = tags.find((tag) => Array.isArray(tag) && tag[0] === "e" && tag[3] === "root")?.[1]
+    ?? tags.find((tag) => Array.isArray(tag) && tag[0] === "e" && tag[3] === "reply")?.[1]
+    ?? event.id;
+  const rootHex = typeof rawRoot === "string" ? rawRoot.toLowerCase() : "";
+  return { channel, root: HEX64.test(rootHex) ? rootHex : null, agent };
+}
 
 // ---------------------------------------------------------------- keys
 
@@ -237,8 +259,9 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
   }
 
   /** Return a cloned message with host-enforced params._meta["ai.black4/asker"]
-   * injected (or stripped when the host owns asker and none is active) for
-   * tools/call and resources/read. Never mutates caller's message object. */
+   * and params._meta["ai.black4/buzz-place"] injected (or stripped when the
+   * host owns asker and none is active) for tools/call and resources/read.
+   * Never mutates caller's message object. */
   function applyHostAsker(message) {
     if (!hostOwnsAsker || !message || typeof message !== "object" || !ASKER_METHODS.has(message.method)) {
       return message;
@@ -247,27 +270,29 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     const hasObjectParams = Boolean(message.params && typeof message.params === "object" && !Array.isArray(message.params));
     const baseParams = hasObjectParams ? message.params : {};
     const hasObjectMeta = Boolean(baseParams._meta && typeof baseParams._meta === "object" && !Array.isArray(baseParams._meta));
-    if (askerEvent) {
-      const baseMeta = hasObjectMeta ? baseParams._meta : {};
-      return {
-        ...message,
-        params: {
-          ...baseParams,
-          _meta: {
-            ...baseMeta,
-            [ASKER_META_KEY]: askerEvent,
-          },
-        },
-      };
+    let buzzPlace = null;
+    if (message.method === "tools/call" && askerEvent && agentPubkey) {
+      const rawTool = typeof baseParams.name === "string" ? baseParams.name.trim() : "";
+      const called = rawTool === "call_tool"
+        ? String(baseParams.arguments?.name ?? "").trim().toLowerCase()
+        : rawTool.toLowerCase();
+      if (called && !READ_ONLY_TOOL_RE.test(called)) {
+        buzzPlace = buzzPlaceFromAskerEvent(askerEvent, agentPubkey);
+      }
     }
-    if (hasObjectMeta && Object.hasOwn(baseParams._meta, ASKER_META_KEY)) {
-      const { [ASKER_META_KEY]: _dropped, ...restMeta } = baseParams._meta;
-      const nextParams = { ...baseParams };
-      if (Object.keys(restMeta).length > 0) nextParams._meta = restMeta;
-      else delete nextParams._meta;
-      return { ...message, params: nextParams };
-    }
-    return message;
+    const baseMeta = hasObjectMeta ? baseParams._meta : {};
+    const { [ASKER_META_KEY]: _dropAsker, [BUZZ_PLACE_META_KEY]: _dropPlace, ...restMeta } = baseMeta;
+    const nextMeta = {
+      ...restMeta,
+      ...(askerEvent ? { [ASKER_META_KEY]: askerEvent } : {}),
+      ...(buzzPlace ? { [BUZZ_PLACE_META_KEY]: buzzPlace } : {}),
+    };
+    const hadHostKey = hasObjectMeta && (Object.hasOwn(baseMeta, ASKER_META_KEY) || Object.hasOwn(baseMeta, BUZZ_PLACE_META_KEY));
+    if (!askerEvent && !buzzPlace && !hadHostKey) return message;
+    const nextParams = { ...baseParams };
+    if (Object.keys(nextMeta).length > 0) nextParams._meta = nextMeta;
+    else delete nextParams._meta;
+    return { ...message, params: nextParams };
   }
 
   let secret, authTag, setupProblem;
@@ -280,6 +305,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
       : "This agent has no Buzz key, so it cannot use Black 4.";
     log(`not configured: ${error.message}`);
   }
+  const agentPubkey = secret ? Buffer.from(schnorr.getPublicKey(secret)).toString("hex") : null;
   const owner = authTag?.[1];
   const ownerHint = owner ? ` (Buzz key ${owner})` : "";
 

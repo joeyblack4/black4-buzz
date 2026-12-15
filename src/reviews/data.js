@@ -1131,8 +1131,16 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   };
   /** Tells each decision listener a decision this copy sent is saved. */
   const announce = (receipt, decision) => {
-    const saved = { businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
-      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision };
+    const cached = reviews.get(reviewAssetKey(receipt.businessId, receipt.assetId))?.data;
+    const item = cached?.items?.find((entry) => entry.key === receipt.key);
+    const buzz = item?.buzz ?? cached?.buzz ?? decision?.buzz ?? null;
+    const producerAgent = item?.byline?.agent ?? item?.producer?.agent ?? cached?.producerAgent ?? null;
+    const saved = {
+      businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
+      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision,
+      ...(buzz && typeof buzz === "object" ? { buzz } : {}),
+      ...(typeof producerAgent === "string" && producerAgent ? { producerAgent } : {}),
+    };
     for (const listener of [...decisionListeners]) { try { listener(saved); } catch {} }
   };
   /** Reads the review again and settles a receipt from the item's own decision. */

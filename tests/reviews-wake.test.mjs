@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
-const { reviewData, reviewWaker, reviewWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_FEED_SEEN_KEY, REVIEW_UNDO_MS } = await freshPlugin();
+const { reviewData, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY, REVIEW_UNDO_MS } = await freshPlugin();
 
 const OWNER = "a".repeat(64);
 const AGENT = "b".repeat(64);
@@ -348,4 +348,179 @@ test("an older server without the feed, or a refusal, is silently nothing: no wa
     await fresh.reader.poll();
     assert.equal(fresh.cursor(), null, `${label}: no cursor seeded from nothing`);
   }
+});
+
+// ---- cloud / hardware agents: batched thread @mention via session.outbox ---
+
+const CLOUD_AGENT = "f".repeat(64);
+const TEAMMATE = "1".repeat(64);
+
+/** Harness with a fake Buzz native outbox, profiles, and hosted-agent lookup. */
+function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cloud", businessId: "business-crumb" }]]),
+  asyncHostLookup = false, profiles = new Map([[CLOUD_AGENT, { name: "Cloud Helper", isAgent: true }], [TEAMMATE, { name: "Sam", isAgent: false }]]),
+  origin = ORIGIN, outboxSupports = true, disk = new Map(), reviewBuzz = null } = {}) {
+  let clock = 2_000_000;
+  const timers = new Map();
+  let serial = 0;
+  let minted = 0;
+  const setTimer = (fn, ms) => { const id = ++serial; timers.set(id, { fn, at: clock + ms }); return id; };
+  const clearTimer = (id) => timers.delete(id);
+  const call = async (name, args) => {
+    if (name === "open_review") {
+      const value = { ...bakery(), ...(reviewBuzz ? { buzz: reviewBuzz } : {}) };
+      const tokens = Object.fromEntries(value.items.map((item) => [item.key, { token: token(++minted), version: 1, expiresAt: new Date(clock + 15 * 60 * 1000).toISOString() }]));
+      return tool(value, { decisionTokens: tokens, previews: {}, beforePreviews: {} });
+    }
+    if (name === "decide_review_item") return tool({ decision: { id: `d-${args.itemKey}`, itemKey: args.itemKey, verdict: args.verdict, reviewer: "Pat",
+      executionStatus: args.verdict === "approved" ? "pending" : "not_applicable" } });
+    throw new Error(`unexpected ${name}`);
+  };
+  const store = reviewData(call, { now: () => clock, setTimer, clearTimer });
+  const wakes = [];
+  const sent = [];
+  const acknowledged = [];
+  let seq = 0;
+  const session = {
+    profiles: { snapshot: () => profiles },
+    outbox: {
+      supports: (kind) => outboxSupports && kind === 9,
+      sendHeld(input, hold, recovery, active) {
+        assert.equal(active(), true);
+        const id = (++seq).toString(16).padStart(64, "0");
+        sent.push({ id, ...input, recovery });
+        void Promise.resolve(hold(id));
+        return id;
+      },
+      acknowledge: async (id) => { acknowledged.push(id); },
+    },
+    channelWrites: { delivered: async () => {} },
+  };
+  const agents = { snapshot: () => ({ running, agents: [] }), wake: (key, wake) => { wakes.push({ key, ...wake }); } };
+  let currentOrigin = origin;
+  const relay = { snapshot: () => ({ status: "ready", viewer: OWNER, origin: currentOrigin, session }) };
+  const hosted = {
+    hostOf: (pk) => (asyncHostLookup ? null : (hostedMap.get(String(pk ?? "").toLowerCase()) ?? null)),
+    ensureHostOf: async (pk) => hostedMap.get(String(pk ?? "").toLowerCase()) ?? null,
+  };
+  const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value) };
+  const waker = reviewWaker({ agents: () => agents, relay: () => relay, hosted, storage: () => storage, setTimer, clearTimer });
+  store.onDecided((saved) => waker.decided(saved));
+  const advance = async (ms) => {
+    clock += ms;
+    for (const [id, timer] of [...timers]) if (timer.at <= clock) { timers.delete(id); timer.fn(); }
+    await settle();
+  };
+  const decide = async (key, verdict = "approved", feedback = "") => {
+    const review = await store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+    const item = review.items.find((entry) => entry.key === key);
+    assert.ok(store.propose({ review, item, verdict, feedback }), `proposed ${key}`);
+  };
+  const finish = async () => { await advance(REVIEW_UNDO_MS); await advance(1500); };
+  return { store, waker, wakes, sent, acknowledged, advance, decide, finish, disk, setOrigin: (next) => { currentOrigin = next; } };
+}
+
+test("cloud agent bulk approval sends one short batched kind-9 reply mentioning the agent in the review thread", async () => {
+  const { waker, wakes, sent, acknowledged, advance, decide } = cloudRig();
+  waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  await decide("hero");
+  await decide("price");
+  await advance(REVIEW_UNDO_MS);
+  assert.equal(sent.length, 0, "batched across the 1500ms window");
+  await advance(1500);
+  assert.equal(wakes.length, 0, "local IPC wake never called for cloud agent");
+  assert.equal(sent.length, 1, "one short reply for the whole batch");
+  assert.deepEqual(acknowledged, [sent[0].id]);
+  assert.equal(sent[0].kind, 9);
+  assert.deepEqual(sent[0].tags, [["h", "chan-ads"], ["e", ROOT, "", "root"], ["p", CLOUD_AGENT]]);
+  assert.match(sent[0].content, /^@Cloud Helper Approved 2 items/);
+  assert.match(sent[0].content, /Change the hero\?/);
+  assert.match(sent[0].content, /Change the price\?/);
+});
+
+test("cloud wake never double-wakes a local agent running here or on another person's desktop", async () => {
+  // Another person's local desktop agent (not running here AND not on a cloud/hardware host).
+  const peerLocal = cloudRig({ running: [], hostedMap: new Map() });
+  peerLocal.waker.note("rv_bakery", { ...posted(AGENT), agentEnvelope: true });
+  await peerLocal.decide("hero");
+  await peerLocal.finish();
+  assert.equal(peerLocal.wakes.length, 0);
+  assert.equal(peerLocal.sent.length, 0, "no @mention for another desktop's local agent (review_decision_feed wakes it)");
+
+  // Viewer's own local agent running here: uses local IPC wake, never outbox @mention.
+  const localHere = cloudRig({
+    running: [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" }],
+    hostedMap: new Map([[AGENT, { kind: "cloud", businessId: "business-crumb" }]]),
+  });
+  localHere.waker.note("rv_bakery", posted(AGENT));
+  await localHere.decide("hero");
+  await localHere.finish();
+  assert.equal(localHere.wakes.length, 1, "local IPC wake fires");
+  assert.equal(localHere.sent.length, 0, "never also posts an outbox @mention");
+});
+
+test("cloud wake resolves asynchronously when the host list finishes loading after approval", async () => {
+  const { waker, sent, decide, finish } = cloudRig({ asyncHostLookup: true });
+  waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  await decide("hero");
+  await finish();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].tags, [["h", "chan-ads"], ["e", ROOT, "", "root"], ["p", CLOUD_AGENT]]);
+  assert.match(sent[0].content, /^@Cloud Helper Approved “Change the hero\?”/);
+});
+
+test("a human quoting a review link never overwrites the cloud agent's place or gets @mentioned", async () => {
+  const { waker, sent, decide, finish } = cloudRig();
+  waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  // Teammate replies quoting the same link later.
+  waker.note("rv_bakery", { id: "2".repeat(64), channelId: "chan-ads", authorId: TEAMMATE, threadRootId: ROOT, content: "https://app.black4.ai/r/rv_bakery", agentEnvelope: false });
+  await decide("hero", "changes_requested", "Keep rye on weekends.");
+  await finish();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].tags.find((t) => t[0] === "p"), ["p", CLOUD_AGENT]);
+  assert.match(sent[0].content, /^@Cloud Helper Asked for changes on “Change the hero\?”: Keep rye on weekends\./);
+
+  // A review link posted only by a human never triggers a cloud wake.
+  const humanOnly = cloudRig();
+  humanOnly.waker.note("rv_bakery", { id: "3".repeat(64), channelId: "chan-ads", authorId: TEAMMATE, threadRootId: ROOT, content: "https://app.black4.ai/r/rv_bakery" });
+  await humanOnly.decide("hero");
+  await humanOnly.finish();
+  assert.equal(humanOnly.sent.length, 0);
+});
+
+test("Reviews-tab approvals use persisted chat places (scoped to community) and fall back to server buzz place", async () => {
+  const disk = new Map();
+  const firstSession = cloudRig({ disk });
+  firstSession.waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  assert.ok(disk.has(REVIEW_PLACES_KEY), "place persisted across reloads");
+
+  // Fresh session after reload: approving from Reviews tab without opening chat still wakes in the same community.
+  const reloaded = cloudRig({ disk });
+  await reloaded.decide("hero");
+  await reloaded.finish();
+  assert.equal(reloaded.sent.length, 1);
+  assert.deepEqual(reloaded.sent[0].tags, [["h", "chan-ads"], ["e", ROOT, "", "root"], ["p", CLOUD_AGENT]]);
+
+  // Different community origin never reuses a place seen in another community.
+  const otherCommunity = cloudRig({ disk, origin: "https://other.communities.example" });
+  await otherCommunity.decide("hero");
+  await otherCommunity.finish();
+  assert.equal(otherCommunity.sent.length, 0);
+
+  // Never seen in chat, but server supplied `buzz` on open_review: wakes cleanly (even without a thread root).
+  const fromServer = cloudRig({ reviewBuzz: { channel: "chan-ops", root: null, agent: CLOUD_AGENT } });
+  await fromServer.decide("hero");
+  await fromServer.finish();
+  assert.equal(fromServer.sent.length, 1);
+  assert.deepEqual(fromServer.sent[0].tags, [["h", "chan-ops"], ["p", CLOUD_AGENT]]);
+});
+
+test("reviewCloudWakeText stays short and readable for single, bulk, rejected, and mixed verdicts", () => {
+  assert.match(reviewCloudWakeText([{ verdict: "rejected", title: "Menu swap", feedback: "Wait for fall." }], "Cloud Helper"),
+    /^@Cloud Helper Rejected “Menu swap”: Wait for fall\. — don't carry this out\.$/);
+  assert.match(reviewCloudWakeText([
+    { verdict: "approved", title: "Hero" },
+    { verdict: "changes_requested", title: "Price" },
+  ], "Cloud Helper"), /^@Cloud Helper Decided 2 items in Black 4 Reviews \(approved “Hero”; asked for changes on “Price”\) — check review_inbox/);
+  assert.match(reviewCloudWakeText([{ verdict: "approved", title: "Hero" }], ""),
+    /^Approved “Hero” — please carry out the approved change and report back here\.$/);
 });

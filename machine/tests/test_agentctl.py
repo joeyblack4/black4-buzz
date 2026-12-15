@@ -3455,6 +3455,29 @@ class MacCron(unittest.TestCase):
         self.assertIn("cron lines not written: crontab: tmp/tmp.76972: Operation not permitted",
                       (self.a.RUN / "supervisor.log").read_text())
 
+    def test_setup_never_rewrites_door_lines_that_are_already_right(self):
+        # A release installs from cron, where macOS refuses the write and the whole update fails with it. Another
+        # root's lines after this one's (a dev runner set up later) must not count as a change.
+        text = (Path(__file__).resolve().parents[1] / "setup.sh").read_text()
+        block = text[text.index("    current=$(/usr/bin/crontab -l"):]
+        block = block[:block.index("\n  else\n")]
+        with tempfile.TemporaryDirectory() as d:
+            held, fake = Path(d) / "held", Path(d) / "crontab"
+            fake.write_text(f'#!/bin/sh\nif [ "$1" = -l ]; then cat "{held}"; else cat > "{held}"; echo w >> "{held}.writes"; fi\n')
+            fake.chmod(0o755)
+            def run(lines):
+                held.write_text("\n".join(lines) + "\n")
+                Path(f"{held}.writes").unlink(missing_ok=True)
+                subprocess.run(["/bin/sh", "-ec", block.replace("/usr/bin/crontab", str(fake))], check=True,
+                               env={"PATH": "/usr/bin:/bin", "DOOR_CMD": "node door.mjs", "DOOR_MARK": "# black4-door"})
+                return Path(f"{held}.writes").exists(), held.read_text().splitlines()
+            mine = ["@reboot node door.mjs # black4-door", "* * * * * node door.mjs # black4-door"]
+            other = ["* * * * * supervise # black4-workforce", "* * * * * dev/door.mjs # black4-door:/Users/x/workforce-dev"]
+            self.assertEqual(run([*mine, *other]), (False, [*mine, *other]))
+            self.assertEqual(run([*other, *mine]), (False, [*other, *mine]))
+            self.assertEqual(run([*other, mine[0]]), (True, [*other, *mine]), "a missing line is still put back")
+            self.assertEqual(run(["@reboot old door.mjs # black4-door", *other]), (True, [*other, *mine]), "and an old one replaced")
+
     def test_an_unreadable_crontab_is_never_written(self):
         self.a.read_crontab = lambda: None
         self.a.ensure_persistence()

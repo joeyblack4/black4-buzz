@@ -431,7 +431,9 @@ if [ -f "$SRC/machine/door.mjs" ] && [ "${RUNNER_PROFILE:-}" != platform ]; then
       printf '%s\n' "$current" | awk -v m="$DOOR_MARK" 'NF && substr($0, length($0) - length(m) + 1) != m'
       printf '@reboot %s %s\n* * * * * %s %s\n' "$DOOR_CMD" "$DOOR_MARK" "$DOOR_CMD" "$DOOR_MARK"
     } )
-    if [ "$current" != "$wanted" ]; then printf '%s\n' "$wanted" | /usr/bin/crontab -; fi
+    # Compared in any order: another root's lines may sit after these. macOS refuses a crontab written from cron
+    # itself, where a release installs, so lines that are already right are never written again.
+    if [ "$(printf '%s\n' "$current" | awk NF | LC_ALL=C sort)" != "$(printf '%s\n' "$wanted" | LC_ALL=C sort)" ]; then printf '%s\n' "$wanted" | /usr/bin/crontab -; fi
   else
     # On Linux a systemd --user service holds the door up and brings it back
     # after a reboot (a VM may have no cron), as agentctl does for its

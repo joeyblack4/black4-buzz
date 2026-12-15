@@ -60,6 +60,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
     "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
+    "DocCanvas", "FileDropZone", "GlyphTile", "ItemCard", "SegmentedField", "TitleBlock",
     // How Agents Work
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
@@ -67,7 +68,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "ViewSwitch", "QuietLine", "Question", "Permits", "Article", "Layers",
     // Fleet / Command Center
     "StatusDot", "StatusBadge", "QuotaMeter", "QuotaMeters", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
-    "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());
+    "BackButton", "PanelFrame", "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());
   // A variant Buzz does not style draws the default, never an unstyled control.
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-variant"], "subtle");
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-size"], "md");
@@ -96,4 +97,19 @@ test("kit: Black 4 hardware, after the kit, draws nothing of its own", () => {
 test("Buzz offers the current Black 4 plugins", () => {
   const plugins = readdirSync(new URL("../plugins", import.meta.url)).map((dir) => [dir, JSON.parse(read(`plugins/${dir}/manifest.json`)).name]).sort();
   assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["plugin-qa", "Black 4 Plugin QA"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
+});
+
+test("a menu on a card: a pick does its own job and never also clicks the card", () => {
+  const React = { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: "fragment", Component: class {},
+    useState: (v) => [v, () => {}], useRef: (v) => ({ current: v }), useEffect() {}, useLayoutEffect() {}, useId: () => "id" };
+  let picked = 0;
+  const { Menu } = loadKit()(React);
+  const popup = Menu({ label: "Actions", items: [{ label: "Open settings", onSelect: () => { picked += 1; } }] }).props.children[1];
+  popup.props.children[0].props.onClick();
+  assert.equal(picked, 1);
+  for (const name of ["onClick", "onDoubleClick"]) {
+    let stopped = false;
+    popup.props[name]({ stopPropagation: () => { stopped = true; } });
+    assert.ok(stopped, name);
+  }
 });

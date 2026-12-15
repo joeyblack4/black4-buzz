@@ -234,6 +234,44 @@ function reviewStalledWhy(entry) {
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
 
+/** Approved work that still needs someone, for the Follow-up list: nothing in
+ * it waits for a decision. Work an agent reported it could not finish comes
+ * first (its group says so; `why` adds who it waits on). `total` is the server's count when nothing was filtered out (it lists
+ * only the newest), else what is shown. */
+function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+  const lane = (entries, count, stuck) => {
+    const all = Array.isArray(entries) ? entries : [];
+    const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
+      && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+    return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
+      why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
+      total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
+  };
+  const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
+  const open = lane(queue?.stalled, queue?.stalledTotal, false);
+  return { stuck, open, total: stuck.total + open.total };
+}
+
+/** What an approved item's state means, in one plain sentence: approving
+ * gives permission, and an agent still has to make the change. `follow` is
+ * the item's Follow-up entry when it has one. Null when there is nothing to add. */
+function reviewAfterApproval(decision, follow = null) {
+  if (decision?.verdict !== "approved") return null;
+  const who = follow?.waitingOn ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
+  const status = decision.executionStatus;
+  if (status === "completed") return decision.releaseOutcome === "did_not_go_live" ? "The agent finished its work, but the change isn't live." : null;
+  if (status === "not_applicable") return null;
+  if (status === "blocked") {
+    return `${decision.releaseOutcome === "went_live" ? "The change is live, but the agent couldn't finish checking it."
+      : decision.releaseOutcome === "did_not_go_live" ? "The agent couldn't make this change, so it isn't live."
+        : "The agent couldn't finish this change."} Your team's approval is saved, so there's nothing to decide here.${who}`;
+  }
+  if (follow?.attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
+  if (follow?.attempt === "uncertain") return `The change may have run. Nobody has checked the result yet.${who}`;
+  if (status === "in_progress") return follow ? `An agent started this change but hasn't reported back.${who}` : "An agent is making the change now.";
+  return `Approving gives permission. An agent still has to make the change${follow ? `, and nobody has started it.${who}` : "."}`;
+}
+
 /** The queue grouped by business, in the order businesses first appear. */
 function reviewGroups(queue) {
   const groups = new Map();
@@ -468,6 +506,50 @@ function reviewDestination(item) {
   return null;
 }
 
+/** One short line of `text`: its first sentence when that says enough, else
+ * cut at a word. The whole of it is on the opened item. */
+function reviewShort(text, max = 80) {
+  const line = plain(text, 1000).replace(/\s+/g, " ");
+  const sentence = /^.{12,}?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+  if (sentence.length <= max) return sentence.replace(/(?<!\.)\.$/, "");
+  const cut = sentence.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  // Never ends on a dangling "and the".
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/(?:[\s,;:·–—-]+(?:and|or|the|a|an|of|to|for|in|on|with|by|from))*[\s,;:·–—-]*$/i, "")}…`;
+}
+/** What a decision is about when no system's logo says it: a glyph for its
+ * tile and a word for its line. First match on the kind of work. */
+const REVIEW_KINDS = Object.freeze([
+  [/document|report|feedback/, "list", "Document"],
+  [/email|newsletter|message|sms/, "message", "Message"],
+  [/paid|media|_ads?\b|ads?_|campaign|bid/, "radar", "Ads"],
+  [/seo|search|keyword/, "search", "Search"],
+  [/storefront|content|page|site|product|catalog|post|social/, "edit", "Content"],
+  [/price|pricing|invoice|billing|payment|budget/, "money", "Money"],
+  [/contact|crm|lead|customer/, "people", "Contacts"],
+  [/data|warehouse|metric|query/, "server", "Data"],
+  [/code|release|deploy|pull_request/, "terminal", "Code"],
+  [/skill|job|standing_work/, "robot", "Agents"],
+]);
+/** A queue row, the same shape whatever the item: `title` (two lines at
+ * most), `line` (where it lands, then which work it belongs to or why, or who
+ * it waits on), and its tile: the system's `logo` or a `glyph`, never neither.
+ * `twin`: another row has this title, so approved work names its review too.
+ * Built from the queue alone, so opening an item never reshuffles its row. */
+function reviewRow(entry, { twin = false } = {}) {
+  const destination = reviewDestination(entry);
+  const known = destination?.state === "known" ? destination : null;
+  const work = String(entry.workType ?? "").toLowerCase();
+  const [, glyph = "decisions", word = null] = REVIEW_KINDS.find(([kind]) => work && kind.test(work)) ?? [];
+  const full = reviewHeadline({ question: entry.question, title: entry.title, reviewTitle: entry.reviewTitle }) || "Untitled decision";
+  // "Job review: Weekly sweep (v3)" is, for a person, the weekly sweep: it tells two decisions with one title apart.
+  const parent = plain(entry.reviewTitle, 300).replace(/^(?:job|skill) review:\s*/i, "").replace(/\s*\(v\d+\)$/i, "");
+  const within = parent && parent.toLowerCase() !== full.toLowerCase() ? reviewShort(parent, 56) : null;
+  // Approved work says who it waits on (`why`, from reviewFollowUps); a decision, its reason.
+  const about = "stuck" in entry ? [twin ? within : null, entry.why ?? "No agent assigned"] : [within ?? reviewShort(entry.brief, 64)];
+  return { title: reviewShort(full, 72), full, line: [known?.shortLabel ?? word, ...about].filter(Boolean).join(" · "), logo: known?.logo ?? null, destination: known, glyph };
+}
+
 /** Where a review came from, when the server says (staff only): the Buzz
  * thread and the job run that made it. Flat fields: `threadId`, and `job`
  * { jobId, jobName, runId, startedAt }. */
@@ -561,7 +643,7 @@ function reviewState(item, receipt) {
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
   if (decision.verdict === "rejected") return { tone: "done", text: `Rejected${by}` };
   const run = { pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
-    blocked: "blocked", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
+    blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
@@ -586,6 +668,18 @@ function reviewInlineItem(review, itemKey) {
   const focus = review.items.find((candidate) => candidate.key === review.focusItemKey) ?? null;
   if (focus && !reviewItemGone(review, focus)) return focus;
   return review.items.find((candidate) => !reviewItemGone(review, candidate)) ?? focus ?? review.items[0];
+}
+
+/** One card steps through a review's decisions, and the next can look just like
+ * the last: what was saved, and how many are left. Null until one is decided. */
+function reviewProgress(review) {
+  const items = review?.items ?? [];
+  const left = items.filter((item) => !reviewItemGone(review, item)).length;
+  const last = items.filter((item) => item.decision?.verdict && !item.decision.withdrawn)
+    .sort((a, b) => String(b.decision.decidedAt ?? "").localeCompare(String(a.decision.decidedAt ?? "")))[0];
+  if (!last || !left) return null;
+  const did = { approved: "Approved", changes_requested: "Asked for changes on", rejected: "Rejected" }[last.decision.verdict];
+  return did ? { saved: `${did} “${reviewShort(last.title, 60)}”`, left: `${left} of ${items.length} left to decide` } : null;
 }
 
 /** Retry reads refused at admission. Keep interactive waits bounded and
@@ -1037,8 +1131,24 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   };
   /** Tells each decision listener a decision this copy sent is saved. */
   const announce = (receipt, decision) => {
-    const saved = { businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
-      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision };
+    const cached = reviews.get(reviewAssetKey(receipt.businessId, receipt.assetId))?.data;
+    const item = cached?.items?.find((entry) => entry.key === receipt.key);
+    const buzz = item?.buzz ?? cached?.buzz ?? decision?.buzz ?? null;
+    const producer = item?.producer ?? cached?.producer ?? null;
+    const producerKey = producer?.verified?.agentKey === true && typeof producer?.agentKey === "string"
+      ? producer.agentKey.toLowerCase() : null;
+    const producerAgent = (typeof producer?.agent === "string" && producer.agent.trim())
+      || (typeof cached?.producerAgent === "string" && cached.producerAgent.trim()) || null;
+    const executorAgent = (typeof item?.executorAgent === "string" && item.executorAgent.trim())
+      || (typeof cached?.executorAgent === "string" && cached.executorAgent.trim()) || null;
+    const saved = {
+      businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
+      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision,
+      ...(buzz && typeof buzz === "object" ? { buzz } : {}),
+      ...(producerKey ? { producerKey } : {}),
+      ...(producerAgent ? { producerAgent } : {}),
+      ...(executorAgent ? { executorAgent } : {}),
+    };
     for (const listener of [...decisionListeners]) { try { listener(saved); } catch {} }
   };
   /** Reads the review again and settles a receipt from the item's own decision. */

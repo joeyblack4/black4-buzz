@@ -121,6 +121,115 @@ function fleetCommunityMembers(communityId, session, { now, follow, viewer, moun
   return members;
 }
 
+/** Hosts belonging to the selected business on Team Agents.
+ * Staff viewing Black 4 itself see Black 4 hardware and hosts explicitly assigned to Black 4,
+ * never customer cloud boxes; staff viewing a customer business see only that business's hosts. */
+function fleetHostsForBusiness(activeHosts = [], { account = null, business = null } = {}) {
+  const hosts = Array.isArray(activeHosts) ? activeHosts : [];
+  if (account?.kind !== "staff" || !business?.businessId) return hosts;
+  if (business.businessId === "business-black4") {
+    // A cloud host without a business has no evidence of belonging to Black 4.
+    return hosts.filter(host => host?.businessId === business.businessId || (host?.kind === "hardware" && !host.businessId));
+  }
+  return hosts.filter((host) => host?.businessId === business.businessId);
+}
+
+/** Whether an agent belongs on the currently selected business's Team Agents page.
+ * Guards against unbound hosts (e.g. a shared hardware machine) carrying agents scoped to another business. */
+function fleetAgentBelongsToBusiness(agent, { account = null, business = null, binding = null } = {}) {
+  if (account?.kind !== "staff" || !business?.businessId) return true;
+  const targetId = business.businessId;
+  const hostBiz = agent?.machine?.businessId || null;
+  if (hostBiz && hostBiz !== targetId) return false;
+  const audienceBiz = agent?.audience?.businessId || agent?.businessId || null;
+  if (audienceBiz && audienceBiz !== targetId) return false;
+  const team = agent?.team ?? null;
+  if (team?.kind === "customer" && team.business?.id && team.business.id !== targetId) return false;
+  const activeBinding = binding && !binding.revokedAt ? binding : null;
+  if (activeBinding && Array.isArray(activeBinding.businessIds) && activeBinding.businessIds.length > 0) {
+    if (!activeBinding.businessIds.includes(targetId)) return false;
+  }
+  if (targetId !== "business-black4") {
+    if (team?.kind === "staff" && !(activeBinding && Array.isArray(activeBinding.businessIds) && activeBinding.businessIds.includes(targetId))) {
+      return false;
+    }
+    if (activeBinding?.worksFor === "staff") return false;
+  }
+  return true;
+}
+
+/** Resolve missing avatars for this roster only. A retained session can
+ * outlive a viewer switch. Never use another viewer's cached profiles. */
+function fleetRetainedProfiles(buzzCtx, keys) {
+  const missing = new Set(keys);
+  const byKey = new Map();
+  const put = (key, entry) => {
+    if (!missing.has(key) || typeof entry?.picture !== "string" || !entry.picture.trim()) return;
+    byKey.set(key, { picture: entry.picture.trim() });
+    missing.delete(key);
+  };
+  if (!missing.size) return byKey;
+  let relay, reader, snap;
+  try { relay = buzzCtx?.relay?.snapshot?.(); } catch {}
+  try {
+    reader = buzzCtx?.reflect?.get?.("communityReader");
+    snap = reader?.snapshot?.();
+  } catch {}
+  const viewer = snap?.viewer ?? relay?.viewer;
+  const read = source => {
+    if (source?.viewer && source.viewer !== viewer) return;
+    try {
+      const profiles = source?.session?.profiles?.snapshot?.();
+      for (const key of missing) put(key, profiles?.get?.(key));
+    } catch {}
+  };
+  read(relay);
+  if (viewer && reader?.retained) {
+    for (const m of snap?.memberships ?? []) {
+      if (!missing.size) break;
+      if (!m?.id) continue;
+      try { read(reader.retained({ viewer, communityOrigin: m.id })); } catch {}
+    }
+  }
+  if (missing.size) {
+    try {
+      for (const agent of buzzCtx?.agents?.snapshot?.()?.agents ?? []) put(agent?.pubkey?.toLowerCase(), agent);
+    } catch {}
+  }
+  return byKey;
+}
+
+/** First real avatar picture for an agent: host settings, active community member, or any retained Buzz profile. */
+function fleetResolveAgentPicture(agent, { member = null, profilesByKey = null } = {}) {
+  const key = String(agent?.pubkey ?? "").trim().toLowerCase();
+  const candidates = [
+    agent?.picture,
+    member?.picture,
+    profilesByKey?.get?.(key)?.picture,
+  ];
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+/** One short, non-repeating line under an agent card's name. Never repeats the top-left badge
+ * ("Team agent" / "Black 4 staff") or double-states "Running · Working" so tile cards stay legible. */
+function fleetAgentCardDetail(agent, { isCustomer = false, bView = null, activity = null, harnessLabel = null, fallbackDetail = null } = {}) {
+  const statusWord = bView?.revoked
+    ? "Revoked"
+    : bView?.status?.id === "waiting"
+      ? bView.status.label
+      : activity || (bView?.status?.id === "later" ? bView.status.label : bView?.status?.label) || null;
+  if (isCustomer) {
+    return [statusWord, agent?.machine?.label].filter(Boolean).join(" · ") || undefined;
+  }
+  const second = bView
+    ? (harnessLabel || agent?.machine?.label || (!agent?.isCloud ? fallbackDetail : null))
+    : (fallbackDetail || harnessLabel || agent?.machine?.label);
+  return [statusWord, second].filter(Boolean).join(" · ") || undefined;
+}
+
 /** What kind of conversation waits, one word per row, in the order Activity's filters name them: a DM (the channel is
  * one, whatever else the message is), a mention of you, a reply in a thread you follow, else something marked unread. */
-export { fleetCommunityName, fleetSessionState, fleetActivity, fleetCommunityMembers, FLEET_PRESENCE_CAP };
+export { fleetCommunityName, fleetSessionState, fleetActivity, fleetCommunityMembers, fleetHostsForBusiness, fleetAgentBelongsToBusiness, fleetRetainedProfiles, fleetResolveAgentPicture, fleetAgentCardDetail, FLEET_PRESENCE_CAP };

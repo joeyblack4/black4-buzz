@@ -733,6 +733,24 @@ test("Buzz-native Roadmap renders aurora status pill, quick filter pills, privat
   assert.match(ui.text(tree), /Published to customers/);
   assert.match(ui.text(tree), /Open thread →/);
   assert.match(ui.text(tree), /J\/K navigate/);
+
+  // Buzz swaps the whole page for "This page isn't available" when a channel
+  // can't be opened. Look first; stay on the card and say why when it isn't here.
+  const press = async () => { ui.findAll(draw(), (n) => n.type === "button" && ui.text(n).includes("Open thread →"))[0].props.onClick(); await settle(); await settle(); };
+  const opened = [], looked = [];
+  ctx.navigation.open = async (target) => { opened.push(target); return { status: "opened" }; };
+  f.session.channels.resolve = async (ids) => { looked.push(...ids); };
+  f.channels.delete(product.id);
+  await press();
+  assert.deepEqual(looked, [product.id]);
+  assert.equal(opened.length, 0);
+  assert.match(ui.text(draw()), /in a channel you can’t open from this community/);
+  // One Buzz only had to look up opens as usual.
+  f.session.channels.resolve = async () => { f.channels.set(product.id, product); };
+  await press();
+  assert.equal(opened[0].channelId, product.id);
+  assert.equal(opened[0].messageId, hex("3"));
+  assert.doesNotMatch(ui.text(draw()), /can’t open from this community/);
 });
 
 test("Roadmap never crashes when a community has no #roadmap channel (data.cards regression)", async (t) => {
@@ -882,7 +900,6 @@ test("Customer community opens its business roadmap beside Black 4 public roadma
   const CustomerBoard = customerPages[0].component;
   const drawCustomer = () => ui.expand(ui.React.createElement(CustomerBoard, {}));
   const custTree = await waitForText(drawCustomer, ui, /Select CRM with leadership/);
-  assert.match(ui.text(custTree), /Meadowlark Roadmap/);
   assert.match(ui.text(custTree), /Meadowlark roadmap/);
   assert.match(ui.text(custTree), /Black 4 public roadmap/);
   assert.match(ui.text(custTree), /Select CRM with leadership/);
@@ -910,7 +927,7 @@ test("Customer community opens its business roadmap beside Black 4 public roadma
   const StaffBoard = staffPages[0].component;
   const drawStaff = () => ui2.expand(ui2.React.createElement(StaffBoard, {}));
   const staffTree = await waitForText(drawStaff, ui2, /Unblock warehouse sync/);
-  assert.match(ui2.text(staffTree), /Customer Roadmaps/);
+  assert.match(ui2.text(staffTree), /Customer roadmaps/);
   assert.match(ui2.text(staffTree), /Select CRM with leadership/);
   assert.match(ui2.text(staffTree), /Unblock warehouse sync/);
   assert.match(ui2.text(staffTree), /Northwind/);

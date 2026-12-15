@@ -323,15 +323,21 @@ export function installWorkspace(ctx, options) {
   };
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
+  // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
   let queueAccount, countsByBusiness = new Map();
+  const mineOnly = () => options.assignee?.get() === REVIEW_ASSIGNEE_MINE;
   const queueSubscribers = new Set();
   const offQueue = options.onQueue?.(queue => {
     queueAccount = account();
     countsByBusiness = new Map(Array.isArray(queue?.businesses)
-      ? reviewBusinessCounts(queue).map(row => [row.businessId, row.count]) : []);
+      ? reviewBusinessCounts(queue).map(row => [row.businessId, row]) : []);
     for (const notify of queueSubscribers) notify();
   });
-  const watchCounts = fn => { queueSubscribers.add(fn); return () => queueSubscribers.delete(fn); };
+  const watchCounts = fn => {
+    const offChoice = options.assignee?.subscribe(fn);
+    queueSubscribers.add(fn);
+    return () => { queueSubscribers.delete(fn); offChoice?.(); };
+  };
   const useScope = () => React.useSyncExternalStore(scope.subscribe, scope.snapshot, scope.snapshot);
   const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
     route: { version: 1, params: { ...params, tab } } });
@@ -483,7 +489,7 @@ export function installWorkspace(ctx, options) {
       return () => offs.forEach(off => off?.());
     }, [businessId]);
     const waiting = React.useSyncExternalStore(watchCounts,
-      () => queueAccount === s.account ? countsByBusiness.get(businessId) : undefined, () => undefined);
+      () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
     const counts = { jobs: data && workCounts(data).attention,

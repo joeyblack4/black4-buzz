@@ -101,6 +101,7 @@ function reviewQueueOf(result) {
 function reviewOrder(queue) {
   return reviewGroups(queue).flatMap((group) => group.items);
 }
+const reviewSaysWhose = (entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName);
 /** Every waiting item in the order the server listed them. */
 function reviewListed(queue) {
   const out = [];
@@ -118,6 +119,8 @@ function reviewListed(queue) {
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
   }
+  // Once the server says whose some are, one it says nothing about is nobody's yet.
+  if (out.some(reviewSaysWhose)) for (const entry of out) if (!reviewSaysWhose(entry)) entry.assignedToMe = false;
   return out;
 }
 
@@ -159,14 +162,36 @@ function reviewAssigneeLabel(entry) {
 function reviewHasAssignees(queue) {
   if (!queue || typeof queue !== "object") return false;
   if (Number.isInteger(queue.assignedToMe) || Number.isInteger(queue.assignedToMeCount)) return true;
-  return reviewListed(queue).some((entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName));
+  return reviewListed(queue).some(reviewSaysWhose);
 }
 
-/** Whether an entry matches the active assignee filter ("all" or "mine"). */
+/** Whether an entry matches the active assignee filter ("all" or "mine"). One that doesn't say whose it is (approved
+ * work to follow up) is never hidden by the filter. */
 function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
-  if (!assignee || assignee === REVIEW_ASSIGNEE_ALL) return true;
-  if (assignee === REVIEW_ASSIGNEE_MINE) return entry?.assignedToMe === true;
-  return true;
+  if (assignee !== REVIEW_ASSIGNEE_MINE) return true;
+  const whose = reviewAssigneeOf(null, entry);
+  return whose.assignedToMe === true || (whose.assignedToMe === null && !whose.userId && !whose.name);
+}
+
+/** Whose decisions Reviews shows: mine unless the person chose everyone's, remembered on this computer. The page, the
+ * side panel, the sidebar's count and the dock's badge all read this one choice, so they always agree. */
+const REVIEW_ASSIGNEE_KEY = "black4.reviews.assignee.v1";
+function reviewAssigneeChoice(storage) {
+  const disk = () => { try { return (typeof storage === "function" ? storage() : storage) ?? null; } catch { return null; } };
+  const listeners = new Set();
+  let value = REVIEW_ASSIGNEE_MINE;
+  try { if (disk()?.getItem(REVIEW_ASSIGNEE_KEY) === REVIEW_ASSIGNEE_ALL) value = REVIEW_ASSIGNEE_ALL; } catch {}
+  return {
+    get: () => value,
+    set(next) {
+      const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : REVIEW_ASSIGNEE_MINE;
+      if (chosen === value) return;
+      value = chosen;
+      try { disk()?.setItem(REVIEW_ASSIGNEE_KEY, chosen); } catch {}
+      for (const listener of [...listeners]) listener();
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  };
 }
 
 /** Whether a review item should trigger an unread notification for the current
@@ -301,19 +326,27 @@ function reviewGroups(queue) {
  * businessName, count }]`. The queue lists at most 50 items, so counting what
  * it lists shows too few and drops businesses: the server's own `businesses`
  * counts come first. An older server sends none; then what is listed is
- * counted, which is all there is. */
+ * counted, which is all there is. `mine`: those assigned to this person. */
 function reviewBusinessCounts(queue) {
+  const listedMine = new Map(), told = reviewHasAssignees(queue);
+  for (const entry of reviewListed(queue)) if (reviewMatchesAssignee(entry, REVIEW_ASSIGNEE_MINE)) listedMine.set(entry.businessId, (listedMine.get(entry.businessId) ?? 0) + 1);
   if (Array.isArray(queue?.businesses)) {
     const out = [];
     for (const business of queue.businesses) {
       const businessId = typeof business?.businessId === "string" ? business.businessId : "";
       const count = Number.isInteger(business?.decisions) && business.decisions > 0 ? business.decisions : 0;
       if (!businessId || !count || out.some((known) => known.businessId === businessId) || out.length >= 200) continue;
-      out.push({ businessId, businessName: plain(business.businessName, 120) || businessId, count });
+      const mine = Number.isInteger(business.mine) && business.mine >= 0 ? business.mine : told ? listedMine.get(businessId) ?? 0 : count;
+      out.push({ businessId, businessName: plain(business.businessName, 120) || businessId, count, mine });
     }
     return out;
   }
-  return reviewGroups(queue).map((group) => ({ businessId: group.businessId, businessName: group.businessName, count: group.items.length }));
+  return reviewGroups(queue).map((group) => ({ businessId: group.businessId, businessName: group.businessName, count: group.items.length, mine: listedMine.get(group.businessId) ?? 0 }));
+}
+/** How many decisions wait across every business, for the assignee scope in force. */
+function reviewWaitingCount(queue, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (Number.isInteger(queue?.total) && (assignee !== REVIEW_ASSIGNEE_MINE || !reviewHasAssignees(queue))) return Math.max(0, queue.total);
+  return reviewBusinessCounts(queue).reduce((sum, business) => sum + (assignee === REVIEW_ASSIGNEE_MINE ? business.mine : business.count), 0);
 }
 
 /** A title that names no decision ("Review this document"): the review's own

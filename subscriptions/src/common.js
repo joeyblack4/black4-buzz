@@ -1553,9 +1553,6 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const agentPaneCss = `
 .b4copy-page-side { position: relative; min-height: 0; min-width: 0; border-inline-start: 1px solid var(--border-standard); }
 @media (max-width: 52rem) { .b4copy-page-side { border-inline-start: 0; } }
-.b4copy-page-browse[data-narrow][data-side] { grid-template-columns: minmax(0, 1fr); }
-.b4copy-page-browse[data-narrow][data-side] > .b4copy-page-main { display: none; }
-.b4copy-page-browse[data-narrow] > .b4copy-page-side { border-inline-start: 0; }
 `;
   const CopiedStyles = () => h("style", null, COPIED_CSS + agentPaneCss);
 
@@ -1627,11 +1624,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // panel in a wide one, so its own width decides. Closing `side` brings the list back as it was.
   const AgentBrowse = ({ label, art, tabs, action, side, children }) => {
     const box = React.useRef(null);
-    const narrow = useNarrow(box, 720);
+    const alone = useNarrow(box, 720) && !!side;
     return h("div", { ref: box, className: "h-full min-h-0" },
       h(CopiedStyles),
-      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined, "data-narrow": narrow ? "" : undefined },
-        h("div", { className: copied("page", "main") },
+      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined, style: alone ? { gridTemplateColumns: "minmax(0, 1fr)" } : undefined },
+        // Hidden, not gone: the list keeps its place for when the agent closes.
+        h("div", { className: copied("page", "main"), style: alone ? { display: "none" } : undefined },
           h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label },
             h("div", { className: "flex h-full min-h-0 flex-col" },
               h(BrowseHeader, { label, art }),

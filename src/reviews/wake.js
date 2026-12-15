@@ -22,6 +22,11 @@
 // Buzz's native `session.outbox`.
 
 const REVIEW_WAKE_BATCH_MS = 1500; // a bulk approval wakes each agent once
+// A cloud agent is told in chat, so a person deciding one after another is heard out first: eleven approvals are one
+// message, not eleven (a customer's call, 2026-12-15). Nothing else left to decide, or 90 seconds, ends the wait.
+const REVIEW_WAKE_QUIET_MS = 20_000;
+const REVIEW_WAKE_LONGEST_MS = 90_000;
+const REVIEW_WAKE_ELSEWHERE_MS = 30 * 60_000; // kept this long while another community is open
 const REVIEW_WAKE_PLACES = 200;
 const REVIEW_WAKE_AGENTS_PER_REVIEW = 8;
 const REVIEW_WAKE_WOKEN = 2000; // decision ids remembered as handed over
@@ -115,7 +120,8 @@ function reviewWakeText(decisions) {
  * the reviewer's private note (people in the thread may not have access to the
  * review) and always directs the agent to read the saved decision back from
  * Black 4 (`review_inbox`). */
-function reviewCloudWakeText(decisions, agentName = "") {
+function reviewCloudWakeText(decisions, agentName = "", scattered = false) {
+  const back = scattered ? "report each back where you posted it" : "report back here";
   const quote = (value, max) => plain(value, max) || "";
   const who = quote(agentName, 80);
   const mention = who ? `@${who} ` : "";
@@ -140,7 +146,7 @@ function reviewCloudWakeText(decisions, agentName = "") {
   if (verdicts.size === 1) {
     const [verdict] = verdicts;
     if (verdict === "approved") {
-      return `${mention}Approved ${items.length} items (${list}) — check review_inbox, carry out the approved changes, and report back here.`;
+      return `${mention}Approved ${items.length} items (${list}) — check review_inbox, carry out the approved changes, and ${back}.`;
     }
     if (verdict === "changes_requested") {
       return `${mention}Asked for changes on ${items.length} items (${list}) — check review_inbox for the notes and post updated reviews.`;
@@ -210,9 +216,10 @@ function reviewEventPlace(event) {
  * services (getters, so a missing one is only no wake); `hosted`: optional
  * Black 4 team directory (`hostOf` / `ensureHostOf` / `hostedAgents` /
  * `ensureHostedAgents`) so known cloud/hardware agents get one batched thread
- * `@mention` without double-waking local desktop agents; `report` hears a
- * refused wake. */
-function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES_KEY, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS, report } = {}) {
+ * `@mention` without double-waking local desktop agents; `moreToDecide`: whether
+ * the person still has decisions in front of them; `report` hears a refused wake. */
+function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES_KEY, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS,
+  quietMs = REVIEW_WAKE_QUIET_MS, longestMs = REVIEW_WAKE_LONGEST_MS, now = () => Date.now(), moreToDecide = () => true, report } = {}) {
   // assetId -> Map<agentPubkey, { agent, channel, root, origin, key?, confirmed? }>
   const places = new Map();
   const batches = new Map(); // `${mode}:${keyOrAgent} ${channel} ${root}` -> { mode, place, decisions, timer }
@@ -313,23 +320,36 @@ function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES
     }
     batch.decisions.push(saved);
   };
-  /** Puts `saved` in the batch for a cloud/hardware agent at `place`. */
+  /** Puts `saved` in the batch for a cloud/hardware agent: one message per agent and channel, whichever of its threads
+   * the reviews are in, since its session is the channel's. Each decision starts the wait again, up to `longestMs`. */
   const enqueueCloud = (place, saved, hostName = "") => {
-    const id = `cloud:${place.agent} ${place.channel} ${place.root || ""}`;
+    const id = `cloud:${place.agent} ${place.channel} ${place.origin || ""}`;
     let batch = batches.get(id);
     if (!batch) {
-      batch = { mode: "cloud", place: { ...place }, hostName, decisions: [], timer: null };
+      batch = { mode: "cloud", hostName, decisions: [], roots: new Set(), timer: null, since: now() };
       batches.set(id, batch);
-      batch.timer = setTimer(() => flush(id), batchMs);
     }
+    batch.place = { ...place };
+    batch.roots.add(place.root || "");
     if (!batch.hostName && hostName) batch.hostName = hostName;
     batch.decisions.push(saved);
+    let more = true;
+    try { more = moreToDecide() !== false; } catch {}
+    if (batch.timer !== null) clearTimer(batch.timer);
+    batch.timer = setTimer(() => flush(id), more ? Math.max(0, Math.min(quietMs, batch.since + longestMs - now())) : batchMs);
   };
-  const sendCloudWake = (batch) => {
-    if (disposed) return;
+  const sendCloudWake = (batch, id) => {
     const { viewer, origin, session, running } = viewing();
     const here = communityHost(origin);
-    if (batch.place.origin && here && batch.place.origin !== here) return;
+    if (batch.place.origin && here && batch.place.origin !== here) {
+      // Another community is open: the message belongs to this one, so it waits for the person to come back.
+      if (!disposed && now() - batch.since < REVIEW_WAKE_ELSEWHERE_MS) {
+        const joined = batches.get(id);
+        if (joined) { joined.decisions.unshift(...batch.decisions); for (const root of batch.roots) joined.roots.add(root); joined.since = batch.since; }
+        else { batches.set(id, batch); batch.timer = setTimer(() => flush(id), quietMs); }
+      }
+      return;
+    }
     // Never double-wake if the agent is actually running locally on this computer now.
     if (reviewWakeAgent(running, batch.place.agent, viewer, origin)) return;
     const outbox = session?.outbox;
@@ -338,7 +358,9 @@ function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES
     const agentName = profile?.name || batch.hostName
       || batch.decisions.find((entry) => entry.executorAgent)?.executorAgent
       || batch.decisions.find((entry) => entry.producerAgent)?.producerAgent || "";
-    const content = reviewCloudWakeText(batch.decisions, agentName);
+    const content = reviewCloudWakeText(batch.decisions, agentName, batch.roots.size > 1);
+    // Closing Buzz or updating the plugin sends what is waiting: its delivery can't then depend on this copy still running.
+    const standing = disposed ? () => true : () => !disposed;
     const tags = [
       ["h", batch.place.channel],
       ...(REVIEW_WAKE_HEX.test(batch.place.root ?? "") ? [["e", batch.place.root, "", "reply"]] : []),
@@ -347,13 +369,13 @@ function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES
     const recovery = reviewWakeRecovery(batch.decisions, batch.place.agent);
     let eventId;
     try {
-      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, () => !disposed);
+      eventId = outbox.sendHeld({ kind: 9, content, tags }, async () => {}, recovery, standing);
     } catch (error) {
       report?.(Object.assign(new Error(`Could not wake cloud agent ${batch.place.agent.slice(0, 8)} for a review decision: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
       return;
     }
     if (session?.channelWrites?.delivered) {
-      void Promise.resolve(session.channelWrites.delivered(eventId, () => !disposed, false, false))
+      void Promise.resolve(session.channelWrites.delivered(eventId, standing, false, false))
         .then(() => outbox.acknowledge?.(eventId))
         .catch((error) => {
           report?.(Object.assign(new Error(`Could not deliver cloud wake to ${batch.place.agent.slice(0, 8)}: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
@@ -365,11 +387,12 @@ function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES
   const flush = (id) => {
     const batch = batches.get(id);
     batches.delete(id);
-    if (!batch || disposed) return;
+    if (!batch) return;
     if (batch.mode === "cloud") {
-      sendCloudWake(batch);
+      sendCloudWake(batch, id);
       return;
     }
+    if (disposed) return;
     try {
       agents?.()?.wake?.(batch.place.key, { channel: batch.place.channel, root: batch.place.root, text: reviewWakeText(batch.decisions) });
     } catch (error) {
@@ -580,9 +603,13 @@ function reviewWaker({ agents, relay, hosted, storage, placesKey = REVIEW_PLACES
       const { viewer, running } = viewing();
       return running.some((agent) => agent?.key && (!viewer || agent.owner === viewer));
     },
+    /** Sends every message still being held back: the window is closing. */
+    flush() {
+      for (const [id, batch] of [...batches]) if (batch.mode === "cloud") { clearTimer(batch.timer); flush(id); }
+    },
     dispose() {
       disposed = true;
-      for (const batch of batches.values()) clearTimer(batch.timer);
+      for (const [id, batch] of [...batches]) { clearTimer(batch.timer); if (batch.mode === "cloud") { try { flush(id); } catch {} } }
       batches.clear();
       places.clear();
     },

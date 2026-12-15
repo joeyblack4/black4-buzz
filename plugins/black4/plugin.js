@@ -8323,6 +8323,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       try {
         const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
+        // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
+        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }

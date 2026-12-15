@@ -975,9 +975,10 @@ test("the Job and Label menus: the server narrows, nothing from outside shows or
 });
 
 test("a job's decisions that don't arrive say so and can be tried again", async (t) => {
-  let down = false;
+  let down = false, whole = false;
   const a = await app(t, { stateful: true, queue: (value, args) => {
     if (args.job && down) throw new Error("down");
+    if (whole) return value;
     return { ...value, jobs: [{ id: "sw_hero", name: "Homepage refresh", reviews: 1, mine: 0 }], ...(args.job ? { job: args.job } : {}) };
   } });
   const panel = () => a.panel("https://app.black4.ai/reviews");
@@ -989,8 +990,12 @@ test("a job's decisions that don't arrive say so and can be tried again", async 
   const view = panel();
   assert.match(a.label(view), /Could not load decisions\./);
   assert.ok(option(view, "all"), "and the menu is still there to leave by");
-  down = false;
+  down = false; whole = true;
   a.button(view, "Try again").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  assert.match(a.label(panel()), /Could not load decisions\./, "a whole queue is never shown as one job's");
+  whole = false;
+  a.button(panel(), "Try again").props.onClick();
   for (let n = 0; n < 4; n++) await settle();
   assert.match(a.label(panel()), /Change hero/);
 });

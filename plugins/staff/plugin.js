@@ -96,6 +96,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("h3", { id, className: "buzz-content-header-title" }, title),
         subtitle ? h("p", { className: "buzz-content-header-subtitle" }, subtitle) : null));
 
+  /** A part of a page you can find at a glance: a rule above it, then its icon and name, an
+   * optional `count`, and an `action` at the end of the line. `glyph` is the one its place in
+   * the sidebar has, so Reviews looks like Reviews wherever it shows. */
+  const Section = ({ title, glyph, count, action, children }) => {
+    const id = React.useId();
+    return h("section", { "data-buzz-ui": "", "aria-labelledby": id, style: { display: "grid", gap: "var(--space-3)", minWidth: 0,
+        borderTop: "1px solid var(--border-standard)", paddingTop: "var(--space-4)" } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, minHeight: "var(--space-8)" } },
+        glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", flex: "none", color: "var(--text-standard)" } }, icon(ICON[glyph], 20)) : null,
+        h("h3", { id, className: "m-0 text-body text-standard", style: { fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" } }, title),
+        count ? h(Badge, { tone: "neutral" }, String(count)) : null,
+        action ? h("span", { style: { marginInlineStart: "auto", flex: "none" } }, action) : null),
+      ...each(children));
+  };
+
   /** SettingsGroup.tsx: the rounded card. Every direct child is a row. */
   const Group = ({ layout, children }) =>
     h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": one(VARIANTS.Group.layout, layout) }, children);
@@ -938,20 +953,28 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           border: tone === "attention" ? undefined : "1px solid var(--border-standard)" } }, String(count)) : null) : null,
       h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: spaced ? "0.625rem" : "var(--space-1)" } }, ...each(children)));
 
+  /** Whether the element is narrower than `width`, measured itself: a panel can be narrow in a wide window. */
+  const useNarrow = (box, width) => {
+    const [narrow, setNarrow] = React.useState(false);
+    React.useLayoutEffect(() => {
+      const node = box.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const measure = () => setNarrow(node.clientWidth < width);
+      measure();
+      const watch = new ResizeObserver(measure);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    return narrow;
+  };
+
   /** Activity's workspace: the list pane beside the preview (Inbox.module.css
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
    * bottom of the queue rail (e.g. keyboard shortcuts). */
   const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
     const box = React.useRef(null);
-    const [narrow, setNarrow] = React.useState(false);
-    React.useLayoutEffect(() => {
-      const node = box.current;
-      if (!node || typeof ResizeObserver !== "function") return undefined;
-      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 720));
-      watch.observe(node);
-      return () => watch.disconnect();
-    }, []);
+    const narrow = useNarrow(box, 720);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
       // `collapsed`: the detail takes the whole width (Reviews' focus on one item).
@@ -1002,6 +1025,25 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
       ...each(children).filter(Boolean).map((child, index) => h("div", { key: index, style: { gridArea: "1 / 1", display: "flex", minHeight: 0, overflow: "hidden" } }, child)));
+  /** The work's own page, live, in Buzz's web view (`View`, from the Browser service).
+   * Buzz draws back, forward, reload and the address above every page. On one
+   * report those arrows look like "next report" and do nothing, so the bar is
+   * hidden while the page shown is the one given. It comes back when a link leads
+   * to another page (Back is needed then) or when the page fails (Reload retries). */
+  const LivePage = ({ View, url, label }) => {
+    const id = `b4-live-${React.useId()}`;
+    let home = url;
+    try { home = new URL(url).href; } catch {}
+    home = home.split("#")[0];
+    const text = (value) => `"${value.replace(/["\\\n]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `)}"`;
+    const view = `[id=${text(id)}] > section`;
+    const bar = `> [role="toolbar"][aria-label="Browser controls"]`;
+    const rule = [`[value=${text(home)}]`, `[value^=${text(`${home}#`)}]`]
+      .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
+    return h("div", { id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
+      h("style", null, `${rule} { display: none; }`),
+      h(View, { key: url, url, storage: "black4-review-work", label }));
+  };
   /** A picture of the work in the canvas (an image, or the platform's capture
    * of a page). A tall one (a whole page) is shown at the canvas's width from
    * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
@@ -1314,27 +1356,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           ? h("img", { src: picture, alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer", "data-loaded": "true", onError: () => setFailed(true) })
           : h("span", { "data-avatar-fallback": "", "aria-hidden": true }, letter)));
   };
-  /** AgentPortrait: a pack avatar plays its animation (PackedAgentAvatar),
-   * any other picture shows still. `cover` fills a backdrop. */
-  const AgentPortrait = ({ name, picture, cover = false }) => {
+  /** AgentPortrait: shows the crisp static poster at rest so lists and grids
+   * never spin up dozens of idle hardware video decoders; animates on hover or
+   * when `animate` is explicitly requested (never when `cover` or reduced motion). */
+  const AgentPortrait = ({ name, picture, cover = false, animate = false }) => {
     const pack = packOf(picture);
+    const [hovered, setHovered] = React.useState(false);
     if (!pack) return h(AvatarImage, { name, picture });
     const fit = { width: "100%", height: "100%", objectFit: cover ? "cover" : "contain" };
-    if (!pack.webm || stillMotion()) return h("img", { src: pack.url, alt: cover ? "" : pack.label, style: fit });
+    const canAnimate = Boolean(pack.webm) && !cover && !stillMotion();
+    const playing = canAnimate && (animate || hovered);
+    if (!playing) {
+      return h("img", {
+        src: pack.url, alt: cover ? "" : pack.label, loading: "lazy", decoding: "async", style: fit,
+        ...(canAnimate ? { onPointerEnter: () => setHovered(true), onFocus: () => setHovered(true) } : {}),
+      });
+    }
     const sources = [h("source", { key: "webm", type: "video/webm", src: pack.webm })];
     if (pack.hevc) sources[appleWebKit() ? "unshift" : "push"](h("source", { key: "hevc", type: 'video/mp4; codecs="hvc1"', src: pack.hevc }));
-    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "auto", poster: pack.url,
-      "aria-label": cover ? undefined : pack.label, style: fit,
+    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "metadata", poster: pack.url,
+      "aria-label": pack.label, style: fit,
+      ...(!animate ? { onPointerLeave: () => setHovered(false), onBlur: () => setHovered(false) } : {}),
       ref: (video) => { if (video) { video.muted = true; video.play?.()?.catch?.(() => {}); } } }, ...sources);
   };
-  /** ProfileBackdrop: the picture, blurred, behind a card or the profile. */
+  /** ProfileBackdrop: the picture, blurred, behind a card or the profile.
+   * Always uses the static poster image rather than decoding a blurred video stream. */
   const Backdrop = ({ name, picture }) => {
     if (!picture) return null;
     const pack = packOf(picture);
     return h("div", { className: copied("hero", "avatarBackdrop"), "aria-hidden": true },
-      pack && pack.webm && !stillMotion()
-        ? h("div", { className: copied("hero", "avatarBackdropImage") }, h(AgentPortrait, { name, picture, cover: true }))
-        : h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
+      h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
   };
 
   /** A navigation tab in a panel header (Tabs variant "navigation"): the
@@ -1362,11 +1413,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       : h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
           h("div", { className: "panel-header-title" }, lead));
   };
-  const AgentBrowse = ({ label, art, tabs, action, side, children }) =>
-    h("div", { className: "h-full min-h-0" },
+  // Buzz's own rule gives `side` the whole page in a narrow window; here the page can also be a narrow
+  // panel in a wide one, so its own width decides. Closing `side` brings the list back as it was.
+  const AgentBrowse = ({ label, art, tabs, action, side, children }) => {
+    const box = React.useRef(null);
+    const alone = useNarrow(box, 720) && !!side;
+    return h("div", { ref: box, className: "h-full min-h-0" },
       h(CopiedStyles),
-      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined },
-        h("div", { className: copied("page", "main") },
+      h("div", { className: copied("page", "browse"), "data-side": side ? "" : undefined, style: alone ? { gridTemplateColumns: "minmax(0, 1fr)" } : undefined },
+        // Hidden, not gone: the list keeps its place for when the agent closes.
+        h("div", { className: copied("page", "main"), style: alone ? { display: "none" } : undefined },
           h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label },
             h("div", { className: "flex h-full min-h-0 flex-col" },
               h(BrowseHeader, { label, art }),
@@ -1376,6 +1432,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                     tabs || action ? h("div", { className: "flex flex-wrap items-center justify-between gap-3" }, tabs ?? null, action ?? null) : null,
                     ...each(children))))))),
         side ?? null));
+  };
 
   /** Agents grid gap and the design system's auto-fit component tracks. */
   const Columns = ({ label, min = "14rem", children }) =>
@@ -1387,14 +1444,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * right-hand Buzz card inspector (collapsing cleanly on narrow windows). */
   const BoardWorkspace = ({ label, board, detail, showing = false }) => {
     const box = React.useRef(null);
-    const [narrow, setNarrow] = React.useState(false);
-    React.useLayoutEffect(() => {
-      const node = box.current;
-      if (!node || typeof ResizeObserver !== "function") return undefined;
-      const watch = new ResizeObserver(() => setNarrow(node.clientWidth < 840));
-      watch.observe(node);
-      return () => watch.disconnect();
-    }, []);
+    const narrow = useNarrow(box, 840);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     const renderedDetail = typeof detail === "function" ? detail(narrow) : detail;
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
@@ -2326,9 +2376,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
   };
 
-  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -5009,10 +5059,13 @@ export {
 //   fleet.refresh();              // read Buzz now; hosts and Black 4 too when stale
 //   fleet.dispose();
 
-/** Buzz is read again at most this often while mounted. */
+/** Buzz is read again at most this often while Command Center is open. */
 const FLEET_FAST_MS = 5 * 1000;
-/** Hosts and Black 4 are asked again this often while mounted. */
+/** Hosts and Black 4 are asked again this often while Command Center is open. */
 const FLEET_SLOW_MS = 30 * 1000;
+/** Background sidebar cadence when only summary cards/badges are mounted (Command Center closed). */
+const FLEET_SUMMARY_FAST_MS = 30 * 1000;
+const FLEET_SUMMARY_SLOW_MS = 120 * 1000;
 /** One host's `list` must answer within this. */
 const FLEET_HOST_TIMEOUT_MS = 12 * 1000;
 const FLEET_STAFF_DOMAIN = /@black4\.ai$/i;
@@ -5242,8 +5295,9 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * Buzz's pubkey. Clocks are injectable for tests.
  */
 function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewerKey, readDevice, teams = null, now = () => Date.now(),
-  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
-  const listeners = new Set();
+  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval,
+  isVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden" } = {}) {
+  const listeners = new Map(); // listener -> "full" | "summary"
   let snapshot = null;
   let disposed = false;
   let mounted = false;
@@ -5251,41 +5305,59 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
   let buildDue = 0;
   let lastBuilt = 0;
   let tick = null;
+  let tickEvery = 0;
   let readerOff = null;
   let agentsOff = null;
   let teamsOff = null;
+  let visOff = null;
   const sessionOffs = new Map(); // session -> () => void
+  const sessionDetail = new Map(); // session -> "full" | "summary"
   const leases = new Map(); // session -> release its agentActivity
   const follow = fleetFollowers(() => queue());
   const waiting = (note) => ({ state: "partial", at: null, note });
   let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), businessNames: new Map(), hostRows: [],
     platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
 
+  const isFull = () => {
+    for (const mode of listeners.values()) if (mode === "full") return true;
+    return false;
+  };
+  const fastMs = () => (isFull() ? FLEET_FAST_MS : FLEET_SUMMARY_FAST_MS);
+  const slowMs = () => (isFull() ? FLEET_SLOW_MS : FLEET_SUMMARY_SLOW_MS);
+
   // An optional service, read the way Buzz's guide says, never injected.
   const reader = () => { try { return ctx.reflect?.get?.("communityReader") ?? null; } catch { return null; } };
   const hostList = () => { try { const list = typeof hosts === "function" ? hosts() : hosts; return Array.isArray(list) ? list : []; } catch { return []; } };
-  const publish = () => { for (const listener of [...listeners]) { try { listener(snapshot); } catch {} } };
+  const publish = () => { for (const listener of [...listeners.keys()]) { try { listener(snapshot); } catch {} } };
   const noted = (source, note) => ({ ...source, state: source.state === "error" ? "error" : "partial", note: [source.note, note].filter(Boolean).join("; ") });
 
-  /** Follows one session's changes while mounted, holding its agent-activity lease. */
+  /** Follows one session's changes while mounted. Only holds live typing/status/agentActivity
+   * leases while a full Command Center subscriber is mounted; summary sidebar cards stay lightweight. */
   const watch = (session) => {
-    if (!mounted || sessionOffs.has(session)) return;
+    if (!mounted) return;
+    const mode = isFull() ? "full" : "summary";
+    if (sessionOffs.has(session) && sessionDetail.get(session) === mode) return;
+    if (sessionOffs.has(session)) unwatch(session);
     const offs = [];
     const on = (subscribe) => { try { const off = subscribe?.(() => queue()); if (typeof off === "function") offs.push(off); } catch {} };
     on(session.profiles?.subscribe);
     on(session.channels?.subscribeList);
-    on(session.typing?.subscribe);
-    on(session.statuses?.subscribe);
-    on((fn) => session.agentActivity?.subscribe?.(fn));
     // What waits on the viewer there, and which channels they muted.
     on((fn) => session.unread?.subscribeInbox?.(fn));
     on((fn) => session.sidebarPreferences?.subscribe?.(fn));
     try { session.channels?.ensureList?.(); } catch {}
-    try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    if (mode === "full") {
+      on(session.typing?.subscribe);
+      on(session.statuses?.subscribe);
+      on((fn) => session.agentActivity?.subscribe?.(fn));
+      try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    }
+    sessionDetail.set(session, mode);
     sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
   };
   const unwatch = (session) => {
     sessionOffs.get(session)?.(); sessionOffs.delete(session);
+    sessionDetail.delete(session);
     try { leases.get(session)?.(); } catch {} leases.delete(session);
   };
 
@@ -5367,10 +5439,10 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
 
   /** Asks for a Buzz read soon: at once when the last one is old enough, else when it is. */
   const queue = () => {
-    if (disposed || !mounted || buildTimer) return;
-    const wait = Math.max(0, lastBuilt + FLEET_FAST_MS - now());
+    if (disposed || !mounted || buildTimer || !isVisible()) return;
+    const wait = Math.max(0, lastBuilt + fastMs() - now());
     buildDue = now() + wait;
-    buildTimer = setTimer(() => { buildTimer = null; build(); }, wait);
+    buildTimer = setTimer(() => { buildTimer = null; if (isVisible()) build(); }, wait);
   };
 
   /** Black 4's keys and businesses: one read, each failure in its source. */
@@ -5439,24 +5511,54 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
     return remote.inFlight;
   };
 
+  const armClock = () => {
+    const every = fastMs();
+    if (tick !== null && tickEvery === every) return;
+    if (tick !== null) { clearRepeat(tick); tick = null; }
+    tickEvery = every;
+    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
+    // Skip all background polling while Buzz is hidden; visibilitychange refreshes on return.
+    tick = setRepeat(() => {
+      if (!isVisible()) return;
+      if (now() - remote.at >= slowMs()) void readRemote();
+      if (now() - lastBuilt >= fastMs()) queue();
+    }, every);
+  };
+  const syncDetail = (wasFull) => {
+    if (!mounted) return;
+    const nowFull = isFull();
+    if (nowFull === wasFull) return;
+    for (const session of [...sessionOffs.keys()]) watch(session);
+    armClock();
+    if (nowFull && isVisible()) {
+      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
+      queue();
+    }
+  };
   const start = () => {
     if (disposed || mounted) return;
     mounted = true;
     try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
     try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
     try { teamsOff = teams?.subscribe?.(() => queue()) ?? null; } catch { teamsOff = null; }
-    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
-    tick = setRepeat(() => {
-      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
-      if (now() - lastBuilt >= FLEET_FAST_MS) queue();
-    }, FLEET_FAST_MS);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      const onVisibility = () => {
+        if (!mounted || !isVisible()) return;
+        if (now() - remote.at >= slowMs()) void readRemote();
+        if (now() - lastBuilt >= fastMs()) queue();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      visOff = () => document.removeEventListener("visibilitychange", onVisibility);
+    }
+    armClock();
     void readRemote();
     build();
   };
   const stop = () => {
     mounted = false;
-    if (tick !== null) { clearRepeat(tick); tick = null; }
+    if (tick !== null) { clearRepeat(tick); tick = null; tickEvery = 0; }
     if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
+    try { visOff?.(); } catch {} visOff = null;
     try { readerOff?.(); } catch {} readerOff = null;
     try { agentsOff?.(); } catch {} agentsOff = null;
     try { teamsOff?.(); } catch {} teamsOff = null;
@@ -5466,17 +5568,25 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
 
   return {
     snapshot: () => snapshot,
-    subscribe(listener) {
+    subscribe(listener, { detail = "full" } = {}) {
       if (disposed) return () => {};
-      listeners.add(listener);
-      if (listeners.size === 1) start();
-      return () => { if (listeners.delete(listener) && !listeners.size) stop(); };
+      const wasFull = isFull();
+      const wasEmpty = listeners.size === 0;
+      listeners.set(listener, detail === "summary" ? "summary" : "full");
+      if (wasEmpty) start();
+      else syncDetail(wasFull);
+      return () => {
+        const beforeFull = isFull();
+        if (!listeners.delete(listener)) return;
+        if (!listeners.size) stop();
+        else syncDetail(beforeFull);
+      };
     },
     /** Reads Buzz now (within the fast throttle) and, once they are older than the slow one or with
      * `remote: true`, hosts and Black 4 too. Does nothing while nobody subscribes. */
     refresh({ remote: force = false } = {}) {
       if (disposed || !mounted) return Promise.resolve();
-      const wait = force || now() - remote.at >= FLEET_SLOW_MS ? readRemote() : Promise.resolve();
+      const wait = force || now() - remote.at >= slowMs() ? readRemote() : Promise.resolve();
       queue();
       return wait;
     },
@@ -8671,11 +8781,11 @@ function fleetEffectiveReceipts(receipts, desiredEdits, snapshot, pubkey, agent)
 function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot, everywhere) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
-    subscribe: (fn) => {
+    subscribe: (fn, options) => {
       const off = collector.subscribe((nextSnap) => {
         try { onSnapshot?.(nextSnap); } catch {}
         fn();
-      });
+      }, options);
       const offJoins = joins?.subscribe?.(fn);
       const offReceipts = receipts?.subscribe?.(fn);
       const offDesired = desiredEdits?.subscribe?.(fn);
@@ -8785,11 +8895,18 @@ function fleetPart(child, bridge = {}) {
   /** The dock's count: agents that are down plus conversations waiting on the viewer across every community Buzz has
    * open here, read from the snapshot the page already keeps (Buzz's own Activity badge counts the same way). */
   function FleetBadge() {
-    const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    const fleet = store.snapshot()?.snapshot;
-    const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
-    const waiting = fleet?.waiting?.items?.length ?? 0;
+    const read = () => {
+      const fleet = store.snapshot()?.snapshot;
+      const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
+      const waiting = fleet?.waiting?.items?.length ?? 0;
+      return `${down}|${waiting}`;
+    };
+    const [key, setKey] = React.useState(read);
+    React.useEffect(() => store.subscribe(() => {
+      const next = read();
+      setKey((prev) => (prev === next ? prev : next));
+    }, { detail: "summary" }), []);
+    const [down, waiting] = key.split("|").map(Number);
     const count = down + waiting;
     const label = [down ? `${down} ${down === 1 ? "agent is" : "agents are"} down` : null, waiting ? `${waiting} waiting on you` : null].filter(Boolean).join(" · ");
     return count ? ui.CountBadge({ count, label }) : null;
@@ -8878,12 +8995,20 @@ function fleetWaitingCard(child, React, store, viewer, openTab) {
   sections.registerCard({
     id: "waiting", title: "Waiting on you", icon: ui.Glyph({ name: "inbox" }),
     component: ({ open }) => {
-      const [, setTick] = React.useState(0);
-      React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-      const { rows, total, notCounted } = fleetWaitingRows(store.snapshot()?.snapshot, viewer());
+      const read = () => {
+        const snap = store.snapshot()?.snapshot;
+        const data = fleetWaitingRows(snap, viewer());
+        return { loaded: Boolean(snap), data, key: `${Boolean(snap)}|${JSON.stringify(data)}` };
+      };
+      const [state, setState] = React.useState(read);
+      React.useEffect(() => store.subscribe(() => {
+        const next = read();
+        setState((prev) => (prev.key === next.key ? prev : next));
+      }, { detail: "summary" }), []);
+      const { rows, total, notCounted } = state.data;
       return h(React.Fragment, null,
         ...rows.map((row) => h(ui.RailRow, { key: row.id, label: row.sender, subtitle: row.preview, meta: row.meta, onClick: () => open(row.destination) })),
-        !rows.length ? h(ui.CardNote, null, store.snapshot()?.snapshot ? "Nothing is waiting on you" : "Reading your communities…") : null,
+        !rows.length ? h(ui.CardNote, null, state.loaded ? "Nothing is waiting on you" : "Reading your communities…") : null,
         total > rows.length ? h(ui.RailRow, { key: "all", label: `See all ${total}`, onClick: () => seeAll(open) }) : null,
         notCounted ? h(ui.CardNote, null, `${notCounted} ${notCounted === 1 ? "community isn't" : "communities aren't"} counted`) : null);
     },
@@ -8898,9 +9023,16 @@ function fleetCommunitiesCard(child, React, store, viewer) {
   const ui = buzzUi(React);
   const Mark = ({ row }) => h(ui.InitialTile, { label: row.label, src: row.icon, color: fleetTileColor(row.id) });
   const useRows = () => {
-    const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    return fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+    const read = () => {
+      const rows = fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+      return { rows, key: JSON.stringify(rows) };
+    };
+    const [state, setState] = React.useState(read);
+    React.useEffect(() => store.subscribe(() => {
+      const next = read();
+      setState((prev) => (prev.key === next.key ? prev : next));
+    }, { detail: "summary" }), []);
+    return state.rows;
   };
   const card = { id: "communities", title: "Communities", icon: ui.Glyph({ name: "route" }) };
   if (typeof sections.registerCard === "function") {
@@ -8918,7 +9050,7 @@ function fleetCommunitiesCard(child, React, store, viewer) {
       const next = fleetCommunityRows(store.snapshot()?.snapshot, viewer()).map((row) => ({ id: row.id, label: row.label, ...(row.trailing ? { status: row.trailing } : {}) }));
       if (JSON.stringify(next) !== JSON.stringify(last)) last = next;
       return last;
-    }, subscribe: (listener) => store.subscribe(listener) },
+    }, subscribe: (listener) => store.subscribe(listener, { detail: "summary" }) },
     select: (row) => fleetCommunityRows(store.snapshot()?.snapshot, viewer()).find((r) => r.id === row.id)?.destination,
   });
 }
@@ -12272,9 +12404,12 @@ function apply(ctx, mountWorkspace = null) {
       return `${card.command === command.id ? "Saved to Roadmap" : "Already on Roadmap"} · ${columnName(card.column)}: ${card.title}`;
     },
   });
+  // Desktop-plugin-local #roadmap tools only (ADR-023): Customer Roadmap
+  // (list_roadmap_items / save_roadmap_item) rules live in Black 4 MCP so
+  // cloud and local agents behave identically.
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Customer roadmap tickets carry both a human owner (ownerPubkey/ownerName) and an executing agent (agentPubkey/agentName) so both stay intact on the card together. When someone asks what is on the roadmap for them or their team, call list_roadmap_items filtered by their ownerPubkey, your agentPubkey, or the businessId. Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with businessId, title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), ownerPubkey/ownerName and/or agentPubkey/agentName when assigned, and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
+    text: "For the Black 4 Public Roadmap plugin tools in Black 4's #roadmap channel, use roadmap_search_product to search public roadmap items, call roadmap_search before adding a card, and call roadmap_capture when your owner says “Add that to the roadmap”. Customer business roadmaps use Black 4 MCP (list_roadmap_items / save_roadmap_item).",
   });
 }
 apply(ctx);

@@ -363,6 +363,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
   producer = { agent: "Cloud Helper", agentKey: CLOUD_AGENT, verified: { person: true, agentKey: true } },
   executorAgent = null, relayEvents = [] } = {}) {
   let clock = 2_000_000;
+  let more = false; // whether the person still has decisions in front of them
   const timers = new Map();
   let serial = 0;
   let minted = 0;
@@ -418,7 +419,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
     ensureHostedAgents: async () => new Map(hostedMap),
   };
   const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value) };
-  const waker = reviewWaker({ agents: () => agents, relay: () => relay, hosted, storage: () => storage, setTimer, clearTimer });
+  const waker = reviewWaker({ agents: () => agents, relay: () => relay, hosted, storage: () => storage, setTimer, clearTimer, now: () => clock, moreToDecide: () => more });
   store.onDecided((saved) => waker.decided(saved));
   const advance = async (ms) => {
     clock += ms;
@@ -431,7 +432,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
     assert.ok(store.propose({ review, item, verdict, feedback }), `proposed ${key}`);
   };
   const finish = async () => { await advance(REVIEW_UNDO_MS); await advance(1500); };
-  return { store, waker, wakes, sent, acknowledged, readRemoteCalls, advance, decide, finish, disk, setOrigin: (next) => { currentOrigin = next; } };
+  return { store, waker, wakes, sent, acknowledged, readRemoteCalls, advance, decide, finish, disk, setOrigin: (next) => { currentOrigin = next; }, setMore: (next) => { more = next; } };
 }
 
 test("cloud agent bulk approval sends one short batched kind-9 reply with NIP-10 reply tag in the review thread", async () => {
@@ -451,6 +452,69 @@ test("cloud agent bulk approval sends one short batched kind-9 reply with NIP-10
   assert.match(sent[0].content, /check review_inbox/);
   assert.match(sent[0].content, /Change the hero\?/);
   assert.match(sent[0].content, /Change the price\?/);
+});
+
+test("deciding one after another sends a cloud agent one message, once the person pauses, and soon after the last one", async () => {
+  const saved = (n, root = ROOT) => ({ businessId: "business-crumb", assetId: `rv_${n}`, key: "hero", title: `Change ${n}`, verdict: "approved", decision: { id: `d-${n}` },
+    producerAgent: "Cloud Helper", producerKey: CLOUD_AGENT, buzz: { agent: CLOUD_AGENT, channel: "chan-ads", root } });
+  const rig = cloudRig();
+  rig.setMore(true);
+  for (let n = 1; n <= 4; n++) { rig.waker.decided(saved(n)); await rig.advance(0); await rig.advance(15_000); }
+  assert.equal(rig.sent.length, 0, "still going");
+  rig.setMore(false);
+  rig.waker.decided(saved(5)); await rig.advance(0);
+  await rig.advance(0);
+  await rig.advance(1500);
+  assert.equal(rig.sent.length, 1, "the last one sends them without the wait");
+  assert.match(rig.sent[0].content, /^@Cloud Helper Approved 5 items .*report back here\.$/);
+
+  // A pause of 20 seconds sends them, with more still to decide; someone who never pauses waits 90 seconds at most.
+  const paused = cloudRig();
+  paused.setMore(true);
+  paused.waker.decided(saved(1)); await paused.advance(0);
+  await paused.advance(19_000);
+  assert.equal(paused.sent.length, 0);
+  await paused.advance(1000);
+  assert.equal(paused.sent.length, 1);
+  const steady = cloudRig();
+  steady.setMore(true);
+  for (let n = 1; n <= 10; n++) { steady.waker.decided(saved(n)); await steady.advance(0); await steady.advance(10_000); }
+  assert.equal(steady.sent.length, 1, "told within 90 seconds");
+  assert.match(steady.sent[0].content, /Approved 9 items/);
+
+  // Reviews posted in several threads of a channel are still one message, and it says where the answers go.
+  const threads = cloudRig();
+  threads.waker.decided(saved(1)); await threads.advance(0);
+  threads.waker.decided(saved(2, "c".repeat(64))); await threads.advance(0);
+  await threads.advance(1500);
+  await threads.advance(1500);
+  assert.equal(threads.sent.length, 1);
+  assert.match(threads.sent[0].content, /report each back where you posted it\.$/);
+});
+
+test("a message being held back is sent when Buzz closes or the plugin stops, and waits for its own community", async () => {
+  const saved = { businessId: "business-crumb", assetId: "rv_1", key: "hero", title: "Change 1", verdict: "approved", decision: { id: "d-1" }, producerAgent: "Cloud Helper", producerKey: CLOUD_AGENT,
+    buzz: { agent: CLOUD_AGENT, channel: "chan-ads", root: ROOT } };
+  for (const end of ["flush", "dispose"]) {
+    const rig = cloudRig();
+    rig.setMore(true);
+    rig.waker.decided(saved); await rig.advance(0);
+    await rig.advance(1000);
+    rig.waker[end]();
+    assert.equal(rig.sent.length, 1, end);
+    await rig.advance(60_000);
+    assert.equal(rig.sent.length, 1, `${end}: never twice`);
+  }
+  const away = cloudRig();
+  away.setMore(true);
+  away.waker.decided(saved); await away.advance(0);
+  await away.advance(1000);
+  away.setOrigin("wss://elsewhere.example");
+  await away.advance(40_000);
+  assert.equal(away.sent.length, 0, "never posted in another community");
+  away.setOrigin(ORIGIN);
+  await away.advance(20_000);
+  assert.equal(away.sent.length, 1);
 });
 
 test("cloud wake never double-wakes a local agent running here or on another person's desktop", async () => {

@@ -69,6 +69,13 @@ desktop app. Follow these rules when changing them:
   the same PR.
 - **Never include customer names or private data.** This repository is public;
   use fictional businesses and people in tests and examples.
+- **Keep cloud and local agents behaving the same.** Headless cloud and machine
+  agents (`buzz-acp`) do not load desktop Buzz plugins and never receive
+  `ctx.agents.addInstructions(...)`. Never add shared Black 4 agent behaviors
+  (reporting rules, link-posting rules, or MCP workflows) only in a desktop
+  plugin; put them in Black 4 MCP (`black4-retail-edge`, ADR-023) and keep
+  `ctx.agents.addInstructions` limited to desktop-plugin-local tools or UI-only
+  affordances (enforced by `tests/agent-parity.test.mjs`).
 - **Keep PRs focused.** One clear change per PR with tests covering both the
   default (off) and enabled behavior.
 

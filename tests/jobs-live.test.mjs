@@ -288,12 +288,12 @@ test("a job shows what is being said in its conversations now, not when an updat
   const view = stage((React) => jobsScreens(React, store).JobsView, { businessId: "biz-live", params: { job: "sw_1" }, session: live.session });
   view.draw(); await settle(); view.draw(); await settle();
   let now = words(view.draw());
-  assert.match(now, /Latest The prices are final\. Pat · Menu copy · 4 minutes ago.*The photos are in/);
+  assert.match(now, /Latest update The prices are final\. Pat · Menu copy · 4 minutes ago.*The photos are in/);
   assert.match(now, /Pat replied 4 minutes ago/);
   assert.ok(now.indexOf("Menu copy", now.indexOf("Conversations")) < now.indexOf("Signs", now.indexOf("Conversations")), "the one people are talking in comes first");
   live.push(said("m2", "alpha", root("a"), soon(0), "Sending it to print."));
   now = words(view.draw());
-  assert.match(now, /Latest Sending it to print\. Pat · Signs · just now/);
+  assert.match(now, /Latest update Sending it to print\. Pat · Signs · just now/);
   assert.ok(now.indexOf("Signs", now.indexOf("Conversations")) < now.indexOf("Menu copy", now.indexOf("Conversations")));
   view.close();
   assert.equal(live.open.size, 0, "leaving stops listening");

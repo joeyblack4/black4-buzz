@@ -323,20 +323,27 @@ export function installWorkspace(ctx, options) {
   };
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
+  // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
   let queueAccount, countsByBusiness = new Map();
+  const mineOnly = () => options.assignee?.get() === REVIEW_ASSIGNEE_MINE;
   const queueSubscribers = new Set();
   const offQueue = options.onQueue?.(queue => {
     queueAccount = account();
     countsByBusiness = new Map(Array.isArray(queue?.businesses)
-      ? reviewBusinessCounts(queue).map(row => [row.businessId, row.count]) : []);
+      ? reviewBusinessCounts(queue).map(row => [row.businessId, row]) : []);
     for (const notify of queueSubscribers) notify();
   });
-  const watchCounts = fn => { queueSubscribers.add(fn); return () => queueSubscribers.delete(fn); };
+  const watchCounts = fn => {
+    const offChoice = options.assignee?.subscribe(fn);
+    queueSubscribers.add(fn);
+    return () => { queueSubscribers.delete(fn); offChoice?.(); };
+  };
   const useScope = () => React.useSyncExternalStore(scope.subscribe, scope.snapshot, scope.snapshot);
   const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
     route: { version: 1, params: { ...params, tab } } });
   const navigate = destination => lookup("navigation")?.open?.(destination);
-  const external = url => { if (/^https:\/\//.test(url)) globalThis.open?.(url, "_blank", "noopener,noreferrer"); };
+  // Buzz ignores window.open; a click on a link is what it sends to the person's browser.
+  const external = url => { if (/^https:\/\//.test(url)) openLink(url); };
   const copy = text => globalThis.navigator?.clipboard?.writeText?.(text);
   const session = () => {
     const relay = ctx.relay?.snapshot?.();
@@ -367,8 +374,20 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      stores.set(s, { invoke, sidebar, work: workStore(invoke), reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
-        context: contextStore(invoke), team: teamTabStore(invoke) });
+      const work = workStore(invoke), context = contextStore(invoke);
+      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
+      stores.set(s, {
+        invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
+        context, team: teamTabStore(invoke),
+        workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
+        contextLinkCard: (businessName) => {
+          if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
+            cachedContextLinkName = businessName;
+            cachedContextLinkCard = contextScreens(React, context, { businessName }).ContextLinkCard;
+          }
+          return cachedContextLinkCard;
+        },
+      });
     }
     return stores.get(s);
   }
@@ -482,7 +501,7 @@ export function installWorkspace(ctx, options) {
       return () => offs.forEach(off => off?.());
     }, [businessId]);
     const waiting = React.useSyncExternalStore(watchCounts,
-      () => queueAccount === s.account ? countsByBusiness.get(businessId) : undefined, () => undefined);
+      () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
     const counts = { jobs: data && workCounts(data).attention,
@@ -562,13 +581,15 @@ export function installWorkspace(ctx, options) {
         return threads.openChannelBesidePanel({ channelId, messageId,
           panelUrl: panelUrlFor({ tab: "reports", businessId, params: request.params }) });
       };
-      const openCoreReview = (url, asset, id) => {
+      const openCoreReview = (url, asset, id, job) => {
         if (id && id !== businessId) return;
         const locator = reviewLocator(url);
+        // The review names its job at once, and links back to it, however old it is.
+        if (job) options.getReviews?.()?.noteJob?.(businessId, asset || locator?.assetId, job);
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
-      const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
-        Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: ctx.browser?.View, openExternal: external, toast: lookup?.("toast") };
+      const helpers = { workStore: work, agents, openCoreReview, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
+        Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
@@ -764,7 +785,8 @@ export function installWorkspace(ctx, options) {
       return h("span", { ref: marker }, title || labels[ref.tab]);
     }
     function ItemPreview({ s, url, open, tab }) {
-      const { work, context } = resources(s);
+      const res = resources(s);
+      const { work, context } = res;
       React.useEffect(() => {
         const ref = workspaceChatTarget(url), business = s.current;
         if (!s.choices.includes(business)) return;
@@ -779,9 +801,7 @@ export function installWorkspace(ctx, options) {
         saveTitle();
         return store.subscribe(saveTitle);
       }, [s, url, tab]);
-      const Card = React.useMemo(() => tab === "context"
-        ? contextScreens(React, context, { businessName: s.current.name }).ContextLinkCard
-        : jobsScreens(React, work).WorkLinkCard, [s, tab]);
+      const Card = tab === "context" ? res.contextLinkCard(s.current.name) : res.workLinkCard();
       return h(Card, { url, onOpen: () => open(), onOpenPanel: () => open() });
     }
     ctx.conversation.registerLinkPreview({ ...reference, component: function BusinessLink({ url, open }) {
@@ -817,14 +837,12 @@ export function installWorkspace(ctx, options) {
           }));
       },
     });
+    // Desktop-plugin-local UI affordances only (ADR-023): shared saved-URL,
+    // reporting and roadmap behaviors live in Black 4 MCP so cloud and local
+    // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone asks how to add a document or upload a file to business Context in Buzz, include this plain URL on its own line so they get the Add to Context card: ${newContext} . The card opens a blank editor for their selected business. Opening it does not read or save a document. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible. Only confirm access or a save after a successful tool result.
-After a confirmed save, put the title in your reply and the corresponding plain URL on its own line for a Buzz side panel card. Use the actual business and returned values, URL-encoding each placeholder. Do not attach a download unless requested. Do not share private links in unauthorized conversations.
-Use https://app.black4.ai/businesses/{businessId}/context?doc={id} for a document.
-Use https://app.black4.ai/businesses/{businessId}?zoom=work&item=goal%3A{path} for a goal.
-Use https://app.black4.ai/businesses/{businessId}?zoom=jobs&item=job%3A{job.id} for a job.
-Start each job update, run summary, review title and report takeaway with one plain sentence about what changed for the business. If nothing changed or approval is pending, say so. Leave IDs, PR numbers, file paths and technical jargon out of that first sentence. Include supporting details afterward only when useful.`,
+      text: `When someone asks how to add a document or upload a file to business Context in Buzz, include this plain URL on its own line so they get the Add to Context card: ${newContext} . The card opens a blank editor for their selected business. Opening it does not read or save a document. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar
@@ -855,5 +873,17 @@ Start each job update, run summary, review title and report takeaway with one pl
   const dispose = () => { off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
   try { syncCard(); } catch (error) { dispose(); throw error; }
   ctx.effect(() => dispose);
-  return { ...scope, dispose, syncCard, Launcher };
+  /** What opens a job of this business, or null where this person has no Jobs to open here. Beside the
+   * conversation on screen when there is one, so a reader never loses the chat; otherwise its page. */
+  function jobOpener(businessId, jobId) {
+    const s = scope.snapshot();
+    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId, "jobs")) return null;
+    return async () => {
+      if (!scope.valid(s) || editing(s)) return;
+      const dest = target("jobs", { job: jobId, business: businessId });
+      const screen = nav.snapshot?.()?.entry?.target;
+      if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
+    };
+  }
+  return { ...scope, dispose, syncCard, jobOpener, Launcher };
 }

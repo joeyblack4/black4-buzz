@@ -106,6 +106,7 @@ export function collect() {
       parts.push(h(ui.AgentCard, { name: "N", picture, detail: "d", art: "i", badge: h(ui.CardMark, { label: "B", color: "red" }), menu: h(ui.Menu, { label: "M", items: [{ label: "A" }, { label: "D", tone: "danger" }] }), selected: true, unavailable: true }),
         h(ui.AgentProfile, { name: "N", picture, under: "u", actions: ["a"], editing: h(ui.NameInput, { value: "v", onChange() {}, invalid: true }) }, "x"));
     }
+    parts.push(h(ui.AgentPortrait, { name: "N", picture: pack, animate: true }));
     for (const variant of ["glass-ghost", "glass", "subtle", "ghost"]) parts.push(h(ui.Menu, { label: "M", variant, items: [{ label: "A" }] }));
     parts.push(h(ui.AgentBrowse, { label: "L", art: "a", tabs: "t", action: "a", side: h(ui.AgentPanel, { name: "N", picture: pack, onClose() {} }, "x") }, h(ui.AgentGrid, { label: "G", busy: true }, "x")),
       h(ui.NameActions, null, "x"), h(ui.AvatarChoices, { value: pack, onChange() {} }), h(ui.HeaderTab, { label: "L", main: true }),

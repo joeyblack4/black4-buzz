@@ -48,7 +48,7 @@ function reviewsTabStore(call) {
     return entry;
   };
 
-  const load = async (businessId, { force = false, kind = "review", filters = null } = {}) => {
+  const load = async (businessId, { force = false, quiet = false, kind = "review", filters = null } = {}) => {
     if (!businessId) return null;
     const normalized = kind || "review";
     const normFilters = filters;
@@ -57,9 +57,13 @@ function reviewsTabStore(call) {
     if (entry.loaded && !force) return entry;
     const key = `list:${businessId}:${normalized}:${filterKey}`;
     if (inflight.has(key)) return inflight.get(key);
-    entry.loading = true;
-    entry.error = null;
-    emit();
+    // `quiet`: a refresh nobody asked for. What is on screen stays, and a passing failure says nothing.
+    const silent = quiet && entry.loaded;
+    if (!silent) {
+      entry.loading = true;
+      entry.error = null;
+      emit();
+    }
     const job = (async () => {
       try {
         const args = { businessId, kind: normalized, limit: 50, ...(filterKey ? { job: filterKey } : {}) };
@@ -77,7 +81,7 @@ function reviewsTabStore(call) {
         entry.error = null;
         return entry;
       } catch (err) {
-        entry.error = String(err?.message ?? err ?? "Could not load reviews.");
+        if (!silent) entry.error = String(err?.message ?? err ?? "Could not load reviews.");
         throw err;
       } finally {
         entry.loading = false;

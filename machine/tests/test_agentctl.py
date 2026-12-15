@@ -420,11 +420,43 @@ class Base(unittest.TestCase):
         self.a.systemctl = lambda *args: self.fail(f"systemctl --user {' '.join(args)} on the cron path")
 
     def tearDown(self):
-        for d in self.a.agent_dirs():
-            try: self.a.stop(d)
-            except Exception: pass
-        if self.a.LOGINS.exists():
-            for d in self.a.LOGINS.iterdir(): self.a.kill_login(d)
+        # Stop agents, log-filters, and login helpers across EVERY workforce* root created under self.home
+        # (including secondary roots like workforce-dev that a test switched to and switched away from).
+        seen_roots = set()
+        roots = [self.a.ROOT]
+        if self.home.exists():
+            for child in self.home.iterdir():
+                if child.is_dir() and ((child / "agents").exists() or (child / "logins").exists()):
+                    roots.append(child)
+        for root in roots:
+            key = str(root)
+            if key in seen_roots: continue
+            seen_roots.add(key)
+            agents_dir = root / "agents"
+            if agents_dir.exists():
+                sieve_pids = []
+                for d in agents_dir.iterdir():
+                    if not d.is_dir(): continue
+                    try:
+                        spid = (self.a.read_json(d / "sieve.json", {}) or {}).get("pid")
+                        if spid: sieve_pids.append(spid)
+                    except Exception: pass
+                    try: self.a.stop(d)
+                    except Exception: pass
+                    try: self.a.stop_sieve(d)
+                    except Exception: pass
+                for spid in sieve_pids:
+                    for _ in range(20):
+                        if not self.a.process_command(spid): break
+                        time.sleep(0.05)
+                    else:
+                        try: os.kill(spid, signal.SIGKILL)
+                        except OSError: pass
+            logins_dir = root / "logins"
+            if logins_dir.exists():
+                for d in logins_dir.iterdir():
+                    try: self.a.kill_login(d)
+                    except Exception: pass
         os.environ.clear(); os.environ.update(self.saved_env)
         self.tmp.cleanup()
 
@@ -1107,6 +1139,34 @@ class SelfChange(Base):
         (agent / "agent.log").write_bytes(b"\x1b[2m2026-11-17T00:00:00Z\x1b[0m  \x1b[32mINFO\x1b[0m \x1b[2mbuzz_acp\x1b[0m\x1b[2m:\x1b[0m buzz-acp starting: relay=x\n" + b"2026-11-17T00:00:00Z  INFO agentctl: turn opened\n")
         self.assertEqual(self.a.turns_in_flight(agent), 1, "a coloured start line still counts")
 
+    def test_the_log_filter_rarely_asks_whether_buzz_acp_is_alive(self):
+        agent = self.make_agent("claude", activate=False)
+        raw, log = agent / "agent.raw.log", agent / "agent.log"
+        raw.write_bytes(b"first\nlast, with no newline")
+        asked = []
+        def command(pid):
+            asked.append(time.monotonic())
+            return "buzz-acp" if len(asked) < 3 else ""
+        with mock.patch.object(self.a, "process_command", command), mock.patch.object(self.a, "SIEVE_ASK", 0.5):
+            self.a.sieve_log(raw, log, 1, 0)
+        self.assertEqual(len(asked), 3, "once per SIEVE_ASK, not on every look at the log")
+        self.assertGreaterEqual(asked[2] - asked[0], 1.0)
+        self.assertEqual(log.read_bytes(), b"first\nlast, with no newline\n", "and everything written is kept")
+
+    def test_process_command_reads_proc_and_starts_no_ps(self):
+        proc = self.home / "proc"
+        def put(pid, state, command):
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "stat").write_text(f"{pid} (a) Z (odd name) {state} 1 1 1")
+            (proc / pid / "cmdline").write_bytes(command)
+        put("self", "R", b"x\0"); put("10", "S", b"/w/bin/buzz-acp\0--agent-owner\0ab\0"); put("11", "Z", b"")
+        put("12", "Z", b"/w/bin/buzz-acp\0")
+        with mock.patch.object(self.a, "PROC", proc), mock.patch.object(self.a.subprocess, "run", side_effect=AssertionError("started ps")):
+            self.assertEqual(self.a.process_command(10), "/w/bin/buzz-acp --agent-owner ab")
+            self.assertEqual(self.a.process_command(11), "", "a zombie is gone")
+            self.assertEqual(self.a.process_command(12), "")
+            self.assertEqual(self.a.process_command(13), "", "no such process")
+
     def test_a_running_agents_log_holds_markers_and_no_key(self):
         self.sign_in()
         agent = self.make_agent("claude")
@@ -1127,7 +1187,7 @@ class SelfChange(Base):
         self.assertIn("log-filter", self.a.process_command(sieve))
         self.assertNotIn(key, self.req(op="status", pubkey=agent.name)["log"], "nor in what status shows")
         self.a.stop(agent)
-        time.sleep(1.0)
+        time.sleep(self.a.SIEVE_ASK + 1.0)
         self.assertEqual(self.a.process_command(sieve), "", "the filter ends with buzz-acp")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         time.sleep(0.8)
@@ -1303,8 +1363,12 @@ class SelfChange(Base):
         self.sign_in()
         agent = self.make_agent("claude")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
-        self.assertEqual(env.get("BLACK4_WORKFORCE_ROOT"), str(self.a.ROOT))
+        try:
+            env = json.loads((agent / "work" / "env.json").read_text())
+            self.assertEqual(env.get("BLACK4_WORKFORCE_ROOT"), str(self.a.ROOT))
+        finally:
+            self.a.stop(agent)
+            self.a.stop_sieve(agent)
         self.a.set_root(self.home)
         self.assertNotIn("BLACK4_WORKFORCE_ROOT", self.a.agentctl_command(), "the default root needs no name")
 
@@ -3426,6 +3490,29 @@ class MacCron(unittest.TestCase):
         self.assertEqual(len(self.written), 1)
         self.assertIn("cron lines not written: crontab: tmp/tmp.76972: Operation not permitted",
                       (self.a.RUN / "supervisor.log").read_text())
+
+    def test_setup_never_rewrites_door_lines_that_are_already_right(self):
+        # A release installs from cron, where macOS refuses the write and the whole update fails with it. Another
+        # root's lines after this one's (a dev runner set up later) must not count as a change.
+        text = (Path(__file__).resolve().parents[1] / "setup.sh").read_text()
+        block = text[text.index("    current=$(/usr/bin/crontab -l"):]
+        block = block[:block.index("\n  else\n")]
+        with tempfile.TemporaryDirectory() as d:
+            held, fake = Path(d) / "held", Path(d) / "crontab"
+            fake.write_text(f'#!/bin/sh\nif [ "$1" = -l ]; then cat "{held}"; else cat > "{held}"; echo w >> "{held}.writes"; fi\n')
+            fake.chmod(0o755)
+            def run(lines):
+                held.write_text("\n".join(lines) + "\n")
+                Path(f"{held}.writes").unlink(missing_ok=True)
+                subprocess.run(["/bin/sh", "-ec", block.replace("/usr/bin/crontab", str(fake))], check=True,
+                               env={"PATH": "/usr/bin:/bin", "DOOR_CMD": "node door.mjs", "DOOR_MARK": "# black4-door"})
+                return Path(f"{held}.writes").exists(), held.read_text().splitlines()
+            mine = ["@reboot node door.mjs # black4-door", "* * * * * node door.mjs # black4-door"]
+            other = ["* * * * * supervise # black4-workforce", "* * * * * dev/door.mjs # black4-door:/Users/x/workforce-dev"]
+            self.assertEqual(run([*mine, *other]), (False, [*mine, *other]))
+            self.assertEqual(run([*other, *mine]), (False, [*other, *mine]))
+            self.assertEqual(run([*other, mine[0]]), (True, [*other, *mine]), "a missing line is still put back")
+            self.assertEqual(run(["@reboot old door.mjs # black4-door", *other]), (True, [*other, *mine]), "and an old one replaced")
 
     def test_an_unreadable_crontab_is_never_written(self):
         self.a.read_crontab = lambda: None
@@ -5774,3 +5861,331 @@ class CloudAgentGovernance(Base):
         self.assertEqual(upd["dmRespondTo"], "nobody")
         env2 = json.loads((d / "work" / "env.json").read_text())
         self.assertEqual(env2.get("BUZZ_ACP_DM_RESPOND_TO"), "nobody")
+
+
+FAKE_ACP_SERVER = f"""#!{PY}
+import json, os, sys
+
+trace_path = os.path.join(os.environ["HOME"], "acp-trace.json")
+trace = {{"env": {{"BUZZ_RELAY_URL": os.environ.get("BUZZ_RELAY_URL"), "BUZZ_ACP_DISPLAY_NAME": os.environ.get("BUZZ_ACP_DISPLAY_NAME")}}, "calls": []}}
+
+def write_trace():
+    with open(trace_path, "w") as f:
+        json.dump(trace, f)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    trace["calls"].append({{"method": method, "params": msg.get("params")}})
+    write_trace()
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sess-wake-1", "modes": {{"availableModes": [{{"id": "bypassPermissions"}}, {{"id": "default"}}]}}}}}})
+    elif method in ("session/set_mode", "session/set_model"):
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "id": 999, "method": "session/request_permission", "params": {{"options": [{{"optionId": "allow-always", "kind": "allow_always"}}]}}}})
+        perm_reply = json.loads(sys.stdin.readline())
+        trace["permissionReply"] = perm_reply
+        write_trace()
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        break
+"""
+
+
+class ZeroTokenScheduleWakeTest(Base):
+    def install_fake_mcp(self, response_payload):
+        self.a.BLACK4_MCP.parent.mkdir(parents=True, exist_ok=True)
+        calls_file = self.home / "mcp-calls.jsonl"
+        script = f"""#!{PY}
+import json, sys
+args = sys.argv[1:]
+body = sys.stdin.read()
+with open({str(calls_file)!r}, "a") as f:
+    f.write(json.dumps({{"args": args, "body": json.loads(body or "{{}}")}}) + "\\n")
+print(json.dumps({json.dumps(response_payload)!r}))
+"""
+        # Write JSON directly without double-encoding.
+        script = f"""#!{PY}
+import json, sys
+args = sys.argv[1:]
+body = sys.stdin.read()
+with open({str(calls_file)!r}, "a") as f:
+    f.write(json.dumps({{"args": args, "body": json.loads(body or "{{}}")}}) + "\\n")
+print(json.dumps({response_payload!r}))
+"""
+        write_exe(self.a.BLACK4_MCP, script)
+        return calls_file
+
+    def test_zero_token_check_stays_asleep_when_nothing_due(self):
+        self.sign_in()
+        calls_file = self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {"due": False, "dueJobs": [], "actionableReviews": 0, "nextSlotAt": "2026-12-16T14:40:00.000Z"}}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["due"], False)
+        self.assertEqual(state["nextSlotAt"], "2026-12-16T14:40:00.000Z")
+        self.assertFalse((self.home / "acp-trace.json").exists(), "nothing due: must not spawn harness or spend tokens")
+        calls = [json.loads(line) for line in calls_file.read_text().splitlines()]
+        self.assertEqual(calls[0]["args"], ["--call", "start_next_standing_run"])
+        self.assertTrue(calls[0]["body"]["checkOnly"])
+        self.assertTrue(calls[0]["body"]["checkReviews"])
+
+    def test_zero_token_wake_runs_full_acp_oneshot_when_due(self):
+        self.sign_in()
+        self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {
+                "due": True,
+                "dueJobs": [{"id": "sw_demo", "name": "Morning orders", "slotAt": "2026-12-15T14:40:00.000Z", "businessIds": ["biz-meadowlark"], "private": False}],
+                "actionableReviews": 1,
+                "reviewBusinessIds": ["biz-meadowlark"],
+                "nextSlotAt": "2026-12-16T14:40:00.000Z",
+            }}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d = self.make_agent()
+        self.assertTrue(self.req(op="instructions.set", pubkey=d.name, instructions="Always speak plainly.")["ok"])
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["lastOutcome"], "ok", state)
+        self.assertEqual(state["lastDueJobs"], ["sw_demo"])
+        self.assertEqual(state["lastActionableReviews"], 1)
+        trace = json.loads((self.home / "acp-trace.json").read_text())
+        self.assertEqual([c["method"] for c in trace["calls"]], ["initialize", "session/new", "session/set_mode", "session/prompt"])
+        self.assertTrue(trace["env"]["BUZZ_RELAY_URL"].startswith("https://"))
+        mcp_servers = trace["calls"][1]["params"]["mcpServers"]
+        self.assertEqual(mcp_servers[0]["name"], "black4")
+        mcp_env = {item["name"]: item["value"] for item in mcp_servers[0]["env"]}
+        self.assertEqual(mcp_env["BUZZ_ASKER_STRIP_MODEL_META"], "1")
+        self.assertEqual(trace["permissionReply"]["result"]["outcome"], {"outcome": "selected", "optionId": "allow-always"})
+        prompt_text = trace["calls"][3]["params"]["prompt"][0]["text"]
+        self.assertIn("Always speak plainly.", prompt_text)
+        self.assertIn("Morning orders (sw_demo)", prompt_text)
+        self.assertIn("review_inbox", prompt_text)
+        self.assertIn("start_next_standing_run", prompt_text)
+
+    def test_zero_token_wake_keeps_buzz_acp_lazy_and_preserves_custom_heartbeat(self):
+        self.sign_in()
+        self.install_fake_mcp({"ok": True, "result": {"structuredContent": {"data": {"due": False}}}})
+        d = self.make_agent()
+        r = self.req(op="heartbeat.set", pubkey=d.name, minutes=15)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["scheduleWake"]["active"])
+        env = self.wait_env(d)
+        self.assertEqual(env["BUZZ_ACP_LAZY_POOL"], "true", "zero-token wake keeps buzz-acp lazy")
+        self.assertNotIn("BUZZ_ACP_HEARTBEAT_INTERVAL", env, "no blind LLM interval heartbeat when zero-token wake handles default schedules")
+
+        # Custom non-default heartbeat prompt keeps legacy buzz-acp interval active.
+        (d / "work" / "env.json").unlink()
+        r = self.req(op="heartbeat.set", pubkey=d.name, minutes=15, prompt="Custom non-job check.")
+        self.assertTrue(r["ok"])
+        env = self.wait_env(d)
+        self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], "900")
+
+        # Turning scheduleWake explicitly off restores legacy interval heartbeat even on default prompt.
+        (d / "work" / "env.json").unlink()
+        self.assertTrue(self.req(op="heartbeat.set", pubkey=d.name, prompt="")["ok"])
+        (d / "work" / "env.json").unlink(missing_ok=True)
+        r = self.req(op="settings.set", pubkey=d.name, scheduleWake="off")
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["scheduleWake"]["active"])
+        env = self.wait_env(d)
+        self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], "900")
+
+    def test_customer_vm_defaults_personal_private_and_business_shared(self):
+        self.sign_in()
+        calls_file = self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {"due": False, "dueJobs": [], "actionableReviews": 0}}},
+        })
+        d_personal = self.make_agent()
+        d_chat_biz = self.make_agent()
+        d_shared = self.make_agent()
+        self.a.RUNNER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-meadowlark"}))
+        self.a.customer_vm_principal_problem = lambda d, s: None
+
+        s_personal = self.a.read_settings(d_personal)
+        s_personal["respondTo"] = "owner-only"
+        self.a.write_settings(d_personal, s_personal)
+        self.assertTrue(self.a.schedule_wake_active(s_personal))
+        self.assertEqual(self.a.schedule_scope(s_personal), "private")
+        self.a.run_schedule_pass(d_personal)
+
+        # Chat-only business agent (heartbeat=0) watches private scope only so
+        # customer VMs with many agents never stampede shared business jobs.
+        s_chat_biz = self.a.read_settings(d_chat_biz)
+        s_chat_biz["respondTo"] = "business"
+        s_chat_biz["businessId"] = "biz-meadowlark"
+        s_chat_biz["heartbeat"] = 0
+        self.a.write_settings(d_chat_biz, s_chat_biz)
+        self.assertTrue(self.a.schedule_wake_active(s_chat_biz))
+        self.assertEqual(self.a.schedule_scope(s_chat_biz), "private")
+        self.a.run_schedule_pass(d_chat_biz)
+
+        # General shared worker (heartbeat > 0) polls shared scope.
+        s_shared = self.a.read_settings(d_shared)
+        s_shared["respondTo"] = "business"
+        s_shared["businessId"] = "biz-meadowlark"
+        s_shared["heartbeat"] = 30
+        self.a.write_settings(d_shared, s_shared)
+        self.assertTrue(self.a.schedule_wake_active(s_shared))
+        self.assertEqual(self.a.schedule_scope(s_shared), "shared")
+        self.a.run_schedule_pass(d_shared)
+
+        calls = [json.loads(line)["body"] for line in calls_file.read_text().splitlines()]
+        self.assertEqual(calls[0]["scope"], "private")
+        self.assertEqual(calls[0]["onlyBusinessId"], "biz-meadowlark")
+        self.assertEqual(calls[1]["scope"], "private")
+        self.assertEqual(calls[1]["onlyBusinessId"], "biz-meadowlark")
+        self.assertEqual(calls[2]["scope"], "shared")
+        self.assertEqual(calls[2]["onlyBusinessId"], "biz-meadowlark")
+
+    def test_specialist_standing_work_prompt_converts_to_zero_token_and_respects_always_run(self):
+        self.sign_in()
+        calls_file = self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {
+                "due": True,
+                "dueJobs": [{"id": "sw_ads1234", "name": "Ads check", "slotAt": "2026-12-16T14:00:00Z", "businessIds": ["business-meadowlark"]}],
+                "actionableReviews": 0,
+                "reviewBusinessIds": [],
+            }}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d = self.make_agent()
+        specialist_prompt = (
+            'Black 4 heartbeat for Specialist.\n'
+            '1. Call review_inbox for businessId "business-meadowlark".\n'
+            '2. Call start_next_standing_run with onlyBusinessId "business-meadowlark", labelId: "jl_adsLabel1", '
+            'and standingWorkIds ["sw_ads1234", "sw_ads5678"].\n'
+            '3. Keep custom reporting rules intact.'
+        )
+        r = self.req(op="heartbeat.set", pubkey=d.name, minutes=15, prompt=specialist_prompt)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["scheduleWake"]["active"])
+        self.assertTrue(r["scheduleWake"].get("filtered"))
+        env = self.wait_env(d)
+        self.assertEqual(env["BUZZ_ACP_LAZY_POOL"], "true")
+        self.assertNotIn("BUZZ_ACP_HEARTBEAT_INTERVAL", env)
+
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["lastOutcome"], "ok")
+        calls = [c["body"] for c in (json.loads(line) for line in calls_file.read_text().splitlines()) if c["args"] == ["--call", "start_next_standing_run"]]
+        self.assertEqual(len(calls), 2, "two-pass zero-token check for labelId + standingWorkIds")
+        self.assertEqual(calls[0]["labelId"], "jl_adsLabel1")
+        self.assertTrue(calls[0]["checkReviews"])
+        self.assertEqual(calls[1]["standingWorkIds"], ["sw_ads1234", "sw_ads5678"])
+        self.assertFalse(calls[1]["checkReviews"])
+        trace = json.loads((self.home / "acp-trace.json").read_text())
+        prompt_text = trace["calls"][3]["params"]["prompt"][0]["text"]
+        self.assertIn("Keep custom reporting rules intact.", prompt_text)
+
+        # Prompts explicitly marked "even when no job is due" stay on legacy heartbeat.
+        always_prompt = '0. Post daily date header. Do this step even when no job is due.\n1. Call start_next_standing_run with standingWorkIds ["sw_ads1234"].'
+        (d / "work" / "env.json").unlink()
+        r2 = self.req(op="heartbeat.set", pubkey=d.name, minutes=30, prompt=always_prompt)
+        self.assertTrue(r2["ok"])
+        self.assertFalse(r2["scheduleWake"]["active"])
+        env2 = self.wait_env(d)
+        self.assertEqual(env2["BUZZ_ACP_HEARTBEAT_INTERVAL"], "1800")
+
+    def test_vm_claim_dedup_and_same_signature_cooldown_prevent_duplicate_wakes(self):
+        self.sign_in()
+        self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {
+                "due": True,
+                "dueJobs": [{"id": "sw_shared1", "name": "Shared job", "slotAt": "2026-12-16T14:40:00Z", "businessIds": ["business-meadowlark"]}],
+                "actionableReviews": 0,
+                "reviewBusinessIds": [],
+            }}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d1 = self.make_agent()
+        d2 = self.make_agent()
+        for d in (d1, d2):
+            self.assertTrue(self.req(op="heartbeat.set", pubkey=d.name, minutes=15)["ok"])
+        t0 = time.time()
+        st1 = self.a.run_schedule_pass(d1, now=t0)
+        self.assertEqual(st1["lastOutcome"], "ok")
+        self.assertTrue((self.home / "acp-trace.json").exists())
+
+        # Second agent on the same VM skips the already-claimed slot at $0 tokens.
+        (self.home / "acp-trace.json").unlink()
+        st2 = self.a.run_schedule_pass(d2, now=t0 + 5)
+        self.assertTrue(st2.get("skippedClaimed"))
+        self.assertFalse((self.home / "acp-trace.json").exists(), "second agent must not spawn ACP for claimed slot")
+
+        # First agent also stays in cooldown if the exact same signature is still due 65s later.
+        st1_again = self.a.run_schedule_pass(d1, now=t0 + 65)
+        self.assertTrue(st1_again.get("cooldown"))
+        self.assertFalse((self.home / "acp-trace.json").exists(), "same-signature cooldown must not spin every 60s")
+
+    def test_failed_wake_releases_claim_and_backs_off(self):
+        self.sign_in()
+        self.install_fake_mcp({
+            "ok": True,
+            "result": {"structuredContent": {"data": {
+                "due": True,
+                "dueJobs": [{"id": "sw_retry1", "name": "Retry job", "slotAt": "2026-12-16T15:00:00Z", "businessIds": ["business-meadowlark"]}],
+                "actionableReviews": 0,
+                "reviewBusinessIds": [],
+            }}},
+        })
+        write_exe(self.a.BIN / "claude-agent-acp", f"#!{PY}\nimport sys\nsys.exit(1)\n")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="heartbeat.set", pubkey=d.name, minutes=15)["ok"])
+        t0 = time.time()
+        st = self.a.run_schedule_pass(d, now=t0)
+        self.assertTrue(st["lastOutcome"].startswith("failed:"))
+        self.assertEqual(st["consecutiveFailures"], 1)
+        self.assertGreater(st["backoffUntil"], t0 + 100)
+        self.assertFalse(self.a.schedule_due(d, self.a.read_settings(d), now=t0 + 70), "must respect failure backoff")
+        claims = json.loads((self.a.RUN / "schedule-claims.json").read_text())
+        self.assertEqual(claims, {}, "failed wake must release VM claim")
+
+    def test_recheck_launch_migrates_legacy_heartbeat_process(self):
+        self.sign_in()
+        self.install_fake_mcp({"ok": True, "result": {"structuredContent": {"data": {"due": False}}}})
+        d = self.make_agent()
+        self.assertTrue(self.req(op="heartbeat.set", pubkey=d.name, minutes=30)["ok"])
+        # Simulate an older pre-migration launch.json (missing legacyHeartbeat).
+        launched = json.loads((d / "launch.json").read_text())
+        launched.pop("legacyHeartbeat", None)
+        (d / "launch.json").write_text(json.dumps(launched))
+        (d / "work" / "env.json").unlink()
+        self.a.HB_MIGRATE_TRIED.clear()
+        self.a.recheck_launch(d, self.a.read_settings(d))
+        env = self.wait_env(d)
+        self.assertEqual(env["BUZZ_ACP_LAZY_POOL"], "true")
+        self.assertNotIn("BUZZ_ACP_HEARTBEAT_INTERVAL", env)
+        migrated = json.loads((d / "launch.json").read_text())
+        self.assertIs(migrated.get("legacyHeartbeat"), False)
+
+    def test_schedule_lock_prevents_overlapping_wakes(self):
+        import fcntl
+        self.sign_in()
+        calls_file = self.install_fake_mcp({"ok": True, "result": {"structuredContent": {"data": {"due": True}}}})
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        lock = open(d / "schedule.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIsNone(self.a.run_schedule_pass(d))
+            self.assertFalse(calls_file.exists(), "overlapping pass must exit without calling Platform Control")
+        finally:
+            lock.close()

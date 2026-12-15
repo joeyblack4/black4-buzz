@@ -622,11 +622,11 @@ function fleetEffectiveReceipts(receipts, desiredEdits, snapshot, pubkey, agent)
 function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot, everywhere) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
-    subscribe: (fn) => {
+    subscribe: (fn, options) => {
       const off = collector.subscribe((nextSnap) => {
         try { onSnapshot?.(nextSnap); } catch {}
         fn();
-      });
+      }, options);
       const offJoins = joins?.subscribe?.(fn);
       const offReceipts = receipts?.subscribe?.(fn);
       const offDesired = desiredEdits?.subscribe?.(fn);
@@ -736,11 +736,18 @@ function fleetPart(child, bridge = {}) {
   /** The dock's count: agents that are down plus conversations waiting on the viewer across every community Buzz has
    * open here, read from the snapshot the page already keeps (Buzz's own Activity badge counts the same way). */
   function FleetBadge() {
-    const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    const fleet = store.snapshot()?.snapshot;
-    const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
-    const waiting = fleet?.waiting?.items?.length ?? 0;
+    const read = () => {
+      const fleet = store.snapshot()?.snapshot;
+      const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
+      const waiting = fleet?.waiting?.items?.length ?? 0;
+      return `${down}|${waiting}`;
+    };
+    const [key, setKey] = React.useState(read);
+    React.useEffect(() => store.subscribe(() => {
+      const next = read();
+      setKey((prev) => (prev === next ? prev : next));
+    }, { detail: "summary" }), []);
+    const [down, waiting] = key.split("|").map(Number);
     const count = down + waiting;
     const label = [down ? `${down} ${down === 1 ? "agent is" : "agents are"} down` : null, waiting ? `${waiting} waiting on you` : null].filter(Boolean).join(" · ");
     return count ? ui.CountBadge({ count, label }) : null;
@@ -829,12 +836,20 @@ function fleetWaitingCard(child, React, store, viewer, openTab) {
   sections.registerCard({
     id: "waiting", title: "Waiting on you", icon: ui.Glyph({ name: "inbox" }),
     component: ({ open }) => {
-      const [, setTick] = React.useState(0);
-      React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-      const { rows, total, notCounted } = fleetWaitingRows(store.snapshot()?.snapshot, viewer());
+      const read = () => {
+        const snap = store.snapshot()?.snapshot;
+        const data = fleetWaitingRows(snap, viewer());
+        return { loaded: Boolean(snap), data, key: `${Boolean(snap)}|${JSON.stringify(data)}` };
+      };
+      const [state, setState] = React.useState(read);
+      React.useEffect(() => store.subscribe(() => {
+        const next = read();
+        setState((prev) => (prev.key === next.key ? prev : next));
+      }, { detail: "summary" }), []);
+      const { rows, total, notCounted } = state.data;
       return h(React.Fragment, null,
         ...rows.map((row) => h(ui.RailRow, { key: row.id, label: row.sender, subtitle: row.preview, meta: row.meta, onClick: () => open(row.destination) })),
-        !rows.length ? h(ui.CardNote, null, store.snapshot()?.snapshot ? "Nothing is waiting on you" : "Reading your communities…") : null,
+        !rows.length ? h(ui.CardNote, null, state.loaded ? "Nothing is waiting on you" : "Reading your communities…") : null,
         total > rows.length ? h(ui.RailRow, { key: "all", label: `See all ${total}`, onClick: () => seeAll(open) }) : null,
         notCounted ? h(ui.CardNote, null, `${notCounted} ${notCounted === 1 ? "community isn't" : "communities aren't"} counted`) : null);
     },
@@ -849,9 +864,16 @@ function fleetCommunitiesCard(child, React, store, viewer) {
   const ui = buzzUi(React);
   const Mark = ({ row }) => h(ui.InitialTile, { label: row.label, src: row.icon, color: fleetTileColor(row.id) });
   const useRows = () => {
-    const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    return fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+    const read = () => {
+      const rows = fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+      return { rows, key: JSON.stringify(rows) };
+    };
+    const [state, setState] = React.useState(read);
+    React.useEffect(() => store.subscribe(() => {
+      const next = read();
+      setState((prev) => (prev.key === next.key ? prev : next));
+    }, { detail: "summary" }), []);
+    return state.rows;
   };
   const card = { id: "communities", title: "Communities", icon: ui.Glyph({ name: "route" }) };
   if (typeof sections.registerCard === "function") {
@@ -869,7 +891,7 @@ function fleetCommunitiesCard(child, React, store, viewer) {
       const next = fleetCommunityRows(store.snapshot()?.snapshot, viewer()).map((row) => ({ id: row.id, label: row.label, ...(row.trailing ? { status: row.trailing } : {}) }));
       if (JSON.stringify(next) !== JSON.stringify(last)) last = next;
       return last;
-    }, subscribe: (listener) => store.subscribe(listener) },
+    }, subscribe: (listener) => store.subscribe(listener, { detail: "summary" }) },
     select: (row) => fleetCommunityRows(store.snapshot()?.snapshot, viewer()).find((r) => r.id === row.id)?.destination,
   });
 }

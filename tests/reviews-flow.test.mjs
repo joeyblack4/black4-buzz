@@ -233,7 +233,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   const queueReads = () => a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args);
   options.find((option) => option.props["data-value"] === SPRING.path).props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path, embed: false, kind: "review" }, "the server filters: the queue is capped");
+  assert.deepEqual(queueReads().at(-1), { goal: SPRING.path, embed: false, kind: "review", sort: "assigned_first" }, "the server filters: the queue is capped");
   view = a.page();
   assert.match(a.label(view), /1 of 1/, "the count is the filtered count");
   assert.match(a.label(view), /Change the hero\?/);
@@ -245,7 +245,7 @@ test("the Goal filter: drawn only when the server counts goals; a goal is asked 
   assert.match(JSON.stringify(badge), /2 decisions waiting/, "the dock badge still counts the whole queue");
   options.find((option) => option.props["data-value"] === "none").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(queueReads().at(-1), { goal: "none", embed: false, kind: "review" });
+  assert.deepEqual(queueReads().at(-1), { goal: "none", embed: false, kind: "review", sort: "assigned_first" });
   assert.match(a.label(a.page()), /Change the price\?/, "No goal: the other one, opened at once");
 });
 
@@ -603,7 +603,7 @@ test("the Customer menu: every business the server counts, with its count; choos
     "the server's counts, including a business the capped list doesn't hold");
   options.find((option) => option.props["data-value"] === "business-crumb").props.onClick();
   a.page(); await settle(); await settle();
-  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb", embed: false, kind: "review" }, "the server filters by business");
+  assert.deepEqual(a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args).at(-1), { businessId: "business-crumb", embed: false, kind: "review", sort: "assigned_first" }, "the server filters by business");
   assert.match(a.label(a.page()), /Change the hero\?/, "its first decision opens");
 });
 
@@ -886,4 +886,116 @@ test("a workspace follow-up keeps its item across panel changes and Back clears 
   assert.ok(lane(a, panel(), "Not finished"));
   assert.deepEqual(commands.getParams(), { lane: "follow" });
   assert.equal(decided(a).length, 0);
+});
+
+test("the side panel decides several at once: pick, Approve 2, one Undo for both", async (t) => {
+  const a = await app(t, { stateful: true });
+  // Mounted as Buzz mounts it, so what is picked is kept from one render to the next.
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews" }, children: [] });
+  panel(); await settle(); await settle();
+  let view = panel();
+  const picks = () => a.all(view, (node) => node.props?.role === "checkbox" && /^Select /.test(node.props["aria-label"] ?? ""));
+  assert.equal(picks().length, 2, "every decision can be picked");
+  assert.equal(a.button(view, "Approve 2"), null, "nothing to press until something is picked");
+  for (let n = 0; n < 2; n++) { picks()[n].props.onClick({ stopPropagation() {} }); view = panel(); }
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(view, "Approve 2").props.onClick();
+  for (let n = 0; n < 6; n++) await settle();
+  view = panel();
+  assert.match(a.label(view), /Approving 2 in \d+ s/);
+  assert.equal(decided(a).length, 0, "nothing is sent while Undo is there");
+  a.button(view, "Undo").props.onClick();
+  t.mock.timers.tick(9000);
+  for (let n = 0; n < 4; n++) await settle();
+  assert.equal(decided(a).length, 0, "one Undo stops both");
+});
+
+test("the message card: plain chat messages return null immediately with zero hooks or store subscriptions", async (t) => {
+  const a = await app(t, { stateful: true });
+  const plain = a.registered.accessory.component({ message: { id: "m1", content: "Just a normal chat message" }, open: () => true });
+  assert.equal(plain, null, "plain chat message returns null directly without mounting a subscribed child");
+  const optOutEl = a.registered.accessory.component({ message: { id: "m2", content: `${LINK}&card=0` }, open: () => true });
+  assert.equal(optOutEl?.type?.name, "ReviewWakerNote", "card=0 review link mounts only the lightweight waker note, never the subscribed card body");
+  assert.equal(a.expand(optOutEl), null, "card=0 review link renders nothing");
+  const activeEl = a.registered.accessory.component({ message: { id: "m3", content: LINK }, open: () => true });
+  assert.equal(activeEl?.type?.name, "ReviewMessageCardBody", "expandable /r/ link mounts the subscribed decision card body");
+});
+
+test("the Job and Label menus: the server narrows, nothing from outside shows or can be picked meanwhile, and both screens have them", async (t) => {
+  const JOB_HERO = { id: "sw_hero", name: "Homepage refresh" }, JOB_PRICE = { id: "sw_price", name: "Price watch" }, STORE = { id: "jl_store", name: "Storefront" };
+  const jobOf = { hero: JOB_HERO, price: JOB_PRICE };
+  const serve = (value, args) => {
+    const keep = (key) => (!args.job || jobOf[key].id === args.job) && (!args.label || key === "hero");
+    const reviews = value.reviews.map((review) => ({ ...review, items: review.items.filter((item) => keep(item.key)) })).filter((review) => review.items.length);
+    const total = reviews.flatMap((review) => review.items).length;
+    const row = (it, reviews) => ({ ...it, reviews, mine: 0 });
+    return { ...value, reviews, total, listed: total, ...(args.job ? { job: args.job } : {}), ...(args.label ? { label: args.label } : {}),
+      jobs: args.label ? [row(JOB_HERO, 1)] : [row(JOB_HERO, 1), row(JOB_PRICE, 1)], labels: args.job === JOB_PRICE.id ? [] : [row(STORE, 1)] };
+  };
+  const a = await app(t, { stateful: true, queue: serve});
+  a.panel("https://app.black4.ai/reviews"); await settle(); await settle();
+  const all = (node, test, out = []) => { if (node && typeof node === "object") { if (test(node)) out.push(node); for (const child of node.children ?? []) all(child, test, out); } return out; };
+  const menus = (view) => all(view, (node) => node.props?.role === "combobox").map((node) => node.props["aria-label"]);
+  const option = (view, id) => all(view, (node) => node.props?.role === "option" && node.props["data-value"] === id)[0];
+  const reads = () => a.reviews.calls.filter((call) => call.name === "review_queue").map((call) => call.args);
+  const panel = () => a.panel("https://app.black4.ai/reviews");
+  assert.match(a.label(panel()), /All jobs Homepage refresh Price watch/, "none is yours: no number under Assigned to me");
+  a.button(panel(), "All").props.onClick();
+  for (const draw of [panel, () => a.page()]) {
+    draw(); await settle();
+    let view = draw();
+    assert.deepEqual(menus(view), ["Job", "Label"], "no goal here, so no Goal menu");
+    assert.match(a.label(view), /All jobs.*Homepage refresh · 1.*Price watch · 1/);
+    assert.match(a.label(view), /All labels.*Storefront · 1/);
+    option(view, "sw_price").props.onClick();
+    view = draw();
+    assert.deepEqual(menus(view), ["Job", "Label"], "the menus stay while the answer is on its way");
+    if (draw === panel) assert.doesNotMatch(a.label(view), /Change|To decide ·/, "no decision from outside the job shows until it arrives");
+    await settle(); await settle();
+    view = draw();
+    assert.equal(reads().at(-1).job, "sw_price", "the server filters: the queue is capped");
+    const region = a.find(view, (node) => node.props?.role === "region") ?? view;
+    assert.doesNotMatch(a.label(region), /Change (the )?hero/, "only that job's");
+    assert.match(a.label(region), /Change price/);
+    assert.deepEqual(menus(view), ["Job", "Label"], "a menu with nothing left behind it stays put");
+    assert.equal(option(view, "jl_store"), undefined, "nothing this job made has the label, so it isn't offered");
+    option(view, "all").props.onClick();
+    draw(); await settle(); await settle();
+    view = draw();
+    option(view, "jl_store").props.onClick();
+    draw(); await settle(); await settle();
+    view = draw();
+    assert.equal(reads().at(-1).label, "jl_store");
+    assert.equal(option(view, "sw_price"), undefined);
+    all(view, (node) => node.props?.role === "option" && node.props["data-value"] === "all")[1].props.onClick();
+    draw(); await settle(); await settle();
+  }
+  const badge = a.expand({ type: a.registered.page.badge, props: {}, children: [] });
+  assert.match(JSON.stringify(badge), /2 decisions waiting/, "a narrowed answer never becomes the badge's count");
+});
+
+test("a job's decisions that don't arrive say so and can be tried again", async (t) => {
+  let down = false, whole = false;
+  const a = await app(t, { stateful: true, queue: (value, args) => {
+    if (args.job && down) throw new Error("down");
+    if (whole) return value;
+    return { ...value, jobs: [{ id: "sw_hero", name: "Homepage refresh", reviews: 1, mine: 0 }], ...(args.job ? { job: args.job } : {}) };
+  } });
+  const panel = () => a.panel("https://app.black4.ai/reviews");
+  panel(); await settle(); await settle();
+  const option = (node, id) => { if (!node || typeof node !== "object") return null; if (node.props?.role === "option" && node.props["data-value"] === id) return node; for (const child of node.children ?? []) { const found = option(child, id); if (found) return found; } return null; };
+  down = true;
+  option(panel(), "sw_hero").props.onClick();
+  panel(); for (let n = 0; n < 4; n++) await settle();
+  const view = panel();
+  assert.match(a.label(view), /Could not load decisions\./);
+  assert.ok(option(view, "all"), "and the menu is still there to leave by");
+  down = false; whole = true;
+  a.button(view, "Try again").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  assert.match(a.label(panel()), /Could not load decisions\./, "a whole queue is never shown as one job's");
+  whole = false;
+  a.button(panel(), "Try again").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  assert.match(a.label(panel()), /Change hero/);
 });

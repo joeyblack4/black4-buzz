@@ -6,9 +6,9 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const HOUR = 60 * 60 * 1000;
-const { createUpdateWatch, stockUpdateChecks, UPDATE_SEEN_KEY, UPDATE_REQUIRED_TEXT } = await freshPlugin();
+const { createUpdateWatch, stockUpdateChecks, UPDATE_SEEN_KEY } = await freshPlugin();
 
-function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored, pluginId = "ai.black4", label, pauseTools } = {}) {
+function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: "old", candidateRevision: "new" }, stored, pluginId = "ai.black4", label, deferInitialNotice } = {}) {
   let clock = 1_000_000;
   const timers = new Map();
   let nextTimer = 1;
@@ -27,7 +27,7 @@ function world({ candidate = { token: "t1", id: "ai.black4", installedRevision: 
   const notices = { show: (content) => { shown.push(content); return new Promise((resolve) => { close = resolve; }); } };
   const changes = []; // what Settings would draw after each onChange
   const watch = createUpdateWatch({
-    pluginId, label, pauseTools, updates, notices,
+    pluginId, label, deferInitialNotice, updates, notices,
     storage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
     now: () => clock,
     onChange: () => changes.push(watch.status()),
@@ -108,11 +108,13 @@ test("stock Core offers the pinned release to an HTTPS install and opens native 
   assert.deepEqual(checks.getSnapshot().candidates, []);
 });
 
-test("overdue after a day on this device: tools refuse, the notice says so and returns every 15 minutes", async () => {
+test("overdue after a day on this device: the notice turns urgent and returns every 15 minutes, and never claims the tools are paused", async () => {
   const w = world({ stored: { installed: "old", since: 1_000_000 - 25 * HOUR } });
   w.watch.start();
-  assert.equal(w.watch.refusal(), UPDATE_REQUIRED_TEXT);
+  assert.equal(w.watch.status().overdue, true);
+  assert.equal(w.watch.refusal, undefined, "the watch has no way to pause agent tools");
   assert.equal(w.shown[0].title, "Update Black 4 Core now");
+  assert.doesNotMatch(w.shown[0].description, /pause/i);
   await w.close("later");
   w.later(16 * 60 * 1000);
   assert.equal(w.shown.length, 2);
@@ -121,46 +123,42 @@ test("overdue after a day on this device: tools refuse, the notice says so and r
 test("the clock starts at the first update seen for the installed revision, and a newer release does not restart it", () => {
   const w = world();
   w.watch.start();
-  assert.equal(w.watch.refusal(), null);
+  assert.equal(w.watch.status().overdue, false);
   w.later(23 * HOUR);
   w.publish({ token: "t2", id: "ai.black4", installedRevision: "old", candidateRevision: "newer" });
-  assert.equal(w.watch.refusal(), null);
+  assert.equal(w.watch.status().overdue, false);
   w.later(2 * HOUR);
-  assert.equal(w.watch.refusal(), UPDATE_REQUIRED_TEXT, "a day from the first sight, not from the newer release");
+  assert.equal(w.watch.status().overdue, true, "a day from the first sight, not from the newer release");
   // Updated to the release, with another one already out: a new day starts.
   w.publish({ token: "t3", id: "ai.black4", installedRevision: "newer", candidateRevision: "newest" });
-  assert.equal(w.watch.refusal(), null);
+  assert.equal(w.watch.status().overdue, false);
 });
 
-test("no candidate for this plugin: nothing shown, nothing refused; another plugin's update is not ours", () => {
+test("no candidate for this plugin: nothing shown; another plugin's update is not ours", () => {
   const w = world({ candidate: { token: "x", id: "someone.else", installedRevision: "a", candidateRevision: "b" } });
   w.watch.start();
   assert.equal(w.shown.length, 0);
   assert.equal(w.watch.status(), null);
-  assert.equal(w.watch.refusal(), null);
 });
 
-test("the day runs out while Buzz is open: Settings flips to Update required and the notice says the tools are paused, without a restart", async () => {
+test("the day runs out while Buzz is open: the notice on screen turns urgent and Settings redraws, without a restart", async () => {
   const w = world();
   w.watch.start();
   assert.equal(w.shown[0].title, "Update Black 4 Core");
   assert.deepEqual(w.changes.map((status) => status.overdue), [false], "Settings drew Update ready when the update appeared");
   w.later(23 * HOUR);
-  assert.equal(w.watch.refusal(), null, "still within the day");
-  assert.equal(w.watch.status().overdue, false);
+  assert.equal(w.watch.status().overdue, false, "still within the day");
   assert.equal(w.shown.length, 1);
   w.later(HOUR + 1);
-  assert.equal(w.watch.refusal(), UPDATE_REQUIRED_TEXT, "the tools pause");
-  assert.deepEqual(w.changes.map((status) => status.overdue), [false, true], "and Settings is told to draw Update required at that moment");
+  assert.deepEqual(w.changes.map((status) => status.overdue), [false, true], "Settings is told at that moment");
   assert.equal(w.shown.length, 2, "the notice on screen is replaced");
   assert.equal(w.shown[1].title, "Update Black 4 Core now");
-  assert.match(w.shown[1].description, /tools are paused/);
+  assert.doesNotMatch(w.shown[1].description, /pause/i);
   // Closed earlier, waiting for its hourly return: the flip still redraws Settings.
   const closed = world();
   closed.watch.start();
   await closed.close("later");
   closed.later(24 * HOUR + 1);
-  assert.equal(closed.watch.refusal(), UPDATE_REQUIRED_TEXT);
   assert.deepEqual(closed.changes.map((status) => status.overdue), [false, true]);
   assert.equal(closed.shown.at(-1).title, "Update Black 4 Core now");
   // Updated in time: the clock is dropped with the candidate, nothing flips later.
@@ -170,26 +168,21 @@ test("the day runs out while Buzz is open: Settings flips to Update required and
   assert.equal(current.changes.length, 2);
   current.later(25 * HOUR);
   assert.equal(current.changes.length, 2);
-  assert.equal(current.watch.refusal(), null);
+  assert.equal(current.watch.status(), null);
   current.watch.stop();
-});
-
-test("the refusal tells the agent exactly where the person updates", () => {
-  for (const place of ["Update now", "Settings → Black 4", "Settings → Plugins", "Update Black 4 Core now"]) assert.ok(UPDATE_REQUIRED_TEXT.includes(place), place);
 });
 
 test("an older Buzz without the update or notice services: the watch does nothing", () => {
   const watch = createUpdateWatch({ pluginId: "ai.black4", updates: undefined, notices: undefined, storage: undefined });
   watch.start();
   assert.equal(watch.status(), null);
-  assert.equal(watch.refusal(), null);
   watch.stop();
 });
 
-test("optional plugin reminders use their own clock and don't claim Core's tools are paused", () => {
+test("optional plugin reminders use their own clock", () => {
   const id = "ai.black4.subscriptions";
   const w = world({
-    pluginId: id, label: "Black 4 Local Subscriptions", pauseTools: false,
+    pluginId: id, label: "Black 4 Local Subscriptions",
     candidate: { id, token: "t1", installedRevision: "old", candidateRevision: "new" },
     stored: { installed: "old", since: 1_000_000 - 25 * HOUR },
   });
@@ -198,6 +191,19 @@ test("optional plugin reminders use their own clock and don't claim Core's tools
   assert.equal(w.values.get(UPDATE_SEEN_KEY), coreStored);
   assert.equal(w.shown[0].title, "Update Black 4 Local Subscriptions");
   w.later(25 * HOUR);
-  assert.equal(w.watch.refusal(), null);
   assert.doesNotMatch(w.shown.at(-1).description, /pause/i);
+});
+
+test("deferInitialNotice skips the duplicate t=0 toast on Git installs, reminds after an hour, and still shows immediately when overdue", () => {
+  const w = world({ deferInitialNotice: true });
+  w.watch.start();
+  assert.equal(w.shown.length, 0, "does not duplicate Buzz's native Git toast at first sight");
+  w.later(59 * 60 * 1000);
+  assert.equal(w.shown.length, 0);
+  w.later(2 * 60 * 1000);
+  assert.equal(w.shown.length, 1, "reminds after an hour if still unupdated");
+
+  const overdue = world({ deferInitialNotice: true, stored: { installed: "old", since: 1_000_000 - 25 * HOUR } });
+  overdue.watch.start();
+  assert.equal(overdue.shown.length, 1, "overdue updates still show immediately");
 });

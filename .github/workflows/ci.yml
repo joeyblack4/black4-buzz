@@ -70,3 +70,10 @@ jobs:
               printf '%s\n' "$workflows" | sed 's/^/- `/' | sed 's/$/`/'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+  stage:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'joeyblack4/black4-buzz'
+    needs: [check, check-windows]
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/promote-stable.yml

@@ -11,7 +11,20 @@ function reviewScreens(React, store, bridge) {
   const ui = buzzUi(React);
   const { Button, IconButton, PanelHeader, Subview, PanelBody, EmptyState, Column, Actions, Stack, SectionTitle, Title, Caption, Strong, Lines, Line, Note, Status,
     Disclosure, Group, Row, Pre, Failure, TextField, CountBadge, Badge, Chip, ChipRow, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, MessageCard, MessageRow, Skeleton, SelectRow, ListGroup, Split, Toolbar,
-    Avatar, Byline: BylineLine, Canvas, CanvasImage, QuietLine, Question, Tabs } = ui;
+    Avatar, Byline: BylineLine, Canvas, CanvasImage, ViewSwitch, QuietLine, Question, Tabs, LogoTile, GlyphTile } = ui;
+
+  /** Shared chip props for the underlying tool / Black 4 system object being updated. */
+  const destinationChipProps = (destination) => ({
+    label: destination.name,
+    picture: destination.logos?.length > 1 ? undefined : (destination.logo ?? undefined),
+    pictures: destination.logos?.length > 1 ? destination.logos : undefined,
+    tone: destination.systemObject ? "green" : undefined,
+    title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name,
+  });
+  /** Clear, unmistakable logo tile for rows and collapsed cards when a target tool is known. */
+  const destinationTile = (destination, size = 32) => (destination?.state === "known" && destination.logo
+    ? h(LogoTile, { src: destination.logo, size, title: destination.name, accent: destination.systemObject })
+    : null);
 
   const CONNECTION_TEXT = {
     starting: "Connecting to Black 4…",
@@ -27,11 +40,21 @@ function reviewScreens(React, store, bridge) {
     rejected: { label: "Why reject it?", send: "Reject" },
   };
 
+  /** "2h" as a person says it: "2 hours". Anything else stays as Black 4 wrote it. */
+  const reviewAgeWords = (age) => {
+    const [, n, unit] = /^(\d+)([mhd])$/.exec(age ?? "") ?? [];
+    return n ? `${n} ${{ m: "min", h: "hour", d: "day" }[unit]}${unit === "m" || n === "1" ? "" : "s"}` : age;
+  };
   /** Re-renders when the store changes. */
   const useStore = () => {
     const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    return store.revision;
+    const drawn = store.revision;
+    React.useEffect(() => {
+      const tick = () => setTick((n) => n + 1), off = store.subscribe(tick);
+      if (store.revision !== drawn) tick(); // it changed between the draw and this
+      return off;
+    }, []);
+    return drawn;
   };
   const useConnection = () => {
     const raw = bridge.use();
@@ -62,23 +85,35 @@ function reviewScreens(React, store, bridge) {
 
   // ---- who made it -----------------------------------------------------------------
   const ORIGIN_GLYPH = { job: "clock", request: "message", unknown: null };
+  /** The job behind a review and what opens it: `{ id, name, open }`, or null. */
+  function useJob(review, item) {
+    const told = reviewJobOf(review, item);
+    const { businessId, assetId } = review;
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => {
+      let live = true;
+      if (!told && bridge.jobs) void bridge.jobs.find(businessId, assetId).then((found) => { if (live && found) setTick((n) => n + 1); });
+      return () => { live = false; };
+    }, [businessId, assetId, !!told]);
+    const job = told ?? bridge.jobs?.peek(businessId, assetId) ?? null;
+    return job ? { ...job, open: bridge.openJob?.(businessId, job.id) ?? null } : null;
+  }
   /** The maker (a Buzz identity when the review names an agent key) and what
    * set it off. `size`: the avatar's. */
   function Byline({ review, item, size = "small" }) {
     const { maker, origin } = reviewByline(review, item);
     const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
     const name = profile?.name || maker.name;
+    const job = useJob(review, item);
     const canOpen = origin.threadId && bridge.openThread;
     return h(BylineLine, {
       avatar: h(Avatar, { name, picture: profile?.picture, size, shape: maker.agent ? "squircle" : "circle" }),
       name, badge: maker.signed ? "Signed" : undefined,
       detail: [maker.app, maker.person ? `for ${maker.person}` : null].filter(Boolean).join(" · ") || undefined,
-      origin: origin.text, originGlyph: ORIGIN_GLYPH[origin.kind],
-      onOrigin: canOpen ? () => bridge.openThread(origin) : undefined,
+      origin: job ? `From the job: ${job.name}` : origin.text, originGlyph: ORIGIN_GLYPH[job ? "job" : origin.kind],
+      onOrigin: job ? (job.open ?? undefined) : canOpen ? () => bridge.openThread(origin) : undefined,
     });
   }
-  /** The same, as one line of words (queue rows, message cards). */
-  const bylineWords = (review, item) => { const { maker, origin } = reviewByline(review, item); return `${maker.name}${maker.signed ? " (signed)" : ""} · ${origin.text}`; };
 
   // ---- the work itself: a canvas, by kind of work -------------------------------------
   /** An image of the work (or the platform's capture of a page), loaded through the MCP. */
@@ -93,25 +128,40 @@ function reviewScreens(React, store, bridge) {
     }, [review.assetId, item.key, item.version, which]);
     return src ?? store.picture(review.businessId, review.assetId, item.key, which ?? "after");
   }
+  /** Now / After above the work: two clear choices, each saying what it shows
+   * (Joey, 2026-12-10: "much more obvious than they are today"). */
+  const nowAfter = (shown, onChange, caption) => [
+    h(ViewSwitch, { key: "switch", label: "Show the work", value: shown, onChange,
+      items: [{ value: "before", label: "Now", detail: "as it is today" }, { value: "after", label: "After", detail: "with this change" }] }),
+    caption ? Caption(caption) : null,
+  ];
   /** Canvas renderers, by kind: the artifact page; an image (Now / After); else
    * the plain fallback for reviews that carry no work to show. */
   const CANVAS = {
     /** The agent's artifact, live: the review's own preview of the work (never
      * the review application), with the platform's capture behind it while it loads. */
     page({ review, item, link }) {
-      const hasBefore = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      const beforeCapture = store.hasBeforeCapture(review.businessId, review.assetId, item.key);
+      // Now opens live, like After, when the review carries the page as it is today.
+      const beforeLink = bridge.browser ? store.beforePreview(review.businessId, review.assetId, item.key) : null;
+      const hasBefore = beforeCapture || !!beforeLink;
       const [which, setWhich] = React.useState("after");
       const shown = hasBefore ? which : "after";
       const capture = usePicture(review, item, store.pictureKind(review.businessId, review.assetId, item.key) === "capture" ? "capture" : null);
-      const before = usePicture(review, item, hasBefore && shown === "before" ? "beforeCapture" : null);
-      const toolbar = hasBefore ? [Caption(item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-        items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null;
-      if (shown === "before") return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser }, h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      const before = usePicture(review, item, beforeCapture && shown === "before" ? "beforeCapture" : null);
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, item.title) : null;
+      if (shown === "before") {
+        return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser },
+          beforeLink
+            ? h(ui.Layers, { key: beforeLink }, before ? h(CanvasImage, { src: before, alt: `${item.title}: now` }) : null,
+                h(ui.LivePage, { View: bridge.browser, url: beforeLink, label: `The page now: ${item.title}` }))
+            : h(CanvasImage, { src: before, alt: `${item.title}: now` }));
+      }
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser },
         bridge.browser
           ? h(ui.Layers, { key: link }, capture ? h(CanvasImage, { src: capture, alt: item.title }) : null,
-              h(bridge.browser, { url: link, storage: "black4-review-work", label: `The work: ${item.title}` }))
+              h(ui.LivePage, { View: bridge.browser, url: link, label: `The work: ${item.title}` }))
           : capture ? h(CanvasImage, { src: capture, alt: item.title })
             : Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },
@@ -122,8 +172,7 @@ function reviewScreens(React, store, bridge) {
       const shown = before ? which : "after";
       const src = usePicture(review, item, shown);
       return h(Canvas, { label: `The work: ${item.title}`,
-        toolbar: before ? [Caption(item.card?.show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })] : null },
+        toolbar: before ? nowAfter(shown, setWhich, item.card?.show?.label ?? item.title) : null },
         h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` }));
     },
     /** Older reviews with no work to show: plain and quiet. */
@@ -187,13 +236,36 @@ function reviewScreens(React, store, bridge) {
   }
 
   // ---- deciding --------------------------------------------------------------------
+  /** This item's Follow-up entry, when it is approved work still open. */
+  const followUpOf = (review, item) => {
+    for (const queue of [store.scopedQueue?.({ businessId: review.businessId }), store.queue]) {
+      const found = [...(queue?.blocked ?? []), ...(queue?.stalled ?? [])]
+        .find((entry) => entry.businessId === review.businessId && entry.assetId === review.assetId && entry.key === item.key);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  // Words written and not sent, by decision and version: stepping to another decision and back keeps them.
+  const drafts = new Map();
   /** The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, autoFocus, compose, setCompose, hideDecidedStatus = false }) {
+  function Decide({ review, item, onReload, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideStake = false }) {
     useStore();
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
-    const [feedback, setFeedback] = React.useState("");
-    React.useEffect(() => { setFeedback(""); }, [id, item.version, compose]);
+    const draftKey = `${id}@${item.version}`;
+    const [feedback, setWords] = React.useState("");
+    const setFeedback = (words) => { setWords(words); if (words.trim()) drafts.set(draftKey, { verdict: compose, words }); else drafts.delete(draftKey); };
+    React.useEffect(() => setCompose(drafts.get(draftKey)?.verdict ?? null), [draftKey]);
+    React.useEffect(() => setWords(drafts.get(draftKey)?.words ?? ""), [draftKey, compose]);
+    const cancel = () => { drafts.delete(draftKey); setCompose(null); };
+    // Words not sent yet: the workspace asks before it moves on.
+    const unsaved = !!compose && !!feedback.trim();
+    React.useEffect(() => {
+      if (!unsaved) return undefined;
+      onUnsaved?.(true);
+      return () => onUnsaved?.(false);
+    }, [onUnsaved, unsaved]);
     useTicking(receipt?.state === "pending");
     if (receipt?.state === "pending") {
       const left = Math.max(1, Math.ceil((receipt.deadline - Date.now()) / 1000));
@@ -234,7 +306,11 @@ function reviewScreens(React, store, bridge) {
         if (!extraStatus.length && !extraAction) return null;
         return h(DecisionBar, { status: extraStatus.length ? h(Stack, { gap: 2 }, ...extraStatus) : null }, extraAction);
       }
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
+      const follow = decision?.verdict === "approved" ? followUpOf(review, item) : null;
+      const after = reviewAfterApproval(decision, follow);
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after) : null,
+          // The agent's own report runs long and technical: one click away.
+          follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
         review.shelved ? shelfButton : null);
     }
@@ -246,18 +322,19 @@ function reviewScreens(React, store, bridge) {
     }
     if (compose) {
       const words = COMPOSE[compose];
-      const send = () => { if (store.propose({ review, item, verdict: compose, feedback })) { setCompose(null); setFeedback(""); } };
+      const send = () => { if (store.propose({ review, item, verdict: compose, feedback })) cancel(); };
       return h(DecisionBar, { stacked: true },
         h(TextField, { key: "feedback", label: words.label, value: feedback, onChange: setFeedback, rows: 3, maxLength: 8000, autoFocus: true,
-          onKeyDown: (event) => { if (event.key === "Escape") { event.stopPropagation(); setCompose(null); } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) send(); } }),
+          onKeyDown: (event) => { if (event.key === "Escape") { event.stopPropagation(); cancel(); } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) send(); } }),
         h(Actions, { key: "actions" },
           h(Button, { key: "send", variant: compose === "rejected" ? "destructive" : "prominent", disabled: !feedback.trim(), onClick: send }, words.send),
-          h(Button, { key: "cancel", variant: "outline", onClick: () => setCompose(null) }, "Cancel")));
+          h(Button, { key: "cancel", variant: "outline", onClick: cancel }, "Cancel")));
     }
     const card = item.card ?? {};
     return h(DecisionBar, { status: h(Stack, { gap: 2 },
+        progress ? h(ChipRow, null, h(Chip, { key: "saved", glyph: "circleCheck", tone: "green", label: progress.saved }), h(Chip, { key: "left", label: progress.left })) : null,
         // No stake and no facts: no line (the header already names the business).
-        card.stake?.text || card.facts?.length ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
+        !hideStake && (card.stake?.text || card.facts?.length) ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
         item.action ? ui.Permits(item.action) : null,
         shelfLine,
         shelfError) },
@@ -273,14 +350,13 @@ function reviewScreens(React, store, bridge) {
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
-  function ReviewItem({ entry, step, onBack, onCommand, onSaved, bar = null, accountActions = [] }) {
+  function ReviewItem({ entry, step, embedded = false, onBack, onCommand, onSaved, onUnsaved, bar = null, accountActions = [] }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
     const [revision, setRevision] = React.useState(0);
     const [compose, setCompose] = React.useState(null);
     const key = `${entry?.businessId ?? ""}/${entry?.assetId ?? ""}`;
-    React.useEffect(() => setCompose(null), [key, entry?.itemKey]);
     // The store forgets a review when a newer version of one of its items is
     // listed: then it is read again, never left showing the old version.
     const held = !!(entry?.businessId && store.cachedReview(entry.businessId, entry.assetId));
@@ -336,20 +412,19 @@ function reviewScreens(React, store, bridge) {
       });
     }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar]);
 
-    // What approving writes to, from the pinned request: top right, beside the position.
+    // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
     const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
     const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
-    const header = (title) => h(PanelHeader, { title,
-      navigation: onBack ? h(IconButton, { label: "Back to the queue", glyph: "back", large: true, onClick: onBack }) : null,
+    // Inside a business there is nothing to name. A queue across businesses says whose this is.
+    const header = (title) => h(PanelHeader, { title: embedded ? undefined : title,
+      navigation: onBack ? h(ui.BackButton, { label: "All reviews", onClick: onBack }) : null,
       actions: [
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
-        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
-          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
+        destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
-        h(IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => setRevision((n) => n + 1) }),
         ...accountActions,
       ].filter(Boolean) });
     const wrap = (title, body, bar = null, fit = false) =>
@@ -377,8 +452,9 @@ function reviewScreens(React, store, bridge) {
     const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
     const goalChips = ownGoals.length ? ownGoals : reviewListed(store.queue).find((candidate) => candidate.assetId === review.assetId && candidate.key === item.key)?.goals ?? [];
     const contextChips = [
+      destination?.state === "known" ? h(Chip, { key: "target", ...destinationChipProps(destination) }) : null,
       ...goalChips.map((goal) => h(Chip, { key: `goal-${goal.id ?? goal.title}`, label: `Goal: ${goal.title}`, tone: "purple" })),
-    ];
+    ].filter(Boolean);
     // Keyed by version too: a new version is a new card, with nothing carried over.
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
@@ -389,7 +465,7 @@ function reviewScreens(React, store, bridge) {
         contextChips.length ? h(ChipRow, null, ...contextChips) : null),
       details: h(Details, { review, item }) },
       h(Work, { review, item, link: preview }));
-    return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1) }), fit);
+    return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) }), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -417,13 +493,11 @@ function reviewScreens(React, store, bridge) {
     );
     const older = item.workFirst === false && show && show.type !== "media";
     if (!older && (kind || show?.type === "media")) {
-      const toolbar = hasBefore
-        ? [Caption(show?.label ?? item.title), h(Tabs, { key: "toggle", variant: "segmented", label: "Show", value: shown, onChange: setWhich,
-          items: [{ value: "before", label: "Now" }, { value: "after", label: "After" }] })]
-        : null;
+      const toolbar = hasBefore ? nowAfter(shown, setWhich, null) : null;
+      // A whole page shows from its top at full width and scrolls here; a click opens it big.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, compact: true },
         src
-          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` })
+          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}`, onOpen: open })
           : h(Column, { gap: 2 },
               Note(item.capture === "pending" ? "Preparing a preview of the page." : "Preview isn't ready inline yet."),
               open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null));
@@ -438,9 +512,10 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
-  /** Buzz-native decision card rendered inside a chat message: compact ~2-line
-   * strip when collapsed (3+ links in one message, or already decided on load),
-   * expanding inline into the full DecisionCard, with Full view → Reviews page. */
+  /** Buzz-native decision card rendered inside a chat message for pending
+   * decisions only: already-approved, rejected, changes-requested, shelved, or
+   * superseded items render nothing in chat (their inline link chip still opens
+   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed. */
   function InlineReviewCard({ url, open, openFullView, defaultCollapsed = false }) {
     useStore();
     const link = useConnection();
@@ -463,20 +538,24 @@ function reviewScreens(React, store, bridge) {
     }, [url, link.status, revision]);
     const businessId = opened?.businessId ?? locator?.businessId ?? reviewOrder(store.queue).find((entry) => entry.assetId === locator?.assetId)?.businessId;
     const review = locator?.assetId && businessId ? store.cachedReview(businessId, locator.assetId) : null;
-    const item = review ? (review.items.find((candidate) => candidate.key === locator.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    const item = review ? reviewInlineItem(review, locator?.itemKey) : null;
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     React.useEffect(() => setCompose(null), [id, item?.version]);
     const onFullView = openFullView ? () => openFullView(review, item) : open;
     if (failed && !review) {
+      if (failed.code === "elsewhere") return null;
       return h(MessageCard, { label: "Black 4 review" },
         h(MessageRow, {
           title: "A Black 4 review",
-          subtitle: failed.code === "elsewhere" ? "Not in your queue" : "Couldn't read it",
+          subtitle: "Couldn't read it",
           onOpen: onFullView,
           openLabel: "Full view",
         }));
     }
     if (!review || !item) {
+      // Avoid flashing a loading skeleton for already-approved links not in the pending queue.
+      const queued = reviewOrder(store.queue).some((entry) => entry.assetId === locator?.assetId && (!locator?.itemKey || entry.key === locator.itemKey));
+      if (!queued) return null;
       return h(MessageCard, { label: "Loading Black 4 decision" },
         h(MessageRow, {
           title: "Black 4 review",
@@ -484,9 +563,11 @@ function reviewScreens(React, store, bridge) {
           actions: onFullView ? [h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view")] : undefined,
         }));
     }
+    const receipt = store.receipt(id);
+    // Once decided or shelved (and not mid-save / Undo / error recovery), clear from chat.
+    if (receipt?.state === "saved" || (reviewItemGone(review, item) && !receipt)) return null;
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
-    const receipt = store.receipt(id);
     const decision = receipt?.decision ?? item.decision;
     const state = reviewState(item, receipt);
     const badgeText = !decision && review.shelved ? "Shelved" : state.text;
@@ -494,33 +575,31 @@ function reviewScreens(React, store, bridge) {
     const itemAssignee = reviewAssigneeOf(review, item);
     const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
     const isPositiveState = Boolean(decision?.verdict === "approved" && decision?.executionStatus !== "blocked");
-    // Already-decided cards loaded from history start collapsed; cards decided
-    // in-session (with a live receipt) stay expanded so the receipt stays visible.
-    const alreadyDecided = Boolean((item.decision || !item.decidable) && !receipt);
-    const expanded = manualExpanded !== null ? manualExpanded : (!defaultCollapsed && !alreadyDecided);
+    const expanded = manualExpanded !== null ? manualExpanded : !defaultCollapsed;
 
     if (!expanded) {
       const { maker } = reviewByline(review, item);
       const makerProfile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
       const makerName = makerProfile?.name || maker.name;
-      const contextLine = [review.businessName, makerName, destination?.name, assigneeLabel].filter(Boolean).join(" · ");
+      const contextLine = [review.businessName, makerName, assigneeLabel].filter(Boolean).join(" · ");
       const pictureKind = store.pictureKind(review.businessId, review.assetId, item.key);
       const queuedEntry = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
       const thumbnail = (queuedEntry ? store.queuePicture(queuedEntry) : null)
         ?? (pictureKind ? store.picture(review.businessId, review.assetId, item.key, pictureKind) : null);
-      const avatar = thumbnail
-        ? null
-        : h(Avatar, { name: makerName, picture: makerProfile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" });
+      const toolMark = destinationTile(destination, 32);
+      const avatar = toolMark
+        ?? (thumbnail ? null : h(Avatar, { name: makerName, picture: makerProfile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }));
       const expandInline = () => setManualExpanded(true);
       return h(MessageCard, { key: `${id}@${item.version}`, label: headline },
         h(MessageRow, {
           title: headline,
           subtitle: contextLine,
-          thumbnail,
+          thumbnail: toolMark ? null : thumbnail,
           avatar,
           onActivate: expandInline,
           activateLabel: `Expand ${headline}`,
           actions: [
+            destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
             onFullView ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view") : null,
@@ -531,7 +610,8 @@ function reviewScreens(React, store, bridge) {
     const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
     const goals = ownGoals.length ? ownGoals : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const at = review.items.indexOf(item);
-    const among = review.items.length > 1 ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
+    // Once one is decided, the bar below counts what is left.
+    const among = review.items.length > 1 && !reviewProgress(review) ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     const replaced = reviewReplaces(review);
     const metaChips = [
       card.stake?.text ? h(Chip, { key: "stake", glyph: STAKE_GLYPH[card.stake?.kind] ?? null, label: card.stake.text }) : null,
@@ -546,8 +626,7 @@ function reviewScreens(React, store, bridge) {
         h(Byline, { review, item, size: "tiny" })),
       h(Actions, { key: "controls" },
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
-        destination ? h(Chip, { key: "writes", label: destination.name, picture: destination.logo ?? undefined,
-          title: destination.state === "known" ? `Approving changes ${destination.system}` : destination.name }) : null,
+        destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
         h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
         onFullView ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onFullView }, "Full view") : null),
@@ -556,7 +635,7 @@ function reviewScreens(React, store, bridge) {
       key: `${id}@${item.version}`,
       label: headline,
       header,
-      footer: h(Decide, { review, item, compose, setCompose, onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true }),
+      footer: h(Decide, { review, item, compose, setCompose, progress: reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideStake: metaChips.length > 0 }),
     },
       h(Stack, { gap: 2 },
         replaced ? Caption(replaced) : null,
@@ -568,100 +647,137 @@ function reviewScreens(React, store, bridge) {
   }
 
   // ---- the queue -----------------------------------------------------------------
-  /** A row's line: the question, else the title. */
-  const questionOf = (entry) => {
-    const cached = store.cachedReview(entry.businessId, entry.assetId)?.items?.find((item) => item.key === entry.key);
-    return { question: reviewHeadline({ question: cached?.card?.question || entry.question, title: entry.title, reviewTitle: entry.reviewTitle }), stake: cached?.card?.stake?.text || entry.stake?.text || entry.brief || "" };
+  /** Every row's leading tile, one size and shape: the system's logo, else a mark for the kind of work. */
+  const rowTile = ({ destination, glyph }) => destinationTile(destination, 32) ?? h(GlyphTile, { glyph });
+  /** A review on another list (a job's): the tile it has in the queue and the system it changes. Its own
+   * `targets` say so when the server sends them; else its waiting item does. Null: nothing names one. */
+  const rowMark = (review) => {
+    const waiting = reviewListed(store.queue).find((entry) => entry.assetId === review?.id);
+    const row = reviewRow(review?.targets?.length ? { ...waiting, targets: review.targets } : waiting ?? {});
+    return { tile: rowTile(row), system: row.destination?.shortLabel ?? null };
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
+  /** The Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
+   * and `labels` are each menu's choices, or null for no menu; `counting`: the list is on its way, so nothing counts it. */
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
-    const mineCount = hasAssignees
+    const mineCount = hasAssignees && !counting
       ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
       : 0;
     const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
-      ? h(Tabs, {
+      ? h(ui.FilterPills, {
         key: "assignee",
-        variant: "segmented",
         label: "Assignee",
         value: assignee,
         onChange: onAssignee,
         items: [
-          { value: REVIEW_ASSIGNEE_ALL, label: "All" },
           { value: REVIEW_ASSIGNEE_MINE, label: mineCount ? `Assigned to me · ${mineCount}` : "Assigned to me" },
+          { value: REVIEW_ASSIGNEE_ALL, label: "All" },
         ],
       })
       : null;
-    // The Goal filter, only when some review here serves a goal.
-    const goalPicker = goals?.goals?.length && onGoal ? h(ui.Pill, { key: "goal", label: "Goal", value: goal, onChange: onGoal, title: "Work the decisions behind one goal first",
-      options: [{ id: REVIEW_ALL_GOALS, label: "All goals" },
-        ...goals.goals.map((option) => ({ id: option.path, label: `${option.title} · ${option.count}` })),
-        ...(goals.noGoal ? [{ id: REVIEW_NO_GOAL, label: `No goal · ${goals.noGoal}` }] : [])] }) : null;
-    const goalName = goal === REVIEW_NO_GOAL ? "no goal" : goals?.goals?.find((option) => option.path === goal)?.title;
+    // Counted as the list is: yours, or everyone's.
+    const counted = (name, count) => count ? `${name} · ${count}` : name;
+    // A goal or a job only when the reviews here have one; staff always get their labels.
+    const narrow = (key, name, every, value, choices, onChange, title) => (choices && onChange ? h(ui.Pill, { key, label: name, value, onChange, title,
+      options: [{ id: "all", label: every }, ...choices.map((choice) => ({ id: choice.id, label: counted(choice.name, assignee === REVIEW_ASSIGNEE_MINE && choice.mine !== undefined ? choice.mine : choice.count) }))] }) : null);
+    const narrowers = [
+      narrow("goal", "Goal", "All goals", goal, goals, onGoal, "Work the decisions behind one goal first"),
+      narrow("job", "Job", "All jobs", job, jobs, onJob, "Only what one job made"),
+      narrow("label", "Label", "All labels", label, labels, onLabel, "Only what jobs with one label made"),
+    ].filter(Boolean);
+    const nameOf = (choices, value) => choices?.find((choice) => choice.id === value)?.name;
+    // What the menus narrowed to, for an empty list's words.
+    const chosenNames = [goal === REVIEW_NO_GOAL ? "no goal" : nameOf(goals, goal), nameOf(jobs, job), nameOf(labels, label)].filter(Boolean);
     // The Customer menu: every business with decisions waiting, as the server
     // counts them (the list itself is capped), and the one chosen even when
     // its last decision has just gone.
     const businesses = reviewBusinessCounts(store.queue);
-    const customerOptions = [{ id: REVIEW_ALL_CUSTOMERS, label: Number.isInteger(store.queue?.total) ? `All customers · ${store.queue.total}` : "All customers" },
-      ...businesses.map((business) => ({ id: business.businessId, label: `${business.businessName} · ${business.count}` })),
+    const customerOptions = [{ id: REVIEW_ALL_CUSTOMERS, label: counted("All customers", reviewWaitingCount(store.queue, assignee)) },
+      ...businesses.map((business) => ({ id: business.businessId, label: counted(business.businessName, assignee === REVIEW_ASSIGNEE_MINE ? business.mine : business.count) })),
       ...(filter && !businesses.some((business) => business.businessId === filter) ? [{ id: filter, label: `${filterName} · 0` }] : [])];
-    const customerPicker = onFilter && (businesses.length > 1 || filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
+    // A menu only when there is another business to switch to.
+    const customerPicker = onFilter && (businesses.length > 1 || filter) && businesses.some((business) => business.businessId !== filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    return { filterName, goalName, assigneePicker, customerPicker, goalPicker };
+    // Whose first, then what: each on its own line, so a long job name never splits them up.
+    const rows = [[assigneePicker, customerPicker].filter(Boolean), narrowers].filter((row) => row.length);
+    return { filterName, chosenNames, menus: rows.length ? h(Stack, { key: "menus", gap: 2 }, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
   }
 
-  /** The list: approved work that needs a push (quiet, at the top), then
-   * every waiting item grouped by business. Selection is explicit. */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true }) {
+  /** To decide, or Follow-up: shown once there is approved work to follow up,
+   * so finished decisions never sit among the ones still waiting. */
+  function QueueLanes({ lane, onLane, waiting, follow, counting = false }) {
+    if (!follow && lane !== "follow") return null;
+    return h(Tabs, { variant: "segmented", label: "Show", value: lane, onChange: onLane,
+      items: [{ value: "decide", label: counting ? "To decide" : `To decide · ${waiting}` }, { value: "follow", label: counting ? "Not finished" : `Not finished · ${follow}` }] });
+  }
+
+  /** Approved work that isn't finished. One short line each; opening an item
+   * explains where it stands. */
+  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee }) {
+    const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
+    const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
+    const titles = [...stuck.entries, ...open.entries].map((entry) => entry.title);
+    const lane = (label, { entries, total: count }) => (entries.length ? h(Stack, { key: label, gap: 2 },
+      h(ListGroup, { label, count }, ...entries.map((entry) => {
+        const row = reviewRow(entry, { twin: titles.filter((title) => title === entry.title).length > 1 });
+        return h(SelectRow, { key: entry.decisionId, title: row.title, subtitle: [named ? entry.businessName : null, row.line].filter(Boolean).join(" · "), meta: reviewAgeWords(entry.age),
+          avatar: rowTile(row), selected: selectedId === entry.id,
+          onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
+      })),
+      count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
+    if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
+    return h(Stack, { gap: 4 },
+      Note("Already approved. An agent still has to finish these."),
+      lane("Couldn't finish", stuck), lane("Waiting on an agent", open));
+  }
+
+  /** The decisions waiting, grouped by business. Selection is explicit.
+   * Approved work has its own list (`lane: "follow"`). */
+  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
-    const attention = [...(queue.stalled ?? []).map((entry) => ({ ...entry, why: `Not started · ${entry.waitingOn ? `waiting on ${entry.waitingOn}` : "nobody has picked it up"}` })),
-      ...(queue.blocked ?? []).map((entry) => ({ ...entry, why: entry.note ? `Blocked · ${entry.note}` : "Blocked" }))]
-      .filter((entry) => (!filter || entry.businessId === filter)
-        && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
-        && reviewMatchesAssignee(entry, assignee));
-    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee, attention });
+    const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee });
+    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee,
+      attention: [...follow.stuck.entries, ...follow.open.entries] });
+    const menus = filters ? every : null;
+    // What "Assigned to me" leaves out, so an empty list never reads as nothing waiting.
+    const team = assignee === REVIEW_ASSIGNEE_MINE ? reviewShown(queue, { businessId: filter, goal }).length - groups.reduce((sum, group) => sum + group.items.length, 0) : 0;
+    const showAll = team && onAssignee ? h(Button, { size: "sm", variant: "outline", onClick: () => onAssignee(REVIEW_ASSIGNEE_ALL) }, "Show all") : undefined;
+    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee }));
     return h(Stack, { gap: 4 },
-      filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
-      attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length, tone: "attention" },
-        ...attention.map((entry) => h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
-          selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
-          onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) }))) : null,
-      ...groups.map((group) => h(ListGroup, { key: group.businessId, label: group.businessName, count: group.items.length },
+      menus,
+      // One business chosen: its name and count are already above the list.
+      ...groups.map((group) => h(ListGroup, { key: group.businessId, ...(filter ? {} : { label: group.businessName, count: group.items.length }) },
         ...group.items.map((entry) => {
-          const { question, stake } = questionOf(entry);
+          const row = reviewRow(entry);
           const receipt = store.receipt(entry.id);
-          const { maker } = reviewByline(null, entry);
-          const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
           const kind = store.pictureKind(entry.businessId, entry.assetId, entry.key);
-          const assigned = reviewAssigneeLabel(entry);
-          const rowChips = [
-            assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null,
-            stake ? { label: stake, glyph: STAKE_GLYPH[entry.stakeKind] ?? undefined, tone: entry.stakeKind === "risk" ? "amber" : undefined } : null,
-          ].filter(Boolean);
-          return h(SelectRow, { key: entry.id, title: question, subtitle: notes?.get(entry.id) || receiptWords(receipt) || bylineWords(null, entry), meta: entry.age,
-            chips: rowChips,
-            avatar: h(Avatar, { name: profile?.name || maker.name, picture: profile?.picture, size: "small", shape: maker.agent ? "squircle" : "circle" }),
+          // Under "Assigned to me" every row is yours; only a list of everyone's says whose each one is.
+          const assigned = assignee === REVIEW_ASSIGNEE_MINE && entry.assignedToMe ? "" : reviewAssigneeLabel(entry);
+          return h(SelectRow, { key: entry.id, title: row.title, subtitle: notes?.get(entry.id) || receiptWords(receipt) || row.line, meta: reviewAgeWords(entry.age),
+            chips: assigned ? [{ label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined }] : undefined,
+            avatar: rowTile(row),
             thumbnail: store.queuePicture(entry) ?? (kind ? store.picture(entry.businessId, entry.assetId, entry.key, kind) : null),
             selected: selectedId === entry.id,
-            picked: onPick ? picked?.has(entry.id) : undefined, pickLabel: `Select ${question}`,
+            picked: onPick ? picked?.has(entry.id) : undefined, pickLabel: `Select ${row.full}`,
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: assignee === REVIEW_ASSIGNEE_MINE ? "Nothing assigned to you" : goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
+      !groups.length ? h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
+        description: team ? `${team}${queue.truncated ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
+        action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined }) : null,
       queue.truncated ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
-  /** The Assignee, Customer, and Goal menus alone, for a page that keeps them above its scrolling list. */
-  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee }) {
+  /** The menus alone, for a page that keeps them above its scrolling list, or while the list is on its way. */
+  function QueueFilters(props) {
     useStore();
-    const { assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee });
-    return assigneePicker || customerPicker || goalPicker ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null;
+    return queueMenus(props).menus;
   }
 
   /** Decides the picked items together (approve, or reject with one reason
@@ -687,5 +803,5 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords, rowMark };
 }

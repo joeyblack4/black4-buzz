@@ -323,6 +323,7 @@ function testReact() {
     useId() { return slots.get(slot(() => `id-${slots.size}`)); },
     useEffect,
     useLayoutEffect: useEffect,
+    useSyncExternalStore: (_, read) => read(),
   };
   const render = (node, at = "r") => {
     if (!node || typeof node !== "object") return node;
@@ -384,7 +385,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy } = {}) {
+function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace, openBusinessTools } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -395,11 +396,11 @@ function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hos
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { access, sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy });
+  applyHardware(ctx, { access, sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace, openBusinessTools });
   return { type, pages, React, settle, unmount, asked };
 }
 
-const CONTROLS = { agents: { min: 1, max: 8, default: 1 }, sessionPolicy: { values: ["channel", "thread"], default: "channel" },
+const CONTROLS = { memory: { type: "boolean", default: true }, agents: { min: 1, max: 8, default: 1 }, sessionPolicy: { values: ["channel", "thread"], default: "channel" },
   multipleEventHandling: { values: ["steer", "queue", "interrupt", "owner-interrupt"], default: "steer" },
   maxTurnsPerSession: { min: 0, max: 10000, default: 0 }, maxTurnDuration: { min: 60, max: 86400, default: 7200 }, contextMessageLimit: { min: 0, max: 100, default: 12 } };
 
@@ -459,7 +460,12 @@ test("buzzUi draws Buzz's primitives: its classes, data attributes and structure
 });
 
 test("conversation levers: the machine's bounds pick the presets, the default is named, and a heartbeat agent runs at least two", () => {
-  const [agents, sessions, events, turns, duration, context] = CONVERSATION_ROWS;
+  const [memory, agents, sessions, events, turns, duration, context] = CONVERSATION_ROWS;
+  assert.deepEqual(controlOptions(memory, CONTROLS.memory, null), { kind: "switch", checked: true, default: true });
+  assert.deepEqual(controlOptions(memory, CONTROLS.memory, false), { kind: "switch", checked: false, default: true });
+  assert.deepEqual(controlOptions(memory, CONTROLS.memory, true), { kind: "switch", checked: true, default: true });
+  assert.equal(controlOptions(memory, undefined, false), null, "an older machine without memory schema hides the switch");
+  assert.deepEqual([controlValue(memory, CONTROLS.memory, false), controlValue(memory, CONTROLS.memory, true)], [false, null]);
   assert.deepEqual(controlOptions(agents, CONTROLS.agents, null).options.map((option) => option.label), ["Default (1)", "1", "2", "3", "4", "5", "6", "7", "8"]);
   const beating = controlOptions(agents, CONTROLS.agents, 3, { heartbeat: true });
   assert.deepEqual([beating.value, beating.options[0].label, beating.options[1].unavailable], ["3", "Default (2)", true]);
@@ -538,6 +544,15 @@ test("render: the Create form's Conversations card carries buzz-acp's levers int
   assert.deepEqual(all(tree, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["Heartbeat", "Conversations"]);
   const pills = pillsIn(tree);
   assert.deepEqual(pills.slice(-6).map((entry) => [entry.title, entry.value]), [["Parallel work", ""], ["Session per", ""], ["New message while working", ""], ["Fresh session after", ""], ["Max turn length", ""], ["Context for replies", ""]]);
+  const memories = rowsIn(tree).find((row) => row.title === "Memories");
+  assert.equal(memories.checked, true, "memories on by default for a new cloud/hardware agent");
+  memories.toggle();
+  assert.deepEqual(changes.at(-1).controls, { memory: false });
+  const memOff = await settle(React.createElement(type.CreateConfiguration, { config: { ...hardwareDefaults(), controls: { memory: false } }, onChange: (next) => changes.push(next), disabled: false }));
+  const memoriesOff = rowsIn(memOff).find((row) => row.title === "Memories");
+  assert.equal(memoriesOff.checked, false);
+  memoriesOff.toggle();
+  assert.deepEqual(changes.at(-1).controls, { memory: null }, "toggling back on returns to buzz-acp's default");
   pills.find((entry) => entry.title === "Parallel work").pick("3");
   assert.deepEqual(changes.at(-1).controls, { agents: 3 });
   const again = await settle(React.createElement(type.CreateConfiguration, { config: { ...hardwareDefaults(), controls: { agents: 3 } }, onChange: (next) => changes.push(next), disabled: false }));
@@ -548,9 +563,9 @@ test("render: the Create form's Conversations card carries buzz-acp's levers int
 
   const box = machine((request) => (request.op === "provision" ? { ok: true, pubkey: PUBKEY } : { ok: true }));
   const remote = hardwareProvider(box.ask, () => "request-1", agentDirectory(box.ask));
-  await remote.provision({ name: "Talks", community: "wss://example.communities.buzz.xyz", config: { ...hardwareDefaults(), controls: { agents: 3, multipleEventHandling: "queue", maxTurnDuration: null } } });
+  await remote.provision({ name: "Talks", community: "wss://example.communities.buzz.xyz", config: { ...hardwareDefaults(), controls: { memory: false, agents: 3, multipleEventHandling: "queue", maxTurnDuration: null } } });
   assert.deepEqual(box.ops(), ["provision", "settings.set"]);
-  assert.deepEqual(box.seen[1].request, { op: "settings.set", pubkey: PUBKEY, agents: 3, multipleEventHandling: "queue" }, "only the levers chosen; defaults are not sent");
+  assert.deepEqual(box.seen[1].request, { op: "settings.set", pubkey: PUBKEY, memory: false, agents: 3, multipleEventHandling: "queue" }, "only the levers chosen; defaults are not sent");
   const plain = machine((request) => (request.op === "provision" ? { ok: true, pubkey: PUBKEY } : { ok: true }));
   await hardwareProvider(plain.ask, () => "request-1", agentDirectory(plain.ask)).provision({ name: "Quiet", community: "wss://example.communities.buzz.xyz", config: hardwareDefaults() });
   assert.deepEqual(plain.ops(), ["provision"]);
@@ -655,11 +670,11 @@ test("render: Settings splits into Identity and Settings, each a titled card of 
   const runtime = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host, settingsSection: "runtime", settingsContent: "HOST" }));
   assert.deepEqual(all(runtime, (node) => has(node, "buzz-content-header-title")).map((node) => textIn(node).trim()), ["How this agent is set up", "Machine", "Heartbeat", "Conversations"]);
   assert.deepEqual(rowsIn(runtime).map((row) => row.title), ["Where it runs", "Who can wake it", "Black 4 identity", "Runs on", "Runs", "Pays with", "API key", "Status", "Audience", "Heartbeat",
-    "Parallel work", "Session per", "New message while working", "Fresh session after", "Max turn length", "Context for replies"]);
+    "Memories", "Parallel work", "Session per", "New message while working", "Fresh session after", "Max turn length", "Context for replies"]);
   assert.match(textIn(runtime), /HOST$/);
   assert.equal(rowsIn(runtime).find((row) => row.title === "Runs on").description, "");
   const both = await settle(React.createElement(tab.component, { agent: { pubkey: PUBKEY }, settingsHost: host }));
-  assert.equal(rowsIn(both).length, 3 + 16, "no section named: both halves");
+  assert.equal(rowsIn(both).length, 3 + 17, "no section named: both halves");
 });
 
 test("render: Settings shows how the agent pays and its levers, and a change goes to its machine as settings.set", async () => {
@@ -684,10 +699,26 @@ test("render: Settings shows how the agent pays and its levers, and a change goe
   pillsIn(more).find((entry) => entry.title === "Max turn length").pick("3600");
   assert.deepEqual(await sent(), { op: "settings.set", pubkey: PUBKEY, maxTurnDuration: 3600 });
   const answers = await settle(React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY } }));
+  const memories = rowsIn(answers).find((row) => row.title === "Memories");
+  assert.equal(memories.checked, true);
+  memories.toggle();
+  assert.deepEqual(await sent(), { op: "settings.set", pubkey: PUBKEY, memory: false }, "turning memories off sends memory: false");
   const pill = pillsIn(answers).find((entry) => entry.title === "Audience");
   assert.deepEqual(pill.options, ["staff", "owner-only", "anyone"]);
   pill.pick("owner-only");
   assert.deepEqual(await sent(), { op: "settings.set", pubkey: PUBKEY, respondTo: "owner-only" }, "whom it answers is a setting too");
+});
+
+test("render: Settings shows Memories off when saved false, and toggling on resets to default", async () => {
+  const { type, React, settle, asked } = hardwareOn((request) => (request.op === "status"
+    ? { ...qwenFleet(request), controls: { ...qwenFleet(request).controls, memory: false } }
+    : qwenFleet(request)));
+  const tree = await settle(React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  const memories = rowsIn(tree).find((row) => row.title === "Memories");
+  assert.equal(memories.checked, false);
+  memories.toggle();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(asked.find((entry) => entry.op === "settings.set"), { op: "settings.set", pubkey: PUBKEY, memory: null });
 });
 
 test("render: a lever the machine refuses says so under its card, on the tab where it was picked", async () => {
@@ -2369,7 +2400,7 @@ test("customer Agents in [community]: resolves saved community alias via reader.
   assert.deepEqual(inserted, [{ pubkey: scoutKey, name: "Scout" }]);
 });
 
-test("Team Agents sidebar section: lists live community agents, stays out of the dock, and opens the clicked agent directly", async (t) => {
+test("Core keeps the Team Agents profile route without a second sidebar list or dock entry", async (t) => {
   const viewerKey = "1".repeat(64);
   const scoutKey = "2".repeat(64);
   const origin = "wss://meadowlark.communities.buzz.xyz";
@@ -2412,29 +2443,90 @@ test("Team Agents sidebar section: lists live community agents, stays out of the
   t.after(unmount);
 
   assert.equal(pages["black4-agents"].primary, false, "no second Agents dock icon");
-  assert.equal(sidebarRegistered.length, 1);
-  const section = sidebarRegistered[0];
-  assert.equal(section.id, "team-agents");
-  assert.equal(section.title, "Team Agents");
-  const rows = section.rows.snapshot();
-  assert.deepEqual(rows.map((r) => r.label), ["Scout", "All Meadowlark Cloud"]);
-  assert.deepEqual(section.select(rows[0]), {
-    version: 1,
-    kind: "page",
-    pluginId: "ai.black4",
-    pageId: "black4-agents",
-    route: { version: 1, params: { agent: scoutKey } },
-  });
-  assert.deepEqual(section.select(rows[1]), {
-    version: 1,
-    kind: "page",
-    pluginId: "ai.black4",
-    pageId: "black4-agents",
-  });
+  assert.equal(pages["black4-agents"].conversationNavigation, true);
+  assert.deepEqual(sidebarRegistered, [], "the business card is the only Core sidebar section");
+  assert.equal(pages["black4-agents"].route.validate({ agent: scoutKey }), true);
 
   // Opening black4-agents with route.params.agent preselects that agent's profile immediately.
   const routed = await settle(React.createElement(pages["black4-agents"].component, { route: { params: { agent: scoutKey } } }));
   const profile = find(routed, (n) => n.props?.["aria-label"] === "Agent profile");
   assert.ok(profile, "route.params.agent opens that agent's profile immediately");
   assert.match(textIn(profile), /Handles weekly summaries/);
+});
+
+test("Team Agents uses the staff business selection, never the first available cloud", async t => {
+  const queried = [];
+  const current = { id: 2, staff: true, current: { businessId: "brook", name: "Brook" } };
+  const workspace = { snapshot: () => current, subscribe: () => () => {} };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    getWorkspace: () => workspace, account: { kind: "staff" },
+    hosts: ["alpine", "brook"].map(id => ({ id, label: id + " Cloud", kind: "cloud", businessId: id })),
+    proxy: async (host, request) => {
+      if (request.op !== "list") return fleet(request);
+      queried.push(host.id);
+      return { ok: true, agents: [{ pubkey: "c".repeat(64), name: host.id + " Scout", activated: true, running: true, harness: "codex" }] };
+    },
+  });
+  t.after(unmount);
+  // Hardware discovery runs once at startup independently of the roster.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  queried.length = 0;
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.deepEqual(queried, ["brook"]);
+  assert.match(textIn(tree), /brook Scout/);
+  assert.match(textIn(tree), /Running/);
+  assert.doesNotMatch(textIn(tree), /alpine/i);
+  assert.ok(find(tree, n => n.props?.["aria-label"] === "Find an agent"));
+});
+
+test("Black 4 roster excludes unassigned clouds and customer agents on shared hardware, and uses Buzz pictures", async t => {
+  const current = { id: 1, staff: true, current: { businessId: "business-black4", name: "Black 4" } };
+  const queried = [];
+  const scoutKey = "a".repeat(64);
+  const picture = "https://profiles.example/scout.png";
+  const respond = (host, request) => {
+    if (request.op !== "list") return fleet(request);
+    queried.push(host.id);
+    return { ok: true, agents: host.kind === "hardware" ? [
+      { pubkey: scoutKey, name: "Scout", picture: null, harness: "codex", activated: true, running: true },
+      { pubkey: "b".repeat(64), name: "Other team", audience: { businessId: "brook" }, harness: "codex" },
+    ] : [{ pubkey: "c".repeat(64), name: host.id, harness: "codex" }] };
+  };
+  const { pages, React, settle, unmount } = hardwareOn(request => respond(MACHINES[0], request), {
+    getWorkspace: () => ({ snapshot: () => current, subscribe: () => () => {} }),
+    account: { kind: "staff" },
+    hosts: [MACHINES[0], { id: "unknown", label: "Unknown", kind: "cloud" },
+      { id: "brook", label: "Brook", kind: "cloud", businessId: "brook" }],
+    hostCtx: { agents: { snapshot: () => ({ agents: [{ pubkey: scoutKey, picture }] }) } },
+    proxy: async (host, request) => respond(host, request),
+  });
+  t.after(unmount);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  queried.length = 0;
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.deepEqual(queried, [MACHINES[0].id]);
+  const cards = all(tree, node => node.props?.role === "gridcell");
+  assert.deepEqual(cards.map(card => card.props["aria-label"]), ["Scout"]);
+  assert.ok(find(cards[0], node => node.type === "img" && node.props.src === picture));
+});
+
+test("Team Agents offers Business tools only to staff and admins of the selected business", async () => {
+  const business = { businessId: "brook", name: "Brook" };
+  const customer = attrs => ({ kind: "customer", businesses: [{ businessId: "other", admin: true }, { ...business, ...attrs }] });
+  for (const [account, allowed] of [[{ kind: "staff" }, true], [customer({ admin: true }), true],
+      [customer({ permissions: ["users:manage"] }), true], [customer({}), false], [customer({ status: "retired", admin: true }), false]]) {
+    const current = { id: 1, staff: account.kind === "staff", current: business };
+    const clicks = [];
+    const { pages, React, settle, unmount } = hardwareOn(fleet, { account, hosts: [],
+      getWorkspace: () => ({ snapshot: () => current, subscribe: () => () => {} }),
+      openBusinessTools: id => clicks.push(id),
+    });
+    try {
+      const tree = await settle(React.createElement(pages["black4-agents"].component));
+      const buttons = buttonsIn(tree).filter(b => b.label === "Business tools");
+      assert.equal(buttons.length, allowed ? 1 : 0);
+      buttons[0]?.click();
+      assert.deepEqual(clicks, allowed ? ["brook"] : []);
+    } finally { unmount(); }
+  }
 });

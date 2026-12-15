@@ -56,18 +56,19 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   const ui = loadKit()(React);
   assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Dot", "EmptyState",
     "ErrorLine", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
-    "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
+    "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "Section", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
     "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
+    "DocCanvas", "FileDropZone", "GlyphTile", "ItemCard", "SegmentedField", "TitleBlock",
     // How Agents Work
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
     "ChangeTable", "Checkbox", "ChoiceCards", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
-    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "QuietLine", "Question", "Permits", "Article", "Layers",
+    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "ViewSwitch", "QuietLine", "Question", "Permits", "Article", "Layers", "LivePage",
     // Fleet / Command Center
     "StatusDot", "StatusBadge", "QuotaMeter", "QuotaMeters", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
-    "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());
+    "BackButton", "PanelFrame", "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());
   // A variant Buzz does not style draws the default, never an unstyled control.
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-variant"], "subtle");
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-size"], "md");
@@ -93,7 +94,54 @@ test("kit: Black 4 hardware, after the kit, draws nothing of its own", () => {
   assert.equal((text.slice(text.indexOf(END)).match(HOMEMADE) ?? []).length, 0);
 });
 
-test("Buzz offers exactly three Black 4 plugins: Core, Staff and Local Subscriptions", () => {
+test("Buzz offers the current Black 4 plugins", () => {
   const plugins = readdirSync(new URL("../plugins", import.meta.url)).map((dir) => [dir, JSON.parse(read(`plugins/${dir}/manifest.json`)).name]).sort();
-  assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
+  assert.deepEqual(plugins, [["black4", "Black 4 Core"], ["plugin-qa", "Black 4 Plugin QA"], ["staff", "Black 4 Staff"], ["subscriptions", "Black 4 Local Subscriptions"]]);
+});
+
+test("a menu on a card: a pick does its own job and never also clicks the card", () => {
+  const React = { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), Fragment: "fragment", Component: class {},
+    useState: (v) => [v, () => {}], useRef: (v) => ({ current: v }), useEffect() {}, useLayoutEffect() {}, useId: () => "id" };
+  let picked = 0;
+  const { Menu } = loadKit()(React);
+  const popup = Menu({ label: "Actions", items: [{ label: "Open settings", onSelect: () => { picked += 1; } }] }).props.children[1];
+  popup.props.children[0].props.onClick();
+  assert.equal(picked, 1);
+  for (const name of ["onClick", "onDoubleClick"]) {
+    let stopped = false;
+    popup.props[name]({ stopPropagation: () => { stopped = true; } });
+    assert.ok(stopped, name);
+  }
+});
+
+test("kit: a live page hides Buzz's browser bar only while the page it was given is showing", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const View = () => null;
+  const ui = loadKit()({ createElement: h, useId: () => ":r1:", useState: (v) => [v, () => {}], useEffect() {} });
+  const url = 'https://content.example.test/v/g/index.html?q="a"';
+  const [style, view] = ui.LivePage({ View, url, label: "Sales" }).props.children;
+  assert.deepEqual([view.type, view.props.url, view.props.storage, view.props.label], [View, url, "black4-review-work", "Sales"]);
+  const rule = style.props.children[0];
+  assert.match(rule, /\{ display: none; \}$/);
+  assert.ok(rule.includes('[value="https://content.example.test/v/g/index.html?q=%22a%22"]'), "the exact page, with nothing that ends the string");
+  assert.ok(rule.includes('[value^="https://content.example.test/v/g/index.html?q=%22a%22#"]'), "and places within it");
+  assert.equal(rule.split(", [id=").length, 2);
+  for (const part of rule.split(", [id=")) assert.ok(part.includes(':not(:has(> [role="alert"]))'), "a failed page keeps Reload");
+});
+
+test("kit: AgentPortrait and Backdrop stay static poster images at rest (no idle video decoders)", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } });
+  const ui = loadKit()({ createElement: h, useState: (v) => [v, () => {}], useEffect() {} });
+  const pack = ui.AVATARS.find((entry) => entry.webm);
+  assert.ok(pack, "avatar pack has animated entries");
+  const atRest = ui.AgentPortrait({ name: "Scout", picture: pack.url });
+  assert.equal(atRest.type, "img", "AgentPortrait renders a static poster <img> at rest");
+  assert.equal(atRest.props.src, pack.url);
+  assert.equal(atRest.props.loading, "lazy");
+  const explicit = ui.AgentPortrait({ name: "Scout", picture: pack.url, animate: true });
+  assert.equal(explicit.type, "video", "AgentPortrait animates only when explicitly requested");
+  assert.equal(explicit.props.preload, "metadata");
+  const card = ui.AgentCard({ name: "Scout", picture: pack.url });
+  const tree = JSON.stringify(card);
+  assert.ok(!tree.includes('"type":"video"'), "AgentCard backdrop and portrait spawn zero <video> elements at rest");
 });

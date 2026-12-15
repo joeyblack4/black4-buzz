@@ -174,7 +174,7 @@ test("black4AppTarget falls back to buzzSetup before businesses load, encodes id
 
 // ---- plugin registration & live updates ------------------------------------
 
-async function mountPlugin(t, { account, businesses, signedIn = true, initialOrigin = "wss://internal.example.test" } = {}) {
+async function mountPlugin(t, { account, businesses, sidebar, signedIn = true, initialOrigin = "wss://internal.example.test" } = {}) {
   const storage = memoryStorage(t);
   const plugin = await freshPlugin();
   const authkit = fakeAuthKit();
@@ -205,7 +205,8 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
 
   let origin = initialOrigin;
   const relayListeners = new Set();
-  const panels = new Map();
+  const panels = new Map(), pages = new Map();
+  const services = new Map();
   let settingsCard = null;
   let cleanup = null;
 
@@ -213,6 +214,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
   const ctx = {
     react: ui.React,
     pluginOwner: { id: "ai.black4", revision: "test" },
+    provide: (name, value) => services.set(name, value),
     host: { request: net.request },
     agents: {
       snapshot: () => ({ running: [], agents: [] }),
@@ -222,7 +224,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
       subscribe: () => () => {},
     },
     settingsCards: { register: (entry) => { settingsCard = entry; } },
-    pages: { register: () => {} },
+    pages: { register: entry => pages.set(entry.id, entry) },
     panels: { register: (entry) => { panels.set(entry.id, entry); } },
     conversation: { registerLink: () => {}, registerLinkPreview: () => {}, registerAccessory: () => {}, registerMessageAction: () => {} },
     browser: { available: false },
@@ -236,6 +238,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
     },
   };
 
+  if (sidebar) ctx.reflect = { get: name => name === "sidebarSections" ? sidebar : undefined };
   plugin.apply(ctx);
   t.after(() => cleanup?.());
 
@@ -244,7 +247,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
     for (const listener of [...relayListeners]) listener();
   };
 
-  return { ui, panels, settingsCard, setOrigin };
+  return { ui, panels, pages, services, settingsCard, setOrigin };
 }
 
 test("Black 4 Core registers a global top-bar toolbar launcher that works signed out and updates for the customer's business", async (t) => {
@@ -335,4 +338,100 @@ test("top-bar launcher follows Buzz community switches live for staff", async (t
   const larkLink = staff.ui.find(second.tree, (n) => n.type === "a");
   assert.equal(larkLink.props.href, `${BLACK4_APP_URL}/businesses/biz_larkfield`);
   assert.equal(larkLink.props.title, "Open Larkfield in Black 4");
+});
+
+test("one Black 4 button: the web link steps aside while Staff's side panel is in the top bar", async (t) => {
+  const staff = await mountPlugin(t, { account: { kind: "staff", email: "operator@black4.example" }, businesses: [] });
+  const panel = staff.panels.get("black4-app");
+  const link = () => {
+    staff.ui.reset();
+    const view = staff.ui.render(panel.toolbar);
+    view.cleanup();
+    return staff.ui.find(view.tree, (n) => n.type === "a") ?? null;
+  };
+  assert.ok(link(), "the web link shows on its own");
+  const bridge = staff.services.get("black4Staff").attach({ hosts: [], request: async () => { throw new Error("unused"); } });
+  bridge.panelShown(true);
+  assert.equal(link(), null, "Staff's panel has the [4]; no second one");
+  bridge.panelShown(false);
+  assert.ok(link(), "back when the panel goes");
+  bridge.panelShown(true);
+  bridge.dispose();
+  assert.ok(link(), "and when Staff disconnects");
+});
+
+test("Core alone opens the workspace for admins and members alike without duplicate navigation", async t => {
+  const north = { businessId: "north", name: "North Wind", buzzCommunity: { communityId: "wss://north.example.test" } };
+  const south = { businessId: "south", name: "South", buzzCommunity: { communityId: "wss://south.example.test" } };
+  const cards = new Set();
+  const sidebar = { registerCard(card) { cards.add(card); return () => cards.delete(card); } };
+  const app = await mountPlugin(t, {
+    sidebar, businesses: [north, south], initialOrigin: north.buzzCommunity.communityId,
+    account: { kind: "customer", email: "admin@example.test", businesses: [{...north, admin:true}, {...south, admin:false}] },
+  });
+  await until(() => [...cards][0]?.title === north.name);
+  assert.equal(cards.size, 1);
+  assert.equal([...cards][0].icon, undefined);
+  assert.ok(app.panels.has("workspace"));
+  app.setOrigin(south.buzzCommunity.communityId);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cards.size, 1);
+  await until(() => [...cards][0]?.title === south.name);
+  assert.equal(cards.size, 1);
+  assert.ok(![...cards][0].actions.some(a => a.id === "tools"));
+  app.setOrigin(north.buzzCommunity.communityId);
+  await until(() => [...cards][0]?.title === north.name);
+  assert.equal(cards.size, 1);
+});
+
+test("legacy Staff owns the old business card only while attached, compatible Staff leaves it in Core", async t => {
+  const origin = "wss://north.example.test";
+  const cards = new Set();
+  const sidebar = { registerCard(card) { cards.add(card); return () => cards.delete(card); } };
+  const app = await mountPlugin(t, { sidebar, initialOrigin: origin, account: { kind:"staff", email:"operator@example.test" },
+    businesses: [{businessId:"north", name:"North Wind", buzzCommunity:{communityId:origin}}] });
+  await until(() => [...cards][0]?.title === "North Wind");
+  const service = app.services.get("black4Staff");
+  const old = service.attach({ hosts: [] });
+  assert.equal(cards.size, 0);
+  old.dispose();
+  assert.equal(cards.size, 1);
+  const current = service.attach({ hosts: [], workspaceVersion: 1 });
+  assert.equal(current.workspaceVersion, 1);
+  assert.equal(cards.size, 1);
+  current.dispose();
+  assert.equal(cards.size, 1);
+});
+
+test("legacy Staff letting go while Core closes does not break Core's shutdown", async t => {
+  const cards = new Set();
+  let closing = false;
+  // Buzz refuses new contributions from a plugin it is closing.
+  const sidebar = { registerCard(card) {
+    if (closing) throw new Error("cannot create effect on inactive context");
+    cards.add(card); return () => cards.delete(card);
+  } };
+  const app = await mountPlugin(t, { sidebar, account: { kind:"staff", email:"operator@example.test" } });
+  const service = app.services.get("black4Staff");
+  await until(() => service && cards.size === 1);
+  const old = service.attach({ hosts: [] });
+  await until(() => cards.size === 0);
+  closing = true;
+  assert.doesNotThrow(() => old.dispose());
+  // The rest of the detach still ran: another Staff can connect.
+  closing = false;
+  service.attach({ hosts: [], workspaceVersion: 1 }).dispose();
+});
+
+test("cold start keeps one sign-in path and falls back to Reviews if the card fails", async t => {
+  const cards = new Set();
+  const app = await mountPlugin(t, { signedIn: false, sidebar: {
+    registerCard(c) { cards.add(c); return () => cards.delete(c); },
+  } });
+  assert.deepEqual([...cards].map(c => c.title), ["Black 4"]);
+  assert.equal(app.pages.get("reviews").primary, false);
+  const failed = await mountPlugin(t, { signedIn: false, sidebar: {
+    registerCard() { throw new Error("unavailable"); },
+  } });
+  assert.equal(failed.pages.get("reviews").primary, true);
 });

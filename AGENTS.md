@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-11-29
+Updated: 2026-12-15
 
 Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. They
 cover what each plugin does, how builds and releases work, and the rules this
@@ -33,8 +33,16 @@ repository keeps.
   `canary/contract.json` in the same commit.
 - **Customer names:** never put customer names, emails, or private details in
   this repository, which is public. Use fictional businesses and people in tests.
+- **Cloud and local agent parity:** headless cloud/machine agents (`buzz-acp`
+  via `machine/agentctl`) do not load desktop Buzz plugins and never receive
+  `ctx.agents.addInstructions(...)`. Never put shared Black 4 agent behavior
+  (reporting style, saved-URL posting, roadmap workflow or MCP rules) only in a
+  desktop plugin. Put shared behaviors in Black 4 MCP (`black4-retail-edge`,
+  ADR-023) and return canonical `url` fields from MCP operations; reserve
+  `ctx.agents.addInstructions` strictly for desktop-plugin-local tools or
+  UI-only affordances (enforced by `tests/agent-parity.test.mjs`).
 
-## Verification before opening a PR
+## Verification and delivery
 
 1. Run the full local verification suite:
    ```sh
@@ -42,9 +50,14 @@ repository keeps.
    npm run check
    npm run test:subscriptions
    ```
-2. Verify the changed plugin live in Buzz by installing its `plugins/<name>`
-   folder via **Settings → Plugins → Manage plugins → Add → Browse** (not
-   drag-and-drop), then reloading with `plugin_reload` and confirming `active`
-   with `plugin_status`.
-3. Fill out `.github/PULL_REQUEST_TEMPLATE.md` clearly, calling out any
-   `manifest.json` changes and how you tested live in Buzz.
+2. Fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md).
+   For Core, record the live check to run on staging after merge. For other
+   plugins, report the live Buzz checks performed before opening the PR.
+3. Core has two destinations, **staging** and **production**. Use only the
+   [release workflow](docs/managed-plugin-releases.md#release-a-plugin-change).
+   Keep code and tests in the checkout. Never install it as a separate Core.
+4. Share the staging link in the originating thread as soon as it is verified.
+   Confirm `plugin_status` shows active `ai.black4` with the staged SHA-256 and
+   reproduce the original action in Buzz. Report the result and revision.
+   Obtain explicit approval for that tested version before production.
+   Confirm production availability separately from installation.

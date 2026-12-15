@@ -101,58 +101,178 @@ function bindingWorksFor(binding, { people = [], businesses = [], viewerEmail = 
     const who = bindingWho(binding.principal?.email, { people, viewerEmail });
     return { kind: "person", chip: who.Name, sentence: `Works for ${who.name}${at}`, person: who.person, you: who.you, places };
   }
-  return { kind: "team", chip: "The team", sentence: `Works for the team${at}`, places };
+  return { kind: "team", chip: "Team agent", sentence: `Works for the team${at}`, places };
 }
 
 const BINDING_TOOL_NAMES = Object.freeze({
-  shopify: "Shopify", ga: "Google Analytics", gmail: "Gmail", calendar: "Google Calendar", klaviyo: "Klaviyo", quickbooks: "QuickBooks", "google-marketing": "Google Marketing", linear: "Linear", hubspot: "HubSpot",
+  shopify: "Shopify", ga: "Google Analytics", ga4: "Google Analytics", gmail: "Gmail", calendar: "Google Calendar",
+  klaviyo: "Klaviyo", quickbooks: "QuickBooks", "google-marketing": "Google Marketing", "google-ads": "Google Ads",
+  "google-analytics": "Google Analytics", "search-console": "Google Search Console", "google-tag-manager": "Google Tag Manager",
+  linear: "Linear", hubspot: "HubSpot", wordpress: "WordPress", woocommerce: "WooCommerce", acumatica: "Acumatica",
+  meta: "Meta", stripe: "Stripe", github: "GitHub", gitlab: "GitLab", notion: "Notion", slack: "Slack",
+  salesforce: "Salesforce", zoho: "Zoho", ahrefs: "Ahrefs", airtable: "Airtable", asana: "Asana",
+  canva: "Canva", framer: "Framer", granola: "Granola", linkedin: "LinkedIn", microsoft: "Microsoft",
+  prismic: "Prismic", trello: "Trello", x: "X",
 });
+
+const BINDING_TOOL_LOGO_ALIASES = Object.freeze({
+  ga: "google-analytics",
+  ga4: "google-analytics",
+  "google-analytics": "google-analytics",
+  "google-analytics-4": "google-analytics",
+  gads: "google-ads",
+  "google-ads": "google-ads",
+  gsc: "search-console",
+  "search-console": "search-console",
+  "google-search-console": "search-console",
+  gtm: "google-tag-manager",
+  "google-tag-manager": "google-tag-manager",
+  gmail: "google",
+  calendar: "google",
+  "google-calendar": "google",
+  "google-marketing": "google",
+  "google-workspace": "google",
+  "google-drive": "google",
+  "google-docs": "google",
+  "google-sheets": "google",
+  "google-merchant": "google",
+  "google-merchant-center": "google",
+  wp: "wordpress",
+  wordpress: "wordpress",
+  "wordpress-com": "wordpress",
+  "wordpress-org": "wordpress",
+  woo: "woocommerce",
+  woocommerce: "woocommerce",
+  "meta-ads": "meta",
+  facebook: "meta",
+  "facebook-ads": "meta",
+  instagram: "meta",
+  "bing-ads": "microsoft",
+  "microsoft-ads": "microsoft",
+  "microsoft-365": "microsoft",
+  outlook: "microsoft",
+  "prismic-mcp": "prismic",
+  "zoho-crm": "zoho",
+  "zoho-campaigns": "zoho",
+  "zoho-books": "zoho",
+  "zoho-mail": "zoho",
+});
+
+/** Resolves a bundled provider logo data URL for a tool id, label, or provider slug. Returns null when no logo exists. */
+function bindingToolLogo(id, label = "", provider = "") {
+  const logos = typeof REVIEW_PROVIDER_LOGOS !== "undefined" ? REVIEW_PROVIDER_LOGOS : null;
+  if (!logos) return null;
+  const logoKeys = Object.keys(logos).sort((a, b) => b.length - a.length);
+  const candidates = [provider, id, String(label ?? "").replace(/\s*\(read\)\s*$/i, "")];
+  for (const raw of candidates) {
+    const clean = String(raw ?? "").trim().toLowerCase()
+      .replace(/^treg:/i, "")
+      .replace(/[\s_/]+/g, "-")
+      .replace(/^(?:catalog|connection|conn)-/, "")
+      .replace(/[^a-z0-9-]+/g, "")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+    if (!clean) continue;
+    const aliased = BINDING_TOOL_LOGO_ALIASES[clean];
+    if (aliased && logos[aliased]) return { key: aliased, src: logos[aliased] };
+    if (logos[clean]) return { key: clean, src: logos[clean] };
+    for (const [alias, target] of Object.entries(BINDING_TOOL_LOGO_ALIASES)) {
+      if (clean.startsWith(`${alias}-`) && logos[target]) return { key: target, src: logos[target] };
+    }
+    const matched = logoKeys.find((k) => clean === k || clean.startsWith(`${k}-`));
+    if (matched) return { key: matched, src: logos[matched] };
+  }
+  const text = String(label ?? "").trim();
+  if (/^Google\b/i.test(text) && logos.google) return { key: "google", src: logos.google };
+  if (/^Microsoft\b/i.test(text) && logos.microsoft) return { key: "microsoft", src: logos.microsoft };
+  if (/^Zoho\b/i.test(text) && logos.zoho) return { key: "zoho", src: logos.zoho };
+  return null;
+}
 
 /** One tool as a word: "Shopify (read)". */
 function bindingToolLabel(id, { readOnly = false, names = BINDING_TOOL_NAMES } = {}) {
-  const name = names[id] ?? id;
+  const name = names[id] ?? BINDING_TOOL_NAMES[String(id ?? "").toLowerCase()] ?? id;
   return readOnly ? `${name} (read)` : name;
 }
 
-/** What the agent can use, as one line and as chips: team = its seat's tools; person = that
- * person's own tools, narrowed by the cap; staff = answers Black 4 staff only. */
-function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, seatTools = null, viewerEmail = null } = {}) {
-  if (binding.worksFor === "staff") return { line: "Answers Black 4 staff only.", chips: [] };
+/** Deduplicated structured tool list for badges/logo tiles so duplicate connections (e.g. two WordPress sites) appear once. */
+function bindingToolEntries(ids = [], { readOnlyIds = [], names = BINDING_TOOL_NAMES, providers = {} } = {}) {
+  const list = Array.isArray(ids) ? ids : [];
+  const roSet = new Set(Array.isArray(readOnlyIds) ? readOnlyIds : []);
+  const byKey = new Map();
+  for (const rawId of list) {
+    if (!rawId) continue;
+    const id = String(rawId);
+    const provider = providers?.[id] ?? "";
+    const baseName = String(names?.[id] ?? bindingConnectorLabel(provider) ?? BINDING_TOOL_NAMES[id.toLowerCase()] ?? id).trim() || id;
+    const readOnly = roSet.has(id);
+    const label = readOnly ? `${baseName} (read)` : baseName;
+    const resolved = bindingToolLogo(id, baseName, provider);
+    const dedupeKey = `${baseName.toLowerCase()}|${readOnly ? "ro" : "rw"}`;
+    const existing = byKey.get(dedupeKey);
+    if (existing) {
+      existing.count += 1;
+      existing.ids.push(id);
+      if (!existing.logo && resolved?.src) {
+        existing.logo = resolved.src;
+        existing.logoKey = resolved.key;
+      }
+      existing.title = `${existing.label} (${existing.count} connections)`;
+    } else {
+      byKey.set(dedupeKey, {
+        key: dedupeKey,
+        id,
+        ids: [id],
+        name: baseName,
+        label,
+        readOnly,
+        count: 1,
+        logo: resolved?.src ?? null,
+        logoKey: resolved?.key ?? null,
+        title: label,
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+/** What the agent can use, as one line, deduplicated chips, and structured logo items: team = its seat's tools;
+ * person = that person's own tools, narrowed by the cap; staff = answers Black 4 staff only. */
+function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, providers = {}, seatTools = null, viewerEmail = null } = {}) {
+  if (binding.worksFor === "staff") return { line: "Answers Black 4 staff only.", chips: [], items: [] };
   if (binding.worksFor === "team") {
-    const chips = (seatTools ?? []).map((id) => bindingToolLabel(id, { names }));
-    return { line: chips.length ? `Uses the team's tools: ${chips.join(", ")}` : "Uses the team's tools", chips };
+    const items = bindingToolEntries(seatTools ?? [], { names, providers });
+    const chips = items.map((item) => item.label);
+    return { line: chips.length ? `Uses the team's tools: ${chips.join(", ")}` : "Uses the team's tools", chips, items };
   }
   const who = bindingWho(binding.principal?.email, { people, viewerEmail });
   const tools = binding.tools;
-  if (!tools || tools.all) return { line: `Everything ${who.can} use`, chips: [], readOnly: false };
+  if (!tools || tools.all) return { line: `Everything ${who.can} use`, chips: [], items: [], readOnly: false };
   const readOnly = Array.isArray(tools.readOnly) ? tools.readOnly : [];
-  const chips = (tools.allowed ?? []).map((id) => bindingToolLabel(id, { readOnly: readOnly.includes(id), names }));
-  return { line: chips.length ? `Within ${who.poss} access: ${chips.join(", ")}` : `Within ${who.poss} access`, chips,
+  const items = bindingToolEntries(tools.allowed ?? [], { readOnlyIds: readOnly, names, providers });
+  const chips = items.map((item) => item.label);
+  return { line: chips.length ? `Within ${who.poss} access: ${chips.join(", ")}` : `Within ${who.poss} access`, chips, items,
     readOnly: chips.length > 0 && (tools.allowed ?? []).every((id) => readOnly.includes(id)) };
 }
 
 /** The agent's status, in Buzz's words. `tone` is a kit StatusBadge tone; a wait is never a warning colour.
- *  working — in effect. waiting — delegated, the person hasn't accepted. later — recorded but not in effect yet
- *  (Platform Control keeps a person's or staff agent inert until the new permissions are enabled): `detail` is the
- *  one line under the badge, `more` says what is true until then and after. revoked — refused from its next request. */
-function bindingStatus(binding, { people = [], businesses = [], viewerEmail = null } = {}) {
+ *  working — in effect. waiting — delegated, the person hasn't accepted; the agent works as it did before until they do.
+ *  later — recorded but not in effect yet (Platform Control does this for staff agents): `detail` is the one line
+ *  under the badge, `more` says what is true until then. revoked — refused from its next request. */
+function bindingStatus(binding, { people = [], viewerEmail = null } = {}) {
   const none = { detail: null, more: null, rowNote: null };
-  if (binding.revokedAt) return { ...none, id: "revoked", label: "Revoked", tone: "stopped", detail: "Refused from its next request." };
+  if (binding.revokedAt) return { ...none, id: "revoked", label: "Revoked", tone: "stopped", detail: "Stopped. Black 4 can turn it back on." };
   if (binding.worksFor === "person" && binding.delegated && !binding.acceptedAt) {
     const who = bindingWho(binding.principal?.email, { people, viewerEmail });
-    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown" };
+    return { ...none, id: "waiting", label: `Waiting for ${who.name} to accept`, tone: "unknown", detail: "It keeps working as it did before until then." };
   }
   if (binding.inEffect === false) {
     const builder = bindingWho(binding.builtBy, { people, viewerEmail, displayName: binding.builtByName ?? null });
-    const person = binding.worksFor === "person" ? bindingWho(binding.principal?.email, { people, viewerEmail }) : builder;
-    const places = (binding.businessIds ?? []).map((id) => businesses.find((b) => b.id === id)?.name).filter(Boolean);
-    const only = places.length === 1 ? `only ${places[0]}` : places.length > 1 ? `only ${places.join(" and ")}` : "only where it was set up";
-    const until = binding.worksFor === "staff" ? `Until then: acts as ${builder.name}.` : `Until then: acts as ${builder.name} everywhere ${builder.works}. After: ${only}, only what ${person.name} chose.`;
-    return { id: "later", label: "Starts after the pilot", tone: "unknown",
-      detail: "Recorded, starts when the new permissions are enabled.", more: until,
-      rowNote: binding.worksFor === "staff" ? `until the pilot ends, it acts as ${builder.name}` : `until the pilot ends, it acts as ${builder.name} everywhere ${builder.works}` };
+    const acts = binding.worksFor === "staff" ? `acts as ${builder.name}` : `acts as ${builder.name} everywhere ${builder.works}`;
+    return { id: "later", label: "Recorded", tone: "unknown",
+      detail: "Saved, but not in effect yet.", more: `For now it ${acts}.`, rowNote: `for now it ${acts}` };
   }
-  return { ...none, id: "working", label: "Working", tone: "ok", detail: "In effect." };
+  return { ...none, id: "working", label: "Working", tone: "ok", detail: null };
 }
 
 /** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
@@ -182,9 +302,12 @@ function bindingView(binding, context = {}) {
     ...(context.names ?? {}),
     ...(binding.toolLabels && typeof binding.toolLabels === "object" ? binding.toolLabels : {}),
   };
+  const providers = {
+    ...(context.providers ?? {}),
+  };
   const worksFor = bindingWorksFor(binding, context);
   const status = bindingStatus(binding, context);
-  const canUse = bindingCanUse(binding, { ...context, names, seatTools: context.seatToolsOf?.(binding) ?? context.seatTools ?? null });
+  const canUse = bindingCanUse(binding, { ...context, names, providers, seatTools: context.seatToolsOf?.(binding) ?? context.seatTools ?? null });
   const builtByPerson = bindingPerson(binding.builtBy, context.people);
   const builtByDisplay = binding.builtByName || builtByPerson?.name || builtByPerson?.email || null;
   const builtByFirst = binding.builtByName ? bindingFirstName({ name: binding.builtByName }) : builtByPerson ? bindingFirstName(builtByPerson) : null;
@@ -212,7 +335,7 @@ function bindingWorksForChoices({ staff = false, admin = false, businessName = "
     { id: "team", title: `The team at ${businessName}`, description: `Belongs to ${businessName} and stays when people leave. Everyone there can ask it, and it uses the team's tools.` },
     { id: "person", title: "A person's own assistant", description: "For an assistant that really is theirs. They accept it, you choose what it can use within their access, and it ends when they leave the company." },
   ];
-  if (staff) choices.push({ id: "staff", title: "Me — Black 4 staff only", description: "Answers Black 4 staff only. Never a customer." });
+  if (staff) choices.push({ id: "staff", title: "Black 4 staff", description: "Works across Black 4 under your staff account. Answers Black 4 staff only — never a customer." });
   return choices;
 }
 
@@ -275,7 +398,12 @@ function bindingDraftToOperation(draft) {
   if (!draft.agentKey) throw new Error("The agent needs its key first.");
   if (draft.worksFor === "staff") return { agentKey: draft.agentKey, worksFor: "staff", label };
   if (!draft.businessId) throw new Error("Choose a business.");
-  if (draft.worksFor === "team") return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label };
+  if (draft.worksFor === "team") {
+    const tools = draft.allTools === false
+      ? { all: false, allowed: [...new Set(draft.tools ?? [])] }
+      : { all: true };
+    return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label, tools };
+  }
   if (draft.worksFor === "person") {
     if (!draft.personEmail) throw new Error("Choose who it works for.");
     if (draft.allTools === true) {
@@ -297,24 +425,33 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
   if (draft.worksFor === "staff") return [
     `${draft.label || "It"} answers Black 4 staff only and never a customer.`,
-    "It starts after the pilot. Until then it acts as you.",
+    "For now it acts as you.",
   ];
-  if (draft.worksFor === "team") return [
-    `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`,
-    "Everyone there can ask it. It starts working right away.",
-  ];
+  if (draft.worksFor === "team") {
+    const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
+    const selected = draft.allTools === false ? [...new Set(draft.tools ?? [])].map((id) => toolNames[id] ?? id) : null;
+    const usesLine = selected === null
+      ? `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`
+      : selected.length
+        ? `${draft.label || "It"} joins the team at ${business} and uses ${selected.join(" and ")}.`
+        : `${draft.label || "It"} joins the team at ${business} with no connected tools yet.`;
+    return [
+      usesLine,
+      "Everyone there can ask it. It starts working right away.",
+    ];
+  }
   const who = bindingWho(draft.personEmail, { people, viewerEmail });
   const first = who.first;
   const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
   const tools = draft.allTools === true ? [] : (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: toolNames }));
   if (who.you) return [
     "It's yours: nobody needs to accept it.",
-    draft.allTools === true ? "It can use everything you can use, starting when the new permissions are enabled."
-      : tools.length ? `It can use ${tools.join(" and ")} within your access, starting when the new permissions are enabled.` : "It works within your access, starting when the new permissions are enabled.",
+    draft.allTools === true ? "It can use everything you can use, from its next request."
+      : tools.length ? `It can use ${tools.join(" and ")} within your access, from its next request.` : "It works within your access, from its next request.",
     "Your own email and calendar stay closed until you approve them in your profile.",
   ];
   return [
-    `${first} gets a request to accept.`,
+    `${first} gets a request to accept. Until then it keeps working as it does now.`,
     draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
       : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
     `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
@@ -364,7 +501,7 @@ function pendingBindingsFor(bindings = [], viewerEmail = null) {
 /** Reads live bindings plus best-effort people & tool labels from Platform Control.
  * Returns `{ supported: false, ... }` quietly against a server that has not shipped #1924 yet. */
 async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
-  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {} };
+  const empty = { supported: false, bindings: [], people: [], tools: [], seatTools: [], names: {}, providers: {} };
   if (typeof call !== "function" || !viewer) return empty;
   const client = bindingsClient(call);
   let bindings = [];
@@ -389,6 +526,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   }
 
   const names = {};
+  const providers = {};
   for (const b of bindings) {
     if (b?.toolLabels && typeof b.toolLabels === "object") Object.assign(names, b.toolLabels);
   }
@@ -396,8 +534,9 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
   if (viewer.email) {
     peopleByEmail.set(viewer.email.toLowerCase(), { email: viewer.email, name: viewer.name ?? null, staff: !!viewer.staff });
   }
-  const toolsById = new Map();
-  const seatTools = [];
+  // What can be chosen one by one: the list Platform Control checks a choice against (list_customer_access), or what
+  // it finds when this viewer can't read that. The data warehouse is never chosen on its own: "all tools" carries it.
+  const listed = new Map(), found = new Map();
 
   if (businessId) {
     const reads = [];
@@ -410,6 +549,7 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
           const key = String(member.email).toLowerCase();
           peopleByEmail.set(key, {
             email: member.email,
+            workosUserId: member.workosUserId || null,
             name: member.name || null,
             role: BINDING_ROLE_LABELS[member.roleSlug] ?? member.roleSlug ?? undefined,
             staff: false,
@@ -428,8 +568,8 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
           if (!id) continue;
           const label = conn.label || bindingConnectorLabel(conn.provider) || id;
           names[id] = label;
-          toolsById.set(id, { id, name: label, description: bindingConnectorLabel(conn.provider) ?? undefined });
-          if (!seatTools.includes(id)) seatTools.push(id);
+          if (conn.provider) providers[id] = conn.provider;
+          listed.set(id, { id, name: label, provider: conn.provider ?? undefined, description: bindingConnectorLabel(conn.provider) ?? undefined });
         }
       }, () => {}));
     }
@@ -439,22 +579,27 @@ async function loadLiveBindings(call, { viewer, businessId = null } = {}) {
       for (const conn of discovered) {
         const id = conn?.connectionId;
         if (!id) continue;
+        const provider = conn.connector || conn.catalogId || undefined;
         const fallbackLabel = bindingConnectorLabel(conn.connector) ?? bindingConnectorLabel(conn.catalogId) ?? id;
         if (!names[id]) names[id] = fallbackLabel;
-        if (!toolsById.has(id)) toolsById.set(id, { id, name: names[id], description: conn.brand ?? undefined });
-        if (!seatTools.includes(id)) seatTools.push(id);
+        if (provider && !providers[id]) providers[id] = provider;
+        if ([conn.connector, conn.catalogId].some((kind) => /mdw-warehouse$/.test(kind ?? ""))) continue;
+        found.set(id, { id, provider, description: conn.brand ?? undefined });
       }
     }, () => {}));
     await Promise.all(reads);
   }
 
+  const tools = listed.size ? [...listed.values()].map((tool) => ({ ...tool, provider: tool.provider ?? found.get(tool.id)?.provider }))
+    : [...found.values()].map((tool) => ({ ...tool, name: names[tool.id] }));
   return {
     supported: true,
     bindings,
     people: [...peopleByEmail.values()],
-    tools: [...toolsById.values()],
-    seatTools,
+    tools,
+    seatTools: tools.map((tool) => tool.id),
     names,
+    providers,
   };
 }
 
@@ -472,4 +617,4 @@ function bindingShouldUpdate(prev, next) {
   return true;
 }
 
-export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLabel, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };
+export { BINDING_OPERATIONS, BINDING_TOOL_NAMES, BINDING_CHANGED_MESSAGE, bindingsClient, bindingChanged, bindingUnavailable, bindingActorEmail, bindingPerson, bindingFirstName, bindingWho, bindingWorksFor, bindingAudienceOptions, bindingAudienceLine, bindingToolLogo, bindingToolLabel, bindingToolEntries, bindingCanUse, bindingStatus, bindingPersonalAccess, bindingView, bindingWorksForChoices, bindingAskedByChoices, bindingAskedByLine, BINDING_POLICIES, bindingRunsOn, bindingDraftToOperation, bindingNextSteps, bindingViewerOf, pendingBindingsFor, loadLiveBindings, bindingShouldUpdate };

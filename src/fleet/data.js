@@ -16,10 +16,13 @@
 //   fleet.refresh();              // read Buzz now; hosts and Black 4 too when stale
 //   fleet.dispose();
 
-/** Buzz is read again at most this often while mounted. */
+/** Buzz is read again at most this often while Command Center is open. */
 const FLEET_FAST_MS = 5 * 1000;
-/** Hosts and Black 4 are asked again this often while mounted. */
+/** Hosts and Black 4 are asked again this often while Command Center is open. */
 const FLEET_SLOW_MS = 30 * 1000;
+/** Background sidebar cadence when only summary cards/badges are mounted (Command Center closed). */
+const FLEET_SUMMARY_FAST_MS = 30 * 1000;
+const FLEET_SUMMARY_SLOW_MS = 120 * 1000;
 /** One host's `list` must answer within this. */
 const FLEET_HOST_TIMEOUT_MS = 12 * 1000;
 const FLEET_STAFF_DOMAIN = /@black4\.ai$/i;
@@ -249,8 +252,9 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * Buzz's pubkey. Clocks are injectable for tests.
  */
 function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewerKey, readDevice, teams = null, now = () => Date.now(),
-  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
-  const listeners = new Set();
+  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval,
+  isVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden" } = {}) {
+  const listeners = new Map(); // listener -> "full" | "summary"
   let snapshot = null;
   let disposed = false;
   let mounted = false;
@@ -258,41 +262,59 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
   let buildDue = 0;
   let lastBuilt = 0;
   let tick = null;
+  let tickEvery = 0;
   let readerOff = null;
   let agentsOff = null;
   let teamsOff = null;
+  let visOff = null;
   const sessionOffs = new Map(); // session -> () => void
+  const sessionDetail = new Map(); // session -> "full" | "summary"
   const leases = new Map(); // session -> release its agentActivity
   const follow = fleetFollowers(() => queue());
   const waiting = (note) => ({ state: "partial", at: null, note });
   let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), businessNames: new Map(), hostRows: [],
     platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
 
+  const isFull = () => {
+    for (const mode of listeners.values()) if (mode === "full") return true;
+    return false;
+  };
+  const fastMs = () => (isFull() ? FLEET_FAST_MS : FLEET_SUMMARY_FAST_MS);
+  const slowMs = () => (isFull() ? FLEET_SLOW_MS : FLEET_SUMMARY_SLOW_MS);
+
   // An optional service, read the way Buzz's guide says, never injected.
   const reader = () => { try { return ctx.reflect?.get?.("communityReader") ?? null; } catch { return null; } };
   const hostList = () => { try { const list = typeof hosts === "function" ? hosts() : hosts; return Array.isArray(list) ? list : []; } catch { return []; } };
-  const publish = () => { for (const listener of [...listeners]) { try { listener(snapshot); } catch {} } };
+  const publish = () => { for (const listener of [...listeners.keys()]) { try { listener(snapshot); } catch {} } };
   const noted = (source, note) => ({ ...source, state: source.state === "error" ? "error" : "partial", note: [source.note, note].filter(Boolean).join("; ") });
 
-  /** Follows one session's changes while mounted, holding its agent-activity lease. */
+  /** Follows one session's changes while mounted. Only holds live typing/status/agentActivity
+   * leases while a full Command Center subscriber is mounted; summary sidebar cards stay lightweight. */
   const watch = (session) => {
-    if (!mounted || sessionOffs.has(session)) return;
+    if (!mounted) return;
+    const mode = isFull() ? "full" : "summary";
+    if (sessionOffs.has(session) && sessionDetail.get(session) === mode) return;
+    if (sessionOffs.has(session)) unwatch(session);
     const offs = [];
     const on = (subscribe) => { try { const off = subscribe?.(() => queue()); if (typeof off === "function") offs.push(off); } catch {} };
     on(session.profiles?.subscribe);
     on(session.channels?.subscribeList);
-    on(session.typing?.subscribe);
-    on(session.statuses?.subscribe);
-    on((fn) => session.agentActivity?.subscribe?.(fn));
     // What waits on the viewer there, and which channels they muted.
     on((fn) => session.unread?.subscribeInbox?.(fn));
     on((fn) => session.sidebarPreferences?.subscribe?.(fn));
     try { session.channels?.ensureList?.(); } catch {}
-    try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    if (mode === "full") {
+      on(session.typing?.subscribe);
+      on(session.statuses?.subscribe);
+      on((fn) => session.agentActivity?.subscribe?.(fn));
+      try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    }
+    sessionDetail.set(session, mode);
     sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
   };
   const unwatch = (session) => {
     sessionOffs.get(session)?.(); sessionOffs.delete(session);
+    sessionDetail.delete(session);
     try { leases.get(session)?.(); } catch {} leases.delete(session);
   };
 
@@ -374,10 +396,10 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
 
   /** Asks for a Buzz read soon: at once when the last one is old enough, else when it is. */
   const queue = () => {
-    if (disposed || !mounted || buildTimer) return;
-    const wait = Math.max(0, lastBuilt + FLEET_FAST_MS - now());
+    if (disposed || !mounted || buildTimer || !isVisible()) return;
+    const wait = Math.max(0, lastBuilt + fastMs() - now());
     buildDue = now() + wait;
-    buildTimer = setTimer(() => { buildTimer = null; build(); }, wait);
+    buildTimer = setTimer(() => { buildTimer = null; if (isVisible()) build(); }, wait);
   };
 
   /** Black 4's keys and businesses: one read, each failure in its source. */
@@ -446,24 +468,54 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
     return remote.inFlight;
   };
 
+  const armClock = () => {
+    const every = fastMs();
+    if (tick !== null && tickEvery === every) return;
+    if (tick !== null) { clearRepeat(tick); tick = null; }
+    tickEvery = every;
+    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
+    // Skip all background polling while Buzz is hidden; visibilitychange refreshes on return.
+    tick = setRepeat(() => {
+      if (!isVisible()) return;
+      if (now() - remote.at >= slowMs()) void readRemote();
+      if (now() - lastBuilt >= fastMs()) queue();
+    }, every);
+  };
+  const syncDetail = (wasFull) => {
+    if (!mounted) return;
+    const nowFull = isFull();
+    if (nowFull === wasFull) return;
+    for (const session of [...sessionOffs.keys()]) watch(session);
+    armClock();
+    if (nowFull && isVisible()) {
+      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
+      queue();
+    }
+  };
   const start = () => {
     if (disposed || mounted) return;
     mounted = true;
     try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
     try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
     try { teamsOff = teams?.subscribe?.(() => queue()) ?? null; } catch { teamsOff = null; }
-    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
-    tick = setRepeat(() => {
-      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
-      if (now() - lastBuilt >= FLEET_FAST_MS) queue();
-    }, FLEET_FAST_MS);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      const onVisibility = () => {
+        if (!mounted || !isVisible()) return;
+        if (now() - remote.at >= slowMs()) void readRemote();
+        if (now() - lastBuilt >= fastMs()) queue();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      visOff = () => document.removeEventListener("visibilitychange", onVisibility);
+    }
+    armClock();
     void readRemote();
     build();
   };
   const stop = () => {
     mounted = false;
-    if (tick !== null) { clearRepeat(tick); tick = null; }
+    if (tick !== null) { clearRepeat(tick); tick = null; tickEvery = 0; }
     if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
+    try { visOff?.(); } catch {} visOff = null;
     try { readerOff?.(); } catch {} readerOff = null;
     try { agentsOff?.(); } catch {} agentsOff = null;
     try { teamsOff?.(); } catch {} teamsOff = null;
@@ -473,17 +525,25 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
 
   return {
     snapshot: () => snapshot,
-    subscribe(listener) {
+    subscribe(listener, { detail = "full" } = {}) {
       if (disposed) return () => {};
-      listeners.add(listener);
-      if (listeners.size === 1) start();
-      return () => { if (listeners.delete(listener) && !listeners.size) stop(); };
+      const wasFull = isFull();
+      const wasEmpty = listeners.size === 0;
+      listeners.set(listener, detail === "summary" ? "summary" : "full");
+      if (wasEmpty) start();
+      else syncDetail(wasFull);
+      return () => {
+        const beforeFull = isFull();
+        if (!listeners.delete(listener)) return;
+        if (!listeners.size) stop();
+        else syncDetail(beforeFull);
+      };
     },
     /** Reads Buzz now (within the fast throttle) and, once they are older than the slow one or with
      * `remote: true`, hosts and Black 4 too. Does nothing while nobody subscribes. */
     refresh({ remote: force = false } = {}) {
       if (disposed || !mounted) return Promise.resolve();
-      const wait = force || now() - remote.at >= FLEET_SLOW_MS ? readRemote() : Promise.resolve();
+      const wait = force || now() - remote.at >= slowMs() ? readRemote() : Promise.resolve();
       queue();
       return wait;
     },

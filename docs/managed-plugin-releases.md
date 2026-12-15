@@ -1,7 +1,6 @@
 # Managed Black 4 plugin releases
 
-**Staging** tests an exact plugin commit in the Black 4 community. **Stable** is
-the production channel for every customer. A managed Buzz desktop installer
+**Staging** tests an exact plugin commit in the Black 4 community. **Production** serves customers. A managed Buzz desktop installer
 chooses the channel for that installation, across every profile and community
 it opens. Use a test computer or VM for the staging installer so it can own
 the `buzz://` protocol on that machine. Both channels use upstream Buzz.
@@ -28,7 +27,7 @@ hours while Buzz is running. **Manage plugins** shows what reached the device.
    independently held keys for the two channels, with release-owner access
    for production. These sign plugin policies. Desktop installer signing and
    app updater signing have their own credentials.
-2. Publish the first signed staging policy from the current stable commit.
+2. Publish the first signed staging policy from the current production commit.
    Use **Managed Buzz desktop candidate** to build test installers for Windows
    x64 and Intel or Apple Silicon Macs. The workflow verifies the policy with Buzz
    before compiling and produces unsigned artifacts for isolated tests.
@@ -52,10 +51,11 @@ separate from the plugin policy feed.
 
 ## Stock Buzz downloads
 
-The stable promotion workflow attaches `black4-core.json` and
-`black4-local-subscriptions.json` to each published GitHub release. Each file is
-packed from the promoted commit with Buzz's own packer. GitHub records its
-SHA-256 in the release asset metadata.
+The [Core staging and production workflow](../.github/workflows/promote-stable.yml)
+packs `black4-core.json` and `black4-local-subscriptions.json` once on staging.
+The annotated staging tag records both SHA-256 digests. Production downloads
+the staged files and checks them against the tag before publishing. Stock
+and managed Buzz have distinct update mechanisms within the same two channels.
 
 On stock Buzz 1.0.14 and later, a browser link in the form
 `buzz://plugin-install?id=…&url=…&sha256=…` opens the normal install review.
@@ -68,17 +68,31 @@ to trust its signer.
 
 ## Release a plugin change
 
-1. Run **promote-stable** with channel `staging` and the full merged commit SHA.
-   It runs the plugin tests and advances the staging branch. Run
-   **Publish managed plugin policy** with channel `staging` and that SHA.
-2. On the staging desktop, confirm the new revision loaded and exercise the
-   affected workflow in the Black 4 community. Use the candidate SHA and
-   installed artifact digest in the test receipt.
-3. Run **promote-stable** with channel `stable` and the same SHA. It requires
-   the exact tip of staging. Run **Publish managed plugin policy** with channel
-   `stable` and that SHA. It checks the customer bundles byte-for-byte against
-   the staged bundles, then publishes the signed policy and checksum-pinned
-   bundle together. The workflow records the plugin and policy commit SHAs.
+1. **Staging.** Merge to `main`. When both CI jobs pass and the bundled
+   plugins changed, the run summary gives the commit, checksums and Buzz
+   link. Send that link to the testers in the originating thread. A staging
+   prerelease is public and excluded from the production feed. For a retry
+   or a machine-only promotion, run **Core staging and production** on
+   `main`, select **staging** and supply the full green commit if needed.
+   When both plugins match production, the existing downloads stay in place.
+2. **Verify.** Open the staging link in Buzz, review the update and confirm
+   `plugin_status` shows active `ai.black4` at the printed Core SHA-256.
+   Exercise the original action. Record the result and commit, then obtain
+   explicit production approval. If staging advances, verify the new version
+   and get approval for it. A missing download or digest mismatch stops release.
+3. **Production.** Run **Core staging and production** on `main`, select
+   **production** and paste the full reviewed staging commit. Verify the
+   [customer download](https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/core)
+   resolves to the staged checksum after the feed refreshes. Share the
+   pinned production link from the run summary. Customers accept the update.
+4. **Managed desktops.** At each step run **Publish managed plugin policy**
+   with the matching destination and commit. Verify on a staging desktop
+   before production. Production also checks the managed bundles byte for
+   byte against the signed staging policy's bundles.
+
+`main` holds source. The existing `stable` branch and release tag prefix are
+production addresses for deployed clients and machines. The workflow keeps
+those addresses compatible.
 
 The existing Git-installed clients still get Buzz's normal update prompt
 when `stable` advances. The production policy can take over an existing

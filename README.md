@@ -12,6 +12,7 @@ a plugin in this repository, one folder each under `plugins/`:
 | --- | --- | --- |
 | **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
 | **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Subscriptions, Waiting on you, Roadmap, and Black 4 machines. |
+| **Black 4 Plugin QA** (`ai.black4.plugin-qa`) | `plugins/plugin-qa` | Black 4 staff only. Lets allowlisted agents test plugins and chats inside hard limits. Off by default; installed from this folder, not offered to customers. |
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
 There are no other Black 4 plugins. The old per-provider subscription plugins
@@ -42,10 +43,8 @@ The provider determines which token counts are available. The screen shows repor
 your Black 4 account (the one you use at app.black4.ai). You don't need
 Terminal, Node, Tailscale or an SSH key.
 
-1. **Install.** Open
-   `buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fblack4`,
-   or go to **Settings → Plugins → Install from GitHub** and enter
-   `joeyblack4/black4-buzz`, ref `stable`, path `plugins/black4`. Buzz's review
+1. **Install.** Open the [Core production download](https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/core)
+   and choose **Open Buzz**. Buzz's review
    lists the Black 4 sign-in, the Black 4 API, and Builderlab sign-in.
    Choose **Install plugin**.
 2. **Turn it on** in **Settings → Plugins**. Plugins start off.
@@ -246,10 +245,9 @@ sign-in.
   - *its door refused the pass*: the pass was expired or already used, or (on
     activate) it was for a different owner than the agent's attestation. Try
     again; if it keeps happening, tell an admin.
-- **A change in this repository doesn't show up.** A plugin installed from a
-  folder is a copy taken at install time. Install it again, then ask a Buzz
-  agent to run `plugin_reload`. Plugins installed with the link above update
-  themselves (**Update and reload** in Settings).
+- **A fix is missing.** Open the [production download](https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/core)
+  and choose **Open Buzz**. If Buzz offers **Update**, review and accept it.
+  During testing, use the link from the specific staging run instead.
 - **After updating from an older Black 4 plugin**, Buzz asks you to review the
   update. The old version started programs on your computer; this one only
   shows the network permissions above. Approve it, then sign in. You can delete
@@ -258,6 +256,43 @@ sign-in.
 
 Windows: nothing in the plugin is Mac-specific any more, but nobody has tried
 it on Windows yet.
+
+## Plugin QA (staff)
+
+**Black 4 Plugin QA** lets an allowlisted agent test any installed Buzz plugin, and chats with test agents, inside hard limits. It is staff only and is never offered to customers.
+
+1. Add `plugins/plugin-qa` through **Settings → Plugins → Manage plugins → Add → Browse**, signed in as staff.
+2. In **Settings → Black 4 Plugin QA**:
+   - Turn on **Enable Plugin QA**.
+   - Add the **driver** agent's hex pubkey under **Allowed driver agents**. This is the agent that runs tests.
+   - Add a test channel's id under **Allowed QA channels**. Add the driver to that channel too.
+   - Add each **test agent's** hex pubkey under **Allowed test agents**, and add those agents to the channel. These are the agents a test may mention, and each mention costs that agent a turn.
+3. Ask the driver to test a plugin by its id. It uses the `b4qa_*` tools:
+   - `b4qa_policy`: what QA allows right now.
+   - `b4qa_session_start` and `b4qa_session_end`: start and end a run.
+   - `b4qa_audit_plugin`: check what a plugin registers.
+   - `b4qa_open`: open one of the plugin's screens.
+   - `b4qa_snapshot`: read what is on screen.
+   - `b4qa_screenshot`: take a picture of the screen.
+   - `b4qa_console`: read errors from the run.
+   - `b4qa_act`: click and type on screen.
+   - `b4qa_chat_send` and `b4qa_chat_read`: send a test message and read the test agents' replies.
+
+**What is always true:**
+- QA is off until a person turns it on.
+- The allowlists only narrow what Buzz and Black 4 already allow. They never grant anything.
+- DMs and protected Settings screens are never touched.
+- Every run has limits on actions, chat sends per run, per minute and per day, and time.
+- **Stop & Restore** on the Plugin QA page or the sidebar card ends a run at once and puts Buzz back where it was.
+- The audit log on the Plugin QA page records every call.
+
+**Staff Elevated Mode** is a 30-minute switch only a person can turn on. While it is on, one run may cover several plugins and Buzz screens, and may read screens Buzz has not labelled.
+
+**Clicking and typing on unclassified screens** is a separate switch, also off by default, that only works while Elevated is on. Actions it allows run with the signed-in person's own access. They are logged as `staff_viewer_session_unclassified`, apart from writes verified under an agent's own connection (`agent_connection_verified`).
+
+QA never posts through the Buzz composer, because that would post as the signed-in person. Test messages go out as the driver.
+
+`node scripts/plugin-qa-pixel-check.mjs` draws a fixture with the screenshot code in Chrome and checks its pixels: media is replaced, and permitted content stays visible.
 
 ## Admin
 
@@ -290,7 +325,7 @@ installs then ask the person to review the update.
 After that first deploy the machine keeps itself current. About every 10
 minutes its door asks GitHub which commit its release channel is at (`stable`
 for `~/workforce`, `staging` for a second runner such as `~/workforce-dev`;
-the promote-stable workflow moves both). When the channel has moved, it takes
+the Core staging and production workflow moves these refs). When the channel has moved, it takes
 that commit's machine files (the list in `machine/release-files.txt`, the same
 files deploy.sh copies) and runs their `setup.sh`, recording the commit in
 `<root>/release.json` only once setup succeeds. A failed release is retried
@@ -351,10 +386,14 @@ agent's to change here: they live in Platform Control.
 
 The [Buzz canary](canary/README.md) checks every day that the latest Buzz still
 offers everything these plugins use; red on the release means do not update
-Buzz yet. Work lands on `main`, staff test it on `staging`, and the tested
-commit is promoted to `stable` for customers. See the
-[managed release guide](docs/managed-plugin-releases.md) for publishing policy
-updates to each channel.
+Buzz yet.
+
+Core has two destinations. **Staging** is where the team tries a change in Buzz.
+**Production** is what customers use. When a Core change lands on `main`, Linux
+and Windows checks run, then the [workflow](.github/workflows/promote-stable.yml)
+publishes a staging link in the run summary. After live verification and
+approval, promote that same download to production. See the
+[release steps](docs/managed-plugin-releases.md#release-a-plugin-change).
 
 ### Legacy: direct SSH to a machine's agentctl
 
@@ -411,22 +450,11 @@ decision. No customer data is stored here or in the plugin.
 
 ## Updates
 
-Each plugin's manifest declares `"updates": { "defaultEnabled": true }`, so Buzz
-checks a plugin installed from this repository against the branch it was
-installed from (at startup, then hourly) and offers **Update and reload**. An
-update that asks for more computer access needs a review first. A plugin loaded
-from a folder gets no such check. `stable` is what people run; `main` is where
-work lands. Releasing is moving `stable` to a tested commit on `main`.
-
-Everyone works on the released Black 4 plugin. Once Buzz finds a newer
-`stable`, the plugin keeps serving the update: an **Update Black 4** notice
-with **Update now** (back an hour after it is closed, and on every launch) and
-an **Update ready** row in Settings → Black 4. A day after the update was
-first seen on that computer, Black 4's agent tools answer "update first"
-until it is installed; at that moment, Buzz open or not, the notice becomes
-**Update Black 4 now** and the row **Update required**. The person updates
-with any of **Update now** (the notice or Settings → Black 4) or **Update**
-next to Black 4 in Settings → Plugins; Buzz installs it in a few seconds.
+Core checks the production download feed and offers **Update now** when a
+new version is available. You choose when to install. A reminder becomes
+more frequent after a day. Your tools keep working. Buzz asks you to review
+permission changes. A staging build ignores the previous production version
+so it won't prompt testers to go backwards.
 
 A managed Buzz desktop can install and update the core plugin from a signed
 policy. Compatible updates apply automatically. Use the staging desktop on
@@ -499,16 +527,21 @@ shareable card and publish it.
 
 ## Reviews
 
-Reviews is native in Buzz: the dock page, the side panel, cards for Reviews
-explicitly presented in chat, a **Decisions** section in the Team sidebar and two
+Reviews is native in Buzz: the dock page, the side panel, a card under each
+message that links a Review, a **Decisions** section in the Team sidebar and two
 notification switches (a decision waiting; approved work blocked). It never
 opens the Black 4 Reviews website. Its source is `src/reviews/`, stamped into
 `plugins/black4/plugin.js` by `npm run build`, and it starts in its own child
 scope, so a fault there is one line in **Settings → Black 4** and never stops the
 MCP connection or the agent tools.
 
-An ordinary Review link opens the item on click. A presentation link from
-`open_review` or a targeted `review_queue` also renders the work in chat.
+Every pending `/r/...` Review link renders an inline decision card by default
+(1–2 pending start expanded; 3+ start collapsed). Once a review is approved,
+rejected, asked for changes, shelved, or superseded, its inline card disappears
+from chat while the inline link chip still opens Reviews on click. Append
+`card=0` to keep a pending Review link as a clickable chip without rendering an
+inline card; it still opens Reviews on click and wakes the posting agent when
+decided.
 
 - **Work first.** The question, the stake and facts as chips, then the change
   itself (fields as Now and After, text as a word diff, a list, before and
@@ -766,11 +799,9 @@ npm run check
 That checks the plugin parses, each plugin folder holds only what Buzz reads,
 the subscription plugins and the UI kit's copies match their source, and the
 tests pass. Screens are drawn only with the [Buzz UI kit](kit/README.md).
-`npm run test:subscriptions` runs the subscription plugins' own tests. To try a change in your own Buzz, install from
-your branch (or install the folder again: a folder install is a copy), then use Buzz's `plugin_reload` tool and confirm with
-`plugin_status` that it is active and its tools are registered. Unit tests do
-not prove the live connection, the embedded sign-in or a relayed mention: check
-those in the app.
+`npm run test:subscriptions` runs the subscription plugins' own tests.
+Verify Core in Buzz using the [staging link](docs/managed-plugin-releases.md#release-a-plugin-change).
+Check the active revision, tools, live connection, sign-in and affected workflow.
 
 Customer names never go in this repository: tests use fictional businesses and
 people.
@@ -779,7 +810,7 @@ people.
 
 Pull requests from users, teams, and their coding agents are welcome — see
 [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for the local
-build, test, and Buzz reload workflow. Licensed under the
+build, test and staging workflow. Licensed under the
 [Apache License 2.0](LICENSE).
 
 ## Where the rest lives

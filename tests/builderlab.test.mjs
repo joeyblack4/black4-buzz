@@ -273,7 +273,7 @@ test("creating an agent in a sign-in community connects it instead of failing", 
   const connects = [];
   let connect = async (input) => { connects.push(input); return { ok: true, expiresAt: 2e9, pid: 42 }; };
   const make = () => hardwareProvider(ask, () => "r", undefined, MACHINES, { connect: (input) => connect(input) });
-  await make().activate({ pubkey: PUB, name: "Dekra Marketing", community: "wss://x.example.org", auth: AUTH, config: {} });
+  await make().activate({ pubkey: PUB, name: "Acme Marketing", community: "wss://x.example.org", auth: AUTH, config: {} });
   assert.deepEqual(connects.map((c) => [c.machine.id, c.pubkey]), [[MACHINES[0].id, PUB]], "connected on its machine, for that agent");
 
   connect = async () => { throw new Error("Builderlab did not sign you in."); };

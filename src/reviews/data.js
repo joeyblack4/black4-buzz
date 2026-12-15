@@ -7,6 +7,14 @@
 // a person's click or key press) and its Undo window; disposing the module
 // cancels every decision still waiting, so nothing is sent after that.
 
+
+/** Buzz's web view, where it can show a page, else null. Buzz calls it available
+ * only on a Mac, but the desktop app draws it on Windows too, and there a still
+ * picture of the page is all a review has without it: no text to copy, no links,
+ * nothing to open. Linux and Buzz in a web browser have no such view. */
+const pageView = (browser, { navigator = globalThis.navigator, desktop = globalThis.isTauri } = {}) =>
+  browser?.View && (browser.available || (desktop && /^Win/i.test(navigator?.platform ?? ""))) ? browser.View : null;
+
 /** The Black 4 review card's private part of a tool result (Platform Control
  * REVIEW_CARD_META_KEY). */
 const REVIEW_CARD_META = "ai.black4/review-card";
@@ -93,6 +101,7 @@ function reviewQueueOf(result) {
 function reviewOrder(queue) {
   return reviewGroups(queue).flatMap((group) => group.items);
 }
+const reviewSaysWhose = (entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName);
 /** Every waiting item in the order the server listed them. */
 function reviewListed(queue) {
   const out = [];
@@ -102,6 +111,7 @@ function reviewListed(queue) {
       out.push({ id: reviewItemId(review.businessId, review.assetId, item.key), businessId: review.businessId, businessName: review.businessName,
         assetId: review.assetId, reviewTitle: review.title, key: item.key, version: item.version, title: item.title, question: item.question,
         stake: item.stake, age: item.age, brief: item.brief, workType: item.workType, threadId: item.threadId ?? review.threadId ?? null,
+        targets: Array.isArray(item.targets) ? item.targets : null, change: item.change ?? null,
         madeBy: item.madeBy ?? review.madeBy ?? null, requestedBy: item.requestedBy ?? review.requestedBy ?? null, job: item.job ?? review.job ?? null,
         producer: item.producer ?? review.producer ?? null, origin: item.origin ?? review.origin ?? null,
         assigneeUserId: assignee.userId, assigneeName: assignee.name, assignedToMe: assignee.assignedToMe,
@@ -109,6 +119,8 @@ function reviewListed(queue) {
         goals: reviewGoalsOf(item.goals ?? review.goals), replaces: reviewReplaces(review) });
     }
   }
+  // Once the server says whose some are, one it says nothing about is nobody's yet.
+  if (out.some(reviewSaysWhose)) for (const entry of out) if (!reviewSaysWhose(entry)) entry.assignedToMe = false;
   return out;
 }
 
@@ -150,14 +162,36 @@ function reviewAssigneeLabel(entry) {
 function reviewHasAssignees(queue) {
   if (!queue || typeof queue !== "object") return false;
   if (Number.isInteger(queue.assignedToMe) || Number.isInteger(queue.assignedToMeCount)) return true;
-  return reviewListed(queue).some((entry) => entry.assignedToMe !== null || Boolean(entry.assigneeUserId) || Boolean(entry.assigneeName));
+  return reviewListed(queue).some(reviewSaysWhose);
 }
 
-/** Whether an entry matches the active assignee filter ("all" or "mine"). */
+/** Whether an entry matches the active assignee filter ("all" or "mine"). One that doesn't say whose it is (approved
+ * work to follow up) is never hidden by the filter. */
 function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
-  if (!assignee || assignee === REVIEW_ASSIGNEE_ALL) return true;
-  if (assignee === REVIEW_ASSIGNEE_MINE) return entry?.assignedToMe === true;
-  return true;
+  if (assignee !== REVIEW_ASSIGNEE_MINE) return true;
+  const whose = reviewAssigneeOf(null, entry);
+  return whose.assignedToMe === true || (whose.assignedToMe === null && !whose.userId && !whose.name);
+}
+
+/** Whose decisions Reviews shows: mine unless the person chose everyone's, remembered on this computer. The page, the
+ * side panel, the sidebar's count and the dock's badge all read this one choice, so they always agree. */
+const REVIEW_ASSIGNEE_KEY = "black4.reviews.assignee.v1";
+function reviewAssigneeChoice(storage) {
+  const disk = () => { try { return (typeof storage === "function" ? storage() : storage) ?? null; } catch { return null; } };
+  const listeners = new Set();
+  let value = REVIEW_ASSIGNEE_MINE;
+  try { if (disk()?.getItem(REVIEW_ASSIGNEE_KEY) === REVIEW_ASSIGNEE_ALL) value = REVIEW_ASSIGNEE_ALL; } catch {}
+  return {
+    get: () => value,
+    set(next) {
+      const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : REVIEW_ASSIGNEE_MINE;
+      if (chosen === value) return;
+      value = chosen;
+      try { disk()?.setItem(REVIEW_ASSIGNEE_KEY, chosen); } catch {}
+      for (const listener of [...listeners]) listener();
+    },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  };
 }
 
 /** Whether a review item should trigger an unread notification for the current
@@ -186,6 +220,8 @@ function reviewGoalsOf(value) {
   }
   return out;
 }
+/** How many reviews wait behind a choice, and how many of them are mine (left out by an older server, which doesn't say). */
+const reviewChoiceCounts = (row) => ({ count: Number.isInteger(row?.reviews) && row.reviews > 0 ? row.reviews : 0, ...(Number.isInteger(row?.mine) && row.mine >= 0 ? { mine: row.mine } : {}) });
 /** The Goal filter's choices, as the server counts them for this queue
  * (Platform Control's top-level `goals` and `noGoal`, which ignore the goal
  * asked for): `{ goals: [{ path, title, count }], noGoal }`. The queue is
@@ -194,8 +230,8 @@ function reviewGoalChoices(queue) {
   const goals = [];
   for (const goal of Array.isArray(queue?.goals) ? queue.goals : []) {
     const [known] = reviewGoalsOf([goal]);
-    const count = Number.isInteger(goal?.reviews) && goal.reviews > 0 ? goal.reviews : 0;
-    if (known && count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, count });
+    const counts = reviewChoiceCounts(goal);
+    if (known && counts.count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, ...counts });
   }
   return { goals, noGoal: Number.isInteger(queue?.noGoal) && queue.noGoal > 0 ? queue.noGoal : 0 };
 }
@@ -205,6 +241,36 @@ function reviewGoalNow(choices, chosen) {
   if (!choices.goals.length || !chosen || chosen === REVIEW_ALL_GOALS) return REVIEW_ALL_GOALS;
   if (chosen === REVIEW_NO_GOAL) return choices.noGoal ? REVIEW_NO_GOAL : REVIEW_ALL_GOALS;
   return choices.goals.some((goal) => goal.path === chosen) ? chosen : REVIEW_ALL_GOALS;
+}
+/** The Job or Label filter's choices, as the server counts them (`jobs` and `labels`): `[{ id, name, count, mine }]`.
+ * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. A job with nothing
+ * waiting is left out; a label stays at 0 (`none`), so the menu never vanishes because nobody has labelled a job here. */
+function reviewNamedChoices(rows, { none = false } = {}) {
+  const out = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = typeof row?.id === "string" ? row.id.trim().slice(0, 200) : "";
+    const counts = reviewChoiceCounts(row);
+    if (id && id !== REVIEW_ANY && (none || counts.count) && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
+  }
+  return out;
+}
+const REVIEW_ANY = "all";
+/** The job or label in force: the one chosen, while the queue still has it; else all. */
+const reviewNamedNow = (choices, chosen) => (chosen && choices.some((choice) => choice.id === chosen) ? chosen : REVIEW_ANY);
+/** What one menu offers: the counts of the list on screen (`now`), which follow the other menus' choices, plus the one
+ * chosen when nothing is left behind it. Null when the queue has none at all, so a menu doesn't come and go with the others. */
+function reviewMenuChoices(all, now, chosen) {
+  if (!all.length) return null;
+  if (!now || now.some((choice) => choice.id === chosen)) return now ?? all;
+  const gone = all.find((choice) => choice.id === chosen);
+  return gone ? [...now, { ...gone, count: 0, mine: 0 }] : now;
+}
+/** The Goal menu's choices in the same shape as the others, "No goal" last. */
+function reviewGoalOptions({ goals, noGoal } = { goals: [], noGoal: 0 }) {
+  if (!goals.length && !noGoal) return [];
+  // Only how many serve no goal is known, not whose: beside counts of your own it shows none.
+  const whose = goals.some((goal) => goal.mine !== undefined) ? { mine: 0 } : {};
+  return [...goals.map(({ path, title, ...counts }) => ({ id: path, name: title, ...counts })), ...(noGoal ? [{ id: REVIEW_NO_GOAL, name: "No goal", count: noGoal, ...whose }] : [])];
 }
 /** Whether an entry serves `goal` (a path, "none" or "all"). */
 function reviewServes(entry, goal) {
@@ -217,6 +283,59 @@ function reviewServes(entry, goal) {
  * approve and the counts use this. */
 function reviewShown(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
   return reviewOrder(queue).filter((entry) => (!businessId || entry.businessId === businessId) && reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee));
+}
+
+/** Why approved work sits in "Approved, not finished": the line under its
+ * title. Platform Control lists it once nothing has happened to it for ten
+ * minutes. Its change already ran (`attempt` ran or uncertain) with no report
+ * since, or it was picked up and went quiet, or nobody picked it up. Only the
+ * last is "Not started": calling a write that ran "Not started" sends people
+ * to rerun it. */
+function reviewStalledWhy(entry) {
+  const who = entry.waitingOn ? `waiting on ${entry.waitingOn}` : null;
+  if (entry.attempt === "ran") return `Ran, not reported · ${who ?? "nobody has reported it"}`;
+  if (entry.attempt === "uncertain") return `Ran, outcome unclear · ${who ?? "nobody has checked it"}`;
+  if (entry.status === "in_progress") return `Started, no report since · ${who ?? "nobody has reported it"}`;
+  return `Not started · ${who ?? "nobody has picked it up"}`;
+}
+
+/** Approved work that still needs someone, for the Follow-up list: nothing in
+ * it waits for a decision. Work an agent reported it could not finish comes
+ * first (its group says so; `why` adds who it waits on). `total` is the server's count when nothing was filtered out (it lists
+ * only the newest), else what is shown. */
+function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+  const lane = (entries, count, stuck) => {
+    const all = Array.isArray(entries) ? entries : [];
+    const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
+      // The server narrows approved work by the goal asked for and doesn't list each one's goals.
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+    return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
+      why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
+      total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
+  };
+  const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
+  const open = lane(queue?.stalled, queue?.stalledTotal, false);
+  return { stuck, open, total: stuck.total + open.total };
+}
+
+/** What an approved item's state means, in one plain sentence: approving
+ * gives permission, and an agent still has to make the change. `follow` is
+ * the item's Follow-up entry when it has one. Null when there is nothing to add. */
+function reviewAfterApproval(decision, follow = null) {
+  if (decision?.verdict !== "approved") return null;
+  const who = follow?.waitingOn ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
+  const status = decision.executionStatus;
+  if (status === "completed") return decision.releaseOutcome === "did_not_go_live" ? "The agent finished its work, but the change isn't live." : null;
+  if (status === "not_applicable") return null;
+  if (status === "blocked") {
+    return `${decision.releaseOutcome === "went_live" ? "The change is live, but the agent couldn't finish checking it."
+      : decision.releaseOutcome === "did_not_go_live" ? "The agent couldn't make this change, so it isn't live."
+        : "The agent couldn't finish this change."} Your team's approval is saved, so there's nothing to decide here.${who}`;
+  }
+  if (follow?.attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
+  if (follow?.attempt === "uncertain") return `The change may have run. Nobody has checked the result yet.${who}`;
+  if (status === "in_progress") return follow ? `An agent started this change but hasn't reported back.${who}` : "An agent is making the change now.";
+  return `Approving gives permission. An agent still has to make the change${follow ? `, and nobody has started it.${who}` : "."}`;
 }
 
 /** The queue grouped by business, in the order businesses first appear. */
@@ -240,19 +359,27 @@ function reviewGroups(queue) {
  * businessName, count }]`. The queue lists at most 50 items, so counting what
  * it lists shows too few and drops businesses: the server's own `businesses`
  * counts come first. An older server sends none; then what is listed is
- * counted, which is all there is. */
+ * counted, which is all there is. `mine`: those assigned to this person. */
 function reviewBusinessCounts(queue) {
+  const listedMine = new Map(), told = reviewHasAssignees(queue);
+  for (const entry of reviewListed(queue)) if (reviewMatchesAssignee(entry, REVIEW_ASSIGNEE_MINE)) listedMine.set(entry.businessId, (listedMine.get(entry.businessId) ?? 0) + 1);
   if (Array.isArray(queue?.businesses)) {
     const out = [];
     for (const business of queue.businesses) {
       const businessId = typeof business?.businessId === "string" ? business.businessId : "";
       const count = Number.isInteger(business?.decisions) && business.decisions > 0 ? business.decisions : 0;
       if (!businessId || !count || out.some((known) => known.businessId === businessId) || out.length >= 200) continue;
-      out.push({ businessId, businessName: plain(business.businessName, 120) || businessId, count });
+      const mine = Number.isInteger(business.mine) && business.mine >= 0 ? business.mine : told ? listedMine.get(businessId) ?? 0 : count;
+      out.push({ businessId, businessName: plain(business.businessName, 120) || businessId, count, mine });
     }
     return out;
   }
-  return reviewGroups(queue).map((group) => ({ businessId: group.businessId, businessName: group.businessName, count: group.items.length }));
+  return reviewGroups(queue).map((group) => ({ businessId: group.businessId, businessName: group.businessName, count: group.items.length, mine: listedMine.get(group.businessId) ?? 0 }));
+}
+/** How many decisions wait across every business, for the assignee scope in force. */
+function reviewWaitingCount(queue, assignee = REVIEW_ASSIGNEE_ALL) {
+  if (Number.isInteger(queue?.total) && (assignee !== REVIEW_ASSIGNEE_MINE || !reviewHasAssignees(queue))) return Math.max(0, queue.total);
+  return reviewBusinessCounts(queue).reduce((sum, business) => sum + (assignee === REVIEW_ASSIGNEE_MINE ? business.mine : business.count), 0);
 }
 
 /** A title that names no decision ("Review this document"): the review's own
@@ -270,9 +397,11 @@ function reviewHeadline({ question, title, reviewTitle } = {}) {
  * `{ name, state: "known" | "erased" | "report" }`, or null when nothing is
  * pinned. `report`: a document's feedback, which writes nothing. */
 const REVIEW_PROVIDER_NAMES = Object.freeze({
+  black4: "Black 4",
   "google-tag-manager": "Google Tag Manager", "google-ads": "Google Ads", "google-analytics": "Google Analytics", "search-console": "Google Search Console",
   "google-workspace": "Google Workspace", "google-marketing": "Google Marketing", "google-calendar": "Google Calendar", "google-drive": "Google Drive",
   "google-docs": "Google Docs", "google-sheets": "Google Sheets", "google-slides": "Google Slides", "microsoft-graph": "Microsoft 365",
+  "microsoft-ads": "Microsoft Advertising", "bing-ads": "Microsoft Advertising", "prismic-mcp": "Prismic",
   "zoho-crm": "Zoho CRM", "zoho-campaigns": "Zoho Campaigns",
   acumatica: "Acumatica", ahrefs: "Ahrefs", airtable: "Airtable", asana: "Asana", canva: "Canva", framer: "Framer",
   github: "GitHub", gitlab: "GitLab", google: "Google", granola: "Granola", hubspot: "HubSpot", klaviyo: "Klaviyo", linear: "Linear",
@@ -280,47 +409,219 @@ const REVIEW_PROVIDER_NAMES = Object.freeze({
   slack: "Slack", stripe: "Stripe", trello: "Trello", twitter: "X", x: "X", woocommerce: "WooCommerce", wordpress: "WordPress",
   zoho: "Zoho", linkedin: "LinkedIn",
 });
-function reviewDestination(item) {
-  if (item?.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
-  const change = item?.change;
-  if (!change || typeof change !== "object") return null;
-  if (change.erased) return { name: "Request erased · never runs", state: "erased" };
+const BLACK4_WORK_TYPES = Object.freeze({
+  job_review: "Jobs", standing_work: "Jobs", black4_job: "Jobs",
+  skill_upkeep: "Skills", black4_skill: "Skills", skill_note: "Skill notes",
+  meaning: "Meaning", black4_meaning: "Meaning",
+  context_switch: "Context", black4_context: "Context", managed_app_release: "Apps",
+});
+const BLACK4_AREAS = Object.freeze({
+  "agent jobs": "Jobs", "black 4 jobs": "Jobs", "standing work": "Jobs", jobs: "Jobs",
+  "skill library": "Skills", "black 4 skills": "Skills", skills: "Skills", "skill notes": "Skill notes",
+  meaning: "Meaning", "semantic views": "Meaning",
+  "black 4 context": "Context", "context source": "Context", "managed apps": "Apps",
+});
+function reviewBlack4Detail(endpoint, connection) {
+  const path = String(endpoint ?? "").trim().toLowerCase();
+  if (path.startsWith("/standing-work/")) return "Jobs";
+  if (/^\/skills\/[^/]+\/notes\//.test(path)) return "Skill notes";
+  if (path.startsWith("/skills/")) return "Skills";
+  if (path.startsWith("/meaning/")) return "Meaning";
+  if (path.startsWith("/managed-app/")) return "Apps";
+  if (path.startsWith("/context/")) return "Context";
+  const label = String(connection ?? "").trim().toLowerCase();
+  if (label === "black 4 jobs" || label === "jobs") return "Jobs";
+  if (label === "skill notes") return "Skill notes";
+  if (label === "black 4 skill library" || label === "skills") return "Skills";
+  if (label === "meaning") return "Meaning";
+  if (label === "managed apps" || label === "apps") return "Apps";
+  if (label === "context source" || label === "context") return "Context";
+  return null;
+}
+function reviewLogoFor(key, name = "") {
+  const normalized = String(key ?? "").toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/^catalog-/, "");
+  if (normalized === "black4") return REVIEW_PROVIDER_LOGOS.black4 ?? null;
+  if (normalized === "prismic-mcp") return REVIEW_PROVIDER_LOGOS.prismic ?? null;
+  if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(normalized)) return REVIEW_PROVIDER_LOGOS.microsoft ?? null;
+  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS)
+    .filter((candidate) => normalized === candidate || normalized.startsWith(`${candidate}-`))
+    .sort((a, b) => b.length - a.length)[0]
+    ?? (name.startsWith("Google ") ? "google" : name.startsWith("Microsoft ") ? "microsoft" : name.startsWith("Zoho ") ? "zoho" : null);
+  return logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null;
+}
+function reviewTargetFromSlug(raw) {
   const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
-  const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
-  if (!recorded) return null;
-  let key = normalize(recorded).replace(/^catalog-/, "");
-  const endpoint = String(change.endpoint ?? "");
-  if (change.connector === "treg") {
-    // Treg connection keys often start with a customer's name: the pinned path names the service.
-    const path = endpoint.toLowerCase().split("?")[0];
-    const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
-    if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
-    else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
-    else if (/^\/admin\/api\//.test(path)) key = "shopify";
-    else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
-    else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+  if (String(raw).startsWith("black4:")) {
+    const token = normalize(String(raw).slice("black4:".length));
+    const detail = ({ jobs: "Jobs", job: "Jobs", "standing-work": "Jobs", skills: "Skills", skill: "Skills", "skill-notes": "Skill notes", meaning: "Meaning", apps: "Apps", "managed-app": "Apps", context: "Context", goals: "Goals", roadmap: "Roadmap" })[token] ?? null;
+    return { key: "black4", name: "Black 4", detail, systemObject: true };
   }
-  if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
-  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
-  else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
-  else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
-  else if (key === "google-marketing") {
-    // A hostname in the pinned request, not the agent's words.
-    let host = "";
-    try { host = new URL(endpoint).hostname; } catch {}
-    if (host === "googleads.googleapis.com") key = "google-ads";
-    else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
-    else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
-    else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+  const stripped = normalize(String(raw).replace(/^treg:/i, "")).replace(/^(?:catalog|connection|conn)-/, "");
+  let key = stripped;
+  if (/^google-ads(?:-|$)/.test(stripped)) key = "google-ads";
+  else if (/^(?:ga4|google-analytics)(?:-|$)/.test(stripped)) key = "google-analytics";
+  else if (/^(?:google-)?search-console(?:-|$)/.test(stripped)) key = "search-console";
+  else if (/^google-tag-manager(?:-|$)/.test(stripped)) key = "google-tag-manager";
+  else if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(stripped)) key = "microsoft-ads";
+  else {
+    const prefix = Object.keys(REVIEW_PROVIDER_LOGOS)
+      .filter((candidate) => candidate !== "black4" && (stripped === candidate || stripped.startsWith(`${candidate}-`)))
+      .sort((a, b) => b.length - a.length)[0];
+    if (prefix) key = prefix;
+    else {
+      const segs = stripped.split("-");
+      const token = Object.keys(REVIEW_PROVIDER_LOGOS).find((candidate) => candidate !== "black4" && candidate !== "x" && candidate !== "google" && !candidate.includes("-") && segs.includes(candidate));
+      if (token) key = token;
+    }
   }
   const family = key.split("-")[0];
-  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
-  // Its mark, chosen as Platform Control chooses it (providerLogoKey): the exact
-  // provider key, or a key the recorded one starts with; any other Google product, Google's.
-  // The longest match wins, so google-ads is Google Ads' mark, not Google's.
-  const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS).filter((candidate) => key === candidate || key.startsWith(`${candidate}-`))
-    .sort((a, b) => b.length - a.length)[0] ?? (name.startsWith("Google ") ? "google" : null);
-  return { name: `Updates ${name}`, system: name, logo: logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null, state: "known" };
+  const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? (String(raw).startsWith("treg:") ? plain(String(raw).slice(5), 60) : null);
+  return name ? { key, name, systemObject: false } : null;
+}
+function reviewDestinationFromTargets(targets) {
+  const resolved = [];
+  const seen = new Set();
+  for (const target of targets) {
+    if (!target || typeof target !== "object") continue;
+    const key = String(target.key ?? "").trim().toLowerCase();
+    const rawName = String(target.name ?? "").trim();
+    if (!key && !rawName) continue;
+    const systemObject = Boolean(target.systemObject || key === "black4");
+    const detail = typeof target.detail === "string" && target.detail.trim() ? plain(target.detail, 60) : null;
+    const label = systemObject ? (detail ? `Black 4 · ${detail}` : "Black 4") : plain(rawName || REVIEW_PROVIDER_NAMES[key] || key, 60);
+    const id = systemObject ? `black4:${detail ?? ""}` : key || label.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    resolved.push({ key: key || "unknown", label, logo: reviewLogoFor(key, label), systemObject });
+  }
+  if (!resolved.length) return null;
+  const system = resolved.map((entry) => entry.label).join(" + ");
+  const logos = resolved.map((entry) => entry.logo).filter(Boolean);
+  const systemObject = resolved.every((entry) => entry.systemObject);
+  return {
+    name: `Updates ${system}`,
+    system,
+    shortLabel: system,
+    logo: logos[0] ?? null,
+    logos,
+    systemObject,
+    state: "known",
+  };
+}
+function reviewDestination(item) {
+  if (!item || typeof item !== "object") return null;
+  const change = item.change;
+  if (change && typeof change === "object" && change.erased) {
+    return { name: "Request erased · never runs", state: "erased" };
+  }
+  if (Array.isArray(item.targets) && item.targets.length) {
+    const fromTargets = reviewDestinationFromTargets(item.targets);
+    if (fromTargets) return fromTargets;
+  }
+  if (change && typeof change === "object") {
+    const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
+    const recorded = String((change.connector === "treg" ? change.connection : change.connector) ?? "").trim();
+    if (recorded) {
+      let key = normalize(recorded).replace(/^catalog-/, "");
+      const endpoint = String(change.endpoint ?? "");
+      if (key === "black4") {
+        const detail = reviewBlack4Detail(endpoint, change.connection);
+        return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail, systemObject: true }]);
+      }
+      if (change.connector === "treg") {
+        // Treg connection keys often start with a customer's name: the pinned path names the service.
+        const path = endpoint.toLowerCase().split("?")[0];
+        const family = path.match(/^\/([^/]+)(?:\/|$)/)?.[1];
+        if (/^\/tagmanager\/v2(?:\/|$)/.test(path)) key = "google-tag-manager";
+        else if (/^\/crm\/v3\/(?:objects|properties|associations|schemas)(?:\/|$)/.test(path)) key = "hubspot";
+        else if (/^\/admin\/api\//.test(path)) key = "shopify";
+        else if (/^\/services\/data\/v[\d.]+\//.test(path)) key = "salesforce";
+        else if (/^\/wp-json\//.test(path)) key = "wordpress";
+        else if (family && Object.hasOwn(REVIEW_PROVIDER_NAMES, family)) key = family;
+      }
+      if (/^google-ads(?:-|$)/.test(key)) key = "google-ads";
+      else if (/^(?:ga4|google-analytics)(?:-|$)/.test(key)) key = "google-analytics";
+      else if (/^google-search-console(?:-|$)/.test(key)) key = "search-console";
+      else if (/^google-tag-manager(?:-|$)/.test(key)) key = "google-tag-manager";
+      else if (key === "prismic-mcp") key = "prismic";
+      else if (key === "google-marketing") {
+        // A hostname in the pinned request, not the agent's words.
+        let host = "";
+        try { host = new URL(endpoint).hostname; } catch {}
+        if (host === "googleads.googleapis.com") key = "google-ads";
+        else if (["analyticsdata.googleapis.com", "analyticsadmin.googleapis.com"].includes(host)) key = "google-analytics";
+        else if (/^searchconsole\.googleapis\.com$/.test(host)) key = "search-console";
+        else if (host === "tagmanager.googleapis.com") key = "google-tag-manager";
+      }
+      const family = key.split("-")[0];
+      const name = REVIEW_PROVIDER_NAMES[key] ?? REVIEW_PROVIDER_NAMES[family] ?? plain(recorded, 60);
+      const logo = reviewLogoFor(key, name);
+      return { name: `Updates ${name}`, system: name, shortLabel: name, logo, logos: logo ? [logo] : [], systemObject: false, state: "known" };
+    }
+  }
+  if (Array.isArray(item.brief?.connections) && item.brief.connections.length) {
+    const parsed = item.brief.connections.map(reviewTargetFromSlug).filter(Boolean);
+    const fromConnections = reviewDestinationFromTargets(parsed);
+    if (fromConnections) return fromConnections;
+  }
+  if (item.brief?.hubspotCreatedContactMarketing) {
+    return reviewDestinationFromTargets([{ key: "hubspot", name: "HubSpot" }]);
+  }
+  const wt = String(item.workType ?? "").trim().toLowerCase();
+  if (wt && Object.hasOwn(BLACK4_WORK_TYPES, wt)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_WORK_TYPES[wt], systemObject: true }]);
+  }
+  const isPureReport = item.brief?.reviewType === "report" && !(typeof item.card?.question === "string" && item.card.question.trim());
+  const area = typeof item.card?.area === "string" ? item.card.area.trim().toLowerCase() : "";
+  if (!isPureReport && area && Object.hasOwn(BLACK4_AREAS, area)) {
+    return reviewDestinationFromTargets([{ key: "black4", name: "Black 4", detail: BLACK4_AREAS[area], systemObject: true }]);
+  }
+  if (item.workType === "document_feedback") return { name: "Writes nothing", state: "report" };
+  return null;
+}
+
+/** One short line of `text`: its first sentence when that says enough, else
+ * cut at a word. The whole of it is on the opened item. */
+function reviewShort(text, max = 80) {
+  const line = plain(text, 1000).replace(/\s+/g, " ");
+  const sentence = /^.{12,}?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+  if (sentence.length <= max) return sentence.replace(/(?<!\.)\.$/, "");
+  const cut = sentence.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  // Never ends on a dangling "and the".
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/(?:[\s,;:·–—-]+(?:and|or|the|a|an|of|to|for|in|on|with|by|from))*[\s,;:·–—-]*$/i, "")}…`;
+}
+/** What a decision is about when no system's logo says it: a glyph for its
+ * tile and a word for its line. First match on the kind of work. */
+const REVIEW_KINDS = Object.freeze([
+  [/document|report|feedback/, "list", "Document"],
+  [/email|newsletter|message|sms/, "message", "Message"],
+  [/paid|media|_ads?\b|ads?_|campaign|bid/, "radar", "Ads"],
+  [/seo|search|keyword/, "search", "Search"],
+  [/storefront|content|page|site|product|catalog|post|social/, "edit", "Content"],
+  [/price|pricing|invoice|billing|payment|budget/, "money", "Money"],
+  [/contact|crm|lead|customer/, "people", "Contacts"],
+  [/data|warehouse|metric|query/, "server", "Data"],
+  [/code|release|deploy|pull_request/, "terminal", "Code"],
+  [/skill|job|standing_work/, "robot", "Agents"],
+]);
+/** A queue row, the same shape whatever the item: `title` (two lines at
+ * most), `line` (where it lands, then which work it belongs to or why, or who
+ * it waits on), and its tile: the system's `logo` or a `glyph`, never neither.
+ * `twin`: another row has this title, so approved work names its review too.
+ * Built from the queue alone, so opening an item never reshuffles its row. */
+function reviewRow(entry, { twin = false } = {}) {
+  const destination = reviewDestination(entry);
+  const known = destination?.state === "known" ? destination : null;
+  const work = String(entry.workType ?? "").toLowerCase();
+  const [, glyph = "decisions", word = null] = REVIEW_KINDS.find(([kind]) => work && kind.test(work)) ?? [];
+  const full = reviewHeadline({ question: entry.question, title: entry.title, reviewTitle: entry.reviewTitle }) || "Untitled decision";
+  // "Job review: Weekly sweep (v3)" is, for a person, the weekly sweep: it tells two decisions with one title apart.
+  const parent = plain(entry.reviewTitle, 300).replace(/^(?:job|skill) review:\s*/i, "").replace(/\s*\(v\d+\)$/i, "");
+  const within = parent && parent.toLowerCase() !== full.toLowerCase() ? reviewShort(parent, 56) : null;
+  // Approved work says who it waits on (`why`, from reviewFollowUps); a decision, its reason.
+  const about = "stuck" in entry ? [twin ? within : null, entry.why ?? "No agent assigned"] : [within ?? reviewShort(entry.brief, 64)];
+  return { title: reviewShort(full, 72), full, line: [known?.shortLabel ?? word, ...about].filter(Boolean).join(" · "), logo: known?.logo ?? null, destination: known, glyph };
 }
 
 /** Where a review came from, when the server says (staff only): the Buzz
@@ -336,6 +637,46 @@ function reviewOrigin(review, item) {
     runId: text(job?.runId),
   };
   return Object.fromEntries(Object.entries(out).filter(([, value]) => value));
+}
+
+/** The job behind a review, `{ id, name }`, when the answer names it. Black 4 staff get it on every
+ * review; a customer's answer leaves it out, and reviewJobs finds it. */
+function reviewJobOf(review, item) {
+  const job = item?.job ?? review?.job ?? item?.origin?.job ?? review?.origin?.job;
+  const id = job?.jobId ?? job?.id;
+  if (typeof id !== "string" || !id.trim()) return null;
+  return { id: id.trim(), name: plain(job.jobName ?? job.name ?? "", 200) || "Job" };
+}
+
+/** Finds the job behind a review from the business's own list (list_reviews names it for everyone who
+ * may see the review). One read per business, again after a minute only for a review it doesn't hold. */
+function reviewJobs(call, { now = () => Date.now(), keepMs = 60_000 } = {}) {
+  let held = new Map(); // businessId -> { at, jobs, reading }
+  const of = (businessId) => { if (!held.has(businessId)) held.set(businessId, { at: 0, jobs: new Map(), reading: null }); return held.get(businessId); };
+  return {
+    note(businessId, assetId, job) { if (businessId && assetId && job?.id) of(businessId).jobs.set(assetId, { id: job.id, name: job.name || "Job" }); },
+    peek: (businessId, assetId) => held.get(businessId)?.jobs.get(assetId) ?? null,
+    async find(businessId, assetId) {
+      const known = held, entry = of(businessId);
+      if (entry.jobs.has(assetId)) return entry.jobs.get(assetId);
+      if (entry.reading || now() - entry.at >= keepMs) {
+        entry.reading ??= (async () => {
+          try {
+            const answer = await call("list_reviews", { businessId, limit: 100 });
+            const value = answer?.isError ? null : readAnswer(answer);
+            for (const row of (value?.data ?? value)?.reviews ?? []) {
+              if (typeof row?.id !== "string" || entry.jobs.has(row.id)) continue;
+              entry.jobs.set(row.id, reviewJobOf({ job: row.job ?? row.producer?.job }));
+            }
+          } catch { /* the review reads fine without it */ } finally { entry.at = now(); entry.reading = null; }
+        })();
+        await entry.reading;
+      }
+      // Signed out meanwhile: nothing of the last account comes back.
+      return known === held ? entry.jobs.get(assetId) ?? null : null;
+    },
+    reset() { held = new Map(); },
+  };
 }
 
 /** `madeBy` as words: the agent key Platform Control appends
@@ -416,8 +757,43 @@ function reviewState(item, receipt) {
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
   if (decision.verdict === "rejected") return { tone: "done", text: `Rejected${by}` };
   const run = { pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
-    blocked: "blocked", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
+    blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
+}
+
+/** Whether a review item has no pending decision left (already approved,
+ * rejected, asked for changes, shelved, or superseded by a newer version).
+ * Settled items do not draw inline cards on the chat surface. */
+function reviewItemGone(review, item) {
+  if (!review || !item) return false;
+  return Boolean(item.decision || review.shelved || item.status === "decided" || item.status === "newer_version");
+}
+
+/** The item an inline chat card targets for `locator`: exact `itemKey` when
+ * named; otherwise the focus item if still pending, else the first pending item,
+ * else the focus/first item (which is then recognized as gone). */
+function reviewInlineItem(review, itemKey) {
+  if (!review?.items?.length) return null;
+  if (itemKey) {
+    return review.items.find((candidate) => candidate.key === itemKey)
+      ?? review.items.find((candidate) => candidate.key === review.focusItemKey)
+      ?? review.items[0];
+  }
+  const focus = review.items.find((candidate) => candidate.key === review.focusItemKey) ?? null;
+  if (focus && !reviewItemGone(review, focus)) return focus;
+  return review.items.find((candidate) => !reviewItemGone(review, candidate)) ?? focus ?? review.items[0];
+}
+
+/** One card steps through a review's decisions, and the next can look just like
+ * the last: what was saved, and how many are left. Null until one is decided. */
+function reviewProgress(review) {
+  const items = review?.items ?? [];
+  const left = items.filter((item) => !reviewItemGone(review, item)).length;
+  const last = items.filter((item) => item.decision?.verdict && !item.decision.withdrawn)
+    .sort((a, b) => String(b.decision.decidedAt ?? "").localeCompare(String(a.decision.decidedAt ?? "")))[0];
+  if (!last || !left) return null;
+  const did = { approved: "Approved", changes_requested: "Asked for changes on", rejected: "Rejected" }[last.decision.verdict];
+  return did ? { saved: `${did} “${reviewShort(last.title, 60)}”`, left: `${left} of ${items.length} left to decide` } : null;
 }
 
 /** Retry reads refused at admission. Keep interactive waits bounded and
@@ -440,6 +816,16 @@ async function retryReviewRead(run, current, { now = Date.now, setTimer = setTim
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   undoMs = REVIEW_UNDO_MS, timeoutMs = REVIEW_DECIDE_TIMEOUT_MS } = {}) {
+  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 80, pictures: 40 };
+  const setBounded = (map, key, value, max) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
@@ -558,40 +944,48 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const entry of [...(value.blocked ?? []), ...(value.stalled ?? [])]) remember(entry.assetId, entry.businessId);
     changed();
     // The narrower answers follow the whole queue's poll.
-    for (const key of scoped.keys()) {
-      const [businessId, goal] = key.split("|");
-      readScoped({ businessId: businessId || null, goal: goal || REVIEW_ALL_GOALS }).catch(() => {});
-    }
+    for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
-  const scopeKey = ({ businessId, goal } = {}) => `${businessId ?? ""}|${goal && goal !== REVIEW_ALL_GOALS ? goal : ""}`;
-  /** Reads the queue for one business and/or one goal (the server filters
-   * and counts: the queue is capped). Neither: the whole queue. */
-  const readScoped = ({ businessId = null, goal = REVIEW_ALL_GOALS } = {}) => {
-    const key = scopeKey({ businessId, goal });
-    if (key === "|") return readQueue();
-    const known = scoped.get(key) ?? { queue: null, error: null, flight: null };
+  /** One way to write each narrowing: nothing chosen is left out. */
+  const scopeOf = ({ businessId, goal, job, label } = {}) => ({ ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+    ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
+  const WHOLE = "{}";
+  const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
+  /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
+   * the capped list and "Assigned to me" never says there are none. */
+  const listed = async (scope) => reviewQueueOf(await read("review_queue", { ...scope, ...QUEUE_ARGS }));
+  /** Reads the queue for one business, goal, job and/or job label (the server filters
+   * and counts: the queue is capped). None: the whole queue. */
+  const readScoped = (asked) => {
+    const scope = scopeOf(asked);
+    const key = scopeKey(scope);
+    if (key === WHOLE) return readQueue();
+    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null };
     if (known.flight) return known.flight;
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}) }));
+        const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
+        // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
+        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
       finally { known.flight = null; if (at === epoch) changed(); }
     })();
-    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(scoped.keys().next().value);
+    // A menu's answer makes room first: a business's own list is what its menus are read from.
+    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(([...scoped].find(([, kept]) => Object.keys(kept.scope).some((part) => part !== "businessId")) ?? [...scoped][0])[0]);
     scoped.set(key, known);
     return known.flight;
   };
-  /** The last answer for one business and/or goal, or null before it is read. */
-  const scopedQueue = (scope) => (scopeKey(scope) === "|" ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
+  /** The last answer for one narrowing, or null before it is read. */
+  const scopedQueue = (scope) => (scopeKey(scope) === WHOLE ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
   const scopedError = (scope) => scoped.get(scopeKey(scope))?.error ?? null;
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", {}));
+      const data = await listed({});
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;
@@ -614,19 +1008,19 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       } else tokens.delete(id);
       const after = meta?.previews?.[item.key];
       const before = meta?.beforePreviews?.[item.key];
-      if (after || before) previews.set(id, { after, before }); else previews.delete(id);
+      if (after || before) setBounded(previews, id, { after, before }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
       // Captures of the item's page (and of its before page), desktop width.
       const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
-      if (capture || beforeCapture) captures.set(id, { capture, beforeCapture }); else captures.delete(id);
+      if (capture || beforeCapture) setBounded(captures, id, { capture, beforeCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
       else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
     }
-    reviews.set(key, { data, readAt: now() });
+    setBounded(reviews, key, { data, readAt: now() }, REVIEW_CACHE_LIMITS.reviews);
     changed();
     return data;
   };
@@ -793,11 +1187,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     pending.then((src) => {
       if (!isCurrent(at)) return;
       imageFlights.delete(cacheKey);
-      if (images.size >= 80) images.delete(images.keys().next().value);
-      images.set(cacheKey, pending);
+      setBounded(images, cacheKey, pending, REVIEW_CACHE_LIMITS.images);
       if (!src) return;
-      if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
-      pictures.set(cacheKey, src);
+      setBounded(pictures, cacheKey, src, REVIEW_CACHE_LIMITS.pictures);
       changed();
     });
     return pending;
@@ -823,9 +1215,23 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const queuePicture = (entry) => {
     const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
     if (typeof link?.url !== "string") return null;
+    // The queue signs a fresh link on every read (the badge reads it each minute), but the file behind it is
+    // the same: a picture read through get_review_file is kept by the version's file, so it is read once, not
+    // once a minute. A picture shown from its own link stays keyed by that link, which expires.
+    const file = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/([^?#]+)/)?.[1];
+    const fileKey = file && Number.isInteger(entry.version) ? `${entry.businessId}/${entry.assetId}/${entry.version}/queue-file/${file}` : null;
+    const kept = fileKey ? pictures.get(fileKey) : null;
+    if (kept) return kept;
     const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
     const ready = pictures.get(cacheKey);
-    if (!ready) void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true });
+    if (!ready) {
+      const at = epoch;
+      void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
+        .then((src) => {
+          if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
+          setBounded(pictures, fileKey, src, REVIEW_CACHE_LIMITS.pictures);
+        });
+    }
     return ready ?? null;
   };
 
@@ -854,8 +1260,24 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   };
   /** Tells each decision listener a decision this copy sent is saved. */
   const announce = (receipt, decision) => {
-    const saved = { businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
-      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision };
+    const cached = reviews.get(reviewAssetKey(receipt.businessId, receipt.assetId))?.data;
+    const item = cached?.items?.find((entry) => entry.key === receipt.key);
+    const buzz = item?.buzz ?? cached?.buzz ?? decision?.buzz ?? null;
+    const producer = item?.producer ?? cached?.producer ?? null;
+    const producerKey = producer?.verified?.agentKey === true && typeof producer?.agentKey === "string"
+      ? producer.agentKey.toLowerCase() : null;
+    const producerAgent = (typeof producer?.agent === "string" && producer.agent.trim())
+      || (typeof cached?.producerAgent === "string" && cached.producerAgent.trim()) || null;
+    const executorAgent = (typeof item?.executorAgent === "string" && item.executorAgent.trim())
+      || (typeof cached?.executorAgent === "string" && cached.executorAgent.trim()) || null;
+    const saved = {
+      businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
+      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision,
+      ...(buzz && typeof buzz === "object" ? { buzz } : {}),
+      ...(producerKey ? { producerKey } : {}),
+      ...(producerAgent ? { producerAgent } : {}),
+      ...(executorAgent ? { executorAgent } : {}),
+    };
     for (const listener of [...decisionListeners]) { try { listener(saved); } catch {} }
   };
   /** Reads the review again and settles a receipt from the item's own decision. */
@@ -1041,6 +1463,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
      * showing the work), or null. Never a decision token. */
     preview: (businessId, assetId, key) => {
       const link = previews.get(reviewItemId(businessId, assetId, key))?.after;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
+    /** The page as it is now, from the review's own bundle (Platform Control's
+     * `beforePreviews`), to open live like the work; null without one. */
+    beforePreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.before;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
     receipt: (id) => receipts.get(id) ?? null,

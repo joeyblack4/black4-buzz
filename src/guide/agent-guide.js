@@ -1,74 +1,90 @@
-// ---- How Agents Work: bundled explainer guide & setup summary ----------------
+// ---- How Black 4 Works: bundled system explainer guide & setup summary -------
 // Drawn only with the Buzz UI kit. Opens like Buzz's own Agents page: a hero
-// with the four-step flow across it, then tabs for the overview, the person's
-// own agents (real rows, never a sample), common questions and the technical
-// detail, kept folded away.
+// with the four-step system flow across it, then tabs for the overview
+// (Context, Goals, Jobs, Agents, Reports, Reviews), the person's own agents
+// (real rows, never a sample), common questions and the technical detail, kept
+// folded away.
 
 const AGENT_GUIDE_PAGE = "how-agents-work";
+const AGENT_GUIDE_TITLE = "How Black 4 Works";
 /** The page's dock glyph: a light bulb, so it isn't a second Black 4 mark beside Black 4 team. */
 const AGENT_GUIDE_GLYPH = "bulb";
 
-/** The guide's four steps: how a request becomes work, in plain words. */
+/** The guide's six building blocks: icon, name and one short sentence, each opening its screen. */
 const AGENT_GUIDE_STEPS = Object.freeze([
   {
-    glyph: "message",
-    eyebrow: "1 · You ask",
-    title: "@mention it, or let a job wake it",
-    body: "Each agent has an Audience setting for who's allowed to ask it.",
-    chips: ["Only me", "Staff", "One business", "Anyone in channel"],
+    screen: "context",
+    glyph: "edit",
+    title: "Context",
+    body: "Your company's notes, playbooks and uploaded files.",
   },
   {
+    screen: "goals",
+    glyph: "circleDot",
+    title: "Goals",
+    body: "The business targets your team is working toward.",
+  },
+  {
+    screen: "jobs",
     glyph: "clock",
-    eyebrow: "2 · It runs",
-    title: "On your computer, or 24/7",
-    body: "Local agents pause when Buzz closes or your computer sleeps. Cloud agents keep running.",
-    chips: ["Local", "Cloud · 24/7"],
+    title: "Jobs",
+    body: "Recurring or ongoing work your agents handle.",
   },
   {
-    glyph: "lock",
-    eyebrow: "3 · It acts as its owner",
-    title: "With its owner's access, never more",
-    body: "Not the access of whoever asked. A team agent set to one business sees only that business.",
-    chips: ["One business"],
+    screen: "agents",
+    glyph: "robot",
+    title: "Agents",
+    body: "Digital teammates you can ask in chat or run 24/7.",
   },
   {
+    screen: "reports",
+    glyph: "inbox",
+    title: "Reports",
+    body: "Finished updates to read, with nothing to approve.",
+  },
+  {
+    screen: "reviews",
     glyph: "circleCheck",
-    eyebrow: "4 · You decide",
-    title: "Changes wait in Reviews",
-    body: "Ads, emails, prices, storefront and CRM edits: a person approves before anything goes live.",
-    chips: ["Review required"],
+    title: "Reviews",
+    body: "Changes wait here for your OK, unless you let a job act on its own.",
   },
 ]);
 
 /** Each step's tint (Buzz's categorical pairs), in the order of the steps. */
-const AGENT_GUIDE_TONES = Object.freeze(["blue", "amber", "green", "purple"]);
-/** A chip's tint, where one carries meaning; the rest stay neutral. */
-const AGENT_GUIDE_CHIP_TONES = Object.freeze({ "Only me": "blue", Local: "blue", "Cloud · 24/7": "amber", "One business": "green", "Review required": "purple" });
+const AGENT_GUIDE_TONES = Object.freeze(["blue", "green", "amber", "purple", "blue", "green"]);
 
-/** The flow across the hero: the four steps, each an agent from Buzz's own
- * avatar packs (carried by the kit; nothing remote of our own), in the
+/** The flow across the hero: the four system stages, each an agent from Buzz's
+ * own avatar packs (carried by the kit; nothing remote of our own), in the
  * mock's cyan, yellow, teal and pink. */
+// Labels alternate above and below the line, so neighbours never meet in a narrow window.
 const AGENT_GUIDE_FLOW = Object.freeze([
-  { title: "You ask", detail: "from a channel or DM", pack: "fuzzies-3", name: "Asker", glyph: "user", tone: "blue" },
-  { title: "It runs", detail: "local or cloud · 24/7", pack: "buzzies-1", name: "Runner", glyph: "terminal", tone: "amber" },
-  { title: "It acts as its owner", detail: "your access, never more", pack: "fuzzies-7", name: "Owner's agent", glyph: "key", tone: "green", below: true },
-  { title: "You decide", detail: "before it goes live", pack: "fuzzies-6", name: "Decider", glyph: "check", tone: "purple" },
+  { title: "Context & Goals", detail: "notes and targets", pack: "fuzzies-3", name: "Context & Goals", glyph: "edit", tone: "blue" },
+  { title: "Jobs & Agents", detail: "scheduled or ongoing", pack: "buzzies-1", name: "Jobs & Agents", glyph: "clock", tone: "amber", below: true },
+  { title: "Reports", detail: "updates to read", pack: "fuzzies-7", name: "Reports", glyph: "inbox", tone: "green" },
+  { title: "Reviews", detail: "you say yes", pack: "fuzzies-6", name: "Reviews", glyph: "check", tone: "purple", below: true },
 ]);
 const AGENT_GUIDE_GATE = Object.freeze({ label: "Human" });
 
-/** The page's sections, one shown at a time. */
+/** The page's sections, one shown at a time. Technical details stays folded at the end of Common questions. */
 const AGENT_GUIDE_TABS = Object.freeze([
   { value: "overview", label: "Overview" },
   { value: "agents", label: "Your agents" },
   { value: "questions", label: "Common questions" },
-  { value: "details", label: "Technical details" },
 ]);
 
 /** Common questions, answered in a sentence or two. Fictional names only. */
 const AGENT_GUIDE_QUESTIONS = Object.freeze([
   {
     question: "Can an agent spend money or email a customer on its own?",
-    answer: "Not by default. It drafts the change and opens a Review, and nothing goes out until a person approves it. A job runs on its own only if someone sets it to Autonomous actions, and those runs still show in Reviews.",
+    answer: "Not by default. It drafts the change and opens a Review, and nothing goes out until a person approves it. A job runs on its own only if someone lets it act without asking, and those runs still show in Reviews.",
+  },
+  {
+    question: "What is the difference between Reports and Reviews?",
+    answer: "Reports are finished updates to read, search and mark Done — nothing changes when you open one. Reviews hold edits to live systems like Shopify, Google Ads or your CRM, waiting for your OK unless you let a job act on its own.",
+  },
+  {
+    question: "How do Context, Goals and Jobs fit together?",
+    answer: "Context holds the playbooks, notes and files your business works from. Goals name the outcomes you want to reach. Jobs are the recurring or ongoing work agents run using that Context to move those Goals forward.",
   },
   {
     question: "If Sam asks my agent something, whose access does it use?",
@@ -86,6 +102,7 @@ const AGENT_GUIDE_QUESTIONS = Object.freeze([
 
 /** The technical detail, kept out of the way until someone opens it. */
 const AGENT_GUIDE_DETAILS = Object.freeze([
+  "Context, Goals, Jobs, Reports and Reviews all sync with Platform Control through the Black 4 MCP, scoped strictly to the selected business.",
   "Every Black 4 request an agent makes is signed with its Buzz key and its owner's NIP-OA attestation. No passwords or API keys are handed to the model.",
   "Settings → Black 4 → Agent access links your Buzz identity to your Black 4 account so your agents can use Black 4. You can remove the link at any time.",
   "Platform Control decides which businesses, connections and skills an account can reach. Black 4 in Buzz never widens that.",
@@ -192,7 +209,7 @@ function agentSetupSummaryView(React, { summary, onOpenGuide }) {
           trailing: h(Badge, { tone: summary.identity.tone }, summary.identity.badge),
         })),
       onOpenGuide
-        ? h(Actions, null, h(Button, { size: "sm", variant: "subtle", onClick: onOpenGuide }, "How Agents Work"))
+        ? h(Actions, null, h(Button, { size: "sm", variant: "subtle", onClick: onOpenGuide }, AGENT_GUIDE_TITLE))
         : null));
 }
 
@@ -321,19 +338,23 @@ function guideAgentSource({ agents, relay, hosted, businesses } = {}) {
   };
 }
 
-/** The bundled "How Agents Work" page in Buzz, drawn solely with the Buzz UI
+/** The bundled "How Black 4 Works" page in Buzz, drawn solely with the Buzz UI
  * kit. `source`: a guideAgentSource; `openAgent(pubkey)`: Buzz's Agents page
- * on that agent (where its Audience is changed); `reviews.use()`: the number
- * of decisions waiting, for the header's Reviews. */
-function agentGuidePage(React, { openReviews, openSettings, openAgent, source, reviews } = {}) {
+ * on that agent (where its Audience is changed); `openScreen(screen)`: opens
+ * one of the six Black 4 screens when its card is clicked. */
+function agentGuidePage(React, { openReviews, openSettings, openAgent, openScreen, source, reviews } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Columns, InfoCard, ChipRow, Chip, Paragraph, Line, Caption, Disclosure, Accordion, Button, Actions, Tabs, Hero, FlowStrip,
-    RosterTable, AvatarCell, Avatar, StatusBadge, Skeleton, EmptyState, Note, Glyph, CountBadge, Strong, QuietLine, AVATARS } = ui;
+  const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Columns, InfoCard, Chip, Paragraph, Line, Caption, Disclosure, Accordion, Button, Tabs, Hero, FlowStrip,
+    RosterTable, AvatarCell, Avatar, StatusBadge, Skeleton, EmptyState, Note, Strong, QuietLine, AVATARS } = ui;
   const packUrl = (id) => AVATARS.find((avatar) => avatar.id === id)?.url;
   const flow = AGENT_GUIDE_FLOW.map((stage) => ({ ...stage, picture: packUrl(stage.pack) }));
-  const stepNumber = (eyebrow) => `0${eyebrow.split(" · ")[0]}`;
-  const stepHeading = (eyebrow) => eyebrow.split(" · ").slice(1).join(" · ");
+  const openFor = (screen) => {
+    if (typeof openScreen === "function") return () => openScreen(screen);
+    if (screen === "reviews" && typeof openReviews === "function") return openReviews;
+    if (screen === "agents" && typeof openAgent === "function") return () => openAgent();
+    return undefined;
+  };
 
   /** The person's agents, as the source reads them now, kept current. */
   const useAgents = () => {
@@ -385,40 +406,35 @@ function agentGuidePage(React, { openReviews, openSettings, openAgent, source, r
         error ? Note(`Black 4 hosted agents are not shown: ${error}`) : null));
   }
 
-  return function AgentGuidePage() {
+  return function AgentGuidePage({ openInPanel } = {}) {
     const [tab, setTab] = React.useState("overview");
-    const waiting = reviews?.use?.() ?? 0;
-    const headerActions = [
-      openReviews ? h(Button, { key: "reviews", size: "sm", variant: "outline", onClick: openReviews }, "Reviews", waiting > 0 ? h(CountBadge, { count: waiting, label: `${waiting} decisions waiting` }) : null) : null,
-      openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Settings") : null,
-    ].filter(Boolean);
     const section = tab === "agents" ? h(AgentsNow)
       : tab === "questions" ? h("section", { "aria-label": "Common questions" },
-        h(Stack, { gap: 2 },
+        h(Stack, { gap: 3 },
           h(SectionTitle, { title: "Common questions" }),
           h(Accordion, { label: "Common questions", open: [AGENT_GUIDE_QUESTIONS[0].question],
-            items: AGENT_GUIDE_QUESTIONS.map((item) => ({ id: item.question, title: item.question, content: Paragraph(item.answer) })) })))
-      : tab === "details" ? h("section", { "aria-label": "Technical details" },
-        h(Disclosure, { title: "Technical details", glyph: "settings", defaultOpen: true },
-          h(Stack, { gap: 2 }, ...AGENT_GUIDE_DETAILS.map((line, index) => h("div", { key: String(index) }, Paragraph(line))))))
+            items: AGENT_GUIDE_QUESTIONS.map((item) => ({ id: item.question, title: item.question, content: Paragraph(item.answer) })) }),
+          h(Disclosure, { title: "Technical details", glyph: "settings", defaultOpen: false },
+            h(Stack, { gap: 2 }, ...AGENT_GUIDE_DETAILS.map((line, index) => h("div", { key: String(index) }, Paragraph(line)))))))
       : h("section", { "aria-label": "How it works" },
-        h(Columns, { label: "How it works", min: "24rem" },
-          ...AGENT_GUIDE_STEPS.map((step, index) => h(InfoCard, { key: step.eyebrow, glyph: step.glyph, tone: AGENT_GUIDE_TONES[index], number: stepNumber(step.eyebrow), title: stepHeading(step.eyebrow), lead: step.title },
-            Line(step.body),
-            step.chips ? h(ChipRow, null, ...step.chips.map((chip) => h(Chip, { key: chip, label: chip, tone: AGENT_GUIDE_CHIP_TONES[chip] }))) : null))));
+        h(Columns, { label: "How it works", min: "18rem" },
+          ...AGENT_GUIDE_STEPS.map((step, index) => h(InfoCard, {
+            key: step.screen,
+            glyph: step.glyph,
+            tone: AGENT_GUIDE_TONES[index],
+            title: step.title,
+            onClick: openInPanel ? () => openInPanel(step.screen) : openFor(step.screen),
+          }, Line(step.body)))));
     return h(Page, {
-      label: "How Agents Work",
-      header: h(PanelHeader, { title: "How Agents Work", glyph: AGENT_GUIDE_GLYPH, actions: headerActions }),
+      label: AGENT_GUIDE_TITLE,
+      header: h(PanelHeader, { title: AGENT_GUIDE_TITLE, glyph: AGENT_GUIDE_GLYPH }),
     },
       h(PanelBody, null,
         h(Stack, { gap: "section" },
-          h(Hero, { label: "What agents do", title: "What your agents do, and what they can't",
-            lede: "Agents read your business, do the work and draft changes. Anything that touches a customer, money or a live system waits for a person to approve it." },
-            h(FlowStrip, { label: "How a request becomes work", stages: flow, gate: AGENT_GUIDE_GATE })),
+          h(Hero, { label: "How Black 4 works", title: "How Black 4 runs work for your business",
+            lede: "Context holds what you know, Goals set the target, and Jobs put agents to work. Read updates in Reports, and approve changes in Reviews unless you let a job act on its own." },
+            h(FlowStrip, { label: "How Black 4 connects your business", stages: flow, compact: !!openInPanel, gate: AGENT_GUIDE_GATE })),
           h(Tabs, { label: "Guide sections", value: tab, items: AGENT_GUIDE_TABS.map((item) => ({ ...item })), onChange: setTab }),
-          section,
-          (openReviews || openSettings) ? h(Actions, null,
-            openSettings ? h(Button, { key: "settings-cta", variant: "prominent", onClick: openSettings }, "Check your Black 4 settings", h(Glyph, { name: "arrowRight", size: 14 })) : null,
-            openReviews ? h(Button, { key: "reviews-cta", variant: "outline", onClick: openReviews }, "Go to Reviews") : null) : null)));
+          section)));
   };
 }

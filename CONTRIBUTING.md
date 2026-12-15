@@ -13,6 +13,7 @@ and the rebuilt plugin file.
 | --- | --- | --- | --- |
 | **Black 4** (`ai.black4`) | `plugins/black4/` | `src/`, `kit/`, `plugins/black4/plugin.js` | `npm run build` |
 | **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff/` | `src/staff/`, `src/fleet/`, and the Roadmap source | `npm run build` |
+| **Black 4 Plugin QA** (`ai.black4.plugin-qa`) | `plugins/plugin-qa/` | `src/plugin-qa/` | `npm run build` |
 | **Local AI Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions/` | `subscriptions/src/` | `npm run build --prefix subscriptions` |
 
 The provider-specific subscription folders are compatibility builds from those
@@ -36,15 +37,11 @@ npm run test:subscriptions     # subscription plugin unit tests
 
 ## Testing your change live in Buzz
 
-Unit tests do not exercise Buzz's real plugin host, sign-in, or CLI process
-lifecycle. Test your change in Buzz before opening a pull request:
-
-1. **Fastest local loop (folder install):**
-   - Open **Settings → Plugins → Manage plugins → Add → Browse** under *Add from folder*.
-   - Select your local `plugins/<name>` folder and click **Install plugin**. (Use **Browse**, not drag-and-drop — drag-and-drop copies the folder and cannot be reloaded.)
-   - After further edits and rebuilds, reload the plugin in place (or use Buzz's `plugin_reload` tool and confirm `active` with `plugin_status`).
-2. **Testing from your GitHub fork:**
-   - Push your branch to your fork and install from **Settings → Plugins → Install from GitHub** with `<your-user>/black4-buzz`, your branch name, and `plugins/<name>`.
+Keep local builds and tests in the checkout. For Core, put the reproduction
+steps in the PR. Test the merged change on **staging** using the pinned
+download in the run summary. Confirm the active revision and repeat the
+original action in Buzz before requesting production approval. For other
+plugins, include your live verification results with the PR.
 
 ## Security & design rules
 
@@ -68,6 +65,13 @@ desktop app. Follow these rules when changing them:
   the same PR.
 - **Never include customer names or private data.** This repository is public;
   use fictional businesses and people in tests and examples.
+- **Keep cloud and local agents behaving the same.** Headless cloud and machine
+  agents (`buzz-acp`) do not load desktop Buzz plugins and never receive
+  `ctx.agents.addInstructions(...)`. Never add shared Black 4 agent behaviors
+  (reporting rules, link-posting rules, or MCP workflows) only in a desktop
+  plugin; put them in Black 4 MCP (`black4-retail-edge`, ADR-023) and keep
+  `ctx.agents.addInstructions` limited to desktop-plugin-local tools or UI-only
+  affordances (enforced by `tests/agent-parity.test.mjs`).
 - **Keep PRs focused.** One clear change per PR with tests covering both the
   default (off) and enabled behavior.
 
@@ -79,12 +83,10 @@ desktop app. Follow these rules when changing them:
    [CODEOWNERS](.github/CODEOWNERS) on a GitHub account other than the author's.
    Staff-only changes can merge once required checks pass. Maintainers
    approve CI on first-time fork PRs.
-3. Once the change reaches `main` with green CI, promote the exact commit to
-   `staging` with **promote-stable** and test it in the Black 4 community.
-4. Promote that same commit to `stable` for customers. The
-   [managed release guide](docs/managed-plugin-releases.md) covers signing the
-   policies that carry each release to managed desktop installations.
-   Staff uses the same release workflow.
+3. On `main`, successful Linux and Windows checks automatically stage Core
+   changes. Share the staging link in the originating thread and verify it
+   in Buzz. Follow the [release steps](docs/managed-plugin-releases.md#release-a-plugin-change)
+   for production approval and promotion of the tested files.
 
 ## Credit agent contributions
 

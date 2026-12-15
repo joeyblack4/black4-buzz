@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { jobsFilterCounts, jobsFilterFrom, jobsNoteLine, jobsSanitizeLine, jobsScheduleWords, jobsWithoutIds } from "../plugins/black4/plugin.js";
 
-const { jobsScreens, workResultText } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("return { jobsScreens, workResultText };").join("\n"))();
+const { jobsScreens, workResultText, reviewsTabStore, reportsStore } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "reviews-tab-data", "reports-tab-data", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobsScreens, workResultText, reviewsTabStore, reportsStore };").join("\n"))();
 const job = (id, kind, extra = {}) => ({ id, name: `Job ${id}`, kind, status: "active", health: "on_time", goalPaths: [], skills: [], ...extra });
 const NOTE = "## Weekly sweep result\n\n**Done:** checked 214 pages and fixed 9 titles. Two pages still return 404 after the redirect rule `/breads/*` was removed.\n\n- run_id=8f2c19d0";
 
@@ -36,7 +36,7 @@ test("a note's line is plain words; `more` says when there is something left to 
 });
 
 // The Jobs screen over a store that already has its answers. `draw` renders it whole, keeping each component's state.
-function screen(jobs, { details = {}, reviews = [], compact = true, params = {}, businessId = `biz-${Math.random()}` } = {}) {
+function screen(jobs, { details = {}, reviews = [], compact = true, params = {}, businessId = `biz-${Math.random()}`, helpers = {} } = {}) {
   const slots = new Map();
   let slot = null, at = 0;
   const cell = (first) => { const mine = slot, i = at++; if (!mine.has(i)) mine.set(i, first()); return [mine, i]; };
@@ -50,7 +50,7 @@ function screen(jobs, { details = {}, reviews = [], compact = true, params = {},
   const work = { subscribe: none, goals: () => ({ data: { goals: [], unlinkedJobs: jobs } }), skills: () => ({ data: null }), agents: () => ({ data: null }),
     job: (_, id) => ({ data: details[id] ?? null }), loadGoals: done, loadSkills: done, loadJob: done, loadAgents: done };
   const opened = [];
-  const { JobsView } = jobsScreens(React, work, { reviewsStore: { subscribe: none, load: done, stateOf: () => ({ loaded: true, reviews }) }, openCoreReview: (url, id) => opened.push(id) });
+  const { JobsView } = jobsScreens(React, work, { reviewsStore: { subscribe: none, load: done, stateOf: () => ({ loaded: true, reviews }) }, openCoreReview: (url, id) => opened.push(id), ...helpers });
   const expand = (node, path) => {
     if (Array.isArray(node)) return node.map((kid, i) => expand(kid, `${path}/${kid?.props?.key ?? i}`));
     if (!node || typeof node !== "object") return node;
@@ -165,7 +165,47 @@ test("a job whose reviews are all decided still shows them, and leads to Reviews
   const sweep = job("a", "recurring");
   const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
     reviews: [{ id: "rv_3", title: "Old titles", pendingDecisions: 0, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" }] });
-  assert.match(words(view.draw()), /Reviews Decided 1 Old titles .*Open all Reviews/);
+  assert.match(words(view.draw()), /Reviews Open all Reviews Decided 1 Old titles /);
   press(view.draw(), "Old titles");
   assert.deepEqual(view.opened, ["rv_3"]);
+});
+
+test("a job left open shows new reviews and decisions without reopening it", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const settle = () => new Promise((done) => setImmediate(done));
+  const row = (id, title, pendingDecisions = 1) => ({ id, title, kind: "review", pendingDecisions, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" });
+  let rows = [row("rv_1", "Publish the menu")], down = false, decided;
+  const call = async (name, args) => {
+    assert.equal(name, "list_reviews");
+    if (down) throw new Error("offline");
+    return { reviews: args.kind === "report" ? [] : rows };
+  };
+  const view = screen([job("a", "recurring")], { params: { job: "a" }, details: { a: { job: job("a", "recurring"), links: [], threads: [], updates: [], runs: [] } },
+    helpers: { reviewsStore: reviewsTabStore(call), reportsStore: reportsStore(call), onReviewDecided: (fn) => { decided = fn; } } });
+  view.draw(); await settle();
+  assert.match(words(view.draw()), /Publish the menu/);
+
+  rows = [...rows, row("rv_2", "Send the newsletter")];
+  t.mock.timers.tick(20_000); await settle();
+  assert.match(words(view.draw()), /Send the newsletter/, "a new review arrives on its own");
+
+  down = true;
+  t.mock.timers.tick(20_000); await settle();
+  const offline = words(view.draw());
+  assert.match(offline, /Send the newsletter/, "a passing failure keeps what is shown");
+  assert.doesNotMatch(offline, /Couldn't refresh/, "and says nothing");
+
+  down = false;
+  rows = [row("rv_1", "Publish the menu", 0), rows[1]];
+  decided(); await settle();
+  assert.match(words(view.draw()), /To decide · 1.*Decided · 1/, "a decision shows at once");
+});
+
+test("a job's review names the system it changes, with Reviews' own mark beside it", () => {
+  const sweep = job("a", "recurring");
+  const one = (id, title) => ({ id, title, latestNote: "Two new keywords.", pendingDecisions: 1, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" });
+  const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
+    reviews: [one("rv_1", "Add two keywords"), one("rv_2", "Something else")],
+    helpers: { reviewMark: (review) => review.id === "rv_1" ? { tile: "LOGO", system: "Google Ads" } : { tile: "MARK", system: null } } });
+  assert.match(words(view.draw()), /Reviews .*LOGO Add two keywords .*Google Ads · Two new keywords\. MARK Something else [^·]*Two new keywords\./);
 });

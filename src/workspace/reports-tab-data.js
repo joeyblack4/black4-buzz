@@ -48,16 +48,20 @@ function reportsStore(call) {
     return entry;
   };
 
-  const load = async (businessId, { force = false, who = "me", job = null } = {}) => {
+  const load = async (businessId, { force = false, quiet = false, who = "me", job = null } = {}) => {
     if (!businessId) return null;
     const entry = ensure(businessId, who, job);
     const key = keyOf(businessId, who, job);
     if (entry.loaded && !force) return entry;
     if (inflight.has(key)) return inflight.get(key);
     const since = revision;
-    entry.loading = true;
-    entry.error = null;
-    emit();
+    // `quiet`: a refresh nobody asked for. What is on screen stays, and a passing failure says nothing.
+    const silent = quiet && entry.loaded;
+    if (!silent) {
+      entry.loading = true;
+      entry.error = null;
+      emit();
+    }
     const task = (async () => {
       try {
         const res = panelUnwrap(await call("list_reviews", { businessId, kind: "report", limit: entry.job ? 10 : 50, ...(entry.job ? { job: entry.job } : {}), ...(entry.who === "me" ? { to: "me" } : {}) }));
@@ -71,10 +75,11 @@ function reportsStore(call) {
           && (!entry.job || reportsJobOf(r)?.jobId === entry.job)).map((row) => apply(businessId, row, since));
         entry.truncated = Boolean(res?.truncated);
         entry.loaded = true;
+        entry.error = null;
         entry.version = (entry.version ?? 0) + 1;
         return entry;
       } catch (err) {
-        entry.error = String(err?.message ?? err ?? "Could not load reports.");
+        if (!silent) entry.error = String(err?.message ?? err ?? "Could not load reports.");
         throw err;
       } finally {
         entry.loading = false;

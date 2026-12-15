@@ -649,6 +649,13 @@ function reviewScreens(React, store, bridge) {
   // ---- the queue -----------------------------------------------------------------
   /** Every row's leading tile, one size and shape: the system's logo, else a mark for the kind of work. */
   const rowTile = ({ destination, glyph }) => destinationTile(destination, 32) ?? h(GlyphTile, { glyph });
+  /** A review on another list (a job's): the tile it has in the queue and the system it changes. Its own
+   * `targets` say so when the server sends them; else its waiting item does. Null: nothing names one. */
+  const rowMark = (review) => {
+    const waiting = reviewListed(store.queue).find((entry) => entry.assetId === review?.id);
+    const row = reviewRow(review?.targets?.length ? { ...waiting, targets: review.targets } : waiting ?? {});
+    return { tile: rowTile(row), system: row.destination?.shortLabel ?? null };
+  };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
   /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
@@ -782,5 +789,5 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords, rowMark };
 }

@@ -5017,6 +5017,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("h3", { id, className: "buzz-content-header-title" }, title),
         subtitle ? h("p", { className: "buzz-content-header-subtitle" }, subtitle) : null));
 
+  /** A part of a page you can find at a glance: a rule above it, then its icon and name, an
+   * optional `count`, and an `action` at the end of the line. `glyph` is the one its place in
+   * the sidebar has, so Reviews looks like Reviews wherever it shows. */
+  const Section = ({ title, glyph, count, action, children }) => {
+    const id = React.useId();
+    return h("section", { "data-buzz-ui": "", "aria-labelledby": id, style: { display: "grid", gap: "var(--space-3)", minWidth: 0,
+        borderTop: "1px solid var(--border-standard)", paddingTop: "var(--space-4)" } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, minHeight: "var(--space-8)" } },
+        glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", flex: "none", color: "var(--text-standard)" } }, icon(ICON[glyph], 20)) : null,
+        h("h3", { id, className: "m-0 text-body text-standard", style: { fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" } }, title),
+        count ? h(Badge, { tone: "neutral" }, String(count)) : null,
+        action ? h("span", { style: { marginInlineStart: "auto", flex: "none" } }, action) : null),
+      ...each(children));
+  };
+
   /** SettingsGroup.tsx: the rounded card. Every direct child is a row. */
   const Group = ({ layout, children }) =>
     h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": one(VARIANTS.Group.layout, layout) }, children);
@@ -7266,7 +7281,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
   };
 
-  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -9417,6 +9432,13 @@ function reviewScreens(React, store, bridge) {
   // ---- the queue -----------------------------------------------------------------
   /** Every row's leading tile, one size and shape: the system's logo, else a mark for the kind of work. */
   const rowTile = ({ destination, glyph }) => destinationTile(destination, 32) ?? h(GlyphTile, { glyph });
+  /** A review on another list (a job's): the tile it has in the queue and the system it changes. Its own
+   * `targets` say so when the server sends them; else its waiting item does. Null: nothing names one. */
+  const rowMark = (review) => {
+    const waiting = reviewListed(store.queue).find((entry) => entry.assetId === review?.id);
+    const row = reviewRow(review?.targets?.length ? { ...waiting, targets: review.targets } : waiting ?? {});
+    return { tile: rowTile(row), system: row.destination?.shortLabel ?? null };
+  };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
   /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
@@ -9550,7 +9572,7 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords, rowMark };
 }
 
 // ---- Reviews: a decision wakes the agent that asked for it ---------------------------
@@ -11038,6 +11060,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     ReviewPanel,
     waker,
     noteJob: jobs.note,
+    onDecided: store.onDecided,
+    rowMark: screens.rowMark,
     dispose() {
       for (const dispose of disposers.splice(0)) { try { dispose(); } catch {} }
       offDecided();
@@ -21231,15 +21255,15 @@ function jobsScreens(React, store, helpers = {}) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const off = agents.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
   }
+  // New reviews show while the screen is open, and a decision made beside it shows at once.
+  function useLiveReviews(refresh, deps) {
+    useWorkRefresh(React, refresh, deps);
+    React.useEffect(() => helpers.onReviewDecided?.(() => { void Promise.resolve(refresh()).catch(() => {}); }), deps);
+  }
   function useReviews(businessId) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const off = reviewsStore?.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
-    React.useEffect(() => {
-      if (!businessId || !reviewsStore) return;
-      const refresh = () => { void reviewsStore.load(businessId, { force: true }).catch(() => {}); };
-      refresh();
-      return helpers.onReviewReturn?.(refresh);
-    }, [businessId]);
+    useLiveReviews(() => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
     return businessId && reviewsStore ? (reviewsStore.stateOf(businessId)?.reviews ?? []) : [];
   }
 
@@ -21251,15 +21275,13 @@ function jobsScreens(React, store, helpers = {}) {
       const offs = [reviewsStore?.subscribe?.(() => setTick((n) => n + 1)), reportsStore?.subscribe?.(() => setTick((n) => n + 1))];
       return () => { for (const off of offs) { try { if (typeof off === "function") off(); } catch {} } };
     }, []);
-    const refresh = () => {
+    const read = (quiet) => {
       if (!businessId || !jobId) return;
-      if (reviewsStore) void reviewsStore.load(businessId, { force: true, kind: "review", filters: { job: jobId } }).catch(() => {});
-      if (reportsStore) void reportsStore.load(businessId, { force: true, who: "all", job: jobId }).catch(() => {});
+      if (reviewsStore) void reviewsStore.load(businessId, { force: true, quiet, kind: "review", filters: { job: jobId } }).catch(() => {});
+      if (reportsStore) void reportsStore.load(businessId, { force: true, quiet, who: "all", job: jobId }).catch(() => {});
     };
-    React.useEffect(() => {
-      refresh();
-      return helpers.onReviewReturn?.(refresh);
-    }, [businessId, jobId]);
+    const refresh = () => read(false);
+    useLiveReviews(() => read(true), [businessId, jobId]);
     const reviews = businessId && jobId ? reviewsStore?.stateOf?.(businessId, { kind: "review", filters: { job: jobId } }) ?? null : null;
     const reports = businessId && jobId ? reportsStore?.stateOf?.(businessId, "all", jobId) ?? null : null;
     return {
@@ -21901,14 +21923,19 @@ function jobsScreens(React, store, helpers = {}) {
     const reviewGroup = (label, reviews, { count = reviews.length, tone, chips } = {}) => {
       const shown = allReviews ? reviews : reviews.slice(0, compact ? 5 : 10);
       return h(ui.Stack, { gap: 2 },
-        h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => h(ui.SelectRow, {
-          key: rev.id,
-          title: rev.title || "Untitled review",
-          subtitle: jobsSanitizeLine(rev.latestNote, 90) || reviewsTabProducerLine(rev.producer) || undefined,
-          meta: reviewsTabFormatAge(rev.updatedAt),
-          chips: chips?.(rev),
-          onOpen: () => openReview(rev),
-        }))),
+        h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => {
+          // The system it changes, by logo and by name, as the Reviews page shows it.
+          const mark = helpers.reviewMark?.(rev);
+          return h(ui.SelectRow, {
+            key: rev.id,
+            avatar: mark?.tile ?? h(ui.GlyphTile, { glyph: "decisions" }),
+            title: rev.title || "Untitled review",
+            subtitle: [mark?.system, jobsSanitizeLine(rev.latestNote, 90) || reviewsTabProducerLine(rev.producer)].filter(Boolean).join(" · ") || undefined,
+            meta: reviewsTabFormatAge(rev.updatedAt),
+            chips: chips?.(rev),
+            onOpen: () => openReview(rev),
+          });
+        })),
         shown.length < reviews.length
           ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllReviews(true) }, `Show all ${reviews.length}`)) : null);
     };
@@ -21921,13 +21948,12 @@ function jobsScreens(React, store, helpers = {}) {
       { value: "decided", label: "Decided", reviews: decidedReviews, count: decidedReviews.length },
     ].filter((entry) => entry.reviews.length);
     const shownLane = reviewLanes.find((entry) => entry.value === reviewLane) ?? reviewLanes[0];
-    const reviewsSection = shownLane ? h(ui.Stack, { gap: 2 },
-      h(ui.SectionTitle, { title: "Reviews" }),
+    const reviewsSection = shownLane ? h(ui.Section, { title: "Reviews", glyph: "decisions",
+      action: openTab ? h(ui.Button, { size: "sm", variant: "ghost",
+        onClick: () => openTab("reviews", { businessId, params: shownLane.value === "follow" ? { lane: "follow" } : {} }) }, "Open all Reviews") : null },
       reviewLanes.length > 1 ? h(ui.Tabs, { variant: "segmented", label: "Show reviews", value: shownLane.value, onChange: (value) => { setReviewLane(value); setAllReviews(false); },
         items: reviewLanes.map((entry) => ({ value: entry.value, label: `${entry.label} · ${entry.count}` })) }) : null,
-      reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane),
-      openTab ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost",
-        onClick: () => openTab("reviews", { businessId, params: shownLane.value === "follow" ? { lane: "follow" } : {} }) }, "Open all Reviews")) : null) : null;
+      reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane)) : null;
     const reviewsNeedYou = waiting.length > 0 || inMotionReviews.length > 0;
     const openReportItem = (rep) => {
       if (!rep?.id) return;
@@ -22091,7 +22117,7 @@ function jobsScreens(React, store, helpers = {}) {
                     h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(null); setResolveNote(""); } }, "Cancel")))
               : null,
             openQuestions.length > 0
-              ? h(ui.ListGroup, { label: "Needs an answer", count: openQuestions.length, tone: "attention", spaced: true },
+              ? h(ui.Section, { title: "Needs an answer", glyph: "alert", count: openQuestions.length }, h(ui.ListGroup, { spaced: true },
                   ...openQuestions.map((u) => {
                     const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
                     const note = jobsNoteLine(u.body, 220);
@@ -22111,7 +22137,7 @@ function jobsScreens(React, store, helpers = {}) {
                         h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, u.kind === "blocker" ? "Sorted" : "Answer"),
                       ],
                     });
-                  }))
+                  })))
               : null)
         : null,
       quickLink && quickLink === pendingThread
@@ -22121,14 +22147,14 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmThread }, "Add it"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setPendingThread(null) }, "Cancel")))
         : null,
-      said || recent.length ? h(ui.ListGroup, { label: "Latest" },
+      said || recent.length ? h(ui.Section, { title: "Latest update", glyph: "circleDot" }, h(ui.ListGroup, null,
         said ? h(ui.SelectRow, {
           key: "said",
           title: jobsSanitizeLine(said.live.text, 90) || "New message",
           subtitle: [said.live.name, said.title, workAgo(said.live.at, now())].filter(Boolean).join(" · "),
           onOpen: () => openThreadOrEmbed(said),
         }) : null,
-        ...recent.map(activityRow)) : null,
+        ...recent.map(activityRow))) : null,
       nothingYet
         ? h(ui.Stack, { gap: 4 },
             full.instructions && jobsNoteLine(full.instructions, 4000).line !== brief
@@ -22146,8 +22172,10 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       // What the job last told people: its newest report, read in Reports.
       latest
-        ? h(ui.Stack, { gap: 2 },
-            h(ui.ListGroup, { label: "Latest report", tone: reports.unread > 0 ? "attention" : undefined },
+        ? h(ui.Section, { title: "Latest report", glyph: "inbox",
+            action: reports.count > 1 && openTab
+              ? h(ui.Button, { size: "sm", variant: "ghost", onClick: () => openTab("reports", { businessId, params: { job: job.id } }) }, "All its reports") : null },
+            h(ui.ListGroup, null,
               h(ui.SelectRow, {
                 key: latest.id,
                 avatar: h(ui.GlyphTile, { glyph: "inbox", tone: "blue" }),
@@ -22156,19 +22184,15 @@ function jobsScreens(React, store, helpers = {}) {
                 meta: reviewsTabFormatAge(latest.updatedAt),
                 chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
                 onOpen: () => openReportItem(latest),
-              })),
-            reports.count > 1 && openTab
-              ? h(ui.Actions, null,
-                  h(ui.Button, { size: "sm", variant: "ghost", onClick: () => openTab("reports", { businessId, params: { job: job.id } }) }, "All its reports"))
-              : null)
+              })))
         : null,
       // A run that published the report above would only say it again.
-      shownRun ? h(ui.ListGroup, { label: "Latest result" }, runRow(shownRun))
+      shownRun ? h(ui.Section, { title: "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
       reviewsNeedYou ? null : reviewsSection,
       // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
       resolvedThreads.length > 0
-        ? h(ui.Stack, { gap: 2 },
+        ? h(ui.Section, { title: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel", glyph: "message" },
             navFailure
               ? h(ui.Notice, {
                   title: navFailure.reason === "malformed_thread"
@@ -22188,9 +22212,7 @@ function jobsScreens(React, store, helpers = {}) {
                         : null,
                       h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
               : null,
-            h(ui.ListGroup, {
-              label: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel",
-            },
+            h(ui.ListGroup, null,
               ...(canEmbedThread && embeddable.length > 0
                 ? shownThreads.map((item) => {
                     const isActive = Boolean(activeThread && activeThread.key === item.key);
@@ -22241,13 +22263,12 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       linkButton,
       goalLabels.length > 0 && openTab
-        ? h(ui.ListGroup, { label: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps" },
-            ...goalLabels.map((goal) => h(ui.SelectRow, {
+        ? h(ui.Section, { title: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps", glyph: "radar" },
+            h(ui.ListGroup, null, ...goalLabels.map((goal) => h(ui.SelectRow, {
               key: goal.id || goal.path,
-              avatar: h(ui.GlyphTile, { glyph: "radar", tone: "green" }),
               title: goal.title,
               onOpen: () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }),
-            })))
+            }))))
         : null,
       // Everything older in one place, closed until someone wants it.
       historyCount
@@ -25496,7 +25517,7 @@ function reviewsTabStore(call) {
     return entry;
   };
 
-  const load = async (businessId, { force = false, kind = "review", filters = null } = {}) => {
+  const load = async (businessId, { force = false, quiet = false, kind = "review", filters = null } = {}) => {
     if (!businessId) return null;
     const normalized = kind || "review";
     const normFilters = filters;
@@ -25505,9 +25526,13 @@ function reviewsTabStore(call) {
     if (entry.loaded && !force) return entry;
     const key = `list:${businessId}:${normalized}:${filterKey}`;
     if (inflight.has(key)) return inflight.get(key);
-    entry.loading = true;
-    entry.error = null;
-    emit();
+    // `quiet`: a refresh nobody asked for. What is on screen stays, and a passing failure says nothing.
+    const silent = quiet && entry.loaded;
+    if (!silent) {
+      entry.loading = true;
+      entry.error = null;
+      emit();
+    }
     const job = (async () => {
       try {
         const args = { businessId, kind: normalized, limit: 50, ...(filterKey ? { job: filterKey } : {}) };
@@ -25525,7 +25550,7 @@ function reviewsTabStore(call) {
         entry.error = null;
         return entry;
       } catch (err) {
-        entry.error = String(err?.message ?? err ?? "Could not load reviews.");
+        if (!silent) entry.error = String(err?.message ?? err ?? "Could not load reviews.");
         throw err;
       } finally {
         entry.loading = false;
@@ -25841,16 +25866,20 @@ function reportsStore(call) {
     return entry;
   };
 
-  const load = async (businessId, { force = false, who = "me", job = null } = {}) => {
+  const load = async (businessId, { force = false, quiet = false, who = "me", job = null } = {}) => {
     if (!businessId) return null;
     const entry = ensure(businessId, who, job);
     const key = keyOf(businessId, who, job);
     if (entry.loaded && !force) return entry;
     if (inflight.has(key)) return inflight.get(key);
     const since = revision;
-    entry.loading = true;
-    entry.error = null;
-    emit();
+    // `quiet`: a refresh nobody asked for. What is on screen stays, and a passing failure says nothing.
+    const silent = quiet && entry.loaded;
+    if (!silent) {
+      entry.loading = true;
+      entry.error = null;
+      emit();
+    }
     const task = (async () => {
       try {
         const res = panelUnwrap(await call("list_reviews", { businessId, kind: "report", limit: entry.job ? 10 : 50, ...(entry.job ? { job: entry.job } : {}), ...(entry.who === "me" ? { to: "me" } : {}) }));
@@ -25864,10 +25893,11 @@ function reportsStore(call) {
           && (!entry.job || reportsJobOf(r)?.jobId === entry.job)).map((row) => apply(businessId, row, since));
         entry.truncated = Boolean(res?.truncated);
         entry.loaded = true;
+        entry.error = null;
         entry.version = (entry.version ?? 0) + 1;
         return entry;
       } catch (err) {
-        entry.error = String(err?.message ?? err ?? "Could not load reports.");
+        if (!silent) entry.error = String(err?.message ?? err ?? "Could not load reports.");
         throw err;
       } finally {
         entry.loading = false;
@@ -27634,7 +27664,7 @@ export function installWorkspace(ctx, options) {
         if (job) options.getReviews?.()?.noteJob?.(businessId, asset || locator?.assetId, job);
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
-      const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
+      const helpers = { workStore: work, agents, openCoreReview, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,

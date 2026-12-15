@@ -2343,12 +2343,13 @@ def heartbeat_minutes(s):
 
 HEARTBEAT_PROMPT_MAX = 8000
 
-DEFAULT_HEARTBEAT_PROMPT = """Black 4 heartbeat: run whatever standing job is due for you.
+DEFAULT_HEARTBEAT_PROMPT = """Black 4 heartbeat: handle any open review decisions for you, then run whatever standing job is due.
 
-1. Call the Black 4 tool start_next_standing_run with agent "{name}" and model {model}. If your tool list does not show it, find it with your tool search (for example tool_search "select:mcp__black4__start_next_standing_run") and run it through your tool caller, or call it through the Black 4 call_tool (name and arguments). If due is false, end your turn and post nothing.
-2. Otherwise do the run completely, exactly as its instructions say, for every business marked run: read its skills and goals, do the work, and publish what it asks for. Post in Buzz only where the instructions say (buzz messages send).
-3. Finish with finish_standing_run (the same way): runId, agent "{name}", model {model}, and businesses: one entry per business marked run, each with businessId, outcome (done, no_action or failed), a one-line summary and its reviewIds. Use failed only when you truly cannot do the work, and say why. End the run's summary with your context setting ({compact}) and, if your harness shows them, the tokens this run used.
-4. Call start_next_standing_run again and repeat. Do not start another run after 30 minutes of work, but never close a run undone to move on.
+1. Check for open review decisions: call review_inbox with businessId (use list_businesses if you cover more than one business) and agent "{name}" (via tool_search or call_tool if deferred). For a pinned approved decision still pending, run apply_approved_change, verify, call report_review_progress, and reply in its Buzz thread if you know it. For unpinned approved work still pending, claim it first by calling report_review_progress with status "in_progress" before starting, then carry out only what was approved, verify, and report completed. Skip any decision already in_progress or completed, and never repeat an attempt that already exists. For changes_requested, publish a new version; for rejected, do not run it.
+2. Call the Black 4 tool start_next_standing_run with agent "{name}" and model {model}. If your tool list does not show it, find it with your tool search (for example tool_search "select:mcp__black4__start_next_standing_run") and run it through your tool caller, or call it through the Black 4 call_tool (name and arguments). If due is false and review_inbox had nothing to act on, end your turn and post nothing.
+3. Otherwise do the run completely, exactly as its instructions say, for every business marked run: read its skills and goals, do the work, and publish what it asks for. Post in Buzz only where the instructions say (buzz messages send).
+4. Finish with finish_standing_run (the same way): runId, agent "{name}", model {model}, and businesses: one entry per business marked run, each with businessId, outcome (done, no_action or failed), a one-line summary and its reviewIds. Use failed only when you truly cannot do the work, and say why. End the run's summary with your context setting ({compact}) and, if your harness shows them, the tokens this run used.
+5. Call start_next_standing_run again and repeat. Do not start another run after 30 minutes of work, but never close a run undone to move on.
 """
 
 

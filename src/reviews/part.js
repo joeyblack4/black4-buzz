@@ -77,7 +77,14 @@ function reviewsPart(ctx, bridge, services = {}) {
   const store = reviewData(bridge.call, bridge.timing ?? {});
   // A decision saved here wakes the agent that posted the review (its own thread).
   const service = (name) => () => { try { return ctx[name]; } catch { return undefined; } };
-  const waker = reviewWaker({ agents: services.agents ?? service("agents"), relay: services.relay ?? service("relay"), report: bridge.reportWake, ...(bridge.wakeTiming ?? {}) });
+  const waker = reviewWaker({
+    agents: services.agents ?? service("agents"),
+    relay: services.relay ?? service("relay"),
+    hosted: services.hosted ?? bridge.hosted,
+    storage: bridge.storage,
+    report: bridge.reportWake,
+    ...(bridge.wakeTiming ?? {}),
+  });
   const offDecided = store.onDecided((saved) => waker.decided(saved));
   // A decision made on another device reaches this copy through the server's feed, read on the badge's poll.
   const feed = reviewDecisionFeed({ call: (name, args) => bridge.call(name, args), waker, storage: bridge.storage });

@@ -5,14 +5,14 @@ on:
       channel:
         description: Desktop policy channel
         type: choice
-        options: [staging, stable]
+        options: [staging, production]
         default: staging
         required: true
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (inputs.channel == 'staging' || inputs.channel == 'production')
     environment: ${{ inputs.channel == 'staging' && 'managed-staging' || 'managed-production' }}
     strategy:
       fail-fast: false

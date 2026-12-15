@@ -37,15 +37,11 @@ npm run test:subscriptions     # subscription plugin unit tests
 
 ## Testing your change live in Buzz
 
-Unit tests do not exercise Buzz's real plugin host, sign-in, or CLI process
-lifecycle. Test your change in Buzz before opening a pull request:
-
-1. **Fastest local loop (folder install):**
-   - Open **Settings → Plugins → Manage plugins → Add → Browse** under *Add from folder*.
-   - Select your local `plugins/<name>` folder and click **Install plugin**. (Use **Browse**, not drag-and-drop — drag-and-drop copies the folder and cannot be reloaded.)
-   - After further edits and rebuilds, reload the plugin in place (or use Buzz's `plugin_reload` tool and confirm `active` with `plugin_status`).
-2. **Testing from your GitHub fork:**
-   - Push your branch to your fork and install from **Settings → Plugins → Install from GitHub** with `<your-user>/black4-buzz`, your branch name, and `plugins/<name>`.
+Keep local builds and tests in the checkout. For Core, put the reproduction
+steps in the PR. Test the merged change on **staging** using the pinned
+download in the run summary. Confirm the active revision and repeat the
+original action in Buzz before requesting production approval. For other
+plugins, include your live verification results with the PR.
 
 ## Security & design rules
 
@@ -87,9 +83,7 @@ desktop app. Follow these rules when changing them:
    [CODEOWNERS](.github/CODEOWNERS) on a GitHub account other than the author's.
    Staff-only changes can merge once required checks pass. Maintainers
    approve CI on first-time fork PRs.
-3. Once the change reaches `main` with green CI, promote the exact commit to
-   `staging` with **promote-stable** and test it in the Black 4 community.
-4. Promote that same commit to `stable` for customers. The
-   [managed release guide](docs/managed-plugin-releases.md) covers signing the
-   policies that carry each release to managed desktop installations.
-   Staff uses the same release workflow.
+3. On `main`, successful Linux and Windows checks automatically stage Core
+   changes. Share the staging link in the originating thread and verify it
+   in Buzz. Follow the [release steps](docs/managed-plugin-releases.md#release-a-plugin-change)
+   for production approval and promotion of the tested files.

@@ -21,4 +21,5 @@
 
 - [ ] `npm run check` passed
 - [ ] `npm run test:subscriptions` passed
-- [ ] Tested live in Buzz (describe what you verified):
+- [ ] Core staging check after merge (describe the action and expected result, then record the active digest and result)
+- [ ] Other affected plugins tested live in Buzz (describe what you verified)

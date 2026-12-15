@@ -55,6 +55,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     bulb: ["M3 12h1m8 -9v1m8 8h1m-15.4 -6.4l.7 .7m12.1 -.7l-.7 .7", "M9 16a5 5 0 1 1 6 0a3.5 3.5 0 0 0 -1 3a2 2 0 0 1 -4 0a3.5 3.5 0 0 0 -1 -3", "M9.7 17l4.6 0"],
     // external-link, pin, server, radar (Command Center), terminal, copy
     external: ["M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6", "M11 13l9 -9", "M15 4h5v5"],
+    expand: ["M16 4l4 0l0 4", "M14 10l6 -6", "M8 20l-4 0l0 -4", "M4 20l6 -6"],
     pin: ["M15 4.5l-4 4l-4 1.5l-1.5 1.5l7 7l1.5 -1.5l1.5 -4l4 -4", "M9 15l-4.5 4.5", "M14.5 4l5.5 5.5"],
     server: ["M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M3 12m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v2a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z", "M7 8l0 .01", "M7 16l0 .01"],
     radar: ["M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9", "M16 9a5 5 0 1 0 -7 7", "M20.486 9a9 9 0 1 0 -11.482 11.495"],
@@ -66,6 +67,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     copy: ["M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"] };
   const h = React.createElement;
   const Fragment = React.Fragment;
+  // Every screen's kit shares one frame per React, so a screen's bar can find its panel's.
+  const frames = (buzzUi.frames ??= new WeakMap());
+  if (!frames.has(React)) frames.set(React, React.createContext?.(null) ?? null);
+  const FRAME = frames.get(React);
   /** The variants each part takes, all ones Buzz styles (kit/uses.json
    * lists the same; the canary checks them). Anything else draws the first. */
   const VARIANTS = {
@@ -162,7 +167,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * the pill. Arrow keys move, Enter picks, Escape and a click outside close.
    * Options: { id, label, detail?, unavailable? } (unavailable: shown, not
    * pickable, unless it is the current one). */
-  const Popup = ({ label, value, options, onChange, disabled, shape = "capsule", title, placeholder = "Choose", describedBy }) => {
+  const Popup = ({ navigationIcon, label, value, options, onChange, disabled, shape = "capsule", title, placeholder = "Choose", describedBy }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(false);
     const trigger = React.useRef(null);
@@ -173,6 +178,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       const at = trigger.current;
       if (!list || !at || typeof document === "undefined") return undefined;
       if (!open) { try { list.hidePopover?.(); } catch {} return undefined; }
+      // A selected sidebar card changes its descendants' text to white.
+      // A top-layer popover still inherits that ink, unlike a portalled menu.
+      if (navigationIcon) list.style.setProperty("--text-standard", getComputedStyle(document.documentElement).getPropertyValue("--text-standard"));
       const gap = 4;
       list.setAttribute("data-starting-style", "");
       Object.assign(list.style, { position: "fixed", margin: "0", inset: "auto", top: "0px", left: "0px" });
@@ -215,14 +223,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       trigger.current?.focus?.();
       if (option.id !== value) onChange(option.id);
     };
-    return h("div", { "data-buzz-ui": "", className: "buzz-select text-body", "data-variant": "compact", "data-appearance": "outlined" },
+    const control = { ref: trigger, disabled, title, role: "combobox", "aria-haspopup": "listbox",
+      "aria-expanded": open, "aria-controls": `${id}-list`, "aria-label": label,
+      "aria-describedby": describedBy, "data-popup-open": open ? "" : undefined,
+      onClick: () => setOpen(value => !value),
+      onKeyDown: event => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); }
+      } };
+    return h(navigationIcon ? Fragment : "div", navigationIcon ? null :
+      { "data-buzz-ui": "", className: "buzz-select text-body", "data-variant": "compact", "data-appearance": "outlined" },
       h("span", { id: `${id}-label`, className: "sr-only" }, label),
-      h(Button, { ref: trigger, variant: "outline", size: "sm", shape, disabled, title,
-          role: "combobox", "aria-haspopup": "listbox", "aria-expanded": open, "aria-controls": `${id}-list`, "aria-label": label,
-          "aria-describedby": describedBy, "data-popup-open": open ? "" : undefined,
-          onClick: () => setOpen((value) => !value),
-          onKeyDown: (event) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); } } },
-        shown(current, placeholder), chevron()),
+      navigationIcon
+        ? h(NavItem, { ...control, icon: navigationIcon, label: current?.label ?? placeholder, trailing: chevron() })
+        : h(Button, { ...control, variant: "outline", size: "sm", shape }, shown(current, placeholder), chevron()),
       h("div", { ref: popup, id: `${id}-list`, role: "listbox", popover: "manual", "aria-labelledby": `${id}-label`,
           "data-buzz-ui": "", className: "buzz-select-popup text-body", "data-variant": "compact",
           onKeyDown: (event) => {
@@ -346,19 +359,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * IconButton) first, the title (or custom `lead`), optional `meta` pill,
    * then `actions`. `glyph`: a dock page's own title, drawn as Buzz's pages
    * draw theirs (PanelHeaderLabel: inset, with its icon). `transparent` sits
-   * cleanly over a Page's aurora wash. */
-  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false }) =>
-    h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
+   * cleanly over a Page's aurora wash. `hideTrailing`: a form leaves out the
+   * frame's full-page button, which would drop what was typed. */
+  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
+    const frame = FRAME && React.useContext ? React.useContext(FRAME) : null;
+    React.useLayoutEffect?.(() => frame?.claim(), [frame?.claim]);
+    const trailing = hideTrailing ? null : frame?.trailing ?? null;
+    return h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
         style: transparent ? { background: "transparent", borderBottom: "none" } : undefined },
       navigation ?? null,
       h("div", { className: "panel-header-title", style: lead || meta ? { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } : undefined },
-        ...(lead != null ? each(lead) : [glyph
+        ...(lead != null ? each(lead) : title == null ? [] : [glyph
           ? h("div", { className: "panel-header-label" },
               ICON[glyph] ? h("span", { className: "panel-header-label-icon", "aria-hidden": true }, icon(ICON[glyph], 16)) : null,
               h("h2", null, title))
           : h("h2", { className: "text-label text-primary" }, title)]),
         meta ?? null),
-      actions ? h("div", { className: "panel-header-actions" }, ...each(actions)) : null);
+      actions || trailing ? h("div", { className: "panel-header-actions" }, ...each(actions ?? null), trailing) : null);
+  };
+  /** One bar per panel: `header` is the panel's own bar until a screen inside draws a PanelHeader, which
+   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing. */
+  const PanelFrame = ({ header, trailing, children }) => {
+    const [claims, setClaims] = React.useState(0);
+    const claim = React.useCallback(() => { setClaims((n) => n + 1); return () => setClaims((n) => n - 1); }, []);
+    const value = React.useMemo(() => ({ claim, trailing }), [claim, trailing]);
+    return h(Subview, { header: claims ? null : header },
+      FRAME ? h(FRAME.Provider, { value }, ...each(children)) : children);
+  };
+  /** Back, saying where it goes ("All jobs"): a PanelHeader's `navigation`. */
+  const BackButton = ({ label, onClick, ...props }) =>
+    h(Button, { size: "sm", variant: "ghost", onClick, ...props }, icon(ICON.back, 16), label);
 
   /** A dock page's surface (Panel.tsx, laid out as Shared notes' page):
    * `header` (a PanelHeader) above a scrolling body. `fill`: the body has no
@@ -504,11 +534,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           description ? h("p", { className: "buzz-empty-state-description" }, description) : null),
         action ? h("div", { className: "buzz-empty-state-action" }, action) : null));
 
+  // Host sidebar rows and kit rows reserve the same space for a 16px glyph.
+  const navigationSlot = leading => h("span", { style: { display: "inline-flex", flex: "0 0 1.25rem", justifyContent: "center", alignItems: "center" } }, leading);
+
   /** NavigationItem.tsx (variant row): a list row that opens something.
    * `multiline` lets the label wrap. */
-  const NavItem = ({ label, trailing, selected = false, multiline = false, onClick, ...props }) =>
+  const NavItem = ({ label, icon: leading, trailing, selected = false, multiline = false, onClick, ...props }) =>
     h("button", { type: "button", ...props, "data-buzz-ui": "", className: "navigation-item", "data-variant": "row",
         "data-selected": selected ? "" : undefined, "aria-current": selected ? "page" : undefined, "data-multiline": multiline ? "" : undefined, onClick },
+      leading ? navigationSlot(leading) : null,
       h("span", { className: "navigation-item-label" }, label),
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
@@ -629,8 +663,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-value-chip-text", title: title ?? (typeof label === "string" ? label : undefined) }, label));
   };
   /** An explainer card in Diffs' card frame: a glyph on the inset tile, an
-   * eyebrow, a title and its body (a step in a flow, a question's answer). */
-  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, children }) => {
+   * eyebrow, a title and its body (a step in a flow, a question's answer).
+   * With `onClick`, draws as a real button so keyboard and focus rings work. */
+  const InfoCard = ({ glyph, eyebrow, title, lead, number, tone, accent, badge, onClick, children }) => {
     // `number` ("01") sits top right, across from the glyph's tile; `tone`
     // tints the tile with one of Buzz's categorical pairs; `accent` adds a
     // left highlight rule; `badge` sits beside `title`; `lead` is the
@@ -638,14 +673,25 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const tile = glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", placeItems: "center", width: "var(--size-control)", height: "var(--size-control)",
       borderRadius: "var(--radius-control)", background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)", color: CATEGORICAL[tone]?.mark ?? "var(--text-standard)" } }, icon(ICON[glyph], 18)) : null;
     const accentBorder = accent && CATEGORICAL[accent] ? { borderInlineStart: `3px solid ${CATEGORICAL[accent].mark}` } : undefined;
-    return h("article", { "data-buzz-ui": "", style: { ...card, ...accentBorder, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" } },
-      number ? h("span", { className: "flex items-start justify-between gap-2" }, tile ?? h("span"), h("span", { className: "text-caption text-subtle tabular-nums" }, number)) : tile,
-      eyebrow ? h("span", { className: "text-caption text-subtle" }, eyebrow) : null,
+    const baseStyle = { ...card, ...accentBorder, display: "flex", flexDirection: "column", gap: "var(--space-2)", padding: "var(--space-4)" };
+    const content = [
+      number ? h("span", { key: "num", className: "flex items-start justify-between gap-2" }, tile ?? h("span"), h("span", { className: "text-caption text-subtle tabular-nums" }, number)) : tile,
+      eyebrow ? h("span", { key: "eye", className: "text-caption text-subtle" }, eyebrow) : null,
       title ? (badge
-        ? h("div", { className: "flex flex-wrap items-center gap-2" }, h("h3", { className: "m-0 text-label text-standard" }, title), badge)
-        : h("h3", { className: "m-0 text-label text-standard" }, title)) : null,
-      lead ? h("p", { className: "m-0 text-label-sm text-standard" }, lead) : null,
-      ...each(children));
+        ? h("div", { key: "title", className: "flex flex-wrap items-center gap-2" }, h("h3", { className: "m-0 text-label text-standard" }, title), badge)
+        : h("h3", { key: "title", className: "m-0 text-label text-standard" }, title)) : null,
+      lead ? h("p", { key: "lead", className: "m-0 text-label-sm text-standard" }, lead) : null,
+      ...each(children),
+    ];
+    if (typeof onClick === "function") {
+      return h("button", {
+        type: "button",
+        "data-buzz-ui": "",
+        onClick,
+        style: { ...baseStyle, width: "100%", textAlign: "start", cursor: "pointer", font: "inherit", color: "inherit" },
+      }, ...content);
+    }
+    return h("article", { "data-buzz-ui": "", style: baseStyle }, ...content);
   };
   /** Chips in a row that wraps. */
   const ChipRow = ({ children }) => h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } }, ...each(children));
@@ -672,22 +718,22 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * behind the first, and a Human gate (a Switch, set, that no one can flip
    * here) before the last. `stages`: { title, detail, name, picture, glyph,
    * tone, below }; `gate`: { label }. */
-  const FlowStrip = ({ label, stages = [], gate }) => {
-    const callout = (stage) => h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)",
+  const FlowStrip = ({ label, stages = [], gate, compact = false }) => {
+    const callout = (stage) => h("span", { style: { position: "relative", zIndex: 1, display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)",
         border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" } },
       h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: CATEGORICAL[stage.tone]?.mark ?? "var(--text-subtle)" } }),
       h("span", { style: { display: "grid", textAlign: "start" } },
         h("span", { className: "text-label-sm text-standard" }, stage.title),
         stage.detail ? h("span", { className: "text-caption text-subtle" }, stage.detail) : null));
     const node = (stage, index) => h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "3.75rem", height: "3.75rem" } },
-      index === 0 ? h("span", { "aria-hidden": true, style: { position: "absolute", inset: "-2rem", color: "var(--text-subtle)", "--sonar-ring-opacity": 0.2 } },
+      index === 0 ? h("span", { "aria-hidden": true, style: { position: "absolute", inset: "-0.75rem", color: "var(--text-subtle)", "--sonar-ring-opacity": 0.2 } },
         ...[0, 1, 2].map((ring) => h("span", { key: ring, className: copied("sonar", "attention-sonar-ring"), style: { inset: `${ring * 15}%` } }))) : null,
       h("span", { style: { position: "relative", display: "grid", placeItems: "center", width: "100%", height: "100%", borderRadius: "50%", background: "var(--surface-panel)",
           border: `1px solid ${index === 0 ? CATEGORICAL[stage.tone]?.mark ?? "var(--border-prominent)" : "var(--border-standard)"}`, boxShadow: "var(--shadow-xs)" } },
         h("span", { "aria-hidden": true, style: { display: "grid", width: "2.5rem", height: "2.5rem" } }, h(AgentPortrait, { name: stage.name, picture: stage.picture })),
         stage.glyph && ICON[stage.glyph] ? h("span", { "aria-hidden": true, style: { position: "absolute", right: "-0.25rem", bottom: "-0.25rem", display: "grid", placeItems: "center", width: "1.375rem", height: "1.375rem",
           borderRadius: "var(--radius-pill)", background: "var(--surface-panel)", border: "1px solid var(--border-standard)", boxShadow: "var(--shadow-xs)", color: "var(--text-secondary)" } }, icon(ICON[stage.glyph], 12)) : null));
-    const rows = { display: "grid", gridTemplateRows: "3.25rem 3.75rem 3.25rem", rowGap: "var(--space-2)", justifyItems: "center", minWidth: 0 };
+    const rows = { display: "grid", gridTemplateRows: "3.25rem 3.75rem 3.25rem", rowGap: "var(--space-4)", justifyItems: "center", minWidth: 0 };
     const gateMark = gate ? h("span", { style: rows },
       h("span"),
       h("span", { role: "img", "aria-label": gate.label, style: { alignSelf: "center", display: "inline-flex", alignItems: "center", gap: "var(--space-2)", padding: "var(--space-1) var(--space-3) var(--space-1) var(--space-1h)",
@@ -695,6 +741,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { "aria-hidden": true, style: { display: "grid", pointerEvents: "none" } }, h(Switch, { checked: true, onCheckedChange: () => {}, tabIndex: -1, "aria-hidden": true })),
         h("span", { className: "text-label-sm text-standard" }, gate.label)),
       h("span")) : null;
+    if (compact) return h("div", { role: "list", "aria-label": label,
+      style: { display: "grid", gap: "var(--space-3)", marginInline: "auto", width: "fit-content", textAlign: "start" } },
+      ...stages.map((stage, index) => h("div", { key: stage.title, role: "listitem",
+        style: { display: "flex", alignItems: "center", gap: "var(--space-3)" } },
+        h(Picture, { src: stage.picture, size: 32, name: stage.name }),
+        h("div", null, h("div", { className: "text-label text-standard" }, stage.title),
+          h("div", { className: "text-label-sm text-secondary" }, stage.detail)),
+        gate && index === stages.length - 1 ? h(Chip, { label: gate.label, glyph: "user" }) : null)));
     const columns = stages.map((stage, index) => (gate && index === stages.length - 1 ? "auto minmax(0, 1fr)" : "minmax(0, 1fr)")).join(" ");
     return h("div", { role: "group", "aria-label": label, style: { position: "relative", width: "100%", minWidth: "38rem" } },
       h("svg", { "aria-hidden": true, xmlns: "http://www.w3.org/2000/svg", style: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" } },
@@ -845,8 +899,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * NavigationCard, so a Checkbox can sit beside it without nesting controls:
    * `title` (the sender's place), `subtitle` (the preview's), `meta` (the
    * date's). `picked`/`onPick`: an explicit selection; `quiet`: muted;
-   * `chips`: optional quiet metadata chips rendered beneath the subtitle. */
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false }) =>
+   * `chips`: optional quiet metadata chips rendered beneath the subtitle;
+   * `trailing`: one quick action beside the row, outside its button. */
+  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? "1px solid var(--border-prominent)" : "1px solid transparent",
@@ -855,7 +910,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
               "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen },
             // MessageListRow's avatar slot (`.rowAvatar`): who made it.
-            avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: "flex-start", marginBlockStart: "var(--space-row-gap)" } }, avatar) : null,
+            avatar ? h("span", { style: { display: "grid", flex: "none", width: "var(--space-8)", height: "var(--space-8)", placeItems: "center", alignSelf: subtitle || chips?.length || thumbnail ? "flex-start" : "center", marginBlockStart: subtitle || chips?.length || thumbnail ? "var(--space-row-gap)" : undefined } }, avatar) : null,
             h("span", { className: "navigation-item-label" },
               h("span", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, whiteSpace: "normal", paddingBlock: "var(--space-row-gap)" } },
                 h("span", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "var(--space-1) var(--space-control-inset)" } },
@@ -866,7 +921,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
-            h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null)));
+            h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null,
+          trailing ? h("span", { style: { flex: "none", display: "grid", placeItems: "center", paddingInlineEnd: "var(--space-control-inset)" } }, trailing) : null)));
 
   /** A titled list of rows (Activity's list): `label`, a quiet `count` pill,
    * optional `spaced`, and optional `tone` ("attention" tints the dot and count softly amber). */
@@ -1299,6 +1355,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** The Agents page (AgentsPage.tsx): the page's header tab, a centred
    * column with `tabs` (and `action` beside them) over the content, and
    * `side` (an AgentPanel) beside it when something is open. */
+  const BrowseHeader = ({ label, art }) => {
+    const frame = FRAME && React.useContext ? React.useContext(FRAME) : null;
+    const lead = h(HeaderTab, { label, art, main: true });
+    return frame ? h(PanelHeader, { lead })
+      : h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
+          h("div", { className: "panel-header-title" }, lead));
+  };
   const AgentBrowse = ({ label, art, tabs, action, side, children }) =>
     h("div", { className: "h-full min-h-0" },
       h(CopiedStyles),
@@ -1306,8 +1369,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("div", { className: copied("page", "main") },
           h("section", { className: "panel", "data-buzz-surface": "", "data-shape": "panel", "aria-label": label },
             h("div", { className: "flex h-full min-h-0 flex-col" },
-              h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default" },
-                h("div", { className: "panel-header-title" }, h(HeaderTab, { label, art, main: true }))),
+              h(BrowseHeader, { label, art }),
               h("div", { className: "min-h-0 flex-1" },
                 h("div", { className: copied("page", "inventory") },
                   h("div", { className: copied("page", "content") },
@@ -1450,7 +1512,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A picture (a logo) at a glyph's size, for a tab icon or a card's mark. */
   const Picture = ({ src, size = 16 }) => h("img", { src, alt: "", width: size, height: size, style: { display: "block" } });
   /** One of the kit's ICONs at Buzz's glyph size. */
-  const Glyph = ({ name, size = 16 }) => icon(ICON[name] ?? ICON.check, size);
+  const Glyph = ({ name, size = 16, navigation = false }) => {
+    const glyph = icon(ICON[name] ?? ICON.check, size);
+    return navigation ? navigationSlot(glyph) : glyph;
+  };
   /** The same glyph as a data URL for Buzz's dock and page search. */
   const glyphImage = (name) => {
     const paths = [].concat(ICON[name] ?? ICON.check).map((d) => `<path d="${d}"/>`).join("");
@@ -1485,7 +1550,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h(Backdrop, { name, picture }),
           h("div", { className: copied("page", "identityPortrait") }, h(AgentPortrait, { name, picture })),
           h("div", { className: copied("page", "identityName") },
-            h("h2", { className: "m-0 text-body-lg text-center break-words", style: editing ? { visibility: "hidden" } : undefined }, name),
+            h("h2", { className: "m-0 text-body-lg text-center break-words", style: editing ? { visibility: "hidden", textAlign: "center" } : { textAlign: "center" } }, name),
             editing ? h("div", { className: copied("page", "nameEditor") }, editing) : null),
           under ?? null,
           actions ? h("div", { className: copied("hero", "actions") }, ...each(actions)) : null),
@@ -1530,6 +1595,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           onClick: () => setOpen((value) => !value) },
         h("span", { className: "buzz-button-label" }, icon(ICON.dots, 16))),
       h("div", { ref: popup, popover: "manual", role: "menu", "aria-label": label, "data-buzz-ui": "", className: "buzz-menu-popup text-body-sm",
+          // The menu sits inside its card: a pick must not also click the card under it.
+          onClick: (event) => event.stopPropagation(), onDoubleClick: (event) => event.stopPropagation(),
           onKeyDown: (event) => {
             const rows = [...event.currentTarget.querySelectorAll('[role="menuitem"]')];
             const at = rows.indexOf(document.activeElement);
@@ -2260,7 +2327,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,

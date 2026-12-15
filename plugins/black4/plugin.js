@@ -21223,7 +21223,7 @@ function jobsScreens(React, store, helpers = {}) {
               id: `private-${jobId}`,
               label: "Private",
               description: isPrivate
-                ? `Nobody else at ${company} can see this job or its reports, admins included. If you're not on the list, you keep its settings but not its reports.`
+                ? `Nobody else at ${company} can see this job or its reports, admins included. Only the agents of the people above can run it, not a shared one.`
                 : sendTo.length
                   ? `Now everyone at ${company} can see this job and its reports. Turn on so only the people above can.`
                   : `Now everyone at ${company} can see this job and its reports. Turn on so only ${reviewerName} can.`,
@@ -26800,6 +26800,29 @@ export function workspaceCall(scope, current, invoke) {
   };
 }
 
+// Buzz puts a plugin card it has never placed under everything else in the
+// sidebar, and has no setting for where one starts. It keeps each person's card
+// order on this computer, so the first time, put ours at the top of it. A card
+// already in that order stays where it is: whoever drags it decides. If Buzz
+// keeps its order some other way, nothing happens and the card starts last.
+const WORKSPACE_CARD = "plugin:ai.black4/black4";
+export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localStorage, announce = (event) => globalThis.window?.dispatchEvent(new StorageEvent("storage", event))) {
+  if (typeof scope !== "string" || !scope) return false;
+  try {
+    const store = storage(), key = `buzz-view.v1:${JSON.stringify([scope, "channel-sidebar"])}`;
+    const oldValue = store.getItem(key), saved = oldValue === null ? {} : JSON.parse(oldValue);
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return false;
+    const order = saved.contributionOrder ?? [];
+    if (!Array.isArray(order) || order.includes(WORKSPACE_CARD)) return false;
+    // A card counts as first only ahead of one of Buzz's own sections, so name one when none is there yet.
+    const anchored = order.some((entry) => typeof entry === "string" && !/^(plugin|solo-region):/.test(entry) && !entry.includes("/"));
+    const newValue = JSON.stringify({ ...saved, contributionOrder: [WORKSPACE_CARD, ...(anchored ? [] : ["pages"]), ...order] });
+    store.setItem(key, newValue);
+    announce({ key, oldValue, newValue, storageArea: store });
+    return true;
+  } catch { return false; }
+}
+
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
@@ -27340,9 +27363,12 @@ Start each job update, run summary, review title and report takeaway with one pl
       const off = register(sections);
       card = typeof off === "function" ? off : () => off?.dispose?.();
     }
+    placeCard();
   }
-  const off = scope.subscribe(syncCard);
-  const dispose = () => { off(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
+  // Buzz keeps one order per community and account, known once it has connected there.
+  function placeCard() { if (card) placeWorkspaceCardFirst(ctx.relay?.snapshot?.()?.scope); }
+  const off = scope.subscribe(syncCard), offPlace = ctx.relay?.subscribe?.(placeCard);
+  const dispose = () => { off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
   try { syncCard(); } catch (error) { dispose(); throw error; }
   ctx.effect(() => dispose);
   return { ...scope, dispose, syncCard, Launcher };

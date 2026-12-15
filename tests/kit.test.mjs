@@ -125,6 +125,6 @@ test("kit: a live page hides Buzz's browser bar only while the page it was given
   assert.match(rule, /\{ display: none; \}$/);
   assert.ok(rule.includes('[value="https://content.example.test/v/g/index.html?q=%22a%22"]'), "the exact page, with nothing that ends the string");
   assert.ok(rule.includes('[value^="https://content.example.test/v/g/index.html?q=%22a%22#"]'), "and places within it");
-  assert.equal(rule.split(", [data-b4-live").length, 2);
-  for (const part of rule.split(", [data-b4-live")) assert.ok(part.includes(':not(:has(> [role="alert"]))'), "a failed page keeps Reload");
+  assert.equal(rule.split(", [id=").length, 2);
+  for (const part of rule.split(", [id=")) assert.ok(part.includes(':not(:has(> [role="alert"]))'), "a failed page keeps Reload");
 });

@@ -1006,16 +1006,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * hidden while the page shown is the one given. It comes back when a link leads
    * to another page (Back is needed then) or when the page fails (Reload retries). */
   const LivePage = ({ View, url, label }) => {
-    const id = React.useId();
+    const id = `b4-live-${React.useId()}`;
     let home = url;
     try { home = new URL(url).href; } catch {}
     home = home.split("#")[0];
     const text = (value) => `"${value.replace(/["\\\n]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `)}"`;
-    const view = `[data-b4-live=${text(id)}] > section`;
+    const view = `[id=${text(id)}] > section`;
     const bar = `> [role="toolbar"][aria-label="Browser controls"]`;
     const rule = [`[value=${text(home)}]`, `[value^=${text(`${home}#`)}]`]
       .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
-    return h("div", { "data-b4-live": id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
+    return h("div", { id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
       h("style", null, `${rule} { display: none; }`),
       h(View, { key: url, url, storage: "black4-review-work", label }));
   };

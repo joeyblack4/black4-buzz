@@ -223,7 +223,6 @@
   ],
   "attributes": [
     "*[data-avatar-fallback]",
-    "*[data-b4-live]",
     "*[data-buzz-ui]",
     "*[data-highlighted]",
     "*[data-loaded=\"true\"]",

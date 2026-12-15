@@ -563,9 +563,11 @@ export function installWorkspace(ctx, options) {
         return threads.openChannelBesidePanel({ channelId, messageId,
           panelUrl: panelUrlFor({ tab: "reports", businessId, params: request.params }) });
       };
-      const openCoreReview = (url, asset, id) => {
+      const openCoreReview = (url, asset, id, job) => {
         if (id && id !== businessId) return;
         const locator = reviewLocator(url);
+        // The review names its job at once, and links back to it, however old it is.
+        if (job) options.getReviews?.()?.noteJob?.(businessId, asset || locator?.assetId, job);
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
@@ -856,5 +858,17 @@ Start each job update, run summary, review title and report takeaway with one pl
   const dispose = () => { off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
   try { syncCard(); } catch (error) { dispose(); throw error; }
   ctx.effect(() => dispose);
-  return { ...scope, dispose, syncCard, Launcher };
+  /** What opens a job of this business, or null where this person has no Jobs to open here. Beside the
+   * conversation on screen when there is one, so a reader never loses the chat; otherwise its page. */
+  function jobOpener(businessId, jobId) {
+    const s = scope.snapshot();
+    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId, "jobs")) return null;
+    return async () => {
+      if (!scope.valid(s) || editing(s)) return;
+      const dest = target("jobs", { job: jobId, business: businessId });
+      const screen = nav.snapshot?.()?.entry?.target;
+      if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
+    };
+  }
+  return { ...scope, dispose, syncCard, jobOpener, Launcher };
 }

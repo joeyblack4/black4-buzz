@@ -85,19 +85,33 @@ function reviewScreens(React, store, bridge) {
 
   // ---- who made it -----------------------------------------------------------------
   const ORIGIN_GLYPH = { job: "clock", request: "message", unknown: null };
+  /** The job behind a review and what opens it: `{ id, name, open }`, or null. */
+  function useJob(review, item) {
+    const told = reviewJobOf(review, item);
+    const { businessId, assetId } = review;
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => {
+      let live = true;
+      if (!told && bridge.jobs) void bridge.jobs.find(businessId, assetId).then((found) => { if (live && found) setTick((n) => n + 1); });
+      return () => { live = false; };
+    }, [businessId, assetId, !!told]);
+    const job = told ?? bridge.jobs?.peek(businessId, assetId) ?? null;
+    return job ? { ...job, open: bridge.openJob?.(businessId, job.id) ?? null } : null;
+  }
   /** The maker (a Buzz identity when the review names an agent key) and what
    * set it off. `size`: the avatar's. */
   function Byline({ review, item, size = "small" }) {
     const { maker, origin } = reviewByline(review, item);
     const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
     const name = profile?.name || maker.name;
+    const job = useJob(review, item);
     const canOpen = origin.threadId && bridge.openThread;
     return h(BylineLine, {
       avatar: h(Avatar, { name, picture: profile?.picture, size, shape: maker.agent ? "squircle" : "circle" }),
       name, badge: maker.signed ? "Signed" : undefined,
       detail: [maker.app, maker.person ? `for ${maker.person}` : null].filter(Boolean).join(" · ") || undefined,
-      origin: origin.text, originGlyph: ORIGIN_GLYPH[origin.kind],
-      onOrigin: canOpen ? () => bridge.openThread(origin) : undefined,
+      origin: job ? `From the job: ${job.name}` : origin.text, originGlyph: ORIGIN_GLYPH[job ? "job" : origin.kind],
+      onOrigin: job ? (job.open ?? undefined) : canOpen ? () => bridge.openThread(origin) : undefined,
     });
   }
 

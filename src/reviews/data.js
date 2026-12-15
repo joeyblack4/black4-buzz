@@ -573,6 +573,46 @@ function reviewOrigin(review, item) {
   return Object.fromEntries(Object.entries(out).filter(([, value]) => value));
 }
 
+/** The job behind a review, `{ id, name }`, when the answer names it. Black 4 staff get it on every
+ * review; a customer's answer leaves it out, and reviewJobs finds it. */
+function reviewJobOf(review, item) {
+  const job = item?.job ?? review?.job ?? item?.origin?.job ?? review?.origin?.job;
+  const id = job?.jobId ?? job?.id;
+  if (typeof id !== "string" || !id.trim()) return null;
+  return { id: id.trim(), name: plain(job.jobName ?? job.name ?? "", 200) || "Job" };
+}
+
+/** Finds the job behind a review from the business's own list (list_reviews names it for everyone who
+ * may see the review). One read per business, again after a minute only for a review it doesn't hold. */
+function reviewJobs(call, { now = () => Date.now(), keepMs = 60_000 } = {}) {
+  let held = new Map(); // businessId -> { at, jobs, reading }
+  const of = (businessId) => { if (!held.has(businessId)) held.set(businessId, { at: 0, jobs: new Map(), reading: null }); return held.get(businessId); };
+  return {
+    note(businessId, assetId, job) { if (businessId && assetId && job?.id) of(businessId).jobs.set(assetId, { id: job.id, name: job.name || "Job" }); },
+    peek: (businessId, assetId) => held.get(businessId)?.jobs.get(assetId) ?? null,
+    async find(businessId, assetId) {
+      const known = held, entry = of(businessId);
+      if (entry.jobs.has(assetId)) return entry.jobs.get(assetId);
+      if (entry.reading || now() - entry.at >= keepMs) {
+        entry.reading ??= (async () => {
+          try {
+            const answer = await call("list_reviews", { businessId, limit: 100 });
+            const value = answer?.isError ? null : readAnswer(answer);
+            for (const row of (value?.data ?? value)?.reviews ?? []) {
+              if (typeof row?.id !== "string" || entry.jobs.has(row.id)) continue;
+              entry.jobs.set(row.id, reviewJobOf({ job: row.job ?? row.producer?.job }));
+            }
+          } catch { /* the review reads fine without it */ } finally { entry.at = now(); entry.reading = null; }
+        })();
+        await entry.reading;
+      }
+      // Signed out meanwhile: nothing of the last account comes back.
+      return known === held ? entry.jobs.get(assetId) ?? null : null;
+    },
+    reset() { held = new Map(); },
+  };
+}
+
 /** `madeBy` as words: the agent key Platform Control appends
  * (" [nostr:<hex>]") is left out; the key is shown as the agent's profile. */
 function reviewMadeBy(value) {

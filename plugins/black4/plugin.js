@@ -7600,13 +7600,14 @@ function reviewGoalNow(choices, chosen) {
   return choices.goals.some((goal) => goal.path === chosen) ? chosen : REVIEW_ALL_GOALS;
 }
 /** The Job or Label filter's choices, as the server counts them (`jobs` and `labels`): `[{ id, name, count, mine }]`.
- * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. */
-function reviewNamedChoices(rows) {
+ * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. A job with nothing
+ * waiting is left out; a label stays at 0 (`none`), so the menu never vanishes because nobody has labelled a job here. */
+function reviewNamedChoices(rows, { none = false } = {}) {
   const out = [];
   for (const row of Array.isArray(rows) ? rows : []) {
     const id = typeof row?.id === "string" ? row.id.trim().slice(0, 200) : "";
     const counts = reviewChoiceCounts(row);
-    if (id && id !== REVIEW_ANY && counts.count && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
+    if (id && id !== REVIEW_ANY && (none || counts.count) && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
   }
   return out;
 }
@@ -9564,7 +9565,7 @@ function reviewScreens(React, store, bridge) {
       : null;
     // Counted as the list is: yours, or everyone's.
     const counted = (name, count) => count ? `${name} · ${count}` : name;
-    // Each only when the reviews here have one: a goal they serve, a job that made them, a label on that job.
+    // A goal or a job only when the reviews here have one; staff always get their labels.
     const narrow = (key, name, every, value, choices, onChange, title) => (choices && onChange ? h(ui.Pill, { key, label: name, value, onChange, title,
       options: [{ id: "all", label: every }, ...choices.map((choice) => ({ id: choice.id, label: counted(choice.name, assignee === REVIEW_ASSIGNEE_MINE && choice.mine !== undefined ? choice.mine : choice.count) }))] }) : null);
     const narrowers = [
@@ -10681,7 +10682,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   const worked = (businessId, assignee = view.assignee) => {
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const at = businessId ?? "";
-    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: reviewNamedChoices(base?.labels) };
+    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
     const goal = reviewGoalNow(all.goals, view.goals[at]);
     const job = reviewNamedNow(all.jobs, view.jobs[at]);
     const label = reviewNamedNow(all.labels, view.labels[at]);
@@ -10693,7 +10694,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       // With no goal anywhere there is nothing to choose between.
       goals: all.goals.goals.length ? reviewMenuChoices(reviewGoalOptions(all.goals), now && reviewGoalOptions(reviewGoalChoices(now)), goal) : null,
       jobs: reviewMenuChoices(all.jobs, now && reviewNamedChoices(now.jobs), job),
-      labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels), label),
+      labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels, { none: true }), label),
     };
     const waiting = named && !exact;
     const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);

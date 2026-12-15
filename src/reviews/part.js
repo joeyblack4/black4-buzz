@@ -142,7 +142,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   const worked = (businessId, assignee = view.assignee) => {
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const at = businessId ?? "";
-    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: reviewNamedChoices(base?.labels) };
+    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
     const goal = reviewGoalNow(all.goals, view.goals[at]);
     const job = reviewNamedNow(all.jobs, view.jobs[at]);
     const label = reviewNamedNow(all.labels, view.labels[at]);
@@ -154,7 +154,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       // With no goal anywhere there is nothing to choose between.
       goals: all.goals.goals.length ? reviewMenuChoices(reviewGoalOptions(all.goals), now && reviewGoalOptions(reviewGoalChoices(now)), goal) : null,
       jobs: reviewMenuChoices(all.jobs, now && reviewNamedChoices(now.jobs), job),
-      labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels), label),
+      labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels, { none: true }), label),
     };
     const waiting = named && !exact;
     const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);

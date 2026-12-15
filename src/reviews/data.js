@@ -243,13 +243,14 @@ function reviewGoalNow(choices, chosen) {
   return choices.goals.some((goal) => goal.path === chosen) ? chosen : REVIEW_ALL_GOALS;
 }
 /** The Job or Label filter's choices, as the server counts them (`jobs` and `labels`): `[{ id, name, count, mine }]`.
- * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. */
-function reviewNamedChoices(rows) {
+ * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. A job with nothing
+ * waiting is left out; a label stays at 0 (`none`), so the menu never vanishes because nobody has labelled a job here. */
+function reviewNamedChoices(rows, { none = false } = {}) {
   const out = [];
   for (const row of Array.isArray(rows) ? rows : []) {
     const id = typeof row?.id === "string" ? row.id.trim().slice(0, 200) : "";
     const counts = reviewChoiceCounts(row);
-    if (id && id !== REVIEW_ANY && counts.count && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
+    if (id && id !== REVIEW_ANY && (none || counts.count) && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
   }
   return out;
 }

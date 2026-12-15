@@ -930,7 +930,7 @@ test("the Job and Label menus: the server narrows, nothing from outside shows or
     const total = reviews.flatMap((review) => review.items).length;
     const row = (it, reviews) => ({ ...it, reviews, mine: 0 });
     return { ...value, reviews, total, listed: total, ...(args.job ? { job: args.job } : {}), ...(args.label ? { label: args.label } : {}),
-      jobs: args.label ? [row(JOB_HERO, 1)] : [row(JOB_HERO, 1), row(JOB_PRICE, 1)], labels: args.job === JOB_PRICE.id ? [] : [row(STORE, 1)] };
+      jobs: args.label ? [row(JOB_HERO, 1)] : [row(JOB_HERO, 1), row(JOB_PRICE, 1)], labels: [row(STORE, args.job === JOB_PRICE.id ? 0 : 1)] };
   };
   const a = await app(t, { stateful: true, queue: serve});
   a.panel("https://app.black4.ai/reviews"); await settle(); await settle();
@@ -958,7 +958,7 @@ test("the Job and Label menus: the server narrows, nothing from outside shows or
     assert.doesNotMatch(a.label(region), /Change (the )?hero/, "only that job's");
     assert.match(a.label(region), /Change price/);
     assert.deepEqual(menus(view), ["Job", "Label"], "a menu with nothing left behind it stays put");
-    assert.equal(option(view, "jl_store"), undefined, "nothing this job made has the label, so it isn't offered");
+    assert.match(a.label(view), /All labels All labels Storefront (?!·)/, "nothing this job made has the label: still offered, with no number");
     option(view, "all").props.onClick();
     draw(); await settle(); await settle();
     view = draw();
@@ -998,4 +998,26 @@ test("a job's decisions that don't arrive say so and can be tried again", async 
   a.button(panel(), "Try again").props.onClick();
   for (let n = 0; n < 4; n++) await settle();
   assert.match(a.label(panel()), /Change hero/);
+});
+
+test("the Label menu shows whenever the server sends labels, even with no labelled job behind the decisions waiting", async (t) => {
+  const labels = [{ id: "jl_ads", name: "Google Ads", reviews: 0, mine: 0 }];
+  const a = await app(t, { stateful: true, queue: (value, args) => ({ ...value, labels,
+    ...(args.label ? { label: args.label, reviews: [], total: 0, listed: 0 } : {}) }) });
+  const panel = () => a.panel("https://app.black4.ai/reviews");
+  const option = (node, id) => { if (!node || typeof node !== "object") return null; if (node.props?.role === "option" && node.props["data-value"] === id) return node; for (const child of node.children ?? []) { const found = option(child, id); if (found) return found; } return null; };
+  panel(); await settle(); await settle();
+  a.button(panel(), "All").props.onClick();
+  assert.match(a.label(panel()), /All labels All labels Google Ads (?!·)/);
+  option(panel(), "jl_ads").props.onClick();
+  panel(); for (let n = 0; n < 4; n++) await settle();
+  const view = panel();
+  assert.match(a.label(view), /Nothing to decide for Google Ads/);
+  assert.ok(option(view, "all"), "and the menu is still there to leave by");
+});
+
+test("with nothing waiting at all there is no Label menu to choose from", async (t) => {
+  const a = await app(t, { stateful: true, queue: (value) => ({ ...value, reviews: [], total: 0, listed: 0, labels: [{ id: "jl_ads", name: "Google Ads", reviews: 0, mine: 0 }] }) });
+  a.panel("https://app.black4.ai/reviews"); await settle(); await settle();
+  assert.doesNotMatch(a.label(a.panel("https://app.black4.ai/reviews")), /All labels/);
 });

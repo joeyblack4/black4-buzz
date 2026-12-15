@@ -681,7 +681,7 @@ function reviewScreens(React, store, bridge) {
       : null;
     // Counted as the list is: yours, or everyone's.
     const counted = (name, count) => count ? `${name} · ${count}` : name;
-    // Each only when the reviews here have one: a goal they serve, a job that made them, a label on that job.
+    // A goal or a job only when the reviews here have one; staff always get their labels.
     const narrow = (key, name, every, value, choices, onChange, title) => (choices && onChange ? h(ui.Pill, { key, label: name, value, onChange, title,
       options: [{ id: "all", label: every }, ...choices.map((choice) => ({ id: choice.id, label: counted(choice.name, assignee === REVIEW_ASSIGNEE_MINE && choice.mine !== undefined ? choice.mine : choice.count) }))] }) : null);
     const narrowers = [

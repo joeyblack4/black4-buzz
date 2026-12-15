@@ -14,7 +14,7 @@ function loadReportsModules() {
     read("src/workspace/reports-tab-model.js"),
     read("src/workspace/reports-tab-data.js"),
     read("src/workspace/reports-tab-ui.js"),
-    "return { reportsIsNew, reportsIsDone, reportsTakeaway, reportsRowSubtitle, reportsRowChips, reportsFilter, reportsSections, reportsNextIdAfterDone, reportsStore, reportsScreens };",
+    "return { reportsIsNew, reportsIsDone, reportsTakeaway, reportsRowSubtitle, reportsRowChips, reportsFilter, reportsApplyPinnedOrder, reportsSections, reportsNextIdAfterDone, reportsStore, reportsScreens };",
   ].join("\n");
   const factory = new Function(
     "BLACK4_PANEL_ORIGIN",
@@ -43,6 +43,7 @@ const {
   reportsRowSubtitle,
   reportsRowChips,
   reportsFilter,
+  reportsApplyPinnedOrder,
   reportsSections,
   reportsNextIdAfterDone,
   reportsStore,
@@ -112,14 +113,14 @@ test("takeaway leads as the row subtitle, falls back to job name, and never reli
     { label: "Sales watch" },
   ]);
 
-  // If the job name is already inside the title, don't duplicate it as an extra chip.
+  // If the job name is already inside the title, don't duplicate it as an extra chip; Read status stays visible.
   const sameName = mkReport("r2", {
     title: "Weekly sales summary — Dec 14",
     takeaway: "All 4 stores beat target.",
     read: true,
     job: { id: "sw_1", name: "Weekly sales summary" },
   });
-  assert.deepEqual(reportsRowChips(sameName), []);
+  assert.deepEqual(reportsRowChips(sameName), [{ label: "Read" }]);
 
   // Older report with null takeaway falls back to job name even if staff-only latestNote exists.
   const customerLegacy = mkReport("r3", {
@@ -286,7 +287,7 @@ test("ReportsView renders New/Read sections, takeaway subtitle, horizontal Decis
     return (node.props?.children ?? []).map(textOf).join(" ");
   };
 
-  // Wide Split view (`compact: false`): check New & Read headers, takeaway text, keyboard hint, horizontal DecisionBar.
+  // Wide Split view (`compact: false`): check New & Read headers, takeaway text, keyboard hint, slim horizontal DecisionBar.
   const wideState = [];
   const wide = renderTree(null, { businessId: "business-crumb", compact: false }, wideState);
   const wideText = textOf(wide);
@@ -294,32 +295,41 @@ test("ReportsView renders New/Read sections, takeaway subtitle, horizontal Decis
   assert.match(wideText, /Read/);
   assert.match(wideText, /Orders up 18% today\./);
   assert.match(wideText, /Shipping recovery steady at 94%\./);
-  assert.match(wideText, /J \/ K step · D done · R mark read/);
+  assert.match(wideText, /J \/ K step · R keep as read · D done/);
   assert.match(wideText, /1 of 2/);
-  assert.match(wideText, /New · nothing to approve/);
+  assert.match(wideText, /Keep as read/);
 
   const decisionBars = findAll(wide, (n) => n.props?.role === "group" && n.props?.["aria-label"] === "Decision");
   assert.equal(decisionBars.length, 1);
   assert.equal(decisionBars[0].props.style.flexDirection, "row", "wide Reports DecisionBar must stay horizontal, not stacked");
+  assert.doesNotMatch(textOf(decisionBars[0]), /Open on web/, "secondary web actions move out of the DecisionBar");
 
-  // Clicking Done on r1 marks it done, advances to r2, and shows the Marked done Undo notice.
+  // Clicking Done on r1 marks it done, advances to r2, and shows a quiet Undo bar (never yellow .notice).
   const doneBtn = findAll(decisionBars[0], (n) => n.type === "button" && textOf(n).trim() === "Done")[0];
   assert.ok(doneBtn, "Done button present");
   doneBtn.props.onClick();
   await new Promise((r) => setImmediate(r));
   const afterDone = renderTree(null, { businessId: "business-crumb", compact: false }, wideState);
   const afterDoneText = textOf(afterDone);
-  assert.match(afterDoneText, /Marked done/);
+  assert.match(afterDoneText, /Moved "Morning pulse" to Done/);
   assert.match(afterDoneText, /Undo/);
   assert.match(afterDoneText, /Weekly margin check/);
+  assert.equal(findAll(afterDone, (n) => n.props?.className === "notice").length, 0, "Undo must not render a large yellow .notice box");
 
-  // Compact side-panel detail view: DecisionBar stacks neatly and Back button is present.
+  // Compact side-panel detail view: DecisionBar stays slim & horizontal (never 3 stacked buttons), Back button present, Open on web tucked in header menu.
   const compactTree = renderTree(null, { businessId: "business-crumb", compact: true, params: { reportId: "r2" } }, []);
   const compactBars = findAll(compactTree, (n) => n.props?.role === "group" && n.props?.["aria-label"] === "Decision");
   assert.equal(compactBars.length, 1);
-  assert.equal(compactBars[0].props.style.flexDirection, "column", "compact side-panel DecisionBar stacks");
+  assert.equal(compactBars[0].props.style.flexDirection, "row", "compact side-panel DecisionBar stays slim and horizontal");
+  const compactBarButtons = findAll(compactBars[0], (n) => n.type === "button");
+  assert.equal(compactBarButtons.length, 1, "Read report shows only the single Done button in compact footer");
+  assert.doesNotMatch(textOf(compactBars[0]), /Open on web/);
+  assert.match(textOf(compactBars[0]), /Read/);
+  assert.match(textOf(compactBars[0]), /Kept in inbox/);
   const backBtn = findAll(compactTree, (n) => n.props?.["aria-label"] === "Back to reports");
   assert.equal(backBtn.length, 1);
+  const webMenuItem = findAll(compactTree, (n) => n.props?.role === "menuitem" && textOf(n).trim() === "Open on web");
+  assert.equal(webMenuItem.length, 1, "Open on web is tucked into the header More report actions menu");
 });
 
 test("Reports keyboard shortcuts ignore chat focus, modal dialogs, editable controls, and held keys, and fire only when Reports Surface owns focus", async () => {
@@ -684,7 +694,7 @@ test("ReportsView surfaces readable inline errors without toast on first-report 
     doneR2.props.onClick();
     await new Promise((r) => setImmediate(r));
     tree = render();
-    assert.match(textOf(tree), /Marked done/);
+    assert.match(textOf(tree), /Moved "Paid budget" to Done/);
 
     // Now fail step 2 ("read") during Undo:
     failOnAs = "read";
@@ -693,10 +703,10 @@ test("ReportsView surfaces readable inline errors without toast on first-report 
     await new Promise((r) => setImmediate(r));
     tree = render();
     const afterPartialText = textOf(tree);
-    assert.doesNotMatch(afterPartialText, /Marked done/, "Done is already cleared on server, so Marked done notice clears");
+    assert.doesNotMatch(afterPartialText, /Moved "Paid budget" to Done/, "Done is already cleared on server, so Undo bar clears");
     assert.match(afterPartialText, /Restored "Paid budget" from Done, but couldn't restore its Read status\./);
-    const retryReadBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Mark read" && n.props?.["data-size"] === "sm")[0];
-    assert.ok(retryReadBtn, "inline Retry button ('Mark read') renders without toast");
+    const retryReadBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Keep as read" && n.props?.["data-size"] === "sm")[0];
+    assert.ok(retryReadBtn, "inline Retry button ('Keep as read') renders without toast");
 
     // Click Retry -> succeeds with single "read" call!
     failOnAs = null;
@@ -831,4 +841,135 @@ test("Reports keyboard J/K steps to the current visible report after a same-leng
     globalThis.removeEventListener = origRemove;
     globalThis.document = origDoc;
   }
+});
+
+test("marking an older report Keep as read preserves its position and visible Read status in a long list and clears any prior Undo bar", async () => {
+  // Build a 14-report list: 6 New (including an older report r-old-new from 20 days ago) + 8 newer Read reports.
+  const reports = [
+    ...Array.from({ length: 5 }, (_, i) => mkReport(`new-${i + 1}`, {
+      title: `Fresh report ${i + 1}`,
+      read: false,
+      done: false,
+      updatedAt: new Date(Date.UTC(2026, 11, 14, 18 - i)).toISOString(),
+    })),
+    mkReport("r-old-new", {
+      title: "Older unread audit",
+      takeaway: "Legacy tracking verified.",
+      read: false,
+      done: false,
+      updatedAt: new Date(Date.UTC(2026, 10, 20, 10)).toISOString(),
+    }),
+    ...Array.from({ length: 8 }, (_, i) => mkReport(`read-${i + 1}`, {
+      title: `Recent read ${i + 1}`,
+      read: true,
+      done: false,
+      updatedAt: new Date(Date.UTC(2026, 11, 13, 18 - i)).toISOString(),
+    })),
+  ];
+
+  // Direct pure-model verification of reportsApplyPinnedOrder + reportsSections({ preserveOrder: true })
+  const initialOrder = reportsFilter(reports, { showDone: false });
+  assert.equal(initialOrder.findIndex((r) => r.id === "r-old-new"), 5, "r-old-new starts at index 5 (6 of 14)");
+  const pinnedIds = initialOrder.map((r) => r.id);
+  const mutated = reports.map((r) => (r.id === "r-old-new" ? { ...r, read: true } : r));
+  const unpinnedAfterRead = reportsFilter(mutated, { showDone: false });
+  assert.equal(unpinnedAfterRead.findIndex((r) => r.id === "r-old-new"), 13, "without pinning, older report would jump to bottom (14 of 14)");
+  const pinnedAfterRead = reportsApplyPinnedOrder(unpinnedAfterRead, pinnedIds);
+  assert.equal(pinnedAfterRead.findIndex((r) => r.id === "r-old-new"), 5, "with pinning, older report stays right at index 5 (6 of 14)");
+  const pinnedSections = reportsSections(pinnedAfterRead, { preserveOrder: true });
+  assert.deepEqual(pinnedSections.map((s) => s.id), ["inbox"]);
+  assert.equal(pinnedSections[0].label, "Inbox · 5 new");
+  assert.equal(pinnedSections[0].items[5].id, "r-old-new");
+
+  // Full component verification (compact side panel + wide):
+  const call = async (name, args) => {
+    if (name === "list_reviews") return ok({ businessId: "business-crumb", reviews: reports, truncated: false });
+    if (name === "mark_report") return ok({ businessId: "business-crumb", reviewId: args.reviewId, version: 1, read: args.as !== "new", done: args.as === "done" });
+    if (name === "open_review") return ok({ kind: "black4_review", businessId: "business-crumb", assetId: args.assetId, focusItemKey: "k", items: [{ key: "k", version: 1, brief: { after: `Body ${args.assetId}` } }] });
+    throw new Error(`unexpected ${name}`);
+  };
+  const store = reportsStore(call);
+  await store.load("business-crumb", { who: "me" });
+
+  function makeRenderer(props) {
+    const stateBag = [];
+    const refBag = [];
+    const render = () => {
+      let sIdx = 0;
+      let rIdx = 0;
+      const React = {
+        Fragment: Symbol("Fragment"),
+        createElement: (type, p, ...children) => ({ type, props: { ...(p ?? {}), children: children.flat(Infinity).filter((c) => c != null && c !== false) } }),
+        useState: (init) => {
+          const idx = sIdx++;
+          if (!(idx in stateBag)) stateBag[idx] = typeof init === "function" ? init() : init;
+          return [stateBag[idx], (v) => { stateBag[idx] = typeof v === "function" ? v(stateBag[idx]) : v; }];
+        },
+        useEffect: () => {},
+        useLayoutEffect: () => {},
+        useRef: (v) => {
+          const idx = rIdx++;
+          if (!(idx in refBag)) refBag[idx] = { current: v };
+          return refBag[idx];
+        },
+        useId: () => "id",
+        useCallback: (fn) => fn,
+        useMemo: (fn) => fn(),
+      };
+      const { ReportsView } = reportsScreens(React, store, { openExternal: () => {} });
+      const expand = (node) => {
+        if (!node || typeof node !== "object") return node;
+        if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+        if (node.props?.children) return { ...node, props: { ...node.props, children: node.props.children.map(expand) } };
+        return node;
+      };
+      return expand(React.createElement(ReportsView, props));
+    };
+    return render;
+  }
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (pred(node)) acc.push(node);
+    for (const c of node.props?.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textOf = (node) => {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (!node || typeof node !== "object") return "";
+    return (node.props?.children ?? []).map(textOf).join(" ");
+  };
+
+  // Compact side panel flow: mark Fresh report 1 Done -> Undo shows on list -> open Older unread audit ->
+  // Undo for Fresh report 1 must NOT appear over Older unread audit -> click Keep as read -> position stays 5 of 13 & status shows Read!
+  const renderCompact = makeRenderer({ businessId: "business-crumb", compact: true });
+  let tree = renderCompact();
+  findAll(tree, (n) => n.type === "button" && textOf(n).includes("Fresh report 1"))[0].props.onClick();
+  tree = renderCompact();
+  findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Done")[0].props.onClick();
+  await new Promise((r) => setImmediate(r));
+  tree = renderCompact();
+  assert.match(textOf(tree), /Moved "Fresh report 1" to Done/, "Undo shows quietly on list right after Done");
+  assert.equal(findAll(tree, (n) => n.props?.className === "notice").length, 0);
+
+  // Open the older unread report (now index 4 -> "5 of 13").
+  findAll(tree, (n) => n.type === "button" && textOf(n).includes("Older unread audit"))[0].props.onClick();
+  tree = renderCompact();
+  assert.doesNotMatch(textOf(tree), /Moved "Fresh report 1" to Done/, "opening another report must clear/hide Undo for the previous report");
+  assert.match(textOf(tree), /5 of 13/);
+
+  // Click Keep as read -> position stays 5 of 13, status flips to Read · Kept in inbox, Keep as read disappears.
+  findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Keep as read")[0].props.onClick();
+  await new Promise((r) => setImmediate(r));
+  tree = renderCompact();
+  assert.match(textOf(tree), /5 of 13/, "older report must keep its 5 of 13 position after Keep as read");
+  assert.match(textOf(tree), /Read/);
+  assert.match(textOf(tree), /Kept in inbox/);
+  assert.equal(findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Keep as read").length, 0);
+  assert.doesNotMatch(textOf(tree), /Fresh report 1/);
+
+  // Clicking Next advances cleanly to 6 of 13 (Recent read 1), not bottom of list!
+  findAll(tree, (n) => n.props?.["aria-label"] === "Next report")[0].props.onClick();
+  tree = renderCompact();
+  assert.match(textOf(tree), /6 of 13/);
+  assert.match(textOf(tree), /Recent read 1/);
 });

@@ -26,13 +26,33 @@ function workspaceThreadOrigin(s) {
 export function workspaceThreadNavigation(ctx, nav, scope, s) {
   let sequence = 0;
   const origin = workspaceThreadOrigin(s);
-  const activeConversation = () => {
+  const currentVisit = () => {
     const t = nav?.snapshot?.()?.entry?.target;
-    if (t?.kind !== "conversation" || !scope.valid(s) || origin !== s.origin) return null;
+    if (t?.kind !== "conversation" || !scope.valid(s)) return null;
     if (t.scope?.viewer && t.scope.viewer !== ctx.relay?.snapshot?.()?.viewer) return null;
     if (t.scope?.communityOrigin && workspaceHost(t.scope.communityOrigin) !== workspaceHost(s.origin)) return null;
+    return t;
+  };
+  const activeConversation = () => {
+    const t = currentVisit();
+    if (!t || origin !== s.origin) return null;
     return { channelId: t.inlineChannel || t.channelId, rootId: t.inline || t.threadRootId || null };
   };
+  // Selecting a job rewrites this visit, so Back from a thread, and the Jobs
+  // row, see the job that is open rather than the list it was picked from.
+  function keepPanel(panelUrl) {
+    const t = currentVisit();
+    if (!nav?.open || !t || t.detail?.target === panelUrl) return;
+    try {
+      for (const target of [t.detail?.target, panelUrl]) {
+        const url = new URL(target);
+        if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace" || url.searchParams.get("tab") !== "jobs") return;
+      }
+      if (new URL(panelUrl).searchParams.get("business") !== s.current?.businessId) return;
+      void Promise.resolve(nav.open({ ...t, detail: { ...t.detail, target: panelUrl } },
+        { replace: true, focus: "preserve", sidebar: "preserve" })).catch(() => {});
+    } catch { /* Keep the job visible when the host cannot update its history. */ }
+  }
   async function openChannelBesidePanel({ channelId, messageId, panelUrl }) {
     const attempt = ++sequence;
     const relay = ctx.relay?.snapshot?.();
@@ -41,6 +61,14 @@ export function workspaceThreadNavigation(ctx, nav, scope, s) {
         || !nav?.open || !panelUrl || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(channelId || "")) return refusal;
     if (messageId && !/^[a-f0-9]{64}$/i.test(messageId)) return { ...refusal, reason: "malformed_thread" };
     const root = messageId?.toLowerCase();
+    // Buzz replaces the whole view when it can't open a channel. Look up an
+    // unknown one the way Buzz does, and stay beside the job if it isn't there.
+    const channels = origin === s.origin ? relay.session?.channels : null;
+    if (channels?.resolve && channels.get && !channels.get(channelId)) {
+      try { await channels.resolve([channelId], { priority: "foreground" }); } catch {}
+      if (attempt !== sequence || !scope.valid(s)) return { superseded: true };
+      if (!channels.get(channelId)) return { ...refusal, canOpenChannel: false };
+    }
     try {
       // Across communities, let Buzz check membership and open the thread
       // without carrying a panel from the previous business into the next.
@@ -59,7 +87,7 @@ export function workspaceThreadNavigation(ctx, nav, scope, s) {
       return { ok: true };
     } catch { return attempt === sequence && scope.valid(s) ? refusal : { superseded: true }; }
   }
-  return { openChannelBesidePanel, activeConversation,
+  return { openChannelBesidePanel, keepPanel, activeConversation,
     subscribeConversation: notify => nav?.subscribe?.(notify) ?? (() => {}) };
 }
 
@@ -407,7 +435,7 @@ export function installWorkspace(ctx, options) {
       return {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
-        context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff }).ContextWorkspace,
+        context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
@@ -468,9 +496,14 @@ export function installWorkspace(ctx, options) {
   const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","jobs","home","reports","context","reviews","roadmap"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
+  // A chat action opens a blank editor in the reader's current workspace.
+  // The public URL never supplies a business, content, audience or save action.
+  const newContext = contextUrlFor({ mode: "new" });
+  const isNewContext = url => url === newContext;
   const parsePanel = value => {
     try {
       const url = new URL(typeof value === "string" ? value : value?.url);
+      if (isNewContext(url.href)) return { tab: "context", mode: "new" };
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;
       const params = Object.fromEntries(url.searchParams);
       return route.validate(params) ? params : null;
@@ -480,6 +513,29 @@ export function installWorkspace(ctx, options) {
     id: "workspace", title: workspaceTitle, order: 0, addressable: true, inline: false, channelPlacement: "side", matches: value => !!parsePanel(value),
     component: ({ target }) => h(Workspace, { compact: true, navigation: { target: { route: { params: parsePanel(target) } } } }),
   });
+  if (ctx.panels?.register && ctx.conversation?.registerLinkPreview) {
+    ctx.conversation.registerLink?.({
+      id: "context-new", title: "Add to Context", order: -10, matches: isNewContext,
+      component: () => h(ui.LinkChip, { label: "Add to Context" }),
+    });
+    ctx.conversation.registerLinkPreview({
+      id: "context-new", title: "Add to Context", order: -10, matches: isNewContext,
+      component: function AddContextCard({ open }) {
+        const s = useScope();
+        return h(ui.MessageCard, { label: "Add to Context" },
+          h(ui.MessageRow, {
+            avatar: h(ui.GlyphTile, { glyph: "edit", tone: "blue" }),
+            title: s.current ? "Add to " + workspaceHeading(s) + " Context" : "Add to Context",
+            subtitle: "Write a document or upload a file. You choose when to save.",
+            onOpen: () => open(), openLabel: "Open editor",
+          }));
+      },
+    });
+    ctx.agents?.addInstructions?.({
+      id: "context-new",
+      text: `When someone asks how to add a document or upload a file to business Context in Buzz, include this plain URL on its own line so they get the Add to Context card: ${newContext} . The card opens a blank editor for their selected business. Opening it does not read or save a document. Only confirm access or a save after a successful tool result.`,
+    });
+  }
   // Buzz freezes the title at registration. Retain the card ID for sidebar
   // preferences and replace only its child scope when the heading changes.
   let card, cardTitle, cardTools;

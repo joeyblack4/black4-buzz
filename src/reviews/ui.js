@@ -214,6 +214,16 @@ function reviewScreens(React, store, bridge) {
   }
 
   // ---- deciding --------------------------------------------------------------------
+  /** This item's Follow-up entry, when it is approved work still open. */
+  const followUpOf = (review, item) => {
+    for (const queue of [store.scopedQueue?.({ businessId: review.businessId }), store.queue]) {
+      const found = [...(queue?.blocked ?? []), ...(queue?.stalled ?? [])]
+        .find((entry) => entry.businessId === review.businessId && entry.assetId === review.assetId && entry.key === item.key);
+      if (found) return found;
+    }
+    return null;
+  };
+
   /** The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
   function Decide({ review, item, onReload, autoFocus, compose, setCompose, hideDecidedStatus = false }) {
     useStore();
@@ -261,7 +271,11 @@ function reviewScreens(React, store, bridge) {
         if (!extraStatus.length && !extraAction) return null;
         return h(DecisionBar, { status: extraStatus.length ? h(Stack, { gap: 2 }, ...extraStatus) : null }, extraAction);
       }
-      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), shelfLine, shelfError) },
+      const follow = decision?.verdict === "approved" ? followUpOf(review, item) : null;
+      const after = reviewAfterApproval(decision, follow);
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Strong(reviewState(item, receipt).text), after ? Line(after) : null,
+          // The agent's own report runs long and technical: one click away.
+          follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
         review.shelved ? shelfButton : null);
     }
@@ -643,29 +657,44 @@ function reviewScreens(React, store, bridge) {
     return { filterName, goalName, assigneePicker, customerPicker, goalPicker };
   }
 
-  /** The list: approved work that needs a push (quiet, at the top), then
-   * every waiting item grouped by business. Selection is explicit. */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true }) {
+  /** To decide, or Follow-up: shown once there is approved work to follow up,
+   * so finished decisions never sit among the ones still waiting. */
+  function QueueLanes({ lane, onLane, waiting, follow }) {
+    if (!follow && lane !== "follow") return null;
+    return h(Tabs, { variant: "segmented", label: "Show", value: lane, onChange: onLane,
+      items: [{ value: "decide", label: `To decide · ${waiting}` }, { value: "follow", label: `Follow-up · ${follow}` }] });
+  }
+
+  /** Approved work that isn't finished. One short line each; opening an item
+   * explains where it stands. */
+  function FollowUpList({ queue, selectedId, onOpen, filter, goal, assignee }) {
+    const { stuck, open, total } = reviewFollowUps(queue, { businessId: filter, goal, assignee });
+    const named = !filter && new Set([...stuck.entries, ...open.entries].map((entry) => entry.businessId)).size > 1;
+    const lane = (label, { entries, total: count }) => (entries.length ? h(Stack, { key: label, gap: 2 },
+      h(ListGroup, { label, count }, ...entries.map((entry) => h(SelectRow, { key: entry.decisionId, title: entry.title,
+        subtitle: [named ? entry.businessName : null, entry.why].filter(Boolean).join(" · "), meta: entry.age,
+        avatar: destinationTile(reviewDestination(entry), 28), selected: selectedId === entry.id,
+        onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) }))),
+      count > entries.length ? Caption(`Showing ${entries.length} of ${count}.`) : null) : null);
+    if (!total) return h(EmptyState, { glyph: "check", title: "Nothing to follow up", description: "Approved work that isn't finished shows here.", frame: "none" });
+    return h(Stack, { gap: 4 },
+      Note("Already approved, so there's nothing to decide. An agent still has to finish these."),
+      lane("Couldn't finish", stuck), lane("Waiting on an agent", open));
+  }
+
+  /** The decisions waiting, grouped by business. Selection is explicit.
+   * Approved work has its own list (`lane: "follow"`). */
+  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
-    const attention = [...(queue.stalled ?? []).map((entry) => ({ ...entry, why: reviewStalledWhy(entry) })),
-      ...(queue.blocked ?? []).map((entry) => ({ ...entry, why: entry.note ? `Blocked · ${entry.note}` : "Blocked" }))]
-      .filter((entry) => (!filter || entry.businessId === filter)
-        && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal))
-        && reviewMatchesAssignee(entry, assignee));
-    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee, attention });
+    const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee });
+    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee,
+      attention: [...follow.stuck.entries, ...follow.open.entries] });
+    const menus = filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, { key: "menus" }, assigneePicker, customerPicker, goalPicker) : null;
+    if (lane === "follow") return h(Stack, { gap: 4 }, menus, h(FollowUpList, { queue, selectedId, onOpen, filter, goal, assignee }));
     return h(Stack, { gap: 4 },
-      filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null,
-      attention.length ? h(ListGroup, { label: "Approved, not finished", count: attention.length, tone: "attention" },
-        ...attention.map((entry) => {
-          const entryDestination = reviewDestination(entry);
-          return h(SelectRow, { key: `a${entry.decisionId}`, title: entry.title, subtitle: entry.why, meta: entry.age, quiet: true,
-            avatar: destinationTile(entryDestination, 28),
-            chips: entryDestination?.state === "known" ? [destinationChipProps(entryDestination, true)] : undefined,
-            selected: selectedId === reviewItemId(entry.businessId, entry.assetId, entry.key),
-            onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
-        })) : null,
+      menus,
       ...groups.map((group) => h(ListGroup, { key: group.businessId, label: group.businessName, count: group.items.length },
         ...group.items.map((entry) => {
           const { question, stake } = questionOf(entry);
@@ -690,7 +719,9 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length && !attention.length ? h(EmptyState, { glyph: "inbox", title: assignee === REVIEW_ASSIGNEE_MINE ? "Nothing assigned to you" : goalName ? `Nothing waiting for ${goalName}` : filter ? `Nothing waiting for ${filterName}` : "Nothing is waiting for you", frame: "none" }) : null,
+      !groups.length ? h(EmptyState, { glyph: "inbox", title: assignee === REVIEW_ASSIGNEE_MINE ? "Nothing assigned to you" : goalName ? `Nothing to decide for ${goalName}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
+        description: follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
+        action: follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined }) : null,
       queue.truncated ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
@@ -724,5 +755,5 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, bylineWords, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), questionOf, receiptWords };
 }

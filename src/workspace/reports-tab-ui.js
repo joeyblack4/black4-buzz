@@ -42,6 +42,10 @@ function reportsScreens(React, store, helpers = {}) {
     const [details, setDetails] = React.useState(false);
 
     const positionLabel = total > 1 && position > 0 ? `${position} of ${total}` : null;
+    const menuItems = [
+      openExternal ? { label: "Open on web", onSelect: () => openExternal(url) } : null,
+      copyText ? { label: "Copy report link", onSelect: () => copyText(url, "Report link copied") } : null,
+    ].filter(Boolean);
     const header = h(ui.PanelHeader, {
       title: report.title || "Report",
       navigation: onBack ? h(ui.IconButton, { label: "Back to reports", glyph: "back", onClick: onBack }) : undefined,
@@ -54,9 +58,7 @@ function reportsScreens(React, store, helpers = {}) {
           ? h(ui.IconButton, { label: "Next report", glyph: "down", disabled: position >= total, onClick: () => onStep(1) })
           : null,
         h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setDetails(!details) }, details ? "Report" : "Details"),
-        copyText
-          ? h(ui.IconButton, { label: "Copy report link", glyph: "copy", onClick: () => copyText(url, "Report link copied") })
-          : null),
+        menuItems.length ? h(ui.Menu, { label: "More report actions", variant: "ghost", items: menuItems }) : null),
     });
 
     // Change this job: the job's own thread opens with its agent mentioned and a start in your composer; you finish and
@@ -78,19 +80,35 @@ function reportsScreens(React, store, helpers = {}) {
       : null;
 
     // A navigation request or browser mount does not prove the report was read.
-    const statusLabel = saving ? "Saving…"
-      : done ? "Done · cleared from your list"
-      : fresh ? "New · nothing to approve"
-      : "Read · nothing to approve";
+    // Keep the footer slim and horizontal so the report itself stays the focus, and make
+    // "Keep as read" (stays in inbox) unmistakably distinct from "Done" (moves out of inbox).
+    const statusNode = saving ? ui.Caption("Saving…")
+      : done ? h(ui.IconLabel, { icon: h(ui.Chip, { label: "Done" }) }, ui.Caption("Moved out of inbox"))
+      : fresh ? h(ui.IconLabel, { icon: h(ui.Chip, { label: "New", tone: "blue" }) }, compact ? null : ui.Caption("Keep as read in inbox, or move to Done"))
+      : h(ui.IconLabel, { icon: h(ui.Badge, { tone: "success" }, "Read") }, ui.Caption("Kept in inbox"));
+    const buttonSize = compact ? "sm" : "md";
     const footer = h(ui.Stack, { gap: 1 },
       warning,
       undoNotice,
       markFailure,
       navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
-      h(ui.DecisionBar, { stacked: !!compact, status: ui.Caption(statusLabel) },
-        h(ui.Button, { key: "web", variant: "outline", onClick: () => openExternal?.(url) }, "Open on web"),
-        fresh ? h(ui.Button, { key: "read", variant: "outline", disabled: saving, onClick: () => markReport("read") }, "Mark read") : null,
-        h(ui.Button, { key: "done", variant: done ? "outline" : "prominent", disabled: saving, onClick: () => markReport(done ? "new" : "done") }, done ? "Restore" : "Done")));
+      h(ui.DecisionBar, { stacked: false, status: statusNode },
+        fresh ? h(ui.Button, {
+          key: "read",
+          size: buttonSize,
+          variant: "subtle",
+          disabled: saving,
+          title: "Clear the New badge and keep this report in your inbox",
+          onClick: () => markReport("read"),
+        }, "Keep as read") : null,
+        h(ui.Button, {
+          key: "done",
+          size: buttonSize,
+          variant: done ? "outline" : "prominent",
+          disabled: saving,
+          title: done ? "Put this report back in your inbox" : "Move this report out of your inbox to Done",
+          onClick: () => markReport(done ? "new" : "done"),
+        }, done ? "Restore to inbox" : "Done")));
 
     if (!details) {
       return h(ui.Subview, { header, footer },
@@ -146,6 +164,7 @@ function reportsScreens(React, store, helpers = {}) {
     const [showDone, setShowDone] = React.useState(false);
     const [undoItem, setUndoItem] = React.useState(null);
     const [markError, setMarkError] = React.useState(null);
+    const [pinnedOrder, setPinnedOrder] = React.useState([]);
 
     React.useEffect(() => {
       setWho(params.who === "all" ? "all" : "me");
@@ -153,6 +172,7 @@ function reportsScreens(React, store, helpers = {}) {
       setReportId(params?.reportId ?? null);
       setUndoItem(null);
       setMarkError(null);
+      setPinnedOrder([]);
       if (businessId) void workStore?.loadGoals?.(businessId).catch(() => {});
     }, [businessId, params?.job, params?.reportId, params.who]);
 
@@ -168,9 +188,10 @@ function reportsScreens(React, store, helpers = {}) {
     const state = businessId ? store.stateOf(businessId, audience, jobId) : null;
     const all = (state?.reports ?? []).filter((r) => !r.voided);
     const doneCount = all.filter(reportsIsDone).length;
-    const shown = reportsFilter(all, { showDone, query: search });
+    const filtered = reportsFilter(all, { showDone, query: search });
+    const shown = pinnedOrder.length ? reportsApplyPinnedOrder(filtered, pinnedOrder) : filtered;
     const shownKey = shown.map((r) => r.id).join("\u0000");
-    const sections = reportsSections(shown);
+    const sections = reportsSections(shown, { preserveOrder: pinnedOrder.length > 0 });
     const picked = all.find((r) => r.id === reportId);
     // A missing deep link must never silently open a different report.
     const report = picked ?? (!reportId && !compact ? shown[0] : null);
@@ -184,18 +205,25 @@ function reportsScreens(React, store, helpers = {}) {
       return () => registerCommands(null);
     }, [registerCommands, jobId, who, routeId]);
     const currentIndex = report ? shown.findIndex((r) => r.id === report.id) : -1;
+    const openReport = (nextId) => {
+      setReportId(nextId);
+      setUndoItem(null);
+      if (markError && markError.reportId !== nextId) setMarkError(null);
+    };
     const stepReport = (delta) => {
       if (!shown.length) return;
       const base = currentIndex >= 0 ? currentIndex : 0;
       const next = shown[base + delta];
-      if (next) setReportId(next.id);
+      if (next) openReport(next.id);
     };
 
     const handleMarked = (as, snapshot, nextIdAfterDone) => {
       if (as === "done" && !showDone) {
-        setUndoItem(snapshot);
+        setUndoItem({ ...snapshot, contextReportId: nextIdAfterDone });
         setReportId((cur) => (cur === snapshot.id || cur == null ? nextIdAfterDone : cur));
-      } else if (undoItem?.id === snapshot.id) {
+      } else {
+        // Any non-Done action (such as keeping a report as read or restoring one) clears any
+        // prior Undo bar so a notice for a different report never lingers over the current one.
         setUndoItem(null);
       }
     };
@@ -203,12 +231,18 @@ function reportsScreens(React, store, helpers = {}) {
     const performMark = (target, as) => {
       if (!businessId || !target || store.saving?.(businessId, target.id)) return;
       setMarkError(null);
+      if (as !== "done") setUndoItem(null);
       const snapshot = {
         id: target.id,
         title: target.title || "Report",
         version: target.latestVersion,
         wasRead: target.read === true,
       };
+      // Pin the visible inbox order when marking Read so an older report stays right where
+      // the reader found it (preserving list position and `N of M`) instead of jumping away.
+      if (as === "read" && !pinnedOrder.length) {
+        setPinnedOrder(shown.filter((r) => !reportsIsDone(r)).map((r) => r.id));
+      }
       const nextIdAfterDone = compact ? null : reportsNextIdAfterDone(shown, snapshot.id);
       // Lock selection to the report being saved while in flight so wide view doesn't
       // unmount ReportDetail before a refusal can surface, and rollback keeps context.
@@ -225,7 +259,7 @@ function reportsScreens(React, store, helpers = {}) {
             setMarkError({
               reportId: snapshot.id,
               message,
-              retryLabel: "Mark read",
+              retryLabel: "Keep as read",
               retry: () => performMark({ ...target, read: false, done: false }, "read"),
             });
             say(message);
@@ -259,7 +293,7 @@ function reportsScreens(React, store, helpers = {}) {
             setMarkError({
               reportId: target.id,
               message,
-              retryLabel: "Mark read",
+              retryLabel: "Keep as read",
               retry: () => performMark({ id: target.id, title: target.title, latestVersion: target.version, read: false, done: false }, "read"),
             });
             say(message);
@@ -352,11 +386,16 @@ function reportsScreens(React, store, helpers = {}) {
       message: state.loaded ? "Couldn't refresh reports. Showing the last saved list." : state.error,
       retry: () => void load(true),
     }) : null;
-    const undoNotice = undoItem ? h(ui.Notice, { title: "Marked done" },
-      ui.Caption(undoItem.title),
-      h(ui.Actions, null,
-        h(ui.Button, { size: "sm", variant: "outline", onClick: () => undoDone() }, "Undo"),
-        h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setUndoItem(null) }, "Dismiss"))) : null;
+    // Quiet single-line Undo bar (never a large yellow Notice), strictly scoped to the
+    // immediate post-Done state so it never lingers over a different report.
+    const activeUndo = undoItem && (compact ? !picked : (!report || undoItem.contextReportId === report.id))
+      ? undoItem
+      : null;
+    const undoBar = activeUndo ? h(ui.Toolbar, {
+      trailing: h(ui.Actions, null,
+        h(ui.Button, { size: "sm", variant: "link", onClick: () => undoDone(activeUndo) }, "Undo"),
+        h(ui.IconButton, { label: "Dismiss undo", glyph: "x", onClick: () => setUndoItem(null) })),
+    }, ui.Caption(`Moved "${activeUndo.title}" to Done`)) : null;
     const markFailure = markError ? h(ui.Failure, {
       message: markError.message,
       retry: markError.retry,
@@ -375,7 +414,7 @@ function reportsScreens(React, store, helpers = {}) {
           glyph: "inbox",
           title: "No matching reports",
           description: `Nothing matched "${search.trim()}".`,
-          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => setSearch("") }, "Clear search"),
+          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setSearch(""); setUndoItem(null); setPinnedOrder([]); } }, "Clear search"),
           frame: "none",
         });
       } else if (doneCount > 0) {
@@ -383,7 +422,7 @@ function reportsScreens(React, store, helpers = {}) {
           glyph: "inbox",
           title: "All caught up",
           description: `You've cleared all ${doneCount} ${doneCount === 1 ? "report" : "reports"}. New ones show up here.`,
-          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => setShowDone(true) }, `Show done (${doneCount})`),
+          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setShowDone(true); setUndoItem(null); setPinnedOrder([]); } }, `Show done (${doneCount})`),
           frame: "none",
         });
       } else if (!jobId && who === "me") {
@@ -391,7 +430,7 @@ function reportsScreens(React, store, helpers = {}) {
           glyph: "inbox",
           title: "No reports for you yet",
           description: "When a job sends you a report, it shows up here.",
-          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setWho("all"); setReportId(null); } }, "View everyone's reports"),
+          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setWho("all"); setReportId(null); setUndoItem(null); setPinnedOrder([]); } }, "View everyone's reports"),
           frame: "none",
         });
       } else {
@@ -411,9 +450,9 @@ function reportsScreens(React, store, helpers = {}) {
         selected: !compact && report?.id === r.id,
         quiet: !reportsIsNew(r),
         chips: reportsRowChips(r),
-        onOpen: () => setReportId(r.id),
+        onOpen: () => openReport(r.id),
       });
-      const showSectionHeadings = sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done";
+      const showSectionHeadings = sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done" || sections[0]?.id === "inbox";
       listNode = h(ui.Stack, { gap: 3 },
         ...sections.map((section) => h(ui.ListGroup, {
           key: section.id,
@@ -424,33 +463,33 @@ function reportsScreens(React, store, helpers = {}) {
 
     const listHeader = h(ui.Stack, { gap: 2 },
       warning,
-      !listCollapsed ? undoNotice : null,
+      !listCollapsed ? undoBar : null,
       showMarkFailureInList ? markFailure : null,
       state?.truncated ? ui.Caption(`Showing the ${all.length} most recent reports.`) : null,
-      jobId ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setJobId(null); setReportId(null); setSearch(""); setUndoItem(null); setMarkError(null); } }, "All jobs"))
+      jobId ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setJobId(null); setReportId(null); setSearch(""); setUndoItem(null); setMarkError(null); setPinnedOrder([]); } }, "All jobs"))
         : h(ui.Tabs, {
             label: "Whose reports",
             value: who,
             variant: compact ? "segmented" : "panel",
             items: [{ value: "me", label: "For me" }, { value: "all", label: "Everyone" }],
-            onChange: (value) => { setWho(value); setReportId(null); setSearch(""); setUndoItem(null); setMarkError(null); },
+            onChange: (value) => { setWho(value); setReportId(null); setSearch(""); setUndoItem(null); setMarkError(null); setPinnedOrder([]); },
           }),
-      all.length > 4 || search ? h(ui.SearchField, { width: "100%", label: "Search reports", value: search, onChange: setSearch, placeholder: "Search reports" }) : null,
+      all.length > 4 || search ? h(ui.SearchField, { width: "100%", label: "Search reports", value: search, onChange: (val) => { setSearch(val); setUndoItem(null); setPinnedOrder([]); }, placeholder: "Search reports" }) : null,
       doneCount
-        ? h(ui.Actions, null, h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`))
+        ? h(ui.Actions, null, h(ui.Button, { variant: "ghost", size: "sm", onClick: () => { setShowDone((on) => !on); setUndoItem(null); setPinnedOrder([]); } }, showDone ? "Hide done" : `Show done (${doneCount})`))
         : null);
 
     if (reportId && state?.loaded && !state.loading && !warning && !picked) {
       return h(ui.PanelBody, null, h(ui.EmptyState, {
         title: "Report unavailable", description: "This report isn't in the current list.",
-        action: h(ui.Button, { onClick: () => setReportId(null) }, "Back to reports"),
+        action: h(ui.Button, { onClick: () => openReport(null) }, "Back to reports"),
       }));
     }
     if (compact) {
       if (picked && report) {
         return h(ReportDetail, {
           compact, group, report, businessId, session, openTab, copyText, warning,
-          undoNotice,
+          undoNotice: null,
           markFailure,
           position: currentIndex + 1,
           total: shown.length,
@@ -470,7 +509,7 @@ function reportsScreens(React, store, helpers = {}) {
     const detail = (narrow) => report
       ? h(ReportDetail, {
           compact: narrow, group, report, businessId, session, openTab, copyText, warning,
-          undoNotice: listCollapsed || narrow ? undoNotice : null,
+          undoNotice: listCollapsed || narrow ? undoBar : null,
           markFailure: (narrow || listCollapsed || markError?.reportId === report.id) ? markFailure : null,
           position: currentIndex + 1,
           total: shown.length,
@@ -483,7 +522,7 @@ function reportsScreens(React, store, helpers = {}) {
       : h(ui.PanelBody, null,
           h(ui.Stack, { gap: 3 },
             warning,
-            listCollapsed ? undoNotice : null,
+            listCollapsed ? undoBar : null,
             listCollapsed ? markFailure : null,
             state?.loading ? h(ui.Skeleton, { layout: "item" }) : h(ui.EmptyState, {
               glyph: "inbox",
@@ -497,7 +536,7 @@ function reportsScreens(React, store, helpers = {}) {
         label: "Black 4 reports",
         listHeader,
         list: listNode,
-        listFooter: shown.length ? ui.Caption("J / K step · D done · R mark read") : undefined,
+        listFooter: shown.length ? ui.Caption("J / K step · R keep as read · D done") : undefined,
         detail,
         showing: Boolean(picked),
         collapsed: listCollapsed,

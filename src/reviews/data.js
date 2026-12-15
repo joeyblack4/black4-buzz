@@ -234,6 +234,44 @@ function reviewStalledWhy(entry) {
   return `Not started · ${who ?? "nobody has picked it up"}`;
 }
 
+/** Approved work that still needs someone, for the Follow-up list: nothing in
+ * it waits for a decision. Work an agent reported it could not finish comes
+ * first (its group says so; `why` adds who it waits on). `total` is the server's count when nothing was filtered out (it lists
+ * only the newest), else what is shown. */
+function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+  const lane = (entries, count, stuck) => {
+    const all = Array.isArray(entries) ? entries : [];
+    const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
+      && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+    return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
+      why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
+      total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
+  };
+  const stuck = lane(queue?.blocked, queue?.blockedTotal, true);
+  const open = lane(queue?.stalled, queue?.stalledTotal, false);
+  return { stuck, open, total: stuck.total + open.total };
+}
+
+/** What an approved item's state means, in one plain sentence: approving
+ * gives permission, and an agent still has to make the change. `follow` is
+ * the item's Follow-up entry when it has one. Null when there is nothing to add. */
+function reviewAfterApproval(decision, follow = null) {
+  if (decision?.verdict !== "approved") return null;
+  const who = follow?.waitingOn ? ` Waiting on ${plain(follow.waitingOn, 80)}.` : "";
+  const status = decision.executionStatus;
+  if (status === "completed") return decision.releaseOutcome === "did_not_go_live" ? "The agent finished its work, but the change isn't live." : null;
+  if (status === "not_applicable") return null;
+  if (status === "blocked") {
+    return `${decision.releaseOutcome === "went_live" ? "The change is live, but the agent couldn't finish checking it."
+      : decision.releaseOutcome === "did_not_go_live" ? "The agent couldn't make this change, so it isn't live."
+        : "The agent couldn't finish this change."} Your team's approval is saved, so there's nothing to decide here.${who}`;
+  }
+  if (follow?.attempt === "ran") return `The change ran, but nobody has confirmed the result yet.${who}`;
+  if (follow?.attempt === "uncertain") return `The change may have run. Nobody has checked the result yet.${who}`;
+  if (status === "in_progress") return follow ? `An agent started this change but hasn't reported back.${who}` : "An agent is making the change now.";
+  return `Approving gives permission. An agent still has to make the change${follow ? `, and nobody has started it.${who}` : "."}`;
+}
+
 /** The queue grouped by business, in the order businesses first appear. */
 function reviewGroups(queue) {
   const groups = new Map();
@@ -561,7 +599,7 @@ function reviewState(item, receipt) {
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
   if (decision.verdict === "rejected") return { tone: "done", text: `Rejected${by}` };
   const run = { pending: "waiting to run", in_progress: "running", completed: decision.releaseOutcome === "did_not_go_live" ? "done, not live" : "done",
-    blocked: "blocked", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
+    blocked: "couldn't finish", not_applicable: "nothing to run" }[decision.executionStatus] ?? "waiting to run";
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 

@@ -36,6 +36,42 @@ function jobsWriteRemembered(businessId, patch) {
   } catch {}
 }
 
+/** The two questions the Jobs filters answer, the same for every business:
+ * what type (Projects, Recurring) and what state (Needs attention, Paused).
+ * Every choice always shows, zero included. Type totals never move; the
+ * states count within the chosen type, so a number is what its click shows. */
+export function jobsFilterCounts(jobs, type = "all") {
+  const typed = jobs.filter((job) => jobsOfType(job, type));
+  return { all: jobs.length, projects: jobs.filter(workIsProject).length, recurring: jobs.filter((job) => !workIsProject(job)).length,
+    attention: typed.filter(workNeedsAttention).length, paused: typed.filter((job) => job.status === "paused").length };
+}
+function jobsOfType(job, type) { return type === "all" || (type === "projects") === workIsProject(job); }
+function jobsInState(job, state) { return state === "any" || (state === "paused" ? job.status === "paused" : workNeedsAttention(job)); }
+
+/** The filters as last left for a business. Before they were two choices, one
+ * word held both ("attention" for any type). */
+export function jobsFilterFrom(remembered) {
+  const last = remembered?.filter;
+  const type = ["projects", "recurring"].includes(remembered?.type ?? last) ? remembered?.type ?? last : "all";
+  const state = ["attention", "paused"].includes(remembered?.state ?? last) ? remembered?.state ?? last : "any";
+  return { type, state };
+}
+
+/** A long agent note as one plain line: no Markdown marks, no lone heading,
+ * its first sentence when that says enough. `more`: the note holds more than
+ * the line does, so its row can open it. */
+export function jobsNoteLine(text, max = 140) {
+  const raw = String(text ?? "").trim();
+  const plainLine = (line) => line.replace(/^\s*(?:#{1,6}|>|[-*+]|\d+[.)])\s+/, "").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|`)/g, "").replace(/\s+/g, " ").trim();
+  const lines = raw.split(/\n+/).filter((line) => line.trim() && !/^\s*(?:```|[-*_]{3,}\s*$)/.test(line));
+  const body = lines.length > 1 && /^\s*#{1,6}\s/.test(lines[0]) ? lines.slice(1) : lines;
+  const first = plainLine(body[0] ?? "");
+  const sentence = /^.{24,}?[.!?](?=\s)/.exec(first)?.[0] ?? first;
+  const line = workUpdateHeadline(sentence, max);
+  return { line, more: line !== raw };
+}
+
 // The quick link stores only the public thread address. Never infer
 // visibility from a cached channel name or copy private message text.
 export function workspacePublicThread(session, current) {
@@ -56,8 +92,10 @@ function jobsScreens(React, store, helpers = {}) {
   const reportsStore = helpers.reportsStore ?? null;
   const openChannel = typeof helpers.openChannel === "function" ? helpers.openChannel : null;
   const openChannelBesidePanel = typeof helpers.openChannelBesidePanel === "function" ? helpers.openChannelBesidePanel : null;
+  const keepPanel = typeof helpers.keepPanel === "function" ? helpers.keepPanel : null;
   const activeConversation = typeof helpers.activeConversation === "function" ? helpers.activeConversation : null;
   const subscribeConversation = typeof helpers.subscribeConversation === "function" ? helpers.subscribeConversation : null;
+  const Markdown = helpers.Markdown ?? null;
   const openPanelUrl = typeof helpers.openPanelUrl === "function" ? helpers.openPanelUrl : null;
   const HostThread = typeof helpers.Thread === "function" ? helpers.Thread : null;
   const ReviewDock = typeof helpers.ReviewDock === "function" ? helpers.ReviewDock : null;
@@ -120,6 +158,9 @@ function jobsScreens(React, store, helpers = {}) {
   const staleLine = (retry) => h(ui.Stack, { gap: 1 },
     h(ui.QuietLine, { glyph: "refresh" }, "Couldn't refresh just now. Showing what last loaded."),
     h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: retry }, "Retry")));
+  /** A note in full, as Buzz draws a message (its headings, lists and links). */
+  const fullNote = (text, session) => Markdown ? h(Markdown, { content: text, session })
+    : h(ui.Stack, { gap: 2 }, ...String(text).split(/\n{2,}/).map((part, index) => h(React.Fragment, { key: index }, ui.Paragraph(part.trim()))));
   const back = (onBack, label = "Back to jobs") => h(ui.IconButton, { label, glyph: "back", onClick: onBack });
 
   function jobRow(job, onOpen, selected = false, session = null, businessReviews = [], goalsData = null, { compact = false } = {}) {
@@ -289,6 +330,8 @@ function jobsScreens(React, store, helpers = {}) {
     const [showResolved, setShowResolved] = React.useState(false);
     const [showDecidedReviews, setShowDecidedReviews] = React.useState(false);
     const [expandedRun, setExpandedRun] = React.useState(null);
+    const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
+    const [allReviews, setAllReviews] = React.useState(false);
     const [showPrompt, setShowPrompt] = React.useState(false);
     // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
     const [activePane, setActivePane] = React.useState(null);
@@ -314,7 +357,10 @@ function jobsScreens(React, store, helpers = {}) {
       setShowDecidedReviews(false);
       setShowPrompt(false);
       setExpandedRun(null);
-      setActivePane(null);
+      setOpenNote(null);
+      setAllReviews(false);
+      const pane = compact ? null : jobsReadRemembered(businessId)?.pane;
+      setActivePane(pane?.jobId === jobId ? { kind: "thread", key: pane.key } : null);
       setNavFailure(null);
       setError("");
     }, [businessId, jobId]);
@@ -425,7 +471,10 @@ function jobsScreens(React, store, helpers = {}) {
     const openThreadOrEmbed = (target) => {
       if (!target?.channelId) return;
       if (canEmbedThread && target.messageId) {
-        setActivePane({ kind: "thread", key: `${target.channelId}:${target.messageId}` });
+        const key = `${target.channelId}:${target.messageId}`;
+        setActivePane({ kind: "thread", key });
+        // Back from Channels returns to the thread that was being read.
+        jobsWriteRemembered(businessId, { pane: { jobId, key } });
         return;
       }
       openChannelKeepJob(target);
@@ -669,28 +718,75 @@ function jobsScreens(React, store, helpers = {}) {
       const source = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
       const uThread = source?.messageId ? source : null;
       const uLink = workMatchUpdateLink(u, links);
-      const chips = [
-        { label: WORK_UPDATE_LABELS[u.kind] ?? u.kind, tone: WORK_UPDATE_TONES[u.kind] },
-        uLink ? { label: uLink.shortLabel || uLink.label, glyph: "link" } : null,
-      ].filter(Boolean);
       const openAction = uThread
         ? () => openThreadOrEmbed(uThread)
         : (uLink && openExternal ? () => openExternal(uLink.url) : undefined);
-      return h(ui.SelectRow, {
-        key: u.id,
-        title: workUpdateHeadline(u.body, 150) || u.body,
-        subtitle: [u.agent, uThread?.label].filter(Boolean).join(" · ") || undefined,
-        meta: workAgo(u.createdAt, now()) ?? undefined,
-        chips,
-        onOpen: openAction,
-      });
+      const note = jobsNoteLine(u.body);
+      const open = openNote === u.id;
+      // Ordinary progress is the norm: only a decision or a release is worth a chip.
+      const marked = u.kind !== "moving" && WORK_UPDATE_TONES[u.kind];
+      // A note longer than its line opens in place; a short one goes where it points.
+      return h(React.Fragment, { key: u.id },
+        h(ui.SelectRow, {
+          title: note.line || WORK_UPDATE_LABELS[u.kind] || "Update",
+          subtitle: [marked ? null : WORK_UPDATE_LABELS[u.kind] ?? "Update", u.agent, uThread?.label].filter(Boolean).join(" · ") || undefined,
+          meta: workAgo(u.createdAt, now()) ?? undefined,
+          selected: open,
+          chips: [marked ? { label: WORK_UPDATE_LABELS[u.kind] ?? u.kind, tone: WORK_UPDATE_TONES[u.kind] } : null,
+            uLink ? { label: uLink.shortLabel || uLink.label, glyph: "link" } : null].filter(Boolean),
+          onOpen: note.more ? () => setOpenNote(open ? null : u.id) : openAction,
+        }),
+        open ? h(ui.ContextBox, { label: "Full note" }, h(ui.Stack, { gap: 2 }, fullNote(u.body, session),
+          openAction ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: openAction }, uThread ? "Open thread" : "Open link")) : null)) : null);
     };
     const brief = workBriefSummary(full ?? job);
+    // A run in one line; its full result, threads and reviews open below it.
+    const runRow = (run) => {
+      const agent = agents.find(run.agent);
+      const expanded = expandedRun === run.id;
+      const reviews = jobRev.items.filter((rev) => run.reviewIds.includes(rev.id));
+      return h(React.Fragment, { key: run.id },
+        h(ui.SelectRow, {
+          avatar: agent ? agentAvatar(agent) : h(ui.GlyphTile, { glyph: "clock" }),
+          title: JOBS_RUN_WORD[run.state] ?? run.state,
+          subtitle: expanded ? agent?.name || run.agent : jobsNoteLine(run.summary).line || run.model,
+          meta: workAgo(run.finishedAt ?? run.startedAt, now()) ?? undefined,
+          selected: expanded,
+          chips: [run.threads.length ? { label: `${run.threads.length} thread${run.threads.length === 1 ? "" : "s"}` } : null,
+            reviews.length ? { label: `${reviews.length} review${reviews.length === 1 ? "" : "s"}`, glyph: "decisions" } : null].filter(Boolean),
+          onOpen: () => setExpandedRun(expanded ? null : run.id),
+        }),
+        expanded ? h(ui.ContextBox, { label: "Run result" },
+          run.summary ? fullNote(run.summary, session) : ui.Paragraph("No summary was recorded for this run."),
+          ...run.threads.map((ref, i) => h(ui.SelectRow, {
+            key: ref.key, title: ref.name ? `Open thread in ${ref.label}` : "Open thread", subtitle: ref.hasCustomTitle ? ref.title : undefined, meta: run.threads.length > 1 ? String(i + 1) : undefined,
+            onOpen: () => openThreadOrEmbed(ref),
+          })),
+          ...reviews.map((rev) => h(ui.SelectRow, {
+            key: rev.id, title: rev.title, meta: "Review", onOpen: () => openReview(rev),
+          })),
+          !run.threads.length ? ui.Caption("No thread recorded for this run.") : null) : null);
+    };
     const openReview = (rev) => {
       if (!rev?.id) return;
       const url = rev.reviewUrl || `${WORK_ORIGIN}/r/${encodeURIComponent(rev.id)}`;
       if (helpers.openCoreReview) void helpers.openCoreReview(url, rev.id, businessId);
       else openTab?.("reviews", { businessId, params: { asset: rev.id, job: job.id } });
+    };
+    const reviewGroup = (label, reviews, { count = reviews.length, tone, chips } = {}) => {
+      if (!reviews.length) return null;
+      const shown = allReviews ? reviews : reviews.slice(0, compact ? 5 : 10);
+      return h(ui.Stack, { gap: 2 },
+        h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => h(ui.SelectRow, {
+          key: rev.id,
+          title: rev.title || "Untitled review",
+          subtitle: jobsNoteLine(rev.latestNote, 110).line || reviewsTabProducerLine(rev.producer) || undefined,
+          meta: reviewsTabFormatAge(rev.updatedAt),
+          chips: chips?.(rev),
+          onOpen: () => openReview(rev),
+        }))),
+        shown.length < reviews.length
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllReviews(true) }, `Show all ${reviews.length}`)) : null);
     };
     const openReportItem = (rep) => {
       if (!rep?.id) return;
@@ -809,85 +905,42 @@ function jobsScreens(React, store, helpers = {}) {
       brief
         ? h(ui.ContextBox, { label: isProject ? "Current brief" : "Summary" }, ui.Paragraph(brief))
         : null,
-      // Reviews for this job: keep ALL 2–5+ reviews (waiting, in motion, decided) visible in context
-      // and open any of them right inside the Job workspace without losing Job context.
+      // This job's reviews, always in the same place under the brief: what needs a
+      // decision, what was approved but isn't finished, then the decided ones.
       jobRev.total > 0
         ? h(ui.Stack, { gap: 2 },
-            waiting.length > 0
-              ? h(ui.ListGroup, { label: "Waiting on a decision", count: jobRev.waiting || waiting.length, tone: "attention" },
-                  ...waiting.slice(0, compact ? 5 : 15).map((rev) => {
-                    const pending = Number(rev.pendingDecisions ?? 0);
-                    return h(ui.SelectRow, {
-                      key: rev.id,
-                      title: rev.title || "Untitled review",
-                      subtitle: rev.latestNote || reviewsTabProducerLine(rev.producer) || undefined,
-                      meta: reviewsTabFormatAge(rev.updatedAt),
-                      chips: [{ label: `${pending} waiting`, tone: "amber" }],
-                      onOpen: () => openReview(rev),
-                    });
-                  }))
-              : null,
-            inMotionReviews.length > 0
-              ? h(ui.ListGroup, { label: "Approved · in motion", count: inMotionReviews.length },
-                  ...inMotionReviews.slice(0, compact ? 3 : 10).map((rev) => {
-                    return h(ui.SelectRow, {
-                      key: rev.id,
-                      title: rev.title || "Untitled review",
-                      subtitle: rev.latestNote || reviewsTabProducerLine(rev.producer) || undefined,
-                      meta: reviewsTabFormatAge(rev.updatedAt),
-                      chips: [{ label: "In motion", tone: "blue" }],
-                      onOpen: () => openReview(rev),
-                    });
-                  }))
-              : null,
+            reviewGroup("Reviews to decide", waiting, { count: jobRev.waiting || waiting.length, tone: "attention",
+              chips: (rev) => Number(rev.pendingDecisions) > 1 ? [{ label: `${rev.pendingDecisions} decisions`, tone: "amber" }] : undefined }),
+            reviewGroup("Approved, not finished", inMotionReviews),
             waiting.length === 0 && inMotionReviews.length === 0
-              ? h(ui.Stack, { gap: 2 },
-                  h(ui.SectionTitle, { title: `Reviews (${jobRev.total})` }),
-                  h(ui.Group, null, h(ui.Row, {
-                    icon: h(ui.Glyph, { name: "check" }),
-                    title: "Nothing waiting on a decision",
-                    description: `All ${jobRev.total} review${jobRev.total === 1 ? "" : "s"} from this job have been decided.`,
-                    trailing: h(ui.Button, { size: "sm", variant: "outline", onClick: () => setShowDecidedReviews((v) => !v) },
-                      showDecidedReviews ? "Hide" : `Show (${decidedReviews.length})`),
-                  })))
+              ? h(ui.Group, null, h(ui.Row, {
+                  icon: h(ui.Glyph, { name: "check" }),
+                  title: "No reviews waiting",
+                  description: `${decidedReviews.length === 1 ? "The 1 review" : `All ${decidedReviews.length} reviews`} from this job ${decidedReviews.length === 1 ? "is" : "are"} decided.`,
+                }))
               : null,
-            decidedReviews.length > 0 && (waiting.length > 0 || inMotionReviews.length > 0)
+            decidedReviews.length > 0
               ? h(ui.Actions, null,
-                  h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setShowDecidedReviews((v) => !v) },
-                    showDecidedReviews ? `Hide decided (${decidedReviews.length})` : `Show decided (${decidedReviews.length})`))
+                  h(ui.Button, { size: "sm", variant: "ghost", "aria-expanded": showDecidedReviews, onClick: () => setShowDecidedReviews((v) => !v) },
+                    showDecidedReviews ? "Hide decided reviews" : `Show decided reviews (${decidedReviews.length})`))
               : null,
-            showDecidedReviews && decidedReviews.length > 0
-              ? h(ui.ListGroup, { label: "Decided", count: decidedReviews.length },
-                  ...decidedReviews.slice(0, 10).map((rev) => {
-                    return h(ui.SelectRow, {
-                      key: rev.id,
-                      title: rev.title || "Untitled review",
-                      subtitle: rev.latestNote || reviewsTabProducerLine(rev.producer) || undefined,
-                      meta: reviewsTabFormatAge(rev.updatedAt),
-                      chips: [{ label: "Decided" }],
-                      onOpen: () => openReview(rev),
-                    });
-                  }))
-              : null,
-            openTab && jobRev.total > 1
-              ? h(ui.Actions, null,
-                  h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openTab("reviews", { businessId, params: { job: job.id } }) },
-                    `Open all ${jobRev.total} in Reviews`))
-              : null)
-        : null,
+            showDecidedReviews ? reviewGroup("Decided reviews", decidedReviews) : null)
+        : !compact && outputs.reviews
+          ? h(ui.Group, null, h(ui.Row, { icon: h(ui.Glyph, { name: "decisions" }), title: "No reviews yet", description: "Work this job needs approved shows here." }))
+          : null,
       // Open questions & blockers: full-width cards with actions cleanly below the text,
       // and resolved items tucked inside a quiet collapsible disclosure.
       (openQuestions.length > 0 || resolvedQuestions.length > 0 || recentResolved)
         ? h(ui.Stack, { gap: 2 },
             recentResolved
               ? h(ui.QuietLine, { glyph: "circleCheck" },
-                  `Resolved: ${recentResolved.item.body.length > 80 ? `${recentResolved.item.body.slice(0, 79)}…` : recentResolved.item.body}`,
+                  `Resolved: ${jobsNoteLine(recentResolved.item.body, 80).line}`,
                   " ",
                   h(ui.Button, { size: "text", variant: "link", disabled: busy, onClick: () => void reopenQuestion(recentResolved.item) }, "Reopen"))
               : null,
             resolving
               ? h(ui.Notice, { title: resolving.kind === "blocker" ? "Resolve this blocker?" : "Resolve this open question?" },
-                  ui.Line(resolving.body),
+                  ui.Line(jobsNoteLine(resolving.body, 220).line),
                   h(ui.TextField, {
                     label: "Resolution note",
                     optional: true,
@@ -906,13 +959,17 @@ function jobsScreens(React, store, helpers = {}) {
               ? h(ui.ListGroup, { label: "Open questions & blockers", count: openQuestions.length, tone: "attention", spaced: true },
                   ...openQuestions.map((u) => {
                     const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
+                    const note = jobsNoteLine(u.body, 220);
+                    const open = openNote === u.id;
                     return h(ui.ItemCard, {
                       key: u.id,
                       glyph: "alert",
                       tone: "amber",
-                      title: u.body,
+                      title: note.line,
                       meta: [WORK_UPDATE_LABELS[u.kind] ?? u.kind, u.agent, uThread?.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
+                      children: open ? fullNote(u.body, session) : null,
                       actions: [
+                        note.more ? h(ui.Button, { key: "note", size: "sm", variant: "subtle", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Hide full note" : "Full note") : null,
                         uThread
                           ? h(ui.Button, { key: "thread", size: "sm", variant: "subtle", onClick: () => openThreadOrEmbed(uThread) }, uThread.label || "Thread")
                           : null,
@@ -928,7 +985,7 @@ function jobsScreens(React, store, helpers = {}) {
                       key: u.id,
                       glyph: "check",
                       tone: "green",
-                      title: u.body,
+                      title: jobsNoteLine(u.body, 220).line,
                       meta: ["Resolved", u.agent, workAgo(u.resolvedAt ?? u.createdAt, now())].filter(Boolean).join(" · "),
                       actions: [
                         h(ui.Button, { key: "reopen", size: "sm", variant: "ghost", disabled: busy, onClick: () => void reopenQuestion(u) }, "Reopen"),
@@ -1077,7 +1134,7 @@ function jobsScreens(React, store, helpers = {}) {
                 ? h(ui.SelectRow, {
                     key: latest.id,
                     title: latest.title || "Untitled report",
-                    subtitle: latest.latestNote || reviewsTabProducerLine(latest.producer) || undefined,
+                    subtitle: jobsNoteLine(latest.latestNote, 110).line || reviewsTabProducerLine(latest.producer) || undefined,
                     meta: activeReport && activeReport.id === latest.id ? "Open" : reviewsTabFormatAge(latest.updatedAt),
                     selected: Boolean(activeReport && activeReport.id === latest.id),
                     chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : reportsIsDone(latest) ? [{ label: "Done" }] : undefined,
@@ -1094,32 +1151,10 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.ListGroup, null, ...timeline.map(activityRow)))
         : null,
       runs.length
-        ? h(ui.ListGroup, { label: "Latest runs", count: runs.length },
-            ...runs.map((run) => {
-              const agent = agents.find(run.agent);
-              const expanded = expandedRun === run.id;
-              const reviews = jobRev.items.filter((rev) => run.reviewIds.includes(rev.id));
-              return h(ui.Stack, { gap: 2, key: run.id },
-                h(ui.SelectRow, {
-                  avatar: agent ? agentAvatar(agent) : h(ui.GlyphTile, { glyph: "clock" }),
-                  title: JOBS_RUN_WORD[run.state] ?? run.state,
-                  subtitle: expanded ? agent?.name || run.agent : run.summary || run.model,
-                  meta: workAgo(run.finishedAt ?? run.startedAt, now()) ?? undefined,
-                  selected: expanded,
-                  chips: run.threads.length ? [{ label: `${run.threads.length} thread${run.threads.length === 1 ? "" : "s"}` }] : undefined,
-                  onOpen: () => setExpandedRun(expanded ? null : run.id),
-                }),
-                expanded ? h(ui.ContextBox, { label: "Run result" },
-                  ui.Paragraph(run.summary || "No summary was recorded for this run."),
-                  ...run.threads.map((ref, i) => h(ui.SelectRow, {
-                    key: ref.key, title: ref.name ? `Open thread in ${ref.label}` : "Open thread", subtitle: ref.hasCustomTitle ? ref.title : undefined, meta: run.threads.length > 1 ? String(i + 1) : undefined,
-                    onOpen: () => openThreadOrEmbed(ref),
-                  })),
-                  ...reviews.map((rev) => h(ui.SelectRow, {
-                    key: rev.id, title: rev.title, meta: "Review", onOpen: () => openReview(rev),
-                  })),
-                  !run.threads.length ? ui.Caption("No thread recorded for this run.") : null) : null);
-            }))
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.ListGroup, { label: "Latest runs" }, ...runs.slice(0, 3).map(runRow)),
+            runs.length > 3 ? h(ui.Disclosure, { title: `Earlier runs (${runs.length - 3})`, glyph: "clock" },
+              h(ui.ListGroup, null, ...runs.slice(3).map(runRow))) : null)
         : fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
       !isProject
         ? (() => {
@@ -1446,7 +1481,7 @@ function jobsScreens(React, store, helpers = {}) {
     const remembered = params.view === "list" ? null : jobsReadRemembered(businessId);
     const [view, setView] = React.useState(params?.view === "skills" ? "skills" : "jobs");
     const [jobId, setJobId] = React.useState(compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null));
-    const [filter, setFilter] = React.useState(remembered?.filter ?? "all"); // "all" | "projects" | "recurring" | "attention" | "paused"
+    const [filter, setFilter] = React.useState(() => jobsFilterFrom(remembered)); // { type: all|projects|recurring, state: any|attention|paused }
     const visibleJob = React.useRef(null);
     visibleJob.current = jobId;
     const [goalFilter, setGoalFilter] = React.useState(params?.goal ?? null);
@@ -1469,17 +1504,18 @@ function jobsScreens(React, store, helpers = {}) {
       if (businessId && nextId) jobsWriteRemembered(businessId, { jobId: nextId });
     }, [businessId]);
 
-    const selectFilter = React.useCallback((nextFilter) => {
-      setFilter(nextFilter);
-      if (businessId) jobsWriteRemembered(businessId, { filter: nextFilter });
-    }, [businessId]);
+    const selectFilter = (patch) => {
+      const next = { ...filter, ...patch };
+      setFilter(next);
+      if (businessId) jobsWriteRemembered(businessId, { ...next, filter: undefined });
+    };
 
     React.useEffect(() => { if (params?.linkThread) { setLinkDraft({ url: params.linkThread, channelName: params.linkChannel ?? "", title: params.linkTitle ?? "" }); setView("jobs"); setForceShowList(true); } }, [params?.linkThread, params?.linkChannel, params?.linkTitle]);
     React.useEffect(() => { if (params?.newJob) { setCreating({ goalPath: params.newJob === "1" ? null : params.newJob }); setJobId(null); } }, [params?.newJob]);
     React.useEffect(() => {
       if (params?.goal) {
         setGoalFilter(params.goal);
-        setFilter("all");
+        setFilter(jobsFilterFrom(null));
         setSearch("");
         setView("jobs");
         setCreating(null);
@@ -1543,16 +1579,46 @@ function jobsScreens(React, store, helpers = {}) {
       const lower = String(goalFilter).toLowerCase();
       return (Array.isArray(job.goalPaths) ? job.goalPaths : []).some((p) => String(p).toLowerCase() === lower);
     };
-    const scopedJobs = goalFilter && data ? workAllJobs(data).filter(matchesGoal) : null;
-    const counts = scopedJobs
-      ? {
-          jobs: scopedJobs.length,
-          projects: scopedJobs.filter(workIsProject).length,
-          recurring: scopedJobs.filter((j) => !workIsProject(j)).length,
-          attention: scopedJobs.filter(workNeedsAttention).length,
-          paused: scopedJobs.filter((j) => j.status === "paused").length,
-        }
-      : workCounts(data);
+    const scopedJobs = workAllJobs(data).filter(matchesGoal);
+    const counts = jobsFilterCounts(scopedJobs, filter.type);
+    // The same choices in every business, a goal's jobs included.
+    const filters = [
+      h(ui.Tabs, {
+        key: "type",
+        variant: "segmented",
+        label: "Type of job",
+        value: filter.type,
+        items: [
+          { value: "all", label: `All (${counts.all})` },
+          { value: "projects", label: `Projects (${counts.projects})` },
+          { value: "recurring", label: `Recurring (${counts.recurring})` },
+        ],
+        onChange: (type) => selectFilter({ type }),
+      }),
+      h(ui.FilterPills, {
+        key: "state",
+        label: "Status",
+        value: filter.state,
+        items: [
+          { value: "any", label: "Any status" },
+          { value: "attention", label: `Needs attention (${counts.attention})` },
+          { value: "paused", label: `Paused (${counts.paused})` },
+        ],
+        onChange: (state) => selectFilter({ state: state === filter.state ? "any" : state }),
+      }),
+    ];
+    const noMatch = (query) => {
+      const kind = filter.type === "projects" ? "projects" : filter.type === "recurring" ? "recurring jobs" : "jobs";
+      const filtered = filter.type !== "all" || filter.state !== "any";
+      return h(ui.EmptyState, {
+        glyph: query || filter.state !== "attention" ? "search" : "check",
+        title: query ? "No matching jobs" : filter.state === "attention" ? (filter.type === "all" ? "Nothing needs attention" : `No ${kind} need attention`)
+          : filter.state === "paused" ? `No paused ${kind}` : `No ${kind} yet`,
+        description: query ? `Nothing${filtered ? " with these filters" : ""} matched "${query}".` : filter.state === "any" ? groupHint(filter.type) : undefined,
+        frame: "none",
+        action: filtered ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", state: "any" }) }, "Show all jobs") : undefined,
+      });
+    };
     const groupHint = (key) => (
       key === "projects"
         ? "One-time work with a finish line."
@@ -1601,10 +1667,10 @@ function jobsScreens(React, store, helpers = {}) {
         return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, openExternal })));
       }
       const cq = search.trim().toLowerCase();
-      let groups = (data ? workJobListGroups(data, filter) : [])
+      let groups = (data ? workJobListGroups(data, filter.type) : [])
         .map((group) => ({
           ...group,
-          jobs: group.jobs.filter((job) => matchesGoal(job) && (!cq || `${job.name ?? ""} ${job.summary ?? ""} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase().includes(cq))),
+          jobs: group.jobs.filter((job) => matchesGoal(job) && jobsInState(job, filter.state) && (!cq || `${job.name ?? ""} ${job.summary ?? ""} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase().includes(cq))),
         }))
         .filter((group) => group.jobs.length > 0);
       if (currentConv?.rootId) {
@@ -1620,25 +1686,14 @@ function jobsScreens(React, store, helpers = {}) {
       return h(ui.PanelBody, null,
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
         goalFilterBanner,
-        counts.jobs > 0
+        counts.all > 0
           ? h(ui.Stack, { gap: 2 },
-              counts.jobs > 4 ? h(ui.SearchField, { width: "100%", label: "Filter jobs", placeholder: "Search jobs or channels", value: search, onChange: setSearch }) : null,
-              h(ui.FilterPills, {
-                label: "Filter jobs",
-                value: filter,
-                items: [
-                  { value: "all", label: "All" },
-                  ...(counts.projects > 0 ? [{ value: "projects", label: `Projects (${counts.projects})` }] : []),
-                  ...(counts.recurring > 0 && counts.projects > 0 ? [{ value: "recurring", label: `Recurring (${counts.recurring})` }] : []),
-                  ...(counts.attention > 0 ? [{ value: "attention", label: `Attention (${counts.attention})` }] : []),
-                  ...(counts.paused > 0 ? [{ value: "paused", label: `Paused (${counts.paused})` }] : []),
-                ],
-                onChange: selectFilter,
-              }))
+              counts.all > 4 ? h(ui.SearchField, { width: "100%", label: "Search jobs", placeholder: "Search jobs or channels", value: search, onChange: setSearch }) : null,
+              ...filters)
           : null,
         !data && state.loading ? h(ui.Skeleton, { layout: "list" })
           : !data && state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) })
-          : !counts.jobs
+          : !counts.all
             ? h(ui.EmptyState, {
                 glyph: "clock",
                 title: "No jobs yet",
@@ -1647,12 +1702,7 @@ function jobsScreens(React, store, helpers = {}) {
                 action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
               })
             : !groups.length
-              ? h(ui.EmptyState, {
-                  glyph: "search",
-                  title: "No matching jobs",
-                  description: cq ? `Nothing matched "${search.trim()}".` : "No jobs match this filter.",
-                  frame: "none",
-                })
+              ? noMatch(search.trim())
               : h(ui.Stack, { gap: 4 },
                   ...groups.map((group) => h(ui.ListGroup, {
                     key: group.key,
@@ -1661,18 +1711,21 @@ function jobsScreens(React, store, helpers = {}) {
                     hint: groupHint(group.key),
                     count: group.jobs.length,
                     tone: group.jobs.some(workNeedsAttention) ? "attention" : undefined,
-                  }, ...group.jobs.map((job) => jobRow(job, (picked) => selectJob(picked.id), false, session, businessReviews, data, { compact: true }))))));
+                  }, ...group.jobs.map((job) => jobRow(job, (picked) => {
+                    selectJob(picked.id);
+                    keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: { job: picked.id } }));
+                  }, false, session, businessReviews, data, { compact: true }))))));
     }
 
     // Full-screen workspace mode: Projects & Recurring cleanly separated, Goal labels on rows,
     // no dangling Skill folders row, and live embedded Buzz thread split beside the Job brief.
     const q = search.trim().toLowerCase();
-    const rawGroups = data ? workJobListGroups(data, filter) : [];
+    const rawGroups = data ? workJobListGroups(data, filter.type) : [];
     const groups = rawGroups
       .map((group) => ({
         ...group,
         jobs: group.jobs.filter((job) => {
-          if (!matchesGoal(job)) return false;
+          if (!matchesGoal(job) || !jobsInState(job, filter.state)) return false;
           if (!q) return true;
           const goalText = workGoalLabelsForJob(data, job).map((g) => g.title).join(" ");
           const hay = `${job.name ?? ""} ${job.summary ?? ""} ${job.lastResult?.agent ?? ""} ${job.assigneeName ?? ""} ${goalText} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase();
@@ -1686,6 +1739,7 @@ function jobsScreens(React, store, helpers = {}) {
     visibleJob.current = effectiveJobId;
 
     const listHeader = h(ui.Stack, { gap: 2 },
+      goalFilterBanner,
       linkDraft?.url
         ? h(ui.Notice, { title: "Pick a job to link this thread to" },
             ui.Line(linkDraft.title || linkDraft.url),
@@ -1693,29 +1747,15 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New project job"),
               h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkDraft(null) }, "Cancel")))
         : null,
-      counts.jobs > 4
-        ? h(ui.SearchField, { width: "100%", label: "Filter jobs", placeholder: "Search jobs, projects, or goals…", value: search, onChange: setSearch })
+      counts.all > 4
+        ? h(ui.SearchField, { width: "100%", label: "Search jobs", placeholder: "Search jobs, projects, or goals…", value: search, onChange: setSearch })
         : null,
-      counts.jobs > 0
-        ? h(ui.Tabs, {
-            variant: "segmented",
-            label: "Filter jobs",
-            value: filter,
-            items: [
-              { value: "all", label: `All (${counts.jobs})` },
-              ...(counts.projects > 0 ? [{ value: "projects", label: `Projects (${counts.projects})` }] : []),
-              ...(counts.recurring > 0 && counts.projects > 0 ? [{ value: "recurring", label: `Recurring (${counts.recurring})` }] : []),
-              ...(counts.attention > 0 ? [{ value: "attention", label: `Attention (${counts.attention})` }] : []),
-              ...(counts.paused > 0 ? [{ value: "paused", label: `Paused (${counts.paused})` }] : []),
-            ],
-            onChange: selectFilter,
-          })
-        : null);
+      ...(counts.all > 0 ? filters : []));
 
     let listNode;
     if (!data && state.loading) listNode = h(ui.Skeleton, { layout: "list" });
     else if (!data && state.error) listNode = h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) });
-    else if (!counts.jobs) {
+    else if (!counts.all) {
       listNode = h(ui.EmptyState, {
         glyph: "clock",
         title: "No jobs yet",
@@ -1724,15 +1764,9 @@ function jobsScreens(React, store, helpers = {}) {
         action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
       });
     } else if (!groups.length) {
-      listNode = h(ui.EmptyState, {
-        glyph: "search",
-        title: "No matching jobs",
-        description: q ? `Nothing matched "${search.trim()}".` : "No jobs match this filter.",
-        frame: "none",
-      });
+      listNode = noMatch(search.trim());
     } else {
       listNode = h(ui.Stack, { gap: 4 },
-        goalFilterBanner,
         ...groups.map((group) => h(ui.ListGroup, {
           key: group.key,
           label: group.label,
@@ -1799,7 +1833,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     return h(ui.Split, {
       label: "Black 4 jobs",
-      listHeader: counts.jobs > 0 ? listHeader : undefined,
+      listHeader: counts.all > 0 || goalFilterBanner || linkDraft?.url ? listHeader : undefined,
       list: h(ui.Stack, { gap: 4 },
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
         listNode),

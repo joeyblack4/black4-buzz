@@ -316,6 +316,39 @@ test("opening another thread carries the job, honors host refusal and ignores a 
   scope.dispose();
 });
 
+test("a picked job rewrites its visit and an unavailable channel never leaves it", async () => {
+  const sim = harness(admin);
+  const scope = workspaceSession(sim);
+  await tick();
+  const origin = a.buzzCommunity.communityId, viewer = "c".repeat(64), opened = [];
+  const url = job => "https://app.black4.ai/buzz-workspace?tab=jobs&business=alpine" + job;
+  let known = new Set(["work"]), target = { version: 1, kind: "conversation", channelId: "work", scope: { viewer, communityOrigin: origin },
+    inline: "a".repeat(64), detail: { target: url("&view=list"), rootId: "a".repeat(64) } };
+  const channels = { get: id => known.has(id) ? { id } : undefined,
+    resolve: async ([id]) => { if (id === "offline") throw new Error("offline"); if (id === "public") known.add(id); } };
+  sim.ctx.relay.snapshot = () => ({ viewer, origin, session: { channels } });
+  const nav = { snapshot: () => ({ entry: { target } }), open: async (t, options) => { opened.push([t, options]); target = t; return { status: "opened" }; } };
+  const { keepPanel, openChannelBesidePanel: jump } = workspaceThreadNavigation(sim.ctx, nav, scope, scope.snapshot());
+  const before = target;
+  keepPanel(url("&job=p"));
+  keepPanel(url("&job=p"));
+  assert.deepEqual(opened, [[{ ...before, detail: { ...before.detail, target: url("&job=p") } }, { replace: true, focus: "preserve", sidebar: "preserve" }]]);
+  for (const channelId of ["private", "offline"]) {
+    assert.deepEqual(await jump({ channelId, messageId: "b".repeat(64), panelUrl: url("&job=p") }), { ok: false, reason: "inaccessible", canOpenChannel: false });
+  }
+  assert.equal(opened.length, 1);
+  assert.equal((await jump({ channelId: "public", messageId: "b".repeat(64), panelUrl: url("&job=p") })).ok, true);
+  target = { ...before, detail: { target: "https://example.org/other" } };
+  keepPanel(url("&job=q"));
+  assert.equal(opened.length, 2, "another plugin's panel is left alone");
+  target = { ...before, detail: { target: url("&view=list").replace("tab=jobs","tab=reports") } };
+  keepPanel(url("&job=q"));
+  target = before;
+  keepPanel(url("&job=q").replace("business=alpine","business=brook"));
+  assert.equal(opened.length, 2, "keepPanel cannot replace Reports or target another business");
+  scope.dispose();
+});
+
 test("quick linking requires verified public channel metadata and an exact thread", () => {
   const current = { channelId: "sales", rootId: "b".repeat(64) };
   const resolve = change => workspacePublicThread({ channels: { list: () => ({ channels: [

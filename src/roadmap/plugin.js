@@ -5665,8 +5665,11 @@ export function apply(ctx, mountWorkspace = null) {
       return `${card.command === command.id ? "Saved to Roadmap" : "Already on Roadmap"} · ${columnName(card.column)}: ${card.title}`;
     },
   });
+  // Desktop-plugin-local #roadmap tools only (ADR-023): Customer Roadmap
+  // (list_roadmap_items / save_roadmap_item) rules live in Black 4 MCP so
+  // cloud and local agents behave identically.
   ctx.agents.addInstructions({
     id: "roadmap-capture",
-    text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Customer roadmap tickets carry both a human owner (ownerPubkey/ownerName) and an executing agent (agentPubkey/agentName) so both stay intact on the card together. When someone asks what is on the roadmap for them or their team, call list_roadmap_items filtered by their ownerPubkey, your agentPubkey, or the businessId. Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with businessId, title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), ownerPubkey/ownerName and/or agentPubkey/agentName when assigned, and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
+    text: "For the Black 4 Public Roadmap plugin tools in Black 4's #roadmap channel, use roadmap_search_product to search public roadmap items, call roadmap_search before adding a card, and call roadmap_capture when your owner says “Add that to the roadmap”. Customer business roadmaps use Black 4 MCP (list_roadmap_items / save_roadmap_item).",
   });
 }

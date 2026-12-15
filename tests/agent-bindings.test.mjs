@@ -85,7 +85,7 @@ test("works for and can use, in Buzz's words", () => {
   assert.equal(bindingCanUse(by(f, "Dana's assistant"), context(f, f.viewers.dana)).line, "Within your access: Shopify (read), Google Analytics (read)");
   assert.equal(bindingCanUse(by(f, "Coder"), c).line, "Answers Black 4 staff only.");
   assert.match(bindingCanUse(by(f, "Front Desk"), c).line, /^Uses the team's tools/);
-  assert.equal(bindingCanUse(by(f, "Maya's helper"), c).line, "Everything Maya can use");
+  assert.equal(bindingCanUse(by(f, "Maya's helper"), c).line, "All company tools Maya can use");
 });
 
 test("accepting is not approving personal accounts: the two stay separate steps, and null never reads as 'not approved' to Admins", () => {

@@ -247,7 +247,7 @@ function bindingCanUse(binding, { people = [], names = BINDING_TOOL_NAMES, provi
   }
   const who = bindingWho(binding.principal?.email, { people, viewerEmail });
   const tools = binding.tools;
-  if (!tools || tools.all) return { line: `Everything ${who.can} use`, chips: [], items: [], readOnly: false };
+  if (!tools || tools.all) return { line: `All company tools ${who.can} use`, chips: [], items: [], readOnly: false };
   const readOnly = Array.isArray(tools.readOnly) ? tools.readOnly : [];
   const items = bindingToolEntries(tools.allowed ?? [], { readOnlyIds: readOnly, names, providers });
   const chips = items.map((item) => item.label);
@@ -452,13 +452,13 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
   const tools = draft.allTools === true ? [] : (draft.tools ?? []).map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: toolNames }));
   if (who.you) return [
     "It's yours: nobody needs to accept it.",
-    draft.allTools === true ? "It can use everything you can use, from its next request."
+    draft.allTools === true ? "It can use all the company tools you can use, from its next request."
       : tools.length ? `It can use ${tools.join(" and ")} within your access, from its next request.` : "It works within your access, from its next request.",
     bindingPersonalSetup(who),
   ];
   return [
     `${first} gets a request to accept. Until then it keeps working as it does now.`,
-    draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
+    draft.allTools === true ? `Once ${first} accepts, it can use all the company tools ${first} can use.`
       : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
     bindingPersonalSetup(who),
   ];

@@ -462,22 +462,19 @@ def run_enroll(d, session):
     return {"ok": False, "code": str(reply.get("code") or "failed")[:40], "error": str(reply.get("error") or "enrollment failed")[:300]}
 
 
-def enroll(d, session):
-    """Enroll the agent with its owner's sign-in session (the plugin got it in
-    the owner's browser): fi-gate.mjs exchanges it for an agent grant and saves
-    fi-grant.json. An agent already running without a gate restarts so it goes
-    through one; a running gate picks the new grant up at its next assertion.
-    Returns (expiresAt, restarted)."""
+def enroll_locked(d, session):
+    """Connect under the agent's lifecycle lock, shared with background renewal."""
     if not isinstance(session, str) or not SESSION_RE.fullmatch(session): fail("the sign-in session is not valid")
+    was_rejected = bool(grant_rejected(d))
     reply = run_enroll(d, session)
     if not reply["ok"]: raise Fail(f"{reply['error']} [{reply['code']}]")
-    restarted = False
-    with agent_lock(d):
-        if _running_ungated(d):
-            stop(d)
-            _start(d)
-            restarted = True
-    return reply["expiresAt"], restarted
+    (d / "fi-renew.json").unlink(missing_ok=True)
+    (d / "fi-grant-rejected.json").unlink(missing_ok=True)
+    restarted = _running_ungated(d) or (was_rejected and bool(running(d)))
+    if restarted:
+        stop(d)
+        _start(d)
+    return reply["expiresAt"], bool(restarted)
 
 
 # The box renews grants itself. After a Connect, the owner's Builderlab session
@@ -541,16 +538,15 @@ def grant_rejected(d, now=None):
     return None
 
 
-def drop_rejected_grant(d, reason, now=None):
+def drop_rejected_grant_locked(d, reason, now=None):
     """Stop a zombie agent whose sign-in grant was rejected so Buzz stops
     showing it as Running and prompts its owner to reconnect."""
     now = time.time() if now is None else now
-    with agent_lock(d):
-        (d / "fi-grant.json").unlink(missing_ok=True)
-        (d / "fi-grant-rejected.json").unlink(missing_ok=True)
-        if running(d):
-            stop(d)
-        waiting_for_signin(d, now)
+    (d / "fi-grant.json").unlink(missing_ok=True)
+    (d / "fi-grant-rejected.json").unlink(missing_ok=True)
+    if running(d):
+        stop(d)
+    waiting_for_signin(d, now)
     log_line("supervisor", f"stopped {d.name[:8]} (sign-in rejected: {reason}); waiting for its owner to reconnect")
 
 
@@ -567,7 +563,9 @@ def keep_session(owner, session, expires_at, now=None):
     if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not now + 60 < expires_at <= now + SESSION_MAX_S: return False
     private_dir(ROOT / "signins")
     private_dir(ROOT / "signins" / "builderlab")
-    write_private(kept_session_file(owner), json.dumps({"session": session, "expiresAt": int(expires_at)}))
+    path = kept_session_file(owner)
+    with file_lock(path.with_suffix(".lock")):
+        write_private(path, json.dumps({"session": session, "expiresAt": int(expires_at)}))
     return True
 
 
@@ -580,8 +578,14 @@ def kept_session(owner, now=None):
     return kept if kept["expiresAt"] > now + 60 else None
 
 
-def forget_session(owner):
-    if isinstance(owner, str) and HEX64.match(owner): kept_session_file(owner).unlink(missing_ok=True)
+def forget_session(owner, expected=None):
+    if not isinstance(owner, str) or not HEX64.match(owner): return
+    path = kept_session_file(owner)
+    if not path.parent.exists(): return
+    with file_lock(path.with_suffix(".lock")):
+        # A sibling may have saved a replacement while this request was in flight.
+        if expected is None or read_json(path, None) == expected:
+            path.unlink(missing_ok=True)
 
 
 def renew_state(d):
@@ -614,6 +618,11 @@ def spawn_renew(d, now):
 
 
 def renew_signin(d, now=None):
+    with agent_lock(d):
+        _renew_signin_locked(d, now)
+
+
+def _renew_signin_locked(d, now=None):
     """Renew one agent's grant with its owner's kept session. When the current
     grant was already rejected by the sign-in server (401 invalid_grant), a
     successful renewal restarts the agent immediately and a refused/missing
@@ -625,7 +634,7 @@ def renew_signin(d, now=None):
     kept = kept_session(owner, now)
     if not kept:
         if rejected:
-            drop_rejected_grant(d, "no_session", now)
+            drop_rejected_grant_locked(d, "no_session", now)
         return
     reply = run_enroll(d, kept["session"])
     if reply["ok"]:
@@ -633,21 +642,19 @@ def renew_signin(d, now=None):
         (d / "fi-grant-rejected.json").unlink(missing_ok=True)
         log_line("supervisor", f"renewed the sign-in of {d.name[:8]} until {time.strftime('%Y-%m-%d', time.gmtime(reply['expiresAt']))}")
         if rejected and running(d):
-            with agent_lock(d):
-                if running(d):
-                    stop(d)
-                    _start(d)
+            stop(d)
+            _start(d)
             log_line("supervisor", f"restarted {d.name[:8]} after recovering rejected sign-in")
     elif reply["code"] in SESSION_ENDED:
-        forget_session(owner)
+        forget_session(owner, expected=kept)
         log_line("supervisor", f"Builderlab ended the sign-in of owner {owner[:8]} [{reply['code']}]; renewals wait for them to connect again")
         if rejected:
-            drop_rejected_grant(d, reply["code"], now)
+            drop_rejected_grant_locked(d, reply["code"], now)
     elif reply["code"] in AGENT_REFUSED:
         write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "stopped": reply["code"]}))
         log_line("supervisor", f"Builderlab refused to renew {d.name[:8]} [{reply['code']}]; it waits for its owner to connect it again")
         if rejected:
-            drop_rejected_grant(d, reply["code"], now)
+            drop_rejected_grant_locked(d, reply["code"], now)
     else:
         log_line("supervisor", f"renewing {d.name[:8]} failed [{reply['code']}]; trying again within the hour")
 
@@ -750,7 +757,7 @@ def signin_ready(d, s, now=None):
             (d / "fi-grant-rejected.json").unlink(missing_ok=True)
             log_line("supervisor", f"connected the sign-in of {d.name[:8]} with its owner's kept session")
             return
-        if reply["code"] in SESSION_ENDED: forget_session(owner)
+        if reply["code"] in SESSION_ENDED: forget_session(owner, expected=kept)
         elif reply["code"] in AGENT_REFUSED:
             write_private(d / "fi-renew.json", json.dumps({**renew_state(d), "stopped": reply["code"]}))
         log_line("supervisor", f"could not connect the sign-in of {d.name[:8]} [{reply['code']}]")
@@ -770,9 +777,8 @@ def relay_url(d, s, scheme):
     return f"{scheme}://" + s["community"].split("://", 1)[1]
 
 
-class agent_lock:
-    """Serialises start/stop of one agent between SSH calls and the supervisor."""
-    def __init__(self, d): self.path = d / "lock"
+class file_lock:
+    def __init__(self, path): self.path = path
     def __enter__(self):
         self.f = open(self.path, "a")
         fcntl.flock(self.f, fcntl.LOCK_EX)
@@ -780,6 +786,11 @@ class agent_lock:
     def __exit__(self, *exc):
         fcntl.flock(self.f, fcntl.LOCK_UN)
         self.f.close()
+
+
+def agent_lock(d):
+    """Serialise the agent lifecycle between host requests and the supervisor."""
+    return file_lock(d / "lock")
 
 
 # ---------------------------------------------------------------- harnesses
@@ -6450,24 +6461,16 @@ def handle(req):
         # The owner's sign-in session, from the plugin: exchanged for the
         # agent's grant, then kept for renewals when the plugin says when it ends.
         session = req.get("session")
-        was_rejected = bool(grant_rejected(d))
-        expires, restarted = enroll(d, session)
-        (d / "fi-renew.json").unlink(missing_ok=True)
-        (d / "fi-grant-rejected.json").unlink(missing_ok=True)
-        if was_rejected and not restarted and running(d):
-            with agent_lock(d):
-                if running(d):
-                    stop(d)
-                    _start(d)
-                    restarted = True
         owner = owner_of(s)
-        renews = keep_session(owner, session, req.get("sessionExpiresAt"))
-        # An agent that was waiting for this (needsSignin) starts now.
         started = {}
-        if s.get("auth") and not running(d) and restarts(d).get("signin"):
-            (d / "restarts.json").unlink(missing_ok=True)
-            try: started = {"pid": start(d)}
-            except Fail as e: started = {"pid": None, "startError": str(e)[:300]}
+        with agent_lock(d):
+            expires, restarted = enroll_locked(d, session)
+            renews = keep_session(owner, session, req.get("sessionExpiresAt"))
+            if s.get("auth") and not running(d) and restarts(d).get("signin"):
+                (d / "restarts.json").unlink(missing_ok=True)
+                try: started = {"pid": _start(d)}
+                except Fail as e: started = {"pid": None, "startError": str(e)[:300]}
+        if started:
             # Its profile was refused while it had no sign-in (see activate):
             # publish it now, or Buzz shows the agent as a bare key.
             ok, detail = publish_profile(d)
@@ -6477,25 +6480,19 @@ def handle(req):
         reconnected = []
         if owner:
             for other in agent_dirs():
-                if other == d: continue
-                other_s = read_settings(other)
-                if not other_s.get("auth") or owner_of(other_s) != owner: continue
-                waiting = bool(restarts(other).get("signin"))
-                rejected = bool(grant_rejected(other))
-                missing = not (other / "fi-grant.json").exists() and requires_signin(other_s.get("community") or "") is True
-                if not (waiting or rejected or missing): continue
+                if other == d or owner_of(read_settings(other)) != owner: continue
                 try:
-                    enroll(other, session)
-                    (other / "fi-renew.json").unlink(missing_ok=True)
-                    (other / "fi-grant-rejected.json").unlink(missing_ok=True)
-                    if not running(other):
-                        (other / "restarts.json").unlink(missing_ok=True)
-                        start(other)
-                    elif rejected:
-                        with agent_lock(other):
-                            if running(other):
-                                stop(other)
-                                _start(other)
+                    with agent_lock(other):
+                        other_s = read_settings(other)
+                        if not other_s.get("auth") or owner_of(other_s) != owner: continue
+                        waiting = bool(restarts(other).get("signin"))
+                        rejected = bool(grant_rejected(other))
+                        missing = not (other / "fi-grant.json").exists() and requires_signin(other_s.get("community") or "") is True
+                        if not (waiting or rejected or missing): continue
+                        enroll_locked(other, session)
+                        if not running(other):
+                            (other / "restarts.json").unlink(missing_ok=True)
+                            _start(other)
                     reconnected.append(other.name)
                     log_line("supervisor", f"reconnected sibling {other.name[:8]} after owner {owner[:8]} signed in")
                 except Fail as e:

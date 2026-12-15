@@ -2490,7 +2490,9 @@ export function apply(ctx) {
         dispose() {
           if (staffExtension !== extension) return;
           staffExtension = null;
-          businessWorkspace?.syncCard();
+          // Staff also lets go because Core itself is closing. Buzz then refuses
+          // the new card, and an error here would keep the next Core from starting.
+          try { businessWorkspace?.syncCard(); } catch (error) { note("Black 4 card unavailable: " + String(error?.message ?? error)); }
           setStaffPanelShown(false);
           applyHostScope();
         },

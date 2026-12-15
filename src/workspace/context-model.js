@@ -284,23 +284,9 @@ function contextPickBusiness(businesses = [], { requestedId, communityOrigin, re
   return active[0];
 }
 
-/** Short human age ("just now", "5m ago", "2h ago", "Dec 10"). */
+/** Use the same relative times as Jobs and Goals. */
 function contextFormatAge(iso, now = Date.now()) {
-  const ms = typeof iso === "number" ? iso : Date.parse(String(iso ?? ""));
-  if (!Number.isFinite(ms)) return "—";
-  const sec = Math.max(0, Math.round((now - ms) / 1000));
-  if (sec < 45) return "just now";
-  const min = Math.round(sec / 60);
-  if (min < 60) return `${min}m ago`;
-  const hr = Math.round(min / 60);
-  if (hr < 36) return `${hr}h ago`;
-  const days = Math.round(hr / 24);
-  if (days < 14) return `${days}d ago`;
-  try {
-    return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric" });
-  } catch {
-    return `${days}d ago`;
-  }
+  return workAgo(iso, now) ?? "—";
 }
 
 /** Human byte size ("420 B", "3.4 KB"). */

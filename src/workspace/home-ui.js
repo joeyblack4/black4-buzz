@@ -9,21 +9,20 @@ function homeScreens(React, store, helpers = {}) {
 
   function useGoals(businessId) {
     useWorkStore(React, store);
-    React.useEffect(() => {
-      if (businessId) void store.loadGoals(businessId).catch(() => {});
-    }, [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
     return store.goals(businessId);
   }
 
-  const back = (onBack, label = "Back to Home") => h(ui.IconButton, { label, glyph: "back", onClick: onBack });
+  const back = (onBack, label = "All goals") => h(ui.BackButton, { label, onClick: onBack });
 
   // ---- New goal / edit goal ---------------------------------------------------
-  function GoalForm({ businessId, goal = null, onDone, onCancel, openTab }) {
+  function GoalForm({ businessId, goal = null, onDone, onCancel, onUnsaved }) {
     const [title, setTitle] = React.useState(goal?.title ?? "");
     const [measure, setMeasure] = React.useState(goal?.description ?? "");
     const [details, setDetails] = React.useState("");
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
+    useUnsavedText(React, onUnsaved, title !== (goal?.title ?? "") || measure !== (goal?.description ?? "") || Boolean(details.trim()));
 
     const save = async (event) => {
       event?.preventDefault?.();
@@ -46,20 +45,16 @@ function homeScreens(React, store, helpers = {}) {
       }
     };
 
-    const header = h(ui.PanelHeader, {
-      title: goal ? "Change goal" : "New goal",
-      navigation: back(onCancel, "Cancel"),
-    });
+    const header = h(ui.PanelHeader, { navigation: back(onCancel, goal ? "Back to goal" : undefined), hideTrailing: true });
     return h(ui.Subview, { header },
       h(ui.PanelBody, null,
         h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
-          h(ui.TextField, { label: "Goal", description: "One line, like Grow online revenue.", rows: 2, maxLength: 200, value: title, onChange: setTitle, autoFocus: true, disabled: saving }),
-          h(ui.TextField, { label: "How you'd know", description: "The number that tells you it worked, like online revenue $41k to $51k a month.", rows: 3, value: measure, onChange: setMeasure, disabled: saving }),
+          h(ui.TitleBlock, { title: goal ? "Change this goal" : "New goal" }),
+          h(ui.TextField, { label: "What do you want to happen?", placeholder: "Grow online sales", rows: 2, maxLength: 200, value: title, onChange: setTitle, autoFocus: true, disabled: saving }),
+          h(ui.TextField, { label: "How will you know it worked?", placeholder: "Online sales go from $41,000 to $51,000 a month", rows: 2, value: measure, onChange: setMeasure, disabled: saving }),
           goal
-            ? h(ui.QuietLine, { glyph: "bulb" },
-                "The goal's full write-up is a Context document. ",
-                openTab ? h(ui.Button, { size: "text", variant: "link", onClick: () => openTab("context", { params: { path: goal.path } }) }, "Open it in Context") : null)
-            : h(ui.TextField, { label: "Why it matters", optional: true, description: "Deadline, what counts, anything an agent should know.", rows: 5, value: details, onChange: setDetails, disabled: saving }),
+            ? null
+            : h(ui.TextField, { label: "Anything else agents should know?", optional: true, placeholder: "The deadline, why it matters, what doesn't count", rows: 4, value: details, onChange: setDetails, disabled: saving }),
           error ? ui.ErrorLine(error) : null,
           h(ui.Actions, null,
             h(ui.Button, { variant: "prominent", loading: saving, onClick: save }, goal ? "Save goal" : "Add goal"),
@@ -69,97 +64,70 @@ function homeScreens(React, store, helpers = {}) {
   function jobRow(job, onOpen) {
     const health = workHealth(job);
     const isProject = workIsProject(job);
-    const chips = [];
-    if (isProject) chips.push({ label: "Project", tone: "blue" });
-    if (isProject && Number(job.threadCount ?? 0) > 0) {
-      chips.push({ label: `${job.threadCount} thread${job.threadCount === 1 ? "" : "s"}` });
-    }
-    if (workMissingSkills(job).length) chips.push({ label: "Skills off", tone: "amber", glyph: "alert" });
     return h(ui.SelectRow, {
       key: job.id,
       avatar: h(ui.GlyphTile, { glyph: isProject ? "sparkles" : "clock", tone: isProject ? "blue" : undefined }),
       title: job.name,
-      subtitle: isProject ? (workBriefSummary(job, 140) || workResultText(job, now())) : workResultText(job, now()),
-      meta: health.word,
-      chips: chips.length ? chips : undefined,
+      subtitle: jobsListSubtitle(job, now()),
+      meta: workQuietHealth(job) ? jobsListWhen(job, now()) : health.word,
+      chips: workMissingSkills(job).length ? [{ label: "A skill it needs is off", tone: "amber", glyph: "alert" }] : undefined,
       onOpen: () => onOpen(job),
     });
   }
 
   // ---- One goal ---------------------------------------------------------------
-  function GoalDetail({ businessId, goal, onBack, onEdit, openTab, openExternal }) {
+  function GoalDetail({ businessId, goal, onBack, onEdit, openTab }) {
     const [showAllJobs, setShowAllJobs] = React.useState(false);
-    const jobs = (Array.isArray(goal.jobs) ? goal.jobs : []).slice()
-      .sort((a, b) => (workHealth(a).rank - workHealth(b).rank) || String(a.name).localeCompare(String(b.name)));
-    const projects = jobs.filter(workIsProject);
-    const recurring = jobs.filter((job) => !workIsProject(job));
-    const goalRef = goal.id || goal.path;
-    const openJob = (picked) => openTab?.("jobs", { params: { job: picked.id } });
-    const openAllInJobs = () => openTab?.("jobs", { params: { goal: goalRef, view: "list" } });
-    const VISIBLE_LIMIT = 6;
-    const visibleRecurring = showAllJobs ? recurring : recurring.slice(0, VISIBLE_LIMIT);
-    const hiddenRecurring = Math.max(0, recurring.length - visibleRecurring.length);
+    const SHOWN = 8;
+    const jobs = workJobListGroups({ unlinkedJobs: Array.isArray(goal.jobs) ? goal.jobs : [] }).flatMap((group) => group.jobs);
+    const shown = showAllJobs || jobs.length <= SHOWN + 1 ? jobs : jobs.slice(0, SHOWN);
+    const newJob = () => openTab?.("jobs", { params: { newJob: goal.path } });
+    const menu = [
+      { label: "Change goal", onSelect: onEdit },
+      ...(goal.path && openTab ? [{ label: "Read the full goal", onSelect: () => openTab("context", { params: { path: goal.path } }) }] : []),
+    ];
     const header = h(ui.PanelHeader, {
-      title: goal.title || goal.path,
       navigation: back(onBack),
-      actions: h(ui.Button, { size: "sm", variant: "subtle", onClick: onEdit }, "Edit"),
+      actions: h(ui.Actions, null,
+        h(ui.Button, { size: "sm", variant: "outline", onClick: newJob }, "New job"),
+        h(ui.Menu, { label: "More goal actions", variant: "ghost", items: menu })),
     });
     return h(ui.Subview, { header },
-      h(ui.PanelBody, null,
-        goal.description ? ui.Paragraph(goal.description) : ui.Line("No measure yet: say how you'd know it worked."),
-        h(ui.ChipRow, null,
-          h(ui.Chip, { label: `${jobs.length} job${jobs.length === 1 ? "" : "s"}`, glyph: "clock", tone: jobs.length ? "blue" : "neutral" }),
-          h(ui.StatusBadge, { tone: workGoalTone(goal) }, workGoalSummary(goal))),
-        h(ui.Actions, null,
-          jobs.length && openTab
-            ? h(ui.Button, { size: "sm", variant: "prominent", onClick: openAllInJobs }, `Open ${jobs.length} job${jobs.length === 1 ? "" : "s"} in Jobs`)
-            : null,
-          goal.path && openTab
-            ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openTab("context", { params: { path: goal.path } }) }, "Goal doc")
-            : null,
-          h(ui.Button, { size: "sm", variant: jobs.length ? "outline" : "prominent", onClick: () => openTab?.("jobs", { params: { newJob: goal.path } }) }, "New job")),
-        projects.length
-          ? h(ui.ListGroup, {
-              label: "Projects toward this goal",
-              hint: "Ad-hoc, multi-thread initiatives working toward a finish line.",
-              count: projects.length,
-            },
-              ...projects.map((job) => jobRow(job, openJob)))
-          : null,
-        recurring.length
-          ? h(ui.ListGroup, {
-              label: projects.length ? "Recurring jobs toward this goal" : "Jobs toward this goal",
-              hint: "Ongoing routines that run on a schedule toward this goal.",
-              count: recurring.length,
-              trailing: hiddenRecurring > 0 && openTab
-                ? h(ui.Button, { size: "text", variant: "link", onClick: openAllInJobs }, "See all in Jobs")
-                : null,
-            },
-              ...visibleRecurring.map((job) => jobRow(job, openJob)),
-              hiddenRecurring > 0
-                ? h(ui.SelectRow, {
-                    key: "show-more",
-                    title: `Show ${hiddenRecurring} more job${hiddenRecurring === 1 ? "" : "s"}`,
-                    subtitle: "Or open in Jobs to search and filter",
-                    meta: `${recurring.length} total`,
-                    quiet: true,
-                    onOpen: () => setShowAllJobs(true),
-                  })
-                : null)
-          : null,
-        !jobs.length ? ui.Line("No job works toward this goal yet.") : null));
+      h(ui.PanelBody, { narrow: true },
+        h(ui.TitleBlock, { title: goal.title || goal.path }),
+        goal.description ? ui.Paragraph(goal.description)
+          : h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", onClick: onEdit }, "Say how you'll know it worked")),
+        jobs.length
+          ? h(ui.Stack, { gap: 2 },
+              h(ui.ListGroup, { label: "Jobs working on it" }, ...shown.map((job) => jobRow(job, (picked) => openTab?.("jobs", { params: { job: picked.id, from: goal.id || goal.path } })))),
+              shown.length < jobs.length
+                ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setShowAllJobs(true) }, `Show all ${jobs.length}`)) : null)
+          : h(ui.EmptyState, { glyph: "clock", title: "Nothing is working on this yet", description: "Start a job and an agent can help you get there.", frame: "none",
+              action: h(ui.Button, { variant: "prominent", onClick: newJob }, "New job") })));
   }
 
   // ---- Home overview ------------------------------------------------------------
   function HomeView({ businessId, business, registerCommands, params = {}, openTab, openExternal }) {
     const state = useGoals(businessId);
     const [view, setView] = React.useState(() => (params?.goal ? { kind: "goal", ref: params.goal } : null));
+    const [editing, setEditing] = React.useState(false);
     React.useEffect(() => {
       if (!registerCommands) return;
-      registerCommands({ getParams: () => view?.ref ? { goal: view.ref } : {} });
+      registerCommands({ editing, getParams: () => view?.ref ? { goal: view.ref } : {} });
       return () => registerCommands(null);
-    }, [registerCommands, view?.ref]);
+    }, [registerCommands, view?.ref, editing]);
     React.useEffect(() => { if (params?.goal) setView({ kind: "goal", ref: params.goal }); }, [params?.goal]);
+
+    // A goal that isn't in the list is looked for once more before the screen says so.
+    const [checked, setChecked] = React.useState(null);
+    const missing = view?.kind === "goal" && state.data && !workFindGoal(state.data, view.ref) ? view.ref : null;
+    React.useEffect(() => {
+      if (!missing || !businessId) return undefined;
+      let live = true;
+      const done = () => { if (live) setChecked(missing); };
+      store.loadGoals(businessId, { force: true, after: true }).then(done, done);
+      return () => { live = false; };
+    }, [missing, businessId]);
 
     if (!businessId) {
       return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "search", title: "Pick a business", description: "Choose a business at the top to see its goals and jobs.", frame: "none" }));
@@ -171,12 +139,21 @@ function homeScreens(React, store, helpers = {}) {
     }
 
     const goal = view?.ref ? workFindGoal(data, view.ref) : null;
+    const showGoals = () => setView(null);
+    if (view?.kind === "goal" && !goal) {
+      // A link can be newer than what is loaded: wait for the read under way before saying it's gone.
+      const header = h(ui.PanelHeader, { navigation: back(showGoals) });
+      return h(ui.Subview, { header }, h(ui.PanelBody, null, checked !== view.ref
+        ? h(ui.Skeleton, { layout: "item" })
+        : h(ui.EmptyState, { glyph: "search", title: "This goal isn't here", description: "It may have been renamed or removed, or it belongs to another business.", frame: "none",
+            action: h(ui.Button, { size: "sm", variant: "outline", onClick: showGoals }, "Show all goals") })));
+    }
     if (view?.kind === "new") {
-      return h(GoalForm, { businessId, openTab, onCancel: () => setView(null),
+      return h(GoalForm, { businessId, onUnsaved: setEditing, onCancel: () => setView(null),
         onDone: (saved) => setView({ kind: "goal", ref: saved.path }) });
     }
     if (view?.kind === "edit" && goal) {
-      return h(GoalForm, { businessId, goal, openTab, onCancel: () => setView({ kind: "goal", ref: goal.id }), onDone: () => setView({ kind: "goal", ref: goal.id }) });
+      return h(GoalForm, { businessId, goal, onUnsaved: setEditing, onCancel: () => setView({ kind: "goal", ref: goal.id }), onDone: () => setView({ kind: "goal", ref: goal.id }) });
     }
     if (view?.kind === "goal" && goal) {
       return h(GoalDetail, {
@@ -187,38 +164,31 @@ function homeScreens(React, store, helpers = {}) {
     }
 
     const goals = Array.isArray(data?.goals) ? data.goals : [];
-
-    return h(ui.PanelBody, null,
+    const newGoal = h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal");
+    const body = h(ui.PanelBody, null,
       state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }) : null,
       goals.length
-        ? h(ui.ListGroup, { label: "Goals", count: goals.length },
+        ? h(ui.ListGroup, null,
             ...goals.map((entry) => {
-              const goalJobs = Array.isArray(entry.jobs) ? entry.jobs : [];
-              const attentionCount = goalJobs.filter(workNeedsAttention).length;
-              const chips = goalJobs.length
-                ? [
-                    { label: `${goalJobs.length} job${goalJobs.length === 1 ? "" : "s"}`, glyph: "clock" },
-                    ...(attentionCount > 0 ? [{ label: `${attentionCount} need${attentionCount === 1 ? "s" : ""} attention`, tone: "amber", glyph: "alert" }] : []),
-                  ]
-                : [];
+              const attention = (Array.isArray(entry.jobs) ? entry.jobs : []).some(workNeedsAttention);
               return h(ui.SelectRow, {
                 key: entry.id || entry.path,
-                avatar: h(ui.GlyphTile, { glyph: "radar", tone: workGoalTone(entry) === "ok" ? "green" : (attentionCount > 0 ? "amber" : undefined) }),
+                avatar: h(ui.GlyphTile, { glyph: "radar", tone: attention ? "amber" : entry.jobs?.length ? "green" : undefined }),
                 title: entry.title || entry.path,
-                subtitle: entry.description || "No measure yet",
-                meta: workGoalWord(entry),
-                chips: chips.length ? chips : undefined,
+                subtitle: entry.description || undefined,
+                chips: [{ label: workGoalSummary(entry), tone: attention ? "amber" : undefined }],
                 onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
               });
             }))
         : h(ui.EmptyState, {
-            glyph: "bulb",
-            title: "No goals yet",
-            description: "Write down what the business is trying to achieve. Agents read goals before they work.",
+            glyph: "radar",
+            title: "What are you working toward?",
+            description: "Write it down once. Every agent reads your goals before it starts work.",
             frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
           }),
-      goals.length ? h(ui.Actions, null, h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal")) : null);
+);
+    return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Goals", glyph: "radar", actions: goals.length ? newGoal : null }) }, body);
   }
 
   return { HomeView, GoalForm, GoalDetail };

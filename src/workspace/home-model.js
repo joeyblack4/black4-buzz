@@ -7,9 +7,9 @@ const WORK_ORIGIN = "https://app.black4.ai";
 const WORK_HEALTH = Object.freeze({
   on_time: Object.freeze({ word: "On time", tone: "ok", rank: 4 }),
   running: Object.freeze({ word: "Running", tone: "working", rank: 3 }),
-  late: Object.freeze({ word: "Late", tone: "warning", rank: 1 }),
-  failing: Object.freeze({ word: "Failing", tone: "down", rank: 0 }),
-  blocked: Object.freeze({ word: "Blocked", tone: "warning", rank: 0 }),
+  late: Object.freeze({ word: "Running late", tone: "warning", rank: 1 }),
+  failing: Object.freeze({ word: "Not working", tone: "down", rank: 0 }),
+  blocked: Object.freeze({ word: "Stuck", tone: "warning", rank: 0 }),
   paused: Object.freeze({ word: "Paused", tone: "stopped", rank: 5 }),
   done: Object.freeze({ word: "Done", tone: "stopped", rank: 6 }),
   never_run: Object.freeze({ word: "Not run yet", tone: "unknown", rank: 2 }),
@@ -20,9 +20,9 @@ const WORK_PROJECT_ACTIVE = Object.freeze({ word: "Active", tone: "working", ran
 const WORK_UPDATE_LABELS = Object.freeze({
   moving: "Progress",
   decision: "Decision",
-  shipped: "Shipped",
-  question: "Open question",
-  blocker: "Blocker",
+  shipped: "Finished",
+  question: "Question",
+  blocker: "Problem",
   note: "Update",
 });
 
@@ -140,22 +140,27 @@ function workCounts(data) {
   };
 }
 
-/** "3 h ago" style ages; null when the time can't be read. */
+/** "3 hours ago" style ages; null when the time can't be read. */
 function workAgo(at, now = Date.now()) {
   const ms = typeof at === "number" ? at : Date.parse(at ?? "");
   if (!Number.isFinite(ms)) return null;
   const seconds = Math.max(0, Math.round((now - ms) / 1000));
   if (seconds < 60) return "just now";
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 60) return minutes === 1 ? "1 minute ago" : `${minutes} minutes ago`;
   const hours = Math.round(minutes / 60);
-  if (hours < 48) return `${hours} h ago`;
+  if (hours < 24) return hours === 1 ? "1 hour ago" : `${hours} hours ago`;
   const days = Math.round(hours / 24);
-  if (days < 60) return `${days} d ago`;
-  return `${Math.round(days / 30)} mo ago`;
+  if (days < 60) return days === 1 ? "1 day ago" : `${days} days ago`;
+  return `${Math.round(days / 30)} months ago`;
 }
 
 /** One plain line for a job's latest result for this business. */
+/** Nothing to look at: working as it should, or at rest because someone said so. */
+function workQuietHealth(job) {
+  return !workNeedsAttention(job) && !["never_run", "late", "failing", "blocked"].includes(job?.health) && !["paused", "done"].includes(job?.status);
+}
+
 function workResultText(job, now = Date.now()) {
   if (workIsProject(job)) {
     const latest = job?.latestUpdate;
@@ -172,18 +177,20 @@ function workResultText(job, now = Date.now()) {
       links > 0 ? `${links} link${links === 1 ? "" : "s"}` : null,
     ].filter(Boolean);
     if (bits.length) return bits.join(" · ");
-    return job?.status === "done" ? "Completed project" : job?.status === "blocked" ? "Blocked · needs attention" : "Active project";
+    return job?.status === "done" ? "Done" : job?.status === "blocked" ? "Stuck. Needs a person." : "No updates yet";
   }
   const last = job?.lastResult;
-  // The summary covers a limited window. Its timestamp is the start of the
-  // overall run. Only the job detail has a recorded completion time.
-  if (!last) return job?.health === "never_run" ? "Hasn’t run yet" : "Run history in details";
-  const result = WORK_RESULT[last.state] ?? WORK_RESULT.unknown;
-  const reason = last.state === "skipped" && last.skipReason ? WORK_SKIP[last.skipReason] : "";
-  const finished = ["done", "no_action", "partial", "succeeded"].includes(last.state) && workAgo(last.finishedAt, now);
-  const ago = workAgo(last.at, now);
-  if (finished) return [result, "Finished " + finished, last.agent].filter(Boolean).join(" · ");
-  return [reason ? `${result} (${reason})` : result, ago && `Started ${ago}`, last.agent].filter(Boolean).join(" · ");
+  if (!last) return job?.health === "never_run" ? "Hasn’t run yet" : "Open it to see past runs";
+  // The time on a summary is when the run started, so "ran" is all it can say.
+  const ago = workAgo(last.finishedAt ?? last.at, now);
+  const ran = (word) => [word, ago].filter(Boolean).join(" ");
+  if (last.state === "running") return ago ? `Running now, started ${ago}` : "Running now";
+  if (last.state === "skipped") return last.skipReason && WORK_SKIP[last.skipReason] ? `Skipped last time: ${WORK_SKIP[last.skipReason]}` : ran("Skipped");
+  if (["failed", "expired"].includes(last.state)) return ran("Last run failed");
+  if (last.state === "partial") return ran("Partly finished");
+  if (last.state === "stopped") return ran("Stopped");
+  if (last.state === "unknown") return ago ? `Started ${ago}, result not known` : "Result not known";
+  return ran("Ran");
 }
 
 /** The goals and the jobs toward each, plus jobs serving no goal, filtered for a list. */
@@ -227,33 +234,15 @@ function workAttention(data) {
   return items;
 }
 
-/** A goal's job health in a few words ("2 projects · 3 on time · 1 late"). */
+/** A goal's job health in a few words ("2 ongoing · 3 on time · 1 late"). */
 function workGoalSummary(goal) {
   const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [];
+  const atWork = jobs.filter((job) => !["paused", "done"].includes(job.status)).length;
+  const attention = jobs.filter(workNeedsAttention).length;
   if (!jobs.length) return "No jobs yet";
-  const parts = [];
-  const projects = jobs.filter(workIsProject);
-  const recurring = jobs.filter((job) => !workIsProject(job));
-  if (projects.length) {
-    const active = projects.filter((job) => job.status !== "done").length;
-    parts.push(`${active || projects.length} project${(active || projects.length) === 1 ? "" : "s"}`);
-  }
-  for (const key of ["failing", "blocked", "late", "on_time", "running", "never_run", "paused"]) {
-    const n = recurring.filter((job) => job.health === key).length;
-    if (n) parts.push(`${n} ${WORK_HEALTH[key].word.toLowerCase()}`);
-  }
-  return parts.join(" · ") || `${jobs.length} job${jobs.length === 1 ? "" : "s"}`;
-}
-
-/** One word for a goal in a list: its worst job, or that it has none. */
-function workGoalWord(goal) {
-  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [];
-  if (!jobs.length) return "No jobs yet";
-  if (jobs.some((job) => job.health === "failing")) return "Failing";
-  if (jobs.some((job) => job.health === "blocked" || job.status === "blocked")) return "Blocked";
-  if (jobs.some((job) => job.health === "late")) return "Late";
-  if (jobs.every((job) => job.health === "paused" || job.status === "done")) return "Paused";
-  return "On track";
+  if (!atWork) return jobs.every((job) => job.status === "done") ? "Jobs finished" : "Jobs paused";
+  const working = `${atWork} job${atWork === 1 ? "" : "s"} working on it`;
+  return attention ? `${working} · ${attention} need${attention === 1 ? "s" : ""} attention` : working;
 }
 
 function workGoalTone(goal) {
@@ -294,7 +283,7 @@ function workSchedule(cadence, timezone) {
 function workJobFormError({ name, instructions } = {}) {
   if (!String(name ?? "").trim()) return "Name the job, like Weekly ads check.";
   if (String(name).trim().length > 160) return "Keep the name under 160 characters.";
-  if (!String(instructions ?? "").trim()) return "Say what the agent should do each time, in a sentence or two.";
+  if (!String(instructions ?? "").trim()) return "Say what needs to get done, in a sentence or two.";
   return "";
 }
 
@@ -410,7 +399,7 @@ function workResolveThread(thread, session) {
     channelId,
     messageId,
     name,
-    label: name ? `#${name}` : "Linked channel",
+    label: name ? `#${name}` : messageId ? "Chat thread" : "Chat channel",
   };
 }
 
@@ -504,7 +493,7 @@ function workBriefSummary(job, max = 220) {
   return text.replace(/[\s,;:–—-]+$/, "").trim();
 }
 
-/** Jobs organized cleanly by kind (Projects vs Recurring) rather than verbose goal headers. */
+/** Jobs by kind, Ongoing then Recurring. The API still calls an ongoing job a "project". */
 function workJobListGroups(data, filter = "all") {
   const all = workAllJobs(data);
   const keep = (job) => filter === "attention" ? workNeedsAttention(job)
@@ -525,20 +514,20 @@ function workJobListGroups(data, filter = "all") {
   const byHealth = (a, b) => (workHealth(a).rank - workHealth(b).rank) || String(a.name).localeCompare(String(b.name));
   const projects = filtered.filter(workIsProject).sort(byProjectOrder);
   const recurring = filtered.filter((job) => !workIsProject(job)).sort(byHealth);
-  if (filter === "projects") return projects.length ? [{ key: "projects", label: "Projects", jobs: projects }] : [];
-  if (filter === "recurring") return recurring.length ? [{ key: "recurring", label: "Recurring jobs", jobs: recurring }] : [];
-  if (filter === "attention") {
+  if (filter === "attention" || filter === "paused") {
     const combined = [...projects, ...recurring];
-    return combined.length ? [{ key: "attention", label: "Needs attention", jobs: combined }] : [];
+    return combined.length ? [{ key: filter, label: filter === "paused" ? "Paused" : "Needs attention", jobs: combined }] : [];
   }
-  if (filter === "paused") {
-    const combined = [...projects, ...recurring];
-    return combined.length ? [{ key: "paused", label: "Paused", jobs: combined }] : [];
-  }
-  const groups = [];
-  if (projects.length) groups.push({ key: "projects", label: "Projects", jobs: projects });
-  if (recurring.length) groups.push({ key: "recurring", label: "Recurring jobs", jobs: recurring });
-  return groups;
+  // What needs a person first, then work under way, then what is at rest, folded.
+  const atRest = (job) => ["paused", "done"].includes(job.status) && !workNeedsAttention(job);
+  const working = (job) => !atRest(job) && !workNeedsAttention(job);
+  const both = [...projects, ...recurring];
+  return [
+    { key: "attention", label: "Needs attention", jobs: both.filter(workNeedsAttention).sort(byHealth) },
+    { key: "projects", label: "Ongoing", jobs: projects.filter(working) },
+    { key: "recurring", label: "Recurring", jobs: recurring.filter(working) },
+    { key: "rest", label: "Paused and finished", jobs: both.filter(atRest), folded: true },
+  ].filter((group) => group.jobs.length);
 }
 
 /** Concise chip label for a matched PR/MR/doc link (never a 60-char title in a chip). */
@@ -564,7 +553,7 @@ function workUpdateHeadline(body, max = 160) {
   if (clean.length <= max) return clean;
   const cut = clean.slice(0, max - 1);
   const space = cut.lastIndexOf(" ");
-  return `${(space > 40 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  return `${(space > 40 ? cut.slice(0, space) : cut).replace(/[\s,;:(–—-]+$/, "")}…`;
 }
 
 /** Runs can cover multiple businesses. Read the selected result only. Older
@@ -600,7 +589,9 @@ function workRunResult(run, businessId, session) {
     if (matches.length === 1) add(matches[0].id, id, caption(match.index));
   }
   const threads = workDedupeThreads(refs, null, session);
-  const text = summary.replace(buzzUrl, "Buzz message").replace(/\(event [a-f0-9]{64}\)/gi, "").trim();
+  // Each conversation it names is offered below as its own row: the raw link goes, a link's words stay.
+  const text = summary.replace(/\[([^\]\n]*)\]\(buzz:\/\/[^)\s]*\)/gi, "$1").replace(buzzUrl, "")
+    .replace(/\(event [a-f0-9]{64}\)/gi, "").replace(/[ \t]+([.,;:!?)])/g, "$1").trim();
   return { ...run, summary: text, threads, reviewIds: Array.isArray(scoped?.reviewIds) ? scoped.reviewIds : [] };
 }
 
@@ -764,7 +755,7 @@ function workJobChannels(threads = [], fallbackChannel = null, session = null) {
     seen.set(resolved.channelId, {
       channelId: resolved.channelId,
       name: resolved.name ?? null,
-      label: resolved.label ?? "Linked channel",
+      label: resolved.label ?? "Chat channel",
     });
   };
   for (const item of Array.isArray(threads) ? threads : []) {
@@ -782,7 +773,7 @@ export function workJobThreads(detail, businessId, session, jobId) {
     ...rows("updates").map((u) => u.threadUrl).filter(Boolean),
     ...rows("links").map((link) => link.url).filter((url) => url?.startsWith("buzz://message?")),
     ...rows("runs").flatMap((run) => workRunResult(run, businessId, session).threads.map((ref) => ({
-      ...ref, title: ref.hasCustomTitle ? ref.title : "Thread from run",
+      ...ref, title: ref.hasCustomTitle ? ref.title : "From a run",
     }))),
   ];
 }

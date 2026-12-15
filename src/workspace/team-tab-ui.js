@@ -8,8 +8,13 @@ function teamTabScreens(React, store, helpers = {}) {
 
   function useStoreTick() {
     const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    return store.revision;
+    const drawn = store.revision;
+    React.useEffect(() => {
+      const tick = () => setTick((n) => n + 1), off = store.subscribe(tick);
+      if (store.revision !== drawn) tick(); // it changed between the draw and this
+      return off;
+    }, []);
+    return drawn;
   }
 
   function TeamTabView({ businessId, openExternal }) {
@@ -70,13 +75,22 @@ function teamTabScreens(React, store, helpers = {}) {
 
     const connectionsSection = tools.length
       ? h(ui.ListGroup, { label: "Connections", count: tools.length },
-          ...tools.map((conn) => h(ui.SelectRow, {
-            key: conn.connectionId || `${conn.connector}:${conn.catalogId}`,
-            title: conn.connector || conn.catalogId,
-            subtitle: conn.account || teamTabConnectionAccess(conn),
-            meta: conn.access?.writes ? "Read/Write" : "Read only",
-            onOpen: openExternal ? () => openExternal(teamTabPlatformUrl(businessId, "tools")) : undefined,
-          })))
+          ...tools.map((conn) => {
+            const label = conn.connector || conn.catalogId || "Connection";
+            const logo = typeof bindingToolLogo === "function"
+              ? bindingToolLogo(conn.connectionId, label, conn.connector || conn.catalogId)
+              : null;
+            return h(ui.SelectRow, {
+              key: conn.connectionId || `${conn.connector}:${conn.catalogId}`,
+              avatar: logo?.src
+                ? h(ui.LogoTile, { src: logo.src, size: 32, title: label })
+                : h(ui.GlyphTile, { glyph: "key", label }),
+              title: label,
+              subtitle: conn.account || teamTabConnectionAccess(conn),
+              meta: conn.access?.writes ? "Read/Write" : "Read only",
+              onOpen: openExternal ? () => openExternal(teamTabPlatformUrl(businessId, "tools")) : undefined,
+            });
+          }))
       : null;
 
     const settingsCard = h(ui.Group, null,

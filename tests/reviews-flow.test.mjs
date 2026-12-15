@@ -572,6 +572,21 @@ test("an open decision says what approving writes to and which of the review's d
   assert.match(a.label(view), /Decision 2 of 2 in Winter menu/);
 });
 
+test("feedback you started is still there when you come back to the decision, and Cancel lets it go", async (t) => {
+  const PRICE = "https://app.black4.ai/r/rv_bakery?v=1&item=price";
+  const a = await app(t, { stateful: true });
+  const box = (view) => a.find(view, (node) => node.type === "textarea");
+  a.button(await a.shown(), "Ask for changes").props.onClick(); await settle();
+  box(a.panel()).props.onChange({ target: { value: "Use the summer photo" } }); await settle();
+  assert.equal(box(await a.shown(PRICE)), null, "another decision starts clean");
+  a.panel(); await settle(); a.panel(); await settle();
+  assert.equal(box(a.panel())?.props.value, "Use the summer photo");
+  a.button(a.panel(), "Cancel").props.onClick(); await settle();
+  await a.shown(PRICE); a.panel(); await settle(); a.panel(); await settle();
+  assert.equal(box(a.panel()), null);
+  assert.equal(decided(a).length, 0);
+});
+
 test("the Customer menu: every business the server counts, with its count; choosing one asks the server and opens its first decision", async (t) => {
   const businesses = [
     { businessId: "business-crumb", businessName: "Crumb & Co", decisions: 47 },
@@ -768,7 +783,7 @@ test("nothing to decide: the list says so and points to the unfinished approved 
   await settle();
   let view = a.page(); await settle();
   view = a.page();
-  assert.deepEqual(lanes(a, view), ["To decide · 0", "Follow-up · 19"]);
+  assert.deepEqual(lanes(a, view), ["To decide · 0", "Not finished · 19"]);
   assert.equal(a.label(view).match(/Nothing to decide/g).length, 1, "said once");
   assert.doesNotMatch(a.label(view), /All caught up/, "not while approved work is unfinished");
   assert.doesNotMatch(a.label(view), /Approved change/, "approved work is not among the decisions");
@@ -791,7 +806,7 @@ test("both lists: every row leads with a tile, and the long text stays for the o
   await settle();
   a.page(); await settle();
   const tiles = (view, count) => {
-    const rows = a.all(view, (node) => node.type === "button" && a.all(node, (child) => child.type === "strong").length === 1 && /2d|\dd/.test(a.label(node)));
+    const rows = a.all(view, (node) => node.type === "button" && a.all(node, (child) => child.type === "strong").length === 1 && /\d (day|hour|min)|\dd/.test(a.label(node)));
     assert.equal(rows.length, count);
     for (const row of rows) assert.ok(a.all(row, (node) => node.type === "img" || node.type === "svg").length >= 1, `a leading tile: ${a.label(row)}`);
     return rows.map((row) => a.label(row)).join("\n");
@@ -799,7 +814,7 @@ test("both lists: every row leads with a tile, and the long text stays for the o
   const decide = tiles(a.page(), 3);
   assert.match(decide, /Publish the spring menu page with the new sourdough range, updated…/);
   assert.doesNotMatch(decide, /no longer makes|call to action/, "the rest is on the opened item");
-  lane(a, a.page(), "Follow-up").props.onClick();
+  lane(a, a.page(), "Not finished").props.onClick();
   const follow = tiles(a.page(), 3);
   assert.match(follow, /Sweep 1 · No agent assigned/); assert.match(follow, /Sweep 2 · No agent assigned/, "two with one title are told apart");
   assert.doesNotMatch(follow, /Sweep 0|call to action|409/);
@@ -820,9 +835,9 @@ test("looking at Follow-up keeps the open decision, its Undo and the count", asy
   a.page(); await settle(); a.page(); await settle();
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   let view = a.page();
-  assert.deepEqual(lanes(a, view), ["To decide · 2", "Follow-up · 44"], "the server's count, not the two it listed");
+  assert.deepEqual(lanes(a, view), ["To decide · 2", "Not finished · 44"], "the server's count, not the two it listed");
   a.button(view, "Approve").props.onClick();
-  lane(a, a.page(), "Follow-up").props.onClick();
+  lane(a, a.page(), "Not finished").props.onClick();
   view = a.page();
   assert.match(a.label(view), /Change the hero\?/, "the decision stays open beside the list");
   assert.match(a.label(view), /Showing 2 of 44\./);
@@ -857,18 +872,18 @@ test("a workspace follow-up keeps its item across panel changes and Back clears 
   const page = () => a.expand({ type: a.registered.page.component, props, children: [] });
   await settle(); page(); await settle(); page(); await settle();
   assert.deepEqual(commands.getParams(), {}, "the automatic preview does not hide the list on a small screen");
-  lane(a, page(), "Follow-up").props.onClick();
+  lane(a, page(), "Not finished").props.onClick();
   const row = a.find(page(), node => node.type === "button" && a.label(node).includes("Approved change 2"));
   row.props.onClick();
   const view = page();
-  assert.ok(a.find(view, n => n.props?.["aria-label"] === "Black 4 account"));
+  assert.ok(a.find(view, n => n.props?.["aria-label"] === "More"));
   const params = commands.getParams();
   assert.deepEqual(params, { lane: "follow", asset: "rv_follow1", item: "main" });
   const panel = () => a.expand({ type: a.registered.panel.component, props: { ...props, params,
     target: "https://app.black4.ai/r/rv_follow1?business=business-crumb&item=main" }, children: [] });
-  const back = a.find(panel(), n => n.props?.["aria-label"] === "Back to the queue");
+  const back = a.find(panel(), n => n.type === "button" && a.label(n).trim() === "All reviews");
   back.props.onClick();
-  assert.ok(lane(a, panel(), "Follow-up"));
+  assert.ok(lane(a, panel(), "Not finished"));
   assert.deepEqual(commands.getParams(), { lane: "follow" });
   assert.equal(decided(a).length, 0);
 });

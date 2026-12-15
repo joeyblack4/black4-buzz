@@ -385,7 +385,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace } = {}) {
+function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace, openBusinessTools } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -396,7 +396,7 @@ function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hos
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { access, sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace });
+  applyHardware(ctx, { access, sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace, openBusinessTools });
   return { type, pages, React, settle, unmount, asked };
 }
 
@@ -2477,4 +2477,56 @@ test("Team Agents uses the staff business selection, never the first available c
   assert.match(textIn(tree), /Running/);
   assert.doesNotMatch(textIn(tree), /alpine/i);
   assert.ok(find(tree, n => n.props?.["aria-label"] === "Find an agent"));
+});
+
+test("Black 4 roster excludes unassigned clouds and customer agents on shared hardware, and uses Buzz pictures", async t => {
+  const current = { id: 1, staff: true, current: { businessId: "business-black4", name: "Black 4" } };
+  const queried = [];
+  const scoutKey = "a".repeat(64);
+  const picture = "https://profiles.example/scout.png";
+  const respond = (host, request) => {
+    if (request.op !== "list") return fleet(request);
+    queried.push(host.id);
+    return { ok: true, agents: host.kind === "hardware" ? [
+      { pubkey: scoutKey, name: "Scout", picture: null, harness: "codex", activated: true, running: true },
+      { pubkey: "b".repeat(64), name: "Other team", audience: { businessId: "brook" }, harness: "codex" },
+    ] : [{ pubkey: "c".repeat(64), name: host.id, harness: "codex" }] };
+  };
+  const { pages, React, settle, unmount } = hardwareOn(request => respond(MACHINES[0], request), {
+    getWorkspace: () => ({ snapshot: () => current, subscribe: () => () => {} }),
+    account: { kind: "staff" },
+    hosts: [MACHINES[0], { id: "unknown", label: "Unknown", kind: "cloud" },
+      { id: "brook", label: "Brook", kind: "cloud", businessId: "brook" }],
+    hostCtx: { agents: { snapshot: () => ({ agents: [{ pubkey: scoutKey, picture }] }) } },
+    proxy: async (host, request) => respond(host, request),
+  });
+  t.after(unmount);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  queried.length = 0;
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.deepEqual(queried, [MACHINES[0].id]);
+  const cards = all(tree, node => node.props?.role === "gridcell");
+  assert.deepEqual(cards.map(card => card.props["aria-label"]), ["Scout"]);
+  assert.ok(find(cards[0], node => node.type === "img" && node.props.src === picture));
+});
+
+test("Team Agents offers Business tools only to staff and admins of the selected business", async () => {
+  const business = { businessId: "brook", name: "Brook" };
+  const customer = attrs => ({ kind: "customer", businesses: [{ businessId: "other", admin: true }, { ...business, ...attrs }] });
+  for (const [account, allowed] of [[{ kind: "staff" }, true], [customer({ admin: true }), true],
+      [customer({ permissions: ["users:manage"] }), true], [customer({}), false], [customer({ status: "retired", admin: true }), false]]) {
+    const current = { id: 1, staff: account.kind === "staff", current: business };
+    const clicks = [];
+    const { pages, React, settle, unmount } = hardwareOn(fleet, { account, hosts: [],
+      getWorkspace: () => ({ snapshot: () => current, subscribe: () => () => {} }),
+      openBusinessTools: id => clicks.push(id),
+    });
+    try {
+      const tree = await settle(React.createElement(pages["black4-agents"].component));
+      const buttons = buttonsIn(tree).filter(b => b.label === "Business tools");
+      assert.equal(buttons.length, allowed ? 1 : 0);
+      buttons[0]?.click();
+      assert.deepEqual(clicks, allowed ? ["brook"] : []);
+    } finally { unmount(); }
+  }
 });

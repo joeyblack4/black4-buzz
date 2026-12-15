@@ -1,18 +1,20 @@
 // ---- Black 4 Reviews Panel Tab: pure helpers & formatting -------------------
 // Zero React, zero network, zero DOM. Tested directly against plugins/black4/plugin.js.
 
+/** An age in whole words, the same ones Goals and Jobs use (workAgo). */
 function reviewsTabFormatAge(iso) {
+  const said = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"} ago`;
   if (!iso) return "";
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (sec < 60) return "just now";
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ago`;
+  if (min < 60) return said(min, "minute");
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ago`;
+  if (hr < 24) return said(hr, "hour");
   const day = Math.floor(hr / 24);
-  if (day < 30) return `${day}d ago`;
+  if (day < 30) return said(day, "day");
   return new Date(ms).toISOString().slice(0, 10);
 }
 

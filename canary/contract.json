@@ -98,6 +98,7 @@
         "browser.View(0).storage",
         "browser.View(0).label",
         "pages.snapshot",
+        "pages.snapshot=>[].component",
         "pages.subscribe",
         "pages.register",
         "panels.register",
@@ -251,6 +252,7 @@
         "notifications.register",
         "notifications.register=>.submit",
         "panels.requestOpen",
+        "conversationFocus.subscribe",
         "conversationFocus.snapshot",
         "conversationFocus.snapshot=>.channelId",
         "conversationFocus.snapshot=>.threadId",
@@ -258,6 +260,7 @@
         "conversationFocus.snapshot=>.scope.viewer",
         "conversationFocus.snapshot=>.scope.communityOrigin",
         "sidebarSections.registerCard",
+        "communityReader.retained",
         "communityReader.snapshot",
         "communityReader.subscribe"
       ],

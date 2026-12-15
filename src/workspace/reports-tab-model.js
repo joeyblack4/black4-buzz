@@ -26,21 +26,56 @@ function reportsTakeaway(report) {
   return raw || null;
 }
 
-/** Row second line: executive takeaway first, falling back to job name or chat origin. */
-function reportsRowSubtitle(report) {
-  return reportsTakeaway(report) || reportsJobOf(report)?.jobName || "Asked for in chat";
+/** Plain-text source label for a report row ("From Sales watch" or "Asked for in chat"),
+ * omitted when the job name is already present in the report title. */
+function reportsRowSource(report) {
+  const jobName = reportsJobOf(report)?.jobName || null;
+  if (!jobName) return "Asked for in chat";
+  const title = String(report?.title || "").toLowerCase();
+  if (title.includes(jobName.toLowerCase())) return null;
+  return `From ${jobName}`;
 }
 
-/** Quiet metadata chips for one report row: New/Read/Done status, plus job name when takeaway takes the second line. */
-function reportsRowChips(report) {
+/** True when the report body opens with the same sentence as the takeaway, so the reader never repeats it. */
+function reportsBodyStartsWithTakeaway(text, takeaway) {
+  const clean = (value) => String(value ?? "")
+    .replace(/^[\s#>*_`"'“”]+/, "")
+    .replace(/\s+/g, " ")
+    .replace(/[.!?]+$/, "")
+    .trim()
+    .toLowerCase();
+  const body = clean(text);
+  const lead = clean(takeaway);
+  if (!body || !lead) return false;
+  return body.startsWith(lead);
+}
+
+/** Who a private report is kept to, in words: "you" alone (asked for in chat, or your own job's), or the people a
+ * private job names. Null: everyone at the company, as always from an older Platform Control. */
+function reportsKeptTo(report) {
+  if (report?.private === "you") return "Private: nobody else at your company can see this report";
+  if (report?.private === "named") return "Private: only the people it's for can see it";
+  return null;
+}
+
+/** Row second line: plain-text source + executive takeaway, falling back to source alone. */
+function reportsRowSubtitle(report) {
+  const takeaway = reportsTakeaway(report);
+  const source = reportsRowSource(report);
+  if (report?.private) return ["Private", source, takeaway].filter(Boolean).join(" · ");
+  if (takeaway) return source ? `${source} · ${takeaway}` : takeaway;
+  return source || reportsJobOf(report)?.jobName || "Asked for in chat";
+}
+
+/** Optional status chips for a report row. Normal rows show plain text only (no chips). */
+function reportsRowChips(report, { showStatus = false } = {}) {
   const chips = [];
-  if (reportsIsNew(report)) chips.push({ label: "New", tone: "blue" });
-  else if (reportsIsDone(report)) chips.push({ label: "Done" });
-  else chips.push({ label: "Read" });
-  if (reportsTakeaway(report)) {
-    const source = reportsJobOf(report)?.jobName || "Asked for in chat";
-    const title = String(report?.title || "").toLowerCase();
-    if (source && !title.includes(source.toLowerCase())) chips.push({ label: source });
+  if (showStatus === true) {
+    if (reportsIsNew(report)) chips.push({ label: "New", tone: "blue" });
+    else if (reportsIsDone(report)) chips.push({ label: "Done" });
+    else chips.push({ label: "Read" });
+  } else if (showStatus === "read-only" && !reportsIsNew(report) && !reportsIsDone(report)) {
+    chips.push({ label: "Read" });
   }
   return chips;
 }
@@ -89,21 +124,42 @@ function reportsUnreadCount(reports = []) {
   return (Array.isArray(reports) ? reports : []).filter(reportsIsNew).length;
 }
 
+function reportsSearchHaystack(report) {
+  const goals = Array.isArray(report?.goals) ? report.goals.map((g) => g?.title).filter(Boolean) : [];
+  return [
+    report?.title,
+    report?.takeaway,
+    report?.latestNote,
+    reportsJobOf(report)?.jobName || "Asked for in chat",
+    report?.producer?.agent,
+    ...goals,
+  ].filter(Boolean).join(" ").toLowerCase();
+}
+
+function reportsSearchWords(query) {
+  return String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+
 function reportsSearch(groups, query) {
-  const q = String(query ?? "").trim().toLowerCase();
-  if (!q) return groups;
-  return groups.filter((group) => [group.name, ...group.reports.map((r) => `${r.title ?? ""} ${r.takeaway ?? ""} ${r.latestNote ?? ""}`)]
-    .join(" ").toLowerCase().includes(q));
+  const words = reportsSearchWords(query);
+  if (!words.length) return groups;
+  return groups.filter((group) => {
+    const text = [group.name, ...group.reports.map(reportsSearchHaystack)].join(" ").toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
 }
 
 /** Filter and order reports for the inbox rail: New first, then Read, then Done; newest updatedAt first inside each. */
 function reportsFilter(reports = [], { showDone = false, query = "" } = {}) {
-  const q = String(query ?? "").trim().toLowerCase();
+  const words = reportsSearchWords(query);
   const rank = (r) => (reportsIsNew(r) ? 0 : reportsIsDone(r) ? 2 : 1);
   return (Array.isArray(reports) ? reports : [])
     .filter((r) => r && !r.voided
       && (showDone || !reportsIsDone(r))
-      && (!q || [r.title, r.takeaway, r.latestNote, reportsJobOf(r)?.jobName].join(" ").toLowerCase().includes(q)))
+      && (!words.length || (() => {
+        const hay = reportsSearchHaystack(r);
+        return words.every((word) => hay.includes(word));
+      })()))
     .sort((a, b) => rank(a) - rank(b) || reportsTime(b) - reportsTime(a) || String(a.id || "").localeCompare(String(b.id || "")));
 }
 

@@ -143,14 +143,14 @@ test("the business card replaces the extra primary pin and keeps basic navigatio
 test("Team Agents opens Core's full roster from a chat or page only while that page is available", async () => {
   const sim = harness();
   const roster = { pluginId: "ai.black4", id: "black4-agents" };
-  let registered = [roster], card, page, opened;
+  let registered = [roster], card, page;
   const ctx = { ...sim.ctx,
     react: { createElement: (type, props, ...children) => ({ type, props, children }),
       useSyncExternalStore: (_, read) => read() },
     pages: { register: p => { page = p; }, snapshot: () => registered }, effect() {} };
   const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a,b] }),
     sections: { registerCard: c => { card = c; } },
-    lookup: () => ({ open: target => { opened = target; } }) });
+    lookup: () => null });
   await tick();
   const row = kind => card.component({ Row: "row", target: { kind } }).children.find(c => c?.props.label === "Team Agents");
   for (const kind of ["conversation", "page"]) {
@@ -158,10 +158,16 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   }
   assert.equal(page.primary, false);
   assert.equal(page.conversationNavigation, true);
-  card.actions.find(a => a.label === "Business tools").onSelect();
-  assert.equal(opened.pageId, "workspace");
-  assert.equal(opened.route.params.tab, "team");
-  assert.equal(page.route.validate(opened.route.params), true);
+  assert.deepEqual(card.actions, []);
+  const guide = card.component({ Row: "row" }).children.at(-1).props;
+  assert.equal(guide.label, "How it works");
+  for (const item of [guide, row("page").props]) {
+    const glyph = item.icon.type(item.icon.props);
+    assert.equal(glyph.props.style.flex, "0 0 1.25rem");
+    assert.equal(glyph.children[0].props.width, "1rem");
+  }
+  assert.deepEqual(guide.destination, { version: 1, kind: "page", pluginId: "ai.black4", pageId: "how-agents-work" });
+  assert.equal(page.route.validate({ tab: "team", business: a.businessId }), true);
   registered = [{ ...roster, pluginId: "example.other" }];
   assert.equal(row("page"), undefined);
   registered = [roster];
@@ -173,13 +179,13 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   assert.ok(row("page"));
   sim.switchTo(b,admin); await tick();
   const memberRows = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents"]);
-  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "black4-agents"]);
+  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
+  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "black4-agents", "how-agents-work"]);
   assert.ok(!card.actions.some(a => a.id === "tools"));
   assert.equal(scope.snapshot().current, null);
   sim.switchTo(b, null);
   const signedOut = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board"]);
+  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "how-agents-work"]);
   scope.dispose();
 });
 
@@ -480,9 +486,10 @@ test("unmapped customer members choose explicitly, never over a conflicting, ret
   session.dispose();
 });
 
-test("Activity launches the six sidebar views beside the visible thread, never a stale or foreign chat", async () => {
+test("Activity cards and sidebar share the focused thread even after a tab covers it", async () => {
   const sim = harness();
-  let card, focus, changed;
+  let card, focus, changed, changedFocus;
+  const previews = [];
   const viewer = "d".repeat(64), origin = a.buzzCommunity.communityId;
   const location = {viewer,communityOrigin:origin};
   const activity = {kind:"page",pluginId:"buzz.inbox",pageId:"inbox"};
@@ -491,11 +498,12 @@ test("Activity launches the six sidebar views beside the visible thread, never a
   const navigation = { snapshot: () => ({entry:{target}}), subscribe(fn){ changed = fn; },
     open(t) { seen.push(t); return {status:"opened"}; } };
   const ctx = { ...sim.ctx, relay:{snapshot:()=>({origin,viewer})}, pages:{register(){},snapshot:()=>[]},
+    conversation:{registerLinkPreview(p){previews.push(p);}},
     panels:{register(){},requestOpen(){throw Error("cannot replace Activity's pane");}},effect(){},
     react:{createElement:(type,props,...children)=>({type,props,children}),useSyncExternalStore:(_,read)=>read(),
       useReducer:()=>[0,()=>{}],useEffect(){}} };
   const scope = installWorkspace(ctx, { ...sim, lookup: k => k === "navigation" ? navigation :
-    k === "conversationFocus" ? {snapshot:()=>focus} : null,
+    k === "conversationFocus" ? {snapshot:()=>focus, subscribe(fn){changedFocus=fn;return ()=>{changedFocus=null;};}} : null,
     call:async()=>({businesses:[a]}),sections:{registerCard(c){card=c;}} });
   await tick();
   const click = async tab => {
@@ -505,10 +513,31 @@ test("Activity launches the six sidebar views beside the visible thread, never a
     return seen.pop();
   };
   const thread = {channelId:"new",threadId:"e".repeat(64),scope:location,pane:"side"};
+  assert.equal((await click("jobs")).pageId,"workspace","no conversation has been seen");
+  focus = thread;
+  changedFocus();
+  for (const url of [
+    "https://app.black4.ai/businesses/alpine/context?doc=ctx-mission",
+    "https://app.black4.ai/businesses/alpine?zoom=jobs&item=job%3Aone",
+    "https://app.black4.ai/businesses/alpine?zoom=work&item=goal%3Agoals%2Fone.md",
+    "https://app.black4.ai/context?mode=new"
+  ]) {
+    const item = previews.find(p => p.matches(url)).component({ url, open(){assert.fail("host opener would cover Activity");} });
+    await (item.props.open ?? item.children[0].props.onOpen)();
+    const visit = seen.pop();
+    assert.equal(visit.inline,thread.threadId);
+    assert.equal(visit.detail.target,url);
+    assert.equal(visit.detail.rootId,thread.threadId);
+  }
+  focus = undefined;
+  changedFocus();
+  assert.equal((await click("context")).inline,thread.threadId);
   focus = thread;
   assert.equal((await click("home")).inline, thread.threadId);
   target = {kind:"conversation",channelId:"previous",scope:location}; changed();
   target = activity; changed();
+  changedFocus();
+  focus = undefined; changedFocus();
   for (const tab of ["home","context","jobs","reviews","reports","roadmap"]) {
     const visit = await click(tab);
     assert.equal(visit.channelId,"new");
@@ -516,13 +545,47 @@ test("Activity launches the six sidebar views beside the visible thread, never a
     assert.equal(visit.detail.rootId,thread.threadId);
     assert.equal(new URL(visit.detail.target).searchParams.get("tab"),tab);
   }
+  target = await click("jobs");
+  focus = {...thread,threadId:null,pane:"main"};
+  changed();
+  target = {kind:"page",pluginId:"ai.black4",pageId:"workspace"};
+  changed(); // Buzz reports the outgoing channel before retiring its focus.
+  focus = undefined;
+  changedFocus();
+  const returned = await click("jobs");
+  assert.equal(returned.inline, thread.threadId);
+  assert.equal(returned.detail.rootId, thread.threadId);
+  target = activity;
   focus = {...thread,threadId:null};
   assert.equal((await click("jobs")).channelId,"new");
-  for (focus of [null, {...thread,scope:null}, {...thread,scope:{...location,viewer:"other"}},
+  for (focus of [ {...thread,scope:null}, {...thread,scope:{...location,viewer:"other"}},
     {...thread,scope:{...location,communityOrigin:b.buzzCommunity.communityId}}]) {
     assert.equal((await click("context")).pageId,"workspace");
   }
+  focus = null;
+  assert.equal((await click("context")).pageId,"workspace","a mismatched scope invalidates memory");
   scope.dispose();
+  assert.equal(changedFocus,null);
+});
+
+test("resolve only the viewer's own retained membership alias", async () => {
+  const sim = harness(admin);
+  let viewer = "one";
+  sim.ctx.reflect.get = () => ({
+    snapshot: () => ({ selected: "primary", viewer: "one" }),
+    retained: loc => {
+      assert.deepEqual(loc,{viewer:"one",communityOrigin:"primary"});
+      return {viewer,origin:a.buzzCommunity.communityId};
+    }
+  });
+  const session = workspaceSession(sim);
+  await tick();
+  assert.equal(session.snapshot().current,a);
+  viewer="two";
+  assert.equal(session.valid(session.snapshot()),false);
+  session.reload(); await tick();
+  assert.equal(session.snapshot().current,null);
+  session.dispose();
 });
 
 test("every role in a business sees the same workspace, and nobody sees a business they don't belong to", async () => {
@@ -539,14 +602,14 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a, b] }), lookup: () => null,
       sections: { registerCard: c => { card = c; } } });
     const labels = () => card.component({ Row: "row" }).children.flat().filter(Boolean).flatMap(node => typeof node.type === "function"
-      ? node.type(node.props).children.map(row => row.props.label.children.at(-1)) : [node.props.label]);
+      ? node.type(node.props).children.map(row => row.props.label) : [node.props.label]);
     const before = labels();
     await tick();
     assert.equal(scope.snapshot().current, a);
     assert.equal(card.title, a.name);
     assert.equal(workspaceCanSee(person, a.businessId, "team"), role.admin === true);
     assert.equal(workspaceCanSee(person, a.businessId, "agents"), true);
-    assert.equal(card.actions.some(action => action.id === "tools"), role.admin === true, "agent access is listed to Admins only");
+    assert.deepEqual(card.actions, [], "Business tools is on Team Agents");
     shown.push(labels());
     assert.deepEqual(before, labels(), "the rows don't change while Black 4 connects");
     sim.switchTo(b); await tick();
@@ -554,7 +617,7 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     assert.deepEqual(scope.snapshot().choices, []);
     scope.dispose();
   }
-  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents"]);
+  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId, "context"), false);
   assert.equal(workspaceCanSee(null, a.businessId, "context"), false);
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId, "context"), false);
@@ -580,7 +643,7 @@ test("Reports expansion and return use the current selection and drop cleared fi
     const node = page.component({ route: { params }, compact });
     const content = node.type(node.props);
     content.children[0].props.registerCommands({ getParams: () => selection });
-    const button = content.props.header.props.actions.children.at(-1);
+    const button = content.props.trailing ?? content.props.header.props.actions;
     return button.props.onClick();
   };
   const base = { tab: "reports", business: a.businessId };
@@ -623,7 +686,7 @@ test("linked report threads use the selected business mapping and never borrow a
   scope.dispose();
 });
 
-test("one gear and a persistent sidebar business picker switch a shared workspace before opening a view", async () => {
+test("the sidebar business picker switches the shared workspace without icon actions", async () => {
   const other = { ...b, buzzCommunity: a.buzzCommunity };
   const sim = harness({ kind: "customer", businesses: [{...a,admin:true},{...other,admin:true}] });
   let card;
@@ -640,12 +703,93 @@ test("one gear and a persistent sidebar business picker switch a shared workspac
   };
   assert.deepEqual(picker().options.map(o => o.id), [a.businessId,b.businessId]);
   picker().onChange(a.businessId);
-  assert.equal(card.title, "Business");
-  assert.equal(picker().value,a.businessId);
-  assert.equal(card.actions.filter(x => x.icon.props.name === "settings").length,1);
+  assert.equal(card.title, a.name);
+  assert.equal(picker().placeholder, "Switch business");
+  assert.equal(picker().value, "");
+  assert.equal(picker().options.find(o => o.detail === "Current").id, a.businessId);
+  assert.deepEqual(card.actions, []);
   const first = scope.snapshot();
   picker().onChange(b.businessId);
   assert.ok(!scope.valid(first));
-  assert.equal(picker().value,b.businessId);
+  assert.equal(card.title, other.name);
+  assert.equal(picker().options.find(o => o.detail === "Current").id, b.businessId);
   scope.dispose();
+});
+
+test("repeat sidebar clicks reset only the list requested and protect unfinished edits", async t => {
+  const sim = harness(admin);
+  const commands = { current: null };
+  const opened = [];
+  let card, page;
+  const ctx = { ...sim.ctx, pages: { register(p) { page = p; } }, effect() {},
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => commands, useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => null,
+    call: async () => ({ businesses: [a] }), sections: { registerCard(c) { card = c; } } });
+  t.after(scope.dispose);
+  await tick();
+  const click = tab => {
+    const rows = card.component({ Row: "row", open: target => opened.push(target) }).children[0];
+    return rows.type(rows.props).children.find(row => row.props.key === tab).props.onClick();
+  };
+  const view = (tab, route = {}) => {
+    const node = page.component({ route: { params: { business: a.businessId, tab, ...route } }, compact: true });
+    return node.type(node.props).children;
+  };
+  const before = view("context")[0].props;
+  const reports = () => view("reports")[0].props.key;
+  const report = () => view("reports", { reportId: "abc" })[0].props.key;
+  const initial = reports(), detail = report();
+  before.registerCommands({ editing: true });
+  await click("context");
+  await click("reports");
+  assert.equal(opened.length, 0);
+  assert.equal(view("context")[0].props.key, before.key);
+  assert.ok(view("context")[1], "explains why the edit stayed open");
+  before.registerCommands(null);
+  assert.equal(view("context")[1], null);
+  await click("reports");
+  const first = reports();
+  assert.notEqual(first, initial);
+  assert.equal(report(), detail, "never replay a deep link while leaving");
+  await click("reports");
+  assert.notEqual(reports(), first);
+  assert.equal(view("context")[0].props.key, before.key);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(opened[0], opened[1], "same address, no throwaway history parameters");
+});
+
+test("opening a job's conversation in another channel puts the job back when Buzz drops it", async () => {
+  const origin = a.buzzCommunity.communityId, viewer = "d".repeat(64), root = "b".repeat(64);
+  const url = "https://app.black4.ai/buzz-workspace?tab=jobs&business=acme&job=sw_1";
+  const jump = async ({ detail, shown = false, during }) => {
+    const sim = harness(admin), scope = workspaceSession({ ...sim, ctx: { ...sim.ctx, relay: { snapshot: () => ({ origin, viewer }) } } });
+    await tick();
+    const opened = [], asked = [], waits = [];
+    let target = null;
+    const nav = { snapshot: () => ({ entry: { target } }), open(t, how) { opened.push([t, how]);
+      target = { ...t, inline: root, scope: { viewer, communityOrigin: origin } };
+      if (!how && !detail) delete target.detail; else if (detail) target.detail = { target: url };
+      return { status: "opened" }; } };
+    const ctx = { relay: { snapshot: () => ({ origin, viewer }) }, panels: { requestOpen: (r) => asked.push(r) } };
+    const threads = workspaceThreadNavigation(ctx, nav, scope, scope.snapshot(), { panelShown: () => shown,
+      wait: async (ms) => { waits.push(ms); during?.((t) => { target = t; }); } });
+    const answer = await threads.openChannelBesidePanel({ channelId: "beta", messageId: root, panelUrl: url });
+    for (let i = 0; i < 10; i++) await tick();
+    scope.dispose();
+    return { answer, repairs: opened.slice(1), asked, waits };
+  };
+  const lost = await jump({});
+  assert.equal(lost.answer.ok, true);
+  assert.ok(lost.repairs.length >= 1, "the visit lost its panel: ask for it again");
+  assert.equal(lost.repairs[0][0].detail.target, url);
+  assert.equal(lost.repairs[0][1].replace, true, "no extra step for Back");
+  const hidden = await jump({ detail: true });
+  assert.equal(hidden.repairs.length, 0);
+  assert.deepEqual(hidden.asked[0], { channelId: "beta", target: url, rootId: root });
+  const fine = await jump({ shown: true });
+  assert.deepEqual([fine.repairs.length, fine.asked.length], [0, 0], "a job that stayed is left alone");
+  const left = await jump({ during: (go) => go({ kind: "conversation", channelId: "alpha", scope: { viewer, communityOrigin: origin } }) });
+  assert.deepEqual([left.repairs.length, left.asked.length], [0, 0], "never pulls back someone who moved on");
 });

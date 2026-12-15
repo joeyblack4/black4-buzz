@@ -92,30 +92,30 @@ test("jobsListSubtitle treats lastResult.at honestly as a start time unless fini
     NOW,
     { label: "#seo-updates" },
   );
-  assert.equal(doneStartOnly, "Completed · Started 9 h ago · Cedar SEO · #seo-updates");
-  assert.doesNotMatch(doneStartOnly, /\bDone 9 h ago\b|\bFinished 9 h ago\b/);
+  assert.equal(doneStartOnly, "Ran 9 hours ago");
+  assert.doesNotMatch(doneStartOnly, /Done|Finished|Completed/);
 
   const unknownState = jobsListSubtitle(
     { id: "sw_u", kind: "recurring", status: "active", lastResult: { state: "unknown", at: "2026-12-14T15:00:00Z" } },
     NOW,
   );
-  assert.equal(unknownState, "Result unknown · Started 3 h ago");
+  assert.equal(unknownState, "Started 3 hours ago, result not known");
   assert.doesNotMatch(unknownState, /Finished/);
 
   const failedStartOnly = jobsListSubtitle(
     { id: "sw_f", kind: "recurring", status: "active", lastResult: { state: "failed", at: "2026-12-14T16:00:00Z", agent: "Cedar Ops" } },
     NOW,
   );
-  assert.equal(failedStartOnly, "Failed · Started 2 h ago · Cedar Ops");
+  assert.equal(failedStartOnly, "Last run failed 2 hours ago");
 
   const withExplicitFinishedAt = jobsListSubtitle(
     { id: "sw_fin", kind: "recurring", status: "active", lastResult: { state: "done", at: "2026-12-14T09:00:00Z", finishedAt: "2026-12-14T12:00:00Z", agent: "Cedar SEO" } },
     NOW,
   );
-  assert.equal(withExplicitFinishedAt, "Completed · Finished 6 h ago · Cedar SEO");
+  assert.equal(withExplicitFinishedAt, "Ran 6 hours ago");
 
-  assert.equal(jobsListSubtitle({ id: "sw_none", kind: "recurring", status: "active", lastResult: null }, NOW), "Run history in details");
-  assert.equal(jobsListSubtitle({ id: "sw_paused", kind: "recurring", status: "paused", lastResult: null }, NOW), "Run history in details");
+  assert.equal(jobsListSubtitle({ id: "sw_none", kind: "recurring", status: "active", lastResult: null }, NOW), "Open it to see past runs");
+  assert.equal(jobsListSubtitle({ id: "sw_paused", kind: "recurring", status: "paused", lastResult: null }, NOW), "Open it to see past runs");
 });
 
 test("jobsRecurringStatus shows obvious Last finished separate from Next run and NEVER implies success or absolute absence", () => {
@@ -131,7 +131,7 @@ test("jobsRecurringStatus shows obvious Last finished separate from Next run and
     tz,
   );
   assert.match(happy.lastFinished.value, /^Today, 9:04\s?AM$/);
-  assert.match(happy.lastFinished.description, /Completed · 9 h ago · Audited 18 campaigns\./);
+  assert.match(happy.lastFinished.description, /^9 hours ago$/, "what it did is the latest run's own line, not said twice");
   assert.doesNotMatch(happy.lastFinished.description, /run_id/);
   assert.equal(happy.latestAttempt, null);
   assert.match(happy.nextRun.value, /^Tomorrow, 9:00\s?AM$/);
@@ -161,7 +161,6 @@ test("jobsRecurringStatus shows obvious Last finished separate from Next run and
   );
   assert.equal(startedOnly.lastFinished.value, "Time not recorded");
   assert.match(startedOnly.lastFinished.description, /Started Today, 9:00\s?AM/);
-  assert.match(startedOnly.lastFinished.description, /Completion time not recorded/);
 
   // 4. get_goals_and_jobs lastResult.at (which is started_at) without full runs: must NEVER claim finished time or absolute absence!
   const summaryOnlyFailed = jobsRecurringStatus(
@@ -174,7 +173,7 @@ test("jobsRecurringStatus shows obvious Last finished separate from Next run and
   );
   assert.equal(summaryOnlyFailed.lastFinished.value, "Not in latest run");
   assert.equal(summaryOnlyFailed.lastFinished.alert, true);
-  assert.match(summaryOnlyFailed.lastFinished.description, /Failed · Started Today, 9:00\s?AM · Earlier run history not loaded/);
+  assert.match(summaryOnlyFailed.lastFinished.description, /Failed · Started Today, 9:00\s?AM · Earlier runs not loaded/);
   assert.doesNotMatch(summaryOnlyFailed.lastFinished.value + summaryOnlyFailed.lastFinished.description, /None recorded|No completed run recorded/);
 
   // 4b. Full history (< 20 runs) with only failed runs -> honest "None yet" (never absolute "None recorded")
@@ -190,7 +189,7 @@ test("jobsRecurringStatus shows obvious Last finished separate from Next run and
     tz,
   );
   assert.equal(shortFailedOnly.lastFinished.value, "None yet");
-  assert.match(shortFailedOnly.lastFinished.description, /No completed run yet/);
+  assert.match(shortFailedOnly.lastFinished.description, /^Failed · Ended/);
 
   // 4c. 20-run capped window with no completed runs -> MUST qualify as recent runs, NEVER say "None recorded" or "None yet"!
   const twentyFailed = Array.from({ length: 20 }, (_, i) => ({
@@ -240,7 +239,7 @@ test("jobsRecurringStatus shows obvious Last finished separate from Next run and
   assert.equal(failedAfterOk.latestAttempt.value, "Failed");
   assert.equal(failedAfterOk.latestAttempt.alert, true);
   assert.match(failedAfterOk.lastFinished.value, /^Yesterday, 9:05\s?AM$/);
-  assert.match(failedAfterOk.lastFinished.description, /Completed/);
+  assert.equal(failedAfterOk.lastFinished.description, "1 day ago");
 
   // 6. Paused job with past completion
   const paused = jobsRecurringStatus(
@@ -255,7 +254,7 @@ test("jobsRecurringStatus shows obvious Last finished separate from Next run and
   assert.equal(paused.nextRun.value, "Paused");
 });
 
-test("jobsRunRowInfo omits raw model/run IDs and signals when a click opens a chat thread", () => {
+test("jobsRunRowInfo omits raw model/run IDs and never says the same thing twice", () => {
   const tz = { timeZone: "UTC" };
 
   // No summary, has raw model ID -> must show readable outcome, NOT model ID
@@ -267,39 +266,18 @@ test("jobsRunRowInfo omits raw model/run IDs and signals when a click opens a ch
   );
   assert.equal(noSummary.title, "Completed");
   assert.doesNotMatch(noSummary.subtitle, /claude-opus|swr_9999/);
-  assert.match(noSummary.subtitle, /Finished Today, 9:03\s?AM · Cedar SEO/);
-  assert.equal(noSummary.directThread, false);
+  assert.match(noSummary.subtitle, /^Finished Today, 9:03\s?AM$/);
+  assert.deepEqual(noSummary.chips, [], "nothing said twice");
 
-  // Short summary + 1 linked chat thread -> directThread = true with explicit Opens #seo-updates cue!
-  const direct = jobsRunRowInfo(
-    {
-      id: "swr_1000", state: "succeeded", model: "gpt-5.4",
-      startedAt: "2026-12-14T09:00:00Z", finishedAt: "2026-12-14T09:02:00Z",
-      summary: "Posted weekly digest.",
-      threads: [{ channelId: "ch-seo", messageId: "a".repeat(64), name: "seo-updates", label: "#seo-updates", key: `ch-seo:${"a".repeat(64)}` }],
-    },
-    "biz-cedar",
-    NOW,
-    { agentName: "Cedar SEO", canOpenThread: true, timeZone: tz.timeZone },
-  );
-  assert.equal(direct.directThread, true);
-  assert.ok(direct.chips.some((c) => c.label === "Opens #seo-updates" && c.glyph === "message"));
-
-  // Multi-line Markdown summary + 1 linked thread -> expands Markdown first, shows Chat in #seo-updates chip
-  const expandable = jobsRunRowInfo(
-    {
-      id: "swr_1001", state: "succeeded",
-      startedAt: "2026-12-14T09:00:00Z", finishedAt: "2026-12-14T09:05:00Z",
-      summary: "## Weekly result\n\nChecked 120 pages.\n\n- Fixed 4 broken links\n- run_id=deadbeef",
-      threads: [{ channelId: "ch-seo", messageId: "a".repeat(64), name: "seo-updates", label: "#seo-updates", key: `ch-seo:${"a".repeat(64)}` }],
-    },
-    "biz-cedar",
-    NOW,
-    { agentName: "Cedar SEO", canOpenThread: true, timeZone: tz.timeZone },
-  );
-  assert.equal(expandable.directThread, false);
-  assert.doesNotMatch(expandable.title, /run_id|deadbeef|##/);
-  assert.ok(expandable.chips.some((c) => c.label === "Chat in #seo-updates"));
+  // A failed run with a note carries one chip; without one, its title already says so.
+  const failed = (summary) => jobsRunRowInfo({ id: "swr_1", state: "failed", startedAt: "2026-12-14T09:00:00Z", finishedAt: "2026-12-14T09:01:00Z", summary }, "biz-cedar", NOW, tz);
+  assert.deepEqual(failed("Could not reach the till.").chips.map((c) => c.label), ["Failed"]);
+  assert.equal(failed("").title, "Failed");
+  assert.deepEqual(failed("").chips, []);
+  const noted = jobsRunRowInfo({ id: "swr_1001", state: "succeeded", startedAt: "2026-12-14T09:00:00Z", finishedAt: "2026-12-14T09:05:00Z",
+    summary: "## Weekly result\n\nChecked 120 pages.\n\n- Fixed 4 broken links\n- run_id=deadbeef" }, "biz-cedar", NOW, tz);
+  assert.equal(noted.title, "Checked 120 pages.");
+  assert.equal(noted.hasMore, true);
 });
 
 test("compact and wide recurring job views show Last finished, Next run, clean run rows, Markdown detail, direct chat thread opens, filters, and Back", () => {
@@ -392,9 +370,15 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
     assert.match(out, /Next run/, `${compact ? "compact" : "wide"} shows Next run separately`);
     assert.match(out, /Every day at 9:00 AM/);
     assert.doesNotMatch(out, /claude-opus-4-6|gpt-5\.4|sw_Fictional123|swr_1|swr_2/, "zero raw model or internal IDs in collapsed view");
-    assert.match(out, /Failed/, "failed run row shows readable Failed outcome without raw model ID");
-    assert.match(out, /Opens #seo-updates/, "direct-thread run row explicitly shows Opens #seo-updates");
-    assert.match(out, /Opens chat/, "direct-thread run row shows Opens chat cue");
+    assert.match(out, /Latest result Checked 90 pages/, "one run shows");
+    const fold = buttons(tree).find((b) => /^History \(2\)$/.test(words(b)));
+    assert.ok(fold, "the rest fold");
+    fold.props.onClick();
+    tree = draw();
+    const unfolded = words(tree);
+    assert.doesNotMatch(unfolded, /claude-opus-4-6|gpt-5\.4|sw_Fictional123|swr_1|swr_2/, "no raw IDs in the folded runs either");
+    assert.match(unfolded, /Failed/, "failed run row shows readable Failed outcome without raw model ID");
+    assert.match(unfolded, /Posted clean report Finished/, "a raw conversation link is not read out");
 
     // Clicking the multi-line Markdown run expands full Markdown via Buzz's Markdown helper and shows Open chat in #seo-updates
     const mdRowBtn = buttons(tree).find((b) => words(b).includes("Checked 90 pages"));
@@ -402,12 +386,14 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
     mdRowBtn.props.onClick();
     tree = draw();
     assert.ok(markdownRendered.some((m) => m.includes("Detail bullet 1")), "expanded run renders full Markdown");
-    assert.match(words(tree), /Open chat in #seo-updates/);
+    assert.match(words(tree), /Open the conversation in #seo-updates/);
 
-    // Clicking the direct-thread run row opens rootB in #seo-updates directly!
-    const directRowBtn = buttons(tree).find((b) => words(b).includes("Opens #seo-updates"));
-    assert.ok(directRowBtn);
-    directRowBtn.props.onClick();
+    // A one-line result unfolds the same way, and the conversation it names is a row inside.
+    const named = () => buttons(draw()).filter((b) => words(b).startsWith("Open the conversation in #seo-updates"));
+    const before = openedThreads.length;
+    buttons(tree).filter((b) => words(b).includes("Posted clean report Finished")).at(-1).props.onClick();
+    assert.equal(openedThreads.length, before, "a result row never jumps away");
+    named().at(-1).props.onClick();
     assert.equal(openedThreads.at(-1)?.channelId, "ch-seo");
     assert.equal(openedThreads.at(-1)?.messageId, rootB);
 
@@ -418,7 +404,7 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
       finishedAt: "2026-12-14T13:00:00Z" }));
     fullDetail.job.lastRun = failures[0];
     fullDetail.runs = [...failures.slice(0, 12), { ...savedRuns[0], summary: "Older successful run" }];
-    assert.match(words(draw()), /Older successful run/);
+    assert.match(words(draw()), /Last finished 9 hours ago/);
     fullDetail.runs = failures;
     assert.match(words(draw()), /No completed run in the last 20 runs/);
     fullDetail.runs = savedRuns;
@@ -427,13 +413,11 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
 
     // In compact mode, Back returns to the Jobs list with filters working!
     if (compact) {
-      const backBtn = buttons(tree).find((b) => b.props?.["aria-label"] === "Back to jobs");
-      assert.ok(backBtn, "Back to jobs button present in compact mode");
+      const backBtn = buttons(tree).find((b) => words(b) === "All jobs");
+      assert.ok(backBtn, "a labelled way back in compact mode");
       backBtn.props.onClick();
       tree = draw();
-      assert.match(words(tree), /All \(2\)/);
-      assert.match(words(tree), /Recurring \(1\)/);
-      assert.match(words(tree), /Projects \(1\)/);
+      assert.match(words(tree), /All Ongoing Recurring.*Checkout polish.*Daily SEO watch/);
     }
   }
 });
@@ -508,26 +492,24 @@ test("JobsView: list visit stays unselected on expand with Choose a job while ex
   // 1) Compact list visit + filters -> Expand stays unselected with "Choose a job" and keeps filters
   const compactList = mount({ businessId: biz, params: { view: "list" }, compact: true });
   let tree = compactList.draw();
-  compactList.buttons(tree).find((b) => compactList.words(b).startsWith("Recurring (2)")).props.onClick();
-  tree = compactList.draw();
-  compactList.buttons(tree).find((b) => compactList.words(b).startsWith("Needs attention (1)")).props.onClick();
+  compactList.buttons(tree).find((b) => compactList.words(b) === "Recurring").props.onClick();
   tree = compactList.draw();
   const expandedListParams = compactList.getParams();
-  assert.deepEqual(expandedListParams, { view: "list", type: "recurring", state: "attention" });
+  assert.deepEqual(expandedListParams, { view: "list", type: "recurring" });
 
   const wideFromList = mount({ businessId: biz, params: expandedListParams, compact: false });
   tree = wideFromList.draw();
   const wideListOut = wideFromList.words(tree);
   assert.match(wideListOut, /Choose a job/, "wide list visit shows Choose a job empty state");
-  assert.match(wideListOut, /Daily inventory check/, "matching filtered job appears in left list");
-  assert.doesNotMatch(wideListOut, /Weekly SEO sweep|Spring launch pages/, "filters carry across Expand");
+  assert.match(wideListOut, /Daily inventory check.*Weekly SEO sweep/, "the tab's jobs are in the left list");
+  assert.doesNotMatch(wideListOut, /Spring launch pages/, "the tab carries across Expand");
   assert.doesNotMatch(wideListOut, /Last finished|Next run|Recent runs/, "does NOT silently open first job's detail");
-  assert.deepEqual(wideFromList.getParams(), { view: "list", type: "recurring", state: "attention" });
+  assert.deepEqual(wideFromList.getParams(), { view: "list", type: "recurring" });
 
   // 2) Explicit selection in compact mode carries BOTH the job and active filters across Expand
   const compactPick = mount({ businessId: biz, params: { view: "list" }, compact: true });
   tree = compactPick.draw();
-  compactPick.buttons(tree).find((b) => compactPick.words(b).startsWith("Recurring (2)")).props.onClick();
+  compactPick.buttons(tree).find((b) => compactPick.words(b) === "Recurring").props.onClick();
   tree = compactPick.draw();
   compactPick.buttons(tree).find((b) => compactPick.words(b).includes("Weekly SEO sweep")).props.onClick();
   tree = compactPick.draw();
@@ -549,7 +531,7 @@ test("JobsView: list visit stays unselected on expand with Choose a job while ex
   tree = wideFromContext.draw();
   const ctxOut = wideFromContext.words(tree);
   assert.match(ctxOut, /Choose a job/, "Context -> Jobs list visit stays unselected despite remembered job");
-  assert.match(ctxOut, /Daily inventory check.*Weekly SEO sweep.*Spring launch pages|Spring launch pages.*Daily inventory check/, "all jobs listed cleanly");
+  assert.match(ctxOut, /Daily inventory check.*Spring launch pages.*Weekly SEO sweep/, "all jobs listed cleanly");
   assert.doesNotMatch(ctxOut, /Last finished|Next run/, "remembered job is NOT silently opened on a list visit");
   assert.deepEqual(wideFromContext.getParams(), { view: "list" });
 

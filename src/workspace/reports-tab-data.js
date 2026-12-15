@@ -24,9 +24,13 @@ function reportsStore(call) {
   // Keep concurrent reads from overwriting a newer mark. Never carry a mark
   // onto a different version of the same report.
   const marks = new Map();
+  // When each report was opened to everyone, by revision: an older list still on its way can't close it again.
+  const shared = new Map();
   let revision = 0;
   const markKey = (businessId, id) => `${businessId}\u0000${id}`;
   const apply = (businessId, row, since) => {
+    // A list read before this report was shared still calls it private.
+    if (row.private && (shared.get(markKey(businessId, row.id)) ?? 0) > since) row = { ...row, private: undefined };
     const edit = marks.get(markKey(businessId, row.id));
     if (!edit || (!edit.pending && edit.revision <= since) || edit.version !== row.latestVersion) return row;
     const next = { ...row, read: edit.as !== "new", done: edit.as === "done" };
@@ -176,10 +180,31 @@ function reportsStore(call) {
     }
   };
 
+  // Opens a report only you see to the whole company. Nothing is shown as shared until Platform Control says so.
+  const share = async (businessId, reportId) => {
+    const result = panelUnwrap(await call("mark_report", { businessId, reviewId: reportId, as: "shared" }));
+    if (result?.reviewId !== reportId || result.ok === false) throw new Error("Couldn't confirm this change.");
+    shared.set(markKey(businessId, reportId), ++revision);
+    for (const entry of byBusiness.values()) {
+      if (entry.businessId === businessId) entry.reports = entry.reports.map((r) => r.id === reportId ? { ...r, private: undefined } : r);
+    }
+    emit();
+    return result;
+  };
+  // Reads again every list already shown for this business: who can see a report is only ever what Platform Control says.
+  const refresh = (businessId) => Promise.all([...byBusiness.values()].filter((entry) => entry.businessId === businessId && (entry.loaded || entry.error))
+    .map(async (entry) => {
+      // A read already on its way may have started before the change.
+      await inflight.get(keyOf(businessId, entry.who, entry.job))?.catch(() => {});
+      return load(businessId, { force: true, who: entry.who, job: entry.job });
+    }));
+
   return {
     load,
     readReport,
     mark,
+    share,
+    refresh,
     saving: (businessId, id) => Boolean(marks.get(markKey(businessId, id))?.pending),
     unreadCount: (businessId) => reportsUnreadCount(byBusiness.get(keyOf(businessId, "me"))?.reports ?? []),
     invalidate(businessId) {

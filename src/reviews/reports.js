@@ -96,7 +96,7 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
   const h = React.createElement;
   const useReports = () => {
     const [, setTick] = React.useState(0);
-    React.useEffect(() => reports.subscribe(() => setTick((n) => n + 1)), []);
+    React.useEffect(() => { const off = reports.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
   };
   const markAs = (report, as) => { void reports.mark(report.businessId, report.id, as).catch((error) => say(String(error?.message ?? "Couldn't save that. Try again."))); };
   const age = (iso) => {

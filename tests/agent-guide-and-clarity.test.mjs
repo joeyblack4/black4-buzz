@@ -74,9 +74,9 @@ function fakeReact(initialStates = []) {
   return { React, expand, label, find, reset };
 }
 
-// ---- Spec C: Bundled "How Agents Work" Explainer Guide ----------------------
+// ---- Spec C: Bundled "How Black 4 Works" Explainer Guide --------------------
 
-test("Spec C: How Agents Work is a bulb in the dock and explains agents in four steps and plain questions", async (t) => {
+test("Spec C: How Black 4 Works is a bulb in the dock and explains the whole system in six blocks and plain questions", async (t) => {
   const { React, expand, label, find } = fakeReact();
   const pages = [];
   const cleanups = [];
@@ -96,7 +96,7 @@ test("Spec C: How Agents Work is a bulb in the dock and explains agents in four 
 
   const guide = pages.find((entry) => entry.id === AGENT_GUIDE_PAGE);
   assert.ok(guide, "how-agents-work page is registered");
-  assert.equal(guide.title, "How Agents Work");
+  assert.equal(guide.title, "How Black 4 Works");
   assert.equal(guide.primary, true);
   assert.equal(guide.placement, "dock");
   assert.equal(guide.layout, "workspace");
@@ -109,55 +109,70 @@ test("Spec C: How Agents Work is a bulb in the dock and explains agents in four 
 
   const tree = expand({ type: guide.component, props: {}, children: [] });
   const words = label(tree);
-  assert.match(words, /What your agents do, and what they can't/);
-  // The hero's flow: four agents from Buzz's packs, the Human gate, each step's words.
+  assert.match(words, /How Black 4 runs work for your business/);
+  assert.match(words, /unless you let a job act on its own/);
+  assert.doesNotMatch(words, /approve every real-world change/i);
+  assert.doesNotMatch(words, /Every real-world change waits here/i);
+  // The hero's flow: four system stages with Buzz's packs, the Human gate, each stage's words.
   assert.equal(AGENT_GUIDE_FLOW.length, 4);
   for (const stage of AGENT_GUIDE_FLOW) assert.ok(words.includes(stage.title) && words.includes(stage.detail), `flow step ${stage.title} is shown`);
   assert.ok(find(tree, (node) => node.props?.role === "img" && node.props["aria-label"] === "Human"), "the Human gate is drawn");
   assert.equal(new Set(AGENT_GUIDE_FLOW.map((stage) => stage.pack)).size, 4, "four different pack avatars");
-  // The overview opens first: the four steps and their chips.
-  assert.equal(AGENT_GUIDE_STEPS.length, 4);
+  // The overview opens first: six concise cards (icon, name, one short sentence) — no numbers or chips, no bottom buttons.
+  assert.equal(AGENT_GUIDE_STEPS.length, 6);
   for (const step of AGENT_GUIDE_STEPS) {
-    assert.ok(words.includes(step.eyebrow.split(" · ")[1]), `step ${step.eyebrow} is shown`);
     assert.ok(words.includes(step.title), `step ${step.title} is shown`);
+    assert.ok(words.includes(step.body), `step body for ${step.title} is shown`);
   }
-  assert.match(words, /01 .*02 .*03 .*04/);
-  for (const audience of ["Only me", "Staff", "One business", "Anyone in channel"]) assert.ok(words.includes(audience), `${audience} is shown`);
-  // One section at a time, under Buzz's tabs; questions and jargon wait for theirs.
+  for (const pillar of ["Context", "Goals", "Jobs", "Agents", "Reports", "Reviews"]) {
+    assert.ok(words.includes(pillar), `${pillar} is shown`);
+  }
+  assert.doesNotMatch(words, /Check your Black 4 settings/, "bottom settings button removed");
+  assert.doesNotMatch(words, /Go to Reviews/, "bottom Reviews button removed");
+  // Three tabs only; Technical details lives in a closed fold at the end of Common questions.
+  assert.deepEqual(AGENT_GUIDE_TABS.map((item) => item.label), ["Overview", "Your agents", "Common questions"]);
   const tabs = AGENT_GUIDE_TABS.map((item) => find(tree, (node) => node.props?.role === "tab" && label(node) === item.label));
-  assert.ok(tabs.every(Boolean), "Overview, Your agents, Common questions and Technical details are tabs");
+  assert.ok(tabs.every(Boolean), "Overview, Your agents, and Common questions are tabs");
+  assert.equal(find(tree, (node) => node.props?.role === "tab" && label(node) === "Technical details"), null, "Technical details is not a top-level tab");
   assert.equal(tabs[0].props["aria-selected"], true);
-  assert.doesNotMatch(words, /Autonomous actions/);
+  assert.doesNotMatch(words, /only if someone lets it act without asking/);
   assert.doesNotMatch(words, /NIP-OA/);
 
-  let openedReviews = 0;
-  let openedSettings = 0;
+  const openedScreens = [];
   const { React: R2, expand: expand2, label: label2, find: find2, reset } = fakeReact();
   const Page = agentGuidePage(R2, {
-    openReviews: () => { openedReviews += 1; },
-    openSettings: () => { openedSettings += 1; },
+    openReviews: () => {},
+    openSettings: () => {},
+    openScreen: (screen) => { openedScreens.push(screen); },
     reviews: { use: () => 2 },
   });
   const first = expand2({ type: Page, props: {}, children: [] });
   const tab = (name) => find2(first, (node) => node.props?.role === "tab" && label2(node) === name);
-  assert.match(label2(find2(first, (node) => node.type === "button" && /^Reviews/.test(label2(node)))), /Reviews 2/, "the header's Reviews carries the waiting count");
+  assert.equal(find2(first, (node) => node.type === "button" && /^Reviews(\s+\d+)?$/.test(label2(node))), null, "header Reviews button removed");
+  assert.equal(find2(first, (node) => node.type === "button" && label2(node) === "Settings"), null, "header Settings button removed");
+  // Each of the six cards is a real button that opens its screen.
+  for (const step of AGENT_GUIDE_STEPS) {
+    const cardBtn = find2(first, (node) => node.type === "button" && label2(node).includes(step.title) && label2(node).includes(step.body));
+    assert.ok(cardBtn, `${step.title} card renders as a real clickable button`);
+    cardBtn.props.onClick();
+  }
+  assert.deepEqual(openedScreens, ["context", "goals", "jobs", "agents", "reports", "reviews"]);
   tab("Common questions").props.onClick();
   reset();
   const questions = expand2({ type: Page, props: {}, children: [] });
   const asked = label2(questions);
   for (const item of AGENT_GUIDE_QUESTIONS) assert.ok(asked.includes(item.question), `question ${item.question} is shown`);
-  assert.match(asked, /Autonomous actions/, "the first answer is open: the Review promise names its one exception");
+  assert.match(asked, /only if someone lets it act without asking/, "the first answer is open: the Review promise names its one exception");
   assert.doesNotMatch(asked, /Sam asks my agent something, whose access does it use\? Yours/, "the other answers wait to be opened");
-  assert.doesNotMatch(asked, /You ask @mention/, "the overview's cards are gone");
-  tab("Technical details").props.onClick();
+  assert.doesNotMatch(asked, /Your company's notes, playbooks/, "the overview's cards are gone");
+  // Technical details starts closed at the end of Common questions and reveals details when clicked.
+  const techBtn = find2(questions, (node) => node.type === "button" && label2(node) === "Technical details");
+  assert.ok(techBtn, "Technical details disclosure sits at the end of Common questions");
+  assert.doesNotMatch(asked, /NIP-OA attestation/, "Technical details starts closed");
+  techBtn.props.onClick();
   reset();
-  const details = expand2({ type: Page, props: {}, children: [] });
-  assert.match(label2(details), /NIP-OA attestation/);
-  assert.ok(find2(details, (node) => node.type === "button" && label2(node) === "Technical details"), "Technical details is a disclosure");
-  find2(first, (node) => node.type === "button" && /^Reviews/.test(label2(node)))?.props.onClick();
-  find2(first, (node) => node.type === "button" && /^Check your Black 4 settings/.test(label2(node)))?.props.onClick();
-  assert.equal(openedReviews, 1);
-  assert.equal(openedSettings, 1);
+  const questionsOpen = expand2({ type: Page, props: {}, children: [] });
+  assert.match(label2(questionsOpen), /NIP-OA attestation/, "opening Technical details reveals the technical notes");
 });
 
 // ---- "Your agents right now": real rows, never a sample -----------------------
@@ -329,8 +344,8 @@ test("Spec D: agentSetupSummary clearly describes local, cloud, audience, and id
   assert.match(words, /Who can wake it/);
   assert.match(words, /Black 4 identity/);
   assert.match(words, /Anyone in channel/);
-  const guideBtn = find(view, (node) => node.type === "button" && label(node) === "How Agents Work");
-  assert.ok(guideBtn, "How Agents Work link button is present");
+  const guideBtn = find(view, (node) => node.type === "button" && label(node) === "How Black 4 Works");
+  assert.ok(guideBtn, "How Black 4 Works link button is present");
   guideBtn.props.onClick();
   assert.equal(openedGuide, 1);
 });

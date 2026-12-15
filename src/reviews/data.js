@@ -670,6 +670,18 @@ function reviewInlineItem(review, itemKey) {
   return review.items.find((candidate) => !reviewItemGone(review, candidate)) ?? focus ?? review.items[0];
 }
 
+/** One card steps through a review's decisions, and the next can look just like
+ * the last: what was saved, and how many are left. Null until one is decided. */
+function reviewProgress(review) {
+  const items = review?.items ?? [];
+  const left = items.filter((item) => !reviewItemGone(review, item)).length;
+  const last = items.filter((item) => item.decision?.verdict && !item.decision.withdrawn)
+    .sort((a, b) => String(b.decision.decidedAt ?? "").localeCompare(String(a.decision.decidedAt ?? "")))[0];
+  if (!last || !left) return null;
+  const did = { approved: "Approved", changes_requested: "Asked for changes on", rejected: "Rejected" }[last.decision.verdict];
+  return did ? { saved: `${did} “${reviewShort(last.title, 60)}”`, left: `${left} of ${items.length} left to decide` } : null;
+}
+
 /** Retry reads refused at admission. Keep interactive waits bounded and
  * stop retrying when the connection that started the read ends. */
 async function retryReviewRead(run, current, { now = Date.now, setTimer = setTimeout } = {}) {

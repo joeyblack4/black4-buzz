@@ -14,7 +14,7 @@ function loadReportsModules() {
     read("src/workspace/reports-tab-model.js"),
     read("src/workspace/reports-tab-data.js"),
     read("src/workspace/reports-tab-ui.js"),
-    "return { reportsIsNew, reportsIsDone, reportsTakeaway, reportsRowSubtitle, reportsRowChips, reportsFilter, reportsApplyPinnedOrder, reportsSections, reportsNextIdAfterDone, reportsStore, reportsScreens };",
+    "return { reportsIsNew, reportsIsDone, reportsTakeaway, reportsRowSource, reportsBodyStartsWithTakeaway, reportsRowSubtitle, reportsRowChips, reportsFilter, reportsApplyPinnedOrder, reportsSections, reportsNextIdAfterDone, reportsStore, reportsScreens };",
   ].join("\n");
   const factory = new Function(
     "BLACK4_PANEL_ORIGIN",
@@ -40,6 +40,8 @@ const {
   reportsIsNew,
   reportsIsDone,
   reportsTakeaway,
+  reportsRowSource,
+  reportsBodyStartsWithTakeaway,
   reportsRowSubtitle,
   reportsRowChips,
   reportsFilter,
@@ -107,29 +109,32 @@ test("takeaway leads as the row subtitle, falls back to job name, and never reli
     job: { id: "sw_sales", name: "Sales watch" },
   });
   assert.equal(reportsTakeaway(withTakeaway), "Revenue up 14% WoW; two stockouts flagged on bestsellers.");
-  assert.equal(reportsRowSubtitle(withTakeaway), "Revenue up 14% WoW; two stockouts flagged on bestsellers.");
-  assert.deepEqual(reportsRowChips(withTakeaway), [
-    { label: "New", tone: "blue" },
-    { label: "Sales watch" },
-  ]);
+  assert.equal(reportsRowSource(withTakeaway), "From Sales watch");
+  assert.equal(reportsRowSubtitle(withTakeaway), "From Sales watch · Revenue up 14% WoW; two stockouts flagged on bestsellers.");
+  assert.deepEqual(reportsRowChips(withTakeaway), []);
+  assert.equal(reportsBodyStartsWithTakeaway("Revenue up 14% WoW; two stockouts flagged on bestsellers. More detail follows.", withTakeaway.takeaway), true);
+  assert.equal(reportsBodyStartsWithTakeaway("Different opening sentence here.", withTakeaway.takeaway), false);
 
-  // If the job name is already inside the title, don't duplicate it as an extra chip; Read status stays visible.
+  // If the job name is already inside the title, don't duplicate it; normal rows carry zero chips.
   const sameName = mkReport("r2", {
     title: "Weekly sales summary — Dec 14",
     takeaway: "All 4 stores beat target.",
     read: true,
     job: { id: "sw_1", name: "Weekly sales summary" },
   });
-  assert.deepEqual(reportsRowChips(sameName), [{ label: "Read" }]);
+  assert.equal(reportsRowSource(sameName), null);
+  assert.equal(reportsRowSubtitle(sameName), "All 4 stores beat target.");
+  assert.deepEqual(reportsRowChips(sameName), []);
+  assert.deepEqual(reportsRowChips(sameName, { showStatus: "read-only" }), [{ label: "Read" }]);
 
-  // Older report with null takeaway falls back to job name even if staff-only latestNote exists.
+  // Older report with null takeaway falls back to plain-text source even if staff-only latestNote exists.
   const customerLegacy = mkReport("r3", {
     takeaway: null,
     latestNote: "Staff-only version note must not become subtitle",
     job: { id: "sw_2", name: "Inventory sweep" },
   });
   assert.equal(reportsTakeaway(customerLegacy), null);
-  assert.equal(reportsRowSubtitle(customerLegacy), "Inventory sweep");
+  assert.equal(reportsRowSubtitle(customerLegacy), "From Inventory sweep");
 
   const chatReport = mkReport("r4", { takeaway: null, job: null });
   assert.equal(reportsRowSubtitle(chatReport), "Asked for in chat");
@@ -295,9 +300,9 @@ test("ReportsView renders New/Read sections, takeaway subtitle, horizontal Decis
   assert.match(wideText, /Read/);
   assert.match(wideText, /Orders up 18% today\./);
   assert.match(wideText, /Shipping recovery steady at 94%\./);
-  assert.match(wideText, /J \/ K step · R keep as read · D done/);
+  assert.match(wideText, /J \/ K step · D done/);
   assert.match(wideText, /1 of 2/);
-  assert.match(wideText, /Keep as read/);
+  assert.doesNotMatch(wideText, /Keep as read/, "Done is the only button in the footer");
 
   const decisionBars = findAll(wide, (n) => n.props?.role === "group" && n.props?.["aria-label"] === "Decision");
   assert.equal(decisionBars.length, 1);
@@ -324,10 +329,11 @@ test("ReportsView renders New/Read sections, takeaway subtitle, horizontal Decis
   const compactBarButtons = findAll(compactBars[0], (n) => n.type === "button");
   assert.equal(compactBarButtons.length, 1, "Read report shows only the single Done button in compact footer");
   assert.doesNotMatch(textOf(compactBars[0]), /Open on web/);
-  assert.match(textOf(compactBars[0]), /Read/);
-  assert.match(textOf(compactBars[0]), /Kept in inbox/);
-  const backBtn = findAll(compactTree, (n) => n.props?.["aria-label"] === "Back to reports");
+  assert.doesNotMatch(textOf(compactBars[0]), /Kept in inbox/, "normal read state shows no status chip in footer");
+  const backBtn = findAll(compactTree, (n) => n.type === "button" && textOf(n).trim() === "All reports");
   assert.equal(backBtn.length, 1);
+  const detailsMenuItem = findAll(compactTree, (n) => n.props?.role === "menuitem" && textOf(n).trim() === "Details");
+  assert.equal(detailsMenuItem.length, 1, "Details is tucked into the header More report actions menu");
   const webMenuItem = findAll(compactTree, (n) => n.props?.role === "menuitem" && textOf(n).trim() === "Open on web");
   assert.equal(webMenuItem.length, 1, "Open on web is tucked into the header More report actions menu");
 });
@@ -951,25 +957,480 @@ test("marking an older report Keep as read preserves its position and visible Re
   assert.match(textOf(tree), /Moved "Fresh report 1" to Done/, "Undo shows quietly on list right after Done");
   assert.equal(findAll(tree, (n) => n.props?.className === "notice").length, 0);
 
-  // Open the older unread report (now index 4 -> "5 of 13").
+  // Open the older unread report (now index 4 -> "5 of 13") -> automatically marks it read in place and keeps position 5 of 13.
   findAll(tree, (n) => n.type === "button" && textOf(n).includes("Older unread audit"))[0].props.onClick();
-  tree = renderCompact();
-  assert.doesNotMatch(textOf(tree), /Moved "Fresh report 1" to Done/, "opening another report must clear/hide Undo for the previous report");
-  assert.match(textOf(tree), /5 of 13/);
-
-  // Click Keep as read -> position stays 5 of 13, status flips to Read · Kept in inbox, Keep as read disappears.
-  findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Keep as read")[0].props.onClick();
   await new Promise((r) => setImmediate(r));
   tree = renderCompact();
-  assert.match(textOf(tree), /5 of 13/, "older report must keep its 5 of 13 position after Keep as read");
-  assert.match(textOf(tree), /Read/);
-  assert.match(textOf(tree), /Kept in inbox/);
-  assert.equal(findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Keep as read").length, 0);
+  assert.doesNotMatch(textOf(tree), /Moved "Fresh report 1" to Done/, "opening another report must clear/hide Undo for the previous report");
+  assert.match(textOf(tree), /5 of 13/, "older report keeps its 5 of 13 position after auto-marking read on open");
+  assert.equal(store.stateOf("business-crumb", "me").reports.find((r) => r.id === "r-old-new").read, true, "opening an unread report automatically marks it read");
   assert.doesNotMatch(textOf(tree), /Fresh report 1/);
 
-  // Clicking Next advances cleanly to 6 of 13 (Recent read 1), not bottom of list!
-  findAll(tree, (n) => n.props?.["aria-label"] === "Next report")[0].props.onClick();
+  // Clicking Next report inside the overflow menu advances cleanly to 6 of 13 (Recent read 1), not bottom of list!
+  findAll(tree, (n) => n.props?.role === "menuitem" && textOf(n).trim() === "Next report")[0].props.onClick();
   tree = renderCompact();
   assert.match(textOf(tree), /6 of 13/);
   assert.match(textOf(tree), /Recent read 1/);
+});
+
+test("Reports makes leaving a report obvious (All reports button + Escape), removes New chip spam on rows, and verifies search with matches and with none", async () => {
+  const reports = [
+    mkReport("r-sales", {
+      title: "Daily sales digest",
+      takeaway: "Wholesale orders climbed 18%.",
+      read: false,
+      done: false,
+      job: { id: "job-sales", name: "Sales monitor" },
+      producer: { agent: "Wanda" },
+      goals: [{ path: "goals/rev", title: "Grow wholesale revenue" }],
+    }),
+    mkReport("r-ads", {
+      title: "Paid search pacing",
+      takeaway: "Non-brand CPC held steady.",
+      read: false,
+      done: false,
+      job: { id: "job-ads", name: "Ads check" },
+      producer: { agent: "Lucky" },
+    }),
+    mkReport("r-done", {
+      title: "Quarterly warehouse audit",
+      takeaway: "Zero shrinkage across three locations.",
+      read: true,
+      done: true,
+      job: { id: "job-wh", name: "Warehouse sweep" },
+    }),
+  ];
+
+  // Multi-word search works across title, takeaway, job name, agent name, and goals.
+  assert.deepEqual(reportsFilter(reports, { showDone: false, query: "wanda wholesale" }).map((r) => r.id), ["r-sales"]);
+  assert.deepEqual(reportsFilter(reports, { showDone: false, query: "does-not-exist" }), []);
+
+  const store = reportsStore(async (name, args) => {
+    if (name === "list_reviews") return { businessId: args.businessId, reviews: reports };
+    if (name === "open_review") {
+      const target = reports.find((r) => r.id === args.assetId);
+      return { kind: "black4_review", businessId: args.businessId, assetId: args.assetId, focusItemKey: "k1", items: [{ key: "k1", version: 1, brief: { after: target?.takeaway || "Body" } }] };
+    }
+    return { ok: true };
+  });
+  await store.load("business-crumb", { who: "me", force: true });
+
+  const origAdd = globalThis.addEventListener;
+  const origRemove = globalThis.removeEventListener;
+  const origDoc = globalThis.document;
+  let keyHandler = null;
+  globalThis.addEventListener = (type, fn) => { if (type === "keydown") keyHandler = fn; };
+  globalThis.removeEventListener = (type, fn) => { if (type === "keydown" && keyHandler === fn) keyHandler = null; };
+  globalThis.document = { activeElement: null, querySelector: () => null };
+
+  const makeRenderer = (viewProps) => {
+    const stateBag = [];
+    const refBag = [];
+    let si = 0; let ri = 0;
+    const React = {
+      Fragment: "fragment",
+      createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
+      useState: (init) => {
+        const idx = si++;
+        if (!(idx in stateBag)) stateBag[idx] = typeof init === "function" ? init() : init;
+        return [stateBag[idx], (v) => { stateBag[idx] = typeof v === "function" ? v(stateBag[idx]) : v; }];
+      },
+      useRef: (init) => {
+        const idx = ri++;
+        if (!(idx in refBag)) refBag[idx] = { current: init };
+        return refBag[idx];
+      },
+      useEffect: (fn) => { fn(); },
+      useLayoutEffect: () => {},
+      useId: () => "id",
+    };
+    const { ReportsView } = reportsScreens(React, store, {});
+    const expand = (node) => {
+      if (!node || typeof node !== "object") return node;
+      if (Array.isArray(node)) return node.map(expand);
+      if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+      return { ...node, props: { ...(node.props ?? {}), children: (node.props?.children ?? []).map(expand) } };
+    };
+    return () => { si = 0; ri = 0; return expand(React.createElement(ReportsView, viewProps)); };
+  };
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (Array.isArray(node)) { for (const c of node) findAll(c, pred, acc); return acc; }
+    if (pred(node)) acc.push(node);
+    for (const c of node.props?.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textOf = (node) => {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (!node || typeof node !== "object") return "";
+    return (node.props?.children ?? []).map(textOf).join(" ");
+  };
+
+  try {
+    // Compact side panel: no "New" chip noise on rows, search works even with <= 4 reports, and leaving a report has a visible "All reports" button + Escape.
+    const renderCompact = makeRenderer({ businessId: "business-crumb", compact: true });
+    let tree = renderCompact();
+    const newChips = findAll(tree, (n) => n.props?.className === "buzz-value-chip-text" && textOf(n).trim() === "New");
+    assert.equal(newChips.length, 0, "no redundant New chip on every row under the New section");
+
+    // Search with matches: filters to 1 matching report.
+    const searchInput = () => findAll(tree, (n) => n.type === "input" && n.props?.placeholder === "Search reports")[0];
+    assert.ok(searchInput(), "Search reports input is visible even when there are only 2 active reports");
+    searchInput().props.onChange({ target: { value: "paid search" } });
+    tree = renderCompact();
+    assert.match(textOf(tree), /1 matching report/);
+    assert.match(textOf(tree), /Paid search pacing/);
+    assert.doesNotMatch(textOf(tree), /Daily sales digest/);
+
+    // Search with no inbox matches, but a Done match exists -> offers Show done + Clear search.
+    searchInput().props.onChange({ target: { value: "warehouse" } });
+    tree = renderCompact();
+    assert.match(textOf(tree), /No matching reports/);
+    assert.match(textOf(tree), /1 match is in Done/);
+    assert.ok(findAll(tree, (n) => n.type === "button" && textOf(n).includes("Show done (1)")).length >= 1);
+
+    // Search with zero matches anywhere -> No matching reports + Clear search restores list.
+    searchInput().props.onChange({ target: { value: "zzzz-no-hit" } });
+    tree = renderCompact();
+    assert.match(textOf(tree), /No matching reports/);
+    findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Clear search")[0].props.onClick();
+    tree = renderCompact();
+    assert.match(textOf(tree), /Daily sales digest/);
+    assert.match(textOf(tree), /Paid search pacing/);
+
+    // Open a report -> visible "All reports" BackButton returns to list, and wide view auto-selection alone never marks unread reports read.
+    findAll(tree, (n) => n.type === "button" && textOf(n).includes("Daily sales digest"))[0].props.onClick();
+    tree = renderCompact();
+    const backBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "All reports")[0];
+    assert.ok(backBtn, "labeled All reports BackButton is rendered");
+    backBtn.props.onClick();
+    tree = renderCompact();
+    assert.match(textOf(tree), /Paid search pacing/, "clicking All reports returns to the reports list");
+
+    // Re-open report and press Escape -> returns to list cleanly.
+    findAll(tree, (n) => n.type === "button" && textOf(n).includes("Daily sales digest"))[0].props.onClick();
+    tree = renderCompact();
+    assert.ok(keyHandler);
+    keyHandler({ key: "Escape", target: null, repeat: false, defaultPrevented: false, metaKey: false, ctrlKey: false, altKey: false, preventDefault: () => {} });
+    tree = renderCompact();
+    assert.match(textOf(tree), /Paid search pacing/, "Escape returns to the reports list");
+
+    // Wide split view: searching filters out the previously clicked report and switches the preview cleanly.
+    const renderWide = makeRenderer({ businessId: "business-crumb", compact: false });
+    tree = renderWide();
+    findAll(tree, (n) => n.type === "button" && textOf(n).includes("Daily sales digest"))[0].props.onClick();
+    tree = renderWide();
+    findAll(tree, (n) => n.type === "input" && n.props?.placeholder === "Search reports")[0].props.onChange({ target: { value: "paid search" } });
+    tree = renderWide();
+    assert.match(textOf(tree), /Paid search pacing/);
+    assert.doesNotMatch(textOf(tree), /Daily sales digest/, "wide preview must not stay stuck on a report filtered out by search");
+
+    // Wide split view with 0 matches -> right pane also shows No matching reports (no stale report).
+    findAll(tree, (n) => n.type === "input" && n.props?.placeholder === "Search reports")[0].props.onChange({ target: { value: "zzzz-no-hit" } });
+    tree = renderWide();
+    assert.match(textOf(tree), /No matching reports/);
+    assert.doesNotMatch(textOf(tree), /Paid search pacing/);
+  } finally {
+    globalThis.addEventListener = origAdd;
+    globalThis.removeEventListener = origRemove;
+    globalThis.document = origDoc;
+  }
+});
+
+test("Reports auto-marks read on open/step (never on wide initial auto-select), swallows auto-read failure quietly, and hides duplicate takeaway", async () => {
+  const reports = [
+    mkReport("r-1", { title: "Daily pulse", takeaway: "Revenue rose 12% yesterday.", read: false, done: false }),
+    mkReport("r-2", { title: "Ads digest", takeaway: "Search spend stayed on budget.", read: false, done: false }),
+  ];
+  const markCalls = [];
+  let failRead = false;
+  const store = reportsStore(async (name, args) => {
+    if (name === "list_reviews") return { businessId: args.businessId, reviews: reports };
+    if (name === "mark_report") {
+      markCalls.push(args);
+      if (failRead && args.as === "read") throw new Error("offline");
+      return { ok: true, businessId: args.businessId, reviewId: args.reviewId, read: args.as !== "new", done: args.as === "done" };
+    }
+    if (name === "open_review") {
+      return { kind: "black4_review", businessId: args.businessId, assetId: args.assetId, focusItemKey: "k1", items: [{ key: "k1", version: 1, brief: { after: "Revenue rose 12% yesterday. More breakdown below." } }] };
+    }
+    return { ok: true };
+  });
+  await store.load("business-crumb", { who: "me", force: true });
+
+  const makeRenderer = (viewProps) => {
+    const stateBag = [];
+    const refBag = [];
+    let si = 0; let ri = 0;
+    const React = {
+      Fragment: "fragment",
+      createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
+      useState: (init) => {
+        const idx = si++;
+        if (!(idx in stateBag)) stateBag[idx] = typeof init === "function" ? init() : init;
+        return [stateBag[idx], (v) => { stateBag[idx] = typeof v === "function" ? v(stateBag[idx]) : v; }];
+      },
+      useRef: (init) => {
+        const idx = ri++;
+        if (!(idx in refBag)) refBag[idx] = { current: init };
+        return refBag[idx];
+      },
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      useId: () => "id",
+    };
+    const { ReportsView } = reportsScreens(React, store, {});
+    const expand = (node) => {
+      if (!node || typeof node !== "object") return node;
+      if (Array.isArray(node)) return node.map(expand);
+      if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+      return { ...node, props: { ...(node.props ?? {}), children: (node.props?.children ?? []).map(expand) } };
+    };
+    return () => { si = 0; ri = 0; return expand(React.createElement(ReportsView, viewProps)); };
+  };
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (Array.isArray(node)) { for (const c of node) findAll(c, pred, acc); return acc; }
+    if (pred(node)) acc.push(node);
+    for (const c of node.props?.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textOf = (node) => {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (!node || typeof node !== "object") return "";
+    return (node.props?.children ?? []).map(textOf).join(" ");
+  };
+
+  // Wide view initial auto-select of r-1 does NOT call mark_report.
+  const renderWide = makeRenderer({ businessId: "business-crumb", compact: false });
+  renderWide();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(markCalls.length, 0, "wide initial auto-select must not mark unread report read");
+
+  // Explicit click on r-2 while server refuses mark_report -> stays New, no error shown.
+  failRead = true;
+  let tree = renderWide();
+  findAll(tree, (n) => n.type === "button" && textOf(n).includes("Ads digest"))[0].props.onClick();
+  await new Promise((r) => setImmediate(r));
+  tree = renderWide();
+  assert.equal(markCalls.length, 1);
+  assert.equal(store.stateOf("business-crumb", "me").reports.find((r) => r.id === "r-2").read, false, "failed auto-read leaves report as New");
+  assert.doesNotMatch(textOf(tree), /Couldn't save/, "failed auto-read shows no error banner");
+
+  // Explicit click on r-1 when server succeeds -> marks read automatically.
+  failRead = false;
+  findAll(tree, (n) => n.type === "button" && textOf(n).includes("Daily pulse"))[0].props.onClick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(store.stateOf("business-crumb", "me").reports.find((r) => r.id === "r-1").read, true, "explicit open marks report read");
+});
+
+test("Done or All reports from a job-filtered report clears the job filter and shows all reports", async () => {
+  const reports = [
+    {
+      id: "r-job",
+      kind: "report",
+      title: "Sales pulse",
+      latestVersion: 1,
+      updatedAt: "2026-12-15T10:00:00Z",
+      takeaway: "Revenue up 12% WoW.",
+      read: true,
+      done: false,
+      job: { id: "job-sales", name: "Sales watch" },
+    },
+    {
+      id: "r-other-1",
+      kind: "report",
+      title: "Inventory watch",
+      latestVersion: 1,
+      updatedAt: "2026-12-15T09:00:00Z",
+      takeaway: "Three SKUs low on stock.",
+      read: false,
+      done: false,
+      job: { id: "job-inv", name: "Inventory watch" },
+    },
+    {
+      id: "r-other-2",
+      kind: "report",
+      title: "Search rankings",
+      latestVersion: 1,
+      updatedAt: "2026-12-15T08:00:00Z",
+      takeaway: "Two category pages moved into top 3.",
+      read: false,
+      done: false,
+      job: { id: "job-seo", name: "SEO watch" },
+    },
+  ];
+  const stateById = new Map(reports.map((r) => [r.id, { ...r }]));
+  const call = async (tool, args) => {
+    if (tool === "list_reviews") {
+      const list = [...stateById.values()].filter((r) => !args.job || r.job?.id === args.job);
+      return { businessId: args.businessId, reviews: list.map((r) => ({ ...r })) };
+    }
+    if (tool === "open_review") {
+      const row = stateById.get(args.assetId);
+      return {
+        kind: "black4_review",
+        businessId: args.businessId,
+        assetId: args.assetId,
+        focusItemKey: "main",
+        items: [{ key: "main", version: row.latestVersion, card: { show: { type: "text", after: "Report body." } } }],
+      };
+    }
+    if (tool === "mark_report") {
+      const row = stateById.get(args.reviewId);
+      row.read = args.as !== "new";
+      row.done = args.as === "done";
+      return { businessId: args.businessId, reviewId: args.reviewId, ok: true, read: row.read, done: row.done };
+    }
+    throw new Error(`unexpected tool ${tool}`);
+  };
+
+  const makeHarness = () => {
+    const stateBag = [];
+    const refBag = [];
+    const effectBag = [];
+    let si = 0; let ri = 0; let ei = 0;
+    const React = {
+      Fragment: "fragment",
+      createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
+      useState: (init) => {
+        const idx = si++;
+        if (!(idx in stateBag)) stateBag[idx] = typeof init === "function" ? init() : init;
+        return [stateBag[idx], (v) => { stateBag[idx] = typeof v === "function" ? v(stateBag[idx]) : v; }];
+      },
+      useRef: (init) => {
+        const idx = ri++;
+        if (!(idx in refBag)) refBag[idx] = { current: init };
+        return refBag[idx];
+      },
+      useEffect: (fn, deps) => {
+        const idx = ei++;
+        const prev = effectBag[idx];
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+        if (changed) {
+          try { prev?.cleanup?.(); } catch {}
+          const cleanup = fn();
+          effectBag[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+        }
+      },
+      useLayoutEffect: () => {},
+      useId: () => "id",
+    };
+    const expand = (node) => {
+      if (!node || typeof node !== "object") return node;
+      if (Array.isArray(node)) return node.map(expand);
+      if (typeof node.type === "function") return expand(node.type(node.props ?? {}));
+      return { ...node, props: { ...(node.props ?? {}), children: (node.props?.children ?? []).map(expand) } };
+    };
+    return {
+      React,
+      render: (el) => { si = 0; ri = 0; ei = 0; return expand(el); },
+    };
+  };
+  const findAll = (node, pred, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (Array.isArray(node)) { for (const c of node) findAll(c, pred, acc); return acc; }
+    if (pred(node)) acc.push(node);
+    for (const c of node.props?.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textOf = (node) => {
+    if (node == null || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join(" ");
+    return (node.props?.children ?? []).map(textOf).join(" ");
+  };
+
+  const store = reportsStore(call);
+  // Preload the sidebar's normal all-reports list ("me", no job filter) like BusinessRows does.
+  await store.load("business-crumb", { who: "me", force: true });
+  await store.load("business-crumb", { who: "all", job: "job-sales", force: true });
+
+  const h1 = makeHarness();
+  const { ReportsView } = reportsScreens(h1.React, store, {});
+  let commands = null;
+  let currentParams = { job: "job-sales", reportId: "r-job" };
+  const render = () => h1.render(h1.React.createElement(ReportsView, {
+    businessId: "business-crumb",
+    compact: true,
+    params: currentParams,
+    registerCommands: (c) => { commands = c; },
+  }));
+
+  let tree = render();
+  await new Promise((r) => setImmediate(r));
+  tree = render();
+  assert.match(textOf(tree), /Sales pulse/, "opens the job's report");
+
+  // 1. Clicking Done clears the job filter and shows all remaining reports (never "All caught up · 1 report").
+  const doneBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Done")[0];
+  assert.ok(doneBtn, "Done button is rendered");
+  doneBtn.props.onClick();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  tree = render();
+  const afterDoneText = textOf(tree);
+  assert.doesNotMatch(afterDoneText, /All caught up/, "does not get stuck on 1-report job empty state");
+  assert.match(afterDoneText, /Inventory watch/, "shows other unread reports after Done from a job");
+  assert.match(afterDoneText, /Search rankings/, "shows all remaining reports after Done from a job");
+  assert.match(afterDoneText, /Moved "Sales pulse" to Done/, "keeps quiet Undo bar visible");
+  assert.deepEqual(commands?.getParams?.(), {}, "route params no longer carry the cleared job filter");
+
+  // Clicking Undo restores the report cleanly.
+  const undoBtn = findAll(tree, (n) => n.type === "button" && textOf(n).trim() === "Undo")[0];
+  assert.ok(undoBtn, "Undo button is rendered");
+  undoBtn.props.onClick();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  tree = render();
+  assert.match(textOf(tree), /Sales pulse/, "Undo reopens the restored report");
+
+  // 2. Clicking "All reports" back button from a job-filtered report also clears the job filter.
+  const h2 = makeHarness();
+  const { ReportsView: ReportsView2 } = reportsScreens(h2.React, store, {});
+  let p2 = { job: "job-sales", reportId: "r-job" };
+  const render2 = () => h2.render(h2.React.createElement(ReportsView2, {
+    businessId: "business-crumb",
+    compact: true,
+    params: p2,
+  }));
+  let tree2 = render2();
+  await new Promise((r) => setImmediate(r));
+  tree2 = render2();
+  const backBtn = findAll(tree2, (n) => n.type === "button" && textOf(n).trim() === "All reports")[0];
+  assert.ok(backBtn, "All reports back button is rendered");
+  backBtn.props.onClick();
+  await new Promise((r) => setImmediate(r));
+  tree2 = render2();
+  assert.match(textOf(tree2), /Inventory watch/, "clicking All reports clears job filter and shows all reports");
+  assert.match(textOf(tree2), /Search rankings/);
+
+  // 3. Navigating from a job-filtered list to plain Reports (sidebar click) resets job, search, and showDone.
+  p2 = { job: "job-sales" };
+  tree2 = render2();
+  await new Promise((r) => setImmediate(r));
+  tree2 = render2();
+  assert.doesNotMatch(textOf(tree2), /Inventory watch/, "job-only list shows only that job's reports");
+  p2 = {};
+  tree2 = render2();
+  await new Promise((r) => setImmediate(r));
+  tree2 = render2();
+  assert.match(textOf(tree2), /Inventory watch/, "sidebar click to Reports clears job filter and shows all reports");
+  assert.match(textOf(tree2), /Search rankings/);
+
+  // 4. When a job-filtered list is already cleared (all its reports Done), copy scopes to this job and offers "See all reports".
+  await store.mark("business-crumb", "r-job", "done", 1);
+  p2 = { job: "job-sales" };
+  tree2 = render2();
+  await new Promise((r) => setImmediate(r));
+  tree2 = render2();
+  const clearedJobText = textOf(tree2);
+  assert.match(clearedJobText, /You've cleared all reports from this job\./, "job-filtered cleared copy says it's for this job");
+  assert.doesNotMatch(clearedJobText, /You've cleared all 1 report\./, "does not claim the entire inbox is cleared");
+  const seeAllBtn = findAll(tree2, (n) => n.type === "button" && textOf(n).trim() === "See all reports")[0];
+  assert.ok(seeAllBtn, "See all reports button is offered on cleared job filter");
+  seeAllBtn.props.onClick();
+  await new Promise((r) => setImmediate(r));
+  tree2 = render2();
+  assert.match(textOf(tree2), /Inventory watch/, "clicking See all reports clears job filter and shows all reports");
 });

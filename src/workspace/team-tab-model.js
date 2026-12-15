@@ -7,7 +7,7 @@ function teamTabShortKey(key) {
 }
 
 function teamTabWorksForLabel(worksFor) {
-  if (worksFor === "team") return "Team seat";
+  if (worksFor === "team") return "Team agent";
   if (worksFor === "person") return "Personal";
   if (worksFor === "staff") return "Staff";
   return "Agent";
@@ -26,7 +26,7 @@ function teamTabToolsSummary(tools) {
 
 function teamTabBindingChips(binding) {
   const chips = [];
-  if (binding.worksFor === "team") chips.push({ label: "Team seat", tone: "blue" });
+  if (binding.worksFor === "team") chips.push({ label: "Team agent", tone: "blue" });
   else if (binding.worksFor === "person") chips.push({ label: "Personal", tone: "purple" });
   else if (binding.worksFor === "staff") chips.push({ label: "Staff", tone: "amber" });
 

@@ -100,8 +100,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     // Connected, or signed in but asked to approve again (idle): either way there is a sign-in to end.
     if (!bridge.signOut || (link.status !== "connected" && link.status !== "idle")) return [];
     const email = link.account?.email ?? "";
-    if (embedded) return [h(ui.Menu, { key: "account", variant: "ghost", label: "Black 4 account",
-      items: [{ label: email ? `Sign out of ${email}` : "Sign out of Black 4", onSelect: () => bridge.signOut() }] })];
+    if (embedded) return [h(ui.Menu, { key: "account", variant: "ghost", label: "More",
+      items: [{ label: "Refresh", onSelect: () => bridge.queue.refresh() }, { label: email ? `Sign out of ${email}` : "Sign out of Black 4", onSelect: () => bridge.signOut() }] })];
     return [
       wide && email ? h(React.Fragment, { key: "account" }, ui.Value(email)) : null,
       h(ui.Button, { key: "sign-out", size: "sm", variant: "outline", shape: "capsule", title: email ? `Sign out of Black 4 (${email})` : "Sign out of Black 4", onClick: () => bridge.signOut() }, "Sign out"),
@@ -190,7 +190,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // ---- the dock page: the list beside the item, as Activity -------------------
   // Move only the visible review between the page and panel. Never carry
   // a standalone review into a different business or put its contents in a URL.
-  function useReviewRoute(registerCommands, businessId, entry, lane) {
+  function useReviewRoute(registerCommands, businessId, entry, lane, editing) {
     React.useEffect(() => {
       if (!registerCommands || !businessId) return;
       const params = lane === "follow" ? { lane } : {};
@@ -198,9 +198,9 @@ function reviewsPart(ctx, bridge, services = {}) {
         params.asset = entry.assetId;
         if (entry.itemKey) params.item = entry.itemKey;
       }
-      registerCommands({ getParams: () => params });
+      registerCommands({ editing, getParams: () => params });
       return () => registerCommands(null);
-    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, lane]);
+    }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, lane, editing]);
   }
 
   function ReviewsPage({ navigation: pageNavigation, workspaceBusiness, params: workspaceParams, registerCommands } = {}) {
@@ -225,12 +225,13 @@ function reviewsPart(ctx, bridge, services = {}) {
     const [opened, setOpened] = React.useState(!!workspaceParams?.asset);
     const focused = !!current.entry && current.focus === true;
     const showing = !!current.entry && (opened || focused);
-    useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane);
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
+    const [unsaved, setUnsaved] = React.useState(false);
+    useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || !!bulkReject?.trim());
     const setEntry = (entry) => locked ? setLocal(entry) : setView({ entry });
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
@@ -335,8 +336,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listToggle = current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
         onClick: toggleList }, focused ? `Show list (${lane === "follow" ? following : waitingCount})` : "Hide list") : null;
     const detail = current.entry
-      ? narrow => h(ReviewItem, { key: "item", entry: current.entry, step, onCommand, bar: bulkBar,
-        accountActions: locked && !narrow ? [listToggle] : [],
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, step, onCommand, onUnsaved: setUnsaved, bar: bulkBar,
+        accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [focused ? listToggle : null, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setView({ focus: false }); } : null })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
     const headerBadge = link.status === "connected" && queue
@@ -345,12 +346,14 @@ function reviewsPart(ctx, bridge, services = {}) {
         // Approved work still open: the list's own counts say so, and "All caught up" would not be true.
         : following ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
       : null;
-    const listFooter = link.status === "connected" && order.length && lane === "decide"
+    // Shortcuts are for the people who live in this page, not for a first visit.
+    const listFooter = !locked && link.status === "connected" && order.length && lane === "decide"
       ? ui.Caption("J / K step · A approve · C changes")
       : null;
-    return h(ui.Page, { label: "Reviews", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
-      locked ? null : listToggle,
-      ...accountActions(link, true, !!locked),
+    // Inside a business the workspace header already says Reviews and whose: no second bar.
+    return h(ui.Page, { label: "Reviews", fill: true, aurora: !locked, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
+      listToggle,
+      ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
@@ -366,7 +369,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const filter = workspaceBusiness?.businessId ?? chosen;
     const [assignee, setAssignee] = React.useState(view.assignee);
     const [lane, setLane] = React.useState(params?.lane === "follow" ? "follow" : "decide");
-    useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane);
+    const [unsaved, setUnsaved] = React.useState(false);
+    useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
@@ -386,7 +390,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
     const work = useWorked(filter, link.status === "connected", assignee);
     let body;
-    if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onCommand, accountActions: accountActions(link, false, !!workspaceBusiness) });
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, !!workspaceBusiness) });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
@@ -397,12 +401,12 @@ function reviewsPart(ctx, bridge, services = {}) {
       else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane: setLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
-      body = h(ui.Subview, { header: h(ui.PanelHeader, { title: "Reviews",
+      const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
+      body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
-        actions: [...accountActions(link, false, !!workspaceBusiness), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }) },
+        actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
-          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane: setLane, waiting: waiting ?? 0,
-            follow: reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total }) : null, list)));
+          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane: setLane, waiting: waiting ?? 0, follow }) : null, list)));
     }
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);

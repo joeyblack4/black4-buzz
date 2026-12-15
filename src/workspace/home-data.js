@@ -54,24 +54,39 @@ function workStore(call, { now = () => Date.now() } = {}) {
   };
 
   // Reads into `map[key]`; a failed refresh keeps the last good answer beside its error.
-  const read = (map, kind, key, name, args, { force = false } = {}) => {
+  // `quiet`: a refresh nobody asked for. What is on screen stays as it is until
+  // the answer differs, and a passing failure says nothing.
+  // `after`: start only once any read already under way has ended (it may predate a write).
+  const read = (map, kind, key, name, args, { force = false, quiet = false, after = false } = {}) => {
     const state = entry(map, key);
-    if (!force && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
-    return dedup(`${kind}:${key}`, async () => {
-      state.loading = true;
-      state.error = null;
-      emit();
+    const flight = `${kind}:${key}`;
+    if (after && inflight.has(flight)) {
+      return inflight.get(flight).catch(() => {}).then(() => read(map, kind, key, name, args, { force: true, quiet }));
+    }
+    if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
+    const silent = quiet && Boolean(state.data);
+    return dedup(flight, async () => {
+      if (!silent) {
+        state.loading = true;
+        state.error = null;
+        emit();
+      }
+      let changed = !silent;
       try {
-        const data = await invoke(name, args);
-        state.data = data ?? null;
+        const data = (await invoke(name, args)) ?? null;
+        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+          state.data = data;
+          changed = true;
+        }
+        state.error = null;
         state.loadedAt = now();
         return state.data;
       } catch (error) {
-        state.error = workErrorText(error);
+        if (!silent) state.error = workErrorText(error);
         throw error;
       } finally {
-        state.loading = false;
-        emit();
+        if (!silent) state.loading = false;
+        if (changed) emit();
       }
     });
   };
@@ -100,8 +115,7 @@ function workStore(call, { now = () => Date.now() } = {}) {
       throw new Error("Couldn't confirm the save. Check Goals before trying again.");
     }
     // A read started before the write cannot verify that it landed.
-    await inflight.get(`goals:${businessId}`)?.catch(() => {});
-    await loadGoals(businessId, { force: true }).catch(() => {});
+    await loadGoals(businessId, { force: true, after: true }).catch(() => {});
     return saved;
   }
 
@@ -119,30 +133,30 @@ function workStore(call, { now = () => Date.now() } = {}) {
       ...(!isProject && schedule ? { schedule } : {}),
       ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
     });
-    await loadGoals(businessId, { force: true }).catch(() => {});
+    await loadGoals(businessId, { force: true, after: true }).catch(() => {});
     return answer?.job ?? null;
   }
 
   /** Pause, resume, block, or complete: the version comes from a fresh read, never from a cached list. */
   async function setJobStatus(businessId, jobId, status) {
-    const fresh = await loadJob(businessId, jobId, { force: true });
+    const fresh = await loadJob(businessId, jobId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
     if (job.status === status) {
-      await loadGoals(businessId, { force: true }).catch(() => {});
+      await loadGoals(businessId, { force: true, after: true }).catch(() => {});
       return job;
     }
     const answer = await invoke("update_standing_work", { standingWorkId: jobId, expectedVersion: job.version, status });
     await Promise.all([
-      loadGoals(businessId, { force: true }).catch(() => {}),
-      loadJob(businessId, jobId, { force: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
     ]);
     return answer?.job ?? null;
   }
 
   /** Graduate a project job into a scheduled recurring job while preserving all linked threads and updates. */
   async function graduateJob(businessId, jobId, schedule) {
-    const fresh = await loadJob(businessId, jobId, { force: true });
+    const fresh = await loadJob(businessId, jobId, { force: true, after: true });
     const job = fresh?.job;
     if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
     const answer = await invoke("update_standing_work", {
@@ -153,24 +167,34 @@ function workStore(call, { now = () => Date.now() } = {}) {
       ...(schedule ? { schedule } : {}),
     });
     await Promise.all([
-      loadGoals(businessId, { force: true }).catch(() => {}),
-      loadJob(businessId, jobId, { force: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
     ]);
     return answer?.job ?? null;
   }
 
-  /** Who a job's reports are for (people: me, an email, a name or a user id; none: everyone). Fresh version, as above. */
-  async function setJobSendTo(businessId, jobId, sendTo) {
-    const fresh = await loadJob(businessId, jobId, { force: true });
-    const job = fresh?.job;
-    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
-    const answer = await invoke("update_standing_work", { standingWorkId: jobId, expectedVersion: job.version, sendTo: [...sendTo] });
-    await Promise.all([
-      loadGoals(businessId, { force: true }).catch(() => {}),
-      loadJob(businessId, jobId, { force: true }).catch(() => {}),
+  /** Who a job's reports are for, and whether only they see it. Saved against the version on screen: if the job changed
+   * since, nothing is saved and the fresh names show, so a stale screen never puts someone back. */
+  async function saveJobAudience(businessId, jobId, version, change) {
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    const reread = () => Promise.all([
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
     ]);
+    let answer;
+    try {
+      answer = await invoke("update_standing_work", { standingWorkId: jobId, expectedVersion: version, ...change });
+    } catch (err) {
+      await reread();
+      if (/changed elsewhere/i.test(String(err?.message ?? err))) throw new Error("Someone else just changed this job. Check who gets its reports, then try again.");
+      throw err;
+    }
+    await reread();
     return answer?.job ?? null;
   }
+  /** People and teams: an id, me, an email, or a name; none: everyone. */
+  const setJobSendTo = (businessId, jobId, sendTo, version) => saveJobAudience(businessId, jobId, version, { sendTo: [...sendTo] });
+  const setJobPrivate = (businessId, jobId, isPrivate, version) => saveJobAudience(businessId, jobId, version, { private: isPrivate });
 
   /** Append a linked thread, living brief update, or PR/MR link to a job (no version lock races). */
   async function recordActivity(businessId, jobId, payload = {}) {
@@ -190,8 +214,8 @@ function workStore(call, { now = () => Date.now() } = {}) {
       ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
     });
     await Promise.all([
-      loadJob(businessId, jobId, { force: true }).catch(() => {}),
-      loadGoals(businessId, { force: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => {}),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
     ]);
     return answer;
   }
@@ -212,7 +236,7 @@ function workStore(call, { now = () => Date.now() } = {}) {
       await loadSkills(businessId, { force: true }).catch(() => {});
     }
     // A job's skill state follows the folders.
-    await loadGoals(businessId, { force: true }).catch(() => {});
+    await loadGoals(businessId, { force: true, after: true }).catch(() => {});
     return answer;
   }
 
@@ -239,7 +263,7 @@ function workStore(call, { now = () => Date.now() } = {}) {
     createJob,
     setJobStatus,
     graduateJob,
-    setJobSendTo,
+    setJobSendTo, setJobPrivate,
     recordActivity,
     changeSkills,
     invalidate,
@@ -279,9 +303,111 @@ function workAgentDirectory(ctx) {
   };
 }
 
+const WORK_REFRESH_MS = 20 * 1000;
+
+/** Keep an open screen current: agents add goals and move jobs while a person is
+ * looking. Reads at once, then every 20 s and on coming back to the window, only while visible. */
+function useWorkRefresh(React, refresh, deps) {
+  React.useEffect(() => {
+    const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
+    const run = () => { if (visible()) void Promise.resolve(refresh()).catch(() => {}); };
+    run();
+    const timer = setInterval(run, WORK_REFRESH_MS);
+    timer?.unref?.();
+    const doc = typeof document === "undefined" ? null : document;
+    doc?.addEventListener?.("visibilitychange", run);
+    return () => {
+      clearInterval(timer);
+      doc?.removeEventListener?.("visibilitychange", run);
+    };
+  }, deps);
+}
+
+/** Tells the workspace this screen holds text nobody has saved, so moving on can't lose it. */
+function useUnsavedText(React, onUnsaved, unsaved) {
+  React.useEffect(() => {
+    if (!unsaved) return undefined;
+    onUnsaved?.(true);
+    return () => onUnsaved?.(false);
+  }, [onUnsaved, unsaved]);
+}
+
+const WORK_LIVE_THREADS = 12;
+const WORK_LIVE_FILTERS = 3;
+
+/** The last thing said in each linked conversation, from messages the signed-in person can read in Buzz.
+ * Nobody has to file an update for a job to show that people and agents are working on it. */
+export function workLiveReplies(events, session) {
+  const latest = new Map();
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.kind !== 9 || !Number.isFinite(event.created_at)) continue;
+    const tags = Array.isArray(event.tags) ? event.tags : [];
+    const channelId = tags.find((tag) => tag[0] === "h")?.[1];
+    if (!channelId) continue;
+    const refs = tags.filter((tag) => tag[0] === "e" && tag[1]);
+    const root = (refs.find((tag) => tag[3] === "root") ?? refs[0])?.[1] ?? event.id;
+    const key = `${channelId}:${root}`, known = latest.get(key);
+    if (known && (known.at > event.created_at * 1000 || (known.at === event.created_at * 1000 && known.id > event.id))) continue;
+    let profile;
+    try { profile = session?.profiles?.snapshot?.()?.get?.(event.pubkey); } catch { /* The time still helps without a name. */ }
+    latest.set(key, { id: event.id, at: event.created_at * 1000, text: String(event.content ?? "").trim(),
+      pubkey: event.pubkey, name: profile && !profile.nameIsFallback ? profile.name : "" });
+  }
+  return latest;
+}
+
+/** Follows the newest message in each of these conversations while the screen is open. */
+function useWorkLiveReplies(React, session, threads) {
+  const wanted = threads.filter((thread) => thread.channelId && thread.messageId).slice(0, WORK_LIVE_THREADS);
+  const key = wanted.map((thread) => `${thread.channelId}:${thread.messageId}`).sort().join(",");
+  const [replies, setReplies] = React.useState(null);
+  React.useEffect(() => {
+    if (!key || typeof session?.observe !== "function") { setReplies(null); return undefined; }
+    const filters = key.split(",").map((entry) => {
+      const at = entry.lastIndexOf(":");
+      return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: 1 };
+    });
+    const views = [], offs = [];
+    let asked = "", open = true;
+    const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session);
+    const read = () => {
+      if (!open) return;
+      const map = latest();
+      const people = [...new Set([...map.values()].filter((reply) => !reply.name).map((reply) => reply.pubkey))].sort();
+      if (people.length && people.join() !== asked) {
+        asked = people.join();
+        void Promise.resolve(session.profiles?.ensure?.(people)).then(() => { if (open) setReplies({ key, map: latest() }); }, () => {});
+      }
+      setReplies({ key, map });
+    };
+    // Buzz refuses a read of more than four filters, so a job with many conversations takes a few.
+    for (let at = 0; at < filters.length; at += WORK_LIVE_FILTERS) {
+      try {
+        const view = session.observe(filters.slice(at, at + WORK_LIVE_FILTERS));
+        views.push(view);
+        offs.push(view.subscribe(read));
+        void Promise.resolve(view.refresh()).catch(() => {});
+      } catch { /* An older Buzz, or too many open views: the saved times still show. */ }
+    }
+    if (views.length) read();
+    return () => {
+      open = false;
+      for (const off of offs) { try { off?.(); } catch { /* Already gone with its session. */ } }
+      for (const view of views) { try { view.dispose?.(); } catch { /* As above. */ } }
+    };
+  }, [session, key]);
+  return replies?.key === key ? replies.map : new Map();
+}
+
 /** Re-render on every store change. */
 function useWorkStore(React, store) {
   const [, setTick] = React.useState(0);
-  React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), [store]);
-  return store.revision;
+  const drawn = store.revision;
+  React.useEffect(() => {
+    const tick = () => setTick((n) => n + 1), off = store.subscribe(tick);
+    // A read can land between the draw and this: without catching up, the screen keeps the old answer.
+    if (store.revision !== drawn) tick();
+    return off;
+  }, [store]);
+  return drawn;
 }

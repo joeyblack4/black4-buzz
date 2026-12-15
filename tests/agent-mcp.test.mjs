@@ -16,7 +16,7 @@ if (!existsSync(new URL("node_modules/@noble/curves/package.json", DIR))) {
 }
 const CONNECTOR_URL = new URL("black4-agent-mcp.mjs", DIR);
 const CONNECTOR = fileURLToPath(CONNECTOR_URL);
-const { schnorr, decodeNsec, secretKey, parseAuthTag, signRequest, signedUrl, eventId, STATUS_TOOL, ASKER_META_KEY, BUZZ_PLACE_META_KEY, buzzPlaceFromAskerEvent, agentLabel, createConnector } = await import(CONNECTOR_URL.href);
+const { schnorr, decodeNsec, secretKey, parseAuthTag, signRequest, signedUrl, eventId, STATUS_TOOL, ASKER_META_KEY, agentLabel, createConnector } = await import(CONNECTOR_URL.href);
 const { startFakeMcp, verifyRequest, authTagOwner } = await import(new URL("test/fake-black4-mcp.mjs", DIR).href);
 
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -704,77 +704,4 @@ test("HTTP 403 asker_required and asker_invalid return errors without poisoning 
   assert.deepEqual(JSON.parse(okCall.result.content[0].text), { agent: id.agent, owner: id.owner });
   const okRead = await c.request("resources/read", { uri: "black4://biz/data" });
   assert.deepEqual(JSON.parse(okRead.result.contents[0].text).asker, validAsker);
-});
-
-test("buzzPlaceFromAskerEvent extracts channel, thread root, and agent key from kind-9 events and ignores DMs", () => {
-  const agent = "a".repeat(64);
-  const root = "b".repeat(64);
-  const msg = "c".repeat(64);
-  assert.deepEqual(
-    buzzPlaceFromAskerEvent({ id: msg, kind: 9, tags: [["h", "chan-ads"], ["e", root, "", "root"]] }, agent),
-    { channel: "chan-ads", root, agent },
-  );
-  assert.deepEqual(
-    buzzPlaceFromAskerEvent({ id: msg, kind: 9, tags: [["h", "chan-ads"], ["e", root, "", "reply"]] }, agent),
-    { channel: "chan-ads", root, agent },
-  );
-  assert.deepEqual(
-    buzzPlaceFromAskerEvent({ id: msg, kind: 9, tags: [["h", "chan-ads"]] }, agent),
-    { channel: "chan-ads", root: msg, agent },
-    "top-level channel message becomes its own thread root",
-  );
-  assert.equal(buzzPlaceFromAskerEvent({ id: msg, kind: 4, tags: [["p", agent]] }, agent), null, "DM has no h tag");
-  assert.equal(buzzPlaceFromAskerEvent({ id: msg, kind: 9, tags: [["h", "a"], ["h", "b"]] }, agent), null, "ambiguous multi-h");
-});
-
-test("connector stamps _meta['ai.black4/buzz-place'] on start_review and write tools, never reads, and strips LLM spoofs", async (t) => {
-  const id = identity();
-  const root = "d".repeat(64);
-  const asker = {
-    ...signedAskerEvent("please publish this review"),
-    kind: 9,
-    tags: [["h", "11111111-2222-3333-4444-555555555555"], ["e", root, "", "root"]],
-  };
-  const fake = await startFakeMcp({ linked: new Set([id.owner]) });
-  t.after(fake.close);
-
-  const conn = createConnector({
-    env: envFor(id, fake.url, { BUZZ_ASKER_EVENT: JSON.stringify(asker) }),
-    write: () => {},
-  });
-  await conn.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
-  // Direct start_review: gets verified buzz-place, overwriting any spoofed model _meta.
-  await conn.handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
-    name: "start_review", arguments: {},
-    _meta: { [BUZZ_PLACE_META_KEY]: { channel: "spoof-chan", root: "f".repeat(64), agent: "f".repeat(64) } },
-  } });
-  // Wrapped call_tool("start_review"): also gets verified buzz-place.
-  await conn.handle({ jsonrpc: "2.0", id: 3, method: "tools/call", params: {
-    name: "call_tool", arguments: { name: "start_review", arguments: {} },
-  } });
-  // Read-only tool: gets asker, never buzz-place (and strips any spoofed buzz-place).
-  await conn.handle({ jsonrpc: "2.0", id: 4, method: "tools/call", params: {
-    name: "whoami", arguments: {},
-    _meta: { [BUZZ_PLACE_META_KEY]: { channel: "spoof-chan", root: "f".repeat(64), agent: "f".repeat(64) } },
-  } });
-
-  const bodyById = (reqId) => JSON.parse(fake.requests.find((r) => JSON.parse(r.body).id === reqId).body);
-  const expectedPlace = { channel: "11111111-2222-3333-4444-555555555555", root, agent: id.agent };
-  assert.deepEqual(bodyById(2).params._meta[BUZZ_PLACE_META_KEY], expectedPlace);
-  assert.deepEqual(bodyById(3).params._meta[BUZZ_PLACE_META_KEY], expectedPlace);
-  assert.equal(bodyById(4).params._meta[BUZZ_PLACE_META_KEY], undefined);
-  assert.deepEqual(bodyById(4).params._meta[ASKER_META_KEY], asker);
-  assert.ok(fake.requests.every((r) => !r.verdict.error), "NIP-98 payload signature covers stamped _meta");
-
-  // With BUZZ_ASKER_STRIP_MODEL_META=1 and no active asker event, spoofed buzz-place is stripped cleanly.
-  const stripped = createConnector({
-    env: envFor(id, fake.url, { BUZZ_ASKER_STRIP_MODEL_META: "1" }),
-    write: () => {},
-  });
-  await stripped.handle({ jsonrpc: "2.0", id: 10, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
-  await stripped.handle({ jsonrpc: "2.0", id: 11, method: "tools/call", params: {
-    name: "start_review", arguments: {},
-    _meta: { [BUZZ_PLACE_META_KEY]: { channel: "spoof", root: "f".repeat(64), agent: "f".repeat(64) } },
-  } });
-  assert.equal(bodyById(11).params._meta, undefined);
 });

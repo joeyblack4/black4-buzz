@@ -134,9 +134,13 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
           const key = row.pubkey.toLowerCase();
           const kind = host.kind === "hardware" ? "hardware" : "cloud";
           const businessId = row.respondTo === "business" ? row.audience?.businessId ?? row.businessId : undefined;
+          const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : undefined;
           const prior = hostAgents.get(key);
           // A customer's cloud host outranks a Black 4 machine, as in the fleet model.
-          if (!prior || kind === "cloud") hostAgents.set(key, { host: { kind, businessId: host.businessId ?? undefined }, businessId: typeof businessId === "string" && businessId ? businessId : prior?.businessId });
+          if (!prior || kind === "cloud") hostAgents.set(key, {
+            host: { kind, businessId: host.businessId ?? undefined, ...(name ? { name } : prior?.host?.name ? { name: prior.host.name } : {}) },
+            businessId: typeof businessId === "string" && businessId ? businessId : prior?.businessId,
+          });
         }
       } catch { complete = false; }
     }));
@@ -242,6 +246,22 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       else if ((!remote || remote.community !== where) && (!failedAt || now() - failedAt >= FLEET_TEAM_RETRY_MS)) await readRemote();
       return remote?.hostAgents?.get(key)?.host ?? null;
     },
+    /** Snapshot of all agents currently known to run on Black 4 cloud or hardware hosts: Map<pubkey, host>. */
+    hostedAgents() {
+      fresh();
+      const out = new Map();
+      for (const [key, entry] of remote?.hostAgents ?? []) if (entry?.host) out.set(key, entry.host);
+      return out;
+    },
+    /** Like `hostedAgents`, awaiting the first host list read for this community if it has not completed yet. */
+    async ensureHostedAgents() {
+      const where = fleetHost(community());
+      if (reading) await reading;
+      else if ((!remote || remote.community !== where) && (!failedAt || now() - failedAt >= FLEET_TEAM_RETRY_MS)) await readRemote();
+      const out = new Map();
+      for (const [key, entry] of remote?.hostAgents ?? []) if (entry?.host) out.set(key, entry.host);
+      return out;
+    },
     /** The team of `pubkey`, or null when nothing is known yet or it isn't an agent (`agent` false). */
     teamOf(pubkey, { agent = true, relay } = {}) {
       fresh();
@@ -287,6 +307,8 @@ function fleetTeamSession() {
     ownerTeam: (...args) => current?.ownerTeam(...args) ?? null,
     hostOf: (...args) => current?.hostOf?.(...args) ?? null,
     ensureHostOf: (...args) => current?.ensureHostOf?.(...args) ?? Promise.resolve(null),
+    hostedAgents: (...args) => current?.hostedAgents?.(...args) ?? new Map(),
+    ensureHostedAgents: (...args) => current?.ensureHostedAgents?.(...args) ?? Promise.resolve(new Map()),
   };
 }
 

@@ -802,6 +802,8 @@ class Start(Base):
         self.assertEqual(env["BUZZ_ACP_AGENTS"], "2")
         prompt = Path(env["BUZZ_ACP_HEARTBEAT_PROMPT_FILE"]).read_text()
         self.assertIn("review_inbox", prompt, "heartbeat checks open review decisions as a fallback for web approvals")
+        self.assertIn("businessId", prompt, "review_inbox requires businessId")
+        self.assertIn("in_progress", prompt, "unpinned work is claimed before starting so heartbeat and thread wake never race")
         self.assertIn("apply_approved_change", prompt)
         self.assertIn("report_review_progress", prompt)
         self.assertIn("start_next_standing_run", prompt)

@@ -290,19 +290,20 @@ test("an agent created after the host list was read gets no label until the host
   assert.equal(lists, 2);
 });
 
-test("hostOf and ensureHostOf identify cloud and hardware agents and return null for local desktop agents", async () => {
+test("hostOf, ensureHostOf, and hostedAgents identify cloud and hardware agents with names and return null for local desktop agents", async () => {
   const cloudAgent = keypair(), localAgent = keypair(), staff = keypair();
   const dir = fleetTeamDirectory({
     call: async (name) => name === "get_buzz_audience" ? { keys: [{ pubkey: staff.pubkey, kind: "staff" }] }
       : { businesses: [{ businessId: "biz-north", name: "Northwind" }] },
     hosts: () => [{ id: "north", kind: "cloud", businessId: "biz-north" }],
-    askMachine: async () => ({ ok: true, agents: [{ pubkey: cloudAgent.pubkey }] }),
+    askMachine: async () => ({ ok: true, agents: [{ pubkey: cloudAgent.pubkey, name: "Northwind Helper" }] }),
     session: () => ({ readRemote: async () => [] }),
   });
   const view = fleetTeamSession();
   view.use(dir);
   assert.equal(view.hostOf(cloudAgent.pubkey), null, "not loaded before first host read finishes");
-  assert.deepEqual(await view.ensureHostOf(cloudAgent.pubkey), { kind: "cloud", businessId: "biz-north" });
-  assert.deepEqual(view.hostOf(cloudAgent.pubkey), { kind: "cloud", businessId: "biz-north" });
+  assert.deepEqual(await view.ensureHostOf(cloudAgent.pubkey), { kind: "cloud", businessId: "biz-north", name: "Northwind Helper" });
+  assert.deepEqual(view.hostOf(cloudAgent.pubkey), { kind: "cloud", businessId: "biz-north", name: "Northwind Helper" });
+  assert.deepEqual((await view.ensureHostedAgents()).get(cloudAgent.pubkey), { kind: "cloud", businessId: "biz-north", name: "Northwind Helper" });
   assert.equal(await view.ensureHostOf(localAgent.pubkey), null, "local desktop agent is never reported as hosted");
 });

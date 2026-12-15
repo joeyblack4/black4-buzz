@@ -1354,27 +1354,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           ? h("img", { src: picture, alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer", "data-loaded": "true", onError: () => setFailed(true) })
           : h("span", { "data-avatar-fallback": "", "aria-hidden": true }, letter)));
   };
-  /** AgentPortrait: a pack avatar plays its animation (PackedAgentAvatar),
-   * any other picture shows still. `cover` fills a backdrop. */
-  const AgentPortrait = ({ name, picture, cover = false }) => {
+  /** AgentPortrait: shows the crisp static poster at rest so lists and grids
+   * never spin up dozens of idle hardware video decoders; animates on hover or
+   * when `animate` is explicitly requested (never when `cover` or reduced motion). */
+  const AgentPortrait = ({ name, picture, cover = false, animate = false }) => {
     const pack = packOf(picture);
+    const [hovered, setHovered] = React.useState(false);
     if (!pack) return h(AvatarImage, { name, picture });
     const fit = { width: "100%", height: "100%", objectFit: cover ? "cover" : "contain" };
-    if (!pack.webm || stillMotion()) return h("img", { src: pack.url, alt: cover ? "" : pack.label, style: fit });
+    const canAnimate = Boolean(pack.webm) && !cover && !stillMotion();
+    const playing = canAnimate && (animate || hovered);
+    if (!playing) {
+      return h("img", {
+        src: pack.url, alt: cover ? "" : pack.label, loading: "lazy", decoding: "async", style: fit,
+        ...(canAnimate ? { onPointerEnter: () => setHovered(true), onFocus: () => setHovered(true) } : {}),
+      });
+    }
     const sources = [h("source", { key: "webm", type: "video/webm", src: pack.webm })];
     if (pack.hevc) sources[appleWebKit() ? "unshift" : "push"](h("source", { key: "hevc", type: 'video/mp4; codecs="hvc1"', src: pack.hevc }));
-    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "auto", poster: pack.url,
-      "aria-label": cover ? undefined : pack.label, style: fit,
+    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "metadata", poster: pack.url,
+      "aria-label": pack.label, style: fit,
+      ...(!animate ? { onPointerLeave: () => setHovered(false), onBlur: () => setHovered(false) } : {}),
       ref: (video) => { if (video) { video.muted = true; video.play?.()?.catch?.(() => {}); } } }, ...sources);
   };
-  /** ProfileBackdrop: the picture, blurred, behind a card or the profile. */
+  /** ProfileBackdrop: the picture, blurred, behind a card or the profile.
+   * Always uses the static poster image rather than decoding a blurred video stream. */
   const Backdrop = ({ name, picture }) => {
     if (!picture) return null;
     const pack = packOf(picture);
     return h("div", { className: copied("hero", "avatarBackdrop"), "aria-hidden": true },
-      pack && pack.webm && !stillMotion()
-        ? h("div", { className: copied("hero", "avatarBackdropImage") }, h(AgentPortrait, { name, picture, cover: true }))
-        : h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
+      h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
   };
 
   /** A navigation tab in a panel header (Tabs variant "navigation"): the

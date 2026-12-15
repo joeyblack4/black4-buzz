@@ -52,8 +52,6 @@ function agentBuilderScreens(React, sourceInput) {
     h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
     Lines(badge ? h(ChipRow, null, Strong(agent.name), badge) : Strong(agent.name), under ? Caption(under) : null));
 
-  const STEPS = ["Who it works for", "What it can use", "What happens next"];
-
   /** The builder: three steps, then the agent as the list will show it. `initial` lets a caller open it at a step
    * with a draft already filled in; `onDone(binding)` and `onClose()` return to the list. */
   const AgentBuilder = ({ agent, initial = {}, onDone, onClose }) => {
@@ -65,8 +63,10 @@ function agentBuilderScreens(React, sourceInput) {
     const firstStep = canChoose ? 1 : 2;
     const [step, setStep] = React.useState(initial.step ?? firstStep);
     const [draft, setDraft] = React.useState(() => ({
-      agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: canChoose ? null : src.viewer?.email ?? null,
-      allTools: canChoose ? true : companyTools().length === 0, tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
+      // Whoever is setting it up, as the person it works for; Black 4 staff belong to no business, so they choose. All
+      // tools keeps what the agent can do today: fewer is a choice someone makes, and is told what it costs.
+      agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: staff ? null : src.viewer?.email ?? null,
+      allTools: true, tools: companyTools().map((t) => t.id), readOnly: false, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
     }));
     const [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState(null);
@@ -105,12 +105,7 @@ function agentBuilderScreens(React, sourceInput) {
       h(ChoiceCards, { label: "Who it works for", value: draft.worksFor, options: choices, disabled: busy,
         onChange: (worksFor) => patch({
           worksFor,
-          ...(worksFor === "team" ? { allTools: true } : {}),
-          ...(worksFor === "person" ? {
-            allTools: companyTools().length === 0,
-            tools: companyTools().map((t) => t.id),
-            ...(!draft.personEmail ? { personEmail: people().find((p) => !p.staff && !isYou(p.email))?.email ?? null } : {}),
-          } : {}),
+          allTools: true, tools: companyTools().map((t) => t.id), readOnly: false,
         }) }));
 
     const toolRows = companyTools().map((tool) => h(Row, { key: tool.id, title: tool.name, description: tool.description,
@@ -124,9 +119,9 @@ function agentBuilderScreens(React, sourceInput) {
         : h(Group, null,
             h(Row, { title: "Business", trailing: h(Pill, { label: "Business", value: draft.businessId ?? "", disabled: busy,
               options: businesses().map((b) => ({ id: b.id, label: b.name })), onChange: (businessId) => patch({ businessId, ...(draft.worksFor === "team" ? { allTools: true } : {}) }) }) }),
-            draft.worksFor === "person" ? h(Row, { title: "Works for", description: self ? "Your own assistant. Nobody needs to accept it." : "They get a request to accept it.",
+            draft.worksFor === "person" ? h(Row, { title: "Works for", description: self ? "Your own assistant. Nobody needs to accept it." : draft.personEmail ? "They get a request to accept it." : "Whose assistant is it?",
               trailing: canChoose ? h(Pill, { label: "Works for", value: draft.personEmail ?? "", disabled: busy,
-                options: people().filter((p) => !p.staff).map((p) => ({ id: p.email, label: isYou(p.email) ? `${p.name ?? p.email} (you)` : p.name ?? p.email, detail: p.role })), onChange: (personEmail) => patch({ personEmail }) })
+                options: [...(draft.personEmail ? [] : [{ id: "", label: "Choose a person" }]), ...people().filter((p) => !p.staff).sort((a, b) => Number(isYou(b.email)) - Number(isYou(a.email))).map((p) => ({ id: p.email, label: isYou(p.email) ? `${p.name ?? p.email} (you)` : p.name ?? p.email, detail: p.role }))], onChange: (personEmail) => patch({ personEmail: personEmail || null }) })
                 : Caption("You") }) : null),
       draft.worksFor === "team" ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: "What it can use" }),
@@ -143,7 +138,8 @@ function agentBuilderScreens(React, sourceInput) {
           ? h(ToolMarks, { items: bindingToolEntries(src.seatTools ?? [], { names: names(), providers: providers() }) })
           : null,
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, worksFor: "team" }, business?.name ?? "the business"))) : null,
-      draft.worksFor === "person" ? h(Stack, { gap: 2 },
+      // What it can use is said in terms of someone's access, so it waits for who that is.
+      draft.worksFor === "person" && draft.personEmail ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
         h(Group, null,
           h(SwitchRow, {
@@ -157,6 +153,8 @@ function agentBuilderScreens(React, sourceInput) {
             ...toolRows,
             h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) }),
           ])),
+        draft.allTools === true ? null
+          : h(QuietLine, { glyph: "alert" }, "Jobs it already runs can stop if they need a tool you leave off, the data warehouse, or to make changes."),
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null })),
         h(QuietLine, { glyph: "lock" }, self
           ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
@@ -192,7 +190,7 @@ function agentBuilderScreens(React, sourceInput) {
       // The record as Platform Control returned it; nothing about its state is assumed here.
       const view = bindingView(made, context());
       return h(Stack, { gap: 4 },
-        h(AgentGrid, { label: "The new agent", rows: true }, h(WorksForRow, { agent, view })),
+        h(AgentGrid, { label: "The agent", rows: true }, h(WorksForRow, { agent, view })),
         view.status.detail ? Caption(view.status.detail) : null,
         h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i }))),
         h(Actions, null, h(Button, { variant: "prominent", size: "sm", onClick: onClose }, "Done"),
@@ -201,15 +199,15 @@ function agentBuilderScreens(React, sourceInput) {
 
     const body = step === 1 ? stepOne : step === 2 ? stepTwo : step === 3 ? stepThree : done;
     const header = h(PanelHeader, {
-      title: step === "done" ? `${agent.name} is set up` : "New agent",
-      meta: step === "done" ? null : Caption(`${stepNumber} · ${STEPS[step - 1]}`),
+      title: step === "done" ? `${agent.name} is set up` : `Who ${agent.name} works for`,
+      meta: step === "done" ? null : Caption(stepNumber),
       navigation: h(IconButton, { glyph: "back", label: step === firstStep || step === "done" ? "Back to agents" : "Previous step", disabled: busy,
         onClick: () => (step === firstStep || step === "done" ? onClose?.() : setStep(step - 1)) }),
     });
-    const footer = step === "done" ? null : h(DecisionBar, { status: Caption(step === 1 ? "Pick one. You can stop it later from the agent's profile." : step === 2 ? worksForLine : runsOn.line) },
+    const footer = step === "done" ? null : h(DecisionBar, { status: Caption(step === 1 ? "Pick one. You can stop it later from the agent's profile." : step === 2 ? (draft.worksFor === "person" && !draft.personEmail ? "Choose whose assistant it is." : worksForLine) : runsOn.line) },
       step > firstStep ? h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => setStep(step - 1) }, "Back") : h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: onClose }, "Cancel"),
       step < 3 ? h(Button, { variant: "prominent", size: "sm", disabled: !ready || busy, onClick: () => setStep(step + 1) }, "Continue")
-        : h(Button, { variant: "prominent", size: "sm", disabled: !ready, loading: busy, onClick: create }, delegated ? `Send to ${first}` : "Create"));
+        : h(Button, { variant: "prominent", size: "sm", disabled: !ready, loading: busy, onClick: create }, delegated ? `Send to ${first}` : "Save"));
     return h(Subview, { header, footer }, h(PanelBody, { narrow: true }, h(Stack, { gap: 4 },
       step === "done" ? null : h(Identity, { agent, under: agent.madeIn ? `Made in Buzz · ${agent.madeIn}` : "Made in Buzz" }), body)));
   };
@@ -247,12 +245,12 @@ function agentBuilderScreens(React, sourceInput) {
     };
     const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builderName, picture: builder?.picture, size: "tiny" }), name: builderName,
       detail: state === "accepted" ? "set up an assistant for you · you accepted" : state === "declined" ? "set up an assistant for you · not now" : "set up an assistant for you" })];
-    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately.") },
+    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant and it can use the company tools shown here. Your personal accounts stay locked until you approve them separately.") },
       h(Button, { variant: "prominent", size: "sm", loading: busy, onClick: () => run("accept") }, "Accept"),
       h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => run("decline") }, "Not now"))
       : h(DecisionBar, { status: state === "accepted"
         ? h(ChipRow, null, h(StatusBadge, { tone: view.status.tone }, view.status.label),
-            Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Recorded, starts when the new permissions are enabled."))
+            Caption(view.inEffect ? `In effect: ${agent.name} works for you${business ? ` at ${business}` : ""}.` : "Saved, but not in effect yet."))
         : Caption("Hidden for now. It stays in Team Agents until you accept.") });
     return h(DecisionCard, { label: `${agent.name}: a request to accept`, header, footer },
       h(Identity, { agent, under: state === "accepted" ? `Works for you${business ? ` at ${business}` : ""}` : `Would work for you${business ? ` at ${business}` : ""}` }),
@@ -286,7 +284,7 @@ function agentBuilderScreens(React, sourceInput) {
     const row = (r) => h(WorksForRow, { key: r.binding.agentKey, agent: r.agent, view: r.view, selected: r.binding.agentKey === selectedKey,
       onSelect: () => onSelect?.(r.binding.agentKey), onOpen: () => onSelect?.(r.binding.agentKey),
       action: r.view.revoked && staff && onRestore ? h(Button, { size: "sm", variant: "outline", onClick: () => onRestore(r.binding) }, "Restore") : undefined });
-    if (!rows.length) return h(EmptyState, { glyph: "robot", title: "No agents yet", description: "New agent sets one up and says who it works for." });
+    if (!rows.length) return h(EmptyState, { glyph: "robot", title: "No agents yet", description: "Agents show here once you set who they work for." });
     return h(Stack, { gap: 4 },
       h(AgentGrid, { label: "Agents", rows: true }, ...live.map(row)),
       revoked.length ? h(Stack, { gap: 2 }, h(SectionTitle, { title: "Revoked", subtitle: "Refused from their next request. They never fall back to anyone's access." }),
@@ -325,7 +323,7 @@ function agentBuilderScreens(React, sourceInput) {
     const restore = canRestore ? h(Button, { key: "restore", variant: "outline", size: "sm", loading: busy === "restore",
       onClick: () => act("restore", () => src.client.restore(current.agentKey), () => ({ ...current, revokedAt: null })) }, "Restore") : null;
     const consequence = view.revoked ? (staff ? "Stopped. Turn it back on to let it answer again." : "Stopped. Black 4 can turn it back on.")
-      : accept ? "Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Stopping stops it right away; Black 4 can turn it back on."
+      : accept ? "Accept the assistant and it can use the company tools shown here. Stopping stops it right away; Black 4 can turn it back on."
       : "Stops it right away. Black 4 can turn it back on.";
     const footer = canStop || view.revoked ? h(DecisionBar, { status: error ? Alert(error) : Caption(consequence) }, accept, stop, restore) : null;
     const title = view.worksFor.kind === "staff" ? "Works for Black 4 staff"

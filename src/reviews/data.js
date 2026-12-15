@@ -35,7 +35,7 @@ const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejecte
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
 
 /** A review link as a locator, never an authority: `{ kind: "queue",
- * businessId? }` or `{ kind: "review", assetId, businessId?, itemKey?,
+ * businessId?, only? }` (`only`: just these reviews, as a message with several opens them) or `{ kind: "review", assetId, businessId?, itemKey?,
  * version? }`, or null for anything but the Black 4 review surface. */
 function reviewLocator(target) {
   const safe = reviewUrl(target);
@@ -43,12 +43,18 @@ function reviewLocator(target) {
   const url = new URL(safe);
   const businessId = url.searchParams.get("business") || undefined;
   const assetId = url.pathname.match(/^\/r\/([a-zA-Z0-9_-]+)/)?.[1];
-  if (!assetId) return { kind: "queue", ...(businessId ? { businessId } : {}) };
+  if (!assetId) {
+    const only = [...new Set((url.searchParams.get("only") ?? "").split(",").filter((id) => /^[a-zA-Z0-9_-]{1,100}$/.test(id)))].slice(0, 50);
+    return { kind: "queue", ...(businessId ? { businessId } : {}), ...(only.length ? { only } : {}) };
+  }
   const version = Number(url.searchParams.get("v"));
   return { kind: "review", assetId, ...(businessId ? { businessId } : {}),
     ...(url.searchParams.get("item") ? { itemKey: url.searchParams.get("item") } : {}),
     ...(Number.isInteger(version) && version > 0 ? { version } : {}) };
 }
+
+/** The address of a panel listing just these reviews. The web's Reviews ignores `only`. */
+const reviewSetLink = (assetIds) => `${REVIEWS_HOME}?only=${[...new Set(assetIds)].slice(0, 50).map(encodeURIComponent).join(",")}`;
 
 /** The link for one item, with its business so it opens without a lookup. */
 function reviewLink({ assetId, businessId, itemKey, version } = {}) {
@@ -947,14 +953,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
   /** One way to write each narrowing: nothing chosen is left out. */
-  const scopeOf = ({ businessId, goal, job, label } = {}) => ({ ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+  const scopeOf = ({ businessId, goal, job, label, only } = {}) => ({ ...(only?.length ? { only } : {}), ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
     ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
   const WHOLE = "{}";
   const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
   /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
    * the capped list and "Assigned to me" never says there are none. */
-  const listed = async (scope) => reviewQueueOf(await read("review_queue", { ...scope, ...QUEUE_ARGS }));
-  /** Reads the queue for one business, goal, job and/or job label (the server filters
+  const listed = async ({ only, ...scope }) => reviewQueueOf(await read("review_queue", { ...scope, ...(only ? { order: only, only: true } : {}), ...QUEUE_ARGS }));
+  /** Reads the queue for one business, goal, job and/or job label, or for named reviews (`only`) (the server filters
    * and counts: the queue is capped). None: the whole queue. */
   const readScoped = (asked) => {
     const scope = scopeOf(asked);
@@ -968,7 +974,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
-        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null)) throw new Error("Black 4 didn't narrow the decisions.");
+        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null) || (!!scope.only && data.only !== true)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }

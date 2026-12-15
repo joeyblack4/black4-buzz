@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceSession, installWorkspace } from "../plugins/black4/plugin.js";
+import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -819,4 +819,33 @@ test("opening a job's conversation in another channel puts the job back when Buz
   assert.deepEqual([fine.repairs.length, fine.asked.length], [0, 0], "a job that stayed is left alone");
   const left = await jump({ during: (go) => go({ kind: "conversation", channelId: "alpha", scope: { viewer, communityOrigin: origin } }) });
   assert.deepEqual([left.repairs.length, left.asked.length], [0, 0], "never pulls back someone who moved on");
+});
+
+test("the Reviews row counts what Reviews opens on: yours, or everyone's once that is chosen", async () => {
+  const sim = harness();
+  let card, hear;
+  const createElement = (type, props, ...children) => ({ type, props: props ?? {}, children });
+  const ctx = { ...sim.ctx, react: { createElement, useState: value => [value, () => {}], useReducer: () => [0, () => {}], useEffect() {}, useSyncExternalStore: (_, read) => read() },
+    pages: { register() {}, snapshot: () => [] }, effect() {} };
+  const assignee = reviewAssigneeChoice(null);
+  const scope = installWorkspace(ctx, { ...sim, assignee, onQueue: fn => { hear = fn; return () => {}; }, call: async () => ({ businesses: [a,b] }),
+    sections: { registerCard: c => { card = c; } }, lookup: () => null });
+  await tick();
+  const find = node => {
+    if (Array.isArray(node)) { for (const child of node) { const found = find(child); if (found) return found; } return null; }
+    if (!node?.props) return null;
+    if (node.props.label === "Reviews") return node;
+    if (node.type?.name === "BusinessRows") return find(node.type(node.props));
+    return find(node.children);
+  };
+  const row = () => String(find(card.component({ Row: "row", target: { kind: "page" } })).props.trailing);
+  const none = row();
+  hear({ kind: "black4_review_queue", total: 49, reviews: [], businesses: [{ businessId: a.businessId, businessName: a.name, decisions: 40, mine: 3 }, { businessId: b.businessId, businessName: b.name, decisions: 9, mine: 9 }] });
+  assert.equal(row(), "3");
+  assignee.set("all");
+  assert.equal(row(), "40");
+  assignee.set("mine");
+  hear({ kind: "black4_review_queue", total: 40, reviews: [], businesses: [{ businessId: a.businessId, businessName: a.name, decisions: 40, mine: 0 }] });
+  assert.equal(row(), none, "none of yours: no number, though the team has 40");
+  scope.dispose();
 });

@@ -52,8 +52,6 @@ function agentBuilderScreens(React, sourceInput) {
     h(Avatar, { name: agent.name, picture: agent.picture, size: "compact", shape: "squircle" }),
     Lines(badge ? h(ChipRow, null, Strong(agent.name), badge) : Strong(agent.name), under ? Caption(under) : null));
 
-  const STEPS = ["Who it works for", "What it can use", "What happens next"];
-
   /** The builder: three steps, then the agent as the list will show it. `initial` lets a caller open it at a step
    * with a draft already filled in; `onDone(binding)` and `onClose()` return to the list. */
   const AgentBuilder = ({ agent, initial = {}, onDone, onClose }) => {
@@ -140,7 +138,8 @@ function agentBuilderScreens(React, sourceInput) {
           ? h(ToolMarks, { items: bindingToolEntries(src.seatTools ?? [], { names: names(), providers: providers() }) })
           : null,
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, worksFor: "team" }, business?.name ?? "the business"))) : null,
-      draft.worksFor === "person" ? h(Stack, { gap: 2 },
+      // What it can use is said in terms of someone's access, so it waits for who that is.
+      draft.worksFor === "person" && draft.personEmail ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: `What it can use, within ${who?.poss ?? "their"} access`, subtitle: self ? "Only company tools you already can use. Nothing it does reaches past you." : `Only company tools ${first ?? "they"} already can use. Nothing it does reaches past ${first ?? "them"}.` }),
         h(Group, null,
           h(SwitchRow, {
@@ -155,7 +154,7 @@ function agentBuilderScreens(React, sourceInput) {
             h(SwitchRow, { label: "Read only", description: "It can look things up, never change them.", checked: !!draft.readOnly, disabled: busy, onCheckedChange: (readOnly) => patch({ readOnly }) }),
           ])),
         draft.allTools === true ? null
-          : h(QuietLine, { glyph: "warning" }, "Jobs it already runs can stop if they need a tool you leave off, the data warehouse, or to make changes."),
+          : h(QuietLine, { glyph: "alert" }, "Jobs it already runs can stop if they need a tool you leave off, the data warehouse, or to make changes."),
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null })),
         h(QuietLine, { glyph: "lock" }, self
           ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
@@ -201,11 +200,11 @@ function agentBuilderScreens(React, sourceInput) {
     const body = step === 1 ? stepOne : step === 2 ? stepTwo : step === 3 ? stepThree : done;
     const header = h(PanelHeader, {
       title: step === "done" ? `${agent.name} is set up` : `Who ${agent.name} works for`,
-      meta: step === "done" ? null : Caption(`${stepNumber} · ${STEPS[step - 1]}`),
+      meta: step === "done" ? null : Caption(stepNumber),
       navigation: h(IconButton, { glyph: "back", label: step === firstStep || step === "done" ? "Back to agents" : "Previous step", disabled: busy,
         onClick: () => (step === firstStep || step === "done" ? onClose?.() : setStep(step - 1)) }),
     });
-    const footer = step === "done" ? null : h(DecisionBar, { status: Caption(step === 1 ? "Pick one. You can stop it later from the agent's profile." : step === 2 ? worksForLine : runsOn.line) },
+    const footer = step === "done" ? null : h(DecisionBar, { status: Caption(step === 1 ? "Pick one. You can stop it later from the agent's profile." : step === 2 ? (draft.worksFor === "person" && !draft.personEmail ? "Choose whose assistant it is." : worksForLine) : runsOn.line) },
       step > firstStep ? h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => setStep(step - 1) }, "Back") : h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: onClose }, "Cancel"),
       step < 3 ? h(Button, { variant: "prominent", size: "sm", disabled: !ready || busy, onClick: () => setStep(step + 1) }, "Continue")
         : h(Button, { variant: "prominent", size: "sm", disabled: !ready, loading: busy, onClick: create }, delegated ? `Send to ${first}` : "Save"));

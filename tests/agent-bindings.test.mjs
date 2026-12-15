@@ -260,6 +260,7 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   // Black 4 staff belong to no business: they choose, and can't go on until they have.
   const staffs = drawn(f.viewers.staff, {});
   assert.deepEqual([staffs.works.value, staffs.works.options[0].label, staffs.next.disabled], ["", "Choose a person", true]);
+  assert.ok(staffs.text.includes("Choose whose assistant it is.") && !/\bthem\b|All of/.test(staffs.text), staffs.text);
   const teamStep = walkText(screens[1]).join(" ");
   assert.ok(teamStep.includes("All team tools") && teamStep.includes("Larkfield") && !teamStep.includes("Who can ask it"), "team step only shows persisted tool access, no unpersisted audience dropdown");
   const teamNoneStep = walkText(screens[3]).join(" ");

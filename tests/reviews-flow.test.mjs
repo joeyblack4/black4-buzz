@@ -887,3 +887,25 @@ test("a workspace follow-up keeps its item across panel changes and Back clears 
   assert.deepEqual(commands.getParams(), { lane: "follow" });
   assert.equal(decided(a).length, 0);
 });
+
+test("the side panel decides several at once: pick, Approve 2, one Undo for both", async (t) => {
+  const a = await app(t, { stateful: true });
+  // Mounted as Buzz mounts it, so what is picked is kept from one render to the next.
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews" }, children: [] });
+  panel(); await settle(); await settle();
+  let view = panel();
+  const picks = () => a.all(view, (node) => node.props?.role === "checkbox" && /^Select /.test(node.props["aria-label"] ?? ""));
+  assert.equal(picks().length, 2, "every decision can be picked");
+  assert.equal(a.button(view, "Approve 2"), null, "nothing to press until something is picked");
+  for (let n = 0; n < 2; n++) { picks()[n].props.onClick({ stopPropagation() {} }); view = panel(); }
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(view, "Approve 2").props.onClick();
+  for (let n = 0; n < 6; n++) await settle();
+  view = panel();
+  assert.match(a.label(view), /Approving 2 in \d+ s/);
+  assert.equal(decided(a).length, 0, "nothing is sent while Undo is there");
+  a.button(view, "Undo").props.onClick();
+  t.mock.timers.tick(9000);
+  for (let n = 0; n < 4; n++) await settle();
+  assert.equal(decided(a).length, 0, "one Undo stops both");
+});

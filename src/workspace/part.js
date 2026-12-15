@@ -820,14 +820,12 @@ export function installWorkspace(ctx, options) {
           }));
       },
     });
+    // Desktop-plugin-local UI affordances only (ADR-023): shared saved-URL,
+    // reporting and roadmap behaviors live in Black 4 MCP so cloud and local
+    // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone asks how to add a document or upload a file to business Context in Buzz, include this plain URL on its own line so they get the Add to Context card: ${newContext} . The card opens a blank editor for their selected business. Opening it does not read or save a document. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible. Only confirm access or a save after a successful tool result.
-After a confirmed save, put the title in your reply and the corresponding plain URL on its own line for a Buzz side panel card. Use the actual business and returned values, URL-encoding each placeholder. Do not attach a download unless requested. Do not share private links in unauthorized conversations.
-Use https://app.black4.ai/businesses/{businessId}/context?doc={id} for a document.
-Use https://app.black4.ai/businesses/{businessId}?zoom=work&item=goal%3A{path} for a goal.
-Use https://app.black4.ai/businesses/{businessId}?zoom=jobs&item=job%3A{job.id} for a job.
-Start each job update, run summary, review title and report takeaway with one plain sentence about what changed for the business. If nothing changed or approval is pending, say so. Leave IDs, PR numbers, file paths and technical jargon out of that first sentence. Include supporting details afterward only when useful.`,
+      text: `When someone asks how to add a document or upload a file to business Context in Buzz, include this plain URL on its own line so they get the Add to Context card: ${newContext} . The card opens a blank editor for their selected business. Opening it does not read or save a document. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

@@ -183,9 +183,14 @@ test("chat links open a specific business item, with a switch before another bus
   const preview = cards.find(c => c.matches(other)).component({ url: other });
   assert.equal(preview.children[0].props.title, "Context");
   assert.equal(preview.children[0].props.openLabel, "Open");
-  assert.match(instruction, /job update, run summary, review title and report takeaway.*one plain sentence.*business.*IDs, PR numbers, file paths and technical jargon/);
   assert.deepEqual(calls, ["list_businesses"]);
-  for (const part of ["context?doc=", "goal%3A{path}", "job%3A{job.id}", "Do not attach", "progress update"]) assert.ok(instruction.includes(part));
+  // Desktop plugin instructions cover only desktop-only composer/list links;
+  // shared saved-URL and reporting rules live in Black 4 MCP (ADR-023).
+  assert.ok(instruction.includes("https://app.black4.ai/context?mode=new"));
+  assert.ok(instruction.includes("progress update"));
+  for (const moved of ["context?doc=", "goal%3A{path}", "job%3A{job.id}", "job update, run summary"]) {
+    assert.ok(!instruction.includes(moved), `shared MCP rule should not be duplicated in desktop plugin: ${moved}`);
+  }
   scope.dispose();
 });
 

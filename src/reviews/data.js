@@ -220,6 +220,8 @@ function reviewGoalsOf(value) {
   }
   return out;
 }
+/** How many reviews wait behind a choice, and how many of them are mine (left out by an older server, which doesn't say). */
+const reviewChoiceCounts = (row) => ({ count: Number.isInteger(row?.reviews) && row.reviews > 0 ? row.reviews : 0, ...(Number.isInteger(row?.mine) && row.mine >= 0 ? { mine: row.mine } : {}) });
 /** The Goal filter's choices, as the server counts them for this queue
  * (Platform Control's top-level `goals` and `noGoal`, which ignore the goal
  * asked for): `{ goals: [{ path, title, count }], noGoal }`. The queue is
@@ -228,8 +230,8 @@ function reviewGoalChoices(queue) {
   const goals = [];
   for (const goal of Array.isArray(queue?.goals) ? queue.goals : []) {
     const [known] = reviewGoalsOf([goal]);
-    const count = Number.isInteger(goal?.reviews) && goal.reviews > 0 ? goal.reviews : 0;
-    if (known && count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, count });
+    const counts = reviewChoiceCounts(goal);
+    if (known && counts.count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, ...counts });
   }
   return { goals, noGoal: Number.isInteger(queue?.noGoal) && queue.noGoal > 0 ? queue.noGoal : 0 };
 }
@@ -239,6 +241,35 @@ function reviewGoalNow(choices, chosen) {
   if (!choices.goals.length || !chosen || chosen === REVIEW_ALL_GOALS) return REVIEW_ALL_GOALS;
   if (chosen === REVIEW_NO_GOAL) return choices.noGoal ? REVIEW_NO_GOAL : REVIEW_ALL_GOALS;
   return choices.goals.some((goal) => goal.path === chosen) ? chosen : REVIEW_ALL_GOALS;
+}
+/** The Job or Label filter's choices, as the server counts them (`jobs` and `labels`): `[{ id, name, count, mine }]`.
+ * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. */
+function reviewNamedChoices(rows) {
+  const out = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = typeof row?.id === "string" ? row.id.trim().slice(0, 200) : "";
+    const counts = reviewChoiceCounts(row);
+    if (id && id !== REVIEW_ANY && counts.count && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
+  }
+  return out;
+}
+const REVIEW_ANY = "all";
+/** The job or label in force: the one chosen, while the queue still has it; else all. */
+const reviewNamedNow = (choices, chosen) => (chosen && choices.some((choice) => choice.id === chosen) ? chosen : REVIEW_ANY);
+/** What one menu offers: the counts of the list on screen (`now`), which follow the other menus' choices, plus the one
+ * chosen when nothing is left behind it. Null when the queue has none at all, so a menu doesn't come and go with the others. */
+function reviewMenuChoices(all, now, chosen) {
+  if (!all.length) return null;
+  if (!now || now.some((choice) => choice.id === chosen)) return now ?? all;
+  const gone = all.find((choice) => choice.id === chosen);
+  return gone ? [...now, { ...gone, count: 0, mine: 0 }] : now;
+}
+/** The Goal menu's choices in the same shape as the others, "No goal" last. */
+function reviewGoalOptions({ goals, noGoal } = { goals: [], noGoal: 0 }) {
+  if (!goals.length && !noGoal) return [];
+  // Only how many serve no goal is known, not whose: beside counts of your own it shows none.
+  const whose = goals.some((goal) => goal.mine !== undefined) ? { mine: 0 } : {};
+  return [...goals.map(({ path, title, ...counts }) => ({ id: path, name: title, ...counts })), ...(noGoal ? [{ id: REVIEW_NO_GOAL, name: "No goal", count: noGoal, ...whose }] : [])];
 }
 /** Whether an entry serves `goal` (a path, "none" or "all"). */
 function reviewServes(entry, goal) {
@@ -275,7 +306,8 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
   const lane = (entries, count, stuck) => {
     const all = Array.isArray(entries) ? entries : [];
     const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
-      && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+      // The server narrows approved work by the goal asked for and doesn't list each one's goals.
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
       total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
@@ -911,40 +943,46 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const entry of [...(value.blocked ?? []), ...(value.stalled ?? [])]) remember(entry.assetId, entry.businessId);
     changed();
     // The narrower answers follow the whole queue's poll.
-    for (const key of scoped.keys()) {
-      const [businessId, goal] = key.split("|");
-      readScoped({ businessId: businessId || null, goal: goal || REVIEW_ALL_GOALS }).catch(() => {});
-    }
+    for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
-  const scopeKey = ({ businessId, goal } = {}) => `${businessId ?? ""}|${goal && goal !== REVIEW_ALL_GOALS ? goal : ""}`;
-  /** Reads the queue for one business and/or one goal (the server filters
-   * and counts: the queue is capped). Neither: the whole queue. */
-  const readScoped = ({ businessId = null, goal = REVIEW_ALL_GOALS } = {}) => {
-    const key = scopeKey({ businessId, goal });
-    if (key === "|") return readQueue();
-    const known = scoped.get(key) ?? { queue: null, error: null, flight: null };
+  /** One way to write each narrowing: nothing chosen is left out. */
+  const scopeOf = ({ businessId, goal, job, label } = {}) => ({ ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+    ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
+  const WHOLE = "{}";
+  const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
+  /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
+   * the capped list and "Assigned to me" never says there are none. */
+  const listed = async (scope) => reviewQueueOf(await read("review_queue", { ...scope, ...QUEUE_ARGS }));
+  /** Reads the queue for one business, goal, job and/or job label (the server filters
+   * and counts: the queue is capped). None: the whole queue. */
+  const readScoped = (asked) => {
+    const scope = scopeOf(asked);
+    const key = scopeKey(scope);
+    if (key === WHOLE) return readQueue();
+    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null };
     if (known.flight) return known.flight;
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false, kind: "review" }));
+        const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
       finally { known.flight = null; if (at === epoch) changed(); }
     })();
-    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(scoped.keys().next().value);
+    // A menu's answer makes room first: a business's own list is what its menus are read from.
+    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(([...scoped].find(([, kept]) => Object.keys(kept.scope).some((part) => part !== "businessId")) ?? [...scoped][0])[0]);
     scoped.set(key, known);
     return known.flight;
   };
-  /** The last answer for one business and/or goal, or null before it is read. */
-  const scopedQueue = (scope) => (scopeKey(scope) === "|" ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
+  /** The last answer for one narrowing, or null before it is read. */
+  const scopedQueue = (scope) => (scopeKey(scope) === WHOLE ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
   const scopedError = (scope) => scoped.get(scopeKey(scope))?.error ?? null;
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", { embed: false, kind: "review" }));
+      const data = await listed({});
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;

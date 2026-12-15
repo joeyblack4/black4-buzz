@@ -48,7 +48,7 @@ const QUEUE_POLL_MS = 60 * 1000; // the Reviews badge refreshes this often while
 const QUEUE_TIMEOUT_MS = 30 * 1000;
 // The badge reads the queue every minute and Reviews opens each review itself: no reviews opened whole.
 // Reviews counts changes to decide; reports have their own place (kind "review", Joey 2026-12-13).
-const QUEUE_ARGS = Object.freeze({ embed: false, kind: "review" });
+const QUEUE_ARGS = Object.freeze({ embed: false, kind: "review", sort: "assigned_first" });
 const LINK_TIMEOUT_MS = 30 * 1000;
 const LINK_UNAVAILABLE = "This Black 4 server can't link agents yet.";
 const PASS_TOOL = "sign_hardware_request";
@@ -2414,8 +2414,8 @@ export function apply(ctx) {
       const attempt = generation;
       const result = await request("tools/call", { name, arguments: args }, { timeoutMs });
       // A queue the person just read is the freshest count the badge can show:
-      // the whole queue only, never one narrowed to a business or a goal.
-      if (name === "review_queue" && !args?.businessId && !args?.goal && attempt === generation && state.status === "connected" && !result?.isError) {
+      // the whole queue only, asked as the badge asks, never one narrowed to a business, a goal, a job or a label.
+      if (name === "review_queue" && Object.keys(args ?? {}).every((key) => key in QUEUE_ARGS) && attempt === generation && state.status === "connected" && !result?.isError) {
         try { noteQueue(reviewQueueOf(result)); } catch {}
       }
       return result;
@@ -7577,6 +7577,8 @@ function reviewGoalsOf(value) {
   }
   return out;
 }
+/** How many reviews wait behind a choice, and how many of them are mine (left out by an older server, which doesn't say). */
+const reviewChoiceCounts = (row) => ({ count: Number.isInteger(row?.reviews) && row.reviews > 0 ? row.reviews : 0, ...(Number.isInteger(row?.mine) && row.mine >= 0 ? { mine: row.mine } : {}) });
 /** The Goal filter's choices, as the server counts them for this queue
  * (Platform Control's top-level `goals` and `noGoal`, which ignore the goal
  * asked for): `{ goals: [{ path, title, count }], noGoal }`. The queue is
@@ -7585,8 +7587,8 @@ function reviewGoalChoices(queue) {
   const goals = [];
   for (const goal of Array.isArray(queue?.goals) ? queue.goals : []) {
     const [known] = reviewGoalsOf([goal]);
-    const count = Number.isInteger(goal?.reviews) && goal.reviews > 0 ? goal.reviews : 0;
-    if (known && count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, count });
+    const counts = reviewChoiceCounts(goal);
+    if (known && counts.count && !goals.some((other) => other.path === known.path) && goals.length < 100) goals.push({ ...known, ...counts });
   }
   return { goals, noGoal: Number.isInteger(queue?.noGoal) && queue.noGoal > 0 ? queue.noGoal : 0 };
 }
@@ -7596,6 +7598,35 @@ function reviewGoalNow(choices, chosen) {
   if (!choices.goals.length || !chosen || chosen === REVIEW_ALL_GOALS) return REVIEW_ALL_GOALS;
   if (chosen === REVIEW_NO_GOAL) return choices.noGoal ? REVIEW_NO_GOAL : REVIEW_ALL_GOALS;
   return choices.goals.some((goal) => goal.path === chosen) ? chosen : REVIEW_ALL_GOALS;
+}
+/** The Job or Label filter's choices, as the server counts them (`jobs` and `labels`): `[{ id, name, count, mine }]`.
+ * Labels are Black 4's own, so a customer's server sends none; an older server sends neither. */
+function reviewNamedChoices(rows) {
+  const out = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = typeof row?.id === "string" ? row.id.trim().slice(0, 200) : "";
+    const counts = reviewChoiceCounts(row);
+    if (id && id !== REVIEW_ANY && counts.count && !out.some((other) => other.id === id) && out.length < 200) out.push({ id, name: plain(row.name, 120) || "Unnamed", ...counts });
+  }
+  return out;
+}
+const REVIEW_ANY = "all";
+/** The job or label in force: the one chosen, while the queue still has it; else all. */
+const reviewNamedNow = (choices, chosen) => (chosen && choices.some((choice) => choice.id === chosen) ? chosen : REVIEW_ANY);
+/** What one menu offers: the counts of the list on screen (`now`), which follow the other menus' choices, plus the one
+ * chosen when nothing is left behind it. Null when the queue has none at all, so a menu doesn't come and go with the others. */
+function reviewMenuChoices(all, now, chosen) {
+  if (!all.length) return null;
+  if (!now || now.some((choice) => choice.id === chosen)) return now ?? all;
+  const gone = all.find((choice) => choice.id === chosen);
+  return gone ? [...now, { ...gone, count: 0, mine: 0 }] : now;
+}
+/** The Goal menu's choices in the same shape as the others, "No goal" last. */
+function reviewGoalOptions({ goals, noGoal } = { goals: [], noGoal: 0 }) {
+  if (!goals.length && !noGoal) return [];
+  // Only how many serve no goal is known, not whose: beside counts of your own it shows none.
+  const whose = goals.some((goal) => goal.mine !== undefined) ? { mine: 0 } : {};
+  return [...goals.map(({ path, title, ...counts }) => ({ id: path, name: title, ...counts })), ...(noGoal ? [{ id: REVIEW_NO_GOAL, name: "No goal", count: noGoal, ...whose }] : [])];
 }
 /** Whether an entry serves `goal` (a path, "none" or "all"). */
 function reviewServes(entry, goal) {
@@ -7632,7 +7663,8 @@ function reviewFollowUps(queue, { businessId = null, goal = REVIEW_ALL_GOALS, as
   const lane = (entries, count, stuck) => {
     const all = Array.isArray(entries) ? entries : [];
     const shown = all.filter((entry) => (!businessId || entry.businessId === businessId)
-      && (goal === REVIEW_ALL_GOALS || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
+      // The server narrows approved work by the goal asked for and doesn't list each one's goals.
+      && (goal === REVIEW_ALL_GOALS || (queue?.goal === goal && !Array.isArray(entry.goals)) || reviewServes({ goals: reviewGoalsOf(entry.goals) }, goal)) && reviewMatchesAssignee(entry, assignee));
     return { entries: shown.map((entry) => ({ ...entry, id: reviewItemId(entry.businessId, entry.assetId, entry.key), stuck,
       why: stuck ? (entry.waitingOn ? `Waiting on ${plain(entry.waitingOn, 80)}` : null) : reviewStalledWhy(entry) })),
       total: shown.length === all.length && Number.isInteger(count) ? Math.max(count, all.length) : shown.length };
@@ -8268,40 +8300,46 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const entry of [...(value.blocked ?? []), ...(value.stalled ?? [])]) remember(entry.assetId, entry.businessId);
     changed();
     // The narrower answers follow the whole queue's poll.
-    for (const key of scoped.keys()) {
-      const [businessId, goal] = key.split("|");
-      readScoped({ businessId: businessId || null, goal: goal || REVIEW_ALL_GOALS }).catch(() => {});
-    }
+    for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
-  const scopeKey = ({ businessId, goal } = {}) => `${businessId ?? ""}|${goal && goal !== REVIEW_ALL_GOALS ? goal : ""}`;
-  /** Reads the queue for one business and/or one goal (the server filters
-   * and counts: the queue is capped). Neither: the whole queue. */
-  const readScoped = ({ businessId = null, goal = REVIEW_ALL_GOALS } = {}) => {
-    const key = scopeKey({ businessId, goal });
-    if (key === "|") return readQueue();
-    const known = scoped.get(key) ?? { queue: null, error: null, flight: null };
+  /** One way to write each narrowing: nothing chosen is left out. */
+  const scopeOf = ({ businessId, goal, job, label } = {}) => ({ ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+    ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
+  const WHOLE = "{}";
+  const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
+  /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
+   * the capped list and "Assigned to me" never says there are none. */
+  const listed = async (scope) => reviewQueueOf(await read("review_queue", { ...scope, ...QUEUE_ARGS }));
+  /** Reads the queue for one business, goal, job and/or job label (the server filters
+   * and counts: the queue is capped). None: the whole queue. */
+  const readScoped = (asked) => {
+    const scope = scopeOf(asked);
+    const key = scopeKey(scope);
+    if (key === WHOLE) return readQueue();
+    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null };
     if (known.flight) return known.flight;
     const at = epoch;
     known.flight = (async () => {
       try {
-        const data = reviewQueueOf(await read("review_queue", { ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}), embed: false, kind: "review" }));
+        const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
       finally { known.flight = null; if (at === epoch) changed(); }
     })();
-    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(scoped.keys().next().value);
+    // A menu's answer makes room first: a business's own list is what its menus are read from.
+    if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(([...scoped].find(([, kept]) => Object.keys(kept.scope).some((part) => part !== "businessId")) ?? [...scoped][0])[0]);
     scoped.set(key, known);
     return known.flight;
   };
-  /** The last answer for one business and/or goal, or null before it is read. */
-  const scopedQueue = (scope) => (scopeKey(scope) === "|" ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
+  /** The last answer for one narrowing, or null before it is read. */
+  const scopedQueue = (scope) => (scopeKey(scope) === WHOLE ? queue : scoped.get(scopeKey(scope))?.queue ?? null);
   const scopedError = (scope) => scoped.get(scopeKey(scope))?.error ?? null;
   const readQueue = () => queueFlight ??= (async () => {
     const at = epoch;
     try {
-      const data = reviewQueueOf(await read("review_queue", { embed: false, kind: "review" }));
+      const data = await listed({});
       if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
       noteQueue(data);
       return data;
@@ -9501,12 +9539,13 @@ function reviewScreens(React, store, bridge) {
   };
   const receiptWords = (receipt) => receipt ? reviewState(null, receipt).text + (receipt.state === "failed" ? " · didn't save" : receipt.state === "unknown" ? " · unconfirmed" : receipt.state === "conflict" ? " · changed" : "") : "";
 
-  /** The Assignee, Customer, and Goal menus over a queue, and the names of what they chose. */
-  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
+  /** The Assignee, Customer, Goal, Job and Label menus over a queue, and the names of what they chose. `goals`, `jobs`
+   * and `labels` are each menu's choices, or null for no menu; `counting`: the list is on its way, so nothing counts it. */
+  function queueMenus({ queue, filter, onFilter, goal = REVIEW_ALL_GOALS, goals, onGoal, job = REVIEW_ANY, jobs, onJob, label = REVIEW_ANY, labels, onLabel, counting = false, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, attention = [] }) {
     const filterName = filter ? (reviewBusinessCounts(store.queue).find((business) => business.businessId === filter)?.businessName
       ?? reviewGroups(queue).find((group) => group.businessId === filter)?.businessName ?? attention[0]?.businessName ?? bridge.businessName?.(filter) ?? "this business") : "";
     const hasAssignees = reviewHasAssignees(store.queue ?? queue) || reviewHasAssignees(queue);
-    const mineCount = hasAssignees
+    const mineCount = hasAssignees && !counting
       ? reviewOrder(queue).filter((entry) => (!filter || entry.businessId === filter) && reviewServes(entry, goal) && entry.assignedToMe === true).length
       : 0;
     const assigneePicker = onAssignee && (hasAssignees || assignee === REVIEW_ASSIGNEE_MINE)
@@ -9521,33 +9560,40 @@ function reviewScreens(React, store, bridge) {
         ],
       })
       : null;
-    // The Goal filter, only when some review here serves a goal.
-    const goalPicker = goals?.goals?.length && onGoal ? h(ui.Pill, { key: "goal", label: "Goal", value: goal, onChange: onGoal, title: "Work the decisions behind one goal first",
-      options: [{ id: REVIEW_ALL_GOALS, label: "All goals" },
-        ...goals.goals.map((option) => ({ id: option.path, label: `${option.title} · ${option.count}` })),
-        ...(goals.noGoal ? [{ id: REVIEW_NO_GOAL, label: `No goal · ${goals.noGoal}` }] : [])] }) : null;
-    const goalName = goal === REVIEW_NO_GOAL ? "no goal" : goals?.goals?.find((option) => option.path === goal)?.title;
+    // Counted as the list is: yours, or everyone's.
+    const counted = (name, count) => count ? `${name} · ${count}` : name;
+    // Each only when the reviews here have one: a goal they serve, a job that made them, a label on that job.
+    const narrow = (key, name, every, value, choices, onChange, title) => (choices && onChange ? h(ui.Pill, { key, label: name, value, onChange, title,
+      options: [{ id: "all", label: every }, ...choices.map((choice) => ({ id: choice.id, label: counted(choice.name, assignee === REVIEW_ASSIGNEE_MINE && choice.mine !== undefined ? choice.mine : choice.count) }))] }) : null);
+    const narrowers = [
+      narrow("goal", "Goal", "All goals", goal, goals, onGoal, "Work the decisions behind one goal first"),
+      narrow("job", "Job", "All jobs", job, jobs, onJob, "Only what one job made"),
+      narrow("label", "Label", "All labels", label, labels, onLabel, "Only what jobs with one label made"),
+    ].filter(Boolean);
+    const nameOf = (choices, value) => choices?.find((choice) => choice.id === value)?.name;
+    // What the menus narrowed to, for an empty list's words.
+    const chosenNames = [goal === REVIEW_NO_GOAL ? "no goal" : nameOf(goals, goal), nameOf(jobs, job), nameOf(labels, label)].filter(Boolean);
     // The Customer menu: every business with decisions waiting, as the server
     // counts them (the list itself is capped), and the one chosen even when
     // its last decision has just gone.
     const businesses = reviewBusinessCounts(store.queue);
-    // Counted as the list is: yours, or everyone's.
-    const counted = (name, count) => count ? `${name} · ${count}` : name;
     const customerOptions = [{ id: REVIEW_ALL_CUSTOMERS, label: counted("All customers", reviewWaitingCount(store.queue, assignee)) },
       ...businesses.map((business) => ({ id: business.businessId, label: counted(business.businessName, assignee === REVIEW_ASSIGNEE_MINE ? business.mine : business.count) })),
       ...(filter && !businesses.some((business) => business.businessId === filter) ? [{ id: filter, label: `${filterName} · 0` }] : [])];
     // A menu only when there is another business to switch to.
     const customerPicker = onFilter && (businesses.length > 1 || filter) && businesses.some((business) => business.businessId !== filter) ? h(ui.Pill, { key: "customer", label: "Customer", value: filter ?? REVIEW_ALL_CUSTOMERS,
       onChange: (value) => onFilter(value === REVIEW_ALL_CUSTOMERS ? null : value), title: "Work one customer's decisions", options: customerOptions }) : null;
-    return { filterName, goalName, assigneePicker, customerPicker, goalPicker };
+    // Whose first, then what: each on its own line, so a long job name never splits them up.
+    const rows = [[assigneePicker, customerPicker].filter(Boolean), narrowers].filter((row) => row.length);
+    return { filterName, chosenNames, menus: rows.length ? h(Stack, { key: "menus", gap: 2 }, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
   }
 
   /** To decide, or Follow-up: shown once there is approved work to follow up,
    * so finished decisions never sit among the ones still waiting. */
-  function QueueLanes({ lane, onLane, waiting, follow }) {
+  function QueueLanes({ lane, onLane, waiting, follow, counting = false }) {
     if (!follow && lane !== "follow") return null;
     return h(Tabs, { variant: "segmented", label: "Show", value: lane, onChange: onLane,
-      items: [{ value: "decide", label: `To decide · ${waiting}` }, { value: "follow", label: `Not finished · ${follow}` }] });
+      items: [{ value: "decide", label: counting ? "To decide" : `To decide · ${waiting}` }, { value: "follow", label: counting ? "Not finished" : `Not finished · ${follow}` }] });
   }
 
   /** Approved work that isn't finished. One short line each; opening an item
@@ -9572,14 +9618,14 @@ function reviewScreens(React, store, bridge) {
 
   /** The decisions waiting, grouped by business. Selection is explicit.
    * Approved work has its own list (`lane: "follow"`). */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane }) {
+  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
     const follow = reviewFollowUps(queue, { businessId: filter, goal, assignee });
-    const { filterName, goalName, assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee,
+    const { filterName, chosenNames, menus: every } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee, onAssignee,
       attention: [...follow.stuck.entries, ...follow.open.entries] });
-    const menus = filters && (assigneePicker || customerPicker || goalPicker) ? h(Actions, { key: "menus" }, assigneePicker, customerPicker, goalPicker) : null;
+    const menus = filters ? every : null;
     // What "Assigned to me" leaves out, so an empty list never reads as nothing waiting.
     const team = assignee === REVIEW_ASSIGNEE_MINE ? reviewShown(queue, { businessId: filter, goal }).length - groups.reduce((sum, group) => sum + group.items.length, 0) : 0;
     const showAll = team && onAssignee ? h(Button, { size: "sm", variant: "outline", onClick: () => onAssignee(REVIEW_ASSIGNEE_ALL) }, "Show all") : undefined;
@@ -9603,17 +9649,16 @@ function reviewScreens(React, store, bridge) {
             onPick: onPick ? (value) => onPick(entry.id, value) : undefined,
             onOpen: () => onOpen({ businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.key }) });
         }))),
-      !groups.length ? h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : goalName ? `Nothing to decide for ${goalName}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
+      !groups.length ? h(EmptyState, { glyph: "inbox", title: team ? "Nothing assigned to you" : chosenNames.length ? `Nothing to decide for ${chosenNames.join(" and ")}` : filter ? `Nothing to decide for ${filterName}` : "Nothing to decide", frame: "none",
         description: team ? `${team}${queue.truncated ? " or more" : ""} waiting for the team.` : follow.total ? `${follow.total} approved ${follow.total === 1 ? "item isn't" : "items aren't"} finished yet.` : undefined,
         action: showAll ? showAll : follow.total && onLane ? h(Button, { size: "sm", variant: "outline", onClick: () => onLane("follow") }, "See follow-up") : undefined }) : null,
       queue.truncated ? Note(`Showing ${queue.listed} of ${queue.total}. Decide some to see the rest.`) : null);
   }
 
-  /** The Assignee, Customer, and Goal menus alone, for a page that keeps them above its scrolling list. */
-  function QueueFilters({ queue, filter, onFilter, goal, goals, onGoal, assignee = REVIEW_ASSIGNEE_ALL, onAssignee }) {
+  /** The menus alone, for a page that keeps them above its scrolling list, or while the list is on its way. */
+  function QueueFilters(props) {
     useStore();
-    const { assigneePicker, customerPicker, goalPicker } = queueMenus({ queue, filter, onFilter, goal, goals, onGoal, assignee, onAssignee });
-    return assigneePicker || customerPicker || goalPicker ? h(Actions, null, assigneePicker, customerPicker, goalPicker) : null;
+    return queueMenus(props).menus;
   }
 
   /** Decides the picked items together (approve, or reject with one reason
@@ -10613,11 +10658,11 @@ function reviewsPart(ctx, bridge, services = {}) {
   }
 
   // ---- what the page shows: shared with the sidebar and notifications ----------
-  // `goals`: the goal chosen per business ("" for all of them), for the session.
+  // `goals`, `jobs` and `labels`: the one chosen per business ("" for all of them), for the session.
   // `focus`: with a decision open, the list hides so the work takes the whole width.
   // Off on a plain visit (the queue shows); on when a link opens one decision (Full view, a sidebar row, a notification).
   const assigneeChoice = bridge.assignee ?? reviewAssigneeChoice(bridge.storage);
-  let view = { filter: null, entry: null, goals: {}, assignee: assigneeChoice.get(), focus: false };
+  let view = { filter: null, entry: null, goals: {}, jobs: {}, labels: {}, assignee: assigneeChoice.get(), focus: false };
   const viewListeners = new Set();
   const setView = (patch) => {
     view = { ...view, ...patch };
@@ -10625,18 +10670,32 @@ function reviewsPart(ctx, bridge, services = {}) {
     for (const listener of [...viewListeners]) listener();
   };
   /** What a person works through with this business filter (null: every
-   * business): the Goal filter's choices, the goal in force and the order of
-   * what it shows. Next, previous, bulk approve and the counts all use it. */
+   * business): what the Goal, Job and Label menus offer, the ones in force and
+   * the order of what they show. Next, previous, bulk approve and the counts all use it. */
   // The server filters and counts (the queue is capped): one answer for the
-  // business, one for the goal. Until the goal's answer arrives, what is loaded
-  // is narrowed by each review's own goals; the counts are always the server's.
+  // business, one for what is chosen. Until that one arrives, what is loaded is
+  // narrowed by each review's own goals; a job or label waits for its answer,
+  // so a list never shows (or approves) work from outside it.
   const worked = (businessId, assignee = view.assignee) => {
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
-    const choices = reviewGoalChoices(base);
-    const goal = reviewGoalNow(choices, view.goals[businessId ?? ""]);
-    const exact = goal === REVIEW_ALL_GOALS ? base : store.scopedQueue({ businessId, goal });
-    const queue = exact ?? base ?? (businessId ? store.queue : null);
-    return { choices, goal, queue, exact: !!exact, order: reviewShown(queue, { businessId, goal, assignee }) };
+    const at = businessId ?? "";
+    const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: reviewNamedChoices(base?.labels) };
+    const goal = reviewGoalNow(all.goals, view.goals[at]);
+    const job = reviewNamedNow(all.jobs, view.jobs[at]);
+    const label = reviewNamedNow(all.labels, view.labels[at]);
+    const named = job !== REVIEW_ANY || label !== REVIEW_ANY;
+    const scope = { businessId, goal, job, label };
+    const exact = !named && goal === REVIEW_ALL_GOALS ? base : store.scopedQueue(scope);
+    const now = exact && exact !== base ? exact : null;
+    const choices = {
+      // With no goal anywhere there is nothing to choose between.
+      goals: all.goals.goals.length ? reviewMenuChoices(reviewGoalOptions(all.goals), now && reviewGoalOptions(reviewGoalChoices(now)), goal) : null,
+      jobs: reviewMenuChoices(all.jobs, now && reviewNamedChoices(now.jobs), job),
+      labels: reviewMenuChoices(all.labels, now && reviewNamedChoices(now.labels), label),
+    };
+    const waiting = named && !exact;
+    const queue = waiting ? null : exact ?? base ?? (businessId ? store.queue : null);
+    return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
   const useWorked = (businessId, connected, assignee = view.assignee) => {
@@ -10644,11 +10703,19 @@ function reviewsPart(ctx, bridge, services = {}) {
     React.useEffect(() => {
       if (!connected) return;
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
-      if (work.goal !== REVIEW_ALL_GOALS) store.readScoped({ businessId, goal: work.goal }).catch(() => {});
-    }, [businessId ?? "", work.goal, connected]);
+      if (work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
+    }, [businessId ?? "", work.goal, work.job, work.label, connected]);
     return work;
   };
-  const chooseGoal = (businessId, goal) => setView({ goals: { ...view.goals, [businessId ?? ""]: goal } });
+  /** Chooses a goal, job or label (`kind`: "goals", "jobs" or "labels") for one business. */
+  const choose = (kind, businessId, id) => setView({ [kind]: { ...view[kind], [businessId ?? ""]: id } });
+  /** What the menus need, the same for the page and the side panel. `change(kind)`: the handler for one menu. */
+  const menusOf = (work, change) => ({ goal: work.goal, goals: work.choices.goals, onGoal: change("goals"), job: work.job, jobs: work.choices.jobs, onJob: change("jobs"),
+    label: work.label, labels: work.choices.labels, onLabel: change("labels") });
+  /** Where the list goes while a job's or label's answer is on its way, or didn't arrive. */
+  const narrowing = (work) => (!work.waiting ? null : work.error
+    ? h(ui.Failure, { message: "Could not load decisions.", retry: () => store.readScoped(work.scope).catch(() => {}), retryLabel: "Try again" })
+    : h(ui.Skeleton, { layout: "list" }));
   const useView = () => {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const listener = () => setTick((n) => n + 1); viewListeners.add(listener); return () => viewListeners.delete(listener); }, []);
@@ -10812,9 +10879,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
     const here = reviewStep(order, current.entry);
-    // A new goal: its first decision opens, and picks from the old one drop.
-    const onGoal = (goal) => {
-      chooseGoal(current.filter, goal);
+    // A new goal, job or label: its first decision opens, and picks from the old one drop.
+    const onNarrow = (kind) => (id) => {
+      choose(kind, current.filter, id);
       picks.clear();
       const next = worked(current.filter, current.assignee).order[0];
       setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
@@ -10834,17 +10901,18 @@ function reviewsPart(ctx, bridge, services = {}) {
     else if (!queue && locked && store.scopedError({ businessId: locked })) list = h(ui.Failure, {
       message: "Could not load decisions.", retry: () => store.readScoped({ businessId: locked }).catch(() => {}) });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
+    else if (work.waiting) list = narrowing(work);
     else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const following = reviewFollowUps(work.queue ?? queue, { businessId: current.filter, goal: work.goal, assignee: current.assignee }).total;
     const listHeader = link.status === "connected" && queue
       ? h(ui.Stack, { gap: 2 },
-        h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following }),
-        h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee })) : null;
+        h(QueueLanes, { lane, onLane, waiting: waitingCount, follow: following, counting: work.waiting }),
+        h(QueueFilters, { queue: work.queue ?? queue, filter: current.filter, onFilter, counting: work.waiting, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee })) : null;
     // With nothing to open, the list says so once; this side stays quiet.
     const empty = lane === "follow" ? (following ? h(ui.EmptyState, { glyph: "clock", title: "Choose an item", description: "See what was approved and what's left to finish.", frame: "none" }) : null)
       : order.length ? h(ui.EmptyState, { glyph: "decisions", title: "Choose a decision", frame: "none" }) : null;
@@ -10855,7 +10923,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [focused ? listToggle : null, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setView({ focus: false }); } : null })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
-    const headerBadge = link.status === "connected" && queue
+    const headerBadge = link.status === "connected" && queue && !work.waiting
       ? (waitingCount > 0
         ? h(ui.Chip, { label: `${waitingCount} waiting`, tone: "blue" })
         // Approved work still open: the list's own counts say so, and "All caught up" would not be true.
@@ -10909,6 +10977,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     // What is picked belongs to the list on screen.
     const relist = (change) => (value) => { picks.clear(); change(value); };
     const onLane = relist(setLane);
+    const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
     if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, !!workspaceBusiness) });
     else {
@@ -10918,8 +10987,9 @@ function reviewsPart(ctx, bridge, services = {}) {
       else if (!queue && workspaceBusiness && store.scopedError({ businessId: filter })) list = h(ui.Failure, {
         message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-      else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), goal: work.goal, goals: work.choices,
-        onGoal: relist((goal) => chooseGoal(filter, goal)), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes });
+      else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
+        ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
+      else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
       const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
@@ -10927,7 +10997,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }), footer: lane === "decide" ? picks.bar : null },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
-          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow }) : null, list)));
+          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow, counting: work.waiting }) : null, list)));
     }
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);

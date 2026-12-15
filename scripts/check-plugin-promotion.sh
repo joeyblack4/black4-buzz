@@ -13,7 +13,7 @@ if [[ ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 
 git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
-if ! git merge-base --is-ancestor "$target" refs/remotes/origin/main; then
+if ! git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$target" >/dev/null; then
   echo "The candidate must be on origin/main." >&2
   exit 1
 fi
@@ -23,7 +23,7 @@ staging=$(git rev-parse --verify refs/remotes/origin/staging 2>/dev/null || true
 previous=$staging
 if [[ "$channel" == stable ]]; then
   previous=$stable
-  if [[ "$target" != "$stable" && "$target" != "$staging" ]]; then
+  if [[ "$target" != "$staging" ]]; then
     echo "Promote and verify this exact commit on staging first." >&2
     exit 1
   fi

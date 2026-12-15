@@ -39,7 +39,9 @@ test("production only advances to the exact staged commit", (t) => {
   git("push", "origin", "main");
   assert.match(check("stable", candidate).stderr, /on staging first/);
 
+  assert.notEqual(check("staging-and-stable", candidate).status, 0);
   git("push", "origin", "HEAD:staging");
+  assert.match(check("stable", released).stderr, /on staging first/);
   git("commit", "--allow-empty", "-m", "new untested change");
   const untested = git("rev-parse", "HEAD");
   git("push", "origin", "main");
@@ -48,4 +50,21 @@ test("production only advances to the exact staged commit", (t) => {
   const promotion = check("stable", candidate);
   assert.equal(promotion.status, 0, promotion.stderr);
   assert.equal(promotion.stdout.trim(), released);
+
+  git("switch", "-c", "feature");
+  git("commit", "--allow-empty", "-m", "branch commit");
+  const branchCommit = git("rev-parse", "HEAD");
+  git("switch", "main");
+  git("merge", "--no-ff", "-m", "merge tested result", "feature");
+  git("push", "origin", "main");
+  assert.match(check("staging", branchCommit).stderr, /on origin\/main/);
+});
+
+test("the installer always opens production, even with a branch override", () => {
+  const installer = fileURLToPath(new URL("../install.sh", import.meta.url));
+  const output = execFileSync("sh", [installer], {
+    encoding: "utf8", env: { ...process.env, BLACK4_NO_OPEN: "1", BLACK4_BUZZ_REF: "main", BLACK4_BUZZ_REPOSITORY: "example/fork" },
+  });
+  assert.ok(output.includes("https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/core"));
+  assert.doesNotMatch(output, /repository=|ref=|example/);
 });

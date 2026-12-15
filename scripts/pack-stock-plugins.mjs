@@ -2,8 +2,10 @@ import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-const [directory, buzzodz] = process.argv.slice(2);
-if (!directory || !buzzodz) throw new Error("Usage: node scripts/pack-stock-plugins.mjs <output> <buzzodz>");
+const [directory, buzzodz, previousCore] = process.argv.slice(2);
+if (!directory || !buzzodz || !/^[a-f0-9]{64}$/.test(previousCore ?? "")) {
+  throw new Error("Usage: node scripts/pack-stock-plugins.mjs <output> <buzzodz> <production Core SHA-256>");
+}
 const output = resolve(directory);
 mkdirSync(output, { recursive: true });
 const scratch = mkdtempSync(join(output, ".pack-"));
@@ -13,8 +15,11 @@ try {
   cpSync("plugins/black4", core, { recursive: true });
   const codeFile = join(core, "plugin.js");
   const code = readFileSync(codeFile, "utf8");
-  // Older promoted revisions have no stock update check and pack unchanged.
-  writeFileSync(codeFile, code.replace("const STOCK_BUZZ_DOWNLOAD = false;", "const STOCK_BUZZ_DOWNLOAD = true;"));
+  const stock = "const STOCK_BUZZ_DOWNLOAD = false;";
+  const pin = 'const STOCK_PREVIOUS_CORE = "";';
+  if (!code.includes(stock) || !code.includes(pin)) throw new Error("Missing stock update markers in Core.");
+  writeFileSync(codeFile, code.replace(stock, "const STOCK_BUZZ_DOWNLOAD = true;")
+    .replace(pin, `const STOCK_PREVIOUS_CORE = "${previousCore}";`));
 
   for (const [id, input, file] of [
     ["ai.black4", core, "black4-core.json"],

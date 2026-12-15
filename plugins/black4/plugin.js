@@ -849,6 +849,9 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
 // The release packer flips this only in stock Buzz's Core download.
 // A managed policy owns its own pins and consent prompts.
 const STOCK_BUZZ_DOWNLOAD = false;
+// The staging download must not offer the current production build as an upgrade.
+// Promotion preserves this pin and the next production revision is still offered.
+const STOCK_PREVIOUS_CORE = "";
 const STOCK_RELEASE_FEED = "https://api.black4.ai/api/v1/agent-hosts/buzz/plugins";
 const STOCK_SUBSCRIPTIONS_PAGE = "https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/subscriptions";
 const STOCK_PLUGINS = [
@@ -869,6 +872,7 @@ export function stockUpdateChecks({ installer, request }) {
     const { status, sha256: installedRevision } = installer.getInstallationArtifactHash(id);
     const source = release[key];
     return status === "available" && installedRevision !== source.sha256
+      && (key !== "core" || source.sha256 !== STOCK_PREVIOUS_CORE)
       ? [{ id, installedRevision, candidateRevision: source.sha256, token: `${id}:${source.sha256}`, source }]
       : [];
   });

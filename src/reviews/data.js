@@ -7,6 +7,14 @@
 // a person's click or key press) and its Undo window; disposing the module
 // cancels every decision still waiting, so nothing is sent after that.
 
+
+/** Buzz's web view, where it can show a page, else null. Buzz calls it available
+ * only on a Mac, but the desktop app draws it on Windows too, and there a still
+ * picture of the page is all a review has without it: no text to copy, no links,
+ * nothing to open. Linux and Buzz in a web browser have no such view. */
+const pageView = (browser, { navigator = globalThis.navigator, desktop = globalThis.isTauri } = {}) =>
+  browser?.View && (browser.available || (desktop && /^Win/i.test(navigator?.platform ?? ""))) ? browser.View : null;
+
 /** The Black 4 review card's private part of a tool result (Platform Control
  * REVIEW_CARD_META_KEY). */
 const REVIEW_CARD_META = "ai.black4/review-card";

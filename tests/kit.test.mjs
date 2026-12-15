@@ -65,7 +65,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
     "ChangeTable", "Checkbox", "ChoiceCards", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
-    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "ViewSwitch", "QuietLine", "Question", "Permits", "Article", "Layers",
+    "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "ViewSwitch", "QuietLine", "Question", "Permits", "Article", "Layers", "LivePage",
     // Fleet / Command Center
     "StatusDot", "StatusBadge", "QuotaMeter", "QuotaMeters", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
     "BackButton", "PanelFrame", "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());
@@ -112,4 +112,19 @@ test("a menu on a card: a pick does its own job and never also clicks the card",
     popup.props[name]({ stopPropagation: () => { stopped = true; } });
     assert.ok(stopped, name);
   }
+});
+
+test("kit: a live page hides Buzz's browser bar only while the page it was given is showing", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const View = () => null;
+  const ui = loadKit()({ createElement: h, useId: () => ":r1:", useState: (v) => [v, () => {}], useEffect() {} });
+  const url = 'https://content.example.test/v/g/index.html?q="a"';
+  const [style, view] = ui.LivePage({ View, url, label: "Sales" }).props.children;
+  assert.deepEqual([view.type, view.props.url, view.props.storage, view.props.label], [View, url, "black4-review-work", "Sales"]);
+  const rule = style.props.children[0];
+  assert.match(rule, /\{ display: none; \}$/);
+  assert.ok(rule.includes('[value="https://content.example.test/v/g/index.html?q=%22a%22"]'), "the exact page, with nothing that ends the string");
+  assert.ok(rule.includes('[value^="https://content.example.test/v/g/index.html?q=%22a%22#"]'), "and places within it");
+  assert.equal(rule.split(", [id=").length, 2);
+  for (const part of rule.split(", [id=")) assert.ok(part.includes(':not(:has(> [role="alert"]))'), "a failed page keeps Reload");
 });

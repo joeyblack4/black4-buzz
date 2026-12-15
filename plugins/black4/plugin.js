@@ -2424,7 +2424,7 @@ export function apply(ctx) {
     // Every status change: Reviews forgets the last connection's data when it ends.
     status: { subscribe: (listener) => { const each = () => listener(state.status); listeners.add(each); each(); return () => listeners.delete(each); } },
     SignInPrompt,
-    browser: ctx.browser?.available ? ctx.browser.View : null,
+    browser: pageView(ctx.browser),
     // A maker's name and picture from the community's profiles, as Buzz shows a member.
     profile: (pubkey) => {
       try {
@@ -5920,6 +5920,25 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
       ...each(children).filter(Boolean).map((child, index) => h("div", { key: index, style: { gridArea: "1 / 1", display: "flex", minHeight: 0, overflow: "hidden" } }, child)));
+  /** The work's own page, live, in Buzz's web view (`View`, from the Browser service).
+   * Buzz draws back, forward, reload and the address above every page. On one
+   * report those arrows look like "next report" and do nothing, so the bar is
+   * hidden while the page shown is the one given. It comes back when a link leads
+   * to another page (Back is needed then) or when the page fails (Reload retries). */
+  const LivePage = ({ View, url, label }) => {
+    const id = `b4-live-${React.useId()}`;
+    let home = url;
+    try { home = new URL(url).href; } catch {}
+    home = home.split("#")[0];
+    const text = (value) => `"${value.replace(/["\\\n]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `)}"`;
+    const view = `[id=${text(id)}] > section`;
+    const bar = `> [role="toolbar"][aria-label="Browser controls"]`;
+    const rule = [`[value=${text(home)}]`, `[value^=${text(`${home}#`)}]`]
+      .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
+    return h("div", { id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
+      h("style", null, `${rule} { display: none; }`),
+      h(View, { key: url, url, storage: "black4-review-work", label }));
+  };
   /** A picture of the work in the canvas (an image, or the platform's capture
    * of a page). A tall one (a whole page) is shown at the canvas's width from
    * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
@@ -7246,7 +7265,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -7306,6 +7325,14 @@ const REVIEW_PROVIDER_LOGOS = Object.freeze({
 // handed to anything else. A decision is sent only after `propose` (called by
 // a person's click or key press) and its Undo window; disposing the module
 // cancels every decision still waiting, so nothing is sent after that.
+
+
+/** Buzz's web view, where it can show a page, else null. Buzz calls it available
+ * only on a Mac, but the desktop app draws it on Windows too, and there a still
+ * picture of the page is all a review has without it: no text to copy, no links,
+ * nothing to open. Linux and Buzz in a web browser have no such view. */
+const pageView = (browser, { navigator = globalThis.navigator, desktop = globalThis.isTauri } = {}) =>
+  browser?.View && (browser.available || (desktop && /^Win/i.test(navigator?.platform ?? ""))) ? browser.View : null;
 
 /** The Black 4 review card's private part of a tool result (Platform Control
  * REVIEW_CARD_META_KEY). */
@@ -8838,14 +8865,14 @@ function reviewScreens(React, store, bridge) {
         return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser },
           beforeLink
             ? h(ui.Layers, { key: beforeLink }, before ? h(CanvasImage, { src: before, alt: `${item.title}: now` }) : null,
-                h(bridge.browser, { url: beforeLink, storage: "black4-review-work", label: `The page now: ${item.title}` }))
+                h(ui.LivePage, { View: bridge.browser, url: beforeLink, label: `The page now: ${item.title}` }))
             : h(CanvasImage, { src: before, alt: `${item.title}: now` }));
       }
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser },
         bridge.browser
           ? h(ui.Layers, { key: link }, capture ? h(CanvasImage, { src: capture, alt: item.title }) : null,
-              h(bridge.browser, { url: link, storage: "black4-review-work", label: `The work: ${item.title}` }))
+              h(ui.LivePage, { View: bridge.browser, url: link, label: `The work: ${item.title}` }))
           : capture ? h(CanvasImage, { src: capture, alt: item.title })
             : Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },
@@ -11002,7 +11029,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewScreens, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
+export { pageView, reviewScreens, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Black 4 Works: bundled system explainer guide & setup summary -------
@@ -25960,8 +25987,6 @@ function reportsScreens(React, store, helpers = {}) {
     const metaText = [group.name, reviewsTabFormatAge(report.updatedAt), positionLabel].filter(Boolean).join(" · ");
     const menuItems = [
       { label: details ? "Show report" : "Details", onSelect: () => setDetails(!details) },
-      total > 1 && onStep && position > 1 ? { label: "Previous report", onSelect: () => onStep(-1) } : null,
-      total > 1 && onStep && position < total ? { label: "Next report", onSelect: () => onStep(1) } : null,
       openExternal ? { label: "Open on web", onSelect: () => openExternal(url) } : null,
       copyText ? { label: "Copy report link", onSelect: () => copyText(url, "Report link copied") } : null,
     ].filter(Boolean);
@@ -25975,7 +26000,13 @@ function reportsScreens(React, store, helpers = {}) {
     const header = h(ui.PanelHeader, {
       title: null,
       navigation: backNav,
-      actions: menuItems.length ? h(ui.Menu, { label: "More report actions", variant: "ghost", items: menuItems }) : null,
+      actions: [
+        ...(total > 1 && position > 0 && onStep ? [
+          h(ui.IconButton, { key: "previous", label: "Previous report", glyph: "up", disabled: position <= 1, onClick: () => onStep(-1) }),
+          h(ui.IconButton, { key: "next", label: "Next report", glyph: "down", disabled: position >= total, onClick: () => onStep(1) }),
+        ] : []),
+        menuItems.length ? h(ui.Menu, { key: "more", label: "More report actions", variant: "ghost", items: menuItems }) : null,
+      ],
     });
     // Who can see a private report, beside its title; yours alone can be opened to everyone, after one clear question.
     const [sharing, setSharing] = React.useState(null);
@@ -26051,7 +26082,7 @@ function reportsScreens(React, store, helpers = {}) {
         !workState ? h(ui.PanelBody, null, h(ui.Stack, { gap: 3 }, headingBlock, h(ui.Skeleton, { layout: "item" })))
           : preview ? h(React.Fragment, null,
               h(ui.Toolbar, null, headingBlock),
-              h(ui.Fill, null, h(BrowserView, { key: preview, url: preview, storage: "black4-review-work", label: report.title || "Report" })))
+              h(ui.Fill, null, h(ui.LivePage, { key: preview, View: BrowserView, url: preview, label: report.title || "Report" })))
           : h(ui.PanelBody, null,
               h(ui.Stack, { gap: 3 },
                 headingBlock,
@@ -27296,7 +27327,8 @@ export function installWorkspace(ctx, options) {
   const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
     route: { version: 1, params: { ...params, tab } } });
   const navigate = destination => lookup("navigation")?.open?.(destination);
-  const external = url => { if (/^https:\/\//.test(url)) globalThis.open?.(url, "_blank", "noopener,noreferrer"); };
+  // Buzz ignores window.open; a click on a link is what it sends to the person's browser.
+  const external = url => { if (/^https:\/\//.test(url)) openLink(url); };
   const copy = text => globalThis.navigator?.clipboard?.writeText?.(text);
   const session = () => {
     const relay = ctx.relay?.snapshot?.();
@@ -27528,7 +27560,7 @@ export function installWorkspace(ctx, options) {
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
-        Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: ctx.browser?.View, openExternal: external, toast: lookup?.("toast") };
+        Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,

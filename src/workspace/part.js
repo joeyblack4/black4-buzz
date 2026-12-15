@@ -336,7 +336,8 @@ export function installWorkspace(ctx, options) {
   const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
     route: { version: 1, params: { ...params, tab } } });
   const navigate = destination => lookup("navigation")?.open?.(destination);
-  const external = url => { if (/^https:\/\//.test(url)) globalThis.open?.(url, "_blank", "noopener,noreferrer"); };
+  // Buzz ignores window.open; a click on a link is what it sends to the person's browser.
+  const external = url => { if (/^https:\/\//.test(url)) openLink(url); };
   const copy = text => globalThis.navigator?.clipboard?.writeText?.(text);
   const session = () => {
     const relay = ctx.relay?.snapshot?.();
@@ -568,7 +569,7 @@ export function installWorkspace(ctx, options) {
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
-        Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: ctx.browser?.View, openExternal: external, toast: lookup?.("toast") };
+        Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,

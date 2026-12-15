@@ -140,14 +140,14 @@ function reviewScreens(React, store, bridge) {
         return h(Canvas, { label: `The page now: ${item.title}`, toolbar, fit: !!bridge.browser },
           beforeLink
             ? h(ui.Layers, { key: beforeLink }, before ? h(CanvasImage, { src: before, alt: `${item.title}: now` }) : null,
-                h(bridge.browser, { url: beforeLink, storage: "black4-review-work", label: `The page now: ${item.title}` }))
+                h(ui.LivePage, { View: bridge.browser, url: beforeLink, label: `The page now: ${item.title}` }))
             : h(CanvasImage, { src: before, alt: `${item.title}: now` }));
       }
       // The live page over its capture: the capture shows until the page paints.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, fit: !!bridge.browser },
         bridge.browser
           ? h(ui.Layers, { key: link }, capture ? h(CanvasImage, { src: capture, alt: item.title }) : null,
-              h(bridge.browser, { url: link, storage: "black4-review-work", label: `The work: ${item.title}` }))
+              h(ui.LivePage, { View: bridge.browser, url: link, label: `The work: ${item.title}` }))
           : capture ? h(CanvasImage, { src: capture, alt: item.title })
             : Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },

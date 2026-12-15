@@ -783,3 +783,15 @@ test("approved work that stalled says whether its change already ran, so nobody 
   // An older Platform Control sends no attempt: it reads as before, by status.
   assert.equal(reviewStalledWhy(entry({ status: "in_progress", attempt: undefined })), "Started, no report since · waiting on Bakery Helper");
 });
+
+test("a page is shown live wherever Buzz's web view draws: a Mac, and the Windows app, which Buzz doesn't call available", async () => {
+  const { pageView } = await import("../plugins/black4/plugin.js");
+  const View = () => null;
+  const on = (platform, desktop, available = false) => pageView({ available, View }, { navigator: { platform }, desktop });
+  assert.equal(on("MacIntel", true, true), View);
+  assert.equal(on("Win32", true), View, "Windows: a still picture can't be read, copied or clicked");
+  assert.equal(on("Linux x86_64", true), null, "Buzz refuses to open a page there");
+  assert.equal(on("Win32", undefined), null, "Buzz in a web browser has no such view");
+  assert.equal(pageView(undefined, { navigator: { platform: "Win32" }, desktop: true }), null);
+  assert.equal(pageView({ available: true }), null);
+});

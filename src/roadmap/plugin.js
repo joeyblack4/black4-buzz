@@ -1000,6 +1000,25 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
       ...each(children).filter(Boolean).map((child, index) => h("div", { key: index, style: { gridArea: "1 / 1", display: "flex", minHeight: 0, overflow: "hidden" } }, child)));
+  /** The work's own page, live, in Buzz's web view (`View`, from the Browser service).
+   * Buzz draws back, forward, reload and the address above every page. On one
+   * report those arrows look like "next report" and do nothing, so the bar is
+   * hidden while the page shown is the one given. It comes back when a link leads
+   * to another page (Back is needed then) or when the page fails (Reload retries). */
+  const LivePage = ({ View, url, label }) => {
+    const id = React.useId();
+    let home = url;
+    try { home = new URL(url).href; } catch {}
+    home = home.split("#")[0];
+    const text = (value) => `"${value.replace(/["\\\n]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `)}"`;
+    const view = `[data-b4-live=${text(id)}] > section`;
+    const bar = `> [role="toolbar"][aria-label="Browser controls"]`;
+    const rule = [`[value=${text(home)}]`, `[value^=${text(`${home}#`)}]`]
+      .map((at) => `${view}:not(:has(> [role="alert"])) ${bar}:has(input${at})`).join(", ");
+    return h("div", { "data-b4-live": id, style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex" } },
+      h("style", null, `${rule} { display: none; }`),
+      h(View, { key: url, url, storage: "black4-review-work", label }));
+  };
   /** A picture of the work in the canvas (an image, or the platform's capture
    * of a page). A tall one (a whole page) is shown at the canvas's width from
    * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
@@ -2326,7 +2345,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,

@@ -1356,27 +1356,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           ? h("img", { src: picture, alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer", "data-loaded": "true", onError: () => setFailed(true) })
           : h("span", { "data-avatar-fallback": "", "aria-hidden": true }, letter)));
   };
-  /** AgentPortrait: a pack avatar plays its animation (PackedAgentAvatar),
-   * any other picture shows still. `cover` fills a backdrop. */
-  const AgentPortrait = ({ name, picture, cover = false }) => {
+  /** AgentPortrait: shows the crisp static poster at rest so lists and grids
+   * never spin up dozens of idle hardware video decoders; animates on hover or
+   * when `animate` is explicitly requested (never when `cover` or reduced motion). */
+  const AgentPortrait = ({ name, picture, cover = false, animate = false }) => {
     const pack = packOf(picture);
+    const [hovered, setHovered] = React.useState(false);
     if (!pack) return h(AvatarImage, { name, picture });
     const fit = { width: "100%", height: "100%", objectFit: cover ? "cover" : "contain" };
-    if (!pack.webm || stillMotion()) return h("img", { src: pack.url, alt: cover ? "" : pack.label, style: fit });
+    const canAnimate = Boolean(pack.webm) && !cover && !stillMotion();
+    const playing = canAnimate && (animate || hovered);
+    if (!playing) {
+      return h("img", {
+        src: pack.url, alt: cover ? "" : pack.label, loading: "lazy", decoding: "async", style: fit,
+        ...(canAnimate ? { onPointerEnter: () => setHovered(true), onFocus: () => setHovered(true) } : {}),
+      });
+    }
     const sources = [h("source", { key: "webm", type: "video/webm", src: pack.webm })];
     if (pack.hevc) sources[appleWebKit() ? "unshift" : "push"](h("source", { key: "hevc", type: 'video/mp4; codecs="hvc1"', src: pack.hevc }));
-    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "auto", poster: pack.url,
-      "aria-label": cover ? undefined : pack.label, style: fit,
+    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "metadata", poster: pack.url,
+      "aria-label": pack.label, style: fit,
+      ...(!animate ? { onPointerLeave: () => setHovered(false), onBlur: () => setHovered(false) } : {}),
       ref: (video) => { if (video) { video.muted = true; video.play?.()?.catch?.(() => {}); } } }, ...sources);
   };
-  /** ProfileBackdrop: the picture, blurred, behind a card or the profile. */
+  /** ProfileBackdrop: the picture, blurred, behind a card or the profile.
+   * Always uses the static poster image rather than decoding a blurred video stream. */
   const Backdrop = ({ name, picture }) => {
     if (!picture) return null;
     const pack = packOf(picture);
     return h("div", { className: copied("hero", "avatarBackdrop"), "aria-hidden": true },
-      pack && pack.webm && !stillMotion()
-        ? h("div", { className: copied("hero", "avatarBackdropImage") }, h(AgentPortrait, { name, picture, cover: true }))
-        : h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
+      h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
   };
 
   /** A navigation tab in a panel header (Tabs variant "navigation"): the
@@ -5050,10 +5059,13 @@ export {
 //   fleet.refresh();              // read Buzz now; hosts and Black 4 too when stale
 //   fleet.dispose();
 
-/** Buzz is read again at most this often while mounted. */
+/** Buzz is read again at most this often while Command Center is open. */
 const FLEET_FAST_MS = 5 * 1000;
-/** Hosts and Black 4 are asked again this often while mounted. */
+/** Hosts and Black 4 are asked again this often while Command Center is open. */
 const FLEET_SLOW_MS = 30 * 1000;
+/** Background sidebar cadence when only summary cards/badges are mounted (Command Center closed). */
+const FLEET_SUMMARY_FAST_MS = 30 * 1000;
+const FLEET_SUMMARY_SLOW_MS = 120 * 1000;
 /** One host's `list` must answer within this. */
 const FLEET_HOST_TIMEOUT_MS = 12 * 1000;
 const FLEET_STAFF_DOMAIN = /@black4\.ai$/i;
@@ -5283,8 +5295,9 @@ const fleetHostRow = (host) => ({ id: host.id, label: host.label ?? host.id, kin
  * Buzz's pubkey. Clocks are injectable for tests.
  */
 function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewerKey, readDevice, teams = null, now = () => Date.now(),
-  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
-  const listeners = new Set();
+  setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval,
+  isVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden" } = {}) {
+  const listeners = new Map(); // listener -> "full" | "summary"
   let snapshot = null;
   let disposed = false;
   let mounted = false;
@@ -5292,41 +5305,59 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
   let buildDue = 0;
   let lastBuilt = 0;
   let tick = null;
+  let tickEvery = 0;
   let readerOff = null;
   let agentsOff = null;
   let teamsOff = null;
+  let visOff = null;
   const sessionOffs = new Map(); // session -> () => void
+  const sessionDetail = new Map(); // session -> "full" | "summary"
   const leases = new Map(); // session -> release its agentActivity
   const follow = fleetFollowers(() => queue());
   const waiting = (note) => ({ state: "partial", at: null, note });
   let remote = { at: 0, inFlight: null, links: [], businesses: new Map(), businessNames: new Map(), hostRows: [],
     platform: waiting("Asking Black 4…"), hostsSource: waiting("Asking the hosts…") };
 
+  const isFull = () => {
+    for (const mode of listeners.values()) if (mode === "full") return true;
+    return false;
+  };
+  const fastMs = () => (isFull() ? FLEET_FAST_MS : FLEET_SUMMARY_FAST_MS);
+  const slowMs = () => (isFull() ? FLEET_SLOW_MS : FLEET_SUMMARY_SLOW_MS);
+
   // An optional service, read the way Buzz's guide says, never injected.
   const reader = () => { try { return ctx.reflect?.get?.("communityReader") ?? null; } catch { return null; } };
   const hostList = () => { try { const list = typeof hosts === "function" ? hosts() : hosts; return Array.isArray(list) ? list : []; } catch { return []; } };
-  const publish = () => { for (const listener of [...listeners]) { try { listener(snapshot); } catch {} } };
+  const publish = () => { for (const listener of [...listeners.keys()]) { try { listener(snapshot); } catch {} } };
   const noted = (source, note) => ({ ...source, state: source.state === "error" ? "error" : "partial", note: [source.note, note].filter(Boolean).join("; ") });
 
-  /** Follows one session's changes while mounted, holding its agent-activity lease. */
+  /** Follows one session's changes while mounted. Only holds live typing/status/agentActivity
+   * leases while a full Command Center subscriber is mounted; summary sidebar cards stay lightweight. */
   const watch = (session) => {
-    if (!mounted || sessionOffs.has(session)) return;
+    if (!mounted) return;
+    const mode = isFull() ? "full" : "summary";
+    if (sessionOffs.has(session) && sessionDetail.get(session) === mode) return;
+    if (sessionOffs.has(session)) unwatch(session);
     const offs = [];
     const on = (subscribe) => { try { const off = subscribe?.(() => queue()); if (typeof off === "function") offs.push(off); } catch {} };
     on(session.profiles?.subscribe);
     on(session.channels?.subscribeList);
-    on(session.typing?.subscribe);
-    on(session.statuses?.subscribe);
-    on((fn) => session.agentActivity?.subscribe?.(fn));
     // What waits on the viewer there, and which channels they muted.
     on((fn) => session.unread?.subscribeInbox?.(fn));
     on((fn) => session.sidebarPreferences?.subscribe?.(fn));
     try { session.channels?.ensureList?.(); } catch {}
-    try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    if (mode === "full") {
+      on(session.typing?.subscribe);
+      on(session.statuses?.subscribe);
+      on((fn) => session.agentActivity?.subscribe?.(fn));
+      try { const release = session.agentActivity?.activate?.(); if (typeof release === "function") leases.set(session, release); } catch {}
+    }
+    sessionDetail.set(session, mode);
     sessionOffs.set(session, () => { for (const off of offs) { try { off(); } catch {} } });
   };
   const unwatch = (session) => {
     sessionOffs.get(session)?.(); sessionOffs.delete(session);
+    sessionDetail.delete(session);
     try { leases.get(session)?.(); } catch {} leases.delete(session);
   };
 
@@ -5408,10 +5439,10 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
 
   /** Asks for a Buzz read soon: at once when the last one is old enough, else when it is. */
   const queue = () => {
-    if (disposed || !mounted || buildTimer) return;
-    const wait = Math.max(0, lastBuilt + FLEET_FAST_MS - now());
+    if (disposed || !mounted || buildTimer || !isVisible()) return;
+    const wait = Math.max(0, lastBuilt + fastMs() - now());
     buildDue = now() + wait;
-    buildTimer = setTimer(() => { buildTimer = null; build(); }, wait);
+    buildTimer = setTimer(() => { buildTimer = null; if (isVisible()) build(); }, wait);
   };
 
   /** Black 4's keys and businesses: one read, each failure in its source. */
@@ -5480,24 +5511,54 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
     return remote.inFlight;
   };
 
+  const armClock = () => {
+    const every = fastMs();
+    if (tick !== null && tickEvery === every) return;
+    if (tick !== null) { clearRepeat(tick); tick = null; }
+    tickEvery = every;
+    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
+    // Skip all background polling while Buzz is hidden; visibilitychange refreshes on return.
+    tick = setRepeat(() => {
+      if (!isVisible()) return;
+      if (now() - remote.at >= slowMs()) void readRemote();
+      if (now() - lastBuilt >= fastMs()) queue();
+    }, every);
+  };
+  const syncDetail = (wasFull) => {
+    if (!mounted) return;
+    const nowFull = isFull();
+    if (nowFull === wasFull) return;
+    for (const session of [...sessionOffs.keys()]) watch(session);
+    armClock();
+    if (nowFull && isVisible()) {
+      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
+      queue();
+    }
+  };
   const start = () => {
     if (disposed || mounted) return;
     mounted = true;
     try { readerOff = reader()?.subscribe?.(() => queue()) ?? null; } catch { readerOff = null; }
     try { agentsOff = ctx.agents?.subscribe?.(() => queue()) ?? null; } catch { agentsOff = null; }
     try { teamsOff = teams?.subscribe?.(() => queue()) ?? null; } catch { teamsOff = null; }
-    // Retained readiness and presence can change without an event; hosts and Black 4 age on their own clock.
-    tick = setRepeat(() => {
-      if (now() - remote.at >= FLEET_SLOW_MS) void readRemote();
-      if (now() - lastBuilt >= FLEET_FAST_MS) queue();
-    }, FLEET_FAST_MS);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      const onVisibility = () => {
+        if (!mounted || !isVisible()) return;
+        if (now() - remote.at >= slowMs()) void readRemote();
+        if (now() - lastBuilt >= fastMs()) queue();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      visOff = () => document.removeEventListener("visibilitychange", onVisibility);
+    }
+    armClock();
     void readRemote();
     build();
   };
   const stop = () => {
     mounted = false;
-    if (tick !== null) { clearRepeat(tick); tick = null; }
+    if (tick !== null) { clearRepeat(tick); tick = null; tickEvery = 0; }
     if (buildTimer) { clearTimer(buildTimer); buildTimer = null; }
+    try { visOff?.(); } catch {} visOff = null;
     try { readerOff?.(); } catch {} readerOff = null;
     try { agentsOff?.(); } catch {} agentsOff = null;
     try { teamsOff?.(); } catch {} teamsOff = null;
@@ -5507,17 +5568,25 @@ function fleetCollector(ctx, { call, hosts = [], refreshHosts, askMachine, viewe
 
   return {
     snapshot: () => snapshot,
-    subscribe(listener) {
+    subscribe(listener, { detail = "full" } = {}) {
       if (disposed) return () => {};
-      listeners.add(listener);
-      if (listeners.size === 1) start();
-      return () => { if (listeners.delete(listener) && !listeners.size) stop(); };
+      const wasFull = isFull();
+      const wasEmpty = listeners.size === 0;
+      listeners.set(listener, detail === "summary" ? "summary" : "full");
+      if (wasEmpty) start();
+      else syncDetail(wasFull);
+      return () => {
+        const beforeFull = isFull();
+        if (!listeners.delete(listener)) return;
+        if (!listeners.size) stop();
+        else syncDetail(beforeFull);
+      };
     },
     /** Reads Buzz now (within the fast throttle) and, once they are older than the slow one or with
      * `remote: true`, hosts and Black 4 too. Does nothing while nobody subscribes. */
     refresh({ remote: force = false } = {}) {
       if (disposed || !mounted) return Promise.resolve();
-      const wait = force || now() - remote.at >= FLEET_SLOW_MS ? readRemote() : Promise.resolve();
+      const wait = force || now() - remote.at >= slowMs() ? readRemote() : Promise.resolve();
       queue();
       return wait;
     },
@@ -8712,11 +8781,11 @@ function fleetEffectiveReceipts(receipts, desiredEdits, snapshot, pubkey, agent)
 function fleetStore(collector, joins, receipts, desiredEdits, onSnapshot, everywhere) {
   return {
     snapshot: () => ({ snapshot: collector.snapshot(), loading: !collector.snapshot(), error: null }),
-    subscribe: (fn) => {
+    subscribe: (fn, options) => {
       const off = collector.subscribe((nextSnap) => {
         try { onSnapshot?.(nextSnap); } catch {}
         fn();
-      });
+      }, options);
       const offJoins = joins?.subscribe?.(fn);
       const offReceipts = receipts?.subscribe?.(fn);
       const offDesired = desiredEdits?.subscribe?.(fn);
@@ -8826,11 +8895,18 @@ function fleetPart(child, bridge = {}) {
   /** The dock's count: agents that are down plus conversations waiting on the viewer across every community Buzz has
    * open here, read from the snapshot the page already keeps (Buzz's own Activity badge counts the same way). */
   function FleetBadge() {
-    const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    const fleet = store.snapshot()?.snapshot;
-    const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
-    const waiting = fleet?.waiting?.items?.length ?? 0;
+    const read = () => {
+      const fleet = store.snapshot()?.snapshot;
+      const down = (fleet?.attention ?? []).filter((i) => i.severity === "down").length;
+      const waiting = fleet?.waiting?.items?.length ?? 0;
+      return `${down}|${waiting}`;
+    };
+    const [key, setKey] = React.useState(read);
+    React.useEffect(() => store.subscribe(() => {
+      const next = read();
+      setKey((prev) => (prev === next ? prev : next));
+    }, { detail: "summary" }), []);
+    const [down, waiting] = key.split("|").map(Number);
     const count = down + waiting;
     const label = [down ? `${down} ${down === 1 ? "agent is" : "agents are"} down` : null, waiting ? `${waiting} waiting on you` : null].filter(Boolean).join(" · ");
     return count ? ui.CountBadge({ count, label }) : null;
@@ -8919,12 +8995,20 @@ function fleetWaitingCard(child, React, store, viewer, openTab) {
   sections.registerCard({
     id: "waiting", title: "Waiting on you", icon: ui.Glyph({ name: "inbox" }),
     component: ({ open }) => {
-      const [, setTick] = React.useState(0);
-      React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-      const { rows, total, notCounted } = fleetWaitingRows(store.snapshot()?.snapshot, viewer());
+      const read = () => {
+        const snap = store.snapshot()?.snapshot;
+        const data = fleetWaitingRows(snap, viewer());
+        return { loaded: Boolean(snap), data, key: `${Boolean(snap)}|${JSON.stringify(data)}` };
+      };
+      const [state, setState] = React.useState(read);
+      React.useEffect(() => store.subscribe(() => {
+        const next = read();
+        setState((prev) => (prev.key === next.key ? prev : next));
+      }, { detail: "summary" }), []);
+      const { rows, total, notCounted } = state.data;
       return h(React.Fragment, null,
         ...rows.map((row) => h(ui.RailRow, { key: row.id, label: row.sender, subtitle: row.preview, meta: row.meta, onClick: () => open(row.destination) })),
-        !rows.length ? h(ui.CardNote, null, store.snapshot()?.snapshot ? "Nothing is waiting on you" : "Reading your communities…") : null,
+        !rows.length ? h(ui.CardNote, null, state.loaded ? "Nothing is waiting on you" : "Reading your communities…") : null,
         total > rows.length ? h(ui.RailRow, { key: "all", label: `See all ${total}`, onClick: () => seeAll(open) }) : null,
         notCounted ? h(ui.CardNote, null, `${notCounted} ${notCounted === 1 ? "community isn't" : "communities aren't"} counted`) : null);
     },
@@ -8939,9 +9023,16 @@ function fleetCommunitiesCard(child, React, store, viewer) {
   const ui = buzzUi(React);
   const Mark = ({ row }) => h(ui.InitialTile, { label: row.label, src: row.icon, color: fleetTileColor(row.id) });
   const useRows = () => {
-    const [, setTick] = React.useState(0);
-    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
-    return fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+    const read = () => {
+      const rows = fleetCommunityRows(store.snapshot()?.snapshot, viewer());
+      return { rows, key: JSON.stringify(rows) };
+    };
+    const [state, setState] = React.useState(read);
+    React.useEffect(() => store.subscribe(() => {
+      const next = read();
+      setState((prev) => (prev.key === next.key ? prev : next));
+    }, { detail: "summary" }), []);
+    return state.rows;
   };
   const card = { id: "communities", title: "Communities", icon: ui.Glyph({ name: "route" }) };
   if (typeof sections.registerCard === "function") {
@@ -8959,7 +9050,7 @@ function fleetCommunitiesCard(child, React, store, viewer) {
       const next = fleetCommunityRows(store.snapshot()?.snapshot, viewer()).map((row) => ({ id: row.id, label: row.label, ...(row.trailing ? { status: row.trailing } : {}) }));
       if (JSON.stringify(next) !== JSON.stringify(last)) last = next;
       return last;
-    }, subscribe: (listener) => store.subscribe(listener) },
+    }, subscribe: (listener) => store.subscribe(listener, { detail: "summary" }) },
     select: (row) => fleetCommunityRows(store.snapshot()?.snapshot, viewer()).find((r) => r.id === row.id)?.destination,
   });
 }

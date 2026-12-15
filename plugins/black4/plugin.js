@@ -2936,8 +2936,8 @@ export function apply(ctx) {
         ...choices.map((choice) => { try { return choice.type.provider?.subscribe?.(bump); } catch { return undefined; } }),
         ...[...SUBSCRIPTION_HARNESSES, ...(staff ? [STAFF_PLUGIN] : [])].map((entry) => { try { return installer?.subscribeInstallationStatus?.(entry.pluginId, bump); } catch { return undefined; } }),
       ];
-      // Harnesses and agents appear as plugins load and setups finish.
-      const timer = setInterval(bump, 5000);
+      // Harnesses and agents appear as plugins load and setups finish. Skip invisible ticks.
+      const timer = setInterval(() => { if (typeof document === "undefined" || document.visibilityState !== "hidden") bump(); }, 5000);
       return () => { clearInterval(timer); for (const off of offs) { try { if (typeof off === "function") off(); } catch {} } };
     }, [keys, staff]);
     let mine = [];
@@ -6281,27 +6281,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           ? h("img", { src: picture, alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer", "data-loaded": "true", onError: () => setFailed(true) })
           : h("span", { "data-avatar-fallback": "", "aria-hidden": true }, letter)));
   };
-  /** AgentPortrait: a pack avatar plays its animation (PackedAgentAvatar),
-   * any other picture shows still. `cover` fills a backdrop. */
-  const AgentPortrait = ({ name, picture, cover = false }) => {
+  /** AgentPortrait: shows the crisp static poster at rest so lists and grids
+   * never spin up dozens of idle hardware video decoders; animates on hover or
+   * when `animate` is explicitly requested (never when `cover` or reduced motion). */
+  const AgentPortrait = ({ name, picture, cover = false, animate = false }) => {
     const pack = packOf(picture);
+    const [hovered, setHovered] = React.useState(false);
     if (!pack) return h(AvatarImage, { name, picture });
     const fit = { width: "100%", height: "100%", objectFit: cover ? "cover" : "contain" };
-    if (!pack.webm || stillMotion()) return h("img", { src: pack.url, alt: cover ? "" : pack.label, style: fit });
+    const canAnimate = Boolean(pack.webm) && !cover && !stillMotion();
+    const playing = canAnimate && (animate || hovered);
+    if (!playing) {
+      return h("img", {
+        src: pack.url, alt: cover ? "" : pack.label, loading: "lazy", decoding: "async", style: fit,
+        ...(canAnimate ? { onPointerEnter: () => setHovered(true), onFocus: () => setHovered(true) } : {}),
+      });
+    }
     const sources = [h("source", { key: "webm", type: "video/webm", src: pack.webm })];
     if (pack.hevc) sources[appleWebKit() ? "unshift" : "push"](h("source", { key: "hevc", type: 'video/mp4; codecs="hvc1"', src: pack.hevc }));
-    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "auto", poster: pack.url,
-      "aria-label": cover ? undefined : pack.label, style: fit,
+    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "metadata", poster: pack.url,
+      "aria-label": pack.label, style: fit,
+      ...(!animate ? { onPointerLeave: () => setHovered(false), onBlur: () => setHovered(false) } : {}),
       ref: (video) => { if (video) { video.muted = true; video.play?.()?.catch?.(() => {}); } } }, ...sources);
   };
-  /** ProfileBackdrop: the picture, blurred, behind a card or the profile. */
+  /** ProfileBackdrop: the picture, blurred, behind a card or the profile.
+   * Always uses the static poster image rather than decoding a blurred video stream. */
   const Backdrop = ({ name, picture }) => {
     if (!picture) return null;
     const pack = packOf(picture);
     return h("div", { className: copied("hero", "avatarBackdrop"), "aria-hidden": true },
-      pack && pack.webm && !stillMotion()
-        ? h("div", { className: copied("hero", "avatarBackdropImage") }, h(AgentPortrait, { name, picture, cover: true }))
-        : h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
+      h("div", { className: copied("hero", "avatarBackdropImage"), style: { backgroundImage: `url("${pack ? pack.url : picture}")` } }));
   };
 
   /** A navigation tab in a panel header (Tabs variant "navigation"): the
@@ -8131,6 +8140,16 @@ async function retryReviewRead(run, current, { now = Date.now, setTimer = setTim
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   undoMs = REVIEW_UNDO_MS, timeoutMs = REVIEW_DECIDE_TIMEOUT_MS } = {}) {
+  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 80, pictures: 40 };
+  const setBounded = (map, key, value, max) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
@@ -8305,19 +8324,19 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       } else tokens.delete(id);
       const after = meta?.previews?.[item.key];
       const before = meta?.beforePreviews?.[item.key];
-      if (after || before) previews.set(id, { after, before }); else previews.delete(id);
+      if (after || before) setBounded(previews, id, { after, before }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
       // Captures of the item's page (and of its before page), desktop width.
       const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
-      if (capture || beforeCapture) captures.set(id, { capture, beforeCapture }); else captures.delete(id);
+      if (capture || beforeCapture) setBounded(captures, id, { capture, beforeCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
       if (receipt?.state === "saved" && Number.isInteger(item.version) && item.version > receipt.version) receipts.delete(id);
       else if (receipt && item.decision && ["unknown", "conflict"].includes(receipt.state)) receipts.set(id, { ...receipt, state: "saved", decision: item.decision });
     }
-    reviews.set(key, { data, readAt: now() });
+    setBounded(reviews, key, { data, readAt: now() }, REVIEW_CACHE_LIMITS.reviews);
     changed();
     return data;
   };
@@ -8484,11 +8503,9 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     pending.then((src) => {
       if (!isCurrent(at)) return;
       imageFlights.delete(cacheKey);
-      if (images.size >= 80) images.delete(images.keys().next().value);
-      images.set(cacheKey, pending);
+      setBounded(images, cacheKey, pending, REVIEW_CACHE_LIMITS.images);
       if (!src) return;
-      if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
-      pictures.set(cacheKey, src);
+      setBounded(pictures, cacheKey, src, REVIEW_CACHE_LIMITS.pictures);
       changed();
     });
     return pending;
@@ -8528,8 +8545,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
         .then((src) => {
           if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
-          if (pictures.size >= 80) pictures.delete(pictures.keys().next().value);
-          pictures.set(fileKey, src);
+          setBounded(pictures, fileKey, src, REVIEW_CACHE_LIMITS.pictures);
         });
     }
     return ready ?? null;
@@ -11013,19 +11029,20 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
-   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
-   * Already-decided or shelved reviews are never attached as inline cards. */
-  function ReviewMessageCard({ message, open }) {
-    useStore();
-    const link = useConnection();
-    const allUrls = reviewLinksIn(message?.content);
-    const urls = reviewCardLinksIn(message?.content);
-    // Where each review was posted (including `card=0` references), so deciding it wakes the agent that posted it.
+  /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
+  function ReviewWakerNote({ allUrls, message }) {
     React.useEffect(() => {
       for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
-    if (!urls.length) return null;
+    return null;
+  }
+  /** Subscribed decision cards rendered ONLY for messages that contain expandable `/r/...` links. */
+  function ReviewMessageCardBody({ allUrls, urls, message, open }) {
+    useStore();
+    const link = useConnection();
+    React.useEffect(() => {
+      for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
+    }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
     const visibleUrls = urls.filter((url) => {
@@ -11049,6 +11066,20 @@ function reviewsPart(ctx, bridge, services = {}) {
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     })));
+  }
+  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
+   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
+   * Already-decided or shelved reviews are never attached as inline cards.
+   * Zero-hook fast path for messages with no `/r/` links so plain chat never
+   * subscribes to the global Reviews or connection store. */
+  function ReviewMessageCard({ message, open }) {
+    const content = message?.content;
+    if (typeof content !== "string" || !content.includes("https://app.black4.ai/r/")) return null;
+    const allUrls = reviewLinksIn(content);
+    if (!allUrls.length) return null;
+    const urls = reviewCardLinksIn(content);
+    if (!urls.length) return h(ReviewWakerNote, { allUrls, message });
+    return h(ReviewMessageCardBody, { allUrls, urls, message, open });
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });
@@ -23655,6 +23686,17 @@ function contextStore(call, { now = () => Date.now() } = {}) {
 
   // Per-business state: { documents, loadedAt, loading, error, defaults, source, references, deliveries, ... }
   const byBusiness = new Map();
+  const CONTEXT_DOCS_CACHE_MAX = 80;
+  const CONTEXT_HISTORY_CACHE_MAX = 40;
+  const setBounded = (map, key, value, max) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   // Full document bodies keyed by `${businessId}|${path.toLowerCase()}`
   const docsCache = new Map();
   // Revision history keyed by `${businessId}|${path.toLowerCase()}`
@@ -23766,12 +23808,12 @@ function contextStore(call, { now = () => Date.now() } = {}) {
     const cached = docsCache.get(key);
     if (!force && cached?.doc && !cached.error) return cached.doc;
     return dedup(`doc:${key}`, async () => {
-      docsCache.set(key, { doc: cached?.doc ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 });
+      setBounded(docsCache, key, { doc: cached?.doc ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_DOCS_CACHE_MAX);
       emit();
       try {
         const doc = await invoke("get_context_document", { businessId, path });
         const finalKey = docKey(businessId, doc?.path ?? path);
-        docsCache.set(finalKey, { doc, loading: false, error: null, loadedAt: now() });
+        setBounded(docsCache, finalKey, { doc, loading: false, error: null, loadedAt: now() }, CONTEXT_DOCS_CACHE_MAX);
         if (finalKey !== key) docsCache.delete(key);
         // Keep the business index fresh with the latest metadata/revision.
         if (doc?.path) {
@@ -23787,7 +23829,7 @@ function contextStore(call, { now = () => Date.now() } = {}) {
         emit();
         return doc;
       } catch (error) {
-        docsCache.set(key, { doc: cached?.doc ?? null, loading: false, error: contextErrorText(error), loadedAt: cached?.loadedAt ?? 0 });
+        setBounded(docsCache, key, { doc: cached?.doc ?? null, loading: false, error: contextErrorText(error), loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_DOCS_CACHE_MAX);
         emit();
         throw error;
       }
@@ -23801,17 +23843,17 @@ function contextStore(call, { now = () => Date.now() } = {}) {
     if (!force && cached?.data && !cached.error && (!revision || cached.data.revision === revision)) return cached.data;
     return dedup(`hist:${key}:${revision ?? ""}`, async () => {
       const pending = { data: cached?.data ?? null, loading: true, error: null };
-      historyCache.set(key, pending);
+      setBounded(historyCache, key, pending, CONTEXT_HISTORY_CACHE_MAX);
       emit();
       try {
         const data = await invoke("get_context_history", { businessId, path });
         if (historyCache.get(key) !== pending) return data;
-        historyCache.set(key, { data, loading: false, error: null });
+        setBounded(historyCache, key, { data, loading: false, error: null }, CONTEXT_HISTORY_CACHE_MAX);
         emit();
         return data;
       } catch (error) {
         if (historyCache.get(key) !== pending) throw error;
-        historyCache.set(key, { data: cached?.data ?? null, loading: false, error: contextErrorText(error) });
+        setBounded(historyCache, key, { data: cached?.data ?? null, loading: false, error: contextErrorText(error) }, CONTEXT_HISTORY_CACHE_MAX);
         emit();
         throw error;
       }
@@ -23873,7 +23915,7 @@ function contextStore(call, { now = () => Date.now() } = {}) {
       docsCache.delete(oldKey);
       historyCache.delete(oldKey);
     }
-    docsCache.set(nextKey, { doc: saved, loading: false, error: null, loadedAt: now() });
+    setBounded(docsCache, nextKey, { doc: saved, loading: false, error: null, loadedAt: now() }, CONTEXT_DOCS_CACHE_MAX);
     historyCache.delete(nextKey);
     const entry = ensureBiz(businessId);
     const summary = { ...saved };
@@ -27570,8 +27612,20 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      stores.set(s, { invoke, sidebar, work: workStore(invoke), reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
-        context: contextStore(invoke), team: teamTabStore(invoke) });
+      const work = workStore(invoke), context = contextStore(invoke);
+      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
+      stores.set(s, {
+        invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
+        context, team: teamTabStore(invoke),
+        workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
+        contextLinkCard: (businessName) => {
+          if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
+            cachedContextLinkName = businessName;
+            cachedContextLinkCard = contextScreens(React, context, { businessName }).ContextLinkCard;
+          }
+          return cachedContextLinkCard;
+        },
+      });
     }
     return stores.get(s);
   }
@@ -27969,7 +28023,8 @@ export function installWorkspace(ctx, options) {
       return h("span", { ref: marker }, title || labels[ref.tab]);
     }
     function ItemPreview({ s, url, open, tab }) {
-      const { work, context } = resources(s);
+      const res = resources(s);
+      const { work, context } = res;
       React.useEffect(() => {
         const ref = workspaceChatTarget(url), business = s.current;
         if (!s.choices.includes(business)) return;
@@ -27984,9 +28039,7 @@ export function installWorkspace(ctx, options) {
         saveTitle();
         return store.subscribe(saveTitle);
       }, [s, url, tab]);
-      const Card = React.useMemo(() => tab === "context"
-        ? contextScreens(React, context, { businessName: s.current.name }).ContextLinkCard
-        : jobsScreens(React, work).WorkLinkCard, [s, tab]);
+      const Card = tab === "context" ? res.contextLinkCard(s.current.name) : res.workLinkCard();
       return h(Card, { url, onOpen: () => open(), onOpenPanel: () => open() });
     }
     ctx.conversation.registerLinkPreview({ ...reference, component: function BusinessLink({ url, open }) {

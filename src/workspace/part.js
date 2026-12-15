@@ -374,8 +374,20 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      stores.set(s, { invoke, sidebar, work: workStore(invoke), reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
-        context: contextStore(invoke), team: teamTabStore(invoke) });
+      const work = workStore(invoke), context = contextStore(invoke);
+      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
+      stores.set(s, {
+        invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
+        context, team: teamTabStore(invoke),
+        workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
+        contextLinkCard: (businessName) => {
+          if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
+            cachedContextLinkName = businessName;
+            cachedContextLinkCard = contextScreens(React, context, { businessName }).ContextLinkCard;
+          }
+          return cachedContextLinkCard;
+        },
+      });
     }
     return stores.get(s);
   }
@@ -773,7 +785,8 @@ export function installWorkspace(ctx, options) {
       return h("span", { ref: marker }, title || labels[ref.tab]);
     }
     function ItemPreview({ s, url, open, tab }) {
-      const { work, context } = resources(s);
+      const res = resources(s);
+      const { work, context } = res;
       React.useEffect(() => {
         const ref = workspaceChatTarget(url), business = s.current;
         if (!s.choices.includes(business)) return;
@@ -788,9 +801,7 @@ export function installWorkspace(ctx, options) {
         saveTitle();
         return store.subscribe(saveTitle);
       }, [s, url, tab]);
-      const Card = React.useMemo(() => tab === "context"
-        ? contextScreens(React, context, { businessName: s.current.name }).ContextLinkCard
-        : jobsScreens(React, work).WorkLinkCard, [s, tab]);
+      const Card = tab === "context" ? res.contextLinkCard(s.current.name) : res.workLinkCard();
       return h(Card, { url, onOpen: () => open(), onOpenPanel: () => open() });
     }
     ctx.conversation.registerLinkPreview({ ...reference, component: function BusinessLink({ url, open }) {

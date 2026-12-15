@@ -128,3 +128,20 @@ test("kit: a live page hides Buzz's browser bar only while the page it was given
   assert.equal(rule.split(", [id=").length, 2);
   for (const part of rule.split(", [id=")) assert.ok(part.includes(':not(:has(> [role="alert"]))'), "a failed page keeps Reload");
 });
+
+test("kit: AgentPortrait and Backdrop stay static poster images at rest (no idle video decoders)", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } });
+  const ui = loadKit()({ createElement: h, useState: (v) => [v, () => {}], useEffect() {} });
+  const pack = ui.AVATARS.find((entry) => entry.webm);
+  assert.ok(pack, "avatar pack has animated entries");
+  const atRest = ui.AgentPortrait({ name: "Scout", picture: pack.url });
+  assert.equal(atRest.type, "img", "AgentPortrait renders a static poster <img> at rest");
+  assert.equal(atRest.props.src, pack.url);
+  assert.equal(atRest.props.loading, "lazy");
+  const explicit = ui.AgentPortrait({ name: "Scout", picture: pack.url, animate: true });
+  assert.equal(explicit.type, "video", "AgentPortrait animates only when explicitly requested");
+  assert.equal(explicit.props.preload, "metadata");
+  const card = ui.AgentCard({ name: "Scout", picture: pack.url });
+  const tree = JSON.stringify(card);
+  assert.ok(!tree.includes('"type":"video"'), "AgentCard backdrop and portrait spawn zero <video> elements at rest");
+});

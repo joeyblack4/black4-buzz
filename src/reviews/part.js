@@ -537,19 +537,20 @@ function reviewsPart(ctx, bridge, services = {}) {
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     });
   }
-  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
-   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
-   * Already-decided or shelved reviews are never attached as inline cards. */
-  function ReviewMessageCard({ message, open }) {
-    useStore();
-    const link = useConnection();
-    const allUrls = reviewLinksIn(message?.content);
-    const urls = reviewCardLinksIn(message?.content);
-    // Where each review was posted (including `card=0` references), so deciding it wakes the agent that posted it.
+  /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
+  function ReviewWakerNote({ allUrls, message }) {
     React.useEffect(() => {
       for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
-    if (!urls.length) return null;
+    return null;
+  }
+  /** Subscribed decision cards rendered ONLY for messages that contain expandable `/r/...` links. */
+  function ReviewMessageCardBody({ allUrls, urls, message, open }) {
+    useStore();
+    const link = useConnection();
+    React.useEffect(() => {
+      for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
+    }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
     const visibleUrls = urls.filter((url) => {
@@ -573,6 +574,20 @@ function reviewsPart(ctx, bridge, services = {}) {
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
     })));
+  }
+  /** Buzz-native decision cards for pending `/r/...` review links (unless opted
+   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
+   * Already-decided or shelved reviews are never attached as inline cards.
+   * Zero-hook fast path for messages with no `/r/` links so plain chat never
+   * subscribes to the global Reviews or connection store. */
+  function ReviewMessageCard({ message, open }) {
+    const content = message?.content;
+    if (typeof content !== "string" || !content.includes("https://app.black4.ai/r/")) return null;
+    const allUrls = reviewLinksIn(content);
+    if (!allUrls.length) return null;
+    const urls = reviewCardLinksIn(content);
+    if (!urls.length) return h(ReviewWakerNote, { allUrls, message });
+    return h(ReviewMessageCardBody, { allUrls, urls, message, open });
   }
   if (typeof ctx.conversation.registerAccessory === "function") {
     ctx.conversation.registerAccessory({ id: "review-decisions", title: "Black 4 decisions", order: -10, placement: "message", component: ReviewMessageCard });

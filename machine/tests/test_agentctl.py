@@ -420,11 +420,43 @@ class Base(unittest.TestCase):
         self.a.systemctl = lambda *args: self.fail(f"systemctl --user {' '.join(args)} on the cron path")
 
     def tearDown(self):
-        for d in self.a.agent_dirs():
-            try: self.a.stop(d)
-            except Exception: pass
-        if self.a.LOGINS.exists():
-            for d in self.a.LOGINS.iterdir(): self.a.kill_login(d)
+        # Stop agents, log-filters, and login helpers across EVERY workforce* root created under self.home
+        # (including secondary roots like workforce-dev that a test switched to and switched away from).
+        seen_roots = set()
+        roots = [self.a.ROOT]
+        if self.home.exists():
+            for child in self.home.iterdir():
+                if child.is_dir() and ((child / "agents").exists() or (child / "logins").exists()):
+                    roots.append(child)
+        for root in roots:
+            key = str(root)
+            if key in seen_roots: continue
+            seen_roots.add(key)
+            agents_dir = root / "agents"
+            if agents_dir.exists():
+                sieve_pids = []
+                for d in agents_dir.iterdir():
+                    if not d.is_dir(): continue
+                    try:
+                        spid = (self.a.read_json(d / "sieve.json", {}) or {}).get("pid")
+                        if spid: sieve_pids.append(spid)
+                    except Exception: pass
+                    try: self.a.stop(d)
+                    except Exception: pass
+                    try: self.a.stop_sieve(d)
+                    except Exception: pass
+                for spid in sieve_pids:
+                    for _ in range(20):
+                        if not self.a.process_command(spid): break
+                        time.sleep(0.05)
+                    else:
+                        try: os.kill(spid, signal.SIGKILL)
+                        except OSError: pass
+            logins_dir = root / "logins"
+            if logins_dir.exists():
+                for d in logins_dir.iterdir():
+                    try: self.a.kill_login(d)
+                    except Exception: pass
         os.environ.clear(); os.environ.update(self.saved_env)
         self.tmp.cleanup()
 
@@ -1331,8 +1363,12 @@ class SelfChange(Base):
         self.sign_in()
         agent = self.make_agent("claude")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
-        self.assertEqual(env.get("BLACK4_WORKFORCE_ROOT"), str(self.a.ROOT))
+        try:
+            env = json.loads((agent / "work" / "env.json").read_text())
+            self.assertEqual(env.get("BLACK4_WORKFORCE_ROOT"), str(self.a.ROOT))
+        finally:
+            self.a.stop(agent)
+            self.a.stop_sieve(agent)
         self.a.set_root(self.home)
         self.assertNotIn("BLACK4_WORKFORCE_ROOT", self.a.agentctl_command(), "the default root needs no name")
 

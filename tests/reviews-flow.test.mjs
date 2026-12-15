@@ -909,3 +909,14 @@ test("the side panel decides several at once: pick, Approve 2, one Undo for both
   for (let n = 0; n < 4; n++) await settle();
   assert.equal(decided(a).length, 0, "one Undo stops both");
 });
+
+test("the message card: plain chat messages return null immediately with zero hooks or store subscriptions", async (t) => {
+  const a = await app(t, { stateful: true });
+  const plain = a.registered.accessory.component({ message: { id: "m1", content: "Just a normal chat message" }, open: () => true });
+  assert.equal(plain, null, "plain chat message returns null directly without mounting a subscribed child");
+  const optOutEl = a.registered.accessory.component({ message: { id: "m2", content: `${LINK}&card=0` }, open: () => true });
+  assert.equal(optOutEl?.type?.name, "ReviewWakerNote", "card=0 review link mounts only the lightweight waker note, never the subscribed card body");
+  assert.equal(a.expand(optOutEl), null, "card=0 review link renders nothing");
+  const activeEl = a.registered.accessory.component({ message: { id: "m3", content: LINK }, open: () => true });
+  assert.equal(activeEl?.type?.name, "ReviewMessageCardBody", "expandable /r/ link mounts the subscribed decision card body");
+});

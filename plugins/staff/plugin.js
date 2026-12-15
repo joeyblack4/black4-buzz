@@ -96,6 +96,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("h3", { id, className: "buzz-content-header-title" }, title),
         subtitle ? h("p", { className: "buzz-content-header-subtitle" }, subtitle) : null));
 
+  /** A part of a page you can find at a glance: a rule above it, then its icon and name, an
+   * optional `count`, and an `action` at the end of the line. `glyph` is the one its place in
+   * the sidebar has, so Reviews looks like Reviews wherever it shows. */
+  const Section = ({ title, glyph, count, action, children }) => {
+    const id = React.useId();
+    return h("section", { "data-buzz-ui": "", "aria-labelledby": id, style: { display: "grid", gap: "var(--space-3)", minWidth: 0,
+        borderTop: "1px solid var(--border-standard)", paddingTop: "var(--space-4)" } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0, minHeight: "var(--space-8)" } },
+        glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", flex: "none", color: "var(--text-standard)" } }, icon(ICON[glyph], 20)) : null,
+        h("h3", { id, className: "m-0 text-body text-standard", style: { fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" } }, title),
+        count ? h(Badge, { tone: "neutral" }, String(count)) : null,
+        action ? h("span", { style: { marginInlineStart: "auto", flex: "none" } }, action) : null),
+      ...each(children));
+  };
+
   /** SettingsGroup.tsx: the rounded card. Every direct child is a row. */
   const Group = ({ layout, children }) =>
     h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": one(VARIANTS.Group.layout, layout) }, children);
@@ -2345,7 +2360,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
   };
 
-  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,

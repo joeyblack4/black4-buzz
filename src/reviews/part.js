@@ -662,6 +662,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     ReviewPanel,
     waker,
     noteJob: jobs.note,
+    onDecided: store.onDecided,
+    rowMark: screens.rowMark,
     dispose() {
       for (const dispose of disposers.splice(0)) { try { dispose(); } catch {} }
       offDecided();

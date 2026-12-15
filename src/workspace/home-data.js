@@ -21,7 +21,7 @@ function workStoreFor(call) {
   return store;
 }
 
-function workStore(call, { now = () => Date.now() } = {}) {
+function workStore(call, { now = () => Date.now(), sync = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -91,9 +91,69 @@ function workStore(call, { now = () => Date.now() } = {}) {
     });
   };
 
-  const loadGoals = (businessId, options) => businessId
-    ? read(goals, "goals", businessId, "get_goals_and_jobs", { businessId }, options)
-    : Promise.resolve(null);
+  const loadGoals = (businessId, options = {}) => {
+    if (!businessId) return Promise.resolve(null);
+    if (typeof sync !== "function") return read(goals, "goals", businessId, "get_goals_and_jobs", { businessId }, options);
+    const { force = false, quiet = false, after = false } = options;
+    const state = entry(goals, businessId);
+    const flight = `goals:${businessId}`;
+    if (after && inflight.has(flight)) {
+      return inflight.get(flight).catch(() => {}).then(() => loadGoals(businessId, { force: true, quiet }));
+    }
+    if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
+    const silent = quiet && Boolean(state.data);
+    return dedup(flight, async () => {
+      if (!silent) { state.loading = true; state.error = null; emit(); }
+      let changed = !silent;
+      try {
+        const synced = await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/workspace`).catch((err) => {
+          if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+          return null;
+        });
+        if (synced) {
+          const ts = now();
+          if (synced.notModified && state.data) {
+            state.error = null;
+            state.loadedAt = ts;
+            const sk = entry(skills, businessId);
+            if (sk.data) sk.loadedAt = ts;
+            return state.data;
+          }
+          const nextGoals = synced.data?.goalsAndJobs ?? null;
+          if (state.error || JSON.stringify(nextGoals) !== JSON.stringify(state.data)) {
+            state.data = nextGoals;
+            changed = true;
+          }
+          state.error = null;
+          state.loadedAt = ts;
+          if (synced.data?.skills !== undefined) {
+            const sk = entry(skills, businessId);
+            if (sk.error || JSON.stringify(synced.data.skills) !== JSON.stringify(sk.data)) {
+              sk.data = synced.data.skills;
+              changed = true;
+            }
+            sk.error = null;
+            sk.loadedAt = ts;
+          }
+          return state.data;
+        }
+        const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
+        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+          state.data = data;
+          changed = true;
+        }
+        state.error = null;
+        state.loadedAt = now();
+        return state.data;
+      } catch (error) {
+        if (!silent) state.error = workErrorText(error);
+        throw error;
+      } finally {
+        if (!silent) state.loading = false;
+        if (changed) emit();
+      }
+    });
+  };
 
   const loadSkills = (businessId, options) => businessId
     ? read(skills, "skills", businessId, "get_business_skills", { businessId }, options)

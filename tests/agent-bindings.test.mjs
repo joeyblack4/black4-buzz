@@ -62,7 +62,7 @@ test("each Larkfield agent reads as the spec says: Working, waiting, recorded, r
   const coder = bindingStatus(by(f, "Coder"), context(f, f.viewers.dana));
   assert.equal(coder.label, "Recorded");
   assert.equal(coder.more, "For now it acts as Alex.");
-  assert.equal(bindingStatus(by(f, "Coder"), c).more, "Until then: acts as you.");
+  assert.equal(bindingStatus(by(f, "Coder"), c).more, "For now it acts as you.");
   assert.equal(bindingStatus(by(fixture({ enforce: true }), "Coder"), c).label, "Working");
   assert.equal(bindingStatus(by(f, "Old intake bot"), c).label, "Revoked");
   // A wait is never a warning colour; red is only for broken.

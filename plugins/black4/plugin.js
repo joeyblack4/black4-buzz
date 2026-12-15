@@ -1787,7 +1787,9 @@ export function apply(ctx) {
     }
     throw new Error(state.agentLink?.message || "Link your Buzz identity in Settings → Black 4 before accepting this assistant.");
   };
+  let businessWorkspace, boardView;
   const hardware = hardwareSlot(ctx, {
+    getWorkspace: () => businessWorkspace,
     guide: guideHosted,
     report: (error) => {
       const label = state.account?.kind === "staff" ? "Black 4 hardware" : "Your company’s agents";
@@ -2323,6 +2325,8 @@ export function apply(ctx) {
       buzzSetup: current.buzzSetup,
     });
   };
+  const sections = reflected("sidebarSections");
+  const hasWorkspace = ctx.pluginOwner?.id === "ai.black4" && typeof sections?.registerCard === "function" && !!ctx.pages?.register;
   function Black4AppLauncher() {
     const target = useAppLaunchTarget();
     const [, setTick] = React.useState(0);
@@ -2332,6 +2336,7 @@ export function apply(ctx) {
       return () => staffPanelListeners.delete(listener);
     }, []);
     if (staffPanelShown) return null;
+    if (businessWorkspace) return h(businessWorkspace.Launcher, { web: target });
     return h(ui.Button, {
       variant: "outline",
       size: "sm",
@@ -2355,7 +2360,35 @@ export function apply(ctx) {
   // poll already reads, and the shared Sign in. Agents never reach `call`.
   const queueListeners = new Set();
   onQueue = (queue) => { for (const listener of [...queueListeners]) { try { listener(queue); } catch {} } };
-  const reviews = reviewsSlot(ctx, {
+  let reviews;
+  // The business workspace uses the signed-in Core connection. Older Buzz
+  // clients keep all existing entry points even without the sidebar API.
+  if (hasWorkspace) {
+    try {
+      const account = () => !stopped && !signingOut && state.status === "connected" ? state.account : null;
+      const call = async (name, args) => {
+        if (name !== "open_review") return callBlack4(name, args, {
+          unavailable: "This feature isn't available for your account. Try refreshing Black 4.",
+        });
+        // Reports need the preview URLs, never the private decision metadata.
+        const result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+        const data = readAnswer(result);
+        return { ...(data?.data ?? data), _meta: { "ai.black4/review-card": {
+          previews: result?._meta?.["ai.black4/review-card"]?.previews,
+        } } };
+      };
+      businessWorkspace = installWorkspace(ctx, {
+        sections, lookup: reflected, account, call,
+        getReviews: () => reviews?.part, getBoard: () => boardView,
+        legacyStaff: () => !!staffExtension && !staffExtension.workspaceVersion,
+        listen(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        onQueue(fn) { queueListeners.add(fn); return () => queueListeners.delete(fn); },
+      });
+    } catch (error) { note("Business workspace unavailable: " + String(error?.message ?? error)); }
+  }
+
+  reviews = reviewsSlot(ctx, {
+    workspace: !!businessWorkspace,
     use: () => { const current = useBridgeState(); return { status: current.status, detail: current.detail, waiting: current.waiting, connect: reconnect,
       account: current.account?.email ? { email: String(current.account.email) } : null }; },
     // The person's own Sign out, the same one Settings → Black 4 runs: on every Reviews surface, not only there.
@@ -2430,6 +2463,7 @@ export function apply(ctx) {
     attach(extension) {
       if (staffExtension) throw new Error("Black 4 Staff is already connected.");
       staffExtension = extension;
+      businessWorkspace?.syncCard();
       applyHostScope();
       const allowed = () => staffExtension === extension && !signingOut && !stopped &&
         state.status === "connected" && state.account?.kind === "staff";
@@ -2438,10 +2472,12 @@ export function apply(ctx) {
       };
       return Object.freeze({
         active: allowed,
+        workspaceVersion: businessWorkspace ? 1 : 0,
         subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
         dispose() {
           if (staffExtension !== extension) return;
           staffExtension = null;
+          businessWorkspace?.syncCard();
           setStaffPanelShown(false);
           applyHostScope();
         },
@@ -2551,7 +2587,7 @@ export function apply(ctx) {
       ctx.plugin?.({
         name: "black4-core-roadmap",
         inject: ["react", "relay", "pages", "panels", "conversation", "agents"],
-        apply: applyCoreRoadmap,
+        apply: child => applyCoreRoadmap(child, businessWorkspace ? Board => { boardView = Board; } : null),
       });
     } catch (error) {
       note(`Roadmap did not start: ${error?.message ?? error}`);
@@ -3165,7 +3201,8 @@ export function apply(ctx) {
   ctx.pages?.register?.({
     id: AGENT_GUIDE_PAGE,
     title: "How Agents Work",
-    primary: true,
+    primary: !businessWorkspace,
+    conversationNavigation: !!businessWorkspace,
     placement: "dock",
     layout: "workspace",
     icon: ui.glyphImage(AGENT_GUIDE_GLYPH),
@@ -5907,7 +5944,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "v1.0.12-preview.5-98-g8be3bc7c5";
+  const COPIED_FROM = "40f64b35";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -5948,7 +5985,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".browse {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  height: 100%;\n  min-height: 0;\n}",
      ".browse[data-side] {\n  grid-template-columns: minmax(0, 1fr) minmax(\n      20rem,\n      var(--secondary-panel-width, 28rem)\n    );\n}",
      ".main {\n  container-type: inline-size;\n  min-width: 0;\n  min-height: 0;\n}",
-     ".inventory {\n  height: 100%;\n  min-height: 0;\n  overflow: auto;\n}",
+     ".inventory {\n  height: 100%;\n  min-height: 0;\n  overflow: auto;\n  \n  scrollbar-gutter: stable;\n}",
      ".build {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  min-width: 0;\n}",
      ".detailsScroll {\n  --profile-content-inset: var(--space-5);\n  --agent-footer-height: 0px;\n  flex: 1;\n  min-height: 0;\n  overflow: auto;\n  display: flex;\n  flex-direction: column;\n  gap: var(--space-4);\n  padding: var(--space-5) var(--profile-content-inset);\n  padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n  scroll-padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n}",
      "@media (max-width: 30rem) {\n.detailsScroll {\n    --profile-content-inset: var(--space-2);\n  }\n}",
@@ -6927,7 +6964,189 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
 
-  return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  /** 32x32 rounded icon tile matching SelectRow's avatar slot, so rows with and
+   * without avatars align on one clean vertical axis and kinds read at a glance. */
+  const GlyphTile = ({ glyph, tone, label }) =>
+    h("span", {
+      "data-buzz-ui": "",
+      role: label ? "img" : undefined,
+      "aria-label": label,
+      "aria-hidden": label ? undefined : true,
+      style: {
+        display: "grid",
+        placeItems: "center",
+        width: "var(--space-8)",
+        height: "var(--space-8)",
+        borderRadius: "var(--radius-control)",
+        background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)",
+        color: CATEGORICAL[tone]?.mark ?? "var(--text-secondary)",
+        border: CATEGORICAL[tone] ? undefined : "1px solid var(--border-standard)",
+      },
+    }, icon(ICON[glyph] ?? ICON.clock, 16));
+
+  /** Unwrapped full-width detail title block for narrow right panels: optional
+   * eyebrow/status line, natural wrapping heading, and quiet subtitle/metadata. */
+  const TitleBlock = ({ title, subtitle, eyebrow, children }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0 } },
+      eyebrow ?? null,
+      h("h2", { className: "m-0 text-body-lg text-standard", style: { fontWeight: 600, lineHeight: 1.3, overflowWrap: "anywhere", textWrap: "pretty" } }, title),
+      subtitle ? h("p", { className: "m-0 text-caption text-subtle", style: { overflowWrap: "anywhere", lineHeight: 1.4 } }, subtitle) : null,
+      ...each(children));
+
+  /** Full-width stacked item card (e.g. open questions, blockers): text always
+   * gets 100% of the column width and actions sit cleanly below it. */
+  const ItemCard = ({ title, meta, glyph, tone, actions, children }) =>
+    h("div", {
+      "data-buzz-ui": "",
+      style: {
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-2)",
+        minWidth: 0,
+        padding: "var(--space-3)",
+        borderRadius: "var(--radius-container)",
+        border: "1px solid var(--border-standard)",
+        background: "var(--surface-panel)",
+      },
+    },
+      h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
+        glyph && ICON[glyph]
+          ? h("span", { "aria-hidden": true, style: { flex: "none", marginTop: "2px", color: CATEGORICAL[tone]?.mark ?? "var(--text-secondary)" } }, icon(ICON[glyph], 15))
+          : null,
+        h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+          h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere", lineHeight: 1.45 } }, title),
+          meta ? h("span", { className: "text-caption text-subtle", style: { overflowWrap: "anywhere" } }, meta) : null)),
+      ...each(children),
+      actions ? h("div", { className: "flex flex-wrap items-center gap-2", style: { paddingTop: "var(--space-1)" } }, ...each(actions)) : null);
+
+  /** Full-width labeled segmented field (replaces squeezing Tabs into Row.trailing
+   * at narrow widths, so labels like Customer never wrap mid-word). */
+  const SegmentedField = ({ label, description, value, items = [], onChange, disabled = false }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1h)", minWidth: 0, opacity: disabled ? 0.65 : 1 } },
+      label ? h("span", { className: "text-label-sm text-standard" }, label) : null,
+      h(Tabs, {
+        variant: "segmented",
+        label: label || "Options",
+        value,
+        items,
+        fullWidth: true,
+        onChange: (next) => { if (!disabled) onChange?.(next); },
+      }),
+      description ? h("span", { className: "text-caption text-subtle", style: { lineHeight: 1.4 } }, description) : null);
+
+  /** Clean Buzz-styled file drop & picker for Context uploads (PDF, Word, Markdown, CSV, text). */
+  const FileDropZone = ({ label = "Upload a document", description = "PDF, Word (.docx), Markdown, CSV, or text — searchable text is extracted automatically.", accept = ".pdf,.docx,.md,.markdown,.txt,.csv,.json", file = null, onPick, onClear, disabled = false, error = "" }) => {
+    const inputRef = React.useRef(null);
+    const [dragOver, setDragOver] = React.useState(false);
+    const handleFiles = (files) => {
+      const picked = files?.[0];
+      if (!picked || disabled) return;
+      onPick?.(picked);
+    };
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("input", {
+        ref: inputRef,
+        type: "file",
+        accept,
+        disabled,
+        style: { display: "none" },
+        onChange: (event) => {
+          handleFiles(event.target?.files);
+          if (event.target) event.target.value = "";
+        },
+      }),
+      file
+        ? h("div", {
+            style: {
+              display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+              padding: "var(--space-3)", borderRadius: "var(--radius-container)",
+              border: "1px solid var(--border-prominent)", background: "var(--surface-panel)", minWidth: 0,
+            },
+          },
+            h("div", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0, flex: 1 } },
+              h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, file.name),
+              h("span", { className: "text-caption text-subtle" }, `${file.contentType || "Document"} · ${file.sizeLabel || ""}`)),
+            h(Button, { size: "sm", variant: "subtle", disabled, onClick: onClear }, "Remove"))
+        : h("button", {
+            type: "button",
+            disabled,
+            onClick: () => inputRef.current?.click?.(),
+            onDragOver: (event) => { event.preventDefault(); if (!disabled) setDragOver(true); },
+            onDragLeave: () => setDragOver(false),
+            onDrop: (event) => { event.preventDefault(); setDragOver(false); handleFiles(event.dataTransfer?.files); },
+            style: {
+              display: "grid", gap: "var(--space-1h)", placeItems: "center", textAlign: "center", width: "100%",
+              padding: "var(--space-5) var(--space-4)", borderRadius: "var(--radius-container)",
+              border: `1.5px dashed ${dragOver ? "var(--border-prominent)" : "var(--border-standard)"}`,
+              background: dragOver ? "var(--surface-panel)" : "var(--surface-inset)",
+              color: "inherit", cursor: disabled ? "default" : "pointer",
+            },
+          },
+            h(GlyphTile, { glyph: "pin", tone: dragOver ? "blue" : undefined }),
+            h("span", { className: "text-label-sm text-standard" }, label),
+            h("span", { className: "text-caption text-subtle", style: { maxWidth: "36ch", lineHeight: 1.4 } }, description)),
+      error ? ErrorLine(error) : null);
+  };
+
+  /** Notion-style borderless reading page: breadcrumb, single H1 title, optional
+   * summary, compact property strip, collapsible outline with keyboard-accessible
+   * heading jump buttons, and distraction-free body. */
+  const DocCanvas = ({ breadcrumb, title, description, properties, outline = [], children }) => {
+    const [outlineOpen, setOutlineOpen] = React.useState(false);
+    const bodyRef = React.useRef(null);
+    const normHeading = (text) => String(text ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+    const jumpToHeading = (targetText, occurrence = 0) => {
+      const container = bodyRef.current;
+      if (!container || typeof container.querySelectorAll !== "function") return;
+      const needle = normHeading(targetText);
+      const headings = Array.from(container.querySelectorAll("h1, h2, h3, h4"));
+      const matches = headings.filter((el) => normHeading(el.textContent) === needle);
+      const hit = matches[occurrence] ?? matches[0]
+        ?? headings.find((el) => normHeading(el.textContent).includes(needle));
+      if (!hit) return;
+      try { hit.scrollIntoView({ behavior: "smooth", block: "start" }); } catch { try { hit.scrollIntoView(); } catch {} }
+      try {
+        if (!hit.hasAttribute("tabindex")) hit.setAttribute("tabindex", "-1");
+        hit.focus({ preventScroll: true });
+      } catch {}
+    };
+    const seenCounts = new Map();
+    const outlineWithOcc = outline.map((item) => {
+      const key = normHeading(item.text);
+      const occ = seenCounts.get(key) ?? 0;
+      seenCounts.set(key, occ + 1);
+      return { ...item, occurrence: occ };
+    });
+    return h("article", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("header", { style: { display: "grid", gap: "var(--space-2)", minWidth: 0, paddingBottom: "var(--space-3)", borderBottom: "1px solid var(--border-standard)" } },
+        breadcrumb ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, breadcrumb) : null,
+        h("h1", { className: "m-0 text-heading text-standard", style: { fontWeight: 650, lineHeight: 1.25, overflowWrap: "anywhere", textWrap: "pretty" } }, title),
+        description ? h("p", { className: "m-0 text-body-sm text-secondary", style: { lineHeight: 1.45, overflowWrap: "anywhere" } }, description) : null,
+        properties ? h("div", { className: "flex flex-wrap items-center gap-1.5", style: { paddingTop: "var(--space-half)" } }, properties) : null),
+      outlineWithOcc.length >= 2
+        ? h("nav", { "aria-label": "On this page", style: { borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-inset)", padding: "var(--space-2) var(--space-3)" } },
+            h("button", {
+              type: "button",
+              "aria-expanded": outlineOpen,
+              onClick: () => setOutlineOpen((v) => !v),
+              style: { all: "unset", cursor: "pointer", width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" },
+            },
+              h("span", { className: "text-caption text-subtle", style: { fontWeight: "var(--type-weight-medium)" } }, `On this page · ${outlineWithOcc.length} sections`),
+              h("span", { "aria-hidden": true, style: { display: "inline-flex", transform: outlineOpen ? "rotate(0deg)" : "rotate(-90deg)", color: "var(--text-subtle)" } }, icon(ICON.chevron, 12))),
+            outlineOpen
+              ? h("ol", { style: { margin: "var(--space-2) 0 0", padding: 0, listStyle: "none", display: "grid", gap: "var(--space-1)" } },
+                  ...outlineWithOcc.map((item, idx) => h("li", { key: `${item.text}-${idx}`, style: { paddingInlineStart: item.level >= 3 ? "var(--space-3)" : 0, minWidth: 0 } },
+                    h(Button, {
+                      variant: "link",
+                      size: "text",
+                      onClick: () => jumpToHeading(item.text, item.occurrence),
+                    }, item.text))))
+              : null)
+        : null,
+      h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
+  };
+
+  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -9624,9 +9843,14 @@ function reviewsPart(ctx, bridge, services = {}) {
   }
 
   // ---- the dock page: the list beside the item, as Activity -------------------
-  function ReviewsPage({ navigation: pageNavigation } = {}) {
-    const { link, queue, error, retry } = useQueue();
-    const current = useView();
+  function ReviewsPage({ navigation: pageNavigation, workspaceBusiness, params: workspaceParams } = {}) {
+    const { link, queue: fullQueue, error, retry } = useQueue();
+    const shared = useView();
+    const locked = workspaceBusiness?.businessId;
+    const queue = locked ? store.scopedQueue({ businessId: locked }) : fullQueue;
+    const [local, setLocal] = React.useState(() => workspaceParams?.asset
+      ? { businessId: locked, assetId: workspaceParams.asset, itemKey: workspaceParams.item } : null);
+    const current = locked ? { ...shared, filter: locked, entry: local, focus: !!local && shared.focus } : shared;
     // Opened from a sidebar row or a notification: its business, or its item.
     const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
@@ -9639,17 +9863,21 @@ function reviewsPart(ctx, bridge, services = {}) {
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
-    const setEntry = (entry) => setView({ entry });
+    const setEntry = (entry) => locked ? setLocal(entry) : setView({ entry });
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
     const first = work.order[0];
     React.useEffect(() => {
       // Nothing open, or a customer chosen whose decisions aren't the one open.
+      if (locked) {
+        if (first && !local) setLocal({ businessId: first.businessId, assetId: first.assetId, itemKey: first.key });
+        return;
+      }
       const elsewhere = view.filter && view.entry && view.entry.businessId && view.entry.businessId !== view.filter;
       if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
     }, [first?.id, current.filter]);
     const step = useStepping(current.entry, setEntry, current.filter, current.assignee);
-    surface = { kind: "page", next: step.next, previous: step.previous };
+    surface = { kind: "page", hasEntry: !!current.entry, next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
     // A new goal: its first decision opens, and picks from the old one drop.
@@ -9657,15 +9885,16 @@ function reviewsPart(ctx, bridge, services = {}) {
       chooseGoal(current.filter, goal);
       setPicked(new Set());
       const next = worked(current.filter, current.assignee).order[0];
-      setView({ entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
+      setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
     };
     const onAssignee = (assignee) => {
       setPicked(new Set());
       setBulkReject(null);
       const next = worked(current.filter, assignee).order[0];
-      setView({ assignee, entry: next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null });
+      setView({ assignee });
+      setEntry(next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null);
     };
-    const onFilter = (filter) => { setPicked(new Set()); setBulkReject(null); setView({ filter, entry: null }); };
+    const onFilter = locked ? null : (filter) => { setPicked(new Set()); setBulkReject(null); setView({ filter, entry: null }); };
     // Picks that left the queue (decided) drop out of the selection.
     const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
     const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
@@ -9713,6 +9942,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     let list;
     if (link.status !== "connected") list = h(NotConnected, { link });
     else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
+    else if (!queue && locked && store.scopedError({ businessId: locked })) list = h(ui.Failure, {
+      message: "Could not load decisions.", retry: () => store.readScoped({ businessId: locked }).catch(() => {}) });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
     else list = h(QueueList, { queue: work.queue ?? queue, selectedId: current.entry ? order[reviewStep(order, current.entry).index]?.id : null, onOpen: setEntry,
       picked: live, onPick: pick, notes, filter: current.filter, onFilter, goal: work.goal, goals: work.choices, onGoal, assignee: current.assignee, onAssignee, filters: false });
@@ -9744,11 +9975,12 @@ function reviewsPart(ctx, bridge, services = {}) {
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
-  function ReviewPanel({ target }) {
+  function ReviewPanel({ target, workspaceBusiness }) {
     const locator = reviewLocator(target);
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
     // The queue opens where Reviews is (the open community's business), unless the link names one.
-    const [filter, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
+    const [chosen, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
+    const filter = workspaceBusiness?.businessId ?? chosen;
     const [assignee, setAssignee] = React.useState(view.assignee);
     React.useEffect(() => {
       const next = reviewLocator(target);
@@ -9765,7 +9997,8 @@ function reviewsPart(ctx, bridge, services = {}) {
       setFilter(current.community.filter);
     }, [current.community?.host]);
     const step = useStepping(entry, setEntry, filter, assignee);
-    const { link, queue, error, retry } = useQueue();
+    const { link, queue: fullQueue, error, retry } = useQueue();
+    const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
     const work = useWorked(filter, link.status === "connected", assignee);
     let body;
     if (entry) body = h(ReviewItem, { entry, step, onBack: () => setEntry(null), onCommand, accountActions: accountActions(link, false) });
@@ -9773,8 +10006,10 @@ function reviewsPart(ctx, bridge, services = {}) {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
       else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
+      else if (!queue && workspaceBusiness && store.scopedError({ businessId: filter })) list = h(ui.Failure, {
+        message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
-      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
+      else list = h(QueueList, { queue: work.queue ?? queue, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : setFilter, goal: work.goal, goals: work.choices, onGoal: (goal) => chooseGoal(filter, goal), assignee, onAssignee: setAssignee });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
       body = h(ui.Subview, { header: h(ui.PanelHeader, { title: "Reviews",
@@ -9795,12 +10030,12 @@ function reviewsPart(ctx, bridge, services = {}) {
     return ui.CountBadge({ count: current.waiting, label: `${current.waiting} decisions waiting for the connected Black 4 account` });
   }
 
-  ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: true, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
+  ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: !bridge.workspace, conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
   // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
   const reportsData = coreReportsData(bridge.call);
   const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
     say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
-  ctx.pages.register({ id: "reports", title: "Reports", placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
+  ctx.pages.register({ id: "reports", title: "Reports", conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
   // New reports arrive with the queue's poll, at most every five minutes.
   let reportsReadAt = 0;
   own(bridge.queue.subscribe(() => {
@@ -9928,7 +10163,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   // ---- key commands: J/K or arrows to move, A approve, C ask for changes ----------
   const navigationService = optional("navigation");
   const onReviewsPage = () => {
-    try { const target = navigationService?.snapshot?.()?.entry?.target; return target?.kind === "page" && target.pluginId === pluginId && target.pageId === REVIEWS_PAGE; } catch { return false; }
+    try { const target = navigationService?.snapshot?.()?.entry?.target; return target?.kind === "page" && target.pluginId === pluginId && (target.pageId === REVIEWS_PAGE || (target.pageId === "workspace" && target.route?.params?.tab === "reviews")); } catch { return false; }
   };
   const live = () => (surfaceFocused || onReviewsPage()) && !typing();
   const keys = optional("shortcuts");
@@ -9937,7 +10172,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   shortcut("next", "Next decision", [{ key: "j" }, { key: "ArrowDown" }], () => surface?.next?.(), () => !!surface?.next);
   shortcut("previous", "Previous decision", [{ key: "k" }, { key: "ArrowUp" }], () => surface?.previous?.(), () => !!surface?.previous);
-  shortcut("list", "Show or hide the list", { key: "l" }, () => setView({ focus: view.focus !== true }), () => !!view.entry && surface?.kind === "page");
+  shortcut("list", "Show or hide the list", { key: "l" }, () => setView({ focus: view.focus !== true }), () => !!surface?.hasEntry && surface?.kind === "page");
   shortcut("approve", "Approve this decision", { key: "a" }, () => commands?.approve?.(), () => !!commands?.approve);
   shortcut("changes", "Ask for changes", { key: "c" }, () => commands?.changes?.(), () => !!commands?.changes);
   shortcut("reject", "Reject", { key: "r" }, () => commands?.reject?.(), () => !!commands?.reject);
@@ -10022,6 +10257,8 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   return {
     store,
+    ReviewsPage,
+    ReviewPanel,
     waker,
     dispose() {
       for (const dispose of disposers.splice(0)) { try { dispose(); } catch {} }
@@ -13084,7 +13321,7 @@ function fleetTeamMarks(ctx, teams) {
 export { fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
 // ---- end fleet ----
 // ---- roadmap: stamped from src/roadmap/ by `npm run build`; edit it there ----
-function applyCoreRoadmap(ctx) {
+function applyCoreRoadmap(ctx, mount) {
 const PLUGIN = "ai.black4";
 const PANEL = "black4-roadmap";
 const BLACK4_ORIGIN = "https://black4.communities.buzz.xyz";
@@ -13934,7 +14171,7 @@ const originKey = (value) => {
   }
 };
 
-function apply(ctx) {
+function apply(ctx, mountWorkspace = null) {
   const React = ctx.react;
   const h = React.createElement;
   const { useEffect, useState, useSyncExternalStore } = React;
@@ -16166,7 +16403,7 @@ function apply(ctx) {
       }));
   }
 
-  function Board({ panel = false }) {
+  function Board({ panel = false, workspaceBusiness = null }) {
     const snapshot = useSyncExternalStore(relayService.subscribe, relayService.snapshot, relayService.snapshot);
     const bridge = useSyncExternalStore(observeBridge, connection, connection);
     const identity = useSyncExternalStore(bridge?.subscribe ?? idleSubscribe, bridge?.snapshot ?? noIdentity, noIdentity);
@@ -16213,6 +16450,15 @@ function apply(ctx) {
 
     const viewKey = `${snapshot.scope ?? ""}:${identity?.generation ?? "signed-out"}`;
 
+    // A workspace choice never becomes the staff portfolio or a public board.
+    if (workspaceBusiness) {
+      if (!identity || !customerCapable) return h(ui.EmptyState, { title: "Business roadmap unavailable", frame: "none" });
+      const business = { ...workspaceBusiness, id: workspaceBusiness.businessId };
+      return h(CustomerRoadmapBoard, {
+        key: viewKey + business.id, bridge, identity, target: connected ? target : null, panel,
+        isBlack4Community: false, activeBusiness: business, businesses, navTabs: null, tab: "customer", onTab: select,
+      });
+    }
     if (panel && customerCapable && !isBlack4Community && identity && activeBusiness) {
       return h(CustomerRoadmapBoard, {
         key: `${viewKey}:panel`, bridge, identity, target: connected ? target : null, panel: true,
@@ -16235,8 +16481,9 @@ function apply(ctx) {
       h(ui.EmptyState, { glyph: "route", title: "Open a Buzz community", frame: "none" }));
   }
 
+  mountWorkspace?.(Board);
   ctx.pages.register({
-    id: "board", title: "Roadmap", primary: true, placement: "dock", layout: "workspace",
+    id: "board", title: "Roadmap", primary: !mountWorkspace, conversationNavigation: !!mountWorkspace, placement: "dock", layout: "workspace",
     icon: ui.glyphImage("route"), component: Board,
   });
   ctx.panels.register({
@@ -16368,7 +16615,7 @@ function apply(ctx) {
     text: "Two roadmaps exist: each business's Customer Roadmap (list_roadmap_items / save_roadmap_item in Black 4 MCP) and the Black 4 Public Roadmap (roadmap_search_product). Customer roadmap tickets carry both a human owner (ownerPubkey/ownerName) and an executing agent (agentPubkey/agentName) so both stay intact on the card together. When someone asks what is on the roadmap for them or their team, call list_roadmap_items filtered by their ownerPubkey, your agentPubkey, or the businessId. Whenever a person shares product feedback, a feature request, bug, decision, blocker, or onboarding step to track (for example “add that to the roadmap”), first call list_roadmap_items (including Done) to avoid duplicates, then call save_roadmap_item with businessId, title, details, stage (now/next/later/done), kind (decision/blocker/onboarding/request/task), waitingOn (black4/customer/none), ownerPubkey/ownerName and/or agentPubkey/agentName when assigned, and sourceUrl (buzz://message?channel=...&id=...) when from a public channel. Never copy private conversation text into a shared ticket. When in Black 4's #roadmap channel, call roadmap_search before adding a card, or roadmap_capture when your owner says “Add that to the roadmap”.",
   });
 }
-apply(ctx);
+apply(ctx, mount);
 }
 // ---- end roadmap ----
 export { AGENT_GUIDE_PAGE, AGENT_GUIDE_STEPS, AGENT_GUIDE_QUESTIONS, AGENT_GUIDE_DETAILS, AGENT_GUIDE_GLYPH, AGENT_GUIDE_FLOW, AGENT_GUIDE_TABS, agentSetupSummary, agentSetupSummaryView, agentGuidePage, guideAgentRows, guideAgentSource, hostedAgentsStore, guideAudienceLabel };
@@ -16429,7 +16676,7 @@ export const controlValue = (row, schema, id) => {
  * `sign` mints a door pass (the MCP's `sign_hardware_request`);
  * `access` is the Agent access link (`use()` reads it in a component, `link()`
  * asks for it), so the form can offer the one step it needs. */
-export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, call, openProfile, teams = null, assignments = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff } = {}) {
+export function applyHardware(ctx, { report = () => {}, access, sign, proxy, businesses, call, openProfile, teams = null, assignments = null, hosts, account, builderlab, openGuide, guide, hostCtx, askHandoff, getWorkspace } = {}) {
   const React = ctx.react;
   const h = React.createElement;
   const activeHosts = Array.isArray(hosts) ? hosts : account?.kind === "customer" ? [] : MACHINES;
@@ -17308,9 +17555,23 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   /** Customer "Agents in [community]" & shared cloud agents page.
    * Shows every agent in the active community (with its job and "Ask in #channel"),
    * while carrying forward shared cloud agents with their settings and profile. */
-  const AllAgents = ({ route } = {}) => {
+  // A staff member can select another business without changing Buzz communities.
+  // Restrict this view to already authorized hosts. A route cannot select a host.
+  const Roster = (props) => {
+    const workspace = getWorkspace?.();
+    const current = React.useSyncExternalStore(workspace.subscribe, workspace.snapshot, workspace.snapshot);
+    if (props.route?.params?.agent) return h(AllAgents, props);
+    if (current.loading) return Status("Loading agents…");
+    const business = current.current;
+    if (current.staff && !business) return h(EmptyState, { title: "Select a business to see its agents" });
+    return h(AllAgents, { ...props, key: current.id, business });
+  };
+  const AllAgents = ({ route, business } = {}) => {
+    const staffSelection = account?.kind === "staff" && business && business.businessId !== "business-black4";
+    const rosterHosts = staffSelection ? activeHosts.filter(host => host.businessId === business.businessId) : activeHosts;
+    const rosterClouds = rosterHosts.filter(host => host.kind === "cloud");
     const { signedOut, reachable, needsApproval, epoch } = useBlack4();
-    const [rows, setRows] = React.useState({ loading: activeHosts.length > 0, machines: [] });
+    const [rows, setRows] = React.useState({ loading: rosterHosts.length > 0, machines: [] });
     const [selected, setSelected] = React.useState(() => route?.params?.agent ?? null);
     React.useEffect(() => {
       if (route?.params?.agent) setSelected(route.params.agent);
@@ -17337,15 +17598,15 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       if (notice?.message) setAskNotice(notice.message);
     }), []);
     React.useEffect(() => {
-      if (!activeHosts.length) {
+      if (!rosterHosts.length) {
         setRows({ loading: false, machines: [] });
         return undefined;
       }
       if (!reachable || !ask) return undefined;
       let live = true;
       setRows((prior) => ({ ...prior, loading: true }));
-      void Promise.all(activeHosts.map((machine) =>
-        askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: activeHosts })
+      void Promise.all(rosterHosts.map((machine) =>
+        askMachine(ask, machine, { op: "list" }, { timeoutMs: STATUS_TIMEOUT_MS, hosts: rosterHosts })
           .then((reply) => {
             const agents = (reply.agents ?? []).filter((row) => row?.pubkey);
             for (const row of agents) directory.remember(row.pubkey, { machine: machine.id, harness: row.harness, respondTo: audienceValue(row.respondTo, row.audience?.businessId) });
@@ -17439,7 +17700,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     };
     const all = [...cloudList, ...communityOnly].map((agent) => ({ ...agent, team: teamFor(agent) }));
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const shown = !isCustomer || !words.length ? all : all.filter((agent) => {
+    const shown = !words.length ? all : all.filter((agent) => {
       const fields = [agent.name, agent.about || agent.status, fleetTeamLabel(agent.team), ...agent.answerChannels.map((c) => `#${c.name}`)];
       const searchable = fields.filter(Boolean).join(" ").toLowerCase();
       return words.every((word) => searchable.includes(word));
@@ -17450,15 +17711,15 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     const failures = rows.machines.filter((row) => row.error);
     const waitingForApproval = failures.filter((row) => row.needsApproval);
     const showApproval = needsApproval && ApprovalPrompt && waitingForApproval.length > 0;
-    const customerCloudOnly = isCustomer && cloudHosts.length > 0 && hardwareHosts.length === 0;
-    const primaryCloud = cloudHosts.length === 1 ? cloudHosts[0] : null;
+    const customerCloudOnly = isCustomer && rosterClouds.length > 0 && hardwareHosts.length === 0;
+    const primaryCloud = rosterClouds.length === 1 ? rosterClouds[0] : null;
     const accountBusinesses = Array.isArray(account?.businesses)
       ? account.businesses.map((b) => ({ id: b.businessId, name: b.name }))
       : [];
     const bindingBusinesses = (businessList?.length ? businessList : accountBusinesses)
       .map((b) => ({ id: b.id ?? b.businessId, name: b.name }))
       .filter((b) => b.id);
-    const activeBusinessId = primaryCloud?.businessId ?? bindingBusinesses[0]?.id ?? null;
+    const activeBusinessId = business?.businessId ?? primaryCloud?.businessId ?? bindingBusinesses[0]?.id ?? null;
     const viewer = bindingViewerOf(account, activeBusinessId);
     const bindingClient = liveBindingClient;
 
@@ -17482,10 +17743,10 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       return () => { live = false; };
     }, [reachable, epoch, revision]);
 
-    const scopedPendingAssignments = scopeAssignmentsToHosts(pendingAssignments, cloudHosts);
+    const scopedPendingAssignments = scopeAssignmentsToHosts(pendingAssignments, rosterClouds);
     const { mine: myPendingAssignments, waiting: waitingAssignments } = splitPendingAssignments(scopedPendingAssignments.inCommunity, viewer);
-    const otherCommunityPendingAssignments = splitPendingAssignments(scopedPendingAssignments.otherCommunity, viewer).mine;
-    const assignableHosts = assignableCloudHosts(cloudHosts, viewer);
+    const otherCommunityPendingAssignments = staffSelection ? [] : splitPendingAssignments(scopedPendingAssignments.otherCommunity, viewer).mine;
+    const assignableHosts = assignableCloudHosts(rosterClouds, viewer);
     const acceptPendingAssignment = async (assignment) => {
       if (!assignments?.accept) return;
       setAssignmentBusyId(assignment.assignmentId);
@@ -17564,7 +17825,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         ...(initialDraft ? { initial: { draft: initialDraft } } : {}),
       });
     };
-    const label = isCustomer && community.name
+    const label = staffSelection ? `${business.name} agents` : isCustomer && community.name
       ? `Agents in ${community.name}`
       : customerCloudOnly
         ? (primaryCloud?.label ?? "Black 4 Cloud")
@@ -17612,11 +17873,13 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
 
     // Buzz's native Agents → Your agents already owns every agent you created (local + cloud),
     // so this directory focuses purely on the team's live roster without a competing "Made by you" tab.
-    const createHint = primaryCloud
+    const createHint = staffSelection && !primaryCloud ? "No cloud agents are available for this business." : primaryCloud
       ? `Create or edit your own agents in Agents → New agent → ${primaryCloud.label}. Every teammate sees them here.`
       : isCustomer
         ? "Create or edit your own agents in Agents. Team agents in this community appear here with their job and channel."
         : "Create or edit your own agents in Agents → New agent → Black 4 hardware. Every staff member sees them here.";
+    const activity = agent => agent.isCloud && agent.activated === false ? "Inactive"
+      : agent.isCloud && agent.running === true ? "Running" : null;
     const detailOf = (agent) => {
       if (agent.isCloud) return `${harnessLabel(agent.harness) ?? agent.harness} · ${personOf(agent.createdBy)}`;
       return agent.about || agent.status || (agent.owner?.name ? `By ${agent.owner.name}` : "Community agent");
@@ -17643,8 +17906,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         compact: isCustomer,
         summary: isCustomer ? (worksForSummary || agent.about || agent.status) : (worksForSummary ?? undefined),
         detail: isCustomer
-          ? [bView?.status?.label, agent.machine?.label].filter(Boolean).join(" · ") || undefined
-          : [bView ? `${bView.worksFor.chip} · ${bView.status.label}` : fleetTeamLabel(agent.team), agent.machine?.label, detailOf(agent)].filter(Boolean).join(" · "),
+          ? [activity(agent), bView?.status?.label, agent.machine?.label].filter(Boolean).join(" · ") || undefined
+          : [activity(agent), bView ? `${bView.worksFor.chip} · ${bView.status.label}` : fleetTeamLabel(agent.team), agent.machine?.label, detailOf(agent)].filter(Boolean).join(" · "),
         action: isCustomer && firstChannel && !bView?.revoked ? h(Button, { size: "sm", variant: "outline",
           onClick: agent.answerChannels.length === 1
             ? () => void runAsk(agent, firstChannel).catch(() => {})
@@ -17706,7 +17969,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
               }),
             })))
           : null,
-        isCustomer && all.length > 0 ? h(SearchField, { label: "Find an agent", placeholder: "Search by job, name, team or channel", value: query, onChange: setQuery, width: "100%" }) : null,
+        all.length > 0 ? h(SearchField, { label: "Find an agent", placeholder: "Search by job, name, team or channel", value: query, onChange: setQuery, width: "100%" }) : null,
         isCustomer && community.status === "loading" && all.length
           ? Status("Loading community agents…")
           : null,
@@ -17725,7 +17988,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           ? h(Stack, { gap: 4 }, ...teamSections(communityShown).map(({ key, heading, agents }) => h(Stack, { key, gap: 2 },
               h(SectionTitle, { title: heading }),
               h(AgentGrid, { rows: isCustomer, label: heading, busy: rows.loading }, ...agents.map(renderCard)))))
-          : isCustomer && words.length && all.length ? (!cloudDirectoryShown.length && h(EmptyState, { title: "No matching agents", description: "Try another job, name, team or channel." }))
+          : words.length && all.length ? (!cloudDirectoryShown.length && h(EmptyState, { title: "No matching agents", description: "Try another job, name, team or channel." }))
           : !cloudDirectoryShown.length && !failures.length && h(EmptyState, { title: `No ${label} yet`,
               description: createHint }),
         cloudDirectoryShown.length
@@ -17736,7 +17999,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           : null,
         h(assignmentScreens.WaitingAssignmentsSection, {
           items: waitingAssignments,
-          hosts: cloudHosts,
+          hosts: rosterClouds,
           busyId: assignmentBusyId,
           error: waitingError,
           onCancel: assignments?.revoke ? (item) => cancelPendingAssignment(item, { forSelf: false }) : undefined,
@@ -17883,93 +18146,25 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
       && Object.entries(params).every(([k, v]) => k === "agent" && typeof v === "string" && v.length <= 128),
   });
-  // Keep one Agents icon in Buzz's dock (Buzz's native Agents). The company's live team roster
-  // is reachable from the Channels sidebar ("Team Agents") and deep links, without a second dock entry.
+  // Only the business card owns sidebar navigation. Keep existing profile links routable.
   ctx.pages?.register?.({
     id: "black4-agents",
     title: pageTitle,
     primary: false,
+    conversationNavigation: true,
     placement: "dock",
     layout: "workspace",
     route: TEAM_AGENTS_ROUTE,
     icon: BLACK4_MARK,
-    component: guarded(AllAgents, "agents", account?.kind === "customer" ? "Your company’s roster" : "Black 4 hardware"),
+    component: guarded(getWorkspace?.() ? Roster : AllAgents, "agents", account?.kind === "customer" ? "Your company’s roster" : "Black 4 hardware"),
   });
-
-  // Channels sidebar: "Team Agents", right beside Decisions, listing live agents in the open community.
-  const sidebarSections = (() => {
-    try { return ctx.reflect?.get?.("sidebarSections") ?? buzzCtx?.reflect?.get?.("sidebarSections"); } catch { return undefined; }
-  })();
-  if (sidebarSections && typeof sidebarSections.register === "function") {
-    const pluginId = buzzCtx?.pluginOwner?.id ?? ctx.pluginOwner?.id ?? "ai.black4";
-    let cachedRows = [];
-    const rowsNow = () => {
-      const roster = readCommunityRoster();
-      const memberRows = roster.members
-        .slice()
-        .sort((a, b) => String(a.name || a.pubkey).localeCompare(String(b.name || b.pubkey)))
-        .map((member) => ({ id: member.pubkey, label: member.name || member.pubkey.slice(0, 8) }));
-      const next = [
-        ...memberRows,
-        ...(activeHosts.length > 0 || memberRows.length === 0
-          ? [{ id: "__all__", label: activeHosts.length > 0 ? `All ${pageTitle}` : "Browse team agents" }]
-          : []),
-      ];
-      if (JSON.stringify(next) !== JSON.stringify(cachedRows)) cachedRows = next;
-      return cachedRows;
-    };
-    const subscribe = (listener) => {
-      const offs = [];
-      let sessionOffs = [];
-      const attachSession = () => {
-        for (const off of sessionOffs) { try { off(); } catch {} }
-        sessionOffs = [];
-        try {
-          const active = readCommunityRoster();
-          const sess = active.rawSession ?? active.session;
-          const offP = sess?.profiles?.subscribe?.(listener);
-          const offC = sess?.channels?.subscribe?.(listener);
-          const offCL = sess?.channels?.subscribeList?.(listener);
-          if (typeof offP === "function") sessionOffs.push(offP);
-          if (typeof offC === "function") sessionOffs.push(offC);
-          if (typeof offCL === "function") sessionOffs.push(offCL);
-        } catch {}
-      };
-      const bump = () => { attachSession(); listener(); };
-      try { const off = buzzCtx?.relay?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
-      try { const off = buzzCtx?.reflect?.get?.("communityReader")?.subscribe?.(bump); if (typeof off === "function") offs.push(off); } catch {}
-      try { const off = teams?.subscribe?.(listener); if (typeof off === "function") offs.push(off); } catch {}
-      attachSession();
-      return () => {
-        for (const off of sessionOffs) { try { off(); } catch {} }
-        for (const off of offs) { try { off(); } catch {} }
-      };
-    };
-    try {
-      const disposeSidebar = sidebarSections.register({
-        version: 1,
-        id: "team-agents",
-        title: "Team Agents",
-        icon: h(Glyph, { name: "robot" }),
-        rows: { snapshot: rowsNow, subscribe },
-        select: (row) => ({
-          version: 1,
-          kind: "page",
-          pluginId,
-          pageId: "black4-agents",
-          ...(row?.id && row.id !== "__all__" ? { route: { version: 1, params: { agent: row.id } } } : {}),
-        }),
-      });
-      if (typeof disposeSidebar === "function") ctx.effect?.(() => disposeSidebar);
-    } catch (error) { report(error); }
-  }
 }
 
 /** Offers the hardware/cloud agent types and takes them back. Buzz has no call
  * to remove a registered agent type, but a registration lasts as long as the
  * scope that made it, so the types live in their own child scope (`ctx.plugin`),
  * disposed to withdraw or re-register when the authorized host list changes. */
-export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, builderlab, openGuide, guide, register = applyHardware, onChange } = {}) {
+export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, builderlab, openGuide, guide, getWorkspace, register = applyHardware, onChange } = {}) {
   let scope = null;
   let failed = false;
   let signature = null;
@@ -17983,7 +18178,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
       if (typeof ctx.plugin !== "function") {
         // An older host: the type stays until the plugin stops.
         scope = { dispose() {} };
-        register(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, hostCtx: ctx });
+        register(ctx, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, getWorkspace, hostCtx: ctx });
         onChange?.();
         return;
       }
@@ -17991,7 +18186,7 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
         name: "black4-hardware",
         inject: ["react", "host", "agents", "pages"],
         apply: (child) => {
-          try { register(child, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, hostCtx: ctx }); } catch (error) { fail(error); }
+          try { register(child, { report, access, sign, proxy, businesses, call, openProfile, teams, assignments, hosts, account, builderlab, openGuide, guide, getWorkspace, hostCtx: ctx }); } catch (error) { fail(error); }
         },
       });
       onChange?.();
@@ -18035,3 +18230,7413 @@ export function hardwareSlot(ctx, { report, access, sign, proxy, businesses, cal
     },
   };
 }
+
+// ---- workspace: stamped from src/workspace/ by `npm run build`; edit it there ----
+// ---- Black 4 Home & Jobs: pure model for goals, jobs and skills --------------
+// Zero React, zero network. Shared by the Home tab (src/home) and the Jobs & Skills tab (src/jobs).
+// Reads Platform Control's get_goals_and_jobs and get_business_skills answers as they are.
+
+const WORK_ORIGIN = "https://app.black4.ai";
+
+const WORK_HEALTH = Object.freeze({
+  on_time: Object.freeze({ word: "On time", tone: "ok", rank: 4 }),
+  running: Object.freeze({ word: "Running", tone: "working", rank: 3 }),
+  late: Object.freeze({ word: "Late", tone: "warning", rank: 1 }),
+  failing: Object.freeze({ word: "Failing", tone: "down", rank: 0 }),
+  blocked: Object.freeze({ word: "Blocked", tone: "warning", rank: 0 }),
+  paused: Object.freeze({ word: "Paused", tone: "stopped", rank: 5 }),
+  done: Object.freeze({ word: "Done", tone: "stopped", rank: 6 }),
+  never_run: Object.freeze({ word: "Not run yet", tone: "unknown", rank: 2 }),
+});
+
+const WORK_PROJECT_ACTIVE = Object.freeze({ word: "Active", tone: "working", rank: 2 });
+
+const WORK_UPDATE_LABELS = Object.freeze({
+  moving: "Progress",
+  decision: "Decision",
+  shipped: "Shipped",
+  question: "Open question",
+  blocker: "Blocker",
+  note: "Update",
+});
+
+const WORK_UPDATE_TONES = Object.freeze({
+  moving: "blue",
+  decision: "green",
+  shipped: "green",
+  question: "amber",
+  blocker: "amber",
+  note: undefined,
+});
+
+const WORK_LINK_STATUS_TONES = Object.freeze({
+  merged: "green",
+  shipped: "green",
+  open: "blue",
+  draft: "amber",
+  closed: undefined,
+});
+
+function workIsProject(job) {
+  return job?.kind === "project";
+}
+
+const WORK_RESULT = Object.freeze({
+  running: "Running now",
+  skipped: "Skipped",
+  done: "Done",
+  no_action: "Nothing to do",
+  failed: "Failed",
+  stopped: "Stopped",
+  expired: "Timed out",
+  unknown: "Finished",
+});
+
+const WORK_SKIP = Object.freeze({
+  paused: "the job is paused",
+  customer_inactive: "the business is inactive",
+  skills_off: "a skill it needs is off",
+  unknown: "its skills couldn't be read",
+  other: "",
+});
+
+function workHealth(job) {
+  if (workIsProject(job) && (job?.status === "active" || (!job?.status && job?.health === "on_time"))) {
+    return WORK_PROJECT_ACTIVE;
+  }
+  return WORK_HEALTH[job?.health] ?? WORK_HEALTH.never_run;
+}
+
+/** Every job covering the business once, goal jobs first (a job can serve several goals). */
+function workAllJobs(data) {
+  const seen = new Map();
+  for (const goal of Array.isArray(data?.goals) ? data.goals : []) {
+    for (const job of Array.isArray(goal?.jobs) ? goal.jobs : []) if (job?.id && !seen.has(job.id)) seen.set(job.id, job);
+  }
+  for (const job of Array.isArray(data?.unlinkedJobs) ? data.unlinkedJobs : []) if (job?.id && !seen.has(job.id)) seen.set(job.id, job);
+  return [...seen.values()];
+}
+
+/** Jobs for linking a Buzz thread: the likeliest first. Active project jobs whose
+ * name, brief, latest update or threads share words with the thread's title or
+ * channel rank as likely; a search narrows both lists. Done jobs stay out. */
+function workRankForThread(jobs, draft = {}, search = "") {
+  const words = (text) => new Set(String(text ?? "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3));
+  const want = words(`${draft.title ?? ""} ${draft.channelName ?? ""}`);
+  const q = String(search ?? "").trim().toLowerCase();
+  const open = (Array.isArray(jobs) ? jobs : []).filter((job) => job?.id && job.status !== "done"
+    && (!q || [job.name, job.summary, job.latestUpdate?.body].filter(Boolean).join(" ").toLowerCase().includes(q)));
+  const scored = open.map((job) => {
+    const have = words([job.name, job.summary, job.latestUpdate?.body].filter(Boolean).join(" "));
+    let score = 0;
+    for (const w of want) if (have.has(w)) score += 1;
+    if (workIsProject(job)) score += 0.5;
+    return { job, score };
+  }).sort((a, b) => b.score - a.score || String(a.job.name).localeCompare(String(b.job.name)));
+  const likely = scored.filter((entry) => q ? true : entry.score >= 1 || (workIsProject(entry.job) && entry.score > 0)).slice(0, q ? 50 : 5).map((entry) => entry.job);
+  const rest = q ? [] : scored.map((entry) => entry.job).filter((job) => !likely.includes(job));
+  return { likely, rest };
+}
+
+function workFindJob(data, jobId) {
+  return workAllJobs(data).find((job) => job.id === jobId) ?? null;
+}
+
+function workFindGoal(data, ref) {
+  if (!ref) return null;
+  const goals = Array.isArray(data?.goals) ? data.goals : [];
+  return goals.find((goal) => goal.id === ref || goal.path === ref) ?? null;
+}
+
+/** A job is missing skills when one it needs is off or waits on a connection. */
+function workMissingSkills(job) {
+  return (Array.isArray(job?.skills) ? job.skills : []).filter((skill) => skill?.state && skill.state !== "on");
+}
+
+function workNeedsAttention(job) {
+  return job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
+}
+
+function workCounts(data) {
+  const jobs = workAllJobs(data);
+  const count = (health) => jobs.filter((job) => job.health === health).length;
+  const projects = jobs.filter(workIsProject).length;
+  const recurring = jobs.length - projects;
+  return {
+    goals: Array.isArray(data?.goals) ? data.goals.length : 0,
+    jobs: jobs.length,
+    projects,
+    recurring,
+    healthy: count("on_time") + count("running"),
+    late: count("late"),
+    failing: count("failing"),
+    blocked: count("blocked"),
+    paused: count("paused"),
+    done: count("done"),
+    neverRun: count("never_run"),
+    attention: jobs.filter(workNeedsAttention).length,
+    goalsWithoutJobs: Array.isArray(data?.gaps?.goalsWithoutJobs) ? data.gaps.goalsWithoutJobs.length : 0,
+  };
+}
+
+/** "3 h ago" style ages; null when the time can't be read. */
+function workAgo(at, now = Date.now()) {
+  const ms = typeof at === "number" ? at : Date.parse(at ?? "");
+  if (!Number.isFinite(ms)) return null;
+  const seconds = Math.max(0, Math.round((now - ms) / 1000));
+  if (seconds < 60) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  if (days < 60) return `${days} d ago`;
+  return `${Math.round(days / 30)} mo ago`;
+}
+
+/** One plain line for a job's latest result for this business. */
+function workResultText(job, now = Date.now()) {
+  if (workIsProject(job)) {
+    const latest = job?.latestUpdate;
+    if (latest?.body) {
+      const prefix = WORK_UPDATE_LABELS[latest.kind] ?? "Update";
+      const ago = workAgo(latest.createdAt, now);
+      return `${prefix}: ${latest.body}${ago ? ` · ${ago}` : ""}`;
+    }
+    if (job?.summary) return job.summary;
+    const threads = Number(job?.threadCount ?? 0);
+    const links = Number(job?.linkCount ?? 0);
+    const bits = [
+      threads > 0 ? `${threads} thread${threads === 1 ? "" : "s"}` : null,
+      links > 0 ? `${links} link${links === 1 ? "" : "s"}` : null,
+    ].filter(Boolean);
+    if (bits.length) return bits.join(" · ");
+    return job?.status === "done" ? "Completed project" : job?.status === "blocked" ? "Blocked · needs attention" : "Active project";
+  }
+  const last = job?.lastResult;
+  if (!last) return job?.status === "paused" ? "Paused · hasn't run" : "Hasn't run yet";
+  const word = WORK_RESULT[last.state] ?? WORK_RESULT.unknown;
+  const reason = last.state === "skipped" && last.skipReason ? WORK_SKIP[last.skipReason] : "";
+  const ago = workAgo(last.at, now);
+  const who = last.agent ? ` by ${last.agent}` : "";
+  return `${word}${reason ? ` (${reason})` : ""}${ago ? ` ${ago}` : ""}${who}`;
+}
+
+/** The goals and the jobs toward each, plus jobs serving no goal, filtered for a list. */
+function workSections(data, filter = "all") {
+  const keep = (job) => filter === "attention" ? workNeedsAttention(job)
+    : filter === "paused" ? job.status === "paused"
+    : filter === "projects" ? workIsProject(job)
+    : filter === "recurring" ? !workIsProject(job)
+    : true;
+  const byHealth = (a, b) => (workHealth(a).rank - workHealth(b).rank) || String(a.name).localeCompare(String(b.name));
+  const sections = [];
+  for (const goal of Array.isArray(data?.goals) ? data.goals : []) {
+    const jobs = (Array.isArray(goal.jobs) ? goal.jobs : []).filter(keep).sort(byHealth);
+    if (jobs.length || filter === "all") sections.push({ key: `goal:${goal.id}`, label: goal.title || goal.path, goal, jobs });
+  }
+  const unlinked = (Array.isArray(data?.unlinkedJobs) ? data.unlinkedJobs : []).filter(keep).sort(byHealth);
+  if (unlinked.length) sections.push({ key: "unlinked", label: "Not toward a goal", goal: null, jobs: unlinked });
+  return sections;
+}
+
+/** What needs a person, most urgent first: failing, late, missing skills, then goals with no job. */
+function workAttention(data) {
+  const items = [];
+  const jobs = workAllJobs(data);
+  for (const health of ["failing", "late"]) {
+    for (const job of jobs.filter((entry) => entry.health === health)) {
+      items.push({ key: `job:${job.id}`, kind: "job", jobId: job.id, title: job.name, detail: workResultText(job), tone: workHealth(job).tone, label: workHealth(job).word });
+    }
+  }
+  for (const job of jobs.filter((entry) => entry.health !== "failing" && entry.health !== "late")) {
+    const missing = workMissingSkills(job);
+    if (!missing.length) continue;
+    const names = missing.map((skill) => skill.name).slice(0, 3).join(", ");
+    items.push({ key: `skills:${job.id}`, kind: "skills", jobId: job.id, title: job.name, detail: `Needs ${names}`, tone: "warning", label: "Skills off" });
+  }
+  const goals = Array.isArray(data?.goals) ? data.goals : [];
+  for (const path of Array.isArray(data?.gaps?.goalsWithoutJobs) ? data.gaps.goalsWithoutJobs : []) {
+    const goal = goals.find((entry) => entry.path === path);
+    items.push({ key: `goal:${path}`, kind: "goal", goalPath: path, title: goal?.title || path, detail: "No job works toward this goal yet", tone: "unknown", label: "No job" });
+  }
+  return items;
+}
+
+/** A goal's job health in a few words ("2 projects · 3 on time · 1 late"). */
+function workGoalSummary(goal) {
+  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [];
+  if (!jobs.length) return "No jobs yet";
+  const parts = [];
+  const projects = jobs.filter(workIsProject);
+  const recurring = jobs.filter((job) => !workIsProject(job));
+  if (projects.length) {
+    const active = projects.filter((job) => job.status !== "done").length;
+    parts.push(`${active || projects.length} project${(active || projects.length) === 1 ? "" : "s"}`);
+  }
+  for (const key of ["failing", "blocked", "late", "on_time", "running", "never_run", "paused"]) {
+    const n = recurring.filter((job) => job.health === key).length;
+    if (n) parts.push(`${n} ${WORK_HEALTH[key].word.toLowerCase()}`);
+  }
+  return parts.join(" · ") || `${jobs.length} job${jobs.length === 1 ? "" : "s"}`;
+}
+
+/** One word for a goal in a list: its worst job, or that it has none. */
+function workGoalWord(goal) {
+  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [];
+  if (!jobs.length) return "No jobs yet";
+  if (jobs.some((job) => job.health === "failing")) return "Failing";
+  if (jobs.some((job) => job.health === "blocked" || job.status === "blocked")) return "Blocked";
+  if (jobs.some((job) => job.health === "late")) return "Late";
+  if (jobs.every((job) => job.health === "paused" || job.status === "done")) return "Paused";
+  return "On track";
+}
+
+function workGoalTone(goal) {
+  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [];
+  if (!jobs.length) return "unknown";
+  if (jobs.some((job) => job.health === "failing")) return "down";
+  if (jobs.some((job) => job.health === "blocked" || job.status === "blocked" || job.health === "late")) return "warning";
+  if (jobs.every((job) => job.health === "paused" || job.status === "done")) return "stopped";
+  return "ok";
+}
+
+/** The form's own checks before save_goal (Platform Control checks again). */
+function workGoalFormError({ goal, measure } = {}) {
+  if (!String(goal ?? "").trim()) return "Say the goal in one line, like Grow online revenue.";
+  if (String(goal).trim().length > 200) return "Keep the goal to one short line.";
+  if (!String(measure ?? "").trim()) return "Say how you'd know it worked, like online revenue $41k to $51k a month.";
+  return "";
+}
+
+/** How often a new job runs, as Platform Control's schedule (09:00 in the viewer's time zone). */
+const WORK_CADENCES = Object.freeze([
+  Object.freeze({ id: "daily", label: "Every day" }),
+  Object.freeze({ id: "weekdays", label: "Weekdays" }),
+  Object.freeze({ id: "weekly", label: "Every Monday" }),
+  Object.freeze({ id: "none", label: "Only when asked" }),
+]);
+
+function workSchedule(cadence, timezone) {
+  const zone = timezone || (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; } })();
+  const at = { times: ["09:00"], ...(zone ? { timezone: zone } : {}) };
+  if (cadence === "daily") return at;
+  if (cadence === "weekdays") return { ...at, days: [1, 2, 3, 4, 5] };
+  if (cadence === "weekly") return { ...at, days: [1] };
+  return null;
+}
+
+/** The new-job form's own checks before create_standing_work (Platform Control checks again). */
+function workJobFormError({ name, instructions } = {}) {
+  if (!String(name ?? "").trim()) return "Name the job, like Weekly ads check.";
+  if (String(name).trim().length > 160) return "Keep the name under 160 characters.";
+  if (!String(instructions ?? "").trim()) return "Say what the agent should do each time, in a sentence or two.";
+  return "";
+}
+
+/** Skill folders as switches: what's on, and why a switch can't move. */
+function workSkillFolders(skillsData) {
+  const canChange = skillsData?.canChange === true;
+  const skills = Array.isArray(skillsData?.skills) ? skillsData.skills : [];
+  return (Array.isArray(skillsData?.folders) ? skillsData.folders : []).map((folder) => {
+    const own = skills.filter((skill) => skill.folder === folder.name);
+    const waitingOn = Array.isArray(folder.waitingOn) ? folder.waitingOn : [];
+    const required = folder.customerRequired === true && folder.on === true;
+    const locked = !canChange || required;
+    const lockedReason = !canChange ? "You can't change skills for this business." : required ? "Always on for every business." : "";
+    const count = Array.isArray(folder.skills) ? folder.skills.length : own.length;
+    const description = [
+      `${count} skill${count === 1 ? "" : "s"}`,
+      waitingOn.length ? `waiting on ${waitingOn.slice(0, 3).join(", ")}` : "",
+      lockedReason,
+    ].filter(Boolean).join(" · ");
+    return { name: folder.name, on: folder.on === true, locked, required, description, waitingOn, skills: own };
+  });
+}
+
+/** Platform Control web addresses the panel hands deeper work to. */
+function workWebUrl(businessId, { area, jobId, goalId, skills = false } = {}) {
+  if (!businessId) return WORK_ORIGIN;
+  const base = `${WORK_ORIGIN}/businesses/${encodeURIComponent(businessId)}`;
+  if (skills) return `${base}/skills`;
+  if (jobId) return `${base}?zoom=jobs&item=${encodeURIComponent(`job:${jobId}`)}`;
+  if (goalId) return `${base}?zoom=work&item=${encodeURIComponent(`goal:${goalId}`)}`;
+  if (area) return `${base}?zoom=${encodeURIComponent(area)}`;
+  return base;
+}
+
+/** Platform Control addresses that open a panel tab: Home's goals area and its Jobs area / Skills page. */
+function workMatchUrl(url) {
+  let parsed;
+  try { parsed = new URL(String(url ?? "")); } catch { return null; }
+  if (parsed.origin !== WORK_ORIGIN) return null;
+  const path = parsed.pathname.replace(/\/+$/, "");
+  const business = /^\/businesses\/([^/]+)(\/skills)?$/.exec(path);
+  if (!business) return null;
+  let businessId;
+  try { businessId = decodeURIComponent(business[1]); } catch { return null; }
+  if (business[2]) return { tab: "jobs", businessId, params: { view: "skills" } };
+  const zoom = parsed.searchParams.get("zoom");
+  const item = parsed.searchParams.get("item") ?? "";
+  if (zoom === "jobs") return { tab: "jobs", businessId, params: item.startsWith("job:") ? { job: item.slice(4) } : {} };
+  if (zoom === "work") return { tab: "home", businessId, params: item.startsWith("goal:") ? { goal: item.slice(5) } : {} };
+  return null;
+}
+
+/** Cmd+K rows for the panel's search (Black4PanelTab.searchItems): goals open in Home. */
+function workGoalSearchItems(data) {
+  const goals = Array.isArray(data?.goals) ? data.goals : [];
+  return goals.filter((goal) => goal?.id || goal?.path).map((goal) => ({
+    id: goal.id ?? goal.path,
+    label: goal.title || goal.path,
+    detail: workGoalSummary(goal),
+    keywords: [goal.description, goal.path, "goal"].filter(Boolean).join(" "),
+    params: { goal: goal.id ?? goal.path },
+    priority: ["down", "warning"].includes(workGoalTone(goal)) ? 20 : 0,
+  }));
+}
+
+/** Parse a Buzz message or channel link stored on a job (e.g. sourceThreadUrl). */
+function workParseBuzzLink(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return null;
+  let parsed;
+  try { parsed = new URL(raw); } catch { return null; }
+  if (parsed.protocol === "buzz:") {
+    const host = (parsed.hostname || "").toLowerCase();
+    const channelId = parsed.searchParams.get("channel")
+      || (host === "channel" ? parsed.pathname.replace(/^\/+|\/+$/g, "") : "")
+      || "";
+    if (!channelId) return null;
+    const messageId = parsed.searchParams.get("thread") || parsed.searchParams.get("id") || parsed.searchParams.get("message") || null;
+    return { channelId, messageId };
+  }
+  const channelId = parsed.searchParams.get("channel") || "";
+  if (channelId && parsed.pathname.includes("message")) {
+    return { channelId, messageId: parsed.searchParams.get("id") || null };
+  }
+  return null;
+}
+
+/** Resolve any Buzz thread link (sourceThreadUrl or standing_work_threads entry) against live Buzz channels. */
+function workResolveThread(thread, session) {
+  const url = typeof thread === "string" ? thread : thread?.url;
+  const link = workParseBuzzLink(url);
+  const channelId = (typeof thread === "object" && thread?.channelId) || link?.channelId || null;
+  const messageId = (typeof thread === "object" && (thread?.threadId || thread?.messageId)) || link?.messageId || null;
+  if (!channelId) return null;
+  let channel = null;
+  try {
+    const channels = session?.channels;
+    if (typeof channels?.get === "function") channel = channels.get(channelId) ?? null;
+    else if (typeof channels?.snapshot === "function") {
+      const snap = channels.snapshot();
+      if (typeof snap?.get === "function") channel = snap.get(channelId) ?? null;
+      else if (Array.isArray(snap)) channel = snap.find((entry) => entry?.id === channelId) ?? null;
+    } else if (Array.isArray(channels)) {
+      channel = channels.find((entry) => entry?.id === channelId) ?? null;
+    }
+  } catch {}
+  const storedName = typeof thread === "object" && typeof thread?.channelName === "string" && thread.channelName.trim()
+    ? thread.channelName.trim().replace(/^#/, "")
+    : null;
+  const liveName = typeof channel?.name === "string" && channel.name.trim() ? channel.name.trim().replace(/^#/, "") : null;
+  const name = liveName ?? storedName;
+  return {
+    channelId,
+    messageId,
+    name,
+    label: name ? `#${name}` : "Linked channel",
+  };
+}
+
+/** Resolve a job's linked Buzz channel against the active Buzz session's channel directory. */
+function workResolveChannel(job, session) {
+  return workResolveThread(job?.sourceThreadUrl, session);
+}
+
+/** Reviews produced by this job, sorted with waiting reviews first then newest first. */
+function workJobReviews(jobId, reviews = []) {
+  if (!jobId || !Array.isArray(reviews)) return { total: 0, waiting: 0, items: [] };
+  const matched = reviews.filter((review) => {
+    if (!review || review.voided) return false;
+    const producerJobId = review.producer?.job?.jobId ?? review.job?.id ?? review.job?.jobId ?? null;
+    return producerJobId === jobId;
+  });
+  matched.sort((a, b) => {
+    const aWait = Number(a.pendingDecisions ?? 0) > 0 ? 0 : 1;
+    const bWait = Number(b.pendingDecisions ?? 0) > 0 ? 0 : 1;
+    if (aWait !== bWait) return aWait - bWait;
+    return (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0);
+  });
+  // Reports wait on nobody's decision: only reviews count as waiting.
+  const waiting = matched.reduce((sum, review) => sum + (review.kind === "report" ? 0 : Number(review.pendingDecisions ?? 0)), 0);
+  return { total: matched.length, waiting, items: matched };
+}
+
+/** Concise goal label(s) that a job feeds, derived from the business's goals list. */
+function workShortGoalLabel(title, max = 34) {
+  const clean = String(title ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > 14 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+function workGoalLabelsForJob(data, job) {
+  if (!job) return [];
+  const goals = Array.isArray(data?.goals) ? data.goals : [];
+  const paths = new Set(Array.isArray(job.goalPaths) ? job.goalPaths : []);
+  const matched = [];
+  const seen = new Set();
+  for (const goal of goals) {
+    if (!goal) continue;
+    const hasJob = Array.isArray(goal.jobs) && goal.jobs.some((entry) => entry?.id === job.id);
+    const hasPath = Boolean(goal.path && paths.has(goal.path));
+    if (!hasJob && !hasPath) continue;
+    const key = goal.id ?? goal.path ?? goal.title;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const title = String(goal.title || goal.path || "").trim();
+    if (!title) continue;
+    matched.push({ id: goal.id ?? key, path: goal.path ?? null, title, shortTitle: workShortGoalLabel(title) });
+  }
+  return matched;
+}
+
+/** A clean 1-2 line human summary for any job (never dumps raw prompt walls of text). */
+function workBriefSummary(job, max = 220) {
+  const explicit = String(job?.summary ?? "").replace(/\s+/g, " ").trim();
+  if (explicit) return explicit;
+  let text = String(job?.instructions ?? "").trim();
+  if (!text) return "";
+  // Strip markdown links to their label, raw URLs, Buzz/UUID/hex parentheticals, and numbered step walls.
+  text = text
+    .replace(/\[([^\]]+)\]\((?:https?|buzz):\/\/[^)]+\)/gi, "$1")
+    .replace(/\([^)]*(?:channel\s*id|thread\s*id|buzz:\/\/|https?:\/\/|[a-f0-9]{20,})[^)]*\)/gi, "")
+    .replace(/(?:https?|buzz):\/\/\S+/gi, "")
+    .replace(/\b[a-f0-9]{24,}\b/gi, "")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Stop before numbered execution steps (" 1. Read ...", " 2. Use ...") when an overview sentence precedes them.
+  const stepIdx = text.search(/\s+1\.\s+[A-Z]/);
+  if (stepIdx > 24) text = text.slice(0, stepIdx).trim();
+  // Keep at most the first two clean sentences.
+  const sentences = text.match(/[^.!?]+[.!?]+/g);
+  if (sentences && sentences.length > 0) {
+    let picked = sentences[0].trim();
+    if (sentences.length > 1 && (picked.length + sentences[1].trim().length + 1) <= max) {
+      picked = `${picked} ${sentences[1].trim()}`;
+    }
+    text = picked;
+  }
+  if (text.length > max) {
+    const cut = text.slice(0, max - 1);
+    const space = cut.lastIndexOf(" ");
+    text = `${(space > 40 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  }
+  return text.replace(/[\s,;:–—-]+$/, "").trim();
+}
+
+/** Jobs organized cleanly by kind (Projects vs Recurring) rather than verbose goal headers. */
+function workJobListGroups(data, filter = "all") {
+  const all = workAllJobs(data);
+  const keep = (job) => filter === "attention" ? workNeedsAttention(job)
+    : filter === "paused" ? job.status === "paused"
+    : filter === "projects" ? workIsProject(job)
+    : filter === "recurring" ? !workIsProject(job)
+    : true;
+  const filtered = all.filter(keep);
+  const byProjectOrder = (a, b) => {
+    const aDone = a.status === "done" ? 1 : 0;
+    const bDone = b.status === "done" ? 1 : 0;
+    if (aDone !== bDone) return aDone - bDone;
+    const aAt = Date.parse(a.latestUpdate?.createdAt ?? a.updatedAt ?? "") || 0;
+    const bAt = Date.parse(b.latestUpdate?.createdAt ?? b.updatedAt ?? "") || 0;
+    if (aAt !== bAt) return bAt - aAt;
+    return String(a.name).localeCompare(String(b.name));
+  };
+  const byHealth = (a, b) => (workHealth(a).rank - workHealth(b).rank) || String(a.name).localeCompare(String(b.name));
+  const projects = filtered.filter(workIsProject).sort(byProjectOrder);
+  const recurring = filtered.filter((job) => !workIsProject(job)).sort(byHealth);
+  if (filter === "projects") return projects.length ? [{ key: "projects", label: "Projects", jobs: projects }] : [];
+  if (filter === "recurring") return recurring.length ? [{ key: "recurring", label: "Recurring jobs", jobs: recurring }] : [];
+  if (filter === "attention") {
+    const combined = [...projects, ...recurring];
+    return combined.length ? [{ key: "attention", label: "Needs attention", jobs: combined }] : [];
+  }
+  if (filter === "paused") {
+    const combined = [...projects, ...recurring];
+    return combined.length ? [{ key: "paused", label: "Paused", jobs: combined }] : [];
+  }
+  const groups = [];
+  if (projects.length) groups.push({ key: "projects", label: "Projects", jobs: projects });
+  if (recurring.length) groups.push({ key: "recurring", label: "Recurring jobs", jobs: recurring });
+  return groups;
+}
+
+/** Concise chip label for a matched PR/MR/doc link (never a 60-char title in a chip). */
+function workShortLinkLabel(label, url = "") {
+  const raw = String(label ?? "").trim();
+  const ref = /([a-z0-9._-]+#\d{1,6})/i.exec(raw);
+  if (ref) return ref[1];
+  const gh = /\/([^/]+)\/pull\/(\d+)/i.exec(String(url ?? ""));
+  if (gh) return `${gh[1]}#${gh[2]}`;
+  const gl = /\/([^/]+)\/-\/merge_requests\/(\d+)/i.exec(String(url ?? ""));
+  if (gl) return `${gl[1]}!${gl[2]}`;
+  return workShortGoalLabel(raw || "Link", 24);
+}
+
+/** Clean 1-2 line human headline for a job update body (trims markdown noise & excessive length). */
+function workUpdateHeadline(body, max = 160) {
+  const clean = String(body ?? "")
+    .replace(/\[([^\]]+)\]\((?:https?|buzz):\/\/[^)]+\)/gi, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "";
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > 40 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+/** Runs can cover multiple businesses. Read the selected result only. Older
+ * writers include Buzz permalinks, or a channel and an explicit event ID,
+ * in the summary even when the job has no standing_work_threads rows. */
+function workRunResult(run, businessId, session) {
+  const rows = Array.isArray(run.businesses) ? run.businesses : [];
+  const scoped = rows.find((entry) => entry.businessId === businessId);
+  const summary = String(scoped?.summary || (!rows.length || (scoped && rows.length === 1) ? run.summary : "") || "");
+  const refs = [];
+  const add = (channelId, messageId, title) => {
+    if (!/^[a-z0-9][a-z0-9._-]{0,255}$/i.test(channelId || "") || !/^[a-f0-9]{64}$/i.test(messageId || "")) return;
+    refs.push({ channelId, title, messageId: messageId.toLowerCase(), lastActivityAt: run.finishedAt ?? run.startedAt });
+  };
+  const buzzUrl = /buzz:\/\/message\?[^\s<>()\[\]"']+/gi;
+  const caption = (index) => {
+    const before = summary.slice(0, index).replace(/[\s:(]+$/, "");
+    const phrase = before.split(/[.!?]\s+|\n/).pop().replace(/buzz:\/\/\S+/gi, "").trim();
+    return phrase.length >= 12 && !/[a-f0-9]{32}/i.test(phrase) ? workUpdateHeadline(phrase, 88) : "";
+  };
+  for (const match of summary.matchAll(buzzUrl)) {
+    const url = match[0];
+    const ref = workParseBuzzLink(url.replace(/[.,;:!?]+$/, ""));
+    if (ref) add(ref.channelId, ref.messageId, caption(match.index));
+  }
+  for (const match of summary.matchAll(/#([\w-]+)\s+\(event\s+([a-f0-9]{64})\)/gi)) {
+    const [, name, id] = match;
+    const directory = session?.channels;
+    let channels;
+    try { channels = Array.isArray(directory) ? directory : directory?.list?.()?.channels; } catch { continue; }
+    if (!Array.isArray(channels)) continue;
+    const matches = channels.filter((ch) => ch.name === name && ch.type !== "dm");
+    if (matches.length === 1) add(matches[0].id, id, caption(match.index));
+  }
+  const threads = workDedupeThreads(refs, null, session);
+  const text = summary.replace(buzzUrl, "Buzz message").replace(/\(event [a-f0-9]{64}\)/gi, "").trim();
+  return { ...run, summary: text, threads, reviewIds: Array.isArray(scoped?.reviewIds) ? scoped.reviewIds : [] };
+}
+
+// A free-form status is not PR evidence. The operation records caller reports,
+// so keep deployment separate and never present this as a live provider check.
+export function workLinkReports(link) {
+  const reports = [];
+  if (!link) return reports;
+  const dated = value => typeof value === "string" && Number.isFinite(Date.parse(value));
+  if (["open", "draft", "merged", "closed"].includes(link.prState) && dated(link.prVerifiedAt)
+    && (link.prState !== "merged" || (dated(link.mergedAt) && Date.parse(link.mergedAt) <= Date.parse(link.prVerifiedAt)))) {
+    reports.push("Reported " + link.prState);
+  }
+  const deployment = link.deploymentEvidence;
+  if (dated(deployment?.verifiedAt) && typeof deployment.target === "string" && deployment.target.trim()
+    && typeof deployment.verifiedBy === "string" && deployment.verifiedBy.trim()) {
+    reports.push("Deployment reported · " + deployment.target.trim());
+  }
+  return reports;
+}
+
+function workScopedThreads(detail, businessId, jobId) {
+  if (!Array.isArray(detail?.threads) || (detail.job?.id && detail.job.id !== jobId)) return [];
+  return detail.threads.filter(t => {
+    if (!t) return false;
+    if (t.businessId === undefined && t.standingWorkId === undefined) return true; // Older servers.
+    const ref = workParseBuzzLink(t.url);
+    return t.businessId === businessId && t.standingWorkId === jobId &&
+      (!ref || ((!t.channelId || ref.channelId === t.channelId) && (!t.threadId || ref.messageId === t.threadId)));
+  });
+}
+
+// Use the selected business's own Jobs list for names and navigation. A hint
+// never grants access, contributes a linked thread, or changes the project.
+export function workProjectSuggestions(detail, goals, businessId, jobId) {
+  if (!Array.isArray(detail?.suggestedConnections) || detail.job?.id !== jobId ||
+      (goals?.businessId && goals.businessId !== businessId)) return [];
+  const jobs = new Map(workAllJobs(goals).map(job => [job.id, job]));
+  const found = new Map();
+  for (const hint of detail.suggestedConnections) {
+    if (hint?.suggested !== true || hint.businessId !== businessId ||
+        hint.reason !== "shared_repo" || !/^[\w.-]+(?:\/[\w.-]+)+$/.test(hint.repo)) continue;
+    const other = jobs.get(hint.standingWorkId);
+    if (!workIsProject(other) || other.id === jobId || other.status === "done" || found.has(other.id)) continue;
+    found.set(other.id, { id: other.id, name: other.name, repo: hint.repo });
+  }
+  return [...found.values()];
+}
+
+function workThreadEvidence(item, session, resolved) {
+  const blank = { replyAt: 0, participant: null, references: [] };
+  if (!item?.standingWorkId || !item.businessId || !resolved.messageId) return blank;
+  const ref = workParseBuzzLink(item.url);
+  if (ref?.channelId !== resolved.channelId || ref.messageId !== resolved.messageId) return blank;
+  if (!workspacePublicThread(session, { channelId: resolved.channelId, rootId: resolved.messageId })) return blank;
+  const replyAt = Date.parse(item.lastReplyAt ?? "") || 0;
+  const participant = replyAt && typeof item.lastParticipant === "string" ? item.lastParticipant.trim() : null;
+  const references = [];
+  for (const link of Array.isArray(item.links) ? item.links : []) {
+    const thread = workParseBuzzLink(link?.threadUrl);
+    if (thread?.channelId !== ref.channelId || thread.messageId !== ref.messageId ||
+        !/^[\w.-]+(?:\/[\w.-]+)+$/.test(link.repo) || !Number.isSafeInteger(link.prNumber) || link.prNumber <= 0) continue;
+    references.push({ label: link.repo + "#" + link.prNumber, reports: workLinkReports(link) });
+  }
+  return { replyAt, participant, references };
+}
+
+/** Resolve and deduplicate linked Buzz threads for a job (prefers titled entries, drops duplicate keys
+ * and redundant untitled channel-root stubs when specific threads in that channel already exist). */
+export function workDedupeThreads(threads = [], fallbackChannel = null, session = null) {
+  const byKey = new Map();
+  const isGenericTitle = (title, label) => {
+    const t = String(title ?? "").trim().toLowerCase();
+    if (!t) return true;
+    if (t === String(label ?? "").trim().toLowerCase()) return true;
+    return t === "linked buzz thread" || t === "linked channel";
+  };
+  const ingest = (item, idx) => {
+    const resolved = workResolveThread(item, session);
+    if (!resolved?.channelId) return;
+    const msg = resolved.messageId ? String(resolved.messageId).trim() : "";
+    const key = `${resolved.channelId}:${msg}`;
+    const rawTitle = typeof item === "object" ? String(item.title ?? "").trim() : "";
+    const title = rawTitle || resolved.label;
+    const lastActivityAt = typeof item === "object" ? (item.lastActivityAt ?? null) : null;
+    const entry = {
+      ...resolved,
+      messageId: msg || null,
+      key,
+      id: (typeof item === "object" && item.id) ? item.id : `thread-${idx}`,
+      url: typeof item === "string" ? item : (item?.url ?? ""),
+      title,
+      hasCustomTitle: !isGenericTitle(rawTitle, resolved.label),
+      lastActivityAt,
+      ...workThreadEvidence(item, session, resolved),
+    };
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, entry);
+      return;
+    }
+    const existingTs = Date.parse(existing.lastActivityAt ?? "") || 0;
+    const nextTs = Date.parse(entry.lastActivityAt ?? "") || 0;
+    byKey.set(key, {
+      ...existing,
+      title: (!existing.hasCustomTitle && entry.hasCustomTitle) ? entry.title : existing.title,
+      hasCustomTitle: existing.hasCustomTitle || entry.hasCustomTitle,
+      url: existing.url || entry.url,
+      replyAt: Math.max(existing.replyAt, entry.replyAt),
+      participant: entry.replyAt > existing.replyAt ? entry.participant : existing.participant,
+      references: [...new Map([...existing.references, ...entry.references].map(r => [r.label, r])).values()],
+      lastActivityAt: nextTs > existingTs ? entry.lastActivityAt : existing.lastActivityAt,
+    });
+  };
+  for (let i = 0; i < (Array.isArray(threads) ? threads.length : 0); i += 1) {
+    ingest(threads[i], i);
+  }
+  if (fallbackChannel?.channelId) {
+    ingest({ ...fallbackChannel, id: "source-thread" }, 0);
+  }
+  const all = [...byKey.values()];
+  const channelsWithThreads = new Set(all.filter((t) => Boolean(t.messageId)).map((t) => t.channelId));
+  return all.filter((t) => Boolean(t.messageId) || !channelsWithThreads.has(t.channelId))
+    .sort((a, b) => b.replyAt - a.replyAt);
+}
+
+/** Match an update row to its explicit artifact URL or a referenced PR/link on the same job. */
+function workMatchUpdateLink(update, links = []) {
+  if (update?.artifactUrl) {
+    return {
+      url: update.artifactUrl,
+      label: update.artifactLabel || "Open link",
+      shortLabel: workShortLinkLabel(update.artifactLabel, update.artifactUrl),
+    };
+  }
+  const body = String(update?.body ?? "");
+  if (!body || !Array.isArray(links) || !links.length) return null;
+  const refs = [...body.matchAll(/([a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9._-]+)?#(\d{1,6})\b/gi)];
+  for (const match of refs) {
+    const repoHint = (match[1] ?? "").toLowerCase();
+    const num = match[2];
+    const hit = links.find((link) => {
+      const hay = `${link?.label ?? ""} ${link?.url ?? ""}`.toLowerCase();
+      const hasNum = hay.includes(`#${num}`) || hay.includes(`/pull/${num}`) || hay.includes(`/merge_requests/${num}`);
+      if (!hasNum) return false;
+      return !repoHint || hay.includes(repoHint);
+    });
+    if (hit?.url) {
+      const short = repoHint ? `${match[1]}#${num}` : `#${num}`;
+      return { url: hit.url, label: short, shortLabel: short };
+    }
+  }
+  return null;
+}
+
+/** Distinct Buzz channels connected to a job, for 1-click channel navigation. */
+function workJobChannels(threads = [], fallbackChannel = null, session = null) {
+  const seen = new Map();
+  const add = (resolved) => {
+    if (!resolved?.channelId || seen.has(resolved.channelId)) return;
+    seen.set(resolved.channelId, {
+      channelId: resolved.channelId,
+      name: resolved.name ?? null,
+      label: resolved.label ?? "Linked channel",
+    });
+  };
+  for (const item of Array.isArray(threads) ? threads : []) {
+    add(workResolveThread(item, session));
+  }
+  if (fallbackChannel) add(fallbackChannel);
+  return [...seen.values()];
+}
+
+/** Match a live Buzz thread/channel against loaded jobs to surface persistent Job context. */
+export function workJobThreads(detail, businessId, session, jobId) {
+  const rows = (key) => Array.isArray(detail?.[key]) ? detail[key] : [];
+  return [
+    ...workScopedThreads(detail, businessId, jobId),
+    ...rows("updates").map((u) => u.threadUrl).filter(Boolean),
+    ...rows("links").map((link) => link.url).filter((url) => url?.startsWith("buzz://message?")),
+    ...rows("runs").flatMap((run) => workRunResult(run, businessId, session).threads.map((ref) => ({
+      ...ref, title: ref.hasCustomTitle ? ref.title : "Thread from run",
+    }))),
+  ];
+}
+
+function workFindJobForThread(data, jobDetailLookup, channelId, messageId, businessId = data?.businessId, session = null) {
+  if (!channelId) return null;
+  const jobs = workAllJobs(data);
+  const matchesLink = (raw) => {
+    const parsed = typeof raw === "string" ? workParseBuzzLink(raw) : raw;
+    if (!parsed) return false;
+    const ch = parsed.channelId;
+    const msg = parsed.threadId ?? parsed.messageId ?? null;
+    if (ch !== channelId) return false;
+    if (messageId && msg) return msg === messageId;
+    return !messageId && !msg;
+  };
+  for (const job of jobs) {
+    const detail = typeof jobDetailLookup === "function" ? jobDetailLookup(job.id) : null;
+    const threads = workScopedThreads(detail, businessId, job.id);
+    if (threads.some((t) => matchesLink(t) || matchesLink(t?.url))) return job;
+    if (matchesLink(job.sourceThreadUrl) || matchesLink(job.latestUpdate?.threadUrl)) return job;
+  }
+  for (const job of jobs) {
+    const detail = jobDetailLookup?.(job.id);
+    if (workJobThreads(detail, businessId, session, job.id).some(matchesLink)) return job;
+  }
+  return null;
+}
+
+/** Cmd+K rows for jobs: each job once, the ones needing someone first. */
+function workJobSearchItems(data, now = Date.now()) {
+  return workAllJobs(data).map((job) => ({
+    id: job.id,
+    label: job.name || "Untitled job",
+    detail: `${workHealth(job).word} · ${workResultText(job, now)}`,
+    keywords: [job.lastResult?.agent, job.assigneeName, "job"].filter(Boolean).join(" "),
+    params: { job: job.id },
+    priority: workNeedsAttention(job) ? 30 : 0,
+  }));
+}
+
+// ---- Black 4 Home & Jobs: shared reactive store ------------------------------
+// One store per business `call`, shared by the Home and Jobs & Skills tabs so a
+// pause, a new goal or a skill switch shows in both at once. Platform Control decides
+// who may do what; every write re-reads what it changed.
+
+const WORK_TTL_MS = 60 * 1000;
+const WORK_STORES = new WeakMap();
+
+function workErrorText(error) {
+  return String(error?.message ?? error ?? "Black 4 didn't answer.").slice(0, 260);
+}
+
+/** The store for this bridge, created once and shared by every tab that asks. */
+function workStoreFor(call) {
+  if (typeof call !== "function") return workStore(call);
+  let store = WORK_STORES.get(call);
+  if (!store) {
+    store = workStore(call);
+    WORK_STORES.set(call, store);
+  }
+  return store;
+}
+
+function workStore(call, { now = () => Date.now() } = {}) {
+  const listeners = new Set();
+  let revision = 0;
+  const emit = () => {
+    revision += 1;
+    for (const listener of [...listeners]) {
+      try { listener(); } catch {}
+    }
+  };
+
+  const goals = new Map();
+  const skills = new Map();
+  const jobs = new Map();
+  const inflight = new Map();
+  const blank = () => ({ data: null, loading: false, error: null, loadedAt: 0 });
+  const entry = (map, key) => {
+    if (!map.has(key)) map.set(key, blank());
+    return map.get(key);
+  };
+
+  const invoke = async (name, args) => {
+    if (typeof call !== "function") throw new Error("Black 4 Core isn't connected.");
+    return contextUnwrap(await call(name, args));
+  };
+
+  const dedup = (key, fn) => {
+    if (inflight.has(key)) return inflight.get(key);
+    const pending = Promise.resolve().then(fn).finally(() => inflight.delete(key));
+    inflight.set(key, pending);
+    return pending;
+  };
+
+  // Reads into `map[key]`; a failed refresh keeps the last good answer beside its error.
+  const read = (map, kind, key, name, args, { force = false } = {}) => {
+    const state = entry(map, key);
+    if (!force && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
+    return dedup(`${kind}:${key}`, async () => {
+      state.loading = true;
+      state.error = null;
+      emit();
+      try {
+        const data = await invoke(name, args);
+        state.data = data ?? null;
+        state.loadedAt = now();
+        return state.data;
+      } catch (error) {
+        state.error = workErrorText(error);
+        throw error;
+      } finally {
+        state.loading = false;
+        emit();
+      }
+    });
+  };
+
+  const loadGoals = (businessId, options) => businessId
+    ? read(goals, "goals", businessId, "get_goals_and_jobs", { businessId }, options)
+    : Promise.resolve(null);
+
+  const loadSkills = (businessId, options) => businessId
+    ? read(skills, "skills", businessId, "get_business_skills", { businessId }, options)
+    : Promise.resolve(null);
+
+  const loadJob = (businessId, jobId, options) => (businessId && jobId)
+    ? read(jobs, "job", `${businessId}|${jobId}`, "get_standing_work", { standingWorkId: jobId, businessId }, options)
+    : Promise.resolve(null);
+
+  async function saveGoal(businessId, { goal, measure, details, path, expectedRevision } = {}) {
+    const saved = await invoke("save_goal", {
+      businessId,
+      goal: String(goal ?? "").trim(),
+      measure: String(measure ?? "").trim(),
+      ...(details !== undefined ? { details } : {}),
+      ...(path ? { path, expectedRevision } : {}),
+    });
+    if (!saved?.path || (saved.businessId && saved.businessId !== businessId)) {
+      throw new Error("Couldn't confirm the save. Check Goals before trying again.");
+    }
+    // A read started before the write cannot verify that it landed.
+    await inflight.get(`goals:${businessId}`)?.catch(() => {});
+    await loadGoals(businessId, { force: true }).catch(() => {});
+    return saved;
+  }
+
+  /** A new recurring or project job for this business; the lists re-read so it shows at once. */
+  async function createJob(businessId, { kind = "recurring", name, summary = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null } = {}) {
+    const isProject = kind === "project";
+    const answer = await invoke("create_standing_work", {
+      ...(isProject ? { kind: "project" } : {}),
+      name: String(name ?? "").trim(),
+      ...(summary && String(summary).trim() ? { summary: String(summary).trim() } : {}),
+      instructions: String(instructions ?? "").trim(),
+      businessIds: [businessId],
+      goalPaths,
+      approval,
+      ...(!isProject && schedule ? { schedule } : {}),
+      ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
+    });
+    await loadGoals(businessId, { force: true }).catch(() => {});
+    return answer?.job ?? null;
+  }
+
+  /** Pause, resume, block, or complete: the version comes from a fresh read, never from a cached list. */
+  async function setJobStatus(businessId, jobId, status) {
+    const fresh = await loadJob(businessId, jobId, { force: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    if (job.status === status) {
+      await loadGoals(businessId, { force: true }).catch(() => {});
+      return job;
+    }
+    const answer = await invoke("update_standing_work", { standingWorkId: jobId, expectedVersion: job.version, status });
+    await Promise.all([
+      loadGoals(businessId, { force: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Graduate a project job into a scheduled recurring job while preserving all linked threads and updates. */
+  async function graduateJob(businessId, jobId, schedule) {
+    const fresh = await loadJob(businessId, jobId, { force: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    const answer = await invoke("update_standing_work", {
+      standingWorkId: jobId,
+      expectedVersion: job.version,
+      kind: "recurring",
+      status: "active",
+      ...(schedule ? { schedule } : {}),
+    });
+    await Promise.all([
+      loadGoals(businessId, { force: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Who a job's reports are for (people: me, an email, a name or a user id; none: everyone). Fresh version, as above. */
+  async function setJobSendTo(businessId, jobId, sendTo) {
+    const fresh = await loadJob(businessId, jobId, { force: true });
+    const job = fresh?.job;
+    if (!job || typeof job.version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    const answer = await invoke("update_standing_work", { standingWorkId: jobId, expectedVersion: job.version, sendTo: [...sendTo] });
+    await Promise.all([
+      loadGoals(businessId, { force: true }).catch(() => {}),
+      loadJob(businessId, jobId, { force: true }).catch(() => {}),
+    ]);
+    return answer?.job ?? null;
+  }
+
+  /** Append a linked thread, living brief update, or PR/MR link to a job (no version lock races). */
+  async function recordActivity(businessId, jobId, payload = {}) {
+    const answer = await invoke("record_job_activity", {
+      standingWorkId: jobId,
+      ...(payload.threadUrl ? { threadUrl: payload.threadUrl } : {}),
+      ...(payload.channelName ? { channelName: payload.channelName } : {}),
+      ...(payload.threadTitle ? { threadTitle: payload.threadTitle } : {}),
+      ...(payload.updateKind ? { updateKind: payload.updateKind } : {}),
+      ...(payload.body ? { body: payload.body } : {}),
+      ...(payload.agent ? { agent: payload.agent } : {}),
+      ...(payload.linkUrl ? { linkUrl: payload.linkUrl } : {}),
+      ...(payload.linkLabel ? { linkLabel: payload.linkLabel } : {}),
+      ...(payload.linkKind ? { linkKind: payload.linkKind } : {}),
+      ...(payload.linkStatus ? { linkStatus: payload.linkStatus } : {}),
+      ...(payload.resolveUpdateId ? { resolveUpdateId: payload.resolveUpdateId } : {}),
+      ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
+    });
+    await Promise.all([
+      loadJob(businessId, jobId, { force: true }).catch(() => {}),
+      loadGoals(businessId, { force: true }).catch(() => {}),
+    ]);
+    return answer;
+  }
+  /** Turn skill folders on or off (or replay an undo); the answer is the business's skills afterwards. */
+  async function changeSkills(businessId, change = {}) {
+    const answer = await invoke("set_business_skills", {
+      businessId,
+      ...(Array.isArray(change.folders) && change.folders.length ? { folders: change.folders } : {}),
+      ...(Array.isArray(change.exceptions) && change.exceptions.length ? { exceptions: change.exceptions } : {}),
+    });
+    const state = entry(skills, businessId);
+    if (answer && Array.isArray(answer.folders)) {
+      state.data = answer;
+      state.loadedAt = now();
+      state.error = null;
+      emit();
+    } else {
+      await loadSkills(businessId, { force: true }).catch(() => {});
+    }
+    // A job's skill state follows the folders.
+    await loadGoals(businessId, { force: true }).catch(() => {});
+    return answer;
+  }
+
+  function invalidate(businessId) {
+    if (businessId) {
+      for (const map of [goals, skills]) map.delete(businessId);
+      for (const key of [...jobs.keys()]) if (key.startsWith(`${businessId}|`)) jobs.delete(key);
+    } else {
+      goals.clear();
+      skills.clear();
+      jobs.clear();
+    }
+    emit();
+  }
+
+  return {
+    goals: (businessId) => goals.get(businessId) ?? blank(),
+    skills: (businessId) => skills.get(businessId) ?? blank(),
+    job: (businessId, jobId) => jobs.get(`${businessId}|${jobId}`) ?? blank(),
+    loadGoals,
+    loadSkills,
+    loadJob,
+    saveGoal,
+    createJob,
+    setJobStatus,
+    graduateJob,
+    setJobSendTo,
+    recordActivity,
+    changeSkills,
+    invalidate,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    get revision() { return revision; },
+  };
+}
+
+/** The community's Buzz agents, so a job shows who runs it as Buzz shows that agent.
+ * Platform Control names a run's agent by its display name; a name two agents share matches neither. */
+function workAgentDirectory(ctx) {
+  const service = () => { try { return ctx?.reflect?.get?.("agents") ?? ctx?.agents ?? null; } catch { return null; } };
+  const list = () => { try { return service()?.snapshot?.()?.agents ?? []; } catch { return []; } };
+  return {
+    find(name) {
+      const wanted = String(name ?? "").trim().toLowerCase();
+      if (!wanted) return null;
+      const hits = list().filter((agent) => agent?.pubkey && String(agent.name ?? "").trim().toLowerCase() === wanted);
+      return hits.length === 1 ? { pubkey: hits[0].pubkey, name: hits[0].name, picture: hits[0].picture ?? null } : null;
+    },
+    /** Opens Buzz's own agent profile; false when this Buzz can't. */
+    open(pubkey) {
+      let nav;
+      try { nav = ctx?.reflect?.get?.("navigation") ?? ctx?.navigation; } catch { nav = null; }
+      if (!pubkey || typeof nav?.open !== "function") return false;
+      try {
+        void Promise.resolve(nav.open({ version: 1, kind: "page", pluginId: "buzz.agents", pageId: "agents", route: { version: 1, params: { agent: pubkey } } })).catch(() => {});
+        return true;
+      } catch { return false; }
+    },
+    subscribe(listener) {
+      try { return service()?.subscribe?.(listener) ?? (() => {}); } catch { return () => {}; }
+    },
+  };
+}
+
+/** Re-render on every store change. */
+function useWorkStore(React, store) {
+  const [, setTick] = React.useState(0);
+  React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), [store]);
+  return store.revision;
+}
+
+// ---- Black 4 Home: Buzz UI kit screens ---------------------------------------
+// The goals index shows outcomes. Open one goal to see the jobs behind it.
+// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw HTML controls.
+
+function homeScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const now = helpers.now ?? (() => Date.now());
+
+  function useGoals(businessId) {
+    useWorkStore(React, store);
+    React.useEffect(() => {
+      if (businessId) void store.loadGoals(businessId).catch(() => {});
+    }, [businessId]);
+    return store.goals(businessId);
+  }
+
+  const back = (onBack, label = "Back to Home") => h(ui.IconButton, { label, glyph: "back", onClick: onBack });
+
+  // ---- New goal / edit goal ---------------------------------------------------
+  function GoalForm({ businessId, goal = null, onDone, onCancel, openTab }) {
+    const [title, setTitle] = React.useState(goal?.title ?? "");
+    const [measure, setMeasure] = React.useState(goal?.description ?? "");
+    const [details, setDetails] = React.useState("");
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    const save = async (event) => {
+      event?.preventDefault?.();
+      if (saving) return;
+      const problem = workGoalFormError({ goal: title, measure });
+      if (problem) { setError(problem); return; }
+      setSaving(true);
+      setError("");
+      try {
+        const saved = await store.saveGoal(businessId, {
+          goal: title,
+          measure,
+          ...(goal ? { path: goal.path, expectedRevision: goal.revision } : details.trim() ? { details } : {}),
+        });
+        onDone?.(saved);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't save the goal."));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const header = h(ui.PanelHeader, {
+      title: goal ? "Change goal" : "New goal",
+      navigation: back(onCancel, "Cancel"),
+    });
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, null,
+        h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+          h(ui.TextField, { label: "Goal", description: "One line, like Grow online revenue.", rows: 2, maxLength: 200, value: title, onChange: setTitle, autoFocus: true, disabled: saving }),
+          h(ui.TextField, { label: "How you'd know", description: "The number that tells you it worked, like online revenue $41k to $51k a month.", rows: 3, value: measure, onChange: setMeasure, disabled: saving }),
+          goal
+            ? h(ui.QuietLine, { glyph: "bulb" },
+                "The goal's full write-up is a Context document. ",
+                openTab ? h(ui.Button, { size: "text", variant: "link", onClick: () => openTab("context", { params: { path: goal.path } }) }, "Open it in Context") : null)
+            : h(ui.TextField, { label: "Why it matters", optional: true, description: "Deadline, what counts, anything an agent should know.", rows: 5, value: details, onChange: setDetails, disabled: saving }),
+          error ? ui.ErrorLine(error) : null,
+          h(ui.Actions, null,
+            h(ui.Button, { variant: "prominent", loading: saving, onClick: save }, goal ? "Save goal" : "Add goal"),
+            h(ui.Button, { variant: "outline", disabled: saving, onClick: onCancel }, "Cancel")))));
+  }
+
+  function jobRow(job, onOpen) {
+    const health = workHealth(job);
+    const isProject = workIsProject(job);
+    const chips = [];
+    if (isProject) chips.push({ label: "Project", tone: "blue" });
+    if (isProject && Number(job.threadCount ?? 0) > 0) {
+      chips.push({ label: `${job.threadCount} thread${job.threadCount === 1 ? "" : "s"}` });
+    }
+    if (workMissingSkills(job).length) chips.push({ label: "Skills off", tone: "amber", glyph: "alert" });
+    return h(ui.SelectRow, {
+      key: job.id,
+      avatar: h(ui.GlyphTile, { glyph: isProject ? "sparkles" : "clock", tone: isProject ? "blue" : undefined }),
+      title: job.name,
+      subtitle: isProject ? (workBriefSummary(job, 140) || workResultText(job, now())) : workResultText(job, now()),
+      meta: health.word,
+      chips: chips.length ? chips : undefined,
+      onOpen: () => onOpen(job),
+    });
+  }
+
+  // ---- One goal ---------------------------------------------------------------
+  function GoalDetail({ businessId, goal, onBack, onEdit, openTab, openExternal }) {
+    const [showAllJobs, setShowAllJobs] = React.useState(false);
+    const jobs = (Array.isArray(goal.jobs) ? goal.jobs : []).slice()
+      .sort((a, b) => (workHealth(a).rank - workHealth(b).rank) || String(a.name).localeCompare(String(b.name)));
+    const projects = jobs.filter(workIsProject);
+    const recurring = jobs.filter((job) => !workIsProject(job));
+    const goalRef = goal.id || goal.path;
+    const openJob = (picked) => openTab?.("jobs", { params: { job: picked.id } });
+    const openAllInJobs = () => openTab?.("jobs", { params: { goal: goalRef, view: "list" } });
+    const VISIBLE_LIMIT = 6;
+    const visibleRecurring = showAllJobs ? recurring : recurring.slice(0, VISIBLE_LIMIT);
+    const hiddenRecurring = Math.max(0, recurring.length - visibleRecurring.length);
+    const header = h(ui.PanelHeader, {
+      title: goal.title || goal.path,
+      navigation: back(onBack),
+      actions: h(ui.Button, { size: "sm", variant: "subtle", onClick: onEdit }, "Edit"),
+    });
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, null,
+        goal.description ? ui.Paragraph(goal.description) : ui.Line("No measure yet: say how you'd know it worked."),
+        h(ui.ChipRow, null,
+          h(ui.Chip, { label: `${jobs.length} job${jobs.length === 1 ? "" : "s"}`, glyph: "clock", tone: jobs.length ? "blue" : "neutral" }),
+          h(ui.StatusBadge, { tone: workGoalTone(goal) }, workGoalSummary(goal))),
+        h(ui.Actions, null,
+          jobs.length && openTab
+            ? h(ui.Button, { size: "sm", variant: "prominent", onClick: openAllInJobs }, `Open ${jobs.length} job${jobs.length === 1 ? "" : "s"} in Jobs`)
+            : null,
+          goal.path && openTab
+            ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openTab("context", { params: { path: goal.path } }) }, "Goal doc")
+            : null,
+          h(ui.Button, { size: "sm", variant: jobs.length ? "outline" : "prominent", onClick: () => openTab?.("jobs", { params: { newJob: goal.path } }) }, "New job")),
+        projects.length
+          ? h(ui.ListGroup, {
+              label: "Projects toward this goal",
+              hint: "Ad-hoc, multi-thread initiatives working toward a finish line.",
+              count: projects.length,
+            },
+              ...projects.map((job) => jobRow(job, openJob)))
+          : null,
+        recurring.length
+          ? h(ui.ListGroup, {
+              label: projects.length ? "Recurring jobs toward this goal" : "Jobs toward this goal",
+              hint: "Ongoing routines that run on a schedule toward this goal.",
+              count: recurring.length,
+              trailing: hiddenRecurring > 0 && openTab
+                ? h(ui.Button, { size: "text", variant: "link", onClick: openAllInJobs }, "See all in Jobs")
+                : null,
+            },
+              ...visibleRecurring.map((job) => jobRow(job, openJob)),
+              hiddenRecurring > 0
+                ? h(ui.SelectRow, {
+                    key: "show-more",
+                    title: `Show ${hiddenRecurring} more job${hiddenRecurring === 1 ? "" : "s"}`,
+                    subtitle: "Or open in Jobs to search and filter",
+                    meta: `${recurring.length} total`,
+                    quiet: true,
+                    onOpen: () => setShowAllJobs(true),
+                  })
+                : null)
+          : null,
+        !jobs.length ? ui.Line("No job works toward this goal yet.") : null));
+  }
+
+  // ---- Home overview ------------------------------------------------------------
+  function HomeView({ businessId, business, registerCommands, params = {}, openTab, openExternal }) {
+    const state = useGoals(businessId);
+    const [view, setView] = React.useState(() => (params?.goal ? { kind: "goal", ref: params.goal } : null));
+    React.useEffect(() => {
+      if (!registerCommands) return;
+      registerCommands({ getParams: () => view?.ref ? { goal: view.ref } : {} });
+      return () => registerCommands(null);
+    }, [registerCommands, view?.ref]);
+    React.useEffect(() => { if (params?.goal) setView({ kind: "goal", ref: params.goal }); }, [params?.goal]);
+
+    if (!businessId) {
+      return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "search", title: "Pick a business", description: "Choose a business at the top to see its goals and jobs.", frame: "none" }));
+    }
+    const data = state.data;
+    if (!data && state.loading) return h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" }));
+    if (!data && state.error) {
+      return h(ui.PanelBody, null, h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }));
+    }
+
+    const goal = view?.ref ? workFindGoal(data, view.ref) : null;
+    if (view?.kind === "new") {
+      return h(GoalForm, { businessId, openTab, onCancel: () => setView(null),
+        onDone: (saved) => setView({ kind: "goal", ref: saved.path }) });
+    }
+    if (view?.kind === "edit" && goal) {
+      return h(GoalForm, { businessId, goal, openTab, onCancel: () => setView({ kind: "goal", ref: goal.id }), onDone: () => setView({ kind: "goal", ref: goal.id }) });
+    }
+    if (view?.kind === "goal" && goal) {
+      return h(GoalDetail, {
+        businessId, goal, openTab, openExternal,
+        onBack: () => setView(null),
+        onEdit: () => setView({ kind: "edit", ref: goal.id }),
+      });
+    }
+
+    const goals = Array.isArray(data?.goals) ? data.goals : [];
+
+    return h(ui.PanelBody, null,
+      state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }) : null,
+      goals.length
+        ? h(ui.ListGroup, { label: "Goals", count: goals.length },
+            ...goals.map((entry) => {
+              const goalJobs = Array.isArray(entry.jobs) ? entry.jobs : [];
+              const attentionCount = goalJobs.filter(workNeedsAttention).length;
+              const chips = goalJobs.length
+                ? [
+                    { label: `${goalJobs.length} job${goalJobs.length === 1 ? "" : "s"}`, glyph: "clock" },
+                    ...(attentionCount > 0 ? [{ label: `${attentionCount} need${attentionCount === 1 ? "s" : ""} attention`, tone: "amber", glyph: "alert" }] : []),
+                  ]
+                : [];
+              return h(ui.SelectRow, {
+                key: entry.id || entry.path,
+                avatar: h(ui.GlyphTile, { glyph: "radar", tone: workGoalTone(entry) === "ok" ? "green" : (attentionCount > 0 ? "amber" : undefined) }),
+                title: entry.title || entry.path,
+                subtitle: entry.description || "No measure yet",
+                meta: workGoalWord(entry),
+                chips: chips.length ? chips : undefined,
+                onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
+              });
+            }))
+        : h(ui.EmptyState, {
+            glyph: "bulb",
+            title: "No goals yet",
+            description: "Write down what the business is trying to achieve. Agents read goals before they work.",
+            frame: "none",
+            action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
+          }),
+      goals.length ? h(ui.Actions, null, h(ui.Button, { variant: "outline", size: "sm", onClick: () => setView({ kind: "new" }) }, "New goal")) : null);
+  }
+
+  return { HomeView, GoalForm, GoalDetail };
+}
+
+// ---- Black 4 Jobs & Skills: Buzz UI kit screens ------------------------------
+// Projects and recurring jobs for the business (living brief, embedded live Buzz
+// threads, reviews, reports, pause/resume, and skill folders). Drawn strictly
+// with kit/buzz-ui.js.
+
+const JOBS_RUN_WORD = Object.freeze({
+  running: "Running", expired: "Timed out", succeeded: "Done", partial: "Partly done",
+  failed: "Failed", skipped: "Skipped", stopped: "Stopped",
+});
+
+// Remember the viewer's last-opened job & filter per business so navigating to a
+// Buzz channel and hitting Back returns to the exact job they were working on.
+const JOBS_LAST_STATE = new Map();
+
+function jobsReadRemembered(businessId) {
+  if (!businessId) return null;
+  if (JOBS_LAST_STATE.has(businessId)) return JOBS_LAST_STATE.get(businessId);
+  try {
+    const raw = globalThis.sessionStorage?.getItem?.(`black4:workspace:jobs:last:${businessId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      JOBS_LAST_STATE.set(businessId, parsed);
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function jobsWriteRemembered(businessId, patch) {
+  if (!businessId) return;
+  const next = { ...(jobsReadRemembered(businessId) ?? {}), ...patch };
+  JOBS_LAST_STATE.set(businessId, next);
+  try {
+    globalThis.sessionStorage?.setItem?.(`black4:workspace:jobs:last:${businessId}`, JSON.stringify(next));
+  } catch {}
+}
+
+// The quick link stores only the public thread address. Never infer
+// visibility from a cached channel name or copy private message text.
+export function workspacePublicThread(session, current) {
+  if (!/^[a-f0-9]{64}$/i.test(current?.rootId ?? "")) return null;
+  let channel;
+  try { channel = session?.channels?.list?.()?.channels?.find(c => c.id === current.channelId); } catch { return null; }
+  if (!channel || channel.visibility !== "public" || !["stream", "forum"].includes(channel.channelType)
+    || channel.private || channel.hidden || channel.cached || channel.metadataPending || channel.metadataCached) return null;
+  return "buzz://message?channel=" + encodeURIComponent(channel.id) + "&id=" + current.rootId;
+}
+
+function jobsScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const now = helpers.now ?? (() => Date.now());
+  const agents = helpers.agents ?? { find: () => null, open: () => false, subscribe: () => () => {} };
+  const reviewsStore = helpers.reviewsStore ?? null;
+  const reportsStore = helpers.reportsStore ?? null;
+  const openChannel = typeof helpers.openChannel === "function" ? helpers.openChannel : null;
+  const openChannelBesidePanel = typeof helpers.openChannelBesidePanel === "function" ? helpers.openChannelBesidePanel : null;
+  const activeConversation = typeof helpers.activeConversation === "function" ? helpers.activeConversation : null;
+  const subscribeConversation = typeof helpers.subscribeConversation === "function" ? helpers.subscribeConversation : null;
+  const openPanelUrl = typeof helpers.openPanelUrl === "function" ? helpers.openPanelUrl : null;
+  const HostThread = typeof helpers.Thread === "function" ? helpers.Thread : null;
+  const ReviewDock = typeof helpers.ReviewDock === "function" ? helpers.ReviewDock : null;
+  const BrowserView = typeof helpers.BrowserView === "function" ? helpers.BrowserView : null;
+  const toast = typeof helpers.toast === "function" ? helpers.toast : null;
+  const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
+
+  function useActiveConversation() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => (subscribeConversation ? subscribeConversation(() => setTick((n) => n + 1)) : undefined), []);
+    return activeConversation ? activeConversation() : null;
+  }
+
+  function useAgents() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => agents.subscribe(() => setTick((n) => n + 1)), []);
+  }
+  function useReviews(businessId) {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => (reviewsStore ? reviewsStore.subscribe(() => setTick((n) => n + 1)) : undefined), []);
+    React.useEffect(() => {
+      if (!businessId || !reviewsStore) return;
+      const refresh = () => { void reviewsStore.load(businessId, { force: true }).catch(() => {}); };
+      refresh();
+      return helpers.onReviewReturn?.(refresh);
+    }, [businessId]);
+    return businessId && reviewsStore ? (reviewsStore.stateOf(businessId)?.reviews ?? []) : [];
+  }
+
+  // One job's own outputs: its reports (newest first) and the changes it asked people to decide.
+  // Read per job, so a busy business's other work never pushes them out of the list.
+  function useJobOutputs(businessId, jobId) {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => {
+      const offs = [reviewsStore?.subscribe?.(() => setTick((n) => n + 1)), reportsStore?.subscribe?.(() => setTick((n) => n + 1))];
+      return () => { for (const off of offs) { try { if (typeof off === "function") off(); } catch {} } };
+    }, []);
+    const refresh = () => {
+      if (!businessId || !jobId) return;
+      if (reviewsStore) void reviewsStore.load(businessId, { force: true, kind: "review", filters: { job: jobId } }).catch(() => {});
+      if (reportsStore) void reportsStore.load(businessId, { force: true, who: "all", job: jobId }).catch(() => {});
+    };
+    React.useEffect(() => {
+      refresh();
+      return helpers.onReviewReturn?.(refresh);
+    }, [businessId, jobId]);
+    const reviews = businessId && jobId ? reviewsStore?.stateOf?.(businessId, { kind: "review", filters: { job: jobId } }) ?? null : null;
+    const reports = businessId && jobId ? reportsStore?.stateOf?.(businessId, "all", jobId) ?? null : null;
+    return {
+      reviews: reviews?.loaded ? (reviews.reviews ?? []) : null,
+      reports: reports?.reports ?? [],
+      reportsLoaded: Boolean(reports?.loaded),
+      error: reviews?.error || reports?.error,
+      refresh,
+    };
+  }
+
+  // A refresh that failed after the list already loaded (a passing network blip, often the sign-in
+  // refresh): a quiet line with Retry, not a red error over jobs that are still right there.
+  const staleLine = (retry) => h(ui.Stack, { gap: 1 },
+    h(ui.QuietLine, { glyph: "refresh" }, "Couldn't refresh just now. Showing what last loaded."),
+    h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: retry }, "Retry")));
+  const back = (onBack, label = "Back to jobs") => h(ui.IconButton, { label, glyph: "back", onClick: onBack });
+
+  function jobRow(job, onOpen, selected = false, session = null, businessReviews = [], goalsData = null, { compact = false } = {}) {
+    const health = workHealth(job);
+    const isProject = workIsProject(job);
+    const channel = workResolveChannel(job, session);
+    const jobRev = workJobReviews(job.id, businessReviews);
+    const goalLabels = workGoalLabelsForJob(goalsData, job);
+    const threads = Number(job.threadCount ?? (channel ? 1 : 0));
+    const links = Number(job.linkCount ?? 0);
+    const subtitle = isProject
+      ? (workBriefSummary(job, 140) || workResultText(job, now()))
+      : [workResultText(job, now()), channel ? channel.label : null].filter(Boolean).join(" · ");
+    const chips = [];
+    if (isProject) {
+      chips.push({ label: "Project", tone: "blue" });
+      if (threads > 0) chips.push({ label: `${threads} thread${threads === 1 ? "" : "s"}` });
+      if (!compact && links > 0) chips.push({ label: `${links} link${links === 1 ? "" : "s"}` });
+    }
+    if (!compact && goalLabels.length > 0) {
+      chips.push({ label: goalLabels[0].shortTitle, glyph: "radar", title: goalLabels[0].title });
+      if (goalLabels.length > 1) chips.push({ label: `+${goalLabels.length - 1} goal${goalLabels.length === 2 ? "" : "s"}` });
+    }
+    if (workMissingSkills(job).length) chips.push({ label: "Skills off", tone: "amber", glyph: "alert" });
+    if (jobRev.waiting > 0) chips.push({ label: `${jobRev.waiting} review${jobRev.waiting === 1 ? "" : "s"} waiting`, tone: "amber" });
+    const leading = isProject
+      ? h(ui.GlyphTile, { glyph: "sparkles", tone: "blue" })
+      : (agentAvatar(agents.find(job.latestUpdate?.agent ?? job.lastResult?.agent)) ?? h(ui.GlyphTile, { glyph: "clock" }));
+    return h(ui.SelectRow, {
+      key: job.id,
+      avatar: leading,
+      title: job.name,
+      subtitle,
+      meta: health.word,
+      selected,
+      chips: chips.length ? chips : undefined,
+      onOpen: () => onOpen(job),
+    });
+  }
+
+  // ---- Embedded live Buzz thread pane beside the persistent job brief --------
+  function JobThreadPane({
+    thread,
+    session,
+    narrow = false,
+    reviewsCount = 0,
+    waitingReviews = 0,
+    onSwitchToReviews = null,
+    onOpenInChannel,
+    onNewInChannel,
+    onClose,
+  }) {
+    const channelLabel = thread.label || (thread.name ? `#${thread.name}` : "Linked thread");
+    const header = h(ui.PanelHeader, {
+      title: thread.title || channelLabel,
+      meta: ui.Caption(channelLabel),
+      navigation: narrow ? h(ui.IconButton, { label: "Back to job brief", glyph: "back", onClick: onClose }) : undefined,
+      actions: h(ui.Actions, null,
+        reviewsCount > 0 && onSwitchToReviews
+          ? h(ui.Button, { size: "sm", variant: waitingReviews > 0 ? "prominent" : "outline", onClick: onSwitchToReviews },
+              waitingReviews > 0 ? `Reviews (${waitingReviews} waiting)` : `Reviews (${reviewsCount})`)
+          : null,
+        onNewInChannel
+          ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => onNewInChannel(thread) }, `New in ${channelLabel}`)
+          : null,
+        onOpenInChannel
+          ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => onOpenInChannel(thread) }, "Open in Channels")
+          : null,
+        !narrow && onClose
+          ? h(ui.IconButton, { label: "Close thread pane", glyph: "x", onClick: onClose })
+          : null),
+    });
+    return h(ui.Subview, { header },
+      h(ui.Fill, null, h(HostThread, {
+        key: `${thread.channelId}:${thread.messageId}`,
+        session,
+        scope: session.scope,
+        channelId: thread.channelId,
+        channelName: (thread.name || channelLabel).replace(/^#/, ""),
+        messageId: thread.messageId,
+      })));
+  }
+
+  // ---- Embedded Report pane beside the persistent job brief ------------------
+  function JobReportPane({
+    report,
+    hasThread = false,
+    narrow = false,
+    onSwitchToThread,
+    onOpenInReports,
+    onOpenExternal,
+    onClose,
+  }) {
+    const header = h(ui.PanelHeader, {
+      title: report.title || "Report",
+      meta: ui.Caption(reviewsTabFormatAge(report.updatedAt) || "Report"),
+      navigation: narrow ? h(ui.IconButton, { label: "Back to job brief", glyph: "back", onClick: onClose }) : undefined,
+      actions: h(ui.Actions, null,
+        hasThread && onSwitchToThread
+          ? h(ui.Button, { size: "sm", variant: "subtle", onClick: onSwitchToThread }, "Thread")
+          : null,
+        onOpenInReports
+          ? h(ui.Button, { size: "sm", variant: "outline", onClick: onOpenInReports }, "Open in Reports")
+          : null,
+        !narrow && onClose
+          ? h(ui.IconButton, { label: "Close report pane", glyph: "x", onClick: onClose })
+          : null),
+    });
+    if (BrowserView && report.reviewUrl) {
+      return h(ui.Subview, { header },
+        h(ui.Fill, null, h(BrowserView, {
+          key: report.reviewUrl,
+          url: report.reviewUrl,
+          storage: "black4-review-work",
+          label: report.title || "Report",
+        })));
+    }
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, null,
+        report.latestNote ? h(ui.ContextBox, { label: "Summary" }, ui.Paragraph(report.latestNote)) : null,
+        report.reviewUrl && onOpenExternal
+          ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", onClick: () => onOpenExternal(report.reviewUrl) }, "Open report"))
+          : null));
+  }
+
+  // ---- One job ------------------------------------------------------------------
+  function JobDetail({
+    businessId,
+    jobId,
+    session = null,
+    compact = true,
+    listHidden = false,
+    onShowList = null,
+    onThreadPaneChange = null,
+    linkDraft = null,
+    onClearLinkDraft,
+    onBack,
+    onSkills,
+    openTab,
+    openExternal,
+  }) {
+    useWorkStore(React, store);
+    useAgents();
+    const currentConv = useActiveConversation();
+    const businessReviews = useReviews(businessId);
+    const outputs = useJobOutputs(businessId, jobId);
+    React.useEffect(() => { void store.loadJob(businessId, jobId).catch(() => {}); }, [businessId, jobId]);
+    const goalsData = store.goals(businessId).data;
+    const summary = workFindJob(goalsData, jobId);
+    const fullState = store.job(businessId, jobId);
+    const full = fullState.data?.job ?? null;
+    const job = summary && full ? { ...summary, ...full } : (summary ?? full);
+
+    const [confirming, setConfirming] = React.useState(false);
+    const [graduating, setGraduating] = React.useState(false);
+    const [gradCadence, setGradCadence] = React.useState("weekly");
+    const [logging, setLogging] = React.useState(false);
+    const [logKind, setLogKind] = React.useState("note");
+    const [logBody, setLogBody] = React.useState("");
+    const [pendingThread, setPendingThread] = React.useState(null);
+    const [logThreadUrl, setLogThreadUrl] = React.useState("");
+    const [logLinkUrl, setLogLinkUrl] = React.useState("");
+    const [logLinkLabel, setLogLinkLabel] = React.useState("");
+    const [resolving, setResolving] = React.useState(null); // { id, body, kind, threadUrl }
+    const [resolveNote, setResolveNote] = React.useState("");
+    const [recentResolved, setRecentResolved] = React.useState(null); // { item, note }
+    const [showResolved, setShowResolved] = React.useState(false);
+    const [showDecidedReviews, setShowDecidedReviews] = React.useState(false);
+    const [expandedRun, setExpandedRun] = React.useState(null);
+    const [showPrompt, setShowPrompt] = React.useState(false);
+    // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
+    const [activePane, setActivePane] = React.useState(null);
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [navFailure, setNavFailure] = React.useState(null); // { target, reason, canOpenChannel }
+    const navReqRef = React.useRef(0);
+    const [adding, setAdding] = React.useState("");
+    const [sending, setSending] = React.useState(false);
+    const [sendError, setSendError] = React.useState("");
+
+    React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
+
+    // Reset per-job transient drawers cleanly when switching jobs.
+    React.useEffect(() => {
+      setConfirming(false);
+      setGraduating(false);
+      setLogging(false);
+      setResolving(null);
+      setResolveNote("");
+      setRecentResolved(null);
+      setShowResolved(false);
+      setShowDecidedReviews(false);
+      setShowPrompt(false);
+      setExpandedRun(null);
+      setActivePane(null);
+      setNavFailure(null);
+      setError("");
+    }, [businessId, jobId]);
+
+    const runs = (Array.isArray(fullState.data?.runs) ? fullState.data.runs : []).slice(0, compact ? 5 : 10)
+      .map((run) => workRunResult(run, businessId, session));
+    const updates = Array.isArray(fullState.data?.updates) ? fullState.data.updates : [];
+    const links = Array.isArray(fullState.data?.links) ? fullState.data.links : [];
+    const threads = workJobThreads(fullState.data, businessId, session, jobId);
+    const channel = job ? workResolveChannel(job, session) : null;
+    const isProject = job ? workIsProject(job) : false;
+    // Job's own reviews & reports (computed early so unified right pane can switch cleanly across Reviews, Threads & Reports).
+    const jobRev = job ? workJobReviews(job.id, outputs.reviews ?? businessReviews) : { total: 0, waiting: 0, items: [] };
+    const waiting = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) > 0);
+    const inMotionReviews = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) === 0 && Number(rev.pendingExecution ?? 0) > 0);
+    const decidedReviews = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) === 0 && Number(rev.pendingExecution ?? 0) === 0);
+    const reports = job ? reportsLatestForJob(outputs.reports, job.id) : { latest: null, count: 0, unread: 0, items: [] };
+    const latest = reports.latest;
+
+    // Resolve and deduplicate Buzz threads (prefers titled entries, drops duplicate keys
+    // and untitled channel-root stubs when specific threads exist in that channel).
+    const resolvedThreads = workDedupeThreads(threads, channel, session).map((entry) => ({
+      ...entry,
+      canEmbed: Boolean(entry.messageId && HostThread && session),
+    }));
+
+    const canEmbedThread = Boolean(!compact && HostThread && session);
+    const embeddable = resolvedThreads.filter((t) => t.canEmbed);
+    let activeThread = null;
+    let activeReport = null;
+    if (!compact && activePane?.kind !== "closed") {
+      if (activePane?.kind === "report") {
+        activeReport = (reports.items ?? []).find((r) => r.id === activePane.reportId) ?? null;
+      } else if (activePane?.kind === "thread" && canEmbedThread) {
+        activeThread = embeddable.find((t) => t.key === activePane.key) ?? null;
+        if (!activeThread && activePane.key?.includes(":")) {
+          const [chId, msgId] = activePane.key.split(":");
+          if (chId && msgId) {
+            const parsed = workResolveThread({ channelId: chId, threadId: msgId }, session);
+            if (parsed) activeThread = { ...parsed, key: activePane.key, title: parsed.label, canEmbed: true };
+          }
+        }
+      } else if (!activePane) {
+        if (isProject && canEmbedThread && embeddable.length > 0) activeThread = embeddable[0];
+      }
+    }
+
+    const paneOpen = Boolean(activeThread || activeReport);
+    React.useEffect(() => {
+      onThreadPaneChange?.(paneOpen);
+    }, [paneOpen, onThreadPaneChange]);
+
+    // Jump straight into a Buzz thread (inline with its composer) or channel while keeping
+    // this Job pinned beside it. Verifies the navigation result and surfaces Retry / Open channel
+    // on failure instead of silently dropping to the channel or doing nothing.
+    const openChannelKeepJob = (target, { channelOnly = false } = {}) => {
+      if (!target?.channelId) return;
+      const seq = ++navReqRef.current;
+      setNavFailure(null);
+      const jobPanelUrl = businessId && jobId
+        ? panelUrlFor({ tab: "jobs", businessId, params: { job: jobId } })
+        : null;
+      const req = {
+        channelId: target.channelId,
+        ...(channelOnly ? {} : { messageId: target.messageId }),
+        panelUrl: jobPanelUrl,
+      };
+      if (openChannelBesidePanel) {
+        void Promise.resolve(openChannelBesidePanel(req)).then((res) => {
+          if (seq !== navReqRef.current || res?.superseded) return;
+          const ok = res === true || res?.ok === true;
+          if (!ok) {
+            setNavFailure({
+              target,
+              reason: res?.reason || "inaccessible",
+              canOpenChannel: !channelOnly && Boolean(res?.canOpenChannel && target.channelId),
+            });
+          }
+        }).catch(() => {
+          if (seq !== navReqRef.current) return;
+          setNavFailure({
+            target,
+            reason: "inaccessible",
+            canOpenChannel: !channelOnly && Boolean(target.channelId),
+          });
+        });
+        return;
+      }
+      if (!openChannel) return;
+      const fallbackReq = channelOnly ? { channelId: target.channelId } : target;
+      void Promise.resolve(openChannel(fallbackReq)).then((res) => {
+        if (seq !== navReqRef.current || res?.superseded) return;
+        const ok = res !== false && res?.ok !== false;
+        if (!ok) {
+          setNavFailure({
+            target,
+            reason: res?.reason || "inaccessible",
+            canOpenChannel: !channelOnly && Boolean(target.channelId),
+          });
+          return;
+        }
+        if (openPanelUrl && businessId && jobId) {
+          openPanelUrl(workWebUrl(businessId, { jobId }));
+        }
+      });
+    };
+
+    const openThreadOrEmbed = (target) => {
+      if (!target?.channelId) return;
+      if (canEmbedThread && target.messageId) {
+        setActivePane({ kind: "thread", key: `${target.channelId}:${target.messageId}` });
+        return;
+      }
+      openChannelKeepJob(target);
+    };
+
+    if (!job) {
+      const nav = onBack ? back(onBack) : undefined;
+      if (fullState.loading) return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) }, h(ui.PanelBody, { narrow: !compact }, h(ui.Skeleton, { layout: "item" })));
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Job", navigation: nav }) },
+        h(ui.PanelBody, { narrow: !compact },
+          fullState.error
+            ? h(ui.Failure, { message: fullState.error, retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) })
+            : h(ui.EmptyState, { glyph: "search", title: "This job isn't here", description: "It may have been removed, or it doesn't cover this business.", frame: "none" })));
+    }
+
+    const paused = job.status === "paused";
+    const done = job.status === "done";
+    const blocked = job.status === "blocked";
+    const others = (Array.isArray(full?.businesses) ? full.businesses : []).filter((entry) => entry.id !== businessId);
+    const goalLabels = workGoalLabelsForJob(goalsData, job);
+
+    const change = async (status) => {
+      setBusy(true);
+      setError("");
+      try {
+        await store.setJobStatus(businessId, jobId, status);
+        setConfirming(false);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't change the job."));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const submitActivity = async (event) => {
+      event?.preventDefault?.();
+      if (!logBody.trim() && !logThreadUrl.trim() && !logLinkUrl.trim()) {
+        setError("Add an update, a Buzz thread link, or an artifact link.");
+        return;
+      }
+      setBusy(true);
+      setError("");
+      try {
+        await store.recordActivity(businessId, jobId, {
+          ...(logBody.trim() ? { updateKind: logKind, body: logBody.trim() } : {}),
+          ...(logThreadUrl.trim() ? { threadUrl: logThreadUrl.trim() } : {}),
+          ...(logLinkUrl.trim() ? { linkUrl: logLinkUrl.trim(), linkLabel: logLinkLabel.trim() || logLinkUrl.trim(), linkKind: /\/pull\/|\/merge_requests\//i.test(logLinkUrl) ? "pr" : "link" } : {}),
+        });
+        setLogBody("");
+        setLogThreadUrl("");
+        setLogLinkUrl("");
+        setLogLinkLabel("");
+        setLogging(false);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't save that update."));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const attachIncomingThread = async () => {
+      if (!linkDraft?.url) return;
+      setBusy(true);
+      setError("");
+      try {
+        await store.recordActivity(businessId, jobId, {
+          threadUrl: linkDraft.url,
+          channelName: linkDraft.channelName || undefined,
+          threadTitle: linkDraft.title || undefined,
+        });
+        onClearLinkDraft?.();
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't link that thread."));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const reopenQuestion = async (item) => {
+      if (!item?.body) return;
+      setBusy(true);
+      setError("");
+      try {
+        await store.recordActivity(businessId, jobId, {
+          updateKind: item.kind === "blocker" ? "blocker" : "question",
+          body: item.body,
+          ...(item.threadUrl ? { threadUrl: item.threadUrl } : {}),
+        });
+        setRecentResolved(null);
+        toast?.({ message: "Reopened open question." });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't reopen that item."));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const confirmResolve = async (event) => {
+      event?.preventDefault?.();
+      if (!resolving?.id) return;
+      setBusy(true);
+      setError("");
+      const target = resolving;
+      const note = resolveNote.trim();
+      try {
+        await store.recordActivity(businessId, jobId, {
+          resolveUpdateId: target.id,
+          ...(note ? { updateKind: "decision", body: `Resolved: ${target.body} — ${note}` } : {}),
+          ...(target.threadUrl ? { threadUrl: target.threadUrl } : {}),
+        });
+        setResolving(null);
+        setResolveNote("");
+        setRecentResolved({ item: target, note });
+        const short = target.body.length > 56 ? `${target.body.slice(0, 55)}…` : target.body;
+        toast?.({
+          message: `Resolved: ${short}`,
+          action: { label: "Reopen", onClick: () => void reopenQuestion(target) },
+        });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't resolve that item."));
+      } finally {
+        setBusy(false);
+      }
+    };
+    const doGraduate = async () => {
+      setBusy(true);
+      setError("");
+      try {
+        await store.graduateJob(businessId, jobId, workSchedule(gradCadence));
+        setGraduating(false);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't make this job recurring."));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    // Reports go to: the people this job's reports are for (Platform Control sendTo). Nobody named: everyone.
+    const sendTo = Array.isArray(full?.sendTo) ? full.sendTo : [];
+    const saveSendTo = async (next) => {
+      setSending(true);
+      setSendError("");
+      try {
+        await store.setJobSendTo(businessId, jobId, next);
+        setAdding("");
+      } catch (err) {
+        setSendError(String(err?.message ?? err ?? "Black 4 couldn't change who gets this job's reports."));
+      } finally {
+        setSending(false);
+      }
+    };
+    const addPerson = () => {
+      const who = adding.trim();
+      if (!who || sending) return;
+      void saveSendTo([...sendTo.map((person) => person.userId), who]);
+    };
+    const sendToSection = !compact && full
+      ? h(ui.Stack, { gap: 2 },
+          h(ui.SectionTitle, { title: "Reports go to" }),
+          sendError ? ui.ErrorLine(sendError) : null,
+          h(ui.Group, null,
+            ...(sendTo.length
+              ? sendTo.map((person) => h(ui.Row, {
+                  key: person.userId,
+                  icon: h(ui.Glyph, { name: "user" }),
+                  title: person.name || person.email || person.userId,
+                  description: person.name && person.email ? person.email : undefined,
+                  trailing: h(ui.IconButton, { label: `Stop sending to ${person.name || person.email || "them"}`, glyph: "x", disabled: sending,
+                    onClick: () => void saveSendTo(sendTo.filter((other) => other.userId !== person.userId).map((other) => other.userId)) }),
+                }))
+              : [h(ui.Row, { key: "everyone", icon: h(ui.Glyph, { name: "people" }), title: "Everyone who can see this business", description: "Name people to send its reports to them alone." })]),
+            h(ui.Row, {
+              key: "add",
+              title: h(ui.Input, { controlSize: "sm", value: adding, placeholder: "Add a person: name or email", "aria-label": "Add a person to send reports to",
+                disabled: sending, onChange: (event) => setAdding(event.target.value), onKeyDown: (event) => { if (event.key === "Enter") addPerson(); } }),
+              trailing: h(ui.Button, { size: "sm", variant: "outline", loading: sending, disabled: !adding.trim(), onClick: addPerson }, "Add"),
+            })))
+      : null;
+
+    // Beside a conversation the panel is ~420px wide: one primary action, the rest in "…".
+    const compactPrimary = isProject
+      ? h(ui.Button, { size: "sm", variant: done ? "prominent" : "outline", loading: busy, onClick: () => change(done ? "active" : "done") }, done ? "Reopen" : "Mark done")
+      : paused
+        ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, "Resume")
+        : h(ui.Button, { size: "sm", variant: logging ? "prominent" : "outline", disabled: busy, onClick: () => setLogging((v) => !v) }, logging ? "Close log" : "Log update");
+    const compactMenu = [
+      ...(isProject ? [{ label: logging ? "Close log" : "Log update", onSelect: () => setLogging((v) => !v) }] : []),
+      ...(isProject && !done ? [{ label: blocked ? "Unblock" : "Mark blocked", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
+      ...(isProject && !graduating ? [{ label: "Make it recurring", onSelect: () => setGraduating(true) }] : []),
+      ...(!isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
+      ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
+    ];
+    const header = compact ? h(ui.PanelHeader, {
+      title: isProject ? "Project" : "Job",
+      navigation: onBack ? back(onBack) : undefined,
+      actions: h(ui.Actions, null, compactPrimary, compactMenu.length ? h(ui.Menu, { label: "More job actions", items: compactMenu, variant: "ghost" }) : null),
+    }) : h(ui.PanelHeader, {
+      title: job.name,
+      navigation: onBack
+        ? back(onBack)
+        : (listHidden && onShowList ? back(onShowList, "Show all jobs") : undefined),
+      actions: h(ui.Actions, null,
+        isProject
+          ? h(ui.Button, { size: "sm", variant: done ? "prominent" : "outline", loading: busy, onClick: () => change(done ? "active" : "done") }, done ? "Reopen" : "Mark done")
+          : null,
+        isProject && !done
+          ? h(ui.Button, { size: "sm", variant: "subtle", loading: busy, onClick: () => change(blocked ? "active" : "blocked") }, blocked ? "Unblock" : "Blocked")
+          : null,
+        !isProject
+          ? (paused
+              ? h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: () => change("active") }, "Resume")
+              : h(ui.Button, { size: "sm", variant: "subtle", disabled: busy || confirming, onClick: () => setConfirming(true) }, "Pause"))
+          : null,
+        h(ui.Button, { size: "sm", variant: logging ? "prominent" : "outline", disabled: busy, onClick: () => setLogging((v) => !v) }, logging ? "Close log" : "Log update"),
+        !compact && openExternal
+          ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(workWebUrl(businessId, { jobId })) }, "Open on web")
+          : null),
+    });
+
+    const health = workHealth(job);
+    const missing = workMissingSkills(job);
+    const skills = Array.isArray(job.skills) ? job.skills : [];
+    const openQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && !u.resolvedAt);
+    const resolvedQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && Boolean(u.resolvedAt));
+    const activity = updates.filter(u => u.kind !== "question" && u.kind !== "blocker");
+    const recent = activity.slice(0, 3);
+    const timeline = activity.slice(3);
+    const jobChannels = workJobChannels(threads, channel, session);
+    const suggestions = isProject && !fullState.error && !linkDraft && !logging && !resolving && !busy && !pendingThread
+      ? workProjectSuggestions(fullState.data, goalsData, businessId, jobId) : [];
+    const threadSubtitle = item => {
+      const source = item.title !== item.label ? item.label : item.messageId ? "Linked Buzz thread" : "Linked Buzz channel";
+      const reply = item.replyAt ? "Recorded reply " + workAgo(item.replyAt, now()) : null;
+      return [source, item.participant, reply].filter(Boolean).join(" · ");
+    };
+    const threadChips = (item, here = false) => {
+      const chips = here ? [{ label: "Here", tone: "blue" }] : [];
+      const [first, ...others] = item.references;
+      if (first) chips.push({ label: first.label }, ...first.reports.map(label => ({ label })));
+      if (others.length) chips.push({ label: "+" + others.length + " more" });
+      return chips;
+    };
+    // Progress is a dated note. It does not establish that an agent is still working.
+    const activityRow = u => {
+      const source = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
+      const uThread = source?.messageId ? source : null;
+      const uLink = workMatchUpdateLink(u, links);
+      const chips = [
+        { label: WORK_UPDATE_LABELS[u.kind] ?? u.kind, tone: WORK_UPDATE_TONES[u.kind] },
+        uLink ? { label: uLink.shortLabel || uLink.label, glyph: "link" } : null,
+      ].filter(Boolean);
+      const openAction = uThread
+        ? () => openThreadOrEmbed(uThread)
+        : (uLink && openExternal ? () => openExternal(uLink.url) : undefined);
+      return h(ui.SelectRow, {
+        key: u.id,
+        title: workUpdateHeadline(u.body, 150) || u.body,
+        subtitle: [u.agent, uThread?.label].filter(Boolean).join(" · ") || undefined,
+        meta: workAgo(u.createdAt, now()) ?? undefined,
+        chips,
+        onOpen: openAction,
+      });
+    };
+    const brief = workBriefSummary(full ?? job);
+    const openReview = (rev) => {
+      if (!rev?.id) return;
+      const url = rev.reviewUrl || `${WORK_ORIGIN}/r/${encodeURIComponent(rev.id)}`;
+      if (helpers.openCoreReview) void helpers.openCoreReview(url, rev.id, businessId);
+      else openTab?.("reviews", { businessId, params: { asset: rev.id, job: job.id } });
+    };
+    const openReportItem = (rep) => {
+      if (!rep?.id) return;
+      if (!compact && BrowserView && rep.reviewUrl) {
+        setActivePane({ kind: "report", reportId: rep.id });
+        return;
+      }
+      openTab?.("reports", { businessId, params: { job: job.id, reportId: rep.id } });
+    };
+
+    const quickLink = compact && full && !linkDraft && !fullState.loading && !fullState.error &&
+      !resolvedThreads.some(t => t.channelId === currentConv?.channelId && t.messageId === currentConv?.rootId)
+      ? workspacePublicThread(session, currentConv) : null;
+    const confirmThread = async () => {
+      if (!pendingThread || busy) return;
+      setError("");
+      if (pendingThread !== workspacePublicThread(session, activeConversation?.())) {
+        setPendingThread(null);
+        setError("Thread changed. Open the public thread again to link it.");
+        return;
+      }
+      setBusy(true);
+      try {
+        const saved = await store.recordActivity(businessId, jobId, { threadUrl: pendingThread });
+        if (saved?.standingWorkId !== jobId || saved.thread?.url !== pendingThread) throw new Error("Couldn't confirm the linked thread. Reopen the job to check.");
+        setPendingThread(null);
+      } catch (err) {
+        setError(String(err?.message ?? "Couldn't link this thread."));
+      } finally { setBusy(false); }
+    };
+    const briefContent = h(ui.Stack, { gap: 4 },
+      linkDraft?.url
+        ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} thread to this job?` },
+            ui.Line(linkDraft.title || linkDraft.url),
+            h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: attachIncomingThread }, "Link thread here"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => onClearLinkDraft?.() }, "Dismiss")))
+        : null,
+      confirming
+        ? h(ui.Notice, { title: `Pause ${job.name}?` },
+            ui.Line(others.length
+              ? `This job also runs for ${others.length} other business${others.length === 1 ? "" : "es"} (${others.slice(0, 3).map((entry) => entry.name).join(", ")}${others.length > 3 ? "…" : ""}). Pausing stops it for all of them.`
+              : "Agents stop running it until you resume it. Nothing it already did is undone."),
+            h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "destructive", loading: busy, onClick: () => change("paused") }, "Pause job"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setConfirming(false) }, "Cancel")))
+        : null,
+      graduating
+        ? h(ui.Notice, { title: "Graduate this project into a recurring job?" },
+            ui.Line("It keeps all linked threads, decisions, and links, and begins running on the schedule you pick."),
+            h(ui.Row, { title: "Runs", trailing: h(ui.Pill, {
+              label: "How often", value: gradCadence, disabled: busy, onChange: setGradCadence,
+              options: WORK_CADENCES.filter((c) => c.id !== "none").map((entry) => ({ id: entry.id, label: entry.label })),
+            }) }),
+            h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: doGraduate }, "Make recurring"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setGraduating(false) }, "Cancel")))
+        : null,
+      error ? ui.ErrorLine(error) : null,
+      fullState.error ? h(ui.Failure, { message: "Couldn't refresh job details.", retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) }) : null,
+      outputs.error ? h(ui.Failure, { message: "Couldn't refresh the job's reviews or reports.", retry: outputs.refresh }) : null,
+      compact
+        ? h(ui.TitleBlock, {
+            title: job.name,
+            subtitle: !openTab && goalLabels.length ? goalLabels.map((g) => g.title).join(" · ") : undefined,
+            eyebrow: h(ui.ChipRow, null,
+              h(ui.StatusBadge, { tone: health.tone }, health.word),
+              h(ui.Chip, { label: isProject ? "Project" : "Recurring", tone: isProject ? "blue" : undefined, glyph: isProject ? "sparkles" : "clock" }),
+              !isProject && full?.scheduleText ? h(ui.Chip, { label: full.scheduleText, glyph: "clock" }) : null,
+              jobRev.waiting > 0 ? h(ui.Chip, { label: `${jobRev.waiting} review${jobRev.waiting === 1 ? "" : "s"} waiting`, tone: "amber", glyph: "decisions" }) : null),
+          })
+        : h(ui.ChipRow, null,
+            h(ui.StatusBadge, { tone: health.tone }, health.word),
+            h(ui.Chip, { label: isProject ? "Project" : "Recurring", tone: isProject ? "blue" : undefined, glyph: isProject ? "sparkles" : "clock" }),
+            ...goalLabels.map((goal) => h(ui.Chip, { key: goal.id, label: goal.shortTitle, title: goal.title, glyph: "radar" })),
+            !isProject ? (job.approval === "auto" ? h(ui.Chip, { label: "Acts on its own", glyph: "robot" }) : h(ui.Chip, { label: "Asks before acting", glyph: "decisions" })) : null,
+            full?.scheduleText ? h(ui.Chip, { label: full.scheduleText, glyph: "clock" }) : null,
+            jobRev.waiting > 0 ? h(ui.Chip, { label: `${jobRev.waiting} review${jobRev.waiting === 1 ? "" : "s"} waiting`, tone: "amber", glyph: "decisions" }) : (jobRev.total > 0 ? h(ui.Chip, { label: `${jobRev.total} review${jobRev.total === 1 ? "" : "s"}`, glyph: "decisions" }) : null),
+            resolvedThreads.length > 0 ? h(ui.Chip, { label: `${resolvedThreads.length} thread${resolvedThreads.length === 1 ? "" : "s"}`, glyph: "message" }) : null,
+            links.length > 0 ? h(ui.Chip, { label: `${links.length} link${links.length === 1 ? "" : "s"}` }) : null,
+            job.assigneeName ? h(ui.Chip, { label: job.assigneeName, glyph: "user" }) : null),
+      goalLabels.length > 0 && openTab
+        ? h(ui.ListGroup, null,
+            ...goalLabels.map((goal) => h(ui.SelectRow, {
+              key: goal.id || goal.path,
+              avatar: h(ui.GlyphTile, { glyph: "radar" }),
+              title: goal.title,
+              subtitle: "Goal",
+              onOpen: () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }),
+            })))
+        : null,
+      logging
+        ? h(ui.Stack, { as: "form", gap: 3, onSubmit: submitActivity },
+            h(ui.SectionTitle, { title: "Log update, thread, or PR" }),
+            h(ui.Row, { title: "Kind", trailing: h(ui.Pill, {
+              label: "Update kind", value: logKind, disabled: busy, onChange: setLogKind,
+              options: [
+                { id: "moving", label: "Progress" },
+                { id: "decision", label: "Decision" },
+                { id: "shipped", label: "Shipped" },
+                { id: "question", label: "Open question" },
+                { id: "blocker", label: "Blocker" },
+                { id: "note", label: "Note" },
+              ],
+            }) }),
+            h(ui.TextField, { label: "Update", rows: 2, maxLength: 2000, value: logBody, onChange: setLogBody, disabled: busy, placeholder: "What shipped, what was decided, or what's moving right now…" }),
+            h(ui.TextField, { label: "Buzz thread URL", optional: true, rows: 1, maxLength: 2048, value: logThreadUrl, onChange: setLogThreadUrl, disabled: busy, placeholder: "buzz://message?channel=...&id=..." }),
+            h(ui.TextField, { label: "PR / MR / doc URL", optional: true, rows: 1, maxLength: 2048, value: logLinkUrl, onChange: setLogLinkUrl, disabled: busy, placeholder: "https://github.com/..." }),
+            logLinkUrl.trim()
+              ? h(ui.TextField, { label: "Link label", optional: true, rows: 1, maxLength: 200, value: logLinkLabel, onChange: setLogLinkLabel, disabled: busy, placeholder: "PR #22 — Reports & Goals" })
+              : null,
+            h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: submitActivity }, "Save"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(false) }, "Cancel")))
+        : null,
+      brief
+        ? h(ui.ContextBox, { label: isProject ? "Current brief" : "Summary" }, ui.Paragraph(brief))
+        : null,
+      // Reviews for this job: keep ALL 2–5+ reviews (waiting, in motion, decided) visible in context
+      // and open any of them right inside the Job workspace without losing Job context.
+      jobRev.total > 0
+        ? h(ui.Stack, { gap: 2 },
+            waiting.length > 0
+              ? h(ui.ListGroup, { label: "Waiting on a decision", count: jobRev.waiting || waiting.length, tone: "attention" },
+                  ...waiting.slice(0, compact ? 5 : 15).map((rev) => {
+                    const pending = Number(rev.pendingDecisions ?? 0);
+                    return h(ui.SelectRow, {
+                      key: rev.id,
+                      title: rev.title || "Untitled review",
+                      subtitle: rev.latestNote || reviewsTabProducerLine(rev.producer) || undefined,
+                      meta: reviewsTabFormatAge(rev.updatedAt),
+                      chips: [{ label: `${pending} waiting`, tone: "amber" }],
+                      onOpen: () => openReview(rev),
+                    });
+                  }))
+              : null,
+            inMotionReviews.length > 0
+              ? h(ui.ListGroup, { label: "Approved · in motion", count: inMotionReviews.length },
+                  ...inMotionReviews.slice(0, compact ? 3 : 10).map((rev) => {
+                    return h(ui.SelectRow, {
+                      key: rev.id,
+                      title: rev.title || "Untitled review",
+                      subtitle: rev.latestNote || reviewsTabProducerLine(rev.producer) || undefined,
+                      meta: reviewsTabFormatAge(rev.updatedAt),
+                      chips: [{ label: "In motion", tone: "blue" }],
+                      onOpen: () => openReview(rev),
+                    });
+                  }))
+              : null,
+            waiting.length === 0 && inMotionReviews.length === 0
+              ? h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: `Reviews (${jobRev.total})` }),
+                  h(ui.Group, null, h(ui.Row, {
+                    icon: h(ui.Glyph, { name: "check" }),
+                    title: "Nothing waiting on a decision",
+                    description: `All ${jobRev.total} review${jobRev.total === 1 ? "" : "s"} from this job have been decided.`,
+                    trailing: h(ui.Button, { size: "sm", variant: "outline", onClick: () => setShowDecidedReviews((v) => !v) },
+                      showDecidedReviews ? "Hide" : `Show (${decidedReviews.length})`),
+                  })))
+              : null,
+            decidedReviews.length > 0 && (waiting.length > 0 || inMotionReviews.length > 0)
+              ? h(ui.Actions, null,
+                  h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setShowDecidedReviews((v) => !v) },
+                    showDecidedReviews ? `Hide decided (${decidedReviews.length})` : `Show decided (${decidedReviews.length})`))
+              : null,
+            showDecidedReviews && decidedReviews.length > 0
+              ? h(ui.ListGroup, { label: "Decided", count: decidedReviews.length },
+                  ...decidedReviews.slice(0, 10).map((rev) => {
+                    return h(ui.SelectRow, {
+                      key: rev.id,
+                      title: rev.title || "Untitled review",
+                      subtitle: rev.latestNote || reviewsTabProducerLine(rev.producer) || undefined,
+                      meta: reviewsTabFormatAge(rev.updatedAt),
+                      chips: [{ label: "Decided" }],
+                      onOpen: () => openReview(rev),
+                    });
+                  }))
+              : null,
+            openTab && jobRev.total > 1
+              ? h(ui.Actions, null,
+                  h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openTab("reviews", { businessId, params: { job: job.id } }) },
+                    `Open all ${jobRev.total} in Reviews`))
+              : null)
+        : null,
+      // Open questions & blockers: full-width cards with actions cleanly below the text,
+      // and resolved items tucked inside a quiet collapsible disclosure.
+      (openQuestions.length > 0 || resolvedQuestions.length > 0 || recentResolved)
+        ? h(ui.Stack, { gap: 2 },
+            recentResolved
+              ? h(ui.QuietLine, { glyph: "circleCheck" },
+                  `Resolved: ${recentResolved.item.body.length > 80 ? `${recentResolved.item.body.slice(0, 79)}…` : recentResolved.item.body}`,
+                  " ",
+                  h(ui.Button, { size: "text", variant: "link", disabled: busy, onClick: () => void reopenQuestion(recentResolved.item) }, "Reopen"))
+              : null,
+            resolving
+              ? h(ui.Notice, { title: resolving.kind === "blocker" ? "Resolve this blocker?" : "Resolve this open question?" },
+                  ui.Line(resolving.body),
+                  h(ui.TextField, {
+                    label: "Resolution note",
+                    optional: true,
+                    rows: 1,
+                    maxLength: 500,
+                    value: resolveNote,
+                    onChange: setResolveNote,
+                    disabled: busy,
+                    placeholder: "Optional: what was decided so everyone can see how this closed",
+                  }),
+                  h(ui.Actions, null,
+                    h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmResolve }, "Mark resolved"),
+                    h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(null); setResolveNote(""); } }, "Cancel")))
+              : null,
+            openQuestions.length > 0
+              ? h(ui.ListGroup, { label: "Open questions & blockers", count: openQuestions.length, tone: "attention", spaced: true },
+                  ...openQuestions.map((u) => {
+                    const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
+                    return h(ui.ItemCard, {
+                      key: u.id,
+                      glyph: "alert",
+                      tone: "amber",
+                      title: u.body,
+                      meta: [WORK_UPDATE_LABELS[u.kind] ?? u.kind, u.agent, uThread?.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
+                      actions: [
+                        uThread
+                          ? h(ui.Button, { key: "thread", size: "sm", variant: "subtle", onClick: () => openThreadOrEmbed(uThread) }, uThread.label || "Thread")
+                          : null,
+                        h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, "Resolve"),
+                      ],
+                    });
+                  }))
+              : null,
+            resolvedQuestions.length > 0
+              ? h(ui.Disclosure, { title: `Resolved questions (${resolvedQuestions.length})`, glyph: "check", defaultOpen: showResolved },
+                  h(ui.Stack, { gap: 2 },
+                    ...resolvedQuestions.slice(0, 10).map((u) => h(ui.ItemCard, {
+                      key: u.id,
+                      glyph: "check",
+                      tone: "green",
+                      title: u.body,
+                      meta: ["Resolved", u.agent, workAgo(u.resolvedAt ?? u.createdAt, now())].filter(Boolean).join(" · "),
+                      actions: [
+                        h(ui.Button, { key: "reopen", size: "sm", variant: "ghost", disabled: busy, onClick: () => void reopenQuestion(u) }, "Reopen"),
+                      ],
+                    }))))
+              : null)
+        : null,
+      quickLink && quickLink === pendingThread
+        ? h(ui.Notice, { title: "Link this thread to " + job.name + "?" },
+            ui.Line("People who can see this job will see a link to this public thread."),
+            h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmThread }, "Confirm link"),
+              h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setPendingThread(null) }, "Cancel")))
+        : quickLink ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: busy,
+            onClick: () => setPendingThread(quickLink) }, "Link this thread")) : null,
+      recent.length ? h(ui.ListGroup, { label: "Recent updates" }, ...recent.map(activityRow)) : null,
+      // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
+      resolvedThreads.length > 0
+        ? h(ui.Stack, { gap: 2 },
+            navFailure
+              ? h(ui.Notice, {
+                  title: navFailure.reason === "malformed_thread"
+                    ? "That linked thread address is invalid"
+                    : "Couldn't open that thread directly",
+                },
+                  h(ui.Stack, { gap: 2 },
+                    ui.Line(
+                      navFailure.reason === "malformed_thread"
+                        ? `${navFailure.target.title || navFailure.target.label} is missing a valid thread ID. Your current conversation and job stay open.`
+                        : `${navFailure.target.title || navFailure.target.label} didn't open in Buzz (you may not be in that channel or the thread wasn't reachable).`,
+                    ),
+                    h(ui.Actions, null,
+                      h(ui.Button, { size: "sm", variant: "outline", onClick: () => openChannelKeepJob(navFailure.target) }, "Retry"),
+                      navFailure.canOpenChannel
+                        ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openChannelKeepJob(navFailure.target, { channelOnly: true }) }, `Open ${navFailure.target.label || "channel"}`)
+                        : null,
+                      h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
+              : null,
+            h(ui.ListGroup, {
+              label: resolvedThreads.some((item) => item.messageId) ? "Linked threads" : "Linked channel",
+              description: resolvedThreads.some((item) => item.messageId) ? "Open a thread to read and reply." : undefined,
+              count: resolvedThreads.length,
+            },
+              ...(canEmbedThread && embeddable.length > 0
+                ? resolvedThreads.map((item) => {
+                    const isActive = Boolean(activeThread && activeThread.key === item.key);
+                    return h(ui.SelectRow, {
+                      key: item.key,
+                      title: item.title || item.label,
+                      subtitle: threadSubtitle(item),
+                      chips: threadChips(item),
+                      meta: isActive ? "Open" : undefined,
+                      selected: isActive,
+                      onOpen: () => openThreadOrEmbed(item),
+                    });
+                  })
+                : resolvedThreads.map((item) => {
+                    const isHere = Boolean(
+                      currentConv?.channelId === item.channelId
+                      && (item.messageId ? currentConv.rootId === item.messageId : !currentConv.rootId),
+                    );
+                    return h(ui.SelectRow, {
+                      key: item.key,
+                      title: item.title || item.label,
+                      subtitle: threadSubtitle(item),
+                      selected: isHere,
+                      chips: threadChips(item, isHere),
+                      onOpen: openChannel || openChannelBesidePanel
+                        ? () => openChannelKeepJob(item)
+                        : openExternal && item.url ? () => openExternal(item.url) : undefined,
+                    });
+                  }))),
+            jobChannels.length > 0 && (openChannel || openChannelBesidePanel) && resolvedThreads.some((item) => item.messageId)
+              ? h(ui.Actions, null,
+                  jobChannels.length === 1
+                    ? h(ui.Button, {
+                        size: "sm",
+                        variant: "subtle",
+                        onClick: () => openChannelKeepJob({ channelId: jobChannels[0].channelId }),
+                      }, `New in ${jobChannels[0].label}`)
+                    : h(ui.Pill, {
+                        label: "Start thread in channel",
+                        placeholder: "New thread in…",
+                        value: "",
+                        options: jobChannels.map((ch) => ({ id: ch.channelId, label: ch.label })),
+                        onChange: (channelId) => { if (channelId) openChannelKeepJob({ channelId }); },
+                      }))
+              : null)
+        : (full && !fullState.loading
+          ? h(ui.ListGroup, { label: "Linked Buzz threads" },
+              h(ui.Group, null,
+                h(ui.Row, {
+                  icon: h(ui.Glyph, { name: "message" }),
+                  title: "No Buzz threads linked yet",
+                  description: "Open a public thread beside this job to link it.",
+                })))
+          : null),
+      suggestions.length && openTab
+        ? h(ui.ListGroup, { label: "Suggested projects" },
+            ...suggestions.map(other => h(ui.SelectRow, {
+              key: other.id, title: other.name, subtitle: "Shared repository · " + other.repo,
+              onOpen: () => openTab("jobs", { businessId, params: { job: other.id } }),
+            })))
+        : null,
+      links.length > 0
+        ? (() => {
+            const openReferenceLink = (item) => {
+              const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
+              if (ctxParsed && openTab) {
+                openTab("context", {
+                  businessId: ctxParsed.businessId || businessId,
+                  params: ctxParsed.doc ? { doc: ctxParsed.doc } : {},
+                });
+                return;
+              }
+              openExternal?.(item.url);
+            };
+            const renderRefRow = (item) => {
+              const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
+              return h(ui.SelectRow, {
+                key: item.id,
+                title: item.label,
+                subtitle: ctxParsed ? "Context document" : undefined,
+                meta: workAgo(item.updatedAt, now()) ?? undefined,
+                chips: [
+                  ctxParsed ? { label: "Context", tone: "blue" } : (item.kind ? { label: item.kind.toUpperCase() } : null),
+                  ...workLinkReports(item).map(label => ({ label })),
+                  item.status && !["pr", "mr"].includes(item.kind) && !item.prNumber &&
+                    !["merged", "shipped", "deployed"].includes(item.status) ? { label: item.status } : null,
+                ].filter(Boolean),
+                onOpen: (ctxParsed && openTab) || openExternal ? () => openReferenceLink(item) : undefined,
+              });
+            };
+            return compact && links.length > 3
+              ? h(ui.Disclosure, { title: `PRs, MRs & references (${links.length})`, glyph: "link" },
+                  h(ui.ListGroup, null, ...links.map(renderRefRow)))
+              : h(ui.ListGroup, { label: "PRs, MRs & references", count: links.length },
+                  ...links.map(renderRefRow));
+          })()
+        : null,
+      // What the job last told people: its newest report, read in Reports.
+      latest || (!compact && outputs.reportsLoaded)
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.ListGroup, { label: "Latest report", tone: reports.unread > 0 ? "attention" : undefined },
+              latest
+                ? h(ui.SelectRow, {
+                    key: latest.id,
+                    title: latest.title || "Untitled report",
+                    subtitle: latest.latestNote || reviewsTabProducerLine(latest.producer) || undefined,
+                    meta: activeReport && activeReport.id === latest.id ? "Open" : reviewsTabFormatAge(latest.updatedAt),
+                    selected: Boolean(activeReport && activeReport.id === latest.id),
+                    chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : reportsIsDone(latest) ? [{ label: "Done" }] : undefined,
+                    onOpen: () => openReportItem(latest),
+                  })
+                : h(ui.Group, null, h(ui.Row, { key: "none", icon: h(ui.Glyph, { name: "inbox" }), title: "No reports yet", description: "Its next report shows here." }))),
+            reports.count > 1 && openTab
+              ? h(ui.Actions, null,
+                  h(ui.Button, { size: "sm", variant: "outline", onClick: () => openTab("reports", { businessId, params: { job: job.id } }) }, "All reports from this job"))
+              : null)
+        : null,
+      timeline.length > 0
+        ? h(ui.Disclosure, { title: `Earlier updates (${timeline.length})`, glyph: "clock" },
+            h(ui.ListGroup, null, ...timeline.map(activityRow)))
+        : null,
+      runs.length
+        ? h(ui.ListGroup, { label: "Latest runs", count: runs.length },
+            ...runs.map((run) => {
+              const agent = agents.find(run.agent);
+              const expanded = expandedRun === run.id;
+              const reviews = jobRev.items.filter((rev) => run.reviewIds.includes(rev.id));
+              return h(ui.Stack, { gap: 2, key: run.id },
+                h(ui.SelectRow, {
+                  avatar: agent ? agentAvatar(agent) : h(ui.GlyphTile, { glyph: "clock" }),
+                  title: JOBS_RUN_WORD[run.state] ?? run.state,
+                  subtitle: expanded ? agent?.name || run.agent : run.summary || run.model,
+                  meta: workAgo(run.finishedAt ?? run.startedAt, now()) ?? undefined,
+                  selected: expanded,
+                  chips: run.threads.length ? [{ label: `${run.threads.length} thread${run.threads.length === 1 ? "" : "s"}` }] : undefined,
+                  onOpen: () => setExpandedRun(expanded ? null : run.id),
+                }),
+                expanded ? h(ui.ContextBox, { label: "Run result" },
+                  ui.Paragraph(run.summary || "No summary was recorded for this run."),
+                  ...run.threads.map((ref, i) => h(ui.SelectRow, {
+                    key: ref.key, title: ref.name ? `Open thread in ${ref.label}` : "Open thread", subtitle: ref.hasCustomTitle ? ref.title : undefined, meta: run.threads.length > 1 ? String(i + 1) : undefined,
+                    onOpen: () => openThreadOrEmbed(ref),
+                  })),
+                  ...reviews.map((rev) => h(ui.SelectRow, {
+                    key: rev.id, title: rev.title, meta: "Review", onOpen: () => openReview(rev),
+                  })),
+                  !run.threads.length ? ui.Caption("No thread recorded for this run.") : null) : null);
+            }))
+        : fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
+      !isProject
+        ? (() => {
+            const agent = agents.find(job.lastResult?.agent);
+            if (!agent) return ui.Line(workResultText(job, now()));
+            return h(ui.ListGroup, { label: "Assigned agent" },
+              h(ui.SelectRow, {
+                avatar: agentAvatar(agent),
+                title: agent.name,
+                subtitle: workResultText(job, now()),
+                meta: "Profile",
+                onOpen: () => agents.open(agent.pubkey),
+              }));
+          })()
+        : null,
+      isProject && !graduating && !compact
+        ? h(ui.Actions, null,
+            h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setGraduating(true) }, "Graduate to recurring job"))
+        : null,
+      sendToSection,
+      missing.length
+        ? h(ui.Notice, { title: "Some skills this job needs are off" },
+            ui.Line(`Runs skip this business until ${missing.map((skill) => skill.name).join(", ")} ${missing.length === 1 ? "is" : "are"} on${missing.some((skill) => skill.missing?.length) ? ` (waiting on ${[...new Set(missing.flatMap((skill) => skill.missing ?? []))].join(", ")})` : ""}.`),
+            h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills")))
+        : null,
+      skills.length
+        ? (compact
+            ? h(ui.Disclosure, { title: `Skills it uses (${skills.length})`, glyph: "sparkles" },
+                h(ui.Group, null, ...skills.map((skill) => h(ui.Row, {
+                  key: skill.name,
+                  title: skill.name,
+                  trailing: skill.state === "on" ? ui.Value("On") : ui.Alert(skill.state === "waiting" ? "Waiting" : "Off"),
+                }))))
+            : h(ui.Stack, { gap: 2 },
+                h(ui.SectionTitle, { title: "Skills it uses" }),
+                h(ui.Group, null, ...skills.map((skill) => h(ui.Row, {
+                  key: skill.name,
+                  title: skill.name,
+                  trailing: skill.state === "on" ? ui.Value("On") : ui.Alert(skill.state === "waiting" ? "Waiting" : "Off"),
+                })))))
+        : null,
+      // Raw agent prompt stays tucked away behind an opt-in disclosure so the page stays clean and inviting.
+      !compact && full?.instructions
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.Group, null, h(ui.Row, {
+              icon: h(ui.Glyph, { name: "file" }),
+              title: isProject ? "Scope & agent instructions" : "Agent instructions",
+              description: showPrompt ? "Showing full prompt" : "Collapsed by default — expand to inspect or verify the full prompt",
+              trailing: h(ui.Button, { size: "sm", variant: "outline", onClick: () => setShowPrompt((v) => !v) }, showPrompt ? "Hide prompt" : "Show prompt"),
+            })),
+            showPrompt
+              ? h(ui.ContextBox, { label: "Full prompt" }, ui.Paragraph(full.instructions))
+              : null)
+        : null);
+
+    // Reviews always open in the production Core page. Only conversations
+    // and reports need an embedded pane beside the job brief.
+    if (activeThread) {
+      return h(ui.Split, {
+        label: `${job.name} workspace`,
+        listHeader: header,
+        list: briefContent,
+        detail: (narrow) => h(JobThreadPane, {
+          thread: activeThread,
+          session,
+          narrow,
+          reviewsCount: jobRev.total,
+          waitingReviews: waiting.length,
+          onSwitchToReviews: jobRev.items.length > 0
+            ? () => openReview(waiting[0] ?? jobRev.items[0])
+            : null,
+          onOpenInChannel: openChannel ? (t) => openChannelKeepJob({ channelId: t.channelId, messageId: t.messageId }) : null,
+          onNewInChannel: openChannel ? (t) => openChannelKeepJob({ channelId: t.channelId }) : null,
+          onClose: () => setActivePane({ kind: "closed" }),
+        }),
+        showing: true,
+      });
+    }
+
+    if (activeReport) {
+      return h(ui.Split, {
+        label: `${job.name} workspace`,
+        listHeader: header,
+        list: briefContent,
+        detail: (narrow) => h(JobReportPane, {
+          report: activeReport,
+          hasThread: Boolean(canEmbedThread && embeddable.length > 0),
+          narrow,
+          onSwitchToThread: () => {
+            if (embeddable[0]) setActivePane({ kind: "thread", key: embeddable[0].key });
+          },
+          onOpenInReports: openTab ? () => openTab("reports", { businessId, params: { job: job.id, reportId: activeReport.id } }) : null,
+          onOpenExternal: openExternal,
+          onClose: () => setActivePane({ kind: "closed" }),
+        }),
+        showing: true,
+      });
+    }
+
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, { narrow: !compact }, briefContent));
+  }
+
+  // ---- New job --------------------------------------------------------------------
+  function JobForm({ businessId, goalPath = null, initialKind = "project", initialThread = null, onDone, onCancel }) {
+    useWorkStore(React, store);
+    const goals = Array.isArray(store.goals(businessId).data?.goals) ? store.goals(businessId).data.goals : [];
+    const [kind, setKind] = React.useState(initialKind === "recurring" ? "recurring" : "project");
+    const [name, setName] = React.useState(initialThread?.title ? initialThread.title.slice(0, 120) : "");
+    const [summary, setSummary] = React.useState("");
+    const [instructions, setInstructions] = React.useState("");
+    const [goal, setGoal] = React.useState(goalPath ?? "");
+    const [cadence, setCadence] = React.useState("weekly");
+    const [asks, setAsks] = React.useState(true);
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    const save = async (event) => {
+      event?.preventDefault?.();
+      const problem = workJobFormError({ name, instructions });
+      if (problem) { setError(problem); return; }
+      setSaving(true);
+      setError("");
+      try {
+        const job = await store.createJob(businessId, {
+          kind,
+          name,
+          summary: kind === "project" ? summary : null,
+          instructions,
+          goalPaths: goal ? [goal] : [],
+          schedule: kind === "recurring" ? workSchedule(cadence) : null,
+          approval: asks ? "review" : "auto",
+          sourceThreadUrl: initialThread?.url ?? null,
+        });
+        onDone?.(job);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't create the job."));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const header = h(ui.PanelHeader, { title: kind === "project" ? "New project job" : "New recurring job", navigation: back(onCancel, "Cancel") });
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+          h(ui.Tabs, {
+            variant: "segmented",
+            label: "Job type",
+            value: kind,
+            items: [
+              { value: "project", label: "Project (active work)" },
+              { value: "recurring", label: "Recurring (scheduled)" },
+            ],
+            onChange: setKind,
+          }),
+          initialThread?.url
+            ? h(ui.QuietLine, { glyph: "message" }, `Starts linked to ${initialThread.channelName ? `#${initialThread.channelName.replace(/^#/, "")}` : "the selected Buzz thread"}.`)
+            : null,
+          h(ui.TextField, { label: "Name", rows: 1, maxLength: 160, value: name, onChange: setName, autoFocus: true, disabled: saving, placeholder: kind === "project" ? "Black 4 plugin & Reviews UX" : "Weekly ads check" }),
+          kind === "project"
+            ? h(ui.TextField, { label: "Current brief", optional: true, rows: 2, maxLength: 2000, value: summary, onChange: setSummary, disabled: saving, placeholder: "One-line summary of what's happening and what done looks like." })
+            : null,
+          h(ui.TextField, {
+            label: kind === "project" ? "Scope & goals" : "What the agent does each time",
+            description: "Plain words are fine. Agents read your goals and Context too.",
+            rows: 5,
+            value: instructions,
+            onChange: setInstructions,
+            disabled: saving,
+            placeholder: kind === "project"
+              ? "Coordinate threads, decisions, and PRs for this initiative."
+              : "Check Meta and Google ads pacing against budget and flag anything off by more than 10%.",
+          }),
+          h(ui.Group, null,
+            h(ui.Row, { title: "Toward", description: "The durable goal this job works on.", trailing: h(ui.Pill, {
+              label: "Goal", value: goal, placeholder: "No goal", disabled: saving, onChange: setGoal,
+              options: [{ id: "", label: "No goal" }, ...goals.map((entry) => ({ id: entry.path, label: entry.title || entry.path }))],
+            }) }),
+            kind === "recurring"
+              ? h(ui.Row, { title: "Runs", description: "At 9:00 your time.", trailing: h(ui.Pill, {
+                  label: "How often", value: cadence, disabled: saving, onChange: setCadence,
+                  options: WORK_CADENCES.map((entry) => ({ id: entry.id, label: entry.label })),
+                }) })
+              : null,
+            kind === "recurring"
+              ? h(ui.SwitchRow, { label: "Ask before acting", description: asks ? "Changes wait for your approval in Reviews." : "Approved changes go ahead and are still recorded in Reviews.", checked: asks, disabled: saving, onCheckedChange: setAsks })
+              : null),
+          error ? ui.ErrorLine(error) : null,
+          h(ui.Actions, null,
+            h(ui.Button, { variant: "prominent", loading: saving, onClick: save }, kind === "project" ? "Create project" : "Create job"),
+            h(ui.Button, { variant: "outline", disabled: saving, onClick: onCancel }, "Cancel")))));
+  }
+
+  // ---- Skills -------------------------------------------------------------------
+  function SkillsView({ businessId, openExternal }) {
+    useWorkStore(React, store);
+    React.useEffect(() => { if (businessId) void store.loadSkills(businessId).catch(() => {}); }, [businessId]);
+    const state = store.skills(businessId);
+    const [pending, setPending] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const [last, setLast] = React.useState(null);
+
+    if (!state.data && state.loading) return h(ui.Skeleton, { layout: "list" });
+    if (!state.data && state.error) return h(ui.Failure, { message: state.error, retry: () => void store.loadSkills(businessId, { force: true }).catch(() => {}) });
+    if (!state.data) return null;
+
+    const folders = workSkillFolders(state.data);
+    const flip = async (folder, on) => {
+      setPending(folder.name);
+      setError("");
+      try {
+        const answer = await store.changeSkills(businessId, { folders: [{ name: folder.name, on }] });
+        const undo = answer?.undo;
+        setLast(answer?.changed === false ? null : { text: `${folder.name} is ${on ? "on" : "off"}.`, undo: undo && ((undo.folders?.length ?? 0) + (undo.exceptions?.length ?? 0)) ? undo : null });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't change the skills."));
+      } finally {
+        setPending(null);
+      }
+    };
+    const undoLast = async () => {
+      if (!last?.undo) return;
+      setPending("undo");
+      setError("");
+      try {
+        await store.changeSkills(businessId, last.undo);
+        setLast(null);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't undo that."));
+      } finally {
+        setPending(null);
+      }
+    };
+
+    return h(ui.Stack, { gap: 4 },
+      state.data.canChange === false
+        ? h(ui.Notice, { title: "You can see these, not change them" }, ui.Line("A business admin or Black 4 staff can turn skill folders on or off."))
+        : null,
+      last
+        ? h(ui.QuietLine, { glyph: "circleCheck" }, last.text, " ",
+            last.undo ? h(ui.Button, { size: "text", variant: "link", disabled: pending === "undo", onClick: undoLast }, "Undo") : null)
+        : null,
+      error ? ui.ErrorLine(error) : null,
+      folders.length
+        ? h(ui.Group, null, ...folders.map((folder) => h(ui.SwitchRow, {
+            key: folder.name,
+            label: folder.name,
+            description: pending === folder.name ? "Saving…" : folder.description,
+            checked: folder.on,
+            disabled: folder.locked || pending != null,
+            onCheckedChange: (on) => void flip(folder, on),
+          })))
+        : h(ui.EmptyState, { glyph: "sparkles", title: "No skill folders", description: "Black 4 has no skill folders for this business yet.", frame: "none" }));
+  }
+
+  // ---- Jobs & Skills ------------------------------------------------------------
+  // ---- Link a Buzz thread to a job, beside the thread ----------------------------------
+  // One screen: the thread on top, the likeliest jobs first, one click links and confirms.
+  function LinkThreadPicker({ businessId, draft, data, session, onCancel, onOpenJob, onNewProject }) {
+    const [search, setSearch] = React.useState("");
+    const [busyId, setBusyId] = React.useState(null);
+    const [linked, setLinked] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const where = draft.channelName ? `#${String(draft.channelName).replace(/^#/, "")}` : "Buzz thread";
+    const ranked = workRankForThread(workAllJobs(data), draft, search);
+    const link = async (job) => {
+      setBusyId(job.id);
+      setError("");
+      try {
+        await store.recordActivity(businessId, job.id, {
+          threadUrl: draft.url,
+          ...(draft.channelName ? { channelName: draft.channelName } : {}),
+          ...(draft.title ? { threadTitle: draft.title } : {}),
+        });
+        setLinked(job);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't link that thread."));
+      } finally {
+        setBusyId(null);
+      }
+    };
+    const header = h(ui.PanelHeader, { title: linked ? "Thread linked" : "Link thread to a job", navigation: back(onCancel, "Close") });
+    if (linked) {
+      return h(ui.Subview, { header },
+        h(ui.PanelBody, null,
+          h(ui.EmptyState, {
+            glyph: "check",
+            title: `Linked to ${linked.name}`,
+            description: `${draft.title || where} now shows under this job's threads.`,
+            frame: "none",
+            action: h(ui.Actions, null,
+              h(ui.Button, { variant: "prominent", onClick: () => onOpenJob(linked.id) }, "Open job"),
+              h(ui.Button, { variant: "outline", onClick: onCancel }, "Done")),
+          })));
+    }
+    const rows = (jobs) => jobs.map((job) => h(ui.SelectRow, {
+      key: job.id,
+      title: job.name,
+      subtitle: job.summary || job.latestUpdate?.body || undefined,
+      meta: busyId === job.id ? "Linking…" : undefined,
+      chips: [workIsProject(job) ? { label: "Project", tone: "blue" } : { label: "Recurring" }, job.threadCount ? { label: `${job.threadCount} thread${job.threadCount === 1 ? "" : "s"}` } : null].filter(Boolean),
+      onOpen: busyId ? undefined : () => void link(job),
+    }));
+    return h(ui.Subview, { header },
+      h(ui.PanelBody, null,
+        h(ui.ContextBox, { label: where }, ui.Paragraph(draft.title || draft.url)),
+        error ? ui.ErrorLine(error) : null,
+        h(ui.SearchField, { width: "100%", label: "Find a job", placeholder: "Search jobs", value: search, onChange: setSearch }),
+        !data ? h(ui.Skeleton, { layout: "list" }) : null,
+        ranked.likely.length ? h(ui.ListGroup, { label: search.trim() ? "Matches" : "Likely jobs" }, ...rows(ranked.likely)) : null,
+        ranked.rest.length ? h(ui.ListGroup, { label: ranked.likely.length ? "Other jobs" : "Jobs" }, ...rows(ranked.rest)) : null,
+        data && !ranked.likely.length && !ranked.rest.length
+          ? h(ui.EmptyState, { glyph: "search", title: "No matching jobs", description: "Start a project job from this thread instead.", frame: "none" })
+          : null,
+        h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New project job from this thread"))));
+  }
+
+  function JobsView({ businessId, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
+    useWorkStore(React, store);
+    useAgents();
+    const currentConv = useActiveConversation();
+    const businessReviews = useReviews(businessId);
+    const remembered = params.view === "list" ? null : jobsReadRemembered(businessId);
+    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : "jobs");
+    const [jobId, setJobId] = React.useState(compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null));
+    const [filter, setFilter] = React.useState(remembered?.filter ?? "all"); // "all" | "projects" | "recurring" | "attention" | "paused"
+    const visibleJob = React.useRef(null);
+    visibleJob.current = jobId;
+    const [goalFilter, setGoalFilter] = React.useState(params?.goal ?? null);
+    const [search, setSearch] = React.useState("");
+    const [threadPaneOpen, setThreadPaneOpen] = React.useState(false);
+    const [forceShowList, setForceShowList] = React.useState(false);
+    const prevListCollapsed = React.useRef(listCollapsed);
+    React.useEffect(() => {
+      if (prevListCollapsed.current !== listCollapsed) {
+        prevListCollapsed.current = listCollapsed;
+        if (threadPaneOpen) setForceShowList((v) => !v);
+      }
+    }, [listCollapsed, threadPaneOpen]);
+    const [linkDraft, setLinkDraft] = React.useState(() => (params?.linkThread ? { url: params.linkThread, channelName: params.linkChannel ?? "", title: params.linkTitle ?? "" } : null));
+    const [creating, setCreating] = React.useState(() => (params?.newJob ? { goalPath: params.newJob === "1" ? null : params.newJob } : null));
+
+    const selectJob = React.useCallback((nextId) => {
+      setJobId(nextId);
+      setForceShowList(false);
+      if (businessId && nextId) jobsWriteRemembered(businessId, { jobId: nextId });
+    }, [businessId]);
+
+    const selectFilter = React.useCallback((nextFilter) => {
+      setFilter(nextFilter);
+      if (businessId) jobsWriteRemembered(businessId, { filter: nextFilter });
+    }, [businessId]);
+
+    React.useEffect(() => { if (params?.linkThread) { setLinkDraft({ url: params.linkThread, channelName: params.linkChannel ?? "", title: params.linkTitle ?? "" }); setView("jobs"); setForceShowList(true); } }, [params?.linkThread, params?.linkChannel, params?.linkTitle]);
+    React.useEffect(() => { if (params?.newJob) { setCreating({ goalPath: params.newJob === "1" ? null : params.newJob }); setJobId(null); } }, [params?.newJob]);
+    React.useEffect(() => {
+      if (params?.goal) {
+        setGoalFilter(params.goal);
+        setFilter("all");
+        setSearch("");
+        setView("jobs");
+        setCreating(null);
+        if (!params?.job) setJobId(null);
+      }
+    }, [params?.goal, params?.job]);
+    React.useEffect(() => {
+      if (params?.job) { selectJob(params.job); setView("jobs"); setCreating(null); }
+      else if (compact && params?.view === "list") { setJobId(null); setView("jobs"); setCreating(null); }
+    }, [params?.job, params?.view, compact, selectJob]);
+    React.useEffect(() => { if (params?.view === "skills") { setView("skills"); setCreating(null); } }, [params?.view]);
+    React.useEffect(() => {
+      if (!businessId) return;
+      void store.loadGoals(businessId).catch(() => {});
+      void store.loadSkills(businessId).catch(() => {});
+    }, [businessId]);
+    React.useEffect(() => {
+      if (typeof registerCommands !== "function") return undefined;
+      registerCommands({
+        getParams: () => view === "skills" ? { view } : {
+          ...(visibleJob.current ? { job: visibleJob.current } : { view: "list" }),
+          ...(goalFilter ? { goal: goalFilter } : {}),
+        },
+        create: () => { setCreating({ goalPath: null }); setView("jobs"); },
+        openSkills: () => { setCreating(null); setView("skills"); },
+        showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
+      });
+      return () => registerCommands(null);
+    }, [registerCommands, view, goalFilter]);
+
+    // Query only the selected business and only when opening Jobs from a
+    // thread. Summaries carry a count, but only the detail has all roots.
+    const candidates = businessId ? store.goals(businessId).data : null;
+    React.useEffect(() => {
+      if (!compact || jobId || !currentConv?.rootId || !candidates || view !== "jobs") return;
+      let live = true;
+      const pending = workAllJobs(candidates).filter(j => j.threadCount > 0);
+      async function readLinkedJobs() {
+        while (live && pending.length) {
+          const job = pending.shift();
+          await store.loadJob(businessId, job.id).catch(() => null);
+        }
+      }
+      void readLinkedJobs();
+      void readLinkedJobs();
+      return () => { live = false; };
+    }, [businessId, compact, jobId, view, currentConv?.channelId, currentConv?.rootId, candidates]);
+    if (!businessId) {
+      return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "search", title: "Pick a business", description: "Choose a business at the top to see its jobs and skills.", frame: "none" }));
+    }
+
+    const state = store.goals(businessId);
+    const data = state.data;
+    const activeGoal = goalFilter ? workFindGoal(data, goalFilter) : null;
+    const activeGoalJobIds = activeGoal && Array.isArray(activeGoal.jobs)
+      ? new Set(activeGoal.jobs.map((j) => j.id))
+      : null;
+    const matchesGoal = (job) => {
+      if (!goalFilter) return true;
+      if (activeGoalJobIds) return activeGoalJobIds.has(job.id);
+      const lower = String(goalFilter).toLowerCase();
+      return (Array.isArray(job.goalPaths) ? job.goalPaths : []).some((p) => String(p).toLowerCase() === lower);
+    };
+    const scopedJobs = goalFilter && data ? workAllJobs(data).filter(matchesGoal) : null;
+    const counts = scopedJobs
+      ? {
+          jobs: scopedJobs.length,
+          projects: scopedJobs.filter(workIsProject).length,
+          recurring: scopedJobs.filter((j) => !workIsProject(j)).length,
+          attention: scopedJobs.filter(workNeedsAttention).length,
+          paused: scopedJobs.filter((j) => j.status === "paused").length,
+        }
+      : workCounts(data);
+    const groupHint = (key) => (
+      key === "projects"
+        ? "One-time work with a finish line."
+        : key === "recurring"
+          ? "Work that repeats on a schedule."
+          : undefined
+    );
+    const goalFilterBanner = goalFilter
+      ? h(ui.Notice, { title: `Goal: ${activeGoal?.title || goalFilter}` },
+          h(ui.Actions, null,
+            openTab && activeGoal
+              ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openTab("home", { params: { goal: activeGoal.id || activeGoal.path } }) }, "Back to goal")
+              : null,
+            h(ui.Button, { size: "sm", variant: "outline", onClick: () => setGoalFilter(null) }, "Show all jobs")))
+      : null;
+
+    // Compact side-panel mode: clean single-column drill-in (also used when pinned beside a Buzz channel).
+    if (compact) {
+      if (creating) {
+        return h(JobForm, {
+          businessId,
+          goalPath: creating.goalPath,
+          initialKind: creating.kind ?? "project",
+          initialThread: creating.thread ?? null,
+          onCancel: () => setCreating(null),
+          onDone: (job) => { setCreating(null); setLinkDraft(null); if (job?.id) selectJob(job.id); },
+        });
+      }
+      if (linkDraft?.url && !jobId) {
+        return h(LinkThreadPicker, {
+          businessId, draft: linkDraft, data, session,
+          onCancel: () => setLinkDraft(null),
+          onOpenJob: (id) => { setLinkDraft(null); setView("jobs"); selectJob(id); },
+          onNewProject: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }),
+        });
+      }
+      if (jobId && view === "jobs") {
+        return h(JobDetail, {
+          businessId, jobId, session, compact: true, openTab, openExternal,
+          linkDraft, onClearLinkDraft: () => setLinkDraft(null),
+          onBack: () => setJobId(null), onSkills: () => { setJobId(null); setView("skills"); },
+        });
+      }
+      if (view === "skills") {
+        const header = h(ui.PanelHeader, { title: "Skills", navigation: back(() => setView("jobs")) });
+        return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, openExternal })));
+      }
+      const cq = search.trim().toLowerCase();
+      let groups = (data ? workJobListGroups(data, filter) : [])
+        .map((group) => ({
+          ...group,
+          jobs: group.jobs.filter((job) => matchesGoal(job) && (!cq || `${job.name ?? ""} ${job.summary ?? ""} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase().includes(cq))),
+        }))
+        .filter((group) => group.jobs.length > 0);
+      if (currentConv?.rootId) {
+        const related = new Map();
+        groups = groups.map(group => ({ ...group, jobs: group.jobs.filter(job => {
+          const match = workFindJobForThread({ unlinkedJobs: [job] }, id => store.job(businessId, id)?.data,
+            currentConv.channelId, currentConv.rootId, businessId, session);
+          if (match) related.set(job.id, job);
+          return !match;
+        }) })).filter(group => group.jobs.length);
+        if (related.size) groups.unshift({ key: "related", label: "Linked to this thread", jobs: [...related.values()] });
+      }
+      return h(ui.PanelBody, null,
+        state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
+        goalFilterBanner,
+        counts.jobs > 0
+          ? h(ui.Stack, { gap: 2 },
+              counts.jobs > 4 ? h(ui.SearchField, { width: "100%", label: "Filter jobs", placeholder: "Search jobs or channels", value: search, onChange: setSearch }) : null,
+              h(ui.FilterPills, {
+                label: "Filter jobs",
+                value: filter,
+                items: [
+                  { value: "all", label: "All" },
+                  ...(counts.projects > 0 ? [{ value: "projects", label: `Projects (${counts.projects})` }] : []),
+                  ...(counts.recurring > 0 && counts.projects > 0 ? [{ value: "recurring", label: `Recurring (${counts.recurring})` }] : []),
+                  ...(counts.attention > 0 ? [{ value: "attention", label: `Attention (${counts.attention})` }] : []),
+                  ...(counts.paused > 0 ? [{ value: "paused", label: `Paused (${counts.paused})` }] : []),
+                ],
+                onChange: selectFilter,
+              }))
+          : null,
+        !data && state.loading ? h(ui.Skeleton, { layout: "list" })
+          : !data && state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) })
+          : !counts.jobs
+            ? h(ui.EmptyState, {
+                glyph: "clock",
+                title: "No jobs yet",
+                description: "Create a project for active multi-thread work, or a recurring job on a schedule.",
+                frame: "none",
+                action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+              })
+            : !groups.length
+              ? h(ui.EmptyState, {
+                  glyph: "search",
+                  title: "No matching jobs",
+                  description: cq ? `Nothing matched "${search.trim()}".` : "No jobs match this filter.",
+                  frame: "none",
+                })
+              : h(ui.Stack, { gap: 4 },
+                  ...groups.map((group) => h(ui.ListGroup, {
+                    key: group.key,
+                    label: group.label,
+                    description: groupHint(group.key),
+                    hint: groupHint(group.key),
+                    count: group.jobs.length,
+                    tone: group.jobs.some(workNeedsAttention) ? "attention" : undefined,
+                  }, ...group.jobs.map((job) => jobRow(job, (picked) => selectJob(picked.id), false, session, businessReviews, data, { compact: true }))))));
+    }
+
+    // Full-screen workspace mode: Projects & Recurring cleanly separated, Goal labels on rows,
+    // no dangling Skill folders row, and live embedded Buzz thread split beside the Job brief.
+    const q = search.trim().toLowerCase();
+    const rawGroups = data ? workJobListGroups(data, filter) : [];
+    const groups = rawGroups
+      .map((group) => ({
+        ...group,
+        jobs: group.jobs.filter((job) => {
+          if (!matchesGoal(job)) return false;
+          if (!q) return true;
+          const goalText = workGoalLabelsForJob(data, job).map((g) => g.title).join(" ");
+          const hay = `${job.name ?? ""} ${job.summary ?? ""} ${job.lastResult?.agent ?? ""} ${job.assigneeName ?? ""} ${goalText} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase();
+          return hay.includes(q);
+        }),
+      }))
+      .filter((group) => group.jobs.length > 0);
+
+    const flatJobs = groups.flatMap((group) => group.jobs);
+    const effectiveJobId = jobId && (params?.job === jobId || workFindJob(data, jobId)) ? jobId : (flatJobs[0]?.id ?? null);
+    visibleJob.current = effectiveJobId;
+
+    const listHeader = h(ui.Stack, { gap: 2 },
+      linkDraft?.url
+        ? h(ui.Notice, { title: "Pick a job to link this thread to" },
+            ui.Line(linkDraft.title || linkDraft.url),
+            h(ui.Actions, null,
+              h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New project job"),
+              h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkDraft(null) }, "Cancel")))
+        : null,
+      counts.jobs > 4
+        ? h(ui.SearchField, { width: "100%", label: "Filter jobs", placeholder: "Search jobs, projects, or goals…", value: search, onChange: setSearch })
+        : null,
+      counts.jobs > 0
+        ? h(ui.Tabs, {
+            variant: "segmented",
+            label: "Filter jobs",
+            value: filter,
+            items: [
+              { value: "all", label: `All (${counts.jobs})` },
+              ...(counts.projects > 0 ? [{ value: "projects", label: `Projects (${counts.projects})` }] : []),
+              ...(counts.recurring > 0 && counts.projects > 0 ? [{ value: "recurring", label: `Recurring (${counts.recurring})` }] : []),
+              ...(counts.attention > 0 ? [{ value: "attention", label: `Attention (${counts.attention})` }] : []),
+              ...(counts.paused > 0 ? [{ value: "paused", label: `Paused (${counts.paused})` }] : []),
+            ],
+            onChange: selectFilter,
+          })
+        : null);
+
+    let listNode;
+    if (!data && state.loading) listNode = h(ui.Skeleton, { layout: "list" });
+    else if (!data && state.error) listNode = h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) });
+    else if (!counts.jobs) {
+      listNode = h(ui.EmptyState, {
+        glyph: "clock",
+        title: "No jobs yet",
+        description: "Create a project for active multi-thread work, or a recurring job on a schedule.",
+        frame: "none",
+        action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+      });
+    } else if (!groups.length) {
+      listNode = h(ui.EmptyState, {
+        glyph: "search",
+        title: "No matching jobs",
+        description: q ? `Nothing matched "${search.trim()}".` : "No jobs match this filter.",
+        frame: "none",
+      });
+    } else {
+      listNode = h(ui.Stack, { gap: 4 },
+        goalFilterBanner,
+        ...groups.map((group) => h(ui.ListGroup, {
+          key: group.key,
+          label: group.label,
+          description: groupHint(group.key),
+          hint: groupHint(group.key),
+          count: group.jobs.length,
+          tone: group.jobs.some(workNeedsAttention) ? "attention" : undefined,
+        }, ...group.jobs.map((job) => jobRow(
+          job,
+          (picked) => { setCreating(null); setView("jobs"); selectJob(picked.id); },
+          view === "jobs" && !creating && job.id === effectiveJobId,
+          session,
+          businessReviews,
+          data,
+        )))));
+    }
+
+    // Auto-collapse the outer Jobs list when an embedded Buzz thread is open so the
+    // Job Brief + Live Thread split uses 100% of the screen cleanly.
+    const autoCollapseForThread = Boolean(view === "jobs" && !creating && !linkDraft && threadPaneOpen && !forceShowList);
+    const effectiveListCollapsed = Boolean(listCollapsed || autoCollapseForThread);
+
+    const detailNode = (narrow) => {
+      if (creating) {
+        return h(JobForm, {
+          businessId,
+          goalPath: creating.goalPath,
+          initialKind: creating.kind ?? "project",
+          initialThread: creating.thread ?? linkDraft,
+          onCancel: () => setCreating(null),
+          onDone: (job) => { setCreating(null); setLinkDraft(null); setView("jobs"); if (job?.id) selectJob(job.id); },
+        });
+      }
+      if (view === "skills") {
+        const header = h(ui.PanelHeader, { title: "Skills", navigation: narrow ? back(() => setView("jobs")) : undefined });
+        return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, openExternal })));
+      }
+      if (effectiveJobId) {
+        return h(JobDetail, {
+          businessId,
+          jobId: effectiveJobId,
+          session,
+          compact: false,
+          listHidden: effectiveListCollapsed,
+          onShowList: () => setForceShowList(true),
+          onThreadPaneChange: setThreadPaneOpen,
+          linkDraft,
+          onClearLinkDraft: () => setLinkDraft(null),
+          openTab,
+          openExternal,
+          onBack: narrow ? () => setJobId(null) : undefined,
+          onSkills: () => { setCreating(null); setView("skills"); },
+        });
+      }
+      return h(ui.PanelBody, { narrow: true },
+        h(ui.EmptyState, {
+          glyph: "clock",
+          title: "Select a job",
+          description: "Choose a project or recurring job on the left to see its brief, live threads, reviews, and runs.",
+          frame: "none",
+          action: h(ui.Button, { variant: "prominent", onClick: () => setCreating({ goalPath: null }) }, "New job"),
+        }));
+    };
+
+    return h(ui.Split, {
+      label: "Black 4 jobs",
+      listHeader: counts.jobs > 0 ? listHeader : undefined,
+      list: h(ui.Stack, { gap: 4 },
+        state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
+        listNode),
+      detail: detailNode,
+      showing: Boolean(creating || view === "skills" || effectiveJobId),
+      collapsed: effectiveListCollapsed,
+    });
+  }
+
+  // ---- A Black 4 job or goal link in a conversation -----------------------------------
+  function WorkLinkCard({ url, onOpen }) {
+    useWorkStore(React, store);
+    const matched = workMatchUrl(url);
+    const businessId = matched?.businessId ?? null;
+    React.useEffect(() => { if (businessId) void store.loadGoals(businessId).catch(() => {}); }, [businessId]);
+    if (!matched) return null;
+    const state = store.goals(businessId);
+    const data = state.data;
+    let title = matched.tab === "jobs" ? "Black 4 jobs" : "Black 4 goals";
+    let subtitle = "Open in the Black 4 panel";
+    if (matched.params?.job) {
+      const job = workFindJob(data, matched.params.job);
+      if (job) { title = job.name; subtitle = `${workHealth(job).word} · ${workResultText(job, now())}`; }
+    } else if (matched.params?.goal) {
+      const goal = workFindGoal(data, matched.params.goal);
+      if (goal) { title = goal.title || goal.path; subtitle = [goal.description, workGoalSummary(goal)].filter(Boolean).join(" · "); }
+    } else if (matched.params?.view === "skills") {
+      title = "Skills";
+      subtitle = "Which skill folders this business's agents get";
+    }
+    return h(ui.MessageCard, { label: "Black 4" },
+      h(ui.MessageRow, {
+        title,
+        subtitle,
+        loading: Boolean(state.loading && !data),
+        onOpen,
+        openLabel: "Open in side panel",
+      }));
+  }
+
+  return { JobsView, JobDetail, SkillsView, JobForm, WorkLinkCard };
+}
+
+// ---- Black 4 Context: pure data model, URL routing and formatting ----------
+// Zero React, zero network, zero DOM. Tested directly against plugins/black4/plugin.js.
+
+const CONTEXT_PAGE = "black4-context";
+const CONTEXT_TITLE = "Context";
+const CONTEXT_PANEL_ID = "black4-context";
+const CONTEXT_ORIGIN = "https://app.black4.ai";
+const CONTEXT_HOME = `${CONTEXT_ORIGIN}/context`;
+
+const CONTEXT_GROUPS_ORDER = Object.freeze([
+  "Foundations",
+  "Business & goals",
+  "Customers & market",
+  "Operations & rules",
+  "Notes & decisions",
+  "Sources & evidence",
+  "Meetings",
+  "Additional context",
+  "Business", "Goals", "Brand", "Catalog", "Customer",
+  "Marketing", "Sales", "Operations", "Finance", "Context", "Internal", "Sources", "General",
+]);
+
+const CONTEXT_UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
+
+const CONTEXT_GROUP_DEFS = Object.freeze([
+  { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },
+  { id: "Customers & market", label: "Customers & market", folder: "context", description: "Customers, competitors, common questions and online presence." },
+  { id: "Operations & rules", label: "Operations & rules", folder: "operations", description: "Operating playbooks, commercial rules, policies and processes." },
+  { id: "Notes & decisions", label: "Notes & decisions", folder: "notes", description: "Decisions, corrections, learning, opportunities and experiments." },
+  { id: "Sources & evidence", label: "Sources & evidence", folder: "sources", description: "Source documents, research, evidence and uploaded files." },
+  { id: "Meetings", label: "Meetings", folder: "sources/meetings", description: "Meeting notes, walkthroughs and call takeaways." },
+  { id: "Additional context", label: "Additional context", folder: "context", description: "Supporting background docs and reference notes." },
+]);
+
+const CONTEXT_ROUTE = Object.freeze({
+  version: 1,
+  validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
+    && Object.entries(params).every(([key, value]) =>
+      ["business", "path", "doc", "mode"].includes(key) && typeof value === "string" && value.length <= 240),
+});
+
+/** Unwrap an MCP tools/call answer, handling both `{ data }` envelopes and raw JSON. */
+function contextUnwrap(result) {
+  if (result?.ok === false || result?.structuredContent?.ok === false) throw new Error("Black 4 declined the request.");
+  const parsed = result;
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "data" in parsed) {
+    const keys = Object.keys(parsed);
+    if (keys.every((k) => k === "data" || k === "ok" || k === "meta")) return parsed.data;
+  }
+  return parsed;
+}
+
+/** Parse a Platform Control Context URL or internal Context panel target.
+ * Brand Kit URLs (/context/brand) stay on Platform Control web and return null. */
+function contextUrlParse(target) {
+  if (typeof target !== "string") return null;
+  const raw = target.trim();
+  if (!raw) return null;
+  let url;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.origin !== CONTEXT_ORIGIN) return null;
+  const pathname = url.pathname.replace(/\/+$/, "") || "/";
+  if (pathname === "/context") {
+    const businessId = url.searchParams.get("business")?.trim() || null;
+    const doc = (url.searchParams.get("doc") ?? url.searchParams.get("path"))?.trim() || null;
+    const mode = url.searchParams.get("mode")?.trim() || null;
+    return { url: url.toString(), home: !businessId && !doc, businessId, doc, mode };
+  }
+  const match = pathname.match(/^\/businesses\/([^/]+)\/context$/);
+  if (!match) return null;
+  let businessId;
+  try { businessId = decodeURIComponent(match[1]).trim(); } catch { return null; }
+  if (!businessId) return null;
+  const doc = (url.searchParams.get("doc") ?? url.searchParams.get("path"))?.trim() || null;
+  const mode = url.searchParams.get("mode")?.trim() || null;
+  return { url: url.toString(), home: false, businessId, doc, mode };
+}
+
+/** Canonical URL for a business Context document (opens in Buzz side panel AND Platform Control web). */
+function contextUrlFor({ businessId, doc, path, mode } = {}) {
+  const params = new URLSearchParams();
+  const ref = doc || path;
+  if (ref) params.set("doc", ref);
+  if (mode) params.set("mode", mode);
+  const query = params.toString();
+  if (!businessId) return query ? `${CONTEXT_HOME}?${query}` : CONTEXT_HOME;
+  const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
+  return query ? `${base}?${query}` : base;
+}
+
+/** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, SharePoint source setup). */
+function contextPlatformUrl(businessId, { docId, brand = false, source = false } = {}) {
+  if (!businessId) return CONTEXT_HOME;
+  const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
+  if (brand) return `${base}/brand`;
+  if (source) return `${base}?source=1`;
+  if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
+  return base;
+}
+
+/** Whether a Context document is Black 4 staff-internal (hidden from customers). */
+function contextIsInternal(doc) {
+  if (!doc) return false;
+  if (doc.audience === "internal") return true;
+  const p = String(doc.path ?? "").toLowerCase();
+  return p.startsWith("internal/") || p.startsWith("sources/meetings/");
+}
+
+/** Derive a clean display group for a Context document. */
+function contextDocGroup(doc) {
+  const assigned = doc?.contextGrouping?.groups?.[0] ?? doc?.contextMetadata?.groups?.[0];
+  if (typeof assigned === "string" && assigned.trim()) return assigned.trim();
+  const p = String(doc?.path ?? "").trim();
+  if (!p) return "General";
+  const lower = p.toLowerCase();
+  if (/^(profile|goals|rules|notes)\.md$/.test(lower)) return "Foundations";
+  if (lower.startsWith("sources/meetings/")) return "Meetings";
+  if (lower.startsWith("operations/") || lower.startsWith("playbooks/") || lower.startsWith("policies/") || lower.startsWith("runbooks/")) return "Operations & rules";
+  if (lower.startsWith("notes/") || lower.startsWith("decisions/") || lower.startsWith("learnings/")) return "Notes & decisions";
+  if (lower.startsWith("internal/")) return "Internal";
+  if (lower.startsWith("sources/")) return "Sources & evidence";
+  if (lower.startsWith("goals/")) return "Business & goals";
+  if (lower.startsWith("brand/")) return "Brand";
+  if (lower.startsWith("context/")) return "Additional context";
+  if (p.includes("/")) {
+    const first = p.slice(0, p.indexOf("/")).trim();
+    if (first) return first.charAt(0).toUpperCase() + first.slice(1);
+  }
+  return "General";
+}
+
+/** Case-insensitive multi-token filter across title, path, description, groups and headings. */
+function contextDocMatches(doc, query) {
+  const tokens = String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  const haystack = [
+    doc?.title,
+    doc?.file?.name,
+    doc?.path,
+    doc?.description,
+    ...(doc?.headings ?? []),
+    ...(doc?.contextGrouping?.groups ?? []),
+    ...(doc?.contextMetadata?.groups ?? []),
+  ].filter(Boolean).join("\n").toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
+/** Organize documents and foundation topics into searchable, filtered groups. */
+function contextOrganize(documents = [], defaults = null, { filter = "all", search = "", sort = "recent" } = {}) {
+  const allDocs = Array.isArray(documents) ? documents.filter((d) => d && typeof d.path === "string") : [];
+  const byPath = new Map();
+  for (const doc of allDocs) byPath.set(doc.path.toLowerCase(), doc);
+
+  const topics = Array.isArray(defaults?.topics) ? defaults.topics : [];
+  const foundationPaths = new Set();
+  const rawFoundations = topics.map((topic) => {
+    const docPath = topic.document?.path ?? topic.path;
+    const matched = (docPath && byPath.get(String(docPath).toLowerCase()))
+      || (topic.path && byPath.get(String(topic.path).toLowerCase()))
+      || (topic.alternatePaths ?? []).map((p) => byPath.get(String(p).toLowerCase())).find(Boolean)
+      || null;
+    if (matched) foundationPaths.add(matched.path.toLowerCase());
+    const coverageState = topic.coverage?.state ?? (matched ? "document" : topic.state === "present" ? "document" : "missing");
+    return {
+      id: topic.id,
+      title: topic.title || topic.path,
+      path: topic.path,
+      description: topic.description || "",
+      template: topic.template || "",
+      capture: Array.isArray(topic.capture) ? topic.capture : [],
+      group: topic.group || "Foundations",
+      coverageState,
+      coveragePath: topic.coverage?.path ?? matched?.path ?? null,
+      coverageHeading: topic.coverage?.heading ?? null,
+      document: matched,
+    };
+  });
+
+  const q = String(search ?? "").trim();
+  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const topicMatches = (topic) => {
+    if (!tokens.length) return true;
+    const hay = [topic.title, topic.path, topic.description, topic.document?.title, ...(topic.document?.headings ?? [])].filter(Boolean).join("\n").toLowerCase();
+    return tokens.every((t) => hay.includes(t));
+  };
+
+  let internalCount = 0;
+  let customerCount = 0;
+  for (const doc of allDocs) {
+    if (contextIsInternal(doc)) internalCount++;
+    else customerCount++;
+  }
+  const missingFoundationsCount = rawFoundations.filter((t) => t.coverageState === "missing").length;
+
+  const foundations = (filter === "all" || filter === "foundations")
+    ? rawFoundations.filter(topicMatches)
+    : [];
+
+  const libraryPool = allDocs.filter((doc) => {
+    if (filter === "foundations") return false;
+    if (filter === "internal" && !contextIsInternal(doc)) return false;
+    if (filter === "customer" && contextIsInternal(doc)) return false;
+    if (filter === "all" && !q && foundationPaths.has(doc.path.toLowerCase())) return false;
+    return contextDocMatches(doc, q);
+  });
+
+  const cmp = (a, b) => {
+    if (sort === "name") return String(a.title || a.path).localeCompare(String(b.title || b.path));
+    const ta = Date.parse(a.updatedAt ?? "") || 0;
+    const tb = Date.parse(b.updatedAt ?? "") || 0;
+    if (tb !== ta) return tb - ta;
+    return String(a.path).localeCompare(String(b.path));
+  };
+
+  const groupMap = new Map();
+  for (const doc of libraryPool) {
+    const name = contextDocGroup(doc);
+    if (!groupMap.has(name)) groupMap.set(name, []);
+    groupMap.get(name).push(doc);
+  }
+  const groupRank = (name) => {
+    const idx = CONTEXT_GROUPS_ORDER.indexOf(name);
+    return idx >= 0 ? idx : CONTEXT_GROUPS_ORDER.length + 1;
+  };
+  const groups = [...groupMap.entries()]
+    .sort((a, b) => (groupRank(a[0]) - groupRank(b[0])) || a[0].localeCompare(b[0]))
+    .map(([name, items]) => ({ name, documents: items.sort(cmp) }));
+
+  const shownCount = libraryPool.length + foundations.filter((f) => f.document).length;
+  return {
+    foundations,
+    groups,
+    totalCount: allDocs.length,
+    shownCount,
+    internalCount,
+    customerCount,
+    missingFoundationsCount,
+  };
+}
+
+/** Find a document in a list by either exact document id or case-insensitive path. */
+function contextFindDoc(documents = [], ref) {
+  if (!ref || !Array.isArray(documents)) return null;
+  const target = String(ref).trim();
+  if (!target) return null;
+  const lower = target.toLowerCase();
+  return documents.find((d) => d?.id === target)
+    ?? documents.find((d) => String(d?.path ?? "").toLowerCase() === lower)
+    ?? null;
+}
+
+/** Normalize a Buzz community host or relay URL to lowercase host. */
+function contextNormalizeHost(value) {
+  const raw = String(value ?? "").replace(/^relay:/, "").trim();
+  if (!raw) return "";
+  try {
+    return new URL(raw.includes("://") ? raw : `wss://${raw}`).host.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** Resolve the active business: explicit request > community host match > remembered > first active. */
+function contextPickBusiness(businesses = [], { requestedId, communityOrigin, rememberedId } = {}) {
+  const active = (Array.isArray(businesses) ? businesses : [])
+    .filter((b) => b && typeof b.businessId === "string" && b.status !== "retired");
+  if (!active.length) return null;
+  if (requestedId) {
+    const exact = active.find((b) => b.businessId === requestedId);
+    if (exact) return exact;
+  }
+  if (communityOrigin) {
+    const host = contextNormalizeHost(communityOrigin);
+    if (host) {
+      const matched = active.filter((row) =>
+        contextNormalizeHost(row.buzzCommunity?.communityId ?? row.buzzCommunity?.host) === host);
+      if (matched.length === 1) return matched[0];
+    }
+  }
+  if (rememberedId) {
+    const remembered = active.find((b) => b.businessId === rememberedId);
+    if (remembered) return remembered;
+  }
+  return active[0];
+}
+
+/** Short human age ("just now", "5m ago", "2h ago", "Dec 10"). */
+function contextFormatAge(iso, now = Date.now()) {
+  const ms = typeof iso === "number" ? iso : Date.parse(String(iso ?? ""));
+  if (!Number.isFinite(ms)) return "—";
+  const sec = Math.max(0, Math.round((now - ms) / 1000));
+  if (sec < 45) return "just now";
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.round(min / 60);
+  if (hr < 36) return `${hr}h ago`;
+  const days = Math.round(hr / 24);
+  if (days < 14) return `${days}d ago`;
+  try {
+    return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  } catch {
+    return `${days}d ago`;
+  }
+}
+
+/** Human byte size ("420 B", "3.4 KB"). */
+function contextFormatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "0 B";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Human-readable provenance summary for one revision row. */
+function contextRevisionByline(rev) {
+  if (!rev) return { actor: "Unknown", badge: "Edit", detail: "" };
+  if (rev.changeSource === "sync") {
+    return {
+      actor: "SharePoint sync",
+      badge: "Synced",
+      detail: rev.origin?.version ? `v${rev.origin.version}` : "",
+    };
+  }
+  if (rev.changeSource === "agent" || rev.agent) {
+    const parts = [];
+    if (rev.model) parts.push(rev.model);
+    if (rev.requestedBy) parts.push(`asked by ${rev.requestedBy}`);
+    return {
+      actor: rev.agent || rev.changedBy || "Agent",
+      badge: "Agent",
+      detail: parts.join(" · "),
+    };
+  }
+  if (rev.changeSource === "import") {
+    return { actor: rev.changedBy || "Import", badge: "Import", detail: "" };
+  }
+  return {
+    actor: rev.changedBy || (rev.changeSource === "customer" ? "Customer" : "Black 4 staff"),
+    badge: rev.changeSource === "customer" ? "Customer" : "Staff",
+    detail: "",
+  };
+}
+
+/** Summarize agent delivery receipts for a specific document id. */
+function contextDeliverySummary(deliveries = [], docId) {
+  if (!docId || !Array.isArray(deliveries)) return { total: 0, mcpCount: 0, latest: null };
+  const hits = [];
+  for (const delivery of deliveries) {
+    const entry = delivery?.manifest?.documents?.find((d) => d.id === docId);
+    if (!entry) continue;
+    const current = delivery?.current?.find((c) => c.documentId === docId) ?? null;
+    hits.push({
+      id: delivery.id,
+      purpose: delivery.purpose,
+      createdAt: delivery.createdAt,
+      deliveredRevision: entry.revision,
+      status: current?.status ?? "unchanged",
+      currentRevision: current?.revision ?? entry.revision,
+    });
+  }
+  hits.sort((a, b) => (Date.parse(b.createdAt ?? "") || 0) - (Date.parse(a.createdAt ?? "") || 0));
+  const mcpHits = hits.filter((h) => h.purpose === "mcp");
+  return {
+    total: hits.length,
+    mcpCount: mcpHits.length,
+    latest: mcpHits[0] ?? hits[0] ?? null,
+    recent: hits.slice(0, 8),
+  };
+}
+
+/** Turn arbitrary text into a clean kebab-case file slug. */
+function contextSlug(text, fallback = "note") {
+  const clean = String(text ?? "")
+    .toLowerCase()
+    .replace(/[`*_~#[\]()<>]/g, " ")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return clean || fallback;
+}
+
+/** Build a clean, sourced Context draft from a Buzz chat message. */
+function contextDraftFromMessage(message, { channelName = "", isPublic = false, now = new Date() } = {}) {
+  const raw = String(message?.content ?? "").trim();
+  const dateStr = now.toISOString().slice(0, 10);
+  const firstLine = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "Note from Buzz";
+  const cleanedTitle = firstLine
+    .replace(/^#+\s*/, "")
+    .replace(/^[@#][A-Za-z0-9._-]+\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 72) || "Note from Buzz";
+  const sourceLink = isPublic && message?.channelId && message?.id
+    ? `buzz://message?channel=${encodeURIComponent(message.channelId)}&id=${encodeURIComponent(message.id)}`
+    : null;
+  const where = channelName ? `#${channelName.replace(/^#/, "")}` : "Buzz";
+  const sourceLine = sourceLink
+    ? `_Source: ${where} (${dateStr}) — ${sourceLink}_`
+    : `_Captured from private Buzz chat (${dateStr}); link omitted._`;
+  const body = `# ${cleanedTitle}\n\n${raw}\n\n${sourceLine}\n`;
+  const appendBlock = `## ${dateStr} — ${cleanedTitle}\n\n${raw}\n\n${sourceLine}`;
+  const slug = contextSlug(cleanedTitle, `note-${dateStr}`);
+  return {
+    title: cleanedTitle,
+    newPath: `context/${slug}.md`,
+    body,
+    appendBlock,
+    note: sourceLink ? `Captured from ${where} (${sourceLink})` : `Captured from Buzz (${dateStr})`,
+    sourceLink,
+  };
+}
+
+/** Check whether an error looks like an optimistic-concurrency revision conflict. */
+function contextIsRevisionConflict(error) {
+  const code = String(error?.serverCode ?? "").toLowerCase();
+  const msg = String(error?.message ?? error ?? "").toLowerCase();
+  return code.includes("revision") || code.includes("conflict") || /expectedrevision|revision mismatch|stale revision|changed since you read/i.test(msg);
+}
+
+/** Look up a plain-English description for a Context group (from defaults or canonical table). */
+function contextGroupDescription(name, defaults = null) {
+  const target = String(name ?? "").trim().toLowerCase();
+  if (!target) return "";
+  const fromDefaults = (Array.isArray(defaults?.groups) ? defaults.groups : [])
+    .find((g) => String(g?.name ?? "").trim().toLowerCase() === target);
+  if (fromDefaults?.description) return fromDefaults.description;
+  const fallback = CONTEXT_GROUP_DEFS.find((g) => g.id.toLowerCase() === target);
+  return fallback?.description ?? "";
+}
+
+/** Auto-derive a clean Context file path from a title (or uploaded filename), group, and visibility. */
+function contextPathForDraft({ title = "", group = "Operations & rules", audience = "customer", fileName = "" } = {}) {
+  const baseName = String(title || "").trim()
+    || String(fileName || "").replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
+  const slug = contextSlug(baseName, "document");
+  if (audience === "internal") return `internal/${slug}.md`;
+  const def = CONTEXT_GROUP_DEFS.find((g) => g.id === group) ?? CONTEXT_GROUP_DEFS[2];
+  const folder = def.folder || "context";
+  return `${folder}/${slug}.md`;
+}
+
+/** Extract Notion-style section outline entries from doc.headings or Markdown headings. */
+function contextExtractHeadings(doc) {
+  const titleNorm = String(doc?.title ?? "").trim().toLowerCase();
+  const out = [];
+  const body = String(doc?.body ?? "");
+  if (body) {
+    let inFence = false;
+    for (const rawLine of body.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (/^```/.test(line)) { inFence = !inFence; continue; }
+      if (inFence) continue;
+      const m = /^(#{1,3})\s+(.+?)\s*#*$/.exec(line);
+      if (!m) continue;
+      const level = m[1].length;
+      const text = m[2].replace(/[`*_~]/g, "").trim();
+      if (!text) continue;
+      if (level === 1 && out.length === 0 && text.toLowerCase() === titleNorm) continue;
+      out.push({ level, text });
+    }
+  }
+  if (!out.length && Array.isArray(doc?.headings)) {
+    for (const heading of doc.headings) {
+      const text = String(heading ?? "").trim();
+      if (!text || text.toLowerCase() === titleNorm) continue;
+      out.push({ level: 2, text });
+    }
+  }
+  return out.slice(0, 20);
+}
+
+/** Strip a duplicate leading `# Title` line when the reader already renders `doc.title` as its H1. */
+function contextStripLeadingTitle(body, title) {
+  const raw = String(body ?? "");
+  const cleanTitle = String(title ?? "").trim().toLowerCase();
+  if (!raw || !cleanTitle) return raw;
+  const lines = raw.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i += 1;
+  const m = /^#\s+(.+?)\s*#*$/.exec(lines[i]?.trim() ?? "");
+  if (!m) return raw;
+  const h1 = m[1].replace(/[`*_~]/g, "").trim().toLowerCase();
+  if (h1 !== cleanTitle) return raw;
+  const rest = lines.slice(i + 1);
+  while (rest.length && !rest[0].trim()) rest.shift();
+  return rest.join("\n");
+}
+
+/** Append a new section cleanly to an existing markdown document body. */
+function contextAppendMarkdown(existingBody, addition) {
+  const base = String(existingBody ?? "").trimEnd();
+  const extra = String(addition ?? "").trim();
+  if (!base) return `${extra}\n`;
+  if (!extra) return `${base}\n`;
+  return `${base}\n\n${extra}\n`;
+}
+
+// ---- Black 4 Context: reactive data store -----------------------------------
+// Uses Core’s scoped MCP connection (`call(name, args)`).
+// Deduplicates inflight reads, updates local caches immediately on save/archive,
+// and serves synchronous Cmd+K search from cached documents (zero network calls per keystroke).
+
+const CONTEXT_INDEX_TTL_MS = 60 * 1000;
+const CONTEXT_STORAGE_BIZ = "black4.core.context.business";
+
+function contextReadStorage(key) {
+  try { return globalThis.localStorage?.getItem?.(key) ?? null; } catch { return null; }
+}
+function contextWriteStorage(key, value) {
+  try {
+    if (value) globalThis.localStorage?.setItem?.(key, value);
+    else globalThis.localStorage?.removeItem?.(key);
+  } catch {}
+}
+
+function contextErrorText(error) {
+  return String(error?.message ?? error ?? "Request failed.").slice(0, 260);
+}
+
+/** Reactive store for Black 4 Context across businesses. */
+function contextStore(call, { now = () => Date.now() } = {}) {
+  const listeners = new Set();
+  let revision = 0;
+  const emit = () => {
+    revision++;
+    for (const listener of [...listeners]) {
+      try { listener(); } catch {}
+    }
+  };
+
+  let businesses = [];
+  let businessesLoadedAt = 0;
+  let businessesLoading = false;
+  let businessesError = null;
+  let businessesInflight = null;
+  let rememberedBusinessId = contextReadStorage(CONTEXT_STORAGE_BIZ);
+
+  // Per-business state: { documents, loadedAt, loading, error, defaults, source, references, deliveries, ... }
+  const byBusiness = new Map();
+  // Full document bodies keyed by `${businessId}|${path.toLowerCase()}`
+  const docsCache = new Map();
+  // Revision history keyed by `${businessId}|${path.toLowerCase()}`
+  const historyCache = new Map();
+  // Inflight dedup map
+  const inflight = new Map();
+
+  const docKey = (businessId, path) => `${businessId}|${String(path ?? "").toLowerCase()}`;
+  const ensureBiz = (businessId) => {
+    let entry = byBusiness.get(businessId);
+    if (!entry) {
+      entry = {
+        businessId,
+        business: null,
+        documents: [],
+        defaults: null,
+        source: null,
+        references: null,
+        deliveries: null,
+        loadedAt: 0,
+        loading: false,
+        error: null,
+        referencesLoading: false,
+        deliveriesLoading: false,
+      };
+      byBusiness.set(businessId, entry);
+    }
+    return entry;
+  };
+
+  const invoke = async (name, args) => contextUnwrap(await call(name, args));
+
+  const dedup = (key, fn) => {
+    if (inflight.has(key)) return inflight.get(key);
+    const p = Promise.resolve().then(fn).finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  };
+
+  async function loadBusinesses({ force = false } = {}) {
+    if (!force && businessesLoadedAt && (now() - businessesLoadedAt) < CONTEXT_INDEX_TTL_MS && businesses.length) {
+      return businesses;
+    }
+    if (businessesInflight) return businessesInflight;
+    businessesLoading = true;
+    businessesError = null;
+    emit();
+    businessesInflight = (async () => {
+      try {
+        const data = await invoke("list_businesses", {});
+        const rows = Array.isArray(data?.businesses) ? data.businesses : [];
+        businesses = rows
+          .filter((b) => b && typeof b.businessId === "string" && b.status !== "retired")
+          .sort((a, b) => String(a.name || a.businessId).localeCompare(String(b.name || b.businessId)));
+        businessesLoadedAt = now();
+        businessesError = null;
+        return businesses;
+      } catch (error) {
+        businessesError = contextErrorText(error);
+        throw error;
+      } finally {
+        businessesLoading = false;
+        businessesInflight = null;
+        emit();
+      }
+    })();
+    return businessesInflight;
+  }
+
+  async function loadBusiness(businessId, { force = false } = {}) {
+    if (!businessId) return null;
+    const entry = ensureBiz(businessId);
+    if (!force && entry.loadedAt && (now() - entry.loadedAt) < CONTEXT_INDEX_TTL_MS && !entry.error) {
+      return entry;
+    }
+    return dedup(`biz:${businessId}`, async () => {
+      entry.loading = true;
+      entry.error = null;
+      emit();
+      try {
+        const [pack, defaults, source] = await Promise.all([
+          invoke("get_business_context", { businessId, bodies: false }),
+          invoke("get_context_defaults", { businessId }).catch(() => null),
+          invoke("get_context_source", { businessId }).catch(() => null),
+        ]);
+        entry.business = pack?.business ?? entry.business;
+        const docs = pack?.context?.state === "read" && Array.isArray(pack.context.documents)
+          ? pack.context.documents
+          : Array.isArray(pack?.documents) ? pack.documents : [];
+        entry.documents = docs;
+        if (defaults) entry.defaults = defaults;
+        if (source) entry.source = source;
+        entry.loadedAt = now();
+        entry.error = null;
+        return entry;
+      } catch (error) {
+        entry.error = contextErrorText(error);
+        throw error;
+      } finally {
+        entry.loading = false;
+        emit();
+      }
+    });
+  }
+
+  async function loadDocument(businessId, path, { force = false } = {}) {
+    if (!businessId || !path) return null;
+    const key = docKey(businessId, path);
+    const cached = docsCache.get(key);
+    if (!force && cached?.doc && !cached.error) return cached.doc;
+    return dedup(`doc:${key}`, async () => {
+      docsCache.set(key, { doc: cached?.doc ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 });
+      emit();
+      try {
+        const doc = await invoke("get_context_document", { businessId, path });
+        const finalKey = docKey(businessId, doc?.path ?? path);
+        docsCache.set(finalKey, { doc, loading: false, error: null, loadedAt: now() });
+        if (finalKey !== key) docsCache.delete(key);
+        // Keep the business index fresh with the latest metadata/revision.
+        if (doc?.path) {
+          const entry = ensureBiz(businessId);
+          const idx = entry.documents.findIndex((d) => d.id === doc.id || d.path.toLowerCase() === doc.path.toLowerCase());
+          const summary = { ...doc };
+          delete summary.body;
+          delete summary.relatedDocuments;
+          delete summary.bundle;
+          if (idx >= 0) entry.documents = entry.documents.map((d, i) => (i === idx ? { ...d, ...summary } : d));
+          else entry.documents = [summary, ...entry.documents];
+        }
+        emit();
+        return doc;
+      } catch (error) {
+        docsCache.set(key, { doc: cached?.doc ?? null, loading: false, error: contextErrorText(error), loadedAt: cached?.loadedAt ?? 0 });
+        emit();
+        throw error;
+      }
+    });
+  }
+
+  async function loadHistory(businessId, path, { force = false } = {}) {
+    if (!businessId || !path) return null;
+    const key = docKey(businessId, path);
+    const cached = historyCache.get(key);
+    if (!force && cached?.data && !cached.error) return cached.data;
+    return dedup(`hist:${key}`, async () => {
+      historyCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+      emit();
+      try {
+        const data = await invoke("get_context_history", { businessId, path });
+        historyCache.set(key, { data, loading: false, error: null });
+        emit();
+        return data;
+      } catch (error) {
+        historyCache.set(key, { data: cached?.data ?? null, loading: false, error: contextErrorText(error) });
+        emit();
+        throw error;
+      }
+    });
+  }
+
+  async function loadReferences(businessId, { force = false } = {}) {
+    if (!businessId) return null;
+    const entry = ensureBiz(businessId);
+    if (!force && entry.references) return entry.references;
+    return dedup(`refs:${businessId}`, async () => {
+      entry.referencesLoading = true;
+      emit();
+      try {
+        entry.references = await invoke("get_context_references", { businessId });
+        return entry.references;
+      } catch {
+        return entry.references;
+      } finally {
+        entry.referencesLoading = false;
+        emit();
+      }
+    });
+  }
+
+  async function loadDeliveries(businessId, { force = false } = {}) {
+    if (!businessId) return null;
+    const entry = ensureBiz(businessId);
+    if (!force && entry.deliveries) return entry.deliveries;
+    return dedup(`deliv:${businessId}`, async () => {
+      entry.deliveriesLoading = true;
+      emit();
+      try {
+        const res = await invoke("get_context_deliveries", { businessId, limit: 30 });
+        entry.deliveries = Array.isArray(res?.deliveries) ? res.deliveries : [];
+        return entry.deliveries;
+      } catch {
+        return entry.deliveries;
+      } finally {
+        entry.deliveriesLoading = false;
+        emit();
+      }
+    });
+  }
+
+  async function recall(businessId, query) {
+    const q = String(query ?? "").trim();
+    if (!businessId || !q) return null;
+    return invoke("recall_context", { businessId, query: q });
+  }
+
+  async function saveDocument(input) {
+    const saved = await invoke("save_context_document", input);
+    const businessId = input.businessId;
+    const oldKey = docKey(businessId, input.path);
+    const savedPath = saved?.path ?? input.newPath ?? input.path;
+    const nextKey = docKey(businessId, savedPath);
+    if (oldKey !== nextKey) {
+      docsCache.delete(oldKey);
+      historyCache.delete(oldKey);
+    }
+    docsCache.set(nextKey, { doc: saved, loading: false, error: null, loadedAt: now() });
+    historyCache.delete(nextKey);
+    const entry = ensureBiz(businessId);
+    const summary = { ...saved };
+    delete summary.body;
+    delete summary.relatedDocuments;
+    delete summary.bundle;
+    const filtered = entry.documents.filter((d) =>
+      d.id !== saved.id
+      && d.path.toLowerCase() !== String(input.path).toLowerCase()
+      && d.path.toLowerCase() !== String(savedPath).toLowerCase());
+    entry.documents = [summary, ...filtered];
+    entry.references = null;
+    emit();
+    // Refresh defaults in background so foundation coverage updates right away.
+    void invoke("get_context_defaults", { businessId }).then((defaults) => {
+      if (defaults) { entry.defaults = defaults; emit(); }
+    }).catch(() => {});
+    return saved;
+  }
+
+  /** Save a Context document with an attached file: both server routes cap at 2 MiB.
+   * Use the Core bridge throughout, without requiring external storage permissions. */
+  async function uploadDocument({ businessId, path, title, description, body, audience, note, contextMetadata, file }) {
+    if (!file || !file.name) throw new Error("Choose a file to upload.");
+    const sizeBytes = file.bytes?.byteLength ?? (file.contentBase64
+      ? Math.floor(file.contentBase64.replace(/=+$/, "").length * 3 / 4) : Number(file.sizeBytes ?? 0));
+    if (!sizeBytes) throw new Error("Choose a nonempty file.");
+    if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
+      throw new Error(`Files must be ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB or smaller.`);
+    }
+    const contentType = file.contentType || "application/octet-stream";
+    let filePayload;
+    if (file.contentBase64) {
+      filePayload = { name: file.name, contentType, contentBase64: file.contentBase64 };
+    } else if (file.bytes) {
+      const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      filePayload = { name: file.name, contentType, contentBase64: btoa(binary) };
+    } else {
+      throw new Error("Could not read file contents.");
+    }
+    return saveDocument({
+      businessId,
+      path,
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {}),
+      ...(body != null ? { body } : {}),
+      ...(audience ? { audience } : {}),
+      note: note || `Uploaded ${file.name} in Buzz`,
+      ...(contextMetadata ? { contextMetadata } : {}),
+      file: filePayload,
+    });
+  }
+
+  async function archiveDocument({ businessId, path, expectedRevision, note }) {
+    const res = await invoke("archive_context_document", { businessId, path, expectedRevision, note });
+    const key = docKey(businessId, path);
+    docsCache.delete(key);
+    historyCache.delete(key);
+    const entry = ensureBiz(businessId);
+    entry.documents = entry.documents.filter((d) => d.path.toLowerCase() !== String(path).toLowerCase());
+    entry.references = null;
+    emit();
+    void invoke("get_context_defaults", { businessId }).then((defaults) => {
+      if (defaults) { entry.defaults = defaults; emit(); }
+    }).catch(() => {});
+    return res;
+  }
+
+  /** Synchronous search over cached Context documents for Buzz global Cmd+K search. */
+  function searchCached(query, { preferredBusinessId = null, limit = 8 } = {}) {
+    const tokens = String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return [];
+    const nameById = new Map(businesses.map((b) => [b.businessId, b.name || b.businessId]));
+    const results = [];
+    for (const [businessId, entry] of byBusiness) {
+      const bizName = entry.business?.name || nameById.get(businessId) || businessId;
+      for (const doc of entry.documents ?? []) {
+        if (!contextDocMatches(doc, query)) continue;
+        const titleLower = String(doc.title || "").toLowerCase();
+        const pathLower = String(doc.path || "").toLowerCase();
+        const exact = titleLower === query.trim().toLowerCase() || pathLower === query.trim().toLowerCase();
+        const pref = preferredBusinessId && businessId === preferredBusinessId ? 1 : 0;
+        const score = (exact ? 100 : 0) + (pref ? 20 : 0) + (titleLower.includes(tokens[0]) ? 10 : 0);
+        results.push({
+          id: `${businessId}:${doc.path}`,
+          businessId,
+          businessName: bizName,
+          path: doc.path,
+          title: doc.title || doc.path,
+          internal: contextIsInternal(doc),
+          score,
+        });
+      }
+    }
+    results.sort((a, b) => (b.score - a.score) || a.title.localeCompare(b.title));
+    return results.slice(0, limit);
+  }
+
+  function rememberBusiness(businessId) {
+    rememberedBusinessId = businessId || null;
+    contextWriteStorage(CONTEXT_STORAGE_BIZ, rememberedBusinessId);
+    emit();
+  }
+
+  function invalidateAll() {
+    businessesLoadedAt = 0;
+    for (const entry of byBusiness.values()) {
+      entry.loadedAt = 0;
+      entry.references = null;
+      entry.deliveries = null;
+    }
+    docsCache.clear();
+    historyCache.clear();
+    emit();
+  }
+
+  return {
+    get revision() { return revision; },
+    get businesses() { return businesses; },
+    get businessesLoading() { return businessesLoading; },
+    get businessesError() { return businessesError; },
+    get rememberedBusinessId() { return rememberedBusinessId; },
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    rememberBusiness,
+    businessState(businessId) { return businessId ? byBusiness.get(businessId) ?? null : null; },
+    docState(businessId, path) { return businessId && path ? docsCache.get(docKey(businessId, path)) ?? null : null; },
+    historyState(businessId, path) { return businessId && path ? historyCache.get(docKey(businessId, path)) ?? null : null; },
+    loadBusinesses,
+    loadBusiness,
+    loadDocument,
+    loadHistory,
+    loadReferences,
+    loadDeliveries,
+    recall,
+    saveDocument,
+    uploadDocument,
+    archiveDocument,
+    searchCached,
+    invalidateAll,
+  };
+}
+
+// ---- Black 4 Context: Buzz UI kit screens -----------------------------------
+// Drawn strictly with kit/buzz-ui.js + Buzz's native Markdown, DocumentEditor and Dialog.
+// Zero className, zero inline style, zero raw HTML controls.
+
+function contextScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const HostMarkdown = helpers.Markdown ?? null;
+  const HostDocumentEditor = helpers.DocumentEditor ?? null;
+  const HostDialog = helpers.Dialog ?? null;
+  const workStore = helpers.workStore ?? null;
+
+  function useStoreTick() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    return store.revision;
+  }
+
+  function ContextMarkdown({ content, session }) {
+    const text = String(content ?? "");
+    if (!text.trim()) return h(ui.EmptyState, { glyph: "edit", title: "Empty document", description: "Edit this document to add content.", frame: "none" });
+    if (HostMarkdown) return h(HostMarkdown, { content: text, session, scale: "document" });
+    return ui.Pre(text);
+  }
+
+  function DialogFrame({ title, close, children }) {
+    if (HostDialog) {
+      return h(HostDialog, {
+        open: true,
+        title,
+        onOpenChange: (open) => { if (!open) close?.(); },
+        dismissOnOutsideClick: false,
+      }, children);
+    }
+    return h(ui.Notice, { title },
+      h(ui.Stack, { gap: 4 },
+        children,
+        h(ui.Actions, null, h(ui.Button, { variant: "outline", onClick: close }, "Close"))));
+  }
+
+  // ---- Inline Document Editor (Create, Upload, Edit, Template, Rename) -------
+  function ContextDocEditor({
+    businessId,
+    initial = {},
+    existingDoc = null,
+    compact = false,
+    onSaved,
+    onCancel,
+    onReloadLatest,
+  }) {
+    const isCreate = !existingDoc;
+    const [createMode, setCreateMode] = React.useState(initial.upload ? "upload" : "write");
+    const [group, setGroup] = React.useState(
+      initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : "Operations & rules"),
+    );
+    const [path, setPath] = React.useState(initial.path ?? existingDoc?.path ?? "");
+    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || existingDoc?.path));
+    const [title, setTitle] = React.useState(initial.title ?? existingDoc?.title ?? "");
+    const [body, setBody] = React.useState(initial.body ?? existingDoc?.body ?? "");
+    const [note, setNote] = React.useState(initial.note ?? "");
+    const [audience, setAudience] = React.useState(
+      initial.audience ?? (contextIsInternal(existingDoc) ? "internal" : "customer"),
+    );
+    const [pickedFile, setPickedFile] = React.useState(null); // { name, contentType, sizeBytes, sizeLabel, bytes }
+    const [fileError, setFileError] = React.useState("");
+    const [editorSource, setEditorSource] = React.useState(false);
+    const [editorLinkOpen, setEditorLinkOpen] = React.useState(false);
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [conflict, setConflict] = React.useState(false);
+
+    const derivedPath = isCreate && !pathEdited
+      ? contextPathForDraft({
+          title,
+          group,
+          audience,
+          fileName: pickedFile?.name || "",
+        })
+      : path;
+    const effectivePath = (pathEdited ? path : derivedPath).trim();
+    const isRestrictedPath = (p) => /^internal\//i.test(p) || /^sources\/meetings\//i.test(p);
+    // Lock visibility ONLY when an existing doc or manually edited path is restricted,
+    // or when the user explicitly chose the Meetings section. An untouched auto-derived
+    // draft switching Customer -> Staff only -> Customer must switch back freely.
+    const pathLockedInternal = Boolean(
+      (existingDoc && (isRestrictedPath(existingDoc.path || "") || contextDocGroup(existingDoc) === "Meetings"))
+      || (pathEdited && isRestrictedPath(path.trim()))
+      || (isCreate && group === "Meetings"),
+    );
+    const effectiveAudience = pathLockedInternal ? "internal" : audience;
+
+    const handleFilePick = async (rawFile) => {
+      setFileError("");
+      setError("");
+      if (!rawFile) return;
+      const sizeBytes = Number(rawFile.size ?? 0);
+      if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
+        setFileError(`File is ${contextFormatBytes(sizeBytes)} — max upload size is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB.`);
+        return;
+      }
+      try {
+        const buffer = typeof rawFile.arrayBuffer === "function"
+          ? await rawFile.arrayBuffer()
+          : await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(reader.result);
+              reader.onerror = () => reject(new Error("Could not read file."));
+              reader.readAsArrayBuffer(rawFile);
+            });
+        const bytes = new Uint8Array(buffer);
+        const fileName = String(rawFile.name || "document");
+        const contentType = String(rawFile.type || "application/octet-stream");
+        setPickedFile({
+          name: fileName,
+          contentType,
+          sizeBytes: bytes.byteLength,
+          sizeLabel: contextFormatBytes(bytes.byteLength),
+          bytes,
+        });
+        if (!title.trim()) {
+          setTitle(fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
+        }
+        if (group === "Operations & rules") {
+          setGroup("Sources & evidence");
+        }
+      } catch (err) {
+        setFileError(String(err?.message ?? err ?? "Could not read file."));
+      }
+    };
+
+    const save = async (event) => {
+      event?.preventDefault?.();
+      if (!effectivePath) { setError("Enter a title or document path before saving."); return; }
+      if (isCreate && createMode === "upload") {
+        if (!pickedFile) { setError("Choose a file to upload (PDF, Word, Markdown, CSV, or text)."); return; }
+        setSaving(true);
+        setError("");
+        setConflict(false);
+        try {
+          const saved = await store.uploadDocument({
+            businessId,
+            path: effectivePath,
+            title: title.trim() || pickedFile.name.replace(/\.[^.]+$/, ""),
+            body: body.trim() ? body : undefined,
+            audience: effectiveAudience,
+            note: note.trim() || `Uploaded ${pickedFile.name} in Buzz`,
+            contextMetadata: { groups: [group] },
+            file: pickedFile,
+          });
+          onSaved?.(saved);
+        } catch (err) {
+          setError(String(err?.message ?? err ?? "Could not upload document."));
+        } finally {
+          setSaving(false);
+        }
+        return;
+      }
+      if (!body.trim() && !existingDoc?.file) { setError("Write document content before saving."); return; }
+      const trimmedNote = note.trim() || (isCreate ? `Created ${effectivePath} in Buzz` : `Updated ${effectivePath} in Buzz`);
+      setSaving(true);
+      setError("");
+      setConflict(false);
+      try {
+        const payload = {
+          businessId,
+          path: existingDoc ? existingDoc.path : effectivePath,
+          body,
+          note: trimmedNote,
+          ...(title.trim() ? { title: title.trim() } : {}),
+          audience: effectiveAudience,
+          ...(isCreate && group ? { contextMetadata: { groups: [group] } } : {}),
+          ...(existingDoc ? { expectedRevision: existingDoc.revision } : {}),
+          ...(existingDoc && effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+        };
+        const saved = await store.saveDocument(payload);
+        onSaved?.(saved);
+      } catch (err) {
+        const msg = String(err?.message ?? err ?? "Could not save document.");
+        setError(msg);
+        setConflict(contextIsRevisionConflict(err));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const header = h(ui.PanelHeader, {
+      title: isCreate ? (createMode === "upload" ? "Upload to Context" : "New context document") : `Edit ${existingDoc.title || existingDoc.path}`,
+      navigation: h(ui.IconButton, { label: "Cancel editing", glyph: "back", disabled: saving, onClick: onCancel }),
+    });
+
+    const groupOptions = CONTEXT_GROUP_DEFS.filter(g => helpers.staff || g.id !== "Meetings").map((g) => ({ id: g.id, label: g.label }));
+
+    const formBody = h(ui.PanelBody, { fit: !compact },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+        conflict
+          ? h(ui.Notice, { title: "This document changed while you were editing" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line("Reload the latest revision to compare, or copy your edits before refreshing."),
+                onReloadLatest
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => onReloadLatest() }, "Reload latest"))
+                  : null))
+          : null,
+        isCreate
+          ? h(ui.Tabs, {
+              variant: "segmented",
+              label: "Creation mode",
+              fullWidth: true,
+              value: createMode,
+              items: [
+                { value: "write", label: "Write doc" },
+                { value: "upload", label: "Upload file" },
+              ],
+              onChange: (next) => { setCreateMode(next); setError(""); },
+            })
+          : null,
+        isCreate && createMode === "upload"
+          ? h(ui.FileDropZone, {
+              label: "Drop a file or click to browse",
+              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 2 MiB). Black 4 extracts searchable text automatically.",
+              file: pickedFile,
+              disabled: saving,
+              error: fileError,
+              onPick: handleFilePick,
+              onClear: () => { setPickedFile(null); setFileError(""); },
+            })
+          : null,
+        h(ui.TextField, {
+          label: "Title",
+          rows: 1,
+          placeholder: createMode === "upload" ? "Auto-filled from filename" : "Returns policy",
+          value: title,
+          disabled: saving,
+          onChange: setTitle,
+        }),
+        isCreate
+          ? h(ui.Group, null,
+              h(ui.Row, {
+                title: "Section",
+                description: contextGroupDescription(group) || "Where this document sits in Context",
+                trailing: h(ui.Pill, {
+                  label: "Section",
+                  value: group,
+                  options: groupOptions,
+                  disabled: saving,
+                  onChange: setGroup,
+                }),
+              }))
+          : null,
+        h(ui.Stack, { gap: 2 },
+          helpers.staff ? ui.Strong("Visibility") : null,
+          helpers.staff && h(ui.ChoiceCards, {
+            label: "Visibility",
+            size: "sm",
+            value: effectiveAudience,
+            disabled: saving || pathLockedInternal,
+            options: [
+              {
+                id: "customer",
+                title: "Customer",
+                description: pathLockedInternal
+                  ? "Locked to Staff only for Meetings and paths under internal/ or sources/meetings/."
+                  : "Shared with this business and its agents.",
+                disabled: pathLockedInternal,
+              },
+              {
+                id: "internal",
+                title: "Staff only",
+                description: "Only Black 4 staff can read this document.",
+              },
+            ],
+            onChange: (next) => { if (!pathLockedInternal) setAudience(next); },
+          })),
+        isCreate && createMode === "upload"
+          ? h(ui.TextField, {
+              label: "Context summary",
+              optional: true,
+              rows: 4,
+              description: "Optional note or summary saved alongside the extracted text.",
+              placeholder: "What this file is and when agents should rely on it…",
+              value: body,
+              disabled: saving,
+              onChange: setBody,
+            })
+          : (HostDocumentEditor
+              ? h(ui.Stack, { gap: 2 },
+                  ui.Caption("Markdown · Cmd+Enter to save"),
+                  h(HostDocumentEditor, {
+                    value: body,
+                    onChange: setBody,
+                    source: editorSource,
+                    onSourceChange: setEditorSource,
+                    linkOpen: editorLinkOpen,
+                    onLinkOpenChange: setEditorLinkOpen,
+                    editing: true,
+                    disabled: saving,
+                    maxLength: 200_000,
+                    onSave: save,
+                    label: "Document content",
+                    placeholder: "Write sourced business context in Markdown…",
+                  }))
+              : h(ui.TextField, {
+                  label: "Document content (Markdown)",
+                  rows: compact ? 12 : 18,
+                  value: body,
+                  disabled: saving,
+                  placeholder: "Write sourced business context in Markdown…",
+                  onChange: setBody,
+                })),
+        h(ui.Disclosure, { title: `File path & revision note (${effectivePath || "auto"})`, defaultOpen: !isCreate },
+          h(ui.Stack, { gap: 3 },
+            h(ui.TextField, {
+              label: "Path",
+              rows: 1,
+              description: isCreate ? "Auto-derived from title and section; edit to override (e.g. NOTES.md, operations/returns.md)" : "Change to move or rename this document",
+              placeholder: "operations/returns-policy.md",
+              value: pathEdited ? path : derivedPath,
+              disabled: saving,
+              onChange: (next) => { setPathEdited(true); setPath(next); },
+            }),
+            h(ui.TextField, {
+              label: "Change note",
+              rows: 1,
+              optional: true,
+              description: "Recorded in revision history",
+              placeholder: isCreate ? "Initial draft" : "Why this changed",
+              value: note,
+              disabled: saving,
+              onChange: setNote,
+            }))),
+        error && !conflict ? ui.ErrorLine(error) : null));
+
+    const footer = h(ui.DecisionBar, {
+      status: saving
+        ? ui.Status(createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
+        : ui.Caption(isCreate ? `Creates v1 · ${effectivePath || "auto"}` : `Updates v${existingDoc.revision}`),
+      stacked: compact,
+    },
+      h(ui.Button, { key: "save", variant: "prominent", loading: saving, onClick: save },
+        isCreate ? (createMode === "upload" ? "Upload document" : "Create document") : "Save changes"),
+      h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
+
+    return h(ui.Subview, { header, footer }, formBody);
+  }
+
+  // ---- Document Reader + History + Links & Receipts ---------------------------
+  function ContextDocView({
+    businessId,
+    savedTo,
+    path,
+    compact = false,
+    onBack,
+    onOpenDoc,
+    onOpenFull,
+    onCopyLink,
+    openTab,
+    openExternal,
+    onArchived,
+    onEditRequested,
+    editRequestTick = 0,
+    session,
+  }) {
+    useStoreTick();
+    const [, setWorkTick] = React.useState(0);
+    React.useEffect(() => (workStore ? workStore.subscribe(() => setWorkTick((n) => n + 1)) : undefined), []);
+    React.useEffect(() => {
+      if (businessId && workStore) {
+        void workStore.loadGoals(businessId).catch(() => {});
+      }
+    }, [businessId]);
+    const [tab, setTab] = React.useState("document");
+    const [editing, setEditing] = React.useState(false);
+    const [copied, setCopied] = React.useState(false);
+    const [archiving, setArchiving] = React.useState(false);
+    const [archiveNote, setArchiveNote] = React.useState("");
+    const [archiveBusy, setArchiveBusy] = React.useState(false);
+    const [archiveError, setArchiveError] = React.useState("");
+
+    const docState = store.docState(businessId, path);
+    const doc = docState?.doc ?? null;
+    const bizState = store.businessState(businessId);
+    const histState = store.historyState(businessId, doc?.path ?? path);
+
+    React.useEffect(() => {
+      setTab("document");
+      setEditing(false);
+      setArchiving(false);
+      setArchiveError("");
+      if (businessId && path) void store.loadDocument(businessId, path).catch(() => {});
+    }, [businessId, path]);
+
+    React.useEffect(() => {
+      if (editRequestTick > 0 && doc) setEditing(true);
+    }, [editRequestTick]);
+
+    React.useEffect(() => {
+      if (!businessId || !doc?.path) return;
+      if (tab === "history") void store.loadHistory(businessId, doc.path).catch(() => {});
+      if (tab === "links") {
+        void store.loadReferences(businessId).catch(() => {});
+        void store.loadDeliveries(businessId).catch(() => {});
+      }
+    }, [businessId, doc?.path, tab]);
+
+    if (editing && doc) {
+      return h(ContextDocEditor, {
+        key: `edit:${businessId}:${doc.path}:${doc.revision}`,
+        businessId,
+        existingDoc: doc,
+        compact,
+        onSaved: (saved) => {
+          setEditing(false);
+          if (saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
+        },
+        onCancel: () => setEditing(false),
+        onReloadLatest: async () => {
+          await store.loadDocument(businessId, doc.path, { force: true }).catch(() => {});
+          setEditing(false);
+        },
+      });
+    }
+
+    const handleCopy = () => {
+      const url = contextUrlFor({ businessId, doc: doc?.id ?? path });
+      onCopyLink?.(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    };
+
+    const confirmArchive = async () => {
+      if (!doc) return;
+      setArchiveBusy(true);
+      setArchiveError("");
+      try {
+        await store.archiveDocument({
+          businessId,
+          path: doc.path,
+          expectedRevision: doc.revision,
+          note: archiveNote.trim() || `Archived ${doc.path} in Buzz`,
+        });
+        setArchiving(false);
+        onArchived?.(doc.path);
+      } catch (err) {
+        setArchiveError(String(err?.message ?? err ?? "Could not archive document."));
+      } finally {
+        setArchiveBusy(false);
+      }
+    };
+
+    const menuItems = [
+      ...(doc ? [{ label: "Edit document", onSelect: () => { setEditing(true); onEditRequested?.(); } }] : []),
+      { label: "Copy context link", onSelect: handleCopy },
+      ...(compact && onOpenFull ? [{ label: "Open full workspace", onSelect: () => onOpenFull(doc?.path ?? path) }] : []),
+      { label: "Refresh document", onSelect: () => void store.loadDocument(businessId, doc?.path ?? path, { force: true }).catch(() => {}) },
+      ...(doc?.origin?.url && openExternal ? [{ label: "Open in SharePoint", onSelect: () => openExternal(doc.origin.url) }] : []),
+      ...(openExternal ? [
+        { label: "Open in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { docId: doc?.id })) },
+        { label: "Open Brand Kit in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
+      ] : []),
+      ...(doc ? [{ label: "Archive document…", tone: "danger", onSelect: () => { setArchiving(true); setArchiveError(""); } }] : []),
+    ];
+
+    const header = h(ui.PanelHeader, {
+      title: compact ? (contextDocGroup(doc) || "Context") : (doc?.title || path),
+      meta: !compact ? ui.Caption(doc ? `${doc.path} · v${doc.revision}` : path) : undefined,
+      navigation: onBack ? h(ui.IconButton, { label: "Back to context list", glyph: "back", onClick: onBack }) : null,
+      actions: h(ui.Actions, null,
+        doc ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setEditing(true) }, "Edit") : null,
+        !compact ? h(ui.IconButton, { label: copied ? "Link copied" : "Copy context link", glyph: copied ? "check" : "copy", onClick: handleCopy }) : null,
+        h(ui.Menu, { label: "Document actions", items: menuItems })),
+    });
+
+    if (docState?.loading && !doc) {
+      return h(ui.Subview, { header }, h(ui.PanelBody, null, h(ui.Skeleton, { layout: "item" })));
+    }
+    if (docState?.error && !doc) {
+      return h(ui.Subview, { header },
+        h(ui.PanelBody, null,
+          h(ui.Failure, {
+            message: docState.error,
+            retry: () => void store.loadDocument(businessId, path, { force: true }).catch(() => {}),
+          })));
+    }
+    if (!doc) {
+      return h(ui.Subview, { header },
+        h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "search", title: "Select a document", description: "Choose a context document to read or edit.", frame: "none" })));
+    }
+
+    const internal = contextIsInternal(doc);
+    const chips = compact
+      ? [
+          h(ui.Chip, { key: "aud", label: internal ? "Staff only" : "Customer", tone: internal ? "amber" : "green", glyph: internal ? "lock" : "people" }),
+          h(ui.Chip, { key: "rev-age", label: `v${doc.revision} · ${contextFormatAge(doc.updatedAt)}`, glyph: "clock", tone: "neutral" }),
+          ...(doc.origin ? [h(ui.Chip, { key: "origin", label: "SharePoint", glyph: "link", tone: "blue" })] : []),
+          ...(doc.file ? [h(ui.Chip, { key: "file", label: doc.file.name, glyph: "pin", tone: "purple" })] : []),
+        ]
+      : [
+          h(ui.Chip, { key: "aud", label: internal ? "Staff internal" : "Customer", tone: internal ? "amber" : "green", glyph: internal ? "lock" : "people" }),
+          h(ui.Chip, { key: "rev", label: `v${doc.revision}`, tone: "neutral" }),
+          h(ui.Chip, { key: "size", label: contextFormatBytes(doc.bodyBytes), tone: "neutral" }),
+          h(ui.Chip, { key: "age", label: `Updated ${contextFormatAge(doc.updatedAt)}`, glyph: "clock", tone: "neutral" }),
+          ...(doc.origin ? [h(ui.Chip, { key: "origin", label: "SharePoint synced", glyph: "link", tone: "blue" })] : []),
+          ...(doc.file ? [h(ui.Chip, { key: "file", label: `${doc.file.name} (${contextFormatBytes(doc.file.sizeBytes)})`, glyph: "pin", tone: "purple" })] : []),
+        ];
+
+    const readWithLinks = (doc.contextMetadata?.links ?? []).filter((l) => l.kind === "read_with");
+    const relatedDocs = Array.isArray(doc.relatedDocuments) ? doc.relatedDocuments : [];
+    const aboutTargets = Array.isArray(doc.contextMetadata?.about) ? doc.contextMetadata.about : [];
+
+    // References from get_context_references
+    const refData = bizState?.references;
+    const incomingRefs = (refData?.references ?? []).filter((r) => r.targetDocumentId === doc.id || r.targetPath === doc.path);
+    const outgoingRefs = (refData?.references ?? []).filter((r) => r.sourceDocumentId === doc.id || r.sourcePath === doc.path);
+    const refDocById = new Map((refData?.documents ?? []).map((d) => [d.id, d]));
+
+    // Delivery receipts from get_context_deliveries
+    const deliveries = contextDeliverySummary(bizState?.deliveries ?? [], doc.id);
+
+    const tabs = h(ui.Tabs, {
+      label: "Document views",
+      value: tab,
+      variant: "panel",
+      items: [
+        { value: "document", label: "Document" },
+        { value: "history", label: compact ? "History" : `History (v${doc.revision})` },
+        { value: "links", label: compact ? "Links" : "Links & Receipts" },
+      ],
+      onChange: setTab,
+    });
+
+    const docGroupName = contextDocGroup(doc);
+    const bizName = bizState?.business?.name ?? null;
+    const breadcrumb = [bizName, docGroupName, doc.path].filter(Boolean).join(" / ");
+    const outline = contextExtractHeadings(doc);
+    const cleanBody = contextStripLeadingTitle(doc.body, doc.title || path);
+    const goalsList = Array.isArray(workStore?.goals?.(businessId)?.data?.goals) ? workStore.goals(businessId).data.goals : [];
+    const linkedPaths = new Set(
+      [
+        doc.path,
+        ...relatedDocs.map((r) => r?.path),
+        ...readWithLinks.map((link) => {
+          const targetDoc = (bizState?.documents ?? []).find((d) => d.id === link.targetDocumentId || d.path === link.targetPath);
+          return targetDoc?.path ?? link.targetPath;
+        }),
+        ...incomingRefs.map((ref) => refDocById.get(ref.sourceDocumentId)?.path ?? ref.sourcePath),
+        ...outgoingRefs.map((ref) => refDocById.get(ref.targetDocumentId)?.path ?? ref.targetPath),
+      ]
+        .filter((p) => typeof p === "string" && p.trim())
+        .map((p) => p.toLowerCase()),
+    );
+    const linkedGoals = goalsList.filter((g) => {
+      const gPath = String(g?.path ?? "").toLowerCase();
+      return Boolean(gPath && linkedPaths.has(gPath));
+    });
+
+    let tabBody = null;
+    if (tab === "document") {
+      tabBody = h(ui.Stack, { gap: 4 },
+        doc.file
+          ? h(ui.Notice, { title: `Attached file: ${doc.file.name}` },
+              h(ui.Stack, { gap: 2 },
+                ui.Line(`${doc.file.contentType} · ${contextFormatBytes(doc.file.sizeBytes)}`),
+                openExternal
+                  ? h(ui.Actions, null,
+                      h(ui.Button, { size: "sm", variant: "outline", onClick: () => openExternal(contextPlatformUrl(businessId, { docId: doc.id })) }, "Download original"))
+                  : null))
+          : null,
+        /^goals\.md$/i.test(doc.path) && openTab
+          ? h(ui.ListGroup, null, h(ui.SelectRow, {
+              title: "View current goals",
+              subtitle: "Track progress and see the jobs behind each goal.",
+              onOpen: () => openTab("home", { businessId }),
+            }))
+          : null,
+        linkedGoals.length && openTab
+          ? h(ui.ListGroup, null,
+              ...linkedGoals.map((g) => {
+                const count = Array.isArray(g.jobs) ? g.jobs.length : 0;
+                const ref = g.id || g.path;
+                return h(ui.SelectRow, {
+                  key: ref,
+                  avatar: h(ui.GlyphTile, { glyph: "radar", tone: "blue" }),
+                  title: g.title || g.path,
+                  subtitle: count > 0 ? `Goal · ${count} job${count === 1 ? "" : "s"}` : "Goal · No jobs yet",
+                  meta: count > 0 ? "View jobs" : "Open goal",
+                  onOpen: () => openTab(count > 0 ? "jobs" : "home", { businessId, params: { goal: ref, ...(count > 0 ? { view: "list" } : {}) } }),
+                });
+              }))
+          : null,
+        h(ui.DocCanvas, {
+          breadcrumb,
+          title: doc.title || path,
+          description: doc.description || undefined,
+          properties: h(ui.ChipRow, null, ...chips),
+          outline,
+        },
+          h(ContextMarkdown, { content: cleanBody, session })),
+        relatedDocs.length
+          ? h(ui.ListGroup, { label: "Read with (always loaded together)", count: relatedDocs.length },
+              ...relatedDocs.map((rel) => h(ui.SelectRow, {
+                key: rel.id || rel.path,
+                title: rel.title || rel.path,
+                subtitle: rel.description || rel.path,
+                meta: `v${rel.revision}`,
+                onOpen: () => onOpenDoc?.(rel.path),
+              })))
+          : null);
+    } else if (tab === "history") {
+      const revisions = histState?.data?.revisions ?? [];
+      tabBody = histState?.loading && !revisions.length
+        ? h(ui.Skeleton, { layout: "item" })
+        : histState?.error && !revisions.length
+          ? h(ui.Failure, { message: histState.error, retry: () => void store.loadHistory(businessId, doc.path, { force: true }).catch(() => {}) })
+          : !revisions.length
+            ? h(ui.EmptyState, { glyph: "clock", title: "No revision history", frame: "none" })
+            : compact
+              ? h(ui.ListGroup, { label: "Revisions", count: revisions.length },
+                  ...revisions.map((rev) => {
+                    const by = contextRevisionByline(rev);
+                    const sub = [by.actor, rev.changeNote].filter(Boolean).join(" — ");
+                    return h(ui.SelectRow, {
+                      key: rev.revision,
+                      title: `v${rev.revision} · ${rev.title || rev.path}`,
+                      subtitle: sub || undefined,
+                      meta: contextFormatAge(rev.changedAt),
+                      chips: [{ label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" }],
+                    });
+                  }))
+              : h(ui.Group, null,
+                  ...revisions.map((rev) => {
+                    const by = contextRevisionByline(rev);
+                    const descParts = [by.actor, by.detail, rev.changeNote].filter(Boolean);
+                    return h(ui.Row, {
+                      key: rev.revision,
+                      title: `v${rev.revision} · ${rev.title || rev.path}`,
+                      description: descParts.join(" — "),
+                      trailing: h(ui.ChipRow, null,
+                        h(ui.Badge, { tone: by.badge === "Agent" ? "success" : "neutral" }, by.badge),
+                        ui.Caption(contextFormatAge(rev.changedAt))),
+                    });
+                  }));
+    } else {
+      const loadingMeta = bizState?.referencesLoading || bizState?.deliveriesLoading;
+      tabBody = h(ui.Stack, { gap: 4 },
+        loadingMeta && !refData && !bizState?.deliveries ? ui.Status("Loading references and delivery receipts") : null,
+        h(ui.ContextBox, { label: "Agent delivery receipts", trailing: deliveries.total ? `${deliveries.mcpCount} agent · ${deliveries.total} total` : "None yet" },
+          deliveries.latest
+            ? h(ui.Stack, { gap: 2 },
+                h(ui.ChipRow, null,
+                  h(ui.Chip, {
+                    label: deliveries.latest.status === "unchanged" ? "Delivered revision is current" : "Updated since last delivery",
+                    tone: deliveries.latest.status === "unchanged" ? "green" : "amber",
+                    glyph: deliveries.latest.status === "unchanged" ? "circleCheck" : "alert",
+                  }),
+                  h(ui.Chip, { label: `Last delivered v${deliveries.latest.deliveredRevision} · ${contextFormatAge(deliveries.latest.createdAt)}`, tone: "neutral" })),
+                ...deliveries.recent.slice(0, 5).map((hit) => h(ui.QuietLine, { key: hit.id, glyph: hit.purpose === "mcp" ? "robot" : "clock" },
+                  `${hit.purpose === "mcp" ? "Agents" : hit.purpose} received v${hit.deliveredRevision} ${contextFormatAge(hit.createdAt)} (${hit.status})`)))
+            : ui.Note("No recorded context bundle deliveries for this document yet.")),
+        aboutTargets.length
+          ? h(ui.ContextBox, { label: "Glossary & metrics explained (about)", trailing: aboutTargets.length },
+              h(ui.ChipRow, null, ...aboutTargets.map((t, i) => h(ui.Chip, {
+                key: `${t.kind}:${t.key}:${i}`,
+                label: `${t.kind}: ${t.key}`,
+                glyph: "bulb",
+                tone: "blue",
+              }))))
+          : null,
+        readWithLinks.length
+          ? h(ui.ListGroup, { label: "Authored read_with dependencies", count: readWithLinks.length },
+              ...readWithLinks.map((link, idx) => {
+                const targetDoc = (bizState?.documents ?? []).find((d) => d.id === link.targetDocumentId || d.path === link.targetPath);
+                const targetPath = targetDoc?.path ?? link.targetPath ?? link.targetDocumentId;
+                return h(ui.SelectRow, {
+                  key: link.id || `${targetPath}-${idx}`,
+                  title: targetDoc?.title || targetPath,
+                  subtitle: link.reason || targetPath,
+                  onOpen: targetPath ? () => onOpenDoc?.(targetPath) : undefined,
+                });
+              }))
+          : null,
+        h(ui.ListGroup, { label: "Referenced by other documents", count: incomingRefs.length },
+          ...(incomingRefs.length
+            ? incomingRefs.map((ref, idx) => {
+                const src = refDocById.get(ref.sourceDocumentId);
+                const srcPath = src?.path ?? ref.sourcePath;
+                return h(ui.SelectRow, {
+                  key: `${ref.sourceDocumentId ?? srcPath}-${idx}`,
+                  title: src?.title || srcPath || "Document",
+                  subtitle: ref.excerpt || srcPath,
+                  onOpen: srcPath ? () => onOpenDoc?.(srcPath) : undefined,
+                });
+              })
+            : [h(ui.Row, { key: "none-in", title: "No incoming references", description: "Other documents do not link to this file yet." })])),
+        outgoingRefs.length
+          ? h(ui.ListGroup, { label: "References to other documents", count: outgoingRefs.length },
+              ...outgoingRefs.map((ref, idx) => {
+                const tgt = refDocById.get(ref.targetDocumentId);
+                const tgtPath = tgt?.path ?? ref.targetPath;
+                return h(ui.SelectRow, {
+                  key: `${ref.targetDocumentId ?? tgtPath}-${idx}`,
+                  title: tgt?.title || tgtPath || "Document",
+                  subtitle: ref.excerpt || tgtPath,
+                  onOpen: tgtPath ? () => onOpenDoc?.(tgtPath) : undefined,
+                });
+              }))
+          : null);
+    }
+
+    const body = h(ui.PanelBody, { fit: !compact },
+      h(ui.Stack, { gap: 3 },
+        savedTo && tab === "document" && !archiving ? ui.Caption(savedTo) : null,
+        archiving
+          ? h(ui.Notice, { title: `Archive ${doc.path}?` },
+              h(ui.Stack, { gap: 2 },
+                ui.Line("Archiving removes this document from active agent context. Revision history is preserved."),
+                h(ui.Input, {
+                  "aria-label": "Archive reason",
+                  placeholder: "Why archiving (optional)",
+                  value: archiveNote,
+                  disabled: archiveBusy,
+                  onChange: (e) => setArchiveNote(e.target.value),
+                }),
+                archiveError ? ui.ErrorLine(archiveError) : null,
+                h(ui.Actions, null,
+                  h(ui.Button, { variant: "destructive", size: "sm", loading: archiveBusy, onClick: confirmArchive }, "Confirm archive"),
+                  h(ui.Button, { variant: "outline", size: "sm", disabled: archiveBusy, onClick: () => setArchiving(false) }, "Cancel"))))
+          : null,
+        tab !== "document" ? h(ui.ChipRow, null, ...chips) : null,
+        tabs,
+        tabBody));
+
+    return h(ui.Subview, { header }, body);
+  }
+
+  // ---- Browse / List Pane (used in both Split page and Side Panel) ------------
+  function ContextListPane({
+    businessId,
+    selectedPath,
+    filter,
+    onFilter,
+    search,
+    onSearch,
+    onSelectDoc,
+    onStartFoundation,
+    onCreateNew,
+    onUploadNew,
+    openExternal,
+    compact = false,
+  }) {
+    useStoreTick();
+    const biz = store.businessState(businessId);
+    const [recallMode, setRecallMode] = React.useState(false);
+    const [recallLoading, setRecallLoading] = React.useState(false);
+    const [recallResult, setRecallResult] = React.useState(null);
+    const [recallError, setRecallError] = React.useState("");
+    const [selectedSection, setSelectedSection] = React.useState(null); // null = Topics home, "Foundations" or group name = drilled-in topic
+
+    React.useEffect(() => {
+      setRecallResult(null);
+      setRecallError("");
+      setSelectedSection(null);
+    }, [businessId]);
+
+    const runRecall = async (event) => {
+      event?.preventDefault?.();
+      const q = search.trim();
+      if (!q || !businessId) return;
+      setRecallLoading(true);
+      setRecallError("");
+      try {
+        const res = await store.recall(businessId, q);
+        setRecallResult(res);
+      } catch (err) {
+        setRecallError(String(err?.message ?? err ?? "Recall search failed."));
+      } finally {
+        setRecallLoading(false);
+      }
+    };
+
+    const organized = contextOrganize(biz?.documents ?? [], biz?.defaults, { filter, search });
+    const sourceInfo = biz?.source;
+    const isSharePoint = sourceInfo && sourceInfo.provider && sourceInfo.provider !== "black4" && sourceInfo.provider !== "black4.context";
+    const activeTopic = selectedSection
+      && (selectedSection === "__foundations__" || organized.groups.some((g) => g.name === selectedSection))
+      ? selectedSection
+      : null;
+
+    const headerControls = compact
+      ? h(ui.Stack, { gap: 2 },
+          h(ui.SearchField, {
+            width: "100%",
+            value: search,
+            onChange: onSearch,
+            label: recallMode ? "Ask AI across business context" : "Search documents",
+            placeholder: recallMode ? "Ask about this business…" : "Search docs…",
+          }),
+          h(ui.Actions, null,
+            !recallMode && organized.internalCount > 0 && organized.totalCount > 5
+              ? h(ui.Tabs, {
+                  variant: "segmented",
+                  label: "Filter context documents",
+                  value: filter === "foundations" ? "all" : filter,
+                  items: [
+                    { value: "all", label: "All" },
+                    { value: "customer", label: "Customer" },
+                    { value: "internal", label: "Staff" },
+                  ],
+                  onChange: onFilter,
+                })
+              : null,
+            recallMode
+              ? h(ui.Button, { size: "sm", variant: "prominent", loading: recallLoading, disabled: !search.trim(), onClick: runRecall }, "Ask")
+              : h(React.Fragment, null,
+                  h(ui.Button, { size: "sm", variant: "subtle", onClick: onCreateNew }, "+ New"),
+                  onUploadNew ? h(ui.Button, { size: "sm", variant: "outline", onClick: onUploadNew }, "Upload") : null)),
+          recallMode
+            ? h(ui.QuietLine, { glyph: "sparkles" },
+                "Asking AI memory · ",
+                h(ui.Button, { size: "text", variant: "link", onClick: () => { setRecallMode(false); setRecallError(""); } }, "Back to docs"))
+            : null,
+          isSharePoint
+            ? h(ui.QuietLine, { glyph: "link" },
+                "Synced with SharePoint",
+                openExternal ? " · " : null,
+                openExternal ? h(ui.Button, { size: "text", variant: "link", onClick: () => openExternal(contextPlatformUrl(businessId, { source: true })) }, "Settings") : null)
+            : null)
+      : h(ui.Stack, { gap: 2 },
+          h(ui.Actions, null,
+            h(ui.SearchField, {
+              value: search,
+              onChange: onSearch,
+              label: recallMode ? "Ask AI Recall across business context" : "Filter documents",
+              placeholder: recallMode ? "Ask what we know about…" : "Filter docs…",
+            }),
+            !recallMode && organized.internalCount > 0 && organized.totalCount > 5
+            ? h(ui.Tabs, {
+                variant: "segmented",
+                label: "Filter context documents",
+                value: filter === "foundations" ? "all" : filter,
+                items: [
+                  { value: "all", label: "All" },
+                  { value: "customer", label: "Customer" },
+                  { value: "internal", label: "Staff" },
+                ],
+                onChange: onFilter,
+              })
+            : null,
+          recallMode && search.trim()
+              ? h(ui.Button, { size: "sm", variant: "prominent", loading: recallLoading, onClick: runRecall }, "Recall")
+              : h(React.Fragment, null,
+                  h(ui.Button, { size: "sm", variant: "subtle", onClick: onCreateNew }, "+ New"),
+                  onUploadNew ? h(ui.Button, { size: "sm", variant: "outline", onClick: onUploadNew }, "Upload") : null)),
+          h(ui.Actions, null,
+            !recallMode
+              ? h(ui.FilterPills, {
+                  label: "Filter context documents",
+                  value: filter,
+                  onChange: onFilter,
+                  items: [
+                    { value: "all", label: `All (${organized.totalCount})` },
+                    { value: "foundations", label: "Foundations" },
+                    { value: "customer", label: `Customer (${organized.customerCount})` },
+                    ...(helpers.staff ? [{ value: "internal", label: `Staff (${organized.internalCount})` }] : []),
+                  ],
+                })
+              : null,
+            h(ui.TonePill, {
+              tone: recallMode ? "purple" : "neutral",
+              active: recallMode,
+              onClick: () => { setRecallMode((v) => !v); setRecallError(""); },
+            }, recallMode ? "AI Recall: On" : "AI Recall")),
+          isSharePoint
+            ? h(ui.QuietLine, { glyph: "link" },
+                "Synced with SharePoint",
+                openExternal ? " · " : null,
+                openExternal ? h(ui.Button, { size: "text", variant: "link", onClick: () => openExternal(contextPlatformUrl(businessId, { source: true })) }, "Sync settings") : null)
+            : null);
+
+    let listContent;
+    if (biz?.loading && !(biz.documents?.length)) {
+      listContent = h(ui.Skeleton, { layout: "list" });
+    } else if (biz?.error && !(biz.documents?.length)) {
+      listContent = h(ui.Failure, {
+        message: biz.error,
+        retry: () => void store.loadBusiness(businessId, { force: true }).catch(() => {}),
+      });
+    } else if (recallMode) {
+      const matchedIds = new Set(recallResult?.memory?.matchedDocumentIds ?? []);
+      const recalledDocs = (recallResult?.context?.documents ?? []).filter((d) => !matchedIds.size || matchedIds.has(d.id));
+      listContent = h(ui.Stack, { gap: 4 },
+        recallError ? ui.ErrorLine(recallError) : null,
+        recallLoading ? ui.Status("Searching business context memory") : null,
+        recallResult
+          ? h(ui.Stack, { gap: 4 },
+              recallResult.memory?.evidence
+                ? h(ui.ContextBox, { label: "Answer" },
+                    ui.Paragraph(recallResult.memory.evidence))
+                : null,
+              recalledDocs.length
+                ? h(ui.ListGroup, { label: "Sources", count: recalledDocs.length },
+                    ...recalledDocs.map((doc) => h(ui.SelectRow, {
+                      key: doc.id || doc.path,
+                      title: doc.title || doc.path,
+                      meta: contextFormatAge(doc.updatedAt),
+                      selected: selectedPath?.toLowerCase() === doc.path.toLowerCase(),
+                      onOpen: () => onSelectDoc?.(doc.path),
+                    })))
+                : h(ui.EmptyState, { glyph: "search", title: "No matching documents", description: "Try a broader phrase.", frame: "none" }))
+          : h(ui.EmptyState, {
+              glyph: "sparkles",
+              title: "Ask across your docs",
+              description: "Type a question above to search everything your agents know about this business.",
+              frame: "none",
+            }));
+    } else if (!organized.foundations.length && !organized.groups.length) {
+      listContent = h(ui.EmptyState, {
+        glyph: "search",
+        title: search.trim() ? "No matching documents" : "No documents yet",
+        description: search.trim() ? `Nothing matched "${search.trim()}".` : "Upload a file or create a document here. You can find it again by title or filename.",
+        action: search.trim()
+          ? h(ui.Button, { variant: "subtle", onClick: () => onSearch("") }, "Clear search")
+          : h(ui.Actions, null,
+              h(ui.Button, { variant: "prominent", onClick: onCreateNew }, "New document"),
+              onUploadNew ? h(ui.Button, { variant: "outline", onClick: onUploadNew }, "Upload file") : null),
+        frame: "none",
+      });
+    } else {
+      const flatDocs = organized.groups.flatMap((g) => g.documents.map((doc) => ({ doc, groupName: g.name })));
+      const isSearching = Boolean(search.trim());
+      const useTopicsHome = !isSearching && (organized.groups.length >= 2 || flatDocs.length > 8);
+
+      const topicGlyph = (name) => {
+        const lower = String(name ?? "").toLowerCase();
+        if (lower.includes("foundation") || lower.includes("business")) return "bulb";
+        if (lower.includes("operation") || lower.includes("rule")) return "radar";
+        if (lower.includes("customer") || lower.includes("market")) return "people";
+        if (lower.includes("note") || lower.includes("decision")) return "edit";
+        if (lower.includes("meeting")) return "message";
+        if (lower.includes("source") || lower.includes("evidence")) return "pin";
+        return "sparkles";
+      };
+
+      // Never repeat a section's own group name as the subtitle inside that section;
+      // show the topic name only inside cross-topic "Recently updated" / search views.
+      const renderDocRow = (doc, { showTopic = null } = {}) => {
+        const internal = contextIsInternal(doc);
+        const desc = typeof doc.description === "string" && doc.description.trim() ? doc.description.trim() : null;
+        const compactSubtitle = showTopic
+          ? [showTopic, doc.file?.name || null].filter(Boolean).join(" · ")
+          : (desc || [doc.file?.name || null, doc.origin ? "SharePoint" : null].filter(Boolean).join(" · ") || undefined);
+        return h(ui.SelectRow, {
+          key: doc.id || doc.path,
+          title: doc.title || doc.path,
+          subtitle: compact ? compactSubtitle : (showTopic ? `${showTopic} · ${doc.path}` : (desc || doc.path)),
+          meta: contextFormatAge(doc.updatedAt),
+          chips: compact
+            ? [
+                ...(internal ? [{ label: "Staff only", tone: "amber" }] : []),
+                ...(doc.file && desc && !showTopic ? [{ label: doc.file.name, tone: "purple", glyph: "pin" }] : []),
+              ]
+            : [
+                ...(internal ? [{ label: "Staff only", tone: "amber" }] : []),
+                ...(doc.origin ? [{ label: "SharePoint", tone: "blue" }] : []),
+                ...(doc.file ? [{ label: doc.file.name, tone: "purple" }] : []),
+              ],
+          selected: selectedPath?.toLowerCase() === doc.path.toLowerCase(),
+          onOpen: () => onSelectDoc?.(doc.path),
+        });
+      };
+
+      const renderFoundationsGroup = () => (
+        organized.foundations.length
+          ? h(ui.ListGroup, {
+              label: "Foundations",
+              description: "Core business profile, goals, rules and notes read by every agent.",
+              count: `${organized.foundations.filter((f) => f.coverageState !== "missing").length}/${organized.foundations.length}`,
+              tone: organized.missingFoundationsCount > 0 ? "attention" : undefined,
+            },
+              ...organized.foundations.map((topic) => {
+                const doc = topic.document;
+                const openPath = doc?.path ?? (topic.coverageState === "section" ? topic.coveragePath : null);
+                const isSelected = !!openPath && selectedPath?.toLowerCase() === openPath.toLowerCase();
+                return h(ui.SelectRow, {
+                  key: topic.id,
+                  title: topic.title,
+                  subtitle: doc
+                    ? (compact ? (doc.description || undefined) : `${doc.path} · ${contextFormatAge(doc.updatedAt)}`)
+                    : topic.coverageState === "section"
+                      ? `Covered in ${topic.coveragePath}${topic.coverageHeading ? ` (${topic.coverageHeading})` : ""}`
+                      : (compact ? "Not written yet" : `Missing · ${topic.path}`),
+                  meta: doc ? contextFormatAge(doc.updatedAt) : topic.coverageState === "missing" ? "Start" : "Covered",
+                  quiet: topic.coverageState === "missing",
+                  selected: isSelected,
+                  onOpen: () => {
+                    if (openPath) onSelectDoc?.(openPath);
+                    else onStartFoundation?.(topic);
+                  },
+                });
+              }))
+          : null
+      );
+
+      const compactUtilities = compact
+        ? h(ui.ListGroup, { label: "AI memory" },
+            h(ui.SelectRow, {
+              title: "Ask AI across docs",
+              subtitle: "Search everything agents know about this business",
+              meta: "Ask",
+              onOpen: () => { setRecallMode(true); setRecallError(""); },
+            }))
+        : null;
+
+      if (useTopicsHome && activeTopic) {
+        const pickedGroup = activeTopic === "__foundations__"
+          ? null
+          : organized.groups.find((g) => g.name === activeTopic);
+        const desc = pickedGroup ? contextGroupDescription(pickedGroup.name, biz?.defaults) : "";
+        listContent = h(ui.Stack, { gap: 3 },
+          h(ui.Actions, null,
+            h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setSelectedSection(null) }, "← Topics")),
+          activeTopic === "__foundations__"
+            ? renderFoundationsGroup()
+            : pickedGroup
+              ? h(ui.ListGroup, {
+                  label: pickedGroup.name,
+                  description: desc || undefined,
+                  count: pickedGroup.documents.length,
+                }, ...pickedGroup.documents.map((doc) => renderDocRow(doc)))
+              : null);
+      } else if (useTopicsHome) {
+        // Notion-style Topics index: every folder (even one with 49 docs) takes ONE crisp line,
+        // followed by Recently updated across the business.
+        const recentDocs = [...(biz?.documents ?? [])]
+          .filter((doc) => {
+            if (filter === "internal") return contextIsInternal(doc);
+            if (filter === "customer") return !contextIsInternal(doc);
+            return true;
+          })
+          .sort((a, b) => (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0))
+          .slice(0, 5);
+        const foundationPresent = organized.foundations.filter((f) => f.coverageState !== "missing").length;
+        listContent = h(ui.Stack, { gap: 4 },
+          h(ui.ListGroup, {
+            label: "Topics",
+            count: (organized.foundations.length ? 1 : 0) + organized.groups.length,
+          },
+            organized.foundations.length
+              ? h(ui.SelectRow, {
+                  key: "__foundations__",
+                  avatar: h(ui.GlyphTile, { glyph: "bulb", tone: organized.missingFoundationsCount > 0 ? "amber" : "blue" }),
+                  title: "Foundations",
+                  subtitle: organized.missingFoundationsCount > 0
+                    ? `${organized.missingFoundationsCount} core topic${organized.missingFoundationsCount === 1 ? "" : "s"} missing`
+                    : "Profile, goals, rules and notes",
+                  meta: `${foundationPresent}/${organized.foundations.length}`,
+                  onOpen: () => setSelectedSection("__foundations__"),
+                })
+              : null,
+            ...organized.groups.map((group) => h(ui.SelectRow, {
+              key: group.name,
+              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name) }),
+              title: group.name,
+              subtitle: contextGroupDescription(group.name, biz?.defaults) || undefined,
+              meta: String(group.documents.length),
+              onOpen: () => setSelectedSection(group.name),
+            }))),
+          recentDocs.length
+            ? h(ui.ListGroup, { label: "Recently updated", count: recentDocs.length },
+                ...recentDocs.map((doc) => renderDocRow(doc, { showTopic: contextDocGroup(doc) })))
+            : null,
+          compactUtilities);
+      } else {
+        const docSections = organized.groups.map((group) =>
+          h(ui.ListGroup, {
+            key: group.name,
+            label: group.name,
+            description: contextGroupDescription(group.name, biz?.defaults) || undefined,
+            count: group.documents.length,
+          }, ...group.documents.map((doc) => renderDocRow(doc))));
+        listContent = h(ui.Stack, { gap: 4 },
+          renderFoundationsGroup(),
+          ...docSections,
+          compactUtilities);
+      }
+    }
+
+    const clearFilters = () => {
+      onSearch("");
+      onFilter("all");
+      setRecallMode(false);
+      setSelectedSection(null);
+    };
+    return { headerControls, listContent, clearFilters, totalCount: organized.totalCount };
+  }
+
+  // ---- Main Workspace (Full Dock Page + Side Panel / Embedded Tab) ------------
+  function ContextWorkspace({
+    workspaceBusiness,
+    businessId: requestedBusinessId = null,
+    initialPath = null,
+    initialDocRef = null,
+    initialMode = null,
+    communityOrigin = null,
+    compact = false,
+    embedded = false,
+    openTab,
+    onOpenFull,
+    onCopyLink,
+    openExternal,
+    session,
+    registerCommands,
+  }) {
+    useStoreTick();
+    const [selectedBusinessId, setSelectedBusinessId] = React.useState(requestedBusinessId);
+    const [selectedPath, setSelectedPath] = React.useState(initialPath);
+    const [lastSave, setLastSave] = React.useState(null);
+    const [creating, setCreating] = React.useState(initialMode === "new" ? {} : null);
+    React.useEffect(() => {
+      if (lastSave && (creating || lastSave.path !== selectedPath)) setLastSave(null);
+    }, [lastSave, creating, selectedPath]);
+    const [filter, setFilter] = React.useState("all");
+    const [search, setSearch] = React.useState("");
+    const [listCollapsed, setListCollapsed] = React.useState(false);
+    const [editRequestTick, setEditRequestTick] = React.useState(0);
+
+    React.useEffect(() => {
+      if (!embedded || !requestedBusinessId) void store.loadBusinesses().catch(() => {});
+    }, [embedded, requestedBusinessId]);
+
+    React.useEffect(() => {
+      if (requestedBusinessId) setSelectedBusinessId(requestedBusinessId);
+    }, [requestedBusinessId]);
+
+    React.useEffect(() => {
+      if (initialPath) { setSelectedPath(initialPath); setCreating(null); }
+    }, [initialPath]);
+
+    React.useEffect(() => {
+      if (initialMode === "new") setCreating({});
+    }, [initialMode]);
+
+    const activeBusiness = contextPickBusiness(store.businesses, {
+      requestedId: selectedBusinessId,
+      communityOrigin,
+      rememberedId: store.rememberedBusinessId,
+    });
+    const businessId = activeBusiness?.businessId ?? selectedBusinessId ?? null;
+    const bizState = store.businessState(businessId);
+
+    React.useEffect(() => {
+      if (businessId) void store.loadBusiness(businessId, { force: true }).catch(() => {});
+    }, [businessId]);
+
+    // Resolve `?doc=<documentId or path>` once the business index loads.
+    React.useEffect(() => {
+      if (!initialDocRef || !bizState?.documents?.length) return;
+      const found = contextFindDoc(bizState.documents, initialDocRef);
+      if (found?.path) {
+        setSelectedPath(found.path);
+        setCreating(null);
+      } else if (initialDocRef.includes(".") || initialDocRef.includes("/")) {
+        setSelectedPath(initialDocRef);
+        setCreating(null);
+      }
+    }, [businessId, initialDocRef, bizState?.documents?.length]);
+
+    const switchBusiness = (nextId) => {
+      setSelectedBusinessId(nextId);
+      store.rememberBusiness(nextId);
+      setSelectedPath(null);
+      setCreating(null);
+    };
+
+    const refreshAll = () => {
+      void store.loadBusinesses({ force: true }).catch(() => {});
+      if (businessId) {
+        void store.loadBusiness(businessId, { force: true }).catch(() => {});
+        if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
+      }
+    };
+
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({
+        getParams: () => selectedPath ? { path: selectedPath } : {},
+        edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
+        create: () => { setCreating({}); },
+        toggleList: () => setListCollapsed((v) => !v),
+        refresh: refreshAll,
+      });
+      return () => registerCommands(null);
+    }, [selectedPath, businessId, registerCommands]);
+
+    const businessOptions = store.businesses.map((b) => ({
+      id: b.businessId,
+      label: b.name || b.businessId,
+    }));
+
+    const businessPicker = businessOptions.length > 0
+      ? h(ui.Pill, {
+          label: "Business",
+          value: businessId ?? "",
+          options: businessOptions,
+          placeholder: "Choose business",
+          onChange: switchBusiness,
+        })
+      : null;
+
+    if (!embedded && store.businessesLoading && !store.businesses.length) {
+      const hdr = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      return compact
+        ? h(ui.Subview, { header: hdr }, h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" })))
+        : h(ui.Page, { label: "Black 4 Context", header: hdr }, h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" })));
+    }
+    if (!embedded && store.businessesError && !store.businesses.length) {
+      const hdr = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      const err = h(ui.PanelBody, null, h(ui.Failure, { message: store.businessesError, retry: () => void store.loadBusinesses({ force: true }).catch(() => {}) }));
+      return compact ? h(ui.Subview, { header: hdr }, err) : h(ui.Page, { label: "Black 4 Context", header: hdr }, err);
+    }
+    if (!businessId) {
+      const empty = h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "bulb", title: "No businesses available", description: "Choose a community where you manage a business.", frame: "none" }));
+      if (embedded) return empty;
+      const hdr = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      return compact ? h(ui.Subview, { header: hdr }, empty) : h(ui.Page, { label: "Black 4 Context", header: hdr }, empty);
+    }
+
+    const startFoundation = (topic) => {
+      setCreating({
+        path: topic.path,
+        title: topic.title,
+        body: topic.template || `# ${topic.title}\n\n`,
+        note: `Created foundation topic ${topic.title} in Buzz`,
+        audience: "customer",
+      });
+    };
+
+    const { headerControls, listContent, clearFilters, totalCount } = ContextListPane({
+      businessId,
+      selectedPath,
+      filter,
+      onFilter: setFilter,
+      search,
+      onSearch: setSearch,
+      onSelectDoc: (docPath) => { setCreating(null); setSelectedPath(docPath); },
+      onStartFoundation: startFoundation,
+      onCreateNew: () => setCreating({}),
+      onUploadNew: () => setCreating({ upload: true }),
+      openExternal,
+      compact,
+    });
+
+    const detailNode = creating
+      ? h(ContextDocEditor, {
+          key: `create:${businessId}:${creating.path ?? (creating.upload ? "upload" : "blank")}`,
+          businessId,
+          initial: creating,
+          compact,
+          onSaved: (saved) => {
+            setCreating(null);
+            if (saved?.path) {
+              clearFilters();
+              setSelectedPath(saved.path);
+              setLastSave({ path: saved.path, name: saved.file?.name || saved.title || saved.path });
+            }
+          },
+          onCancel: () => setCreating(null),
+        })
+      : selectedPath
+        ? h(ContextDocView, {
+            key: `doc:${businessId}:${selectedPath}`,
+            businessId,
+            path: selectedPath,
+            savedTo: lastSave?.path === selectedPath
+              ? `${lastSave.name} saved to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context` : null,
+            compact,
+            onBack: compact ? () => setSelectedPath(null) : null,
+            onOpenDoc: (nextPath) => { setCreating(null); setSelectedPath(nextPath); },
+            onOpenFull: onOpenFull ? (p) => onOpenFull({ business: businessId, path: p }) : null,
+            onCopyLink,
+            openTab,
+            openExternal,
+            onArchived: () => setSelectedPath(null),
+            editRequestTick,
+            session,
+          })
+        : h(ui.PanelBody, null,
+            h(ui.EmptyState, {
+              glyph: "bulb",
+              title: activeBusiness?.name ? `${activeBusiness.name} Context` : "Business Context",
+              description: "Pick a document on the left to read or edit, use AI Recall to search memory, or start a new document.",
+              action: h(ui.Actions, null,
+                h(ui.Button, { variant: "prominent", onClick: () => setCreating({}) }, "+ New document"),
+                openExternal
+                  ? h(ui.Button, { variant: "outline", onClick: () => openExternal(contextPlatformUrl(businessId, { brand: true })) }, "Brand Kit")
+                  : null),
+              frame: "none",
+            }));
+
+    // Side panel mode: ultra-clean single-column drill-in beside any Buzz chat!
+    if (compact) {
+      if (creating || selectedPath) return detailNode;
+      if (embedded) {
+        return h(ui.PanelBody, null,
+          h(ui.Stack, { gap: 4 },
+            headerControls,
+            listContent));
+      }
+      const panelHeader = h(ui.PanelHeader, {
+        title: activeBusiness?.name || CONTEXT_TITLE,
+        meta: ui.Caption(`${totalCount} doc${totalCount === 1 ? "" : "s"}`),
+        glyph: "bulb",
+        actions: h(ui.Actions, null,
+          h(ui.IconButton, { label: "Refresh context", glyph: "refresh", onClick: refreshAll }),
+          onOpenFull ? h(ui.IconButton, { label: "Open full Context workspace", glyph: "external", onClick: () => onOpenFull({ business: businessId }) }) : null),
+      });
+      return h(ui.Subview, { header: panelHeader },
+        h(ui.PanelBody, null,
+          h(ui.Stack, { gap: 4 },
+            businessPicker,
+            headerControls,
+            listContent)));
+    }
+
+    // Full Dock Workspace mode: Split list + live reader/editor.
+    const pageHeader = h(ui.PanelHeader, {
+      title: CONTEXT_TITLE,
+      lead: h(ui.HeaderTab, {
+        label: CONTEXT_TITLE,
+        art: typeof BLACK4_MARK === "string" ? h(ui.Picture, { src: BLACK4_MARK, size: 16 }) : undefined,
+        main: true,
+      }),
+      meta: activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
+      actions: h(ui.Actions, null,
+        businessPicker,
+        h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({}) }, "+ New document"),
+        h(ui.IconButton, { label: listCollapsed ? "Show document list" : "Hide document list", glyph: "list", onClick: () => setListCollapsed((v) => !v) }),
+        h(ui.IconButton, { label: "Refresh context", glyph: "refresh", onClick: refreshAll }),
+        openExternal
+          ? h(ui.Menu, {
+              label: "Black 4 links",
+              items: [
+                { label: "Open Context in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId)) },
+                { label: "Open Brand Kit in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
+                { label: "SharePoint / Context source settings", onSelect: () => openExternal(contextPlatformUrl(businessId, { source: true })) },
+              ],
+            })
+          : null),
+    });
+
+    const split = h(ui.Split, {
+      label: "Context documents",
+      listHeader: headerControls,
+      list: listContent,
+      listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · N new · L toggle list · R refresh"),
+      detail: detailNode,
+      showing: Boolean(creating || selectedPath),
+      collapsed: listCollapsed,
+    });
+    if (embedded) return split;
+
+    return h(ui.Page, { label: "Black 4 Context", header: pageHeader, fill: true }, split);
+  }
+
+  // ---- Save Message to Context Dialog (Message Action) ------------------------
+  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved }) {
+    useStoreTick();
+    const ch = session?.channels?.get?.(message?.channelId);
+    const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
+    const channelName = ch?.name ?? "";
+    const initialDraft = React.useMemo(
+      () => contextDraftFromMessage(message, { channelName, isPublic }),
+      [message?.id, message?.content, channelName, isPublic],
+    );
+
+    const [selectedBusinessId, setSelectedBusinessId] = React.useState(null);
+    const [mode, setMode] = React.useState("append"); // "append" | "create"
+    const [targetPath, setTargetPath] = React.useState("");
+    const [newPath, setNewPath] = React.useState(initialDraft.newPath);
+    const [title, setTitle] = React.useState(initialDraft.title);
+    const [body, setBody] = React.useState(initialDraft.appendBlock);
+    const [audience, setAudience] = React.useState("customer");
+    const [note, setNote] = React.useState(initialDraft.note);
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    React.useEffect(() => {
+      void store.loadBusinesses().catch(() => {});
+    }, []);
+
+    const activeBusiness = contextPickBusiness(store.businesses, {
+      requestedId: selectedBusinessId,
+      communityOrigin,
+      rememberedId: store.rememberedBusinessId,
+    });
+    const businessId = activeBusiness?.businessId ?? null;
+    const bizState = store.businessState(businessId);
+    const docs = bizState?.documents ?? [];
+
+    React.useEffect(() => {
+      if (businessId) void store.loadBusiness(businessId).catch(() => {});
+    }, [businessId]);
+
+    // Default append target to NOTES.md when available, otherwise first document.
+    React.useEffect(() => {
+      if (!docs.length) { setTargetPath(""); return; }
+      if (targetPath && docs.some((d) => d.path === targetPath)) return;
+      const notes = docs.find((d) => d.path.toLowerCase() === "notes.md");
+      setTargetPath(notes ? notes.path : docs[0].path);
+    }, [businessId, docs.length]);
+
+    const switchMode = (next) => {
+      setMode(next);
+      setBody(next === "append" ? initialDraft.appendBlock : initialDraft.body);
+      setError("");
+    };
+
+    const submit = async (event) => {
+      event?.preventDefault?.();
+      if (!businessId) { setError("Choose a business first."); return; }
+      setSaving(true);
+      setError("");
+      try {
+        let saved;
+        if (mode === "append" && targetPath) {
+          const latest = await store.loadDocument(businessId, targetPath, { force: true });
+          const combined = contextAppendMarkdown(latest?.body ?? "", body);
+          saved = await store.saveDocument({
+            businessId,
+            path: latest.path,
+            body: combined,
+            expectedRevision: latest.revision,
+            note: note.trim() || initialDraft.note,
+          });
+        } else {
+          const pathToSave = newPath.trim();
+          if (!pathToSave) { setError("Enter a document path."); setSaving(false); return; }
+          saved = await store.saveDocument({
+            businessId,
+            path: pathToSave,
+            title: title.trim() || initialDraft.title,
+            body,
+            audience: /^internal\//i.test(pathToSave) ? "internal" : audience,
+            note: note.trim() || initialDraft.note,
+          });
+        }
+        store.rememberBusiness(businessId);
+        onSaved?.({ businessId, path: saved?.path ?? targetPath ?? newPath });
+        close?.();
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not save to Context."));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const bizOptions = store.businesses.map((b) => ({ id: b.businessId, label: b.name || b.businessId }));
+    const docOptions = docs.map((d) => ({ id: d.path, label: d.title ? `${d.title} (${d.path})` : d.path }));
+
+    return h(DialogFrame, { title: "Save to Black 4 Context", close },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: submit },
+        h(ui.Group, null,
+          h(ui.Row, {
+            title: "Business",
+            description: "Which business's context receives this note",
+            trailing: bizOptions.length
+              ? h(ui.Pill, { label: "Business", value: businessId ?? "", options: bizOptions, onChange: setSelectedBusinessId, disabled: saving })
+              : ui.Status("Loading businesses"),
+          }),
+          h(ui.Row, {
+            title: "Save mode",
+            description: "Append to an existing doc (like NOTES.md) or create a new file",
+            trailing: h(ui.Tabs, {
+              variant: "segmented",
+              label: "Save mode",
+              value: mode,
+              items: [
+                { value: "append", label: "Append to doc" },
+                { value: "create", label: "New doc" },
+              ],
+              onChange: switchMode,
+            }),
+          }),
+          mode === "append"
+            ? h(ui.Row, {
+                title: "Target document",
+                description: docs.length ? "Latest revision is fetched automatically before appending" : "No documents yet — switch to New doc",
+                trailing: docOptions.length
+                  ? h(ui.Pill, { label: "Target document", value: targetPath, options: docOptions, onChange: setTargetPath, disabled: saving })
+                  : ui.Caption("None"),
+              })
+            : h(React.Fragment, null,
+                h(ui.Row, {
+                  title: "Path",
+                  description: "For example, notes/decision.md",
+                  trailing: h(ui.Input, { "aria-label": "New path", value: newPath, disabled: saving, width: "16rem", onChange: (e) => setNewPath(e.target.value) }),
+                }),
+                h(ui.Row, {
+                  title: "Title",
+                  trailing: h(ui.Input, { "aria-label": "Title", value: title, disabled: saving, width: "16rem", onChange: (e) => setTitle(e.target.value) }),
+                }),
+                h(ui.SegmentedField, {
+                  label: "Visibility",
+                  value: /^internal\//i.test(newPath.trim()) ? "internal" : audience,
+                  disabled: /^internal\//i.test(newPath.trim()),
+                  items: [
+                    { value: "customer", label: "Customer" },
+                    { value: "internal", label: "Staff only" },
+                  ],
+                  onChange: setAudience,
+                })),
+          h(ui.Row, {
+            title: "Change note",
+            trailing: h(ui.Input, { "aria-label": "Change note", value: note, disabled: saving, width: "16rem", onChange: (e) => setNote(e.target.value) }),
+          })),
+        h(ui.TextField, {
+          label: mode === "append" ? "Markdown section to append" : "Markdown body",
+          rows: 7,
+          value: body,
+          disabled: saving,
+          onChange: setBody,
+        }),
+        error ? ui.ErrorLine(error) : null,
+        h(ui.Actions, null,
+          h(ui.Button, { variant: "prominent", type: "submit", loading: saving, disabled: mode === "append" && !targetPath },
+            mode === "append" ? "Append to Context" : "Create Context doc"),
+          h(ui.Button, { variant: "outline", disabled: saving, onClick: close }, "Cancel"))));
+  }
+
+  // ---- Rich In-Chat Link Card -------------------------------------------------
+  function ContextLinkCard({ url, onOpenPanel }) {
+    useStoreTick();
+    const [failed, setFailed] = React.useState(false);
+    const visit = async () => {
+      setFailed(false);
+      try { if (!await onOpenPanel?.(url)) setFailed(true); }
+      catch { setFailed(true); }
+    };
+    const parsed = contextUrlParse(url);
+    const businessId = parsed?.businessId ?? null;
+    const docRef = parsed?.doc ?? null;
+    const biz = store.businessState(businessId);
+
+    React.useEffect(() => {
+      if (businessId && !biz) void store.loadBusiness(businessId).catch(() => {});
+    }, [businessId]);
+
+    if (!parsed) return null;
+    const found = docRef ? contextFindDoc(biz?.documents ?? [], docRef) : null;
+    const bizName = biz?.business?.name
+      ?? store.businesses.find((b) => b.businessId === businessId)?.name
+      ?? businessId
+      ?? "Black 4 Context";
+    const title = found?.title || docRef || `${bizName} Context`;
+    const subParts = [
+      bizName,
+      found?.path && found.path !== title ? found.path : null,
+      found ? `v${found.revision}` : null,
+      found ? (contextIsInternal(found) ? "Staff internal" : "Customer") : null,
+    ].filter(Boolean);
+
+    return h(ui.MessageCard, { label: "Black 4 context" },
+      h(ui.MessageRow, {
+        title,
+        subtitle: subParts.join(" · "),
+        loading: Boolean(businessId && biz?.loading && !found),
+        onOpen: visit,
+        onActivate: visit,
+        activateLabel: `Open ${title} in side panel`,
+        openLabel: "Open in side panel",
+      }),
+      failed ? h(ui.Failure, { message: "Couldn't open the side panel.", retry: visit }) : null);
+  }
+
+  return {
+    ContextWorkspace,
+    ContextDocView,
+    ContextDocEditor,
+    ContextCaptureDialog,
+    ContextLinkCard,
+  };
+}
+
+// ---- Black 4 Reviews Panel Tab: pure helpers & formatting -------------------
+// Zero React, zero network, zero DOM. Tested directly against plugins/black4/plugin.js.
+
+function reviewsTabFormatAge(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return "just now";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  const day = Math.floor(hr / 24);
+  if (day < 30) return `${day}d ago`;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function reviewsTabIsReport(review) {
+  return review?.kind === "report";
+}
+
+/** Classify a review for the Reviews tab: waiting, approved-not-finished (in_motion), decided, report, or voided. */
+function reviewsTabStatusOf(review) {
+  if (!review || review.voided) return "voided";
+  if (reviewsTabIsReport(review)) return "report";
+  if (Number(review.pendingDecisions ?? 0) > 0) return "waiting";
+  if (Number(review.pendingExecution ?? 0) > 0) return "in_motion";
+  return "decided";
+}
+
+function reviewsTabProducerLine(producer) {
+  if (!producer || typeof producer !== "object") return "";
+  const parts = [];
+  if (producer.agent) parts.push(producer.agent);
+  if (producer.requestedBy) parts.push(`for ${producer.requestedBy}`);
+  return parts.join(" · ");
+}
+
+// Job history only. All decisions and live queue counts belong to Core Reviews.
+function reviewsTabStore(call) {
+  const listeners = new Set();
+  const emit = () => {
+    for (const fn of [...listeners]) {
+      try { fn(); } catch {}
+    }
+  };
+
+  // Default bucket per business holds unfiltered kind="review" (changes only); alternate kinds
+  // (e.g. "report" or "all") and filtered queries cache in separate slices so badges and facets stay stable.
+  const byBusiness = new Map();
+  const bySlice = new Map();
+  const inflight = new Map();
+
+  const blank = () => ({
+    reviews: [],
+    toDecide: null,
+    truncated: false,
+    loading: false,
+    loaded: false,
+    version: 0,
+    error: null,
+  });
+
+  const sliceKey = (businessId, kind = "review", filters = null) => {
+    const normalized = kind || "review";
+    const filterKey = filters?.job || "";
+    if (normalized === "review" && !filterKey) return null;
+    return `${businessId}\u0000${normalized}\u0000${filterKey}`;
+  };
+
+  const ensure = (businessId, kind = "review", filters = null) => {
+    const key = sliceKey(businessId, kind, filters);
+    if (!key) {
+      let entry = byBusiness.get(businessId);
+      if (!entry) {
+        entry = blank();
+        byBusiness.set(businessId, entry);
+      }
+      return entry;
+    }
+    let entry = bySlice.get(key);
+    if (!entry) {
+      entry = blank();
+      bySlice.set(key, entry);
+    }
+    return entry;
+  };
+
+  const load = async (businessId, { force = false, kind = "review", filters = null } = {}) => {
+    if (!businessId) return null;
+    const normalized = kind || "review";
+    const normFilters = filters;
+    const filterKey = normFilters?.job || "";
+    const entry = ensure(businessId, normalized, normFilters);
+    if (entry.loaded && !force) return entry;
+    const key = `list:${businessId}:${normalized}:${filterKey}`;
+    if (inflight.has(key)) return inflight.get(key);
+    entry.loading = true;
+    entry.error = null;
+    emit();
+    const job = (async () => {
+      try {
+        const args = { businessId, kind: normalized, limit: 50, ...(filterKey ? { job: filterKey } : {}) };
+        const res = panelUnwrap(await call("list_reviews", args));
+        if (!Array.isArray(res?.reviews) || (res.businessId && res.businessId !== businessId)
+          || res.reviews.some((row) => !row?.id || (row.businessId && row.businessId !== businessId))) {
+          throw new Error("Couldn't load this business's reviews. Try again.");
+        }
+        const rows = res.reviews;
+        entry.reviews = normalized === "review" ? rows.filter((r) => !reviewsTabIsReport(r)) : rows;
+        entry.toDecide = res?.toDecide ?? null;
+        entry.truncated = Boolean(res?.truncated);
+        entry.loaded = true;
+        entry.version += 1;
+        entry.error = null;
+        return entry;
+      } catch (err) {
+        entry.error = String(err?.message ?? err ?? "Could not load reviews.");
+        throw err;
+      } finally {
+        entry.loading = false;
+        inflight.delete(key);
+        emit();
+      }
+    })();
+    inflight.set(key, job);
+    return job;
+  };
+
+  const stateOf = (businessId, kindOrOpts = "review") => {
+    if (!businessId) return null;
+    const opts = kindOrOpts && typeof kindOrOpts === "object"
+      ? kindOrOpts
+      : { kind: kindOrOpts || "review", filters: null };
+    const key = sliceKey(businessId, opts.kind, opts.filters);
+    if (!key) return byBusiness.get(businessId) ?? null;
+    return bySlice.get(key) ?? null;
+  };
+
+
+  return { load, stateOf, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+}
+
+// ---- Black 4 Reports: what jobs tell you, apart from the Reviews you decide ----
+// A report (list_reviews kind "report") is only read: nothing to approve. Each
+// job's newest report leads; a report nobody has read yet is "new".
+
+/** The job a report came from: list_reviews' job {id, name}, or the producer's job. */
+function reportsJobOf(report) {
+  const job = report?.job ?? null;
+  if (job && typeof job === "object" && job.id) return { jobId: String(job.id), jobName: String(job.name || "Job") };
+  const made = report?.producer?.job ?? null;
+  if (made && typeof made === "object" && made.jobId) return { jobId: String(made.jobId), jobName: String(made.jobName || made.name || "Job") };
+  return null;
+}
+
+/** New to you: you haven't read or cleared this version (mark_report).
+ * An older Platform Control without boolean read: fall back to pendingDecisions > 0. */
+function reportsIsNew(report) {
+  if (!report || report.voided) return false;
+  if (report.done === true || report.read === true) return false;
+  if (report.read === false) return true;
+  return Number(report.pendingDecisions ?? 0) > 0;
+}
+
+/** One-line executive takeaway when Platform Control supplies it; never relies on staff-only latestNote. */
+function reportsTakeaway(report) {
+  const raw = typeof report?.takeaway === "string" ? report.takeaway.replace(/\s+/g, " ").trim() : "";
+  return raw || null;
+}
+
+/** Row second line: executive takeaway first, falling back to job name or chat origin. */
+function reportsRowSubtitle(report) {
+  return reportsTakeaway(report) || reportsJobOf(report)?.jobName || "Asked for in chat";
+}
+
+/** Quiet metadata chips for one report row: New/Done status, plus job name when takeaway takes the second line. */
+function reportsRowChips(report) {
+  const chips = [];
+  if (reportsIsNew(report)) chips.push({ label: "New", tone: "blue" });
+  else if (reportsIsDone(report)) chips.push({ label: "Done" });
+  if (reportsTakeaway(report)) {
+    const source = reportsJobOf(report)?.jobName || "Asked for in chat";
+    const title = String(report?.title || "").toLowerCase();
+    if (source && !title.includes(source.toLowerCase())) chips.push({ label: source });
+  }
+  return chips;
+}
+
+/** Off your list: you marked this version Done. A newer version comes back. */
+function reportsIsDone(report) {
+  return report?.done === true;
+}
+
+/** The agent that made a report, when its harness names its key ("… [nostr:<hex>]"). */
+function reportsAgentOf(report) {
+  const producer = report?.producer ?? null;
+  const match = /nostr:([0-9a-f]{64})/i.exec(String(producer?.harness ?? ""));
+  if (!match) return null;
+  return { pubkey: match[1].toLowerCase(), name: String(producer?.agent || "").trim() || null };
+}
+
+const reportsTime = (report) => {
+  const ms = Date.parse(report?.updatedAt ?? "");
+  return Number.isFinite(ms) ? ms : 0;
+};
+
+/** One entry per job, newest report first inside it, jobs ordered by their newest report.
+ * Reports made outside any job sit under "Asked for in chat". */
+function reportsByJob(reports = [], { showDone = true } = {}) {
+  const groups = new Map();
+  for (const report of Array.isArray(reports) ? reports : []) {
+    if (!report || report.voided) continue;
+    if (!showDone && reportsIsDone(report)) continue;
+    const job = reportsJobOf(report);
+    const key = job ? `job:${job.jobId}` : "chat";
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, jobId: job?.jobId ?? null, name: job?.jobName ?? "Asked for in chat", reports: [] };
+      groups.set(key, group);
+    }
+    group.reports.push(report);
+  }
+  return [...groups.values()].map((group) => {
+    const reports = [...group.reports].sort((a, b) => reportsTime(b) - reportsTime(a));
+    return { ...group, reports, latest: reports[0], unread: reports.filter(reportsIsNew).length };
+  }).sort((a, b) => reportsTime(b.latest) - reportsTime(a.latest));
+}
+
+function reportsUnreadCount(reports = []) {
+  return (Array.isArray(reports) ? reports : []).filter(reportsIsNew).length;
+}
+
+function reportsSearch(groups, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return groups;
+  return groups.filter((group) => [group.name, ...group.reports.map((r) => `${r.title ?? ""} ${r.takeaway ?? ""} ${r.latestNote ?? ""}`)]
+    .join(" ").toLowerCase().includes(q));
+}
+
+/** Filter and order reports for the inbox rail: New first, then Read, then Done; newest updatedAt first inside each. */
+function reportsFilter(reports = [], { showDone = false, query = "" } = {}) {
+  const q = String(query ?? "").trim().toLowerCase();
+  const rank = (r) => (reportsIsNew(r) ? 0 : reportsIsDone(r) ? 2 : 1);
+  return (Array.isArray(reports) ? reports : [])
+    .filter((r) => r && !r.voided
+      && (showDone || !reportsIsDone(r))
+      && (!q || [r.title, r.takeaway, r.latestNote, reportsJobOf(r)?.jobName].join(" ").toLowerCase().includes(q)))
+    .sort((a, b) => rank(a) - rank(b) || reportsTime(b) - reportsTime(a) || String(a.id || "").localeCompare(String(b.id || "")));
+}
+
+/** Group already-filtered reports into New, Read, and Done sections for clean inbox scanning. */
+function reportsSections(shown = []) {
+  const fresh = [];
+  const read = [];
+  const done = [];
+  for (const r of Array.isArray(shown) ? shown : []) {
+    if (reportsIsNew(r)) fresh.push(r);
+    else if (reportsIsDone(r)) done.push(r);
+    else read.push(r);
+  }
+  const sections = [];
+  if (fresh.length) sections.push({ id: "new", label: "New", items: fresh });
+  if (read.length) sections.push({ id: "read", label: "Read", items: read });
+  if (done.length) sections.push({ id: "done", label: "Done", items: done });
+  return sections;
+}
+
+/** Next report to open after marking currentId Done, so the reader advances smoothly instead of stalling. */
+function reportsNextIdAfterDone(shown = [], currentId = null) {
+  const list = Array.isArray(shown) ? shown : [];
+  const idx = list.findIndex((r) => r?.id === currentId);
+  if (idx < 0) return list.find((r) => r && !reportsIsDone(r))?.id ?? null;
+  for (let i = idx + 1; i < list.length; i += 1) {
+    if (list[i] && !reportsIsDone(list[i])) return list[i].id;
+  }
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    if (list[i] && !reportsIsDone(list[i])) return list[i].id;
+  }
+  return null;
+}
+
+/** One job's reports for its page: the newest (done or not), how many, and how many are new to you. */
+function reportsLatestForJob(reports = [], jobId = null) {
+  const mine = (Array.isArray(reports) ? reports : []).filter((r) => r && !r.voided && jobId && reportsJobOf(r)?.jobId === jobId)
+    .sort((a, b) => reportsTime(b) - reportsTime(a));
+  return { latest: mine[0] ?? null, count: mine.length, unread: mine.filter(reportsIsNew).length };
+}
+
+// ---- Black 4 Reports: one store per bridge `call`, on list_reviews kind "report" ----
+
+const REPORTS_STORES = new WeakMap();
+
+function reportsStoreFor(call) {
+  if (typeof call !== "function") return reportsStore(call);
+  let store = REPORTS_STORES.get(call);
+  if (!store) {
+    store = reportsStore(call);
+    REPORTS_STORES.set(call, store);
+  }
+  return store;
+}
+
+function reportsStore(call) {
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  // One list per business and whom it is for: "me" (reports whose job sends to you, or names nobody) or "all".
+  // A job's page reads its own short list (job set), so its latest report shows however busy the business is.
+  const byBusiness = new Map();
+  const inflight = new Map();
+  const keyOf = (businessId, who, job = null) => `${businessId}\u0000${who === "all" ? "all" : "me"}${job ? `\u0000${job}` : ""}`;
+
+  // Keep concurrent reads from overwriting a newer mark. Never carry a mark
+  // onto a different version of the same report.
+  const marks = new Map();
+  let revision = 0;
+  const markKey = (businessId, id) => `${businessId}\u0000${id}`;
+  const apply = (businessId, row, since) => {
+    const edit = marks.get(markKey(businessId, row.id));
+    if (!edit || (!edit.pending && edit.revision <= since) || edit.version !== row.latestVersion) return row;
+    const next = { ...row, read: edit.as !== "new", done: edit.as === "done" };
+    if (edit.pending) edit.before.set(next, row);
+    return next;
+  };
+
+  const ensure = (businessId, who, job = null) => {
+    const key = keyOf(businessId, who, job);
+    let entry = byBusiness.get(key);
+    if (!entry) {
+      entry = { businessId, who: who === "all" ? "all" : "me", job: job || null, reports: [], truncated: false, loading: false, loaded: false, error: null };
+      byBusiness.set(key, entry);
+    }
+    return entry;
+  };
+
+  const load = async (businessId, { force = false, who = "me", job = null } = {}) => {
+    if (!businessId) return null;
+    const entry = ensure(businessId, who, job);
+    const key = keyOf(businessId, who, job);
+    if (entry.loaded && !force) return entry;
+    if (inflight.has(key)) return inflight.get(key);
+    const since = revision;
+    entry.loading = true;
+    entry.error = null;
+    emit();
+    const task = (async () => {
+      try {
+        const res = panelUnwrap(await call("list_reviews", { businessId, kind: "report", limit: entry.job ? 10 : 50, ...(entry.job ? { job: entry.job } : {}), ...(entry.who === "me" ? { to: "me" } : {}) }));
+        if (!Array.isArray(res?.reviews) || (res.businessId && res.businessId !== businessId)
+          || res.reviews.some((row) => !row?.id || (row.businessId && row.businessId !== businessId))) {
+          throw new Error("Couldn't load this business's reports. Try again.");
+        }
+        // An older Platform Control ignores kind: keep only what it marks a report.
+        entry.reports = res.reviews.filter((r) => (!r?.kind || r.kind === "report")
+          // An older Platform Control ignores job too.
+          && (!entry.job || reportsJobOf(r)?.jobId === entry.job)).map((row) => apply(businessId, row, since));
+        entry.truncated = Boolean(res?.truncated);
+        entry.loaded = true;
+        entry.version = (entry.version ?? 0) + 1;
+        return entry;
+      } catch (err) {
+        entry.error = String(err?.message ?? err ?? "Could not load reports.");
+        throw err;
+      } finally {
+        entry.loading = false;
+        inflight.delete(key);
+        emit();
+      }
+    })();
+    inflight.set(key, task);
+    return task;
+  };
+
+  // As in Core's reader, only the work preview goes to the browser. Never pass
+  // the response metadata (which may also hold decision tokens) to the UI.
+  const readReport = async (businessId, report) => {
+    const raw = await call("open_review", { businessId, assetId: report.id });
+    const data = panelUnwrap(raw);
+    if (raw?.isError || data?.kind !== "black4_review" || data.businessId !== businessId || data.assetId !== report.id) {
+      throw new Error("Couldn't load this report. Try again or open it on the web.");
+    }
+    const item = data.items?.find((entry) => entry.key === data.focusItemKey) ?? data.items?.[0];
+    if (!item || (report.latestVersion && item.version < report.latestVersion)) {
+      throw new Error("This version is unavailable. Refresh Reports to get the latest version.");
+    }
+    const preview = raw?._meta?.["ai.black4/review-card"]?.previews?.[item.key]?.url;
+    const show = item.card?.show;
+    const text = (show?.type === "text" && show.after) || item.brief?.after;
+    const takeaway = reportsTakeaway(report) || (typeof item.takeaway === "string" ? item.takeaway.replace(/\s+/g, " ").trim() : "");
+    return {
+      url: typeof preview === "string" && /^https:\/\//.test(preview) ? preview : null,
+      text: typeof text === "string" ? text.trim() : "",
+      takeaway: takeaway || "",
+    };
+  };
+
+  // Your own read or Done on one report (mark_report): shown at once, put back if Platform Control refuses.
+  const mark = async (businessId, reportId, as, selectedVersion) => {
+    const key = markKey(businessId, reportId);
+    if (marks.get(key)?.pending) throw new Error("Already saving this report.");
+    const lists = [...byBusiness.values()].filter((entry) => entry.businessId === businessId);
+    const version = selectedVersion ?? lists.flatMap((entry) => entry.reports).find((r) => r.id === reportId)?.latestVersion;
+    const edit = { as, version, pending: true, before: new Map() };
+    marks.set(key, edit);
+    for (const entry of lists) entry.reports = entry.reports.map((r) => r.id === reportId ? apply(businessId, r, revision) : r);
+    emit();
+    try {
+      const result = panelUnwrap(await call("mark_report", { businessId, reviewId: reportId, as }));
+      if (result?.reviewId !== reportId || result.ok === false || typeof result.read !== "boolean" || typeof result.done !== "boolean" || result.done !== (as === "done") || (result.businessId && result.businessId !== businessId)) {
+        throw new Error("Couldn't confirm this change.");
+      }
+      edit.pending = false;
+      edit.revision = ++revision;
+      edit.before.clear();
+      return result;
+    } catch (err) {
+      marks.delete(key);
+      for (const entry of byBusiness.values()) entry.reports = entry.reports.map((r) => edit.before.get(r) ?? r);
+      throw err;
+    } finally {
+      emit();
+    }
+  };
+
+  return {
+    load,
+    readReport,
+    mark,
+    saving: (businessId, id) => Boolean(marks.get(markKey(businessId, id))?.pending),
+    unreadCount: (businessId) => reportsUnreadCount(byBusiness.get(keyOf(businessId, "me"))?.reports ?? []),
+    invalidate(businessId) {
+      for (const entry of byBusiness.values()) if (!businessId || entry.businessId === businessId) entry.loaded = false;
+      emit();
+    },
+    stateOf: (businessId, who = "me", job = null) => (businessId ? byBusiness.get(keyOf(businessId, who, job)) ?? null : null),
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+}
+
+// ---- Black 4 Reports: one row per report and the selected work ----
+
+function reportsScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const { BrowserView, openExternal, workStore = null, openChannel = null, askAgent = null, toast = null } = helpers;
+  const say = (message) => { try { toast?.({ message }); } catch {} };
+  function useStoreTick() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+  }
+
+  function ReportDetail({
+    compact, group, report, businessId, route, warning, undoNotice = null,
+    position = 0, total = 0, onStep = null, onMarked = null,
+    session = null, onBack, openTab, copyText,
+  }) {
+    const [failedMark, setFailedMark] = React.useState(null);
+    const [navError, setNavError] = React.useState(false);
+    const saving = store.saving?.(businessId, report.id);
+    const markReport = (as) => {
+      setFailedMark(null);
+      const snapshot = {
+        id: report.id,
+        title: report.title || "Report",
+        version: report.latestVersion,
+        wasRead: report.read === true,
+      };
+      void store.mark(businessId, report.id, as, report.latestVersion).then(
+        () => { onMarked?.(as, snapshot); },
+        () => {
+          setFailedMark(as);
+          say("Couldn't save the report change.");
+        },
+      );
+    };
+    const fresh = reportsIsNew(report);
+    const done = reportsIsDone(report);
+    const agent = reportsAgentOf(report);
+    const byline = reviewsTabProducerLine(report.producer);
+    const work = workStore && group.jobId ? workStore.goals(businessId)?.data : null;
+    const linkedJob = work ? workFindJob(work, group.jobId) : null;
+    const channel = linkedJob ? workResolveChannel(linkedJob, session) : null;
+    const url = report.reviewUrl || `${BLACK4_PANEL_ORIGIN}/r/${encodeURIComponent(report.id)}`;
+    const [attempt, setAttempt] = React.useState(0);
+    const [workState, setWorkState] = React.useState(null);
+    React.useEffect(() => {
+      let live = true;
+      setWorkState(null);
+      store.readReport(businessId, report).then(
+        (value) => { if (live) setWorkState(value); },
+        () => { if (live) setWorkState({ error: "Couldn't load this report. Try again or open it on the web." }); },
+      );
+      return () => { live = false; };
+    }, [businessId, report.id, report.latestVersion, attempt]);
+    const preview = BrowserView && workState?.url;
+    const takeaway = reportsTakeaway(report) || workState?.takeaway || null;
+    const [details, setDetails] = React.useState(false);
+
+    const positionLabel = total > 1 && position > 0 ? `${position} of ${total}` : null;
+    const header = h(ui.PanelHeader, {
+      title: report.title || "Report",
+      navigation: onBack ? h(ui.IconButton, { label: "Back to reports", glyph: "back", onClick: onBack }) : undefined,
+      meta: ui.Caption([group.name, reviewsTabFormatAge(report.updatedAt), positionLabel].filter(Boolean).join(" · ")),
+      actions: h(ui.Actions, null,
+        total > 1 && onStep
+          ? h(ui.IconButton, { label: "Previous report", glyph: "up", disabled: position <= 1, onClick: () => onStep(-1) })
+          : null,
+        total > 1 && onStep
+          ? h(ui.IconButton, { label: "Next report", glyph: "down", disabled: position >= total, onClick: () => onStep(1) })
+          : null,
+        h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setDetails(!details) }, details ? "Report" : "Details"),
+        copyText
+          ? h(ui.IconButton, { label: "Copy report link", glyph: "copy", onClick: () => copyText(url, "Report link copied") })
+          : null),
+    });
+
+    // Change this job: the job's own thread opens with its agent mentioned and a start in your composer; you finish and
+    // send it, so the agent answers there and the thread keeps the history.
+    const visit = async () => {
+      setNavError(false);
+      try {
+        const result = await openChannel?.(channel, { businessId, params: route });
+        if (!result?.superseded && result !== true && !result?.ok) setNavError(true);
+      } catch { setNavError(true); }
+    };
+    const changeJob = channel && (askAgent || openChannel)
+      ? () => {
+          if (askAgent && agent) {
+            void Promise.resolve(askAgent({ agent, channelId: channel.channelId, threadRootId: channel.messageId, text: `Change "${group.name}": ` }))
+              .catch(visit);
+          } else void visit();
+        }
+      : null;
+
+    // A navigation request or browser mount does not prove the report was read.
+    const statusLabel = saving ? "Saving…"
+      : done ? "Done · cleared from your list"
+      : fresh ? "New · nothing to approve"
+      : "Read · nothing to approve";
+    const footer = h(ui.Stack, { gap: 1 },
+      warning,
+      undoNotice,
+      failedMark ? h(ui.Failure, { message: "Couldn't save. Your previous status is restored.", retry: () => markReport(failedMark) }) : null,
+      navError ? h(ui.Failure, { message: "Couldn't open the job's thread.", retry: visit }) : null,
+      h(ui.DecisionBar, { stacked: !!compact, status: ui.Caption(statusLabel) },
+        h(ui.Button, { key: "web", variant: "outline", onClick: () => openExternal?.(url) }, "Open on web"),
+        fresh ? h(ui.Button, { key: "read", variant: "outline", disabled: saving, onClick: () => markReport("read") }, "Mark read") : null,
+        h(ui.Button, { key: "done", variant: done ? "outline" : "prominent", disabled: saving, onClick: () => markReport(done ? "new" : "done") }, done ? "Restore" : "Done")));
+
+    if (!details) {
+      return h(ui.Subview, { header, footer },
+        !workState ? h(ui.PanelBody, null, h(ui.Skeleton, { layout: "item" }))
+          : preview ? h(ui.Fill, null, h(BrowserView, { key: preview, url: preview, storage: "black4-review-work", label: report.title || "Report" }))
+          : h(ui.PanelBody, null,
+              h(ui.Stack, { gap: 3 },
+                takeaway ? h(ui.ContextBox, { label: "Takeaway" }, ui.Paragraph(takeaway)) : null,
+                workState.error ? h(ui.Failure, { message: workState.error, retry: () => setAttempt((n) => n + 1) })
+                  : workState.text ? ui.Paragraph(workState.text)
+                  : h(ui.EmptyState, {
+                      title: "Preview unavailable",
+                      description: "Open the full report on the web.",
+                      action: openExternal ? h(ui.Button, { variant: "outline", onClick: () => openExternal(url) }, "Open on web") : undefined,
+                      frame: "none",
+                    }))));
+    }
+    return h(ui.Subview, { header, footer },
+      h(ui.PanelBody, null,
+        h(ui.Stack, { gap: 4 },
+          takeaway
+            ? h(ui.ContextBox, { label: "Takeaway" }, ui.Paragraph(takeaway))
+            : null,
+          changeJob ? h(ui.Actions, null, h(ui.Button, { variant: "outline", onClick: changeJob }, "Change this job")) : null,
+          group.jobId && openTab
+            ? h(ui.ListGroup, { label: "From job" },
+                h(ui.SelectRow, { key: group.jobId, title: group.name, meta: "Open job", onOpen: () => openTab("jobs", { businessId, params: { job: group.jobId } }) }),
+                channel && openChannel
+                  ? h(ui.SelectRow, { key: "thread", title: channel.label, subtitle: channel.messageId ? "The job's thread" : "The job's channel", onOpen: visit })
+                  : null)
+            : null,
+          Array.isArray(report.goals) && report.goals.length
+            ? h(ui.ListGroup, { label: "For goals", count: report.goals.length },
+                ...report.goals.map((goal) => h(ui.SelectRow, {
+                  key: goal.path,
+                  title: goal.title || goal.path,
+                  onOpen: () => openTab?.("home", { businessId, params: { goal: goal.path } }),
+                })))
+            : null,
+          report.latestNote
+            ? h(ui.ContextBox, { label: "Version note" }, ui.Paragraph(report.latestNote))
+            : null,
+          byline ? h(ui.QuietLine, { glyph: "robot" }, byline) : null)));
+  }
+
+  function ReportsView({ businessId, params = {}, session = null, compact = true, listCollapsed = false, registerCommands, openTab, copyText }) {
+    useStoreTick();
+    const [jobId, setJobId] = React.useState(params?.job ?? null);
+    const [reportId, setReportId] = React.useState(params?.reportId ?? null);
+    const [search, setSearch] = React.useState("");
+    // Yours by default: reports whose job sends to you, or names nobody. Everyone's on request.
+    const [who, setWho] = React.useState(params.who === "all" ? "all" : "me");
+    const [showDone, setShowDone] = React.useState(false);
+    const [undoItem, setUndoItem] = React.useState(null);
+
+    React.useEffect(() => {
+      setWho(params.who === "all" ? "all" : "me");
+      setJobId(params?.job ?? null);
+      setReportId(params?.reportId ?? null);
+      setUndoItem(null);
+      if (businessId) void workStore?.loadGoals?.(businessId).catch(() => {});
+    }, [businessId, params?.job, params?.reportId, params.who]);
+
+    const audience = jobId ? "all" : who;
+    const load = (force = false) => store.load(businessId, { who: audience, job: jobId, force }).catch(() => {});
+    React.useEffect(() => {
+      if (businessId) void load(true);
+    }, [businessId, audience, jobId]);
+
+    const route = { ...(jobId ? { job: jobId } : who === "all" ? { who } : {}), ...(reportId ? { reportId } : {}) };
+    React.useEffect(() => {
+      if (!registerCommands) return;
+      registerCommands({ getParams: () => route });
+      return () => registerCommands(null);
+    }, [registerCommands, jobId, who, reportId]);
+    React.useEffect(() => workStore?.subscribe?.(() => setWorkRevision((n) => n + 1)), []);
+    const [, setWorkRevision] = React.useState(0);
+
+    const state = businessId ? store.stateOf(businessId, audience, jobId) : null;
+    const all = (state?.reports ?? []).filter((r) => !r.voided);
+    const doneCount = all.filter(reportsIsDone).length;
+    const shown = reportsFilter(all, { showDone, query: search });
+    const sections = reportsSections(shown);
+    const picked = all.find((r) => r.id === reportId);
+    // A missing deep link must never silently open a different report.
+    const report = picked ?? (!reportId && !compact ? shown[0] : null);
+    const currentIndex = report ? shown.findIndex((r) => r.id === report.id) : -1;
+    const stepReport = (delta) => {
+      if (!shown.length) return;
+      const base = currentIndex >= 0 ? currentIndex : 0;
+      const next = shown[base + delta];
+      if (next) setReportId(next.id);
+    };
+
+    const handleMarked = (as, snapshot) => {
+      if (as === "done" && !showDone) {
+        setUndoItem(snapshot);
+        setReportId(compact ? null : reportsNextIdAfterDone(shown, snapshot.id));
+      } else if (undoItem?.id === snapshot.id) {
+        setUndoItem(null);
+      }
+    };
+
+    const undoDone = () => {
+      if (!undoItem || !businessId) return;
+      const target = undoItem;
+      setUndoItem(null);
+      void store.mark(businessId, target.id, target.wasRead ? "read" : "new", target.version).then(
+        () => { setReportId(target.id); },
+        () => {
+          setUndoItem(target);
+          say("Couldn't undo. Try Show done to restore this report.");
+        },
+      );
+    };
+
+    const focusedRef = React.useRef(false);
+    const surfaceNodeRef = React.useRef(null);
+    const onSurfaceFocus = (event) => {
+      if (event?.currentTarget) surfaceNodeRef.current = event.currentTarget;
+      focusedRef.current = true;
+    };
+    const onSurfaceBlur = (event) => {
+      const root = event?.currentTarget ?? surfaceNodeRef.current;
+      const next = event?.relatedTarget;
+      if (!root || !next || (typeof root.contains === "function" && !root.contains(next))) {
+        focusedRef.current = false;
+      }
+    };
+
+    // Keyboard cadence matching Reviews (J/K step, D done, R mark read) strictly when the
+    // Reports reader surface itself owns focus—never while chat, an input, or a modal owns focus,
+    // and never on held/repeated keys.
+    React.useEffect(() => {
+      if (compact || !businessId || typeof globalThis.addEventListener !== "function") return undefined;
+      const isEditable = (node) => {
+        if (!node) return false;
+        const tag = node.tagName?.toUpperCase?.();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || node.isContentEditable) return true;
+        const role = node.getAttribute?.("role")?.toLowerCase?.();
+        if (role === "textbox" || role === "combobox" || role === "searchbox") return true;
+        return Boolean(node.closest?.("input, textarea, select, [contenteditable='true'], [contenteditable=''], [role='textbox'], [role='combobox'], [role='searchbox']"));
+      };
+      const hasOpenModal = (doc, node) => {
+        if (node?.closest?.("[role='dialog'], [aria-modal='true'], dialog[open]")) return true;
+        return Boolean(doc?.querySelector?.("[role='dialog'], [aria-modal='true'], dialog[open]"));
+      };
+      const onKey = (event) => {
+        if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+        if (!focusedRef.current) return;
+        const doc = globalThis.document;
+        const active = doc?.activeElement ?? null;
+        const root = surfaceNodeRef.current;
+        if (!root || (typeof root.contains === "function" && (!active || !root.contains(active)))) {
+          focusedRef.current = false;
+          return;
+        }
+        if (hasOpenModal(doc, event.target) || hasOpenModal(doc, active)) return;
+        if (isEditable(event.target) || isEditable(active)) return;
+        const key = String(event.key || "").toLowerCase();
+        if (key === "j") {
+          event.preventDefault();
+          stepReport(1);
+        } else if (key === "k") {
+          event.preventDefault();
+          stepReport(-1);
+        } else if (key === "d" && !event.repeat && report && !store.saving?.(businessId, report.id)) {
+          event.preventDefault();
+          const as = reportsIsDone(report) ? "new" : "done";
+          const snapshot = { id: report.id, title: report.title || "Report", version: report.latestVersion, wasRead: report.read === true };
+          void store.mark(businessId, report.id, as, report.latestVersion).then(
+            () => handleMarked(as, snapshot),
+            () => say("Couldn't save the report change."),
+          );
+        } else if (key === "r" && !event.repeat && report && reportsIsNew(report) && !store.saving?.(businessId, report.id)) {
+          event.preventDefault();
+          void store.mark(businessId, report.id, "read", report.latestVersion).catch(() => say("Couldn't save the report change."));
+        }
+      };
+      globalThis.addEventListener("keydown", onKey);
+      return () => globalThis.removeEventListener("keydown", onKey);
+    }, [compact, businessId, report?.id, report?.latestVersion, report?.read, report?.done, shown.length, currentIndex, showDone]);
+
+    if (!businessId) {
+      return h(ui.PanelBody, null,
+        h(ui.EmptyState, { glyph: "inbox", title: "Choose a business", description: "Pick a business above to see its reports.", frame: "none" }));
+    }
+
+    const job = reportsJobOf(report);
+    const group = { jobId: job?.jobId, name: job?.jobName || "Asked for in chat" };
+
+    const warning = state?.error ? h(ui.Failure, {
+      message: state.loaded ? "Couldn't refresh reports. Showing the last saved list." : state.error,
+      retry: () => void load(true),
+    }) : null;
+    const undoNotice = undoItem ? h(ui.Notice, { title: "Marked done" },
+      ui.Caption(undoItem.title),
+      h(ui.Actions, null,
+        h(ui.Button, { size: "sm", variant: "outline", onClick: undoDone }, "Undo"),
+        h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setUndoItem(null) }, "Dismiss"))) : null;
+
+    let listNode;
+    if (state?.loading && !state.loaded) {
+      listNode = h(ui.Skeleton, { layout: "list" });
+    } else if (warning && !shown.length) {
+      listNode = null;
+    } else if (!shown.length) {
+      if (search.trim()) {
+        listNode = h(ui.EmptyState, {
+          glyph: "inbox",
+          title: "No matching reports",
+          description: `Nothing matched "${search.trim()}".`,
+          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => setSearch("") }, "Clear search"),
+          frame: "none",
+        });
+      } else if (doneCount > 0) {
+        listNode = h(ui.EmptyState, {
+          glyph: "inbox",
+          title: "All caught up",
+          description: `You've cleared all ${doneCount} ${doneCount === 1 ? "report" : "reports"}. New ones show up here.`,
+          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => setShowDone(true) }, `Show done (${doneCount})`),
+          frame: "none",
+        });
+      } else if (!jobId && who === "me") {
+        listNode = h(ui.EmptyState, {
+          glyph: "inbox",
+          title: "No reports for you yet",
+          description: "When a job sends you a report, it shows up here.",
+          action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setWho("all"); setReportId(null); } }, "View everyone's reports"),
+          frame: "none",
+        });
+      } else {
+        listNode = h(ui.EmptyState, {
+          glyph: "inbox",
+          title: "No reports yet",
+          description: "When a job sends a report, it shows up here.",
+          frame: "none",
+        });
+      }
+    } else {
+      const renderRow = (r) => h(ui.SelectRow, {
+        key: r.id,
+        title: r.title || "Report",
+        subtitle: reportsRowSubtitle(r),
+        meta: reviewsTabFormatAge(r.updatedAt),
+        selected: !compact && report?.id === r.id,
+        quiet: !reportsIsNew(r),
+        chips: reportsRowChips(r),
+        onOpen: () => setReportId(r.id),
+      });
+      const showSectionHeadings = sections.length > 1 || sections[0]?.id === "new" || sections[0]?.id === "done";
+      listNode = h(ui.Stack, { gap: 3 },
+        ...sections.map((section) => h(ui.ListGroup, {
+          key: section.id,
+          label: showSectionHeadings ? section.label : undefined,
+          count: showSectionHeadings ? section.items.length : undefined,
+        }, ...section.items.map(renderRow))));
+    }
+
+    const listHeader = h(ui.Stack, { gap: 2 },
+      warning,
+      !listCollapsed ? undoNotice : null,
+      state?.truncated ? ui.Caption(`Showing the ${all.length} most recent reports.`) : null,
+      jobId ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setJobId(null); setReportId(null); setSearch(""); setUndoItem(null); } }, "All jobs"))
+        : h(ui.Tabs, {
+            label: "Whose reports",
+            value: who,
+            variant: compact ? "segmented" : "panel",
+            items: [{ value: "me", label: "For me" }, { value: "all", label: "Everyone" }],
+            onChange: (value) => { setWho(value); setReportId(null); setSearch(""); setUndoItem(null); },
+          }),
+      all.length > 4 || search ? h(ui.SearchField, { width: "100%", label: "Search reports", value: search, onChange: setSearch, placeholder: "Search reports" }) : null,
+      doneCount
+        ? h(ui.Actions, null, h(ui.Button, { variant: "ghost", size: "sm", onClick: () => setShowDone((on) => !on) }, showDone ? "Hide done" : `Show done (${doneCount})`))
+        : null);
+
+    if (reportId && state?.loaded && !state.loading && !warning && !picked) {
+      return h(ui.PanelBody, null, h(ui.EmptyState, {
+        title: "Report unavailable", description: "This report isn't in the current list.",
+        action: h(ui.Button, { onClick: () => setReportId(null) }, "Back to reports"),
+      }));
+    }
+    if (compact) {
+      if (picked && report) {
+        return h(ReportDetail, {
+          compact, group, report, businessId, session, openTab, copyText, warning,
+          undoNotice,
+          position: currentIndex + 1,
+          total: shown.length,
+          onStep: stepReport,
+          onMarked: handleMarked,
+          route: { ...route, reportId: report.id },
+          onBack: () => setReportId(null),
+          key: `${businessId}/${report.id}/${report.latestVersion}/${state.version}`,
+        });
+      }
+      return h(ui.PanelBody, null,
+        h(ui.Stack, { gap: 4 },
+          listHeader,
+          listNode));
+    }
+
+    const detail = (narrow) => report
+      ? h(ReportDetail, {
+          compact: narrow, group, report, businessId, session, openTab, copyText, warning,
+          undoNotice: listCollapsed || narrow ? undoNotice : null,
+          position: currentIndex + 1,
+          total: shown.length,
+          onStep: stepReport,
+          onMarked: handleMarked,
+          route: { ...route, reportId: report.id },
+          onBack: narrow ? () => setReportId(null) : undefined,
+          key: `${businessId}/${report.id}/${report.latestVersion}/${state.version}`,
+        })
+      : h(ui.PanelBody, null,
+          h(ui.Stack, { gap: 3 },
+            warning,
+            listCollapsed ? undoNotice : null,
+            state?.loading ? h(ui.Skeleton, { layout: "item" }) : h(ui.EmptyState, {
+              glyph: "inbox",
+              title: doneCount && !shown.length ? "All caught up" : all.length ? "Pick a report" : "No reports yet",
+              description: "Reports are what jobs tell you. There's nothing to approve here.",
+              frame: "none",
+            })));
+
+    return h(ui.Surface, { label: "Black 4 reports", onFocus: onSurfaceFocus, onBlur: onSurfaceBlur },
+      h(ui.Split, {
+        label: "Black 4 reports",
+        listHeader,
+        list: listNode,
+        listFooter: shown.length ? ui.Caption("J / K step · D done · R mark read") : undefined,
+        detail,
+        showing: Boolean(picked),
+        collapsed: listCollapsed,
+      }));
+  }
+
+  return { ReportsView };
+}
+
+// ---- Black 4 Team & Tools Panel Tab: pure formatting & URL routing ----------
+// Zero React, zero network, zero DOM. Tested directly against plugins/black4/plugin.js.
+
+function teamTabShortKey(key) {
+  const s = String(key ?? "");
+  return s.length > 14 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s;
+}
+
+function teamTabWorksForLabel(worksFor) {
+  if (worksFor === "team") return "Team seat";
+  if (worksFor === "person") return "Personal";
+  if (worksFor === "staff") return "Staff";
+  return "Agent";
+}
+
+function teamTabToolsSummary(tools) {
+  if (!tools) return "Default tools";
+  if (tools.all) return "All tools";
+  const allowed = Array.isArray(tools.allowed) ? tools.allowed.length : 0;
+  const ro = Array.isArray(tools.readOnly) ? tools.readOnly.length : 0;
+  if (allowed && ro) return `${allowed} allowed · ${ro} read-only`;
+  if (allowed) return `${allowed} tool${allowed === 1 ? "" : "s"}`;
+  if (ro) return `${ro} read-only`;
+  return "No tools";
+}
+
+function teamTabBindingChips(binding) {
+  const chips = [];
+  if (binding.worksFor === "team") chips.push({ label: "Team seat", tone: "blue" });
+  else if (binding.worksFor === "person") chips.push({ label: "Personal", tone: "purple" });
+  else if (binding.worksFor === "staff") chips.push({ label: "Staff", tone: "amber" });
+
+  if (binding.revokedAt) chips.push({ label: "Revoked", tone: "red" });
+  else if (binding.personalAccess === "pending") chips.push({ label: "Awaiting accept", tone: "amber" });
+  else if (!binding.inEffect) chips.push({ label: "Inactive", tone: "amber" });
+  else chips.push({ label: "Active", tone: "green" });
+  return chips;
+}
+
+function teamTabConnectionAccess(conn) {
+  const reads = Boolean(conn?.access?.reads);
+  const writes = Boolean(conn?.access?.writes);
+  const mode = reads && writes ? "Read & write" : reads ? "Read only" : writes ? "Write only" : "Disabled";
+  const policy = conn?.approvalPolicy === "all"
+    ? "all actions require approval"
+    : conn?.approvalPolicy === "writes"
+      ? "writes require approval"
+      : "auto";
+  return writes ? `${mode} · ${policy}` : mode;
+}
+
+function teamTabWarehouseSummary(warehouse) {
+  if (!warehouse || typeof warehouse !== "object") return { label: "Unknown", tone: "amber", detail: "Warehouse status unavailable." };
+  if (warehouse.available === true) {
+    return {
+      label: warehouse.readsEnabled ? "Connected" : "Reads paused",
+      tone: warehouse.readsEnabled ? "green" : "amber",
+      detail: warehouse.readsEnabled
+        ? `${(warehouse.tools ?? []).length} tool${(warehouse.tools ?? []).length === 1 ? "" : "s"} · up to ${warehouse.rowLimit ?? 0} rows`
+        : "Warehouse provisioned, agent reads disabled.",
+    };
+  }
+  const reasons = {
+    warehouse_not_provisioned: "Not provisioned for this business.",
+    warehouse_reads_disabled: "Agent reads are disabled.",
+    warehouse_not_connected: "Warehouse is not connected.",
+    customer_not_active: "Business is not active.",
+    business_not_found: "Business not found.",
+  };
+  return {
+    label: warehouse.available === "unknown" ? "Unknown" : "Not connected",
+    tone: "amber",
+    detail: reasons[warehouse.reason] ?? warehouse.reason ?? "Manage warehouse in Black 4.",
+  };
+}
+
+function teamTabPlatformUrl(businessId, section = "team") {
+  if (!businessId) return BLACK4_PANEL_ORIGIN;
+  const suffix = section === "tools" ? "connections" : "team";
+  return `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/${suffix}`;
+}
+
+function teamTabMatchUrl(url) {
+  let parsed;
+  try { parsed = new URL(String(url ?? "")); } catch { return null; }
+  if (parsed.origin !== BLACK4_PANEL_ORIGIN) return null;
+  const clean = parsed.pathname.replace(/\/+$/, "");
+  const m = /^\/businesses\/([^/]+)\/(team|connections)$/.exec(clean);
+  if (!m) return null;
+  try {
+    return {
+      businessId: decodeURIComponent(m[1]),
+      params: { section: m[2] === "connections" ? "tools" : "agents" },
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ---- Black 4 Team & Tools Panel Tab: reactive store on bindings + tools -----
+
+function teamTabStore(call) {
+  let revision = 0;
+  const listeners = new Set();
+  const emit = () => {
+    revision += 1;
+    for (const fn of [...listeners]) {
+      try { fn(); } catch {}
+    }
+  };
+
+  const byBusiness = new Map();
+  const inflight = new Map();
+
+  const ensure = (businessId) => {
+    let entry = byBusiness.get(businessId);
+    if (!entry) {
+      entry = {
+        bindings: [],
+        bindingsLoaded: false,
+        bindingsLoading: false,
+        bindingsError: null,
+        discovery: null,
+        toolsLoaded: false,
+        toolsLoading: false,
+        toolsError: null,
+      };
+      byBusiness.set(businessId, entry);
+    }
+    return entry;
+  };
+
+  const loadBindings = async (businessId, { force = false } = {}) => {
+    if (!businessId) return null;
+    const entry = ensure(businessId);
+    if (entry.bindingsLoaded && !force) return entry.bindings;
+    const key = `bindings:${businessId}`;
+    if (inflight.has(key)) return inflight.get(key);
+    entry.bindingsLoading = true;
+    entry.bindingsError = null;
+    emit();
+    const job = (async () => {
+      try {
+        const res = panelUnwrap(await call("list_agent_bindings", { businessId }));
+        entry.bindings = Array.isArray(res?.bindings) ? res.bindings : [];
+        entry.bindingsLoaded = true;
+        entry.bindingsError = null;
+        return entry.bindings;
+      } catch (err) {
+        entry.bindingsError = String(err?.message ?? err ?? "Could not load agent bindings.");
+        throw err;
+      } finally {
+        entry.bindingsLoading = false;
+        inflight.delete(key);
+        emit();
+      }
+    })();
+    inflight.set(key, job);
+    return job;
+  };
+
+  const loadTools = async (businessId, { force = false } = {}) => {
+    if (!businessId) return null;
+    const entry = ensure(businessId);
+    if (entry.toolsLoaded && !force) return entry.discovery;
+    const key = `tools:${businessId}`;
+    if (inflight.has(key)) return inflight.get(key);
+    entry.toolsLoading = true;
+    entry.toolsError = null;
+    emit();
+    const job = (async () => {
+      try {
+        const res = panelUnwrap(await call("discover_business_tools", { businessId }));
+        entry.discovery = res ?? null;
+        entry.toolsLoaded = true;
+        entry.toolsError = null;
+        return entry.discovery;
+      } catch (err) {
+        entry.toolsError = String(err?.message ?? err ?? "Could not load connected tools.");
+        throw err;
+      } finally {
+        entry.toolsLoading = false;
+        inflight.delete(key);
+        emit();
+      }
+    })();
+    inflight.set(key, job);
+    return job;
+  };
+
+  const loadAll = async (businessId, opts = {}) => {
+    await Promise.allSettled([loadBindings(businessId, opts), loadTools(businessId, opts)]);
+    return ensure(businessId);
+  };
+
+  const invalidate = (businessId) => {
+    if (businessId) {
+      const entry = byBusiness.get(businessId);
+      if (entry) { entry.bindingsLoaded = false; entry.toolsLoaded = false; }
+    } else {
+      for (const entry of byBusiness.values()) { entry.bindingsLoaded = false; entry.toolsLoaded = false; }
+    }
+    emit();
+  };
+
+  return {
+    loadBindings,
+    loadTools,
+    loadAll,
+    invalidate,
+    stateOf: (businessId) => (businessId ? byBusiness.get(businessId) ?? null : null),
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    get revision() { return revision; },
+  };
+}
+
+// ---- Black 4 Team & Tools Panel Tab: Buzz UI kit views ----------------------
+// Zero className, zero style, zero raw HTML controls.
+
+function teamTabScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const { resolveProfile, openAgentProfile } = helpers;
+
+  function useStoreTick() {
+    const [, setTick] = React.useState(0);
+    React.useEffect(() => store.subscribe(() => setTick((n) => n + 1)), []);
+    return store.revision;
+  }
+
+  function TeamTabView({ businessId, openExternal }) {
+    useStoreTick();
+    const [query, setQuery] = React.useState("");
+
+    React.useEffect(() => {
+      if (businessId) void store.loadAll(businessId).catch(() => {});
+    }, [businessId]);
+
+    if (!businessId) {
+      return h(ui.PanelBody, null,
+        h(ui.EmptyState, { glyph: "user", title: "Choose a business", description: "Select a business above to view its agents and connections.", frame: "none" }));
+    }
+
+    const state = store.stateOf(businessId);
+    const loading = (state?.bindingsLoading && !state.bindingsLoaded) && (state?.toolsLoading && !state.toolsLoaded);
+    if (loading) {
+      return h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" }));
+    }
+
+    const bindings = state?.bindings ?? [];
+    const activeBindings = bindings.filter(b => !b.revokedAt);
+    const matching = activeBindings.filter(b => [resolveProfile?.(b.agentKey)?.name, b.label, b.agentKey]
+      .some(value => value?.toLowerCase().includes(query.trim().toLowerCase())));
+    const discovery = state?.discovery ?? null;
+    const tools = Array.isArray(discovery?.tools) ? discovery.tools : [];
+    const unavailable = Array.isArray(discovery?.unavailableConnectors) ? discovery.unavailableConnectors : [];
+    const wh = teamTabWarehouseSummary(discovery?.warehouse);
+
+    const agentsSection = activeBindings.length
+      ? h(ui.ListGroup, { label: "Agents", count: matching.length },
+          ...matching.map((b) => {
+            const profile = typeof resolveProfile === "function" ? resolveProfile(b.agentKey) : null;
+            const displayName = profile?.name || b.label || teamTabShortKey(b.agentKey);
+            const openRow = () => {
+              if (typeof openAgentProfile === "function" && openAgentProfile(b.agentKey)) return;
+              openExternal?.(teamTabPlatformUrl(businessId, "team"));
+            };
+            return h(ui.SelectRow, {
+              key: `${b.agentKey}:${b.revision}`,
+              avatar: h(ui.Avatar, {
+                name: displayName,
+                picture: profile?.picture ?? undefined,
+                size: "compact",
+                shape: "squircle",
+              }),
+              title: displayName,
+              subtitle: [
+                profile?.name && b.label && profile.name !== b.label ? b.label : null,
+                b.principal?.email,
+              ].filter(Boolean).join(" · ") || undefined,
+              meta: b.lastUsedAt ? reviewsTabFormatAge(b.lastUsedAt) : undefined,
+              onOpen: openRow,
+            });
+          }))
+      : null;
+
+    const connectionsSection = tools.length
+      ? h(ui.ListGroup, { label: "Connections", count: tools.length },
+          ...tools.map((conn) => h(ui.SelectRow, {
+            key: conn.connectionId || `${conn.connector}:${conn.catalogId}`,
+            title: conn.connector || conn.catalogId,
+            subtitle: conn.account || teamTabConnectionAccess(conn),
+            meta: conn.access?.writes ? "Read/Write" : "Read only",
+            onOpen: openExternal ? () => openExternal(teamTabPlatformUrl(businessId, "tools")) : undefined,
+          })))
+      : null;
+
+    const settingsCard = h(ui.Group, null,
+      state?.bindingsLoaded && !activeBindings.length
+        ? h(ui.Row, {
+            title: "Agents",
+            description: "None bound yet",
+            trailing: openExternal
+              ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "team")) }, "Add")
+              : undefined,
+          })
+        : null,
+      !tools.length
+        ? h(ui.Row, {
+            title: "Connected apps",
+            description: "Connect Shopify, Google, HubSpot, and more",
+            trailing: openExternal
+              ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "tools")) }, "Connect")
+              : undefined,
+          })
+        : null,
+      h(ui.Row, {
+        title: "Data Warehouse",
+        description: wh.detail,
+        trailing: ui.Caption(wh.label),
+      }),
+      openExternal
+        ? h(ui.Row, {
+            title: "Team, roles & billing",
+            description: "Invites, permissions, and plan",
+            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "team")) }, "Manage"),
+          })
+        : null);
+
+    return h(ui.PanelBody, null,
+      h(ui.Stack, { gap: 4 },
+        unavailable.length > 0
+          ? h(ui.Notice, { title: `${unavailable.length} connection${unavailable.length === 1 ? "" : "s"} need attention` },
+              h(ui.Stack, { gap: 2 },
+                ...unavailable.map((u) => ui.Line(`${u.connectorName}${u.detail ? ` — ${u.detail}` : ""}`)),
+                openExternal
+                  ? h(ui.Actions, null,
+                      h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(teamTabPlatformUrl(businessId, "tools")) }, "Reconnect"))
+                  : null))
+          : null,
+        state?.bindingsError ? h(ui.Failure, { message: state.bindingsError, retry: () => store.loadAll(businessId, { force: true }).catch(() => {}) }) : null,
+        state?.toolsError ? h(ui.Failure, { message: state.toolsError, retry: () => store.loadAll(businessId, { force: true }).catch(() => {}) }) : null,
+        activeBindings.length ? h(ui.SearchField, { label: "Find an agent", placeholder: "Find an agent", value: query, onChange: setQuery }) : null,
+        query && !matching.length ? ui.Caption("No matching agents") : null,
+        agentsSection,
+        connectionsSection,
+        settingsCard));
+  }
+
+  return { TeamTabView };
+}
+
+// One business workspace in Core. The URL selects a view, never grants business access.
+const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
+const panelUnwrap = contextUnwrap;
+const WORKSPACE_ROWS = [
+  ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
+  ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
+  ["roadmap", "Roadmap", "route"],
+];
+function panelUrlFor({ tab, businessId, params = {} }) {
+  return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
+}
+
+// The inline conversation and the adjacent job belong to the same visit.
+// A second requestOpen would replace the visit and discard the reply composer.
+export function workspaceThreadNavigation(ctx, nav, scope, s) {
+  let sequence = 0;
+  const activeConversation = () => {
+    const t = nav?.snapshot?.()?.entry?.target;
+    if (t?.kind !== "conversation" || !scope.valid(s)) return null;
+    if (t.scope?.communityOrigin && workspaceHost(t.scope.communityOrigin) !== workspaceHost(s.origin)) return null;
+    return { channelId: t.inlineChannel || t.channelId, rootId: t.inline || t.threadRootId || null };
+  };
+  async function openChannelBesidePanel({ channelId, messageId, panelUrl }) {
+    const attempt = ++sequence;
+    const relay = ctx.relay?.snapshot?.();
+    const refusal = { ok: false, reason: "inaccessible", canOpenChannel: !!messageId };
+    if (!scope.valid(s) || !relay?.viewer || !s.origin || workspaceHost(relay.origin) !== workspaceHost(s.origin)
+        || !nav?.open || !panelUrl || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(channelId || "")) return refusal;
+    if (messageId && !/^[a-f0-9]{64}$/i.test(messageId)) return { ...refusal, reason: "malformed_thread" };
+    const root = messageId?.toLowerCase();
+    try {
+      const result = await nav.open({ version: 1, kind: "conversation", channelId,
+        scope: { viewer: relay.viewer, communityOrigin: s.origin },
+        ...(root ? { inline: root } : {}),
+        detail: { target: panelUrl, ...(root ? { rootId: root } : {}) } });
+      if (attempt !== sequence || !scope.valid(s) || result?.status === "superseded") return { superseded: true };
+      if (result !== true && result?.status !== "opened") return refusal;
+      const seen = activeConversation();
+      if (nav.snapshot && (seen?.channelId !== channelId || (root && seen.rootId !== root))) return refusal;
+      return { ok: true };
+    } catch { return attempt === sequence ? refusal : { superseded: true }; }
+  }
+  return { openChannelBesidePanel, activeConversation,
+    subscribeConversation: notify => nav?.subscribe?.(notify) ?? (() => {}) };
+}
+
+function workspaceHost(input) {
+  const raw = String(input ?? "").trim();
+  return communityHost(raw.includes("://") ? raw : "https://" + raw);
+}
+
+/** Navigation policy for a selected business. Membership opens all seven
+ * destinations. Future per-view rules can read the membership's permissions.
+ * The separate access-management screen needs an admin. The API authorizes
+ * each read and write independently. */
+export function workspaceCanSee(account, businessId, view) {
+  if (!businessId) return false;
+  if (account?.kind === "staff") return true;
+  if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
+  const membership = account.businesses.find(row => row?.businessId === businessId);
+  if (!membership || membership.status === "retired") return false;
+  if (view === "team") return !!bindingViewerOf(account, businessId)?.admin;
+  return true;
+}
+
+/** A retired or unauthorized match must never turn into another company's workspace.
+ * Unmapped staff communities can choose explicitly. A choice only lives for this visit. */
+export function workspaceBusinesses(rows, account, origin) {
+  const staff = account?.kind === "staff";
+  const all = (Array.isArray(rows) ? rows : []).filter(b => b?.businessId);
+  const live = all.filter(b => b.status !== "retired");
+  const host = workspaceHost(origin);
+  // The shared staff relay intentionally has no customer binding. Default
+  // only the local view, and only to our own record from the signed-in list.
+  if (host === "black4.communities.buzz.xyz") {
+    if (!staff) return { current: null, choices: [] };
+    const own = live.filter(b => b.businessId === "business-black4" && b.status === "active");
+    return { current: own.length === 1 ? own[0] : null, choices: live };
+  }
+  const matches = b => host && workspaceHost(b.buzzCommunity?.communityId ?? b.buzzCommunity?.host) === host;
+  const here = live.filter(matches);
+  const allowed = b => workspaceCanSee(account, b.businessId);
+  const eligible = here.filter(allowed);
+  if (here.length === 1 && eligible.length === 1) return { current: eligible[0], choices: [] };
+  if (here.length || staff) return { current: null, choices: here.length ? eligible : live };
+  // No recorded community is not proof of a match. Let a member explicitly
+  // open an unbound business for this visit, never over a known mapping.
+  const choices = !host || all.some(matches) ? [] : live.filter(b =>
+    b.buzzCommunity == null && (!b.status || b.status === "active") && allowed(b)
+    && !account.businesses.some(row => row?.businessId === b.businessId && (row.buzzCommunity || row.status === "retired")));
+  return { current: null, choices };
+}
+
+export function workspaceSession({ ctx, account, listen, list }) {
+  let reader;
+  try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
+  const origin = () => reader?.snapshot ? (reader.snapshot()?.selected ?? "") : (ctx.relay?.snapshot?.()?.origin ?? "");
+  let state = {}, epoch = 0, stopped = false;
+  const subscribers = new Set();
+  const emit = () => { for (const fn of subscribers) fn(); };
+  function sync(force = false) {
+    const person = account(), selected = origin();
+    if (stopped || (!force && state.account === person && state.origin === selected)) return;
+    const id = ++epoch;
+    const staff = person?.kind === "staff";
+    const member = staff || (Array.isArray(person?.businesses) && person.businesses.some(b => workspaceCanSee(person, b?.businessId)));
+    state = { id, origin: selected, account: person, member, staff, loading: !!member, current: null, choices: [] };
+    emit();
+    if (!member) return;
+    void Promise.resolve().then(list).then(rows => {
+      if (id !== epoch || stopped) return;
+      if (!Array.isArray(rows)) throw new Error("Business list unavailable");
+      const selection = workspaceBusinesses(rows, person, selected);
+      state = { ...state, ...selection, loading: false };
+      emit();
+    }).catch(() => {
+      if (id !== epoch || stopped) return;
+      state = { ...state, loading: false, error: true };
+      emit();
+    });
+  }
+  const changed = () => sync();
+  const offs = [listen(changed), reader?.subscribe?.(changed), ctx.relay?.subscribe?.(changed)];
+  sync();
+  return {
+    snapshot: () => state,
+    valid: s => !stopped && s === state && account() === s.account && origin() === s.origin,
+    subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
+    choose(s, business) {
+      if (stopped || s !== state || account() !== s.account || origin() !== s.origin || s.current === business || !s.choices.includes(business)) return;
+      state = { ...state, current: business, id: ++epoch };
+      emit();
+    },
+    reload: () => sync(true),
+    dispose() { stopped = true; ++epoch; offs.forEach(off => off?.()); subscribers.clear(); },
+  };
+}
+
+const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills"]);
+export function workspaceCall(scope, current, invoke) {
+  const businessId = current.current.businessId;
+  const jobs = new Set();
+  const stale = () => new Error("Business changed. Reopen the workspace.");
+  return async (name, args = {}) => {
+    if (!scope.valid(current)) throw stale();
+    if (name === "list_businesses") return { businesses: [current.current] };
+    if (name === "update_standing_work" || name === "record_job_activity") {
+      if (!jobs.has(args.standingWorkId)) throw stale();
+    } else if (name === "create_standing_work") {
+      if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId) throw stale();
+    } else if (args.businessId !== businessId) throw stale();
+    const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
+      model: "Manual edit (no AI)", requestedBy: current.account.name || "Signed-in Buzz user" } : args;
+    // Platform Control derives customer visibility from the path. Even an
+    // explicit "customer" audience is a staff-only field on create and edit.
+    if (!current.staff && name === "save_context_document") {
+      if ((input.audience != null && input.audience !== "customer") ||
+          [input.path, input.newPath].some(path => /^(internal|sources\/meetings)\//i.test(String(path ?? "").trim()))) {
+        throw new Error("This document is reserved for Black 4 staff.");
+      }
+      delete input.audience;
+    }
+    if (!current.staff && name === "get_context_document" && contextIsInternal(input)) throw stale();
+    const result = await invoke(name, input);
+    if (!scope.valid(current)) throw stale();
+    const data = contextUnwrap(result);
+    if (data?.businessId && data.businessId !== businessId) throw stale();
+    if (!current.staff && name === "get_context_document" && contextIsInternal(data)) throw stale();
+    if (!current.staff && (name === "get_business_context" || name === "recall_context")) {
+      const visible = row => row && !contextIsInternal(row) && (!row.businessId || row.businessId === businessId);
+      return {
+        ...data,
+        ...(Array.isArray(data?.context?.documents) ? { context: { ...data.context, documents: data.context.documents.filter(visible) } } : {}),
+        ...(Array.isArray(data?.documents) ? { documents: data.documents.filter(visible) } : {}),
+      };
+    }
+    if (name === "get_goals_and_jobs") {
+      jobs.clear();
+      for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
+    }
+    if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
+    return result;
+  };
+}
+
+export function installWorkspace(ctx, options) {
+  const { sections, listen, account, call, lookup } = options;
+  const React = ctx.react, h = React.createElement, ui = buzzUi(React);
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses });
+  const workspaceTitle = "Black 4";
+  // Signed out, connecting or in an unrelated community: the same rows, so the
+  // card never empties or reshuffles. They open pages that say what to do, and
+  // never fetch a business or borrow a previous selection.
+  const limited = s => !s.staff && !s.current && !s.choices.length;
+  const workspaceHeading = s => {
+    if (limited(s)) return "Black 4";
+    const name = s.current?.name?.trim() || "Business";
+    return name;
+  };
+  // Reuse Core's existing queue events. A truncated list cannot establish
+  // the badge count, and a global total must never appear on a business row.
+  let queueAccount, countsByBusiness = new Map();
+  const queueSubscribers = new Set();
+  const offQueue = options.onQueue?.(queue => {
+    queueAccount = account();
+    countsByBusiness = new Map(Array.isArray(queue?.businesses)
+      ? reviewBusinessCounts(queue).map(row => [row.businessId, row.count]) : []);
+    for (const notify of queueSubscribers) notify();
+  });
+  const watchCounts = fn => { queueSubscribers.add(fn); return () => queueSubscribers.delete(fn); };
+  const useScope = () => React.useSyncExternalStore(scope.subscribe, scope.snapshot, scope.snapshot);
+  const target = (tab, params = {}) => ({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "workspace",
+    route: { version: 1, params: { ...params, tab } } });
+  const navigate = destination => lookup("navigation")?.open?.(destination);
+  const external = url => { if (/^https:\/\//.test(url)) globalThis.open?.(url, "_blank", "noopener,noreferrer"); };
+  const copy = text => globalThis.navigator?.clipboard?.writeText?.(text);
+  const session = () => {
+    const relay = ctx.relay?.snapshot?.();
+    return relay?.origin && workspaceHost(relay.origin) === workspaceHost(scope.snapshot().origin) ? relay.session : undefined;
+  };
+  const agents = workAgentDirectory(ctx);
+  const nameOf = key => session()?.profiles?.snapshot?.().get(key);
+  const stores = new WeakMap();
+  function resources(s) {
+    if (!stores.has(s)) {
+      const invoke = workspaceCall(scope, s, call);
+      stores.set(s, { invoke, work: workStore(invoke), reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
+        context: contextStore(invoke), team: teamTabStore(invoke) });
+    }
+    return stores.get(s);
+  }
+  // Remember only a conversation we actually saw in this signed-in visit.
+  // A page can reopen it with a companion in one visit. Never guess a channel.
+  const nav = lookup?.("navigation");
+  let last;
+  function remember() {
+    const s = scope.snapshot(), relay = ctx.relay?.snapshot?.();
+    const t = nav?.snapshot?.()?.entry?.target;
+    if (!s.account || !relay?.viewer || !s.origin || workspaceHost(relay.origin) !== workspaceHost(s.origin)
+        || last?.account !== s.account || last?.origin !== s.origin || last?.viewer !== relay.viewer) last = null;
+    if (s.account && s.origin && relay?.viewer && workspaceHost(relay.origin) === workspaceHost(s.origin)
+        && t?.kind === "conversation" && t.channelId && (!t.scope?.viewer || t.scope.viewer === relay.viewer)
+        && (!t.scope?.communityOrigin || workspaceHost(t.scope.communityOrigin) === workspaceHost(s.origin))) {
+      last = { account: s.account, origin: s.origin, viewer: relay.viewer, conversation: t };
+    }
+  }
+  const offNavigation = nav?.subscribe?.(remember);
+  const offSession = scope.subscribe(remember);
+  remember();
+  function beside(source, params) {
+    remember();
+    const screen = nav?.snapshot?.()?.entry?.target;
+    const live = screen?.kind === "conversation" ? screen : !screen && source?.kind === "conversation" ? source : null;
+    const relay = ctx.relay?.snapshot?.(), origin = scope.snapshot().origin;
+    // Activity is a page even with a thread open. Carry the visible thread
+    // inline in the same visit as the new panel, ahead of any remembered chat.
+    const focus = lookup?.("conversationFocus")?.snapshot?.();
+    let conversation = live;
+    if (!live && focus?.channelId) {
+      if (!relay?.viewer || !origin || focus.scope?.viewer !== relay.viewer ||
+          workspaceHost(focus.scope.communityOrigin) !== workspaceHost(origin) ||
+          workspaceHost(relay.origin) !== workspaceHost(origin)) return false;
+      conversation = { channelId: focus.channelId, scope: focus.scope, inline: focus.threadId };
+    } else if (!live && screen?.pluginId !== "buzz.inbox") conversation = last?.conversation;
+    if (!conversation?.channelId || !ctx.panels?.register) return false;
+    if ((conversation.scope?.viewer && conversation.scope.viewer !== relay?.viewer) ||
+        (conversation.scope?.communityOrigin && workspaceHost(conversation.scope.communityOrigin) !== workspaceHost(origin)) ||
+        (relay?.origin && workspaceHost(relay.origin) !== workspaceHost(origin))) return false;
+    const { channelId, inline, inlineMessage, inlineChannel, scope: location } = conversation;
+    const cross = inline && inlineChannel && inlineChannel !== channelId;
+    const fromChat = live && focus?.channelId === channelId && (!focus.scope ||
+      (focus.scope.viewer === relay?.viewer && workspaceHost(focus.scope.communityOrigin) === workspaceHost(origin)));
+    const rootId = inline || conversation.threadRootId || (fromChat && focus.threadId);
+    const target = BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams(params);
+    try {
+      if (live && !inline && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) return true;
+      if (!nav?.open) return false;
+      const visit = nav.open({ version: 1, kind: "conversation", channelId,
+        scope: location ?? { viewer: relay?.viewer, communityOrigin: origin },
+        ...(inline ? { inline } : {}), ...(inlineMessage ? { inlineMessage } : {}), ...(cross ? { inlineChannel } : {}),
+        detail: { target, ...(rootId ? { rootId } : {}), ...(cross ? { channelId: inlineChannel } : {}) } });
+      return Promise.resolve(visit).then(r => r === true || ["opened", "superseded"].includes(r?.status), () => false);
+    } catch { return false; }
+  }
+  async function launch(s, tab, source, open = navigate) {
+    if (!scope.valid(s) || !s.current) return;
+    const dest = target(tab, { business: s.current.businessId, ...(tab === "jobs" ? { view: "list" } : {}) });
+    if (!await beside(source, dest.route.params) && scope.valid(s)) open(dest);
+  }
+  function Launcher({ web }) {
+    const s = useScope();
+    if (!s.current) return h(ui.Button, { variant: "outline", size: "sm", shape: "capsule",
+      href: web.url, title: web.tooltip, "aria-label": web.tooltip }, "Black 4", h(ui.Glyph, { name: "external", size: 14 }));
+    return h(ui.Button, { variant: "outline", size: "sm", shape: "capsule", title: "Open Black 4 beside chat",
+      onClick: () => launch(s, "jobs") }, h(ui.Picture, { src: BLACK4_MARK, size: 16 }), "Black 4");
+  }
+  function BusinessPicker({ s }) {
+    if (!s.current && !s.staff && s.choices.length === 1) {
+      const business = s.choices[0];
+      return h(ui.Button, { size: "sm", variant: "outline", onClick: () => scope.choose(s, business) },
+        "Open " + (business.name || "business"));
+    }
+    return h(ui.Pill, { label: "Business", value: s.current?.businessId ?? "", placeholder: "Select business",
+      options: s.choices.map(b => ({ id: b.businessId, label: b.name || b.businessId })),
+      onChange: id => scope.choose(s, s.choices.find(b => b.businessId === id)) });
+  }
+  function BusinessRows({ s, Row, conversation, open }) {
+    const { businessId } = s.current, { work, reports } = resources(s);
+    const [, tick] = React.useReducer(n => n + 1, 0);
+    React.useEffect(() => {
+      const offs = [work.subscribe(tick), reports.subscribe(tick)];
+      void work.loadGoals(businessId).catch(() => {});
+      void reports.load(businessId).catch(() => {});
+      return () => offs.forEach(off => off?.());
+    }, [businessId]);
+    const waiting = React.useSyncExternalStore(watchCounts,
+      () => queueAccount === s.account ? countsByBusiness.get(businessId) : undefined, () => undefined);
+    const data = work.goals(businessId)?.data;
+    const reportState = reports.stateOf(businessId);
+    const counts = { jobs: data && workCounts(data).attention,
+      reports: reports.unreadCount(businessId) };
+    return h(React.Fragment, null,
+      ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+        const count = id === "reviews" ? waiting : counts[id];
+        const trailing = count ? String(count) : undefined;
+        const title = id === "reports" && reportState?.truncated
+          ? count + " new in the latest " + reportState.reports.length + " reports" : undefined;
+        const icon = h(ui.Glyph, { name: glyph });
+        return h(ui.NavItem, { key: id, label: h(ui.IconLabel, { icon }, label), trailing, title,
+          onClick: () => launch(s, id, conversation, open) });
+      }));
+  }
+  // Team Agents is Core's full roster, registered by the existing hardware
+  // scope. Let Buzz open that page even when a conversation is in focus.
+  const agentsPage = { version: 1, kind: "page", pluginId: "ai.black4", pageId: "black4-agents" };
+  const watchRoster = notify => {
+    const pagesOff = ctx.pages.subscribe?.(notify);
+    const relayOff = ctx.relay?.subscribe?.(notify);
+    return () => { pagesOff?.(); relayOff?.(); };
+  };
+  function Card({ Row, target: conversation, open }) {
+    const s = useScope();
+    const rosterReady = () => {
+      if (!s.account || (!s.current && !limited(s))) return false;
+      if (s.current && !workspaceCanSee(s.account, s.current.businessId, "agents")) return false;
+      // Customer hosts are bound to the relay. Never offer the old community's
+      // directory while Buzz is switching between relay sessions.
+      if (!s.staff && (!s.origin ||
+        workspaceHost(ctx.relay?.snapshot?.()?.origin) !== workspaceHost(s.origin))) return false;
+      return !!ctx.pages.snapshot?.().some(p => p.pluginId === agentsPage.pluginId && p.id === agentsPage.pageId);
+    };
+    const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
+    return h(React.Fragment, null,
+      limited(s) ? WORKSPACE_ROWS.map(([id, label, glyph]) =>
+        h(Row, { key: id, label, icon: h(ui.Glyph, { name: glyph }),
+          destination: ["reviews", "reports", "roadmap"].includes(id)
+            ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
+      : s.current ? h(BusinessRows, { key: s.id, s, Row, conversation, open })
+        : s.choices.length ? h(BusinessPicker, { s })
+        : h(Row, { label: s.loading ? "Loading business…" : s.error ? "Business unavailable" : "Select business", destination: target("jobs") }),
+      showRoster ? h(Row, { label: "Team Agents", icon: h(ui.Glyph, { name: "robot" }), destination: agentsPage }) : null);
+  }
+
+  function WorkspaceContent({ s, params, compact }) {
+    const business = s.current, { businessId } = business;
+    const { work, context, reviews, reports, team } = resources(s);
+    const openTab = async (tab, opts = {}) => {
+      if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
+      const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
+      const dest = target(tab, { ...clean, business: businessId });
+      if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
+    };
+    const views = React.useMemo(() => {
+      const hostUi = ctx.conversation?.ui ?? {};
+      const openChannel = ({ channelId, messageId }) => {
+        if (!channelId || !scope.valid(s)) return false;
+        const viewer = ctx.relay?.snapshot?.()?.viewer;
+        if (!viewer || !s.origin) return false;
+        void navigate(fleetOpenTarget({ communityId: s.origin, channelId, threadId: messageId }, viewer));
+        return true;
+      };
+      const openCoreReview = (url, asset, id) => {
+        if (id && id !== businessId) return;
+        const locator = reviewLocator(url);
+        openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
+      };
+      const helpers = { workStore: work, agents, openChannel, openCoreReview, reviewsStore: reviews, reportsStore: reports,
+        Thread: hostUi.Thread, BrowserView: ctx.browser?.View, openExternal: external };
+      return {
+        home: homeScreens(React, work).HomeView,
+        jobs: jobsScreens(React, work, { ...helpers, ...workspaceThreadNavigation(ctx, lookup("navigation"), scope, s) }).JobsView,
+        context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff }).ContextWorkspace,
+        reports: reportsScreens(React, reports, helpers).ReportsView,
+        team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
+      };
+    }, [s]);
+    const tab = params.tab ?? "jobs";
+    const show = !params.business || params.business === businessId;
+    const args = show ? params : { tab };
+    const Component = tab === "reviews" ? options.getReviews?.()?.[compact ? "ReviewPanel" : "ReviewsPage"]
+      : tab === "roadmap" ? options.getBoard?.() : views[tab];
+    if (!Component) return h(ui.Failure, { message: "This view is unavailable.", retry: scope.reload });
+    const shared = { business, businessId, session: session(), communityOrigin: s.origin, params: args, openTab,
+      copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
+      ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
+      initialPath: args.path, initialDocRef: args.doc, initialMode: args.mode,
+      // On a mapped customer's full page the original board owns its tabs,
+      // including the public roadmap. The compact reader stays business-specific.
+      workspaceBusiness: tab === "roadmap" && !compact && !s.staff && !s.choices.length ? null : business };
+    return h(ui.Subview, { header: h(ui.Toolbar, { singleLine: true },
+      s.choices.length > 1 ? h(BusinessPicker, { s }) : ui.Caption(workspaceHeading(s)),
+      tab === "context" ? h(ui.IconButton, { label: "Refresh documents", glyph: "refresh", onClick: () => {
+        void context.loadBusiness(businessId, { force: true }).catch(() => {});
+      } }) : null,
+      compact ? h(ui.IconButton, { glyph: "external", label: "Expand workspace", onClick: () => navigate(target(tab, { ...args, business: businessId })) })
+        : last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => beside(null, { ...args, tab, business: businessId }) }, "Open in side panel") : null) },
+      h(Component, { ...shared, key: JSON.stringify(args) }));
+  }
+  function Workspace({ route, navigation, compact = false }) {
+    const s = useScope(), params = route?.params ?? navigation?.target?.route?.params ?? {};
+    if (s.current) {
+      if (!workspaceCanSee(s.account, s.current.businessId, params.tab ?? "jobs")) {
+        return h(ui.EmptyState, { title: "Only a business admin can manage access", frame: "none" });
+      }
+      return h(WorkspaceContent, { key: s.id, s, params, compact });
+    }
+    return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
+      h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })
+        : s.error ? h(ui.Failure, { message: "Could not load businesses.", retry: scope.reload })
+        : s.choices.length ? h(BusinessPicker, { s })
+        : h(ui.EmptyState, { title: s.account ? "This community isn't connected to your business" : "Black 4 isn't connected", frame: "none" }),
+      s.account ? null : h(ui.Button, { variant: "prominent",
+        onClick: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }, "Connect"),
+      h(ui.Actions, null, ...[["reviews","Reviews"],["reports","Reports"],["board","Roadmap"],["how-agents-work","How Agents Work"]]
+        .map(([pageId,label]) => h(ui.Button, { key: pageId, size: "sm", variant: "outline",
+          onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
+  }
+
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","jobs","home","reports","context","reviews","roadmap"].includes(p.tab)
+    && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
+  ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
+  const parsePanel = value => {
+    try {
+      const url = new URL(typeof value === "string" ? value : value?.url);
+      if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;
+      const params = Object.fromEntries(url.searchParams);
+      return route.validate(params) ? params : null;
+    } catch { return null; }
+  };
+  ctx.panels?.register?.({
+    id: "workspace", title: workspaceTitle, order: 0, addressable: true, inline: false, channelPlacement: "side", matches: value => !!parsePanel(value),
+    component: ({ target }) => h(Workspace, { compact: true, navigation: { target: { route: { params: parsePanel(target) } } } }),
+  });
+  // Buzz freezes the title at registration. Retain the card ID for sidebar
+  // preferences and replace only its child scope when the heading changes.
+  let card, cardTitle, cardTools;
+  function syncCard() {
+    const s = scope.snapshot();
+    if (s.staff && options.legacyStaff?.()) { card?.(); card = null; return; }
+    // Platform Control lists a business's agent access to its Admins only.
+    const tools = workspaceCanSee(s.account, s.current?.businessId, "team");
+    const title = workspaceHeading(s);
+    if (card && cardTitle === title && cardTools === tools) return;
+    card?.();
+    cardTitle = title;
+    cardTools = tools;
+    const register = bar => bar.registerCard({ id: "black4", title,
+      component: Card, actions: [
+        ...(tools ? [{ id: "tools", label: "Business tools", icon: h(ui.Glyph, { name: "settings" }),
+          onSelect: () => navigate(target("team")) }] : []),
+        { id: "guide", label: "How Agents Work", icon: h(ui.Glyph, { name: "bulb" }),
+        onSelect: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId: "how-agents-work" }) },
+        { id: "settings", label: "Black 4 settings", icon: h(ui.Glyph, { name: "settings" }),
+          onSelect: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }] });
+    // On Buzz the contribution belongs to its Cordis scope. registerCard returns void.
+    if (typeof ctx.plugin === "function") {
+      const child = ctx.plugin({ name: "black4-workspace-card", inject: ["sidebarSections"],
+        apply: child => register(child.sidebarSections) });
+      card = () => child?.dispose?.();
+    } else {
+      const off = register(sections);
+      card = typeof off === "function" ? off : () => off?.dispose?.();
+    }
+  }
+  const off = scope.subscribe(syncCard);
+  const dispose = () => { off(); offNavigation?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
+  try { syncCard(); } catch (error) { dispose(); throw error; }
+  ctx.effect(() => dispose);
+  return { ...scope, syncCard, Launcher };
+}
+// ---- end workspace ----

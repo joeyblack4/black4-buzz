@@ -174,7 +174,7 @@ test("black4AppTarget falls back to buzzSetup before businesses load, encodes id
 
 // ---- plugin registration & live updates ------------------------------------
 
-async function mountPlugin(t, { account, businesses, signedIn = true, initialOrigin = "wss://internal.example.test" } = {}) {
+async function mountPlugin(t, { account, businesses, sidebar, signedIn = true, initialOrigin = "wss://internal.example.test" } = {}) {
   const storage = memoryStorage(t);
   const plugin = await freshPlugin();
   const authkit = fakeAuthKit();
@@ -205,7 +205,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
 
   let origin = initialOrigin;
   const relayListeners = new Set();
-  const panels = new Map();
+  const panels = new Map(), pages = new Map();
   const services = new Map();
   let settingsCard = null;
   let cleanup = null;
@@ -224,7 +224,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
       subscribe: () => () => {},
     },
     settingsCards: { register: (entry) => { settingsCard = entry; } },
-    pages: { register: () => {} },
+    pages: { register: entry => pages.set(entry.id, entry) },
     panels: { register: (entry) => { panels.set(entry.id, entry); } },
     conversation: { registerLink: () => {}, registerLinkPreview: () => {}, registerAccessory: () => {}, registerMessageAction: () => {} },
     browser: { available: false },
@@ -238,6 +238,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
     },
   };
 
+  if (sidebar) ctx.reflect = { get: name => name === "sidebarSections" ? sidebar : undefined };
   plugin.apply(ctx);
   t.after(() => cleanup?.());
 
@@ -246,7 +247,7 @@ async function mountPlugin(t, { account, businesses, signedIn = true, initialOri
     for (const listener of [...relayListeners]) listener();
   };
 
-  return { ui, panels, services, settingsCard, setOrigin };
+  return { ui, panels, pages, services, settingsCard, setOrigin };
 }
 
 test("Black 4 Core registers a global top-bar toolbar launcher that works signed out and updates for the customer's business", async (t) => {
@@ -357,4 +358,60 @@ test("one Black 4 button: the web link steps aside while Staff's side panel is i
   bridge.panelShown(true);
   bridge.dispose();
   assert.ok(link(), "and when Staff disconnects");
+});
+
+test("Core alone opens the workspace for admins and members alike without duplicate navigation", async t => {
+  const north = { businessId: "north", name: "North Wind", buzzCommunity: { communityId: "wss://north.example.test" } };
+  const south = { businessId: "south", name: "South", buzzCommunity: { communityId: "wss://south.example.test" } };
+  const cards = new Set();
+  const sidebar = { registerCard(card) { cards.add(card); return () => cards.delete(card); } };
+  const app = await mountPlugin(t, {
+    sidebar, businesses: [north, south], initialOrigin: north.buzzCommunity.communityId,
+    account: { kind: "customer", email: "admin@example.test", businesses: [{...north, admin:true}, {...south, admin:false}] },
+  });
+  await until(() => [...cards][0]?.title === north.name);
+  assert.equal(cards.size, 1);
+  assert.equal([...cards][0].icon, undefined);
+  assert.ok(app.panels.has("workspace"));
+  app.setOrigin(south.buzzCommunity.communityId);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cards.size, 1);
+  await until(() => [...cards][0]?.title === south.name);
+  assert.equal(cards.size, 1);
+  assert.ok(![...cards][0].actions.some(a => a.id === "tools"));
+  app.setOrigin(north.buzzCommunity.communityId);
+  await until(() => [...cards][0]?.title === north.name);
+  assert.equal(cards.size, 1);
+});
+
+test("legacy Staff owns the old business card only while attached, compatible Staff leaves it in Core", async t => {
+  const origin = "wss://north.example.test";
+  const cards = new Set();
+  const sidebar = { registerCard(card) { cards.add(card); return () => cards.delete(card); } };
+  const app = await mountPlugin(t, { sidebar, initialOrigin: origin, account: { kind:"staff", email:"operator@example.test" },
+    businesses: [{businessId:"north", name:"North Wind", buzzCommunity:{communityId:origin}}] });
+  await until(() => [...cards][0]?.title === "North Wind");
+  const service = app.services.get("black4Staff");
+  const old = service.attach({ hosts: [] });
+  assert.equal(cards.size, 0);
+  old.dispose();
+  assert.equal(cards.size, 1);
+  const current = service.attach({ hosts: [], workspaceVersion: 1 });
+  assert.equal(current.workspaceVersion, 1);
+  assert.equal(cards.size, 1);
+  current.dispose();
+  assert.equal(cards.size, 1);
+});
+
+test("cold start keeps one sign-in path and falls back to Reviews if the card fails", async t => {
+  const cards = new Set();
+  const app = await mountPlugin(t, { signedIn: false, sidebar: {
+    registerCard(c) { cards.add(c); return () => cards.delete(c); },
+  } });
+  assert.deepEqual([...cards].map(c => c.title), ["Black 4"]);
+  assert.equal(app.pages.get("reviews").primary, false);
+  const failed = await mountPlugin(t, { signedIn: false, sidebar: {
+    registerCard() { throw new Error("unavailable"); },
+  } });
+  assert.equal(failed.pages.get("reviews").primary, true);
 });

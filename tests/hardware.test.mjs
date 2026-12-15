@@ -323,6 +323,7 @@ function testReact() {
     useId() { return slots.get(slot(() => `id-${slots.size}`)); },
     useEffect,
     useLayoutEffect: useEffect,
+    useSyncExternalStore: (_, read) => read(),
   };
   const render = (node, at = "r") => {
     if (!node || typeof node !== "object") return node;
@@ -384,7 +385,7 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy } = {}) {
+function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
@@ -395,7 +396,7 @@ function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hos
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
-  applyHardware(ctx, { access, sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy });
+  applyHardware(ctx, { access, sign: async () => ({ pass: "test-pass" }), businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace });
   return { type, pages, React, settle, unmount, asked };
 }
 
@@ -2399,7 +2400,7 @@ test("customer Agents in [community]: resolves saved community alias via reader.
   assert.deepEqual(inserted, [{ pubkey: scoutKey, name: "Scout" }]);
 });
 
-test("Team Agents sidebar section: lists live community agents, stays out of the dock, and opens the clicked agent directly", async (t) => {
+test("Core keeps the Team Agents profile route without a second sidebar list or dock entry", async (t) => {
   const viewerKey = "1".repeat(64);
   const scoutKey = "2".repeat(64);
   const origin = "wss://meadowlark.communities.buzz.xyz";
@@ -2442,29 +2443,38 @@ test("Team Agents sidebar section: lists live community agents, stays out of the
   t.after(unmount);
 
   assert.equal(pages["black4-agents"].primary, false, "no second Agents dock icon");
-  assert.equal(sidebarRegistered.length, 1);
-  const section = sidebarRegistered[0];
-  assert.equal(section.id, "team-agents");
-  assert.equal(section.title, "Team Agents");
-  const rows = section.rows.snapshot();
-  assert.deepEqual(rows.map((r) => r.label), ["Scout", "All Meadowlark Cloud"]);
-  assert.deepEqual(section.select(rows[0]), {
-    version: 1,
-    kind: "page",
-    pluginId: "ai.black4",
-    pageId: "black4-agents",
-    route: { version: 1, params: { agent: scoutKey } },
-  });
-  assert.deepEqual(section.select(rows[1]), {
-    version: 1,
-    kind: "page",
-    pluginId: "ai.black4",
-    pageId: "black4-agents",
-  });
+  assert.equal(pages["black4-agents"].conversationNavigation, true);
+  assert.deepEqual(sidebarRegistered, [], "the business card is the only Core sidebar section");
+  assert.equal(pages["black4-agents"].route.validate({ agent: scoutKey }), true);
 
   // Opening black4-agents with route.params.agent preselects that agent's profile immediately.
   const routed = await settle(React.createElement(pages["black4-agents"].component, { route: { params: { agent: scoutKey } } }));
   const profile = find(routed, (n) => n.props?.["aria-label"] === "Agent profile");
   assert.ok(profile, "route.params.agent opens that agent's profile immediately");
   assert.match(textIn(profile), /Handles weekly summaries/);
+});
+
+test("Team Agents uses the staff business selection, never the first available cloud", async t => {
+  const queried = [];
+  const current = { id: 2, staff: true, current: { businessId: "brook", name: "Brook" } };
+  const workspace = { snapshot: () => current, subscribe: () => () => {} };
+  const { pages, React, settle, unmount } = hardwareOn(fleet, {
+    getWorkspace: () => workspace, account: { kind: "staff" },
+    hosts: ["alpine", "brook"].map(id => ({ id, label: id + " Cloud", kind: "cloud", businessId: id })),
+    proxy: async (host, request) => {
+      if (request.op !== "list") return fleet(request);
+      queried.push(host.id);
+      return { ok: true, agents: [{ pubkey: "c".repeat(64), name: host.id + " Scout", activated: true, running: true, harness: "codex" }] };
+    },
+  });
+  t.after(unmount);
+  // Hardware discovery runs once at startup independently of the roster.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  queried.length = 0;
+  const tree = await settle(React.createElement(pages["black4-agents"].component));
+  assert.deepEqual(queried, ["brook"]);
+  assert.match(textIn(tree), /brook Scout/);
+  assert.match(textIn(tree), /Running/);
+  assert.doesNotMatch(textIn(tree), /alpine/i);
+  assert.ok(find(tree, n => n.props?.["aria-label"] === "Find an agent"));
 });

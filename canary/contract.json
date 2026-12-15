@@ -97,6 +97,8 @@
         "browser.View(0).url",
         "browser.View(0).storage",
         "browser.View(0).label",
+        "pages.snapshot",
+        "pages.subscribe",
         "pages.register",
         "panels.register",
         "panels.register(0).channelLauncher(0).available",
@@ -121,6 +123,13 @@
         "navigation.open(0).version",
         "navigation.open(0).kind",
         "navigation.open(0).section",
+        "navigation.subscribe",
+        "navigation.open(0).inline",
+        "navigation.open(0).inlineChannel",
+        "navigation.open(0).inlineMessage",
+        "navigation.open(0).detail.target",
+        "navigation.open(0).detail.rootId",
+        "navigation.open(0).detail.channelId",
         "navigation.open(0).channelId",
         "navigation.open(0).scope.viewer",
         "navigation.open(0).scope.communityOrigin",
@@ -146,6 +155,12 @@
         "relay.snapshot=>.session.profiles.snapshot",
         "relay.snapshot=>.session.profiles.ensure",
         "relay.snapshot=>.session.channels.list",
+        "relay.snapshot=>.session.channels.list=>.channels[].visibility",
+        "relay.snapshot=>.session.channels.list=>.channels[].private",
+        "relay.snapshot=>.session.channels.list=>.channels[].hidden",
+        "relay.snapshot=>.session.channels.list=>.channels[].cached",
+        "relay.snapshot=>.session.channels.list=>.channels[].metadataPending",
+        "relay.snapshot=>.session.channels.list=>.channels[].metadataCached",
         "relay.snapshot=>.session.channels.list=>.channels[].channelType",
         "relay.snapshot=>.session.unread",
         "relay.snapshot=>.session.unread.inbox",
@@ -229,7 +244,16 @@
         "shortcuts.register",
         "notifications.register",
         "notifications.register=>.submit",
-        "sidebarSections.register"
+        "panels.requestOpen",
+        "conversationFocus.snapshot",
+        "conversationFocus.snapshot=>.channelId",
+        "conversationFocus.snapshot=>.threadId",
+        "conversationFocus.snapshot=>.scope",
+        "conversationFocus.snapshot=>.scope.viewer",
+        "conversationFocus.snapshot=>.scope.communityOrigin",
+        "sidebarSections.registerCard",
+        "communityReader.snapshot",
+        "communityReader.subscribe"
       ],
       "provides": {
         "agents.addInstructions(0)": [
@@ -251,6 +275,7 @@
           "id",
           "title",
           "primary",
+          "conversationNavigation",
           "placement",
           "layout",
           "route",
@@ -297,18 +322,7 @@
           "body",
           "target"
         ],
-        "sidebarSections.register(0)": [
-          "version",
-          "id",
-          "title",
-          "icon",
-          "rows",
-          "select"
-        ],
-        "sidebarSections.register(0).rows": [
-          "snapshot",
-          "subscribe"
-        ],
+        "sidebarSections.registerCard(0)": ["id", "title", "icon", "component", "actions"],
         "panels.register(0)": [
           "id",
           "title",
@@ -316,6 +330,8 @@
           "matches",
           "component",
           "toolbar",
+          "addressable",
+          "inline",
           "channelPlacement",
           "channelLauncher"
         ],
@@ -384,7 +400,6 @@
         "panels.register(0).channelPlacement": "side",
         "relay.snapshot=>.status": "ready",
         "conversation.registerAccessory(0).placement": "message",
-        "sidebarSections.register(0).version": 1,
         "agents.register(0).tabs[].role": "settings"
       }
     },

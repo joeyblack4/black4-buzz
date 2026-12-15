@@ -1057,7 +1057,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Agents: Buzz's Agents page (src/bundled/agents), drawn with Buzz's own
   // rules copied under the kit's names (see kit/copy.mjs) ----
   // ---- copied from Buzz by kit/copy.mjs; the canary checks it; never edit it here ----
-  const COPIED_FROM = "v1.0.12-preview.5-98-g8be3bc7c5";
+  const COPIED_FROM = "40f64b35";
   const COPIED = [
    {
     "file": "src/bundled/agents/AgentCard.module.css",
@@ -1098,7 +1098,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
      ".browse {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  height: 100%;\n  min-height: 0;\n}",
      ".browse[data-side] {\n  grid-template-columns: minmax(0, 1fr) minmax(\n      20rem,\n      var(--secondary-panel-width, 28rem)\n    );\n}",
      ".main {\n  container-type: inline-size;\n  min-width: 0;\n  min-height: 0;\n}",
-     ".inventory {\n  height: 100%;\n  min-height: 0;\n  overflow: auto;\n}",
+     ".inventory {\n  height: 100%;\n  min-height: 0;\n  overflow: auto;\n  \n  scrollbar-gutter: stable;\n}",
      ".build {\n  position: relative;\n  display: flex;\n  flex-direction: column;\n  height: 100%;\n  min-height: 0;\n  min-width: 0;\n}",
      ".detailsScroll {\n  --profile-content-inset: var(--space-5);\n  --agent-footer-height: 0px;\n  flex: 1;\n  min-height: 0;\n  overflow: auto;\n  display: flex;\n  flex-direction: column;\n  gap: var(--space-4);\n  padding: var(--space-5) var(--profile-content-inset);\n  padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n  scroll-padding-block-end: calc(var(--space-5) + var(--agent-footer-height));\n}",
      "@media (max-width: 30rem) {\n.detailsScroll {\n    --profile-content-inset: var(--space-2);\n  }\n}",
@@ -2077,7 +2077,189 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(17.5rem, 1fr))", gap: "var(--space-3)", padding: "var(--space-3)", alignContent: "start" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0 } }, child)));
 
-  return { LeftMeter, LogoTile, InitialTile, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  /** 32x32 rounded icon tile matching SelectRow's avatar slot, so rows with and
+   * without avatars align on one clean vertical axis and kinds read at a glance. */
+  const GlyphTile = ({ glyph, tone, label }) =>
+    h("span", {
+      "data-buzz-ui": "",
+      role: label ? "img" : undefined,
+      "aria-label": label,
+      "aria-hidden": label ? undefined : true,
+      style: {
+        display: "grid",
+        placeItems: "center",
+        width: "var(--space-8)",
+        height: "var(--space-8)",
+        borderRadius: "var(--radius-control)",
+        background: CATEGORICAL[tone]?.background ?? "var(--surface-inset)",
+        color: CATEGORICAL[tone]?.mark ?? "var(--text-secondary)",
+        border: CATEGORICAL[tone] ? undefined : "1px solid var(--border-standard)",
+      },
+    }, icon(ICON[glyph] ?? ICON.clock, 16));
+
+  /** Unwrapped full-width detail title block for narrow right panels: optional
+   * eyebrow/status line, natural wrapping heading, and quiet subtitle/metadata. */
+  const TitleBlock = ({ title, subtitle, eyebrow, children }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0 } },
+      eyebrow ?? null,
+      h("h2", { className: "m-0 text-body-lg text-standard", style: { fontWeight: 600, lineHeight: 1.3, overflowWrap: "anywhere", textWrap: "pretty" } }, title),
+      subtitle ? h("p", { className: "m-0 text-caption text-subtle", style: { overflowWrap: "anywhere", lineHeight: 1.4 } }, subtitle) : null,
+      ...each(children));
+
+  /** Full-width stacked item card (e.g. open questions, blockers): text always
+   * gets 100% of the column width and actions sit cleanly below it. */
+  const ItemCard = ({ title, meta, glyph, tone, actions, children }) =>
+    h("div", {
+      "data-buzz-ui": "",
+      style: {
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-2)",
+        minWidth: 0,
+        padding: "var(--space-3)",
+        borderRadius: "var(--radius-container)",
+        border: "1px solid var(--border-standard)",
+        background: "var(--surface-panel)",
+      },
+    },
+      h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
+        glyph && ICON[glyph]
+          ? h("span", { "aria-hidden": true, style: { flex: "none", marginTop: "2px", color: CATEGORICAL[tone]?.mark ?? "var(--text-secondary)" } }, icon(ICON[glyph], 15))
+          : null,
+        h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+          h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere", lineHeight: 1.45 } }, title),
+          meta ? h("span", { className: "text-caption text-subtle", style: { overflowWrap: "anywhere" } }, meta) : null)),
+      ...each(children),
+      actions ? h("div", { className: "flex flex-wrap items-center gap-2", style: { paddingTop: "var(--space-1)" } }, ...each(actions)) : null);
+
+  /** Full-width labeled segmented field (replaces squeezing Tabs into Row.trailing
+   * at narrow widths, so labels like Customer never wrap mid-word). */
+  const SegmentedField = ({ label, description, value, items = [], onChange, disabled = false }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1h)", minWidth: 0, opacity: disabled ? 0.65 : 1 } },
+      label ? h("span", { className: "text-label-sm text-standard" }, label) : null,
+      h(Tabs, {
+        variant: "segmented",
+        label: label || "Options",
+        value,
+        items,
+        fullWidth: true,
+        onChange: (next) => { if (!disabled) onChange?.(next); },
+      }),
+      description ? h("span", { className: "text-caption text-subtle", style: { lineHeight: 1.4 } }, description) : null);
+
+  /** Clean Buzz-styled file drop & picker for Context uploads (PDF, Word, Markdown, CSV, text). */
+  const FileDropZone = ({ label = "Upload a document", description = "PDF, Word (.docx), Markdown, CSV, or text — searchable text is extracted automatically.", accept = ".pdf,.docx,.md,.markdown,.txt,.csv,.json", file = null, onPick, onClear, disabled = false, error = "" }) => {
+    const inputRef = React.useRef(null);
+    const [dragOver, setDragOver] = React.useState(false);
+    const handleFiles = (files) => {
+      const picked = files?.[0];
+      if (!picked || disabled) return;
+      onPick?.(picked);
+    };
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("input", {
+        ref: inputRef,
+        type: "file",
+        accept,
+        disabled,
+        style: { display: "none" },
+        onChange: (event) => {
+          handleFiles(event.target?.files);
+          if (event.target) event.target.value = "";
+        },
+      }),
+      file
+        ? h("div", {
+            style: {
+              display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
+              padding: "var(--space-3)", borderRadius: "var(--radius-container)",
+              border: "1px solid var(--border-prominent)", background: "var(--surface-panel)", minWidth: 0,
+            },
+          },
+            h("div", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0, flex: 1 } },
+              h("span", { className: "text-label-sm text-standard", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, file.name),
+              h("span", { className: "text-caption text-subtle" }, `${file.contentType || "Document"} · ${file.sizeLabel || ""}`)),
+            h(Button, { size: "sm", variant: "subtle", disabled, onClick: onClear }, "Remove"))
+        : h("button", {
+            type: "button",
+            disabled,
+            onClick: () => inputRef.current?.click?.(),
+            onDragOver: (event) => { event.preventDefault(); if (!disabled) setDragOver(true); },
+            onDragLeave: () => setDragOver(false),
+            onDrop: (event) => { event.preventDefault(); setDragOver(false); handleFiles(event.dataTransfer?.files); },
+            style: {
+              display: "grid", gap: "var(--space-1h)", placeItems: "center", textAlign: "center", width: "100%",
+              padding: "var(--space-5) var(--space-4)", borderRadius: "var(--radius-container)",
+              border: `1.5px dashed ${dragOver ? "var(--border-prominent)" : "var(--border-standard)"}`,
+              background: dragOver ? "var(--surface-panel)" : "var(--surface-inset)",
+              color: "inherit", cursor: disabled ? "default" : "pointer",
+            },
+          },
+            h(GlyphTile, { glyph: "pin", tone: dragOver ? "blue" : undefined }),
+            h("span", { className: "text-label-sm text-standard" }, label),
+            h("span", { className: "text-caption text-subtle", style: { maxWidth: "36ch", lineHeight: 1.4 } }, description)),
+      error ? ErrorLine(error) : null);
+  };
+
+  /** Notion-style borderless reading page: breadcrumb, single H1 title, optional
+   * summary, compact property strip, collapsible outline with keyboard-accessible
+   * heading jump buttons, and distraction-free body. */
+  const DocCanvas = ({ breadcrumb, title, description, properties, outline = [], children }) => {
+    const [outlineOpen, setOutlineOpen] = React.useState(false);
+    const bodyRef = React.useRef(null);
+    const normHeading = (text) => String(text ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+    const jumpToHeading = (targetText, occurrence = 0) => {
+      const container = bodyRef.current;
+      if (!container || typeof container.querySelectorAll !== "function") return;
+      const needle = normHeading(targetText);
+      const headings = Array.from(container.querySelectorAll("h1, h2, h3, h4"));
+      const matches = headings.filter((el) => normHeading(el.textContent) === needle);
+      const hit = matches[occurrence] ?? matches[0]
+        ?? headings.find((el) => normHeading(el.textContent).includes(needle));
+      if (!hit) return;
+      try { hit.scrollIntoView({ behavior: "smooth", block: "start" }); } catch { try { hit.scrollIntoView(); } catch {} }
+      try {
+        if (!hit.hasAttribute("tabindex")) hit.setAttribute("tabindex", "-1");
+        hit.focus({ preventScroll: true });
+      } catch {}
+    };
+    const seenCounts = new Map();
+    const outlineWithOcc = outline.map((item) => {
+      const key = normHeading(item.text);
+      const occ = seenCounts.get(key) ?? 0;
+      seenCounts.set(key, occ + 1);
+      return { ...item, occurrence: occ };
+    });
+    return h("article", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("header", { style: { display: "grid", gap: "var(--space-2)", minWidth: 0, paddingBottom: "var(--space-3)", borderBottom: "1px solid var(--border-standard)" } },
+        breadcrumb ? h("span", { className: "text-caption text-subtle", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, breadcrumb) : null,
+        h("h1", { className: "m-0 text-heading text-standard", style: { fontWeight: 650, lineHeight: 1.25, overflowWrap: "anywhere", textWrap: "pretty" } }, title),
+        description ? h("p", { className: "m-0 text-body-sm text-secondary", style: { lineHeight: 1.45, overflowWrap: "anywhere" } }, description) : null,
+        properties ? h("div", { className: "flex flex-wrap items-center gap-1.5", style: { paddingTop: "var(--space-half)" } }, properties) : null),
+      outlineWithOcc.length >= 2
+        ? h("nav", { "aria-label": "On this page", style: { borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-inset)", padding: "var(--space-2) var(--space-3)" } },
+            h("button", {
+              type: "button",
+              "aria-expanded": outlineOpen,
+              onClick: () => setOutlineOpen((v) => !v),
+              style: { all: "unset", cursor: "pointer", width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" },
+            },
+              h("span", { className: "text-caption text-subtle", style: { fontWeight: "var(--type-weight-medium)" } }, `On this page · ${outlineWithOcc.length} sections`),
+              h("span", { "aria-hidden": true, style: { display: "inline-flex", transform: outlineOpen ? "rotate(0deg)" : "rotate(-90deg)", color: "var(--text-subtle)" } }, icon(ICON.chevron, 12))),
+            outlineOpen
+              ? h("ol", { style: { margin: "var(--space-2) 0 0", padding: 0, listStyle: "none", display: "grid", gap: "var(--space-1)" } },
+                  ...outlineWithOcc.map((item, idx) => h("li", { key: `${item.text}-${idx}`, style: { paddingInlineStart: item.level >= 3 ? "var(--space-3)" : 0, minWidth: 0 } },
+                    h(Button, {
+                      variant: "link",
+                      size: "text",
+                      onClick: () => jumpToHeading(item.text, item.occurrence),
+                    }, item.text))))
+              : null)
+        : null,
+      h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
+  };
+
+  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,

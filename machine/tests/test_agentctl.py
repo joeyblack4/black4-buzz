@@ -1107,6 +1107,34 @@ class SelfChange(Base):
         (agent / "agent.log").write_bytes(b"\x1b[2m2026-11-17T00:00:00Z\x1b[0m  \x1b[32mINFO\x1b[0m \x1b[2mbuzz_acp\x1b[0m\x1b[2m:\x1b[0m buzz-acp starting: relay=x\n" + b"2026-11-17T00:00:00Z  INFO agentctl: turn opened\n")
         self.assertEqual(self.a.turns_in_flight(agent), 1, "a coloured start line still counts")
 
+    def test_the_log_filter_rarely_asks_whether_buzz_acp_is_alive(self):
+        agent = self.make_agent("claude", activate=False)
+        raw, log = agent / "agent.raw.log", agent / "agent.log"
+        raw.write_bytes(b"first\nlast, with no newline")
+        asked = []
+        def command(pid):
+            asked.append(time.monotonic())
+            return "buzz-acp" if len(asked) < 3 else ""
+        with mock.patch.object(self.a, "process_command", command), mock.patch.object(self.a, "SIEVE_ASK", 0.5):
+            self.a.sieve_log(raw, log, 1, 0)
+        self.assertEqual(len(asked), 3, "once per SIEVE_ASK, not on every look at the log")
+        self.assertGreaterEqual(asked[2] - asked[0], 1.0)
+        self.assertEqual(log.read_bytes(), b"first\nlast, with no newline\n", "and everything written is kept")
+
+    def test_process_command_reads_proc_and_starts_no_ps(self):
+        proc = self.home / "proc"
+        def put(pid, state, command):
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "stat").write_text(f"{pid} (a) Z (odd name) {state} 1 1 1")
+            (proc / pid / "cmdline").write_bytes(command)
+        put("self", "R", b"x\0"); put("10", "S", b"/w/bin/buzz-acp\0--agent-owner\0ab\0"); put("11", "Z", b"")
+        put("12", "Z", b"/w/bin/buzz-acp\0")
+        with mock.patch.object(self.a, "PROC", proc), mock.patch.object(self.a.subprocess, "run", side_effect=AssertionError("started ps")):
+            self.assertEqual(self.a.process_command(10), "/w/bin/buzz-acp --agent-owner ab")
+            self.assertEqual(self.a.process_command(11), "", "a zombie is gone")
+            self.assertEqual(self.a.process_command(12), "")
+            self.assertEqual(self.a.process_command(13), "", "no such process")
+
     def test_a_running_agents_log_holds_markers_and_no_key(self):
         self.sign_in()
         agent = self.make_agent("claude")
@@ -1127,7 +1155,7 @@ class SelfChange(Base):
         self.assertIn("log-filter", self.a.process_command(sieve))
         self.assertNotIn(key, self.req(op="status", pubkey=agent.name)["log"], "nor in what status shows")
         self.a.stop(agent)
-        time.sleep(1.0)
+        time.sleep(self.a.SIEVE_ASK + 1.0)
         self.assertEqual(self.a.process_command(sieve), "", "the filter ends with buzz-acp")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         time.sleep(0.8)

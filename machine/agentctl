@@ -340,8 +340,21 @@ def write_settings(d, settings):
         raise
 
 
+PROC = Path("/proc")  # Linux only; a Mac has none
+
+
 def process_command(pid):
-    """The command line of a live process, or "" (gone, or a zombie)."""
+    """The command line of a live process, or "" (gone, or a zombie). Read from
+    /proc where there is one (Linux): starting `ps` costs far more, and the
+    supervisor and every log filter ask all day long."""
+    if (PROC / "self" / "cmdline").exists():
+        try:
+            stat_ = (PROC / str(pid) / "stat").read_text(errors="replace")
+            command = (PROC / str(pid) / "cmdline").read_bytes()
+        except OSError: return ""
+        # "pid (name) state ...": the name may itself hold spaces and brackets.
+        if stat_.rpartition(")")[2].split()[:1] == ["Z"]: return ""
+        return command.rstrip(b"\0").replace(b"\0", b" ").decode(errors="replace")
     done = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat=,command="], capture_output=True, text=True)
     stat_, _, command = done.stdout.strip().partition(" ")
     return "" if not stat_ or stat_.startswith("Z") else command
@@ -4803,12 +4816,18 @@ def sieve_line(line):
     return b""
 
 
+SIEVE_ASK = 1.0  # seconds between the log filter's checks that buzz-acp is alive
+
+
 def sieve_log(raw, log, pid, start):
     """`agentctl log-filter <raw> <log> <pid> <from>`: follows agent.raw.log
     from byte `from` into agent.log, line by line through sieve_line, until
     buzz-acp (`pid`) is gone and nothing more has arrived. A raw log cut over
-    meanwhile (smaller than where we were) is read again from its start."""
-    pos, rest, idle = start, b"", 0
+    meanwhile (smaller than where we were) is read again from its start. It
+    looks for new lines five times a second, but asks whether buzz-acp is still
+    there only once a second and only while the log is quiet: a busy log never
+    ends the filter anyway."""
+    pos, rest, idle, alive, ask_at = start, b"", 0, True, 0.0
     while True:
         try: size = raw.stat().st_size
         except OSError: size = 0
@@ -4824,8 +4843,10 @@ def sieve_log(raw, log, pid, start):
             kept = b"".join(sieve_line(line + b"\n") for line in lines)
             if kept:
                 with open(log, "ab") as out: out.write(kept)
-        alive = bool(process_command(pid))  # a zombie buzz-acp (not yet reaped) is gone
         idle = 0 if chunk else idle + 1
+        if alive and idle and time.monotonic() >= ask_at:
+            alive = bool(process_command(pid))  # a zombie buzz-acp (not yet reaped) is gone
+            ask_at = time.monotonic() + SIEVE_ASK
         if not alive and idle >= 2:
             if rest:
                 with open(log, "ab") as out: out.write(sieve_line(rest + b"\n"))

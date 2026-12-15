@@ -22,6 +22,8 @@
 // X-Black4-Agent); BLACK4_MCP_URL (default https://api.black4.ai/mcp),
 // BLACK4_MCP_TOOLS (default: every tool, as for any agent), BLACK4_MCP_TIMEOUT_MS
 // (default 15 minutes). Host-enforced asker proof (outside LLM control):
+// BUZZ_ASKER_TURN_URL (private-turn.mjs loopback session reference,
+// resolved against the authenticated relay on each call, takes precedence),
 // BUZZ_ASKER_EVENT_FILE (path to a JSON file containing the current turn's
 // signed Nostr triggering event, re-read on every tools/call and resources/read;
 // missing/empty means no active asker; invalid/unreadable JSON logs a warning
@@ -38,6 +40,7 @@ import { createInterface } from "node:readline";
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { resolveTurn } from "./private-turn.mjs";
 
 export { schnorr };
 
@@ -127,7 +130,7 @@ export function signedUrl(url) {
 }
 
 /** A fresh signed event and its Authorization header for one POST. */
-export function signRequest({ secret, authTag, url, body, method = "POST", now = Date.now() }) {
+export function signRequest({ secret, authTag, url, body, method = "POST", now = Date.now(), queryNonce }) {
   const pubkey = Buffer.from(schnorr.getPublicKey(secret)).toString("hex");
   const event = {
     pubkey,
@@ -136,6 +139,7 @@ export function signRequest({ secret, authTag, url, body, method = "POST", now =
     tags: [["u", signedUrl(url)], ["method", method], ["payload", sha256hex(body)], [...authTag]],
     content: "",
   };
+  if (queryNonce) event.tags.push(["black4-query", queryNonce]);
   event.id = eventId(event);
   event.sig = Buffer.from(schnorr.sign(Buffer.from(event.id, "hex"), secret)).toString("hex");
   return { event, header: `Nostr ${Buffer.from(JSON.stringify(event)).toString("base64")}` };
@@ -216,7 +220,8 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
   const askerEventEnv = !askerEventFile && askerEventEnvRaw
     ? parseAskerEvent(askerEventEnvRaw, "BUZZ_ASKER_EVENT", log)
     : null;
-  const hostOwnsAsker = Boolean(askerEventFile || askerEventEnvRaw || env.BUZZ_ASKER_STRIP_MODEL_META === "1");
+  const turnUrl = env.BUZZ_ASKER_TURN_URL;
+  const hostOwnsAsker = Boolean(turnUrl || askerEventFile || askerEventEnvRaw || env.BUZZ_ASKER_STRIP_MODEL_META === "1");
 
   /** Read the current turn's host-provided asker event, or null when none is active. */
   function readHostAsker() {
@@ -236,14 +241,28 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     return askerEventEnv;
   }
 
-  /** Return a cloned message with host-enforced params._meta["ai.black4/asker"]
-   * injected (or stripped when the host owns asker and none is active) for
-   * tools/call and resources/read. Never mutates caller's message object. */
-  function applyHostAsker(message) {
+  // Query only the relay provided by the harness, never a destination in
+  // a prompt or the turn reference. FI hosts have a local HTTP sign-in gate.
+  async function queryRelay(filters) {
+    const target = new URL(env.BUZZ_RELAY_URL.replace(/^ws/, "http"));
+    if (target.protocol !== "https:" && !(target.protocol === "http:" && target.hostname === "127.0.0.1")) return [];
+    const url = new URL("/query", target).href;
+    const body = Buffer.from(JSON.stringify(filters));
+    // Parallel tools may read the same filters in the same second.
+    const authorization = signRequest({ secret, authTag, url, body, now: now(), queryNonce: randomBytes(16).toString("hex") }).header;
+    const res = await fetchFn(url, { method: "POST", body, headers: { authorization, "content-type": "application/json" },
+      redirect: "error", signal: AbortSignal.timeout(5000) });
+    return res.ok ? res.json() : [];
+  }
+
+  /** Clone before injecting the verified event or dropping model-supplied metadata. */
+  async function applyHostAsker(message) {
     if (!hostOwnsAsker || !message || typeof message !== "object" || !ASKER_METHODS.has(message.method)) {
       return message;
     }
-    const askerEvent = readHostAsker();
+    const askerEvent = turnUrl
+      ? await resolveTurn(turnUrl, Buffer.from(schnorr.getPublicKey(secret)).toString("hex"), queryRelay, now)
+      : readHostAsker();
     const hasObjectParams = Boolean(message.params && typeof message.params === "object" && !Array.isArray(message.params));
     const baseParams = hasObjectParams ? message.params : {};
     const hasObjectMeta = Boolean(baseParams._meta && typeof baseParams._meta === "object" && !Array.isArray(baseParams._meta));
@@ -363,7 +382,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     }
     // Inject/strip host-enforced _meta["ai.black4/asker"] before serializing so
     // the NIP-98 payload SHA-256 signs the exact outbound bytes.
-    const outbound = applyHostAsker(message);
+    const outbound = await applyHostAsker(message);
     // A trailing newline on reopen/retry keeps valid JSON while giving a
     // distinct SHA-256 payload so same-second retries never trip replay checks.
     const body = Buffer.from(JSON.stringify(outbound) + (reopened ? "\n" : ""));

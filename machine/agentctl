@@ -3291,6 +3291,35 @@ def refresh_audience(d, restart=True):
     return state
 
 
+def private_turn_env(d, s, gate, env):
+    """Machine-only opt-in. Do not add an audience member or change who can DM.
+    A stale mapping after a move between businesses/communities must do nothing."""
+    policy_file = ROOT / "private-turns" / (d.name + ".json")
+    if not policy_file.is_file(): return
+    try: policy = json.loads(policy_file.read_text())
+    except (OSError, ValueError): return
+    if not isinstance(policy, dict) or set(policy) != {"businessId", "community", "person", "channel", "relay"}: return
+    if not all(isinstance(v, str) and v for v in policy.values()): return
+    if (s.get("harness") != "claude" or respond_to(s) != "business" or
+            policy["businessId"] != s.get("businessId") or policy["community"] != s.get("community") or
+            gate["respondTo"] != "allowlist" or policy["person"] not in gate["keys"] or
+            not all(re.fullmatch("[0-9a-f]{64}", policy[k]) for k in ("person", "relay")) or
+            not re.fullmatch("person-created|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", policy["channel"]) or
+            env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return
+    wrapper = VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+    if not os.access(wrapper, os.X_OK): return
+    env["BUZZ_ACP_AGENT_COMMAND"] = str(wrapper)
+    env["BLACK4_PRIVATE_ADAPTER"] = str(BIN / "claude-agent-acp")
+    env["BLACK4_PRIVATE_TURN_POLICY"] = json.dumps({"agent": d.name, **{k: policy[k] for k in ("person", "channel", "relay")}})
+    # Each top-level request gets its own thread. Replies retain context,
+    # but cannot reuse the first message's proof.
+    env["BUZZ_ACP_SESSION_POLICY"] = "thread"
+    env["BUZZ_ACP_MULTIPLE_EVENT_HANDLING"] = "queue"
+    env["BUZZ_ASKER_STRIP_MODEL_META"] = "1"
+    for name in ("BUZZ_ASKER_EVENT", "BUZZ_ASKER_EVENT_FILE", "BUZZ_ASKER_TURN_URL"):
+        env.pop(name, None)
+
+
 def audience_launch(s, state=None):
     """What buzz-acp's gate runs with for these settings and this list:
     {"respondTo": buzz-acp's mode, "keys": [...], "fingerprint"}."""
@@ -4683,6 +4712,7 @@ def _start(d):
     if respond_to(s) in AUDIENCE_MODES and time.time() - (audience.get("tried") or 0) >= AUDIENCE_FRESH:
         audience = refresh_audience(d, restart=False)
     gate = audience_launch(s, audience)
+    private_turn_env(d, s, gate, env)
     env["BUZZ_ACP_RESPOND_TO"] = gate["respondTo"]
     if gate["keys"]: env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"] = ",".join(gate["keys"])
     dm_mode = dm_respond_to(s)

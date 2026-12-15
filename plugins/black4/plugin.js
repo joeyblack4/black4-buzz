@@ -13114,7 +13114,7 @@ function bindingStatus(binding, { people = [], viewerEmail = null } = {}) {
   return { ...none, id: "working", label: "Working", tone: "ok", detail: null };
 }
 
-/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
+/** The person's own accounts (Gmail, Calendar): managed in My profile → AI apps.
  *  Platform Control sends `personalAccess: null` to anyone other than the person (and before acceptance), so null
  *  never means "not approved": for the person themselves it is omitted; for Admins/staff it says only the person sees it. */
 function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
@@ -13126,7 +13126,7 @@ function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
     return { id: "private", status: "private", line: `${own} own accounts: only ${first} sees or approves these`,
       manage: `${first} manages them in their profile.`, you: false };
   }
-  const status = binding.personalAccess === "allowed" ? "approved"
+  const status = binding.personalAccess === "allowed" ? "allowed"
     : binding.personalAccess === "pending" ? `waiting for ${you ? "you" : first} to approve`
     : binding.personalAccess === "revoked" ? "closed" : null;
   if (!status) return null;
@@ -13259,6 +13259,12 @@ function bindingDraftToOperation(draft) {
   throw new Error("Choose who it works for.");
 }
 
+/** Personal access belongs to the assistant in My profile, independently of its company tools. */
+function bindingPersonalSetup({ you, first }) {
+  if (you) return "An assistant you set up for yourself can use your connected personal email and calendar on first use. If you revoked its access, it stays blocked. Manage access in My profile → AI apps.";
+  return `To use connected personal email and calendar, this assistant needs ${first} to allow it in My profile → AI apps. It can use them only on requests from ${first}.`;
+}
+
 /** What happens next, in plain words, for the confirmation step. */
 function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = null } = {}) {
   const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
@@ -13287,13 +13293,13 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
     "It's yours: nobody needs to accept it.",
     draft.allTools === true ? "It can use everything you can use, from its next request."
       : tools.length ? `It can use ${tools.join(" and ")} within your access, from its next request.` : "It works within your access, from its next request.",
-    "Your own email and calendar stay closed until you approve them in your profile.",
+    bindingPersonalSetup(who),
   ];
   return [
     `${first} gets a request to accept. Until then it keeps working as it does now.`,
     draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
       : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
-    `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
+    bindingPersonalSetup(who),
   ];
 }
 
@@ -13484,7 +13490,6 @@ function agentBuilderScreens(React, sourceInput) {
   const people = () => readSource()?.people ?? [];
   const businesses = () => readSource()?.businesses ?? [];
   const companyTools = () => (readSource()?.tools ?? []).filter((t) => !t.personal);
-  const personalTools = () => (readSource()?.tools ?? []).filter((t) => t.personal);
   const names = () => ({ ...(readSource()?.names ?? {}), ...Object.fromEntries((readSource()?.tools ?? []).map((t) => [t.id, t.name])) });
   const providers = () => ({
     ...Object.fromEntries((readSource()?.tools ?? []).filter((t) => t?.id && t?.provider).map((t) => [t.id, t.provider])),
@@ -13616,9 +13621,7 @@ function agentBuilderScreens(React, sourceInput) {
         draft.allTools === true ? null
           : h(QuietLine, { glyph: "alert" }, "Jobs it already runs can stop if they need a tool you leave off, the data warehouse, or to make changes."),
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null })),
-        h(QuietLine, { glyph: "lock" }, self
-          ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
-          : `${first ?? "Their"}'s own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. ${first ?? "They"} approves each one in their profile if it ever asks.`)) : null);
+        h(QuietLine, { glyph: "lock" }, bindingPersonalSetup(who))) : null);
 
     const summaryItems = draft.worksFor === "person"
       ? (draft.allTools === true ? [] : bindingToolEntries(draft.tools, { readOnlyIds: draft.readOnly ? draft.tools : [], names: names(), providers: providers() }))
@@ -13705,7 +13708,7 @@ function agentBuilderScreens(React, sourceInput) {
     };
     const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builderName, picture: builder?.picture, size: "tiny" }), name: builderName,
       detail: state === "accepted" ? "set up an assistant for you · you accepted" : state === "declined" ? "set up an assistant for you · not now" : "set up an assistant for you" })];
-    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant and it can use the company tools shown here. Your personal accounts stay locked until you approve them separately.") },
+    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept to let the assistant use the company tools shown here. To use your connected personal email and calendar, it also needs your approval in My profile → AI apps.") },
       h(Button, { variant: "prominent", size: "sm", loading: busy, onClick: () => run("accept") }, "Accept"),
       h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => run("decline") }, "Not now"))
       : h(DecisionBar, { status: state === "accepted"
@@ -13718,7 +13721,7 @@ function agentBuilderScreens(React, sourceInput) {
         Heading("What it can use"),
         view.canUse.items?.length ? h(ToolMarks, { items: view.canUse.items }) : Caption(view.canUse.line),
         Caption(view.canUse.readOnly ? "Read only: it can look things up, never change them." : "Within your access, nothing more.")),
-      state === "accepted" ? h(QuietLine, { glyph: "lock" }, `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are still locked to it. If it ever asks, you approve each one in your profile.`) : null,
+      state === "accepted" ? h(QuietLine, { glyph: "lock" }, view.personal?.you ? view.personal.line : "Manage this assistant’s access to your connected personal email and calendar in My profile → AI apps.") : null,
       state === "accepted" && src.openProfile ? h(Actions, null, h(Button, { variant: "link", size: "text", onClick: () => src.openProfile(src.viewer?.email) }, "Open my profile")) : null);
   };
 
@@ -14234,7 +14237,11 @@ function personalAssignmentScreens(React) {
             tone: "green",
             title: "Uses their Black 4 access",
             lead: "Runs under their own Buzz identity and uses their existing Black 4 account access once accepted.",
-          }, Caption("The assistant can answer DMs from your teammate and from other agents they own. Your teammate can set it as their Bestie and approve access to personal Gmail and Calendar in My profile.")),
+          }, Caption("The assistant can answer DMs from your teammate and from other agents they own. Your teammate can set it as their Bestie."),
+            assigneeEmail.trim() ? Caption(bindingPersonalSetup({
+              you: assignmentForViewer({ assigneeEmail, assigneeWorkosUserId }, viewer),
+              first: "your teammate",
+            })) : null),
           h(Disclosure, { title: "Advanced options (runtime & funding)" },
             h(Group, null,
               h(Row, {

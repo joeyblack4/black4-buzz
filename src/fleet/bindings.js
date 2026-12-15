@@ -275,7 +275,7 @@ function bindingStatus(binding, { people = [], viewerEmail = null } = {}) {
   return { ...none, id: "working", label: "Working", tone: "ok", detail: null };
 }
 
-/** The person's own accounts (Gmail, Calendar): a separate step from accepting the agent, approved in My profile → AI apps.
+/** The person's own accounts (Gmail, Calendar): managed in My profile → AI apps.
  *  Platform Control sends `personalAccess: null` to anyone other than the person (and before acceptance), so null
  *  never means "not approved": for the person themselves it is omitted; for Admins/staff it says only the person sees it. */
 function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
@@ -287,7 +287,7 @@ function bindingPersonalAccess(binding, { people = [], you = false } = {}) {
     return { id: "private", status: "private", line: `${own} own accounts: only ${first} sees or approves these`,
       manage: `${first} manages them in their profile.`, you: false };
   }
-  const status = binding.personalAccess === "allowed" ? "approved"
+  const status = binding.personalAccess === "allowed" ? "allowed"
     : binding.personalAccess === "pending" ? `waiting for ${you ? "you" : first} to approve`
     : binding.personalAccess === "revoked" ? "closed" : null;
   if (!status) return null;
@@ -420,6 +420,12 @@ function bindingDraftToOperation(draft) {
   throw new Error("Choose who it works for.");
 }
 
+/** Personal access belongs to the assistant in My profile, independently of its company tools. */
+function bindingPersonalSetup({ you, first }) {
+  if (you) return "An assistant you set up for yourself can use your connected personal email and calendar on first use. If you revoked its access, it stays blocked. Manage access in My profile → AI apps.";
+  return `To use connected personal email and calendar, this assistant needs ${first} to allow it in My profile → AI apps. It can use them only on requests from ${first}.`;
+}
+
 /** What happens next, in plain words, for the confirmation step. */
 function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = null } = {}) {
   const business = businesses.find((b) => b.id === draft.businessId)?.name ?? "the business";
@@ -448,13 +454,13 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
     "It's yours: nobody needs to accept it.",
     draft.allTools === true ? "It can use everything you can use, from its next request."
       : tools.length ? `It can use ${tools.join(" and ")} within your access, from its next request.` : "It works within your access, from its next request.",
-    "Your own email and calendar stay closed until you approve them in your profile.",
+    bindingPersonalSetup(who),
   ];
   return [
     `${first} gets a request to accept. Until then it keeps working as it does now.`,
     draft.allTools === true ? `Once ${first} accepts, it can use everything ${first} can use.`
       : tools.length ? `Once ${first} accepts, it can use ${tools.join(" and ")} within ${first}'s access.` : `Once ${first} accepts, it works within ${first}'s access.`,
-    `${first}'s own email and calendar stay closed until ${first} approves them in their profile.`,
+    bindingPersonalSetup(who),
   ];
 }
 

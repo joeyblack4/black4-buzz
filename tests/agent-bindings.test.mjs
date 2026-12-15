@@ -100,7 +100,7 @@ test("accepting is not approving personal accounts: the two stay separate steps,
   assert.ok(!forAdmin.line.includes("not approved"));
   // Once Dana has an explicit personalAccess state, her own view shows it accurately.
   assert.equal(bindingPersonalAccess({ ...dana, personalAccess: "pending" }, { people: f.people, you: true }).line, "Your own accounts: waiting for you to approve");
-  assert.equal(bindingPersonalAccess({ ...dana, personalAccess: "allowed" }, { people: f.people, you: true }).line, "Your own accounts: approved");
+  assert.equal(bindingPersonalAccess({ ...dana, personalAccess: "allowed" }, { people: f.people, you: true }).line, "Your own accounts: allowed");
   assert.equal(bindingPersonalAccess({ ...dana, personalAccess: "revoked" }, { people: f.people, you: true }).line, "Your own accounts: closed");
   const calls = [];
   const client = bindingsClient(async (name, args) => { calls.push([name, args]); return fixtureBindingsCall(f)(name, args); });
@@ -185,7 +185,7 @@ test("what happens next names the person and keeps personal accounts apart; the 
   const draft = { worksFor: "person", personEmail: "dana@larkfield.example", businessId: "biz_larkfield", label: "Stockroom", tools: ["shopify", "ga"], readOnly: true };
   const lines = bindingNextSteps(draft, context(f));
   assert.equal(lines[0], "Dana gets a request to accept. Until then it keeps working as it does now.");
-  assert.equal(lines[2], "Dana's own email and calendar stay closed until Dana approves them in their profile.");
+  assert.equal(lines[2], "To use connected personal email and calendar, this assistant needs Dana to allow it in My profile → AI apps. It can use them only on requests from Dana.");
   // Nobody accepts for themselves.
   const own = bindingNextSteps(draft, context(f, f.viewers.dana));
   assert.equal(own[0], "It's yours: nobody needs to accept it.");
@@ -234,7 +234,7 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   for (const expected of ["Working", "Waiting for Dana to accept", "Recorded", "Works for you at Larkfield · for now it acts as you everywhere you work", "Revoked", "Answers Black 4 staff only · by Alex", "Shopify (read), Google Analytics (read) · by Maya"]) assert.ok(list.includes(expected), expected);
   const request = walkText(screens[6]).join(" ");
   assert.ok(request.includes("set up an assistant for you") && request.includes("Accept") && request.includes("Not now"));
-  assert.ok(request.includes("Accept the assistant and it can use the company tools shown here. Your personal accounts stay locked until you approve them separately."));
+  assert.ok(request.includes("Accept to let the assistant use the company tools shown here. To use your connected personal email and calendar, it also needs your approval in My profile → AI apps."));
   assert.ok(!request.includes("Your own accounts"), "nothing about personal accounts to manage before it is accepted");
   // An Admin who didn't build it may still stop it; the person's own waiting profile shows no personal-accounts row.
   const sam = { email: "sam@larkfield.example", name: "Sam Ortega", staff: false, admin: true };
@@ -248,6 +248,16 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   assert.ok(ownBuilder.includes("Step 1 of 2") && ownBuilder.includes("within your access") && !ownBuilder.includes("Who does it work for?"), ownBuilder.slice(0, 300));
   const ownConfirm = walkText(h(danaScreens.AgentBuilder, { agent, initial: { step: 3 } })).join(" ");
   assert.ok(ownConfirm.includes("It's yours: nobody needs to accept it.") && !ownConfirm.includes("Waiting for") && ownConfirm.includes("Save") && !ownConfirm.includes("New agent"), ownConfirm.slice(0, 300));
+  for (const selfStep of [ownBuilder, ownConfirm]) {
+    assert.match(selfStep, /your connected personal email and calendar on first use/);
+    assert.match(selfStep, /If you revoked its access, it stays blocked/);
+  }
+  assert.match(walkText(screens[4]).join(" "), /Dana to allow it in My profile → AI apps/);
+  for (const [personalAccess, expected] of [[null, "Manage this assistant’s access"], ["pending", "waiting for you to approve"], ["allowed", "Your own accounts: allowed"], ["revoked", "Your own accounts: closed"]]) {
+    const accepted = { ...by(f, "Dana's assistant"), acceptedAt: new Date(0).toISOString(), personalAccess };
+    const text = walkText(h(danaScreens.AgentRequestCard, { binding: accepted })).join(" ");
+    assert.ok(text.includes(expected), text);
+  }
   // A person's assistant opens on whoever is setting it up, with everything they can use; limiting it says what that costs.
   const drawn = (viewer, draft) => { const built = []; const spy = { ...React, createElement: (type, props, ...children) => { const node = React.createElement(type, props, ...children); built.push(node); return node; } };
     const text = walkText(spy.createElement(agentBuilderScreens(spy, { ...source, viewer }).AgentBuilder, { agent, initial: { step: 2, draft: { worksFor: "person", ...draft } } })).join(" ");

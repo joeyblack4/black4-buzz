@@ -423,7 +423,11 @@ function personalAssignmentScreens(React) {
             tone: "green",
             title: "Uses their Black 4 access",
             lead: "Runs under their own Buzz identity and uses their existing Black 4 account access once accepted.",
-          }, Caption("The assistant can answer DMs from your teammate and from other agents they own. Your teammate can set it as their Bestie and approve access to personal Gmail and Calendar in My profile.")),
+          }, Caption("The assistant can answer DMs from your teammate and from other agents they own. Your teammate can set it as their Bestie."),
+            assigneeEmail.trim() ? Caption(bindingPersonalSetup({
+              you: assignmentForViewer({ assigneeEmail, assigneeWorkosUserId }, viewer),
+              first: "your teammate",
+            })) : null),
           h(Disclosure, { title: "Advanced options (runtime & funding)" },
             h(Group, null,
               h(Row, {

@@ -153,11 +153,22 @@ test("a customer Admin never sees the staff choice; the team comes first and is 
   assert.match(asked[0].description, /can see what those tools can see/);
 });
 
-test("the draft becomes set_agent_binding's shape, and a person's assistant needs a cap", () => {
+test("the draft becomes set_agent_binding's shape, and a person's assistant needs a cap", async () => {
   const f = fixture();
   const key = f.newAgent.key;
-  assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield" }),
-    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom" });
+  const teamOp = bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield" });
+  assert.deepEqual(teamOp,
+    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: true } });
+  assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield", allTools: false, tools: ["shopify", "ga"] }),
+    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: false, allowed: ["shopify", "ga"] } });
+  assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "team", businessId: "biz_larkfield", allTools: false, tools: [] }),
+    { agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom", tools: { all: false, allowed: [] } });
+  // Platform Control requires explicit tools on a new team binding; fixtureBindingsCall enforces the same contract.
+  const client = bindingsClient(fixtureBindingsCall(f));
+  await assert.rejects(client.set({ agentKey: key, worksFor: "team", businessId: "biz_larkfield", label: "Stockroom" }), (err) => err.code === "customer_tools_required");
+  const created = await client.set(teamOp);
+  assert.equal(created.created, true);
+  assert.deepEqual(created.binding.tools, { all: true });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", tools: ["shopify", "ga"], readOnly: true }),
     { agentKey: key, worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", label: "Stockroom", tools: { all: false, allowed: ["shopify", "ga"], readOnly: ["shopify", "ga"] } });
   assert.deepEqual(bindingDraftToOperation({ agentKey: key, label: "Stockroom", worksFor: "person", businessId: "biz_larkfield", personEmail: "dana@larkfield.example", tools: ["shopify"], readOnly: false }).tools,
@@ -199,6 +210,8 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   const screens = [
     h(AgentBuilder, { agent, initial: { step: 1 } }),
     h(AgentBuilder, { agent, initial: { step: 2, draft: { worksFor: "team" } } }),
+    h(AgentBuilder, { agent, initial: { step: 2, draft: { worksFor: "team", allTools: false, tools: ["shopify"] } } }),
+    h(AgentBuilder, { agent, initial: { step: 3, draft: { worksFor: "team", allTools: false, tools: [] } } }),
     h(AgentBuilder, { agent, initial: { step: 2, draft: person } }),
     h(AgentBuilder, { agent, initial: { step: 3, draft: person } }),
     h(AgentRequestCard, { binding: by(f, "Dana's assistant") }),
@@ -217,7 +230,7 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   assert.ok(walkText(h(staffScreens.AgentBuilder, { agent, initial: { step: 1 } })).join(" ").includes("Black 4 staff only"));
   const list = walkText(screens.at(-1)).join(" ");
   for (const expected of ["Working", "Waiting for Dana to accept", "Starts after the pilot", "Works for you at Larkfield · until the pilot ends, it acts as you everywhere you work", "Revoked", "Answers Black 4 staff only · by Alex", "Shopify (read), Google Analytics (read) · by Maya"]) assert.ok(list.includes(expected), expected);
-  const request = walkText(screens[4]).join(" ");
+  const request = walkText(screens[6]).join(" ");
   assert.ok(request.includes("set up an assistant for you") && request.includes("Accept") && request.includes("Not now"));
   assert.ok(request.includes("Accept the assistant. It can use the company tools shown here when the new permissions are enabled. Your personal accounts stay locked until you approve them separately."));
   assert.ok(!request.includes("Your own accounts"), "nothing about personal accounts to manage before it is accepted");
@@ -234,8 +247,10 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   const ownConfirm = walkText(h(danaScreens.AgentBuilder, { agent, initial: { step: 3 } })).join(" ");
   assert.ok(ownConfirm.includes("It's yours: nobody needs to accept it.") && !ownConfirm.includes("Waiting for") && ownConfirm.includes("Create"), ownConfirm.slice(0, 300));
   const teamStep = walkText(screens[1]).join(" ");
-  assert.ok(teamStep.includes("Who can ask it") && teamStep.includes("People at Larkfield"), "the audience sits beside the team-tool choice");
-  const confirm = walkText(screens[3]).join(" ");
+  assert.ok(teamStep.includes("All team tools") && teamStep.includes("Who can ask it") && teamStep.includes("People at Larkfield"), "the audience sits beside the team-tool choice");
+  const teamNoneStep = walkText(screens[3]).join(" ");
+  assert.ok(teamNoneStep.includes("No connected tools.") && teamNoneStep.includes("with no connected tools yet."), teamNoneStep);
+  const confirm = walkText(screens[5]).join(" ");
   assert.ok(confirm.includes("Dana gets a request to accept.") && confirm.includes("Accepting an agent never moves anyone's model sign-in."));
   assert.ok(confirm.includes("When anyone other than Dana asks, it only uses what both of them can use."));
 });

@@ -275,7 +275,12 @@ function bindingDraftToOperation(draft) {
   if (!draft.agentKey) throw new Error("The agent needs its key first.");
   if (draft.worksFor === "staff") return { agentKey: draft.agentKey, worksFor: "staff", label };
   if (!draft.businessId) throw new Error("Choose a business.");
-  if (draft.worksFor === "team") return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label };
+  if (draft.worksFor === "team") {
+    const tools = draft.allTools === false
+      ? { all: false, allowed: [...new Set(draft.tools ?? [])] }
+      : { all: true };
+    return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label, tools };
+  }
   if (draft.worksFor === "person") {
     if (!draft.personEmail) throw new Error("Choose who it works for.");
     if (draft.allTools === true) {
@@ -299,10 +304,19 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
     `${draft.label || "It"} answers Black 4 staff only and never a customer.`,
     "It starts after the pilot. Until then it acts as you.",
   ];
-  if (draft.worksFor === "team") return [
-    `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`,
-    "Everyone there can ask it. It starts working right away.",
-  ];
+  if (draft.worksFor === "team") {
+    const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
+    const selected = draft.allTools === false ? [...new Set(draft.tools ?? [])].map((id) => toolNames[id] ?? id) : null;
+    const usesLine = selected === null
+      ? `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`
+      : selected.length
+        ? `${draft.label || "It"} joins the team at ${business} and uses ${selected.join(" and ")}.`
+        : `${draft.label || "It"} joins the team at ${business} with no connected tools yet.`;
+    return [
+      usesLine,
+      "Everyone there can ask it. It starts working right away.",
+    ];
+  }
   const who = bindingWho(draft.personEmail, { people, viewerEmail });
   const first = who.first;
   const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };

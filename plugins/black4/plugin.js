@@ -11742,7 +11742,12 @@ function bindingDraftToOperation(draft) {
   if (!draft.agentKey) throw new Error("The agent needs its key first.");
   if (draft.worksFor === "staff") return { agentKey: draft.agentKey, worksFor: "staff", label };
   if (!draft.businessId) throw new Error("Choose a business.");
-  if (draft.worksFor === "team") return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label };
+  if (draft.worksFor === "team") {
+    const tools = draft.allTools === false
+      ? { all: false, allowed: [...new Set(draft.tools ?? [])] }
+      : { all: true };
+    return { agentKey: draft.agentKey, worksFor: "team", businessId: draft.businessId, label, tools };
+  }
   if (draft.worksFor === "person") {
     if (!draft.personEmail) throw new Error("Choose who it works for.");
     if (draft.allTools === true) {
@@ -11766,10 +11771,19 @@ function bindingNextSteps(draft, { people = [], businesses = [], viewerEmail = n
     `${draft.label || "It"} answers Black 4 staff only and never a customer.`,
     "It starts after the pilot. Until then it acts as you.",
   ];
-  if (draft.worksFor === "team") return [
-    `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`,
-    "Everyone there can ask it. It starts working right away.",
-  ];
+  if (draft.worksFor === "team") {
+    const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
+    const selected = draft.allTools === false ? [...new Set(draft.tools ?? [])].map((id) => toolNames[id] ?? id) : null;
+    const usesLine = selected === null
+      ? `${draft.label || "It"} joins the team at ${business} and uses the team's tools.`
+      : selected.length
+        ? `${draft.label || "It"} joins the team at ${business} and uses ${selected.join(" and ")}.`
+        : `${draft.label || "It"} joins the team at ${business} with no connected tools yet.`;
+    return [
+      usesLine,
+      "Everyone there can ask it. It starts working right away.",
+    ];
+  }
   const who = bindingWho(draft.personEmail, { people, viewerEmail });
   const first = who.first;
   const toolNames = { ...BINDING_TOOL_NAMES, ...(draft.toolNames ?? {}) };
@@ -11996,7 +12010,7 @@ function agentBuilderScreens(React, sourceInput) {
     const [step, setStep] = React.useState(initial.step ?? firstStep);
     const [draft, setDraft] = React.useState(() => ({
       agentKey: agent.key, label: agent.name, worksFor: canChoose ? "team" : "person", businessId: businesses()[0]?.id ?? null, personEmail: canChoose ? null : src.viewer?.email ?? null,
-      allTools: companyTools().length === 0, tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
+      allTools: canChoose ? true : companyTools().length === 0, tools: companyTools().map((t) => t.id), readOnly: true, runsOn: null, askedBy: "team", audience: businesses()[0]?.id ? `business:${businesses()[0].id}` : "business", ...(initial.draft ?? {}),
     }));
     const [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState(null);
@@ -12033,7 +12047,15 @@ function agentBuilderScreens(React, sourceInput) {
     const stepOne = h(Stack, { gap: 4 },
       Heading("Who does it work for?"),
       h(ChoiceCards, { label: "Who it works for", value: draft.worksFor, options: choices, disabled: busy,
-        onChange: (worksFor) => patch({ worksFor, ...(worksFor === "person" && !draft.personEmail ? { personEmail: people().find((p) => !p.staff && !isYou(p.email))?.email ?? null } : {}) }) }));
+        onChange: (worksFor) => patch({
+          worksFor,
+          ...(worksFor === "team" ? { allTools: true } : {}),
+          ...(worksFor === "person" ? {
+            allTools: companyTools().length === 0,
+            tools: companyTools().map((t) => t.id),
+            ...(!draft.personEmail ? { personEmail: people().find((p) => !p.staff && !isYou(p.email))?.email ?? null } : {}),
+          } : {}),
+        }) }));
 
     const toolRows = companyTools().map((tool) => h(Row, { key: tool.id, title: tool.name, description: tool.description,
       trailing: h(Checkbox, { label: tool.name, checked: draft.tools.includes(tool.id), disabled: busy,
@@ -12045,13 +12067,25 @@ function agentBuilderScreens(React, sourceInput) {
             Caption("No business to choose: it works across Black 4 for staff."))
         : h(Group, null,
             h(Row, { title: "Business", trailing: h(Pill, { label: "Business", value: draft.businessId ?? "", disabled: busy,
-              options: businesses().map((b) => ({ id: b.id, label: b.name })), onChange: (businessId) => patch({ businessId }) }) }),
+              options: businesses().map((b) => ({ id: b.id, label: b.name })), onChange: (businessId) => patch({ businessId, ...(draft.worksFor === "team" ? { allTools: true } : {}) }) }) }),
             draft.worksFor === "person" ? h(Row, { title: "Works for", description: self ? "Your own assistant. Nobody needs to accept it." : "They get a request to accept it.",
               trailing: canChoose ? h(Pill, { label: "Works for", value: draft.personEmail ?? "", disabled: busy,
                 options: people().filter((p) => !p.staff).map((p) => ({ id: p.email, label: isYou(p.email) ? `${p.name ?? p.email} (you)` : p.name ?? p.email, detail: p.role })), onChange: (personEmail) => patch({ personEmail }) })
                 : Caption("You") }) : null),
-      draft.worksFor === "team" ? h(InfoCard, { glyph: "people", tone: "green", title: "Uses the team's tools", lead: business ? `Everything the team at ${business.name} has connected.` : "Everything the team has connected." },
-        h(ChipRow, null, ...(src.seatTools ?? []).map((id) => h(Chip, { key: id, label: names()[id] ?? id })))) : null,
+      draft.worksFor === "team" ? h(Stack, { gap: 2 },
+        h(SectionTitle, { title: "What it can use" }),
+        h(Group, null,
+          h(SwitchRow, {
+            label: "All team tools",
+            description: business ? `Everything the team at ${business.name} has connected.` : "Everything the team has connected.",
+            checked: draft.allTools !== false,
+            disabled: busy || companyTools().length === 0,
+            onCheckedChange: (allTools) => patch({ allTools, ...(!allTools && !draft.tools.length ? { tools: companyTools().map((t) => t.id) } : {}) }),
+          }),
+          ...(draft.allTools === false ? toolRows : [])),
+        draft.allTools !== false && (src.seatTools ?? []).length
+          ? h(ChipRow, null, ...(src.seatTools ?? []).map((id) => h(Chip, { key: id, label: names()[id] ?? id })))
+          : null) : null,
       draft.worksFor === "team" ? h(Stack, { gap: 2 },
         h(SectionTitle, { title: "Who can ask it" }),
         h(Group, null, h(Row, { title: "Who can ask it", description: "In a shared channel, who may ask it to use those tools.",
@@ -12078,7 +12112,12 @@ function agentBuilderScreens(React, sourceInput) {
 
     const summaryChips = draft.worksFor === "person"
       ? (draft.allTools === true ? [] : draft.tools.map((id) => bindingToolLabel(id, { readOnly: !!draft.readOnly, names: names() })))
-      : draft.worksFor === "team" ? (src.seatTools ?? []).map((id) => names()[id] ?? id) : [];
+      : draft.worksFor === "team"
+        ? (draft.allTools === false ? draft.tools.map((id) => names()[id] ?? id) : (src.seatTools ?? []).map((id) => names()[id] ?? id))
+        : [];
+    const emptySummaryLine = draft.worksFor === "team" && draft.allTools === false
+      ? "No connected tools."
+      : bindingCanUse({ worksFor: draft.worksFor, principal: draft.personEmail ? { email: draft.personEmail } : null, tools: draft.allTools === true ? { all: true } : null }, context()).line;
     const worksForLine = draft.worksFor === "staff" ? "Works for Black 4 staff"
       : draft.worksFor === "person" ? `Works for ${who?.name ?? first}${business ? ` at ${business.name}` : ""}` : `Works for the team${business ? ` at ${business.name}` : ""}`;
     const askedLine = bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null }, business?.name);
@@ -12087,7 +12126,7 @@ function agentBuilderScreens(React, sourceInput) {
       Heading("What happens next"),
       h(InfoCard, null,
         h(Identity, { agent, under: worksForLine, badge: delegated ? h(Chip, { label: `Waiting for ${first} to accept`, glyph: "clock" }) : null }),
-        summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(bindingCanUse({ worksFor: draft.worksFor, principal: draft.personEmail ? { email: draft.personEmail } : null, tools: draft.allTools === true ? { all: true } : null }, context()).line),
+        summaryChips.length ? h(ChipRow, null, ...summaryChips.map((label) => h(Chip, { key: label, label }))) : Caption(emptySummaryLine),
         Caption(runsOn.line)),
       h(Stack, { gap: 2 }, ...bindingNextSteps({ ...draft, toolNames: names() }, context()).map((text, i) => Line(text, { key: i })),
         audienceLine ? Line(audienceLine, { key: "audience" }) : null,

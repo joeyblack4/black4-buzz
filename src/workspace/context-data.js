@@ -21,7 +21,7 @@ function contextErrorText(error) {
 }
 
 /** Reactive store for Black 4 Context across businesses. */
-function contextStore(call, { now = () => Date.now() } = {}) {
+function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -131,6 +131,22 @@ function contextStore(call, { now = () => Date.now() } = {}) {
       entry.error = null;
       emit();
       try {
+        const synced = typeof sync === "function"
+          ? await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/context`).catch((err) => {
+            if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+            return null;
+          })
+          : null;
+        if (synced?.data) {
+          const data = synced.data;
+          entry.business = data.business ?? entry.business;
+          entry.documents = Array.isArray(data.documents) ? data.documents : [];
+          if (data.defaults) entry.defaults = data.defaults;
+          if (data.source) entry.source = data.source;
+          entry.loadedAt = now();
+          entry.error = null;
+          return entry;
+        }
         const [pack, defaults, source] = await Promise.all([
           invoke("get_business_context", { businessId, bodies: false }),
           invoke("get_context_defaults", { businessId }).catch(() => null),

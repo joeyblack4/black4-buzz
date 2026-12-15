@@ -355,6 +355,13 @@ export function installWorkspace(ctx, options) {
   function resources(s) {
     if (!stores.has(s)) {
       const invoke = workspaceCall(scope, s, call);
+      const scopedSync = typeof options.sync === "function"
+        ? async (path, opts) => {
+          if (!scope.valid(s)) return null;
+          const res = await options.sync(path, opts);
+          return scope.valid(s) ? res : null;
+        }
+        : null;
       const listeners = new Set(), visits = new Map(), editors = new Set();
       const emit = () => { for (const notify of listeners) notify(); };
       let blocked = false;
@@ -374,7 +381,7 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      const work = workStore(invoke), context = contextStore(invoke);
+      const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),

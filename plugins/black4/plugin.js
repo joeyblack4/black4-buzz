@@ -662,6 +662,57 @@ export function readAnswer(result) {
   return result?.structuredContent?.data ?? body;
 }
 
+/** ETag/304 conditional GET client for Platform Control's `/api/v1/client/*`
+ * composite endpoints using the same WorkOS AuthKit Bearer token as `/mcp`.
+ * Returns `null` on 404 (older servers without `/api/v1/client/*`) so callers
+ * fall back transparently to MCP `tools/call`. */
+export function createClientSync({ request, session, origin = new URL(MCP_URL).origin, now = () => Date.now() } = {}) {
+  const CACHE_MAX = 64;
+  const BACKOFF_MS = 5 * 60 * 1000;
+  const cache = new Map(); // path -> { etag, data }
+  let unsupportedUntil = 0;
+
+  const get = async (path, { timeoutMs = 20 * 1000, retried = false } = {}) => {
+    if (typeof request !== "function" || !session || now() < unsupportedUntil) return null;
+    let token;
+    try { token = await session.accessToken({ force: retried }); } catch (error) {
+      throw Object.assign(new Error(error.message), { code: error?.code === "offline" ? "offline" : "signin" });
+    }
+    const cached = cache.get(path);
+    const headers = {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+      ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
+    };
+    let response;
+    try { response = await request({ url: `${origin}${path}`, method: "GET", headers, timeoutMs }); } catch (error) {
+      throw Object.assign(new Error(error?.message || "Can't reach Black 4."), { code: "offline" });
+    }
+    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true });
+    if (response.status === 401) throw Object.assign(new Error("Sign in to Black 4 again."), { code: "signin" });
+    if (response.status === 404) { unsupportedUntil = now() + BACKOFF_MS; return null; }
+    if (response.status === 304 && cached) return { data: cached.data, notModified: true };
+    if (response.status < 200 || response.status >= 300) {
+      let parsed;
+      try { parsed = JSON.parse(response.body || "{}"); } catch {}
+      throw Object.assign(new Error(parsed?.error || `Black 4 answered HTTP ${response.status}.`), { code: parsed?.code || `http_${response.status}`, status: response.status });
+    }
+    const data = JSON.parse(response.body || "null");
+    const etag = headerOf(response, "etag");
+    if (etag) {
+      if (cache.has(path)) cache.delete(path);
+      cache.set(path, { etag, data });
+      while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+    }
+    return { data, notModified: false };
+  };
+
+  return {
+    get,
+    reset() { cache.clear(); unsupportedUntil = 0; },
+  };
+}
+
 // The label Black 4 shows for this link: which kind of computer it came from.
 export function linkLabel(platform = globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? "") {
   const name = /mac/i.test(platform) ? "Mac" : /win/i.test(platform) ? "Windows" : /linux/i.test(platform) ? "Linux" : "";
@@ -1071,6 +1122,7 @@ export function apply(ctx) {
   const session = createSession({ request: hostRequest });
   // The running revision, so Black 4 can tell which plugin build called it.
   const mcp = createMcp({ request: hostRequest, session, clientInfo: { name: "black4-buzz", version: `2.0.0+${String(ctx.pluginOwner?.revision ?? "unknown").slice(0, 12)}` } });
+  const clientSync = createClientSync({ request: hostRequest, session });
 
   // ---- updates nobody can miss (src/updates/watch.js) ----------------------
   // Buzz's own update check finds the new release; the watch keeps serving it
@@ -1944,6 +1996,7 @@ export function apply(ctx) {
       }
       update({ status: "starting", detail: "" });
       mcp.reset();
+      clientSync.reset();
       const init = await mcp.initialize();
       if (attempt !== generation || stopped) return;
       const listed = await request("tools/list", {});
@@ -2397,6 +2450,7 @@ export function apply(ctx) {
       businessWorkspace = installWorkspace(ctx, {
         assignee: reviewsAssignee,
         sections, lookup: reflected, account, call,
+        sync: (path, opts) => (state.status === "connected" ? clientSync.get(path, opts) : Promise.resolve(null)),
         getReviews: () => reviews?.part, getBoard: () => boardView,
         legacyStaff: () => !!staffExtension && !staffExtension.workspaceVersion,
         listen(fn) { listeners.add(fn); return () => listeners.delete(fn); },
@@ -20441,7 +20495,7 @@ function workStoreFor(call) {
   return store;
 }
 
-function workStore(call, { now = () => Date.now() } = {}) {
+function workStore(call, { now = () => Date.now(), sync = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -20511,9 +20565,69 @@ function workStore(call, { now = () => Date.now() } = {}) {
     });
   };
 
-  const loadGoals = (businessId, options) => businessId
-    ? read(goals, "goals", businessId, "get_goals_and_jobs", { businessId }, options)
-    : Promise.resolve(null);
+  const loadGoals = (businessId, options = {}) => {
+    if (!businessId) return Promise.resolve(null);
+    if (typeof sync !== "function") return read(goals, "goals", businessId, "get_goals_and_jobs", { businessId }, options);
+    const { force = false, quiet = false, after = false } = options;
+    const state = entry(goals, businessId);
+    const flight = `goals:${businessId}`;
+    if (after && inflight.has(flight)) {
+      return inflight.get(flight).catch(() => {}).then(() => loadGoals(businessId, { force: true, quiet }));
+    }
+    if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
+    const silent = quiet && Boolean(state.data);
+    return dedup(flight, async () => {
+      if (!silent) { state.loading = true; state.error = null; emit(); }
+      let changed = !silent;
+      try {
+        const synced = await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/workspace`).catch((err) => {
+          if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+          return null;
+        });
+        if (synced) {
+          const ts = now();
+          if (synced.notModified && state.data) {
+            state.error = null;
+            state.loadedAt = ts;
+            const sk = entry(skills, businessId);
+            if (sk.data) sk.loadedAt = ts;
+            return state.data;
+          }
+          const nextGoals = synced.data?.goalsAndJobs ?? null;
+          if (state.error || JSON.stringify(nextGoals) !== JSON.stringify(state.data)) {
+            state.data = nextGoals;
+            changed = true;
+          }
+          state.error = null;
+          state.loadedAt = ts;
+          if (synced.data?.skills !== undefined) {
+            const sk = entry(skills, businessId);
+            if (sk.error || JSON.stringify(synced.data.skills) !== JSON.stringify(sk.data)) {
+              sk.data = synced.data.skills;
+              changed = true;
+            }
+            sk.error = null;
+            sk.loadedAt = ts;
+          }
+          return state.data;
+        }
+        const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
+        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+          state.data = data;
+          changed = true;
+        }
+        state.error = null;
+        state.loadedAt = now();
+        return state.data;
+      } catch (error) {
+        if (!silent) state.error = workErrorText(error);
+        throw error;
+      } finally {
+        if (!silent) state.loading = false;
+        if (changed) emit();
+      }
+    });
+  };
 
   const loadSkills = (businessId, options) => businessId
     ? read(skills, "skills", businessId, "get_business_skills", { businessId }, options)
@@ -23744,7 +23858,7 @@ function contextErrorText(error) {
 }
 
 /** Reactive store for Black 4 Context across businesses. */
-function contextStore(call, { now = () => Date.now() } = {}) {
+function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -23854,6 +23968,22 @@ function contextStore(call, { now = () => Date.now() } = {}) {
       entry.error = null;
       emit();
       try {
+        const synced = typeof sync === "function"
+          ? await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/context`).catch((err) => {
+            if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+            return null;
+          })
+          : null;
+        if (synced?.data) {
+          const data = synced.data;
+          entry.business = data.business ?? entry.business;
+          entry.documents = Array.isArray(data.documents) ? data.documents : [];
+          if (data.defaults) entry.defaults = data.defaults;
+          if (data.source) entry.source = data.source;
+          entry.loadedAt = now();
+          entry.error = null;
+          return entry;
+        }
         const [pack, defaults, source] = await Promise.all([
           invoke("get_business_context", { businessId, bodies: false }),
           invoke("get_context_defaults", { businessId }).catch(() => null),
@@ -27670,6 +27800,13 @@ export function installWorkspace(ctx, options) {
   function resources(s) {
     if (!stores.has(s)) {
       const invoke = workspaceCall(scope, s, call);
+      const scopedSync = typeof options.sync === "function"
+        ? async (path, opts) => {
+          if (!scope.valid(s)) return null;
+          const res = await options.sync(path, opts);
+          return scope.valid(s) ? res : null;
+        }
+        : null;
       const listeners = new Set(), visits = new Map(), editors = new Set();
       const emit = () => { for (const notify of listeners) notify(); };
       let blocked = false;
@@ -27689,7 +27826,7 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      const work = workStore(invoke), context = contextStore(invoke);
+      const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),

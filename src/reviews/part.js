@@ -139,7 +139,13 @@ function reviewsPart(ctx, bridge, services = {}) {
   // business, one for what is chosen. Until that one arrives, what is loaded is
   // narrowed by each review's own goals; a job or label waits for its answer,
   // so a list never shows (or approves) work from outside it.
-  const worked = (businessId, assignee = view.assignee) => {
+  const worked = (businessId, assignee = view.assignee, only = null) => {
+    // Named reviews are the whole list: no menu narrows them, and the business's queue never stands in for them.
+    if (only) {
+      const scope = { only }, queue = store.scopedQueue(scope), error = queue ? null : store.scopedError(scope);
+      return { choices: { goals: null, jobs: null, labels: null }, goal: REVIEW_ALL_GOALS, job: REVIEW_ANY, label: REVIEW_ANY, scope, queue, waiting: !queue, error, exact: !!queue,
+        order: queue ? reviewShown(queue) : [] };
+    }
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const at = businessId ?? "";
     const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
@@ -161,13 +167,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected, assignee = view.assignee) => {
-    const work = worked(businessId, assignee);
+  const useWorked = (businessId, connected, assignee = view.assignee, only = null) => {
+    const work = worked(businessId, assignee, only);
     React.useEffect(() => {
       if (!connected) return;
+      if (only) { store.readScoped(work.scope).catch(() => {}); return; }
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
       if (work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
-    }, [businessId ?? "", work.goal, work.job, work.label, connected]);
+    }, [businessId ?? "", work.goal, work.job, work.label, connected, only?.join(",") ?? ""]);
     return work;
   };
   /** Chooses a goal, job or label (`kind`: "goals", "jobs" or "labels") for one business. */
@@ -200,9 +207,9 @@ function reviewsPart(ctx, bridge, services = {}) {
   /** Next, previous and the position for `entry`, in what the filters show.
    * On the Follow-up list (`lane: "follow"`) an item there steps through that
    * list; a decision left open still steps to the next decision. */
-  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide") {
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null) {
     useStore();
-    const work = worked(businessId, assignee);
+    const work = worked(businessId, assignee, only);
     const follow = lane === "follow" ? reviewFollowUps(work.queue, { businessId, goal: work.goal, assignee }) : null;
     const followOrder = follow ? [...follow.stuck.entries, ...follow.open.entries] : [];
     const order = entry && reviewStep(followOrder, entry).found ? followOrder : work.order;
@@ -238,6 +245,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const clear = () => { setPicked(new Set()); setBulkReject(null); };
     // Picks that left the queue (decided) drop out of the selection.
     const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
+    const pickAll = () => setPicked(new Set(order.map((entry) => entry.id)));
     const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
     const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
     const [, tick] = React.useState(0);
@@ -277,7 +285,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
         h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
     }
-    return { live, pick, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
+    return { live, pick, pickAll, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
   }
 
   // ---- the dock page: the list beside the item, as Activity -------------------
@@ -414,12 +422,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     // The queue opens where Reviews is (the open community's business), unless the link names one.
     const [chosen, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
     const filter = workspaceBusiness?.businessId ?? chosen;
+    // A message with several reviews opens just those, until the person asks for everything.
+    const [only, setOnly] = React.useState(locator?.only ?? null);
     const [lane, setLane] = React.useState(params?.lane === "follow" ? "follow" : "decide");
     const [unsaved, setUnsaved] = React.useState(false);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
       if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
+      setOnly(next?.only ?? null);
     }, [target]);
     const current = useView();
     const assignee = current.assignee;
@@ -431,10 +442,10 @@ function reviewsPart(ctx, bridge, services = {}) {
       seenHost.current = current.community.host;
       setFilter(current.community.filter);
     }, [current.community?.host]);
-    const step = useStepping(entry, setEntry, filter, assignee, lane);
+    const step = useStepping(entry, setEntry, filter, assignee, lane, only);
     const { link, queue: fullQueue, error, retry } = useQueue();
     const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
-    const work = useWorked(filter, link.status === "connected", assignee);
+    const work = useWorked(filter, link.status === "connected", assignee, only);
     const picks = usePicks(work.order);
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.
@@ -446,6 +457,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
+      else if (only) list = work.waiting ? narrowing(work) : h(QueueList, { queue: work.queue, onOpen: setEntry, filters: false, picked: picks.live, onPick: picks.pick, notes: picks.notes });
       else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
       else if (!queue && workspaceBusiness && store.scopedError({ businessId: filter })) list = h(ui.Failure, {
         message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
@@ -454,13 +466,16 @@ function reviewsPart(ctx, bridge, services = {}) {
         ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
       else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes });
       // The whole queue's total, else the server's total for what is shown.
-      const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
+      const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
       const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }), footer: lane === "decide" ? picks.bar : null },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
-          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow, counting: work.waiting }) : null, list)));
+          only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
+            work.order.length > 1 && picks.live.size < work.order.length ? h(ui.Button, { key: "every", size: "sm", variant: "outline", onClick: picks.pickAll }, "Select all") : null,
+            h(ui.Button, { key: "all", size: "sm", variant: "ghost", onClick: () => { picks.clear(); setOnly(null); } }, "Show every review")) : null,
+          !only && link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow, counting: work.waiting }) : null, list)));
     }
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
@@ -496,6 +511,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   ctx.panels.register({
     id: "reviews", title: "Black 4 Reviews", order: 0,
     matches: (target) => Boolean(reviewUrl(target)),
+    // As the workspace panel: it can be put back beside a thread, and stays a side panel there.
+    addressable: true, inline: false,
     component: ReviewPanel,
     channelPlacement: "side",
     channelLauncher: function ReviewsLauncher({ available, toggle, pressed }) {
@@ -552,6 +569,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     }
     fallback?.();
   };
+  /** Beside the conversation on screen, as the job and document cards open. */
+  const openBeside = (url, open) => (bridge.openBeside ? bridge.openBeside(url, () => open?.(url)) : open?.(url));
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
@@ -560,6 +579,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       defaultCollapsed: false,
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+      openBeside: () => openBeside(url, open),
     });
   }
   /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
@@ -592,12 +612,18 @@ function reviewsPart(ctx, bridge, services = {}) {
     });
     if (!visibleUrls.length) return null;
     const defaultCollapsed = visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
-    return h(ui.Stack, { gap: 2 }, ...visibleUrls.map((url) => h(InlineReviewCard, {
+    const together = reviewSetLink(visibleUrls.map((url) => reviewLocator(url).assetId));
+    return h(ui.Stack, { gap: 2 },
+      visibleUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${visibleUrls.length} decisions` }, h(ui.MessageRow, {
+        avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${visibleUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
+        onOpen: () => openBeside(together, open), openLabel: "Open together" })) : null,
+      ...visibleUrls.map((url) => h(InlineReviewCard, {
       key: url,
       url,
       defaultCollapsed,
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+      openBeside: () => openBeside(url, open),
     })));
   }
   /** Buzz-native decision cards for pending `/r/...` review links (unless opted

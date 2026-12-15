@@ -1117,7 +1117,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
       avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
       h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
-  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, actions }) => {
+  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, expands = true, actions }) => {
     const media = thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
       : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null;
     const copy = h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
@@ -1125,7 +1125,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
         : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null);
     const body = onActivate
-      ? h("button", { type: "button", "aria-expanded": false, "aria-label": activateLabel, onClick: onActivate,
+      ? h("button", { type: "button", ...(expands ? { "aria-expanded": false } : {}), "aria-label": activateLabel, onClick: onActivate,
           style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem", padding: 0, border: 0, background: "transparent", color: "inherit", textAlign: "left", cursor: "pointer" } },
           media, copy)
       : h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem" } }, media, copy);

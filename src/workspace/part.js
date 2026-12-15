@@ -885,5 +885,11 @@ export function installWorkspace(ctx, options) {
       if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
   }
-  return { ...scope, dispose, syncCard, jobOpener, Launcher };
+  /** Opens a link in Buzz's right column, beside the conversation it was clicked in; `open` is the host's own opener,
+   * for when there is no conversation to put it beside. */
+  async function openBeside(url, open) {
+    if (editing(scope.snapshot())) return;
+    if (!await beside(null, null, url)) open?.();
+  }
+  return { ...scope, dispose, syncCard, jobOpener, openBeside, Launcher };
 }

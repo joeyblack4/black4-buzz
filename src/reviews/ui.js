@@ -515,8 +515,10 @@ function reviewScreens(React, store, bridge) {
   /** Buzz-native decision card rendered inside a chat message for pending
    * decisions only: already-approved, rejected, changes-requested, shelved, or
    * superseded items render nothing in chat (their inline link chip still opens
-   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed. */
-  function InlineReviewCard({ url, open, openFullView, defaultCollapsed = false }) {
+   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed.
+   * A collapsed card opens beside the chat (`openBeside`); Full view goes
+   * straight to the page (Joey, 2026-12-15). */
+  function InlineReviewCard({ url, open, openFullView, openBeside, defaultCollapsed = false }) {
     useStore();
     const link = useConnection();
     const locator = reviewLocator(url);
@@ -596,8 +598,9 @@ function reviewScreens(React, store, bridge) {
           subtitle: contextLine,
           thumbnail: toolMark ? null : thumbnail,
           avatar,
-          onActivate: expandInline,
-          activateLabel: `Expand ${headline}`,
+          onActivate: openBeside ?? expandInline,
+          activateLabel: openBeside ? `Open ${headline} beside the chat` : `Expand ${headline}`,
+          expands: !openBeside,
           actions: [
             destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
@@ -629,6 +632,7 @@ function reviewScreens(React, store, bridge) {
         destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
         h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
+        openBeside ? h(Button, { key: "beside", size: "sm", variant: "outline", title: "Open it beside the chat", onClick: openBeside }, "Side panel") : null,
         onFullView ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onFullView }, "Full view") : null),
     ];
     return h(DecisionCard, {

@@ -2409,6 +2409,7 @@ export function apply(ctx) {
     assignee: reviewsAssignee,
     workspace: !!businessWorkspace,
     openJob: (businessId, jobId) => businessWorkspace?.jobOpener?.(businessId, jobId) ?? null,
+    openBeside: (url, open) => (businessWorkspace?.openBeside ? void businessWorkspace.openBeside(url, open) : void open?.()),
     use: () => { const current = useBridgeState(); return { status: current.status, detail: current.detail, waiting: current.waiting, connect: reconnect,
       account: current.account?.email ? { email: String(current.account.email) } : null }; },
     // The person's own Sign out, the same one Settings → Black 4 runs: on every Reviews surface, not only there.
@@ -6048,7 +6049,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
       avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
       h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
-  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, actions }) => {
+  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, expands = true, actions }) => {
     const media = thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
       : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null;
     const copy = h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
@@ -6056,7 +6057,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
         : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null);
     const body = onActivate
-      ? h("button", { type: "button", "aria-expanded": false, "aria-label": activateLabel, onClick: onActivate,
+      ? h("button", { type: "button", ...(expands ? { "aria-expanded": false } : {}), "aria-label": activateLabel, onClick: onActivate,
           style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem", padding: 0, border: 0, background: "transparent", color: "inherit", textAlign: "left", cursor: "pointer" } },
           media, copy)
       : h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem" } }, media, copy);
@@ -7396,7 +7397,7 @@ const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejecte
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
 
 /** A review link as a locator, never an authority: `{ kind: "queue",
- * businessId? }` or `{ kind: "review", assetId, businessId?, itemKey?,
+ * businessId?, only? }` (`only`: just these reviews, as a message with several opens them) or `{ kind: "review", assetId, businessId?, itemKey?,
  * version? }`, or null for anything but the Black 4 review surface. */
 function reviewLocator(target) {
   const safe = reviewUrl(target);
@@ -7404,12 +7405,18 @@ function reviewLocator(target) {
   const url = new URL(safe);
   const businessId = url.searchParams.get("business") || undefined;
   const assetId = url.pathname.match(/^\/r\/([a-zA-Z0-9_-]+)/)?.[1];
-  if (!assetId) return { kind: "queue", ...(businessId ? { businessId } : {}) };
+  if (!assetId) {
+    const only = [...new Set((url.searchParams.get("only") ?? "").split(",").filter((id) => /^[a-zA-Z0-9_-]{1,100}$/.test(id)))].slice(0, 50);
+    return { kind: "queue", ...(businessId ? { businessId } : {}), ...(only.length ? { only } : {}) };
+  }
   const version = Number(url.searchParams.get("v"));
   return { kind: "review", assetId, ...(businessId ? { businessId } : {}),
     ...(url.searchParams.get("item") ? { itemKey: url.searchParams.get("item") } : {}),
     ...(Number.isInteger(version) && version > 0 ? { version } : {}) };
 }
+
+/** The address of a panel listing just these reviews. The web's Reviews ignores `only`. */
+const reviewSetLink = (assetIds) => `${REVIEWS_HOME}?only=${[...new Set(assetIds)].slice(0, 50).map(encodeURIComponent).join(",")}`;
 
 /** The link for one item, with its business so it opens without a lookup. */
 function reviewLink({ assetId, businessId, itemKey, version } = {}) {
@@ -8308,14 +8315,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
   /** One way to write each narrowing: nothing chosen is left out. */
-  const scopeOf = ({ businessId, goal, job, label } = {}) => ({ ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+  const scopeOf = ({ businessId, goal, job, label, only } = {}) => ({ ...(only?.length ? { only } : {}), ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
     ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
   const WHOLE = "{}";
   const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
   /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
    * the capped list and "Assigned to me" never says there are none. */
-  const listed = async (scope) => reviewQueueOf(await read("review_queue", { ...scope, ...QUEUE_ARGS }));
-  /** Reads the queue for one business, goal, job and/or job label (the server filters
+  const listed = async ({ only, ...scope }) => reviewQueueOf(await read("review_queue", { ...scope, ...(only ? { order: only, only: true } : {}), ...QUEUE_ARGS }));
+  /** Reads the queue for one business, goal, job and/or job label, or for named reviews (`only`) (the server filters
    * and counts: the queue is capped). None: the whole queue. */
   const readScoped = (asked) => {
     const scope = scopeOf(asked);
@@ -8329,7 +8336,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
-        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null)) throw new Error("Black 4 didn't narrow the decisions.");
+        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null) || (!!scope.only && data.only !== true)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
@@ -9403,8 +9410,10 @@ function reviewScreens(React, store, bridge) {
   /** Buzz-native decision card rendered inside a chat message for pending
    * decisions only: already-approved, rejected, changes-requested, shelved, or
    * superseded items render nothing in chat (their inline link chip still opens
-   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed. */
-  function InlineReviewCard({ url, open, openFullView, defaultCollapsed = false }) {
+   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed.
+   * A collapsed card opens beside the chat (`openBeside`); Full view goes
+   * straight to the page (Joey, 2026-12-15). */
+  function InlineReviewCard({ url, open, openFullView, openBeside, defaultCollapsed = false }) {
     useStore();
     const link = useConnection();
     const locator = reviewLocator(url);
@@ -9484,8 +9493,9 @@ function reviewScreens(React, store, bridge) {
           subtitle: contextLine,
           thumbnail: toolMark ? null : thumbnail,
           avatar,
-          onActivate: expandInline,
-          activateLabel: `Expand ${headline}`,
+          onActivate: openBeside ?? expandInline,
+          activateLabel: openBeside ? `Open ${headline} beside the chat` : `Expand ${headline}`,
+          expands: !openBeside,
           actions: [
             destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
@@ -9517,6 +9527,7 @@ function reviewScreens(React, store, bridge) {
         destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
         h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
+        openBeside ? h(Button, { key: "beside", size: "sm", variant: "outline", title: "Open it beside the chat", onClick: openBeside }, "Side panel") : null,
         onFullView ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onFullView }, "Full view") : null),
     ];
     return h(DecisionCard, {
@@ -10683,7 +10694,13 @@ function reviewsPart(ctx, bridge, services = {}) {
   // business, one for what is chosen. Until that one arrives, what is loaded is
   // narrowed by each review's own goals; a job or label waits for its answer,
   // so a list never shows (or approves) work from outside it.
-  const worked = (businessId, assignee = view.assignee) => {
+  const worked = (businessId, assignee = view.assignee, only = null) => {
+    // Named reviews are the whole list: no menu narrows them, and the business's queue never stands in for them.
+    if (only) {
+      const scope = { only }, queue = store.scopedQueue(scope), error = queue ? null : store.scopedError(scope);
+      return { choices: { goals: null, jobs: null, labels: null }, goal: REVIEW_ALL_GOALS, job: REVIEW_ANY, label: REVIEW_ANY, scope, queue, waiting: !queue, error, exact: !!queue,
+        order: queue ? reviewShown(queue) : [] };
+    }
     const base = businessId ? store.scopedQueue({ businessId }) : store.queue;
     const at = businessId ?? "";
     const all = { goals: reviewGoalChoices(base), jobs: reviewNamedChoices(base?.jobs), labels: base?.total ? reviewNamedChoices(base.labels, { none: true }) : [] };
@@ -10705,13 +10722,14 @@ function reviewsPart(ctx, bridge, services = {}) {
     return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected, assignee = view.assignee) => {
-    const work = worked(businessId, assignee);
+  const useWorked = (businessId, connected, assignee = view.assignee, only = null) => {
+    const work = worked(businessId, assignee, only);
     React.useEffect(() => {
       if (!connected) return;
+      if (only) { store.readScoped(work.scope).catch(() => {}); return; }
       if (businessId && !store.scopedQueue({ businessId })) store.readScoped({ businessId }).catch(() => {});
       if (work.goal !== REVIEW_ALL_GOALS || work.job !== REVIEW_ANY || work.label !== REVIEW_ANY) store.readScoped(work.scope).catch(() => {});
-    }, [businessId ?? "", work.goal, work.job, work.label, connected]);
+    }, [businessId ?? "", work.goal, work.job, work.label, connected, only?.join(",") ?? ""]);
     return work;
   };
   /** Chooses a goal, job or label (`kind`: "goals", "jobs" or "labels") for one business. */
@@ -10744,9 +10762,9 @@ function reviewsPart(ctx, bridge, services = {}) {
   /** Next, previous and the position for `entry`, in what the filters show.
    * On the Follow-up list (`lane: "follow"`) an item there steps through that
    * list; a decision left open still steps to the next decision. */
-  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide") {
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null) {
     useStore();
-    const work = worked(businessId, assignee);
+    const work = worked(businessId, assignee, only);
     const follow = lane === "follow" ? reviewFollowUps(work.queue, { businessId, goal: work.goal, assignee }) : null;
     const followOrder = follow ? [...follow.stuck.entries, ...follow.open.entries] : [];
     const order = entry && reviewStep(followOrder, entry).found ? followOrder : work.order;
@@ -10782,6 +10800,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const clear = () => { setPicked(new Set()); setBulkReject(null); };
     // Picks that left the queue (decided) drop out of the selection.
     const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
+    const pickAll = () => setPicked(new Set(order.map((entry) => entry.id)));
     const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
     const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
     const [, tick] = React.useState(0);
@@ -10821,7 +10840,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
         h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
     }
-    return { live, pick, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
+    return { live, pick, pickAll, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
   }
 
   // ---- the dock page: the list beside the item, as Activity -------------------
@@ -10958,12 +10977,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     // The queue opens where Reviews is (the open community's business), unless the link names one.
     const [chosen, setFilter] = React.useState(locator?.kind === "queue" && locator.businessId ? locator.businessId : view.filter);
     const filter = workspaceBusiness?.businessId ?? chosen;
+    // A message with several reviews opens just those, until the person asks for everything.
+    const [only, setOnly] = React.useState(locator?.only ?? null);
     const [lane, setLane] = React.useState(params?.lane === "follow" ? "follow" : "decide");
     const [unsaved, setUnsaved] = React.useState(false);
     React.useEffect(() => {
       const next = reviewLocator(target);
       setEntry(next?.kind === "review" ? next : null);
       if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
+      setOnly(next?.only ?? null);
     }, [target]);
     const current = useView();
     const assignee = current.assignee;
@@ -10975,10 +10997,10 @@ function reviewsPart(ctx, bridge, services = {}) {
       seenHost.current = current.community.host;
       setFilter(current.community.filter);
     }, [current.community?.host]);
-    const step = useStepping(entry, setEntry, filter, assignee, lane);
+    const step = useStepping(entry, setEntry, filter, assignee, lane, only);
     const { link, queue: fullQueue, error, retry } = useQueue();
     const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
-    const work = useWorked(filter, link.status === "connected", assignee);
+    const work = useWorked(filter, link.status === "connected", assignee, only);
     const picks = usePicks(work.order);
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.
@@ -10990,6 +11012,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
+      else if (only) list = work.waiting ? narrowing(work) : h(QueueList, { queue: work.queue, onOpen: setEntry, filters: false, picked: picks.live, onPick: picks.pick, notes: picks.notes });
       else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
       else if (!queue && workspaceBusiness && store.scopedError({ businessId: filter })) list = h(ui.Failure, {
         message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
@@ -10998,13 +11021,16 @@ function reviewsPart(ctx, bridge, services = {}) {
         ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
       else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes });
       // The whole queue's total, else the server's total for what is shown.
-      const waiting = assignee === REVIEW_ASSIGNEE_ALL && work.exact ? work.queue?.total : work.order.length;
+      const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
       const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => bridge.queue.refresh() })] }), footer: lane === "decide" ? picks.bar : null },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
-          link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow, counting: work.waiting }) : null, list)));
+          only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
+            work.order.length > 1 && picks.live.size < work.order.length ? h(ui.Button, { key: "every", size: "sm", variant: "outline", onClick: picks.pickAll }, "Select all") : null,
+            h(ui.Button, { key: "all", size: "sm", variant: "ghost", onClick: () => { picks.clear(); setOnly(null); } }, "Show every review")) : null,
+          !only && link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow, counting: work.waiting }) : null, list)));
     }
     surface = { next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
@@ -11040,6 +11066,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   ctx.panels.register({
     id: "reviews", title: "Black 4 Reviews", order: 0,
     matches: (target) => Boolean(reviewUrl(target)),
+    // As the workspace panel: it can be put back beside a thread, and stays a side panel there.
+    addressable: true, inline: false,
     component: ReviewPanel,
     channelPlacement: "side",
     channelLauncher: function ReviewsLauncher({ available, toggle, pressed }) {
@@ -11096,6 +11124,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     }
     fallback?.();
   };
+  /** Beside the conversation on screen, as the job and document cards open. */
+  const openBeside = (url, open) => (bridge.openBeside ? bridge.openBeside(url, () => open?.(url)) : open?.(url));
   function ReviewPreview({ url, open }) {
     const link = useConnection();
     if (link.status !== "connected") return h(ui.MessageCard, { label: "Black 4 review" }, h(NotConnected, { link, compact: true }));
@@ -11104,6 +11134,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       defaultCollapsed: false,
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+      openBeside: () => openBeside(url, open),
     });
   }
   /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
@@ -11136,12 +11167,18 @@ function reviewsPart(ctx, bridge, services = {}) {
     });
     if (!visibleUrls.length) return null;
     const defaultCollapsed = visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
-    return h(ui.Stack, { gap: 2 }, ...visibleUrls.map((url) => h(InlineReviewCard, {
+    const together = reviewSetLink(visibleUrls.map((url) => reviewLocator(url).assetId));
+    return h(ui.Stack, { gap: 2 },
+      visibleUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${visibleUrls.length} decisions` }, h(ui.MessageRow, {
+        avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${visibleUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
+        onOpen: () => openBeside(together, open), openLabel: "Open together" })) : null,
+      ...visibleUrls.map((url) => h(InlineReviewCard, {
       key: url,
       url,
       defaultCollapsed,
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
+      openBeside: () => openBeside(url, open),
     })));
   }
   /** Buzz-native decision cards for pending `/r/...` review links (unless opted
@@ -28200,6 +28237,12 @@ export function installWorkspace(ctx, options) {
       if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
   }
-  return { ...scope, dispose, syncCard, jobOpener, Launcher };
+  /** Opens a link in Buzz's right column, beside the conversation it was clicked in; `open` is the host's own opener,
+   * for when there is no conversation to put it beside. */
+  async function openBeside(url, open) {
+    if (editing(scope.snapshot())) return;
+    if (!await beside(null, null, url)) open?.();
+  }
+  return { ...scope, dispose, syncCard, jobOpener, openBeside, Launcher };
 }
 // ---- end workspace ----

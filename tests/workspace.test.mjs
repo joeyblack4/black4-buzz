@@ -467,7 +467,8 @@ test("Core opens beside the last scoped chat from a feature page and forgets it 
 test("a review's job opens beside the chat on screen, else on its page, and only in its own business", async () => {
   const sim = harness();
   let target = null, panel;
-  const seen = [], viewer = "a".repeat(64), origin = a.buzzCommunity.communityId;
+  let viewer = "a".repeat(64);
+  const seen = [], origin = a.buzzCommunity.communityId;
   const navigation = { snapshot: () => ({ entry: { target } }), subscribe: () => () => {}, async open(t) { seen.push(t); return { status: "opened" }; } };
   const ctx = { ...sim.ctx, effect() {}, relay: { snapshot: () => ({ viewer, origin }) },
     react: { createElement: (type, props) => ({ type, props }), useSyncExternalStore: (_, read) => read() },
@@ -488,6 +489,14 @@ test("a review's job opens beside the chat on screen, else on its page, and only
   const page = seen.pop();
   assert.equal(page.pageId, "workspace");
   assert.deepEqual(page.route.params, { job: "sw_1", business: a.businessId, tab: "jobs" });
+  // A review card's link: beside the chat it was clicked in, and the host's own opener only when there is none to keep.
+  const review = "https://app.black4.ai/r/rv_1", plain = [];
+  target = { kind: "conversation", channelId: "one", scope: { viewer, communityOrigin: origin } };
+  await scope.openBeside(review, () => plain.push(review));
+  assert.deepEqual([seen.at(-1).channelId, seen.pop().detail.target, plain.length], ["one", review, 0]);
+  viewer = "d".repeat(64);
+  await scope.openBeside(review, () => plain.push(review));
+  assert.deepEqual([seen.length, plain], [0, [review]]);
   scope.dispose();
 });
 

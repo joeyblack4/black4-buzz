@@ -437,12 +437,17 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   view = renderThree();
   assert.equal(a.button(view, "Approve"), null, "back to collapsed strip after Collapse");
 
-  // Clicking the collapsed row body itself also expands it inline.
-  const rowButton = a.find(view, (node) => node.type === "button" && node.props?.["aria-label"] === "Expand Change the hero?");
-  assert.ok(rowButton, "collapsed row body is clickable to expand");
+  // Clicking the collapsed row itself opens that review beside the chat, as the job and document cards do.
+  const rowButton = a.find(view, (node) => node.type === "button" && node.props?.["aria-label"] === "Open Change the hero? beside the chat");
+  assert.equal(rowButton.props["aria-expanded"], undefined, "it opens something, it doesn't expand");
+  openedFallback.length = 0;
   rowButton.props.onClick();
-  view = renderThree();
-  assert.ok(a.button(view, "Approve"), "row click expands inline");
+  assert.deepEqual(openedFallback, [LINK]);
+  assert.equal(navCalls.length, 2, "and never the full page");
+  assert.equal(a.button(renderThree(), "Approve"), null, "the card in the chat stays as it was");
+  // Several in one message open together.
+  a.button(view, "Open together").props.onClick();
+  assert.deepEqual(openedFallback.slice(1), ["https://app.black4.ai/reviews?only=rv_bakery"]);
 
   // Already-approved (waiting to run or done), rejected, changes-requested, or shelved reviews never draw inline cards in chat.
   const b = await app(t, { stateful: true });
@@ -488,6 +493,8 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   assert.match(c.label(mixedView), /Change the price\?/, "the one pending review still renders");
   assert.doesNotMatch(c.label(mixedView), /Change the hero\?/, "approved review is omitted from chat");
   assert.doesNotMatch(c.label(mixedView), /Change the footer\?/, "rejected review is omitted from chat");
+  assert.equal(c.button(mixedView, "Open together"), null, "one decision left: nothing to open together");
+  assert.ok(c.button(mixedView, "Side panel"), "an open card can be read beside the chat too");
   assert.ok(c.button(mixedView, "Approve"), "single pending review starts expanded even when paired with 2 decided links");
 
   // A review-level link (no item param) targets the remaining pending item, then disappears once that last item is approved.
@@ -1020,4 +1027,35 @@ test("with nothing waiting at all there is no Label menu to choose from", async 
   const a = await app(t, { stateful: true, queue: (value) => ({ ...value, reviews: [], total: 0, listed: 0, labels: [{ id: "jl_ads", name: "Google Ads", reviews: 0, mine: 0 }] }) });
   a.panel("https://app.black4.ai/reviews"); await settle(); await settle();
   assert.doesNotMatch(a.label(a.panel("https://app.black4.ai/reviews")), /All labels/);
+});
+
+test("a message's reviews open together in the side panel: just those, all of them picked at once, then approved", async (t) => {
+  let narrowed = true;
+  const a = await app(t, { stateful: true, queue: (value, args) => {
+    const [own] = value.reviews, [item] = own.items;
+    const all = { reviews: [...value.reviews, { ...own, assetId: "rv_other", items: [{ ...item, key: "other", title: "Other decision" }] }], total: 3, listed: 3 };
+    if (!args.only) return { ...value, ...all };
+    return { ...value, ...(narrowed ? { only: true } : all) };
+  } });
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews?only=rv_bakery,%3Cbad%3E" }, children: [] });
+  narrowed = false;
+  panel(); for (let n = 0; n < 4; n++) await settle();
+  assert.match(a.label(panel()), /Could not load decisions\./, "a whole queue is never shown as one message's");
+  narrowed = true;
+  a.button(panel(), "Try again").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  const asked = a.reviews.calls.filter((call) => call.name === "review_queue").at(-1).args;
+  assert.deepEqual([asked.order, asked.only, asked.kind], [["rv_bakery"], true, "review"]);
+  let view = panel();
+  assert.match(a.label(view), /From this message/);
+  assert.match(a.label(view), /Change hero/);
+  assert.doesNotMatch(a.label(view), /Other decision|All jobs|Assigned to me/, "nothing else, and no menus over a list this short");
+  a.button(view, "Select all").props.onClick();
+  view = panel();
+  assert.equal(a.button(view, "Select all"), null);
+  assert.ok(a.button(view, "Approve 2"));
+  a.button(view, "Show every review").props.onClick();
+  view = panel();
+  assert.equal(a.button(view, "Approve 2"), null, "what was picked belonged to the other list");
+  assert.doesNotMatch(a.label(view), /From this message/);
 });

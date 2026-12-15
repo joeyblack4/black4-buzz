@@ -44,6 +44,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 export const BUILDERLAB = "https://app.builderlab.xyz/api/goose";
 const ASSERTION_PATH = "/v1/nip-fi/agent-assertion";
 const GRANT_PATH = "/v1/nip-fi/agent-grant";
+const SESSION_PATH = "/v1/session";
 const TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SESSION_TOKEN = "urn:nostr:params:oauth:token-type:nip-fa-session";
 const GRANT_TOKEN = "urn:nostr:params:oauth:token-type:nip-fi-agent-grant";
@@ -168,8 +169,11 @@ export function assertions({ key, relay, grantFile, rejectedFile = path.join(pat
 /**
  * The agent grant for `key` under the owner's sign-in `session` and NIP-OA
  * `authTag` (block/buzz docs/nips/NIP-FA.md "Agent grant"): the session goes
- * only in the form, never in an Authorization header, and every attempt
- * carries a fresh NIP-98 proof. Errors never carry the session.
+ * only in the form on the grant exchange, never in an Authorization header,
+ * and every attempt carries a fresh NIP-98 proof. If the exchange fails with
+ * `invalid_grant`, checks `/v1/session` once so a revoked or expired owner
+ * session reports `session_required`/`session_expired` instead of looking like
+ * an agent refusal. Errors never carry the session.
  */
 export async function enroll({ key, authTag, session, issuer = BUILDERLAB, fetchImpl = fetch, now = () => Date.now() / 1000 }) {
   const refuse = (code, message) => Object.assign(new Error(message), { code });
@@ -191,6 +195,22 @@ export async function enroll({ key, authTag, session, issuer = BUILDERLAB, fetch
   try { json = JSON.parse(text); } catch {}
   if (response.status !== 200) {
     const code = typeof json?.error === "string" && /^[a-z_]{1,40}$/.test(json.error) ? json.error : `http_${response.status}`;
+    if (code === "invalid_grant") {
+      let sessionCode = null;
+      try {
+        const check = await fetchImpl(base + SESSION_PATH, {
+          method: "GET", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT),
+          headers: { authorization: `Bearer ${session}`, accept: "application/json" },
+        });
+        if (check.status === 401) {
+          let checkJson = null;
+          try { checkJson = JSON.parse(await check.text()); } catch {}
+          sessionCode = typeof checkJson?.error === "string" && /^(session_required|session_expired|invalid_session)$/.test(checkJson.error)
+            ? checkJson.error : "session_expired";
+        }
+      } catch {}
+      if (sessionCode) throw refuse(sessionCode, `Builderlab refused the sign-in session (${response.status} ${code})`);
+    }
     throw refuse(code, `Builderlab refused the agent grant (${response.status} ${code})`);
   }
   if (json?.issued_token_type !== GRANT_TOKEN || json?.token_type !== "N_A") throw refuse("bad_grant", "Builderlab answered with another kind of token");

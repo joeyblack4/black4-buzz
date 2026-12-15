@@ -12,6 +12,8 @@ const PRESENTED_LINK = `${LINK}&card=1`;
 async function app(t, options = {}) {
   const { apply, signInStore } = await freshPlugin();
   const reviews = fakeReviews(options.reviews);
+  // `queue`: changes what review_queue answers (approved work still open, say).
+  if (options.queue) { const answer = reviews.queue; reviews.queue = (args) => options.queue(answer(args), args); }
   const authkit = fakeAuthKit();
   const mcp = fakeMcp(authkit, { answer: reviews.answer((message) => message.params?.name === "whoami"
     ? { result: { content: [{ type: "text", text: '{"kind":"staff","email":"operator@example.test"}' }] } }
@@ -326,7 +328,7 @@ test("the message card: 1-2 review links start expanded with inline Approve, Und
   assert.match(words, /Goal: More spring orders/, "goal chip in header");
   assert.match(words, /copy-bot · Mira/, "maker byline in header");
   assert.match(words, /Asked by Weekly refresh/, "origin in header");
-  assert.match(words, /Updates Shopify/, "destination chip in header");
+  assert.match(words, /Updates Shopify/, "destination chip under the title");
   assert.match(words, /Waiting for you/, "live state badge in header");
   assert.match(words, /Change the hero\?/, "first review headline");
   assert.match(words, /Change the price\?/, "second review headline");
@@ -570,6 +572,21 @@ test("an open decision says what approving writes to and which of the review's d
   assert.match(a.label(view), /Decision 2 of 2 in Winter menu/);
 });
 
+test("feedback you started is still there when you come back to the decision, and Cancel lets it go", async (t) => {
+  const PRICE = "https://app.black4.ai/r/rv_bakery?v=1&item=price";
+  const a = await app(t, { stateful: true });
+  const box = (view) => a.find(view, (node) => node.type === "textarea");
+  a.button(await a.shown(), "Ask for changes").props.onClick(); await settle();
+  box(a.panel()).props.onChange({ target: { value: "Use the summer photo" } }); await settle();
+  assert.equal(box(await a.shown(PRICE)), null, "another decision starts clean");
+  a.panel(); await settle(); a.panel(); await settle();
+  assert.equal(box(a.panel())?.props.value, "Use the summer photo");
+  a.button(a.panel(), "Cancel").props.onClick(); await settle();
+  await a.shown(PRICE); a.panel(); await settle(); a.panel(); await settle();
+  assert.equal(box(a.panel()), null);
+  assert.equal(decided(a).length, 0);
+});
+
 test("the Customer menu: every business the server counts, with its count; choosing one asks the server and opens its first decision", async (t) => {
   const businesses = [
     { businessId: "business-crumb", businessName: "Crumb & Co", decisions: 47 },
@@ -728,7 +745,8 @@ test("Black 4 system object reviews show the Black 4 logo and target label in bo
   const detail = await a.shown();
   assert.match(a.label(detail), /Updates Black 4 · Jobs/, "detail view explicitly identifies the Black 4 system object");
   const detailLogos = a.all(detail, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
-  assert.ok(detailLogos.length >= 2, "detail view renders the Black 4 logo in header and context chip");
+  assert.equal(a.label(detail).match(/Updates Black 4 · Jobs/g).length, 1, "said once, under the title");
+  assert.ok(detailLogos.length >= 1, "with the Black 4 logo");
 
   a.page();
   await settle();
@@ -751,4 +769,121 @@ test("Reviews does not register a redundant Decisions sidebar section", async (t
   assert.ok(a.registered.page, "Reviews page remains registered");
   assert.ok(a.registered.panel, "Reviews panel remains registered");
   assert.ok(a.registered.accessory, "inline review cards remain registered");
+});
+
+// ---- Follow-up: approved work that isn't finished, apart from the decisions ----
+const REPORT = "Blocked: writing metafield custom.menu_line returned 409 because the published theme revision no longer matches the approved one.";
+const followUps = (count, extra = {}) => Array.from({ length: count }, (_, n) => ({ decisionId: `dec_f${n}`, businessId: "business-crumb", businessName: "Crumb & Co",
+  assetId: `rv_follow${n}`, key: "main", title: `Approved change ${n + 1}`, age: `${n + 1}d`, note: REPORT, waitingOn: n ? null : "Menu agent", ...extra }));
+const lanes = (a, view) => a.all(view, (node) => node.props?.role === "tab").map((node) => a.label(node));
+const lane = (a, view, name) => a.find(view, (node) => node.props?.role === "tab" && a.label(node).startsWith(name));
+
+test("nothing to decide: the list says so and points to the unfinished approved work, which keeps its own list", async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, total: 0, listed: 0, reviews: [], blocked: followUps(19), blockedTotal: 19 }) });
+  await settle();
+  let view = a.page(); await settle();
+  view = a.page();
+  assert.deepEqual(lanes(a, view), ["To decide · 0", "Not finished · 19"]);
+  assert.equal(a.label(view).match(/Nothing to decide/g).length, 1, "said once");
+  assert.doesNotMatch(a.label(view), /All caught up/, "not while approved work is unfinished");
+  assert.doesNotMatch(a.label(view), /Approved change/, "approved work is not among the decisions");
+  assert.match(a.label(view), /19 approved items aren't finished yet\./);
+  a.button(view, "See follow-up").props.onClick();
+  view = a.page();
+  assert.match(a.label(view), /Already approved\. An agent still has to finish these\./);
+  assert.equal(a.all(view, (node) => /^Approved change \d+$/.test(a.label(node)) && !node.children.some((child) => child?.type)).length > 18, true, "every one listed");
+  assert.match(a.label(view), /Waiting on Menu agent/);
+  assert.doesNotMatch(a.label(view), /metafield|409/, "the technical report stays out of the list");
+});
+
+test("both lists: every row leads with a tile, and the long text stays for the opened item", async (t) => {
+  const long = "Publish the spring menu page with the new sourdough range, updated allergens and the catering call to action";
+  const brief = "The spring menu changed on Monday and the page still shows winter items, so customers ask for bread the bakery no longer makes and leave.";
+  const item = (key, title, extra) => ({ key, version: 1, title, action: "x", age: "2d", brief, ...extra });
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, reviews: [{ ...queue.reviews[0], assetId: "rv_rows", title: "Spring menu", items: [
+    item("a", long, { workType: "storefront_content", targets: [{ key: "shopify", name: "Shopify" }] }), item("b", "Import contacts", { workType: "crm_update" }), item("c", "No kind at all", {}) ] }],
+  blocked: followUps(3).map((entry, n) => ({ ...entry, title: n ? "Same title" : long, reviewTitle: `Job review: Sweep ${n} (v2)`, ...(n ? {} : { targets: [{ key: "shopify", name: "Shopify" }] }) })), blockedTotal: 3 }) });
+  await settle();
+  a.page(); await settle();
+  const tiles = (view, count) => {
+    const rows = a.all(view, (node) => node.type === "button" && a.all(node, (child) => child.type === "strong").length === 1 && /\d (day|hour|min)|\dd/.test(a.label(node)));
+    assert.equal(rows.length, count);
+    for (const row of rows) assert.ok(a.all(row, (node) => node.type === "img" || node.type === "svg").length >= 1, `a leading tile: ${a.label(row)}`);
+    return rows.map((row) => a.label(row)).join("\n");
+  };
+  const decide = tiles(a.page(), 3);
+  assert.match(decide, /Publish the spring menu page with the new sourdough range, updated…/);
+  assert.doesNotMatch(decide, /no longer makes|call to action/, "the rest is on the opened item");
+  lane(a, a.page(), "Not finished").props.onClick();
+  const follow = tiles(a.page(), 3);
+  assert.match(follow, /Sweep 1 · No agent assigned/); assert.match(follow, /Sweep 2 · No agent assigned/, "two with one title are told apart");
+  assert.doesNotMatch(follow, /Sweep 0|call to action|409/);
+});
+
+test("only finished work: All caught up, and no Follow-up tab", async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, total: 0, listed: 0, reviews: [] }) });
+  await settle();
+  a.page(); await settle();
+  const view = a.page();
+  assert.deepEqual(lanes(a, view), []);
+  assert.match(a.label(view), /All caught up/);
+});
+
+test("looking at Follow-up keeps the open decision, its Undo and the count", async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, blocked: followUps(2), blockedTotal: 44 }) });
+  await settle();
+  a.page(); await settle(); a.page(); await settle();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  let view = a.page();
+  assert.deepEqual(lanes(a, view), ["To decide · 2", "Not finished · 44"], "the server's count, not the two it listed");
+  a.button(view, "Approve").props.onClick();
+  lane(a, a.page(), "Not finished").props.onClick();
+  view = a.page();
+  assert.match(a.label(view), /Change the hero\?/, "the decision stays open beside the list");
+  assert.match(a.label(view), /Showing 2 of 44\./);
+  assert.match(a.label(view), /Approving in 8 s/);
+  a.button(view, "Undo").props.onClick();
+  t.mock.timers.tick(9000); await settle();
+  assert.equal(decided(a).length, 0, "Undo still undoes");
+  lane(a, a.page(), "To decide").props.onClick();
+  view = a.page();
+  assert.ok(a.button(view, "Approve"), "and the decision is still there to make");
+});
+
+test("an approved item that couldn't finish explains itself in a sentence; the agent's report is one click away", async (t) => {
+  const a = await app(t, { queue: (queue) => ({ ...queue, reviews: [], total: 0, blocked: followUps(1, { assetId: "rv_bakery", key: "hero" }) }) });
+  Object.assign(a.reviews.review.items[0], { decidable: false, status: "decided",
+    decision: { verdict: "approved", decidedAt: "2026-11-18T00:00:00Z", executionStatus: "blocked", releaseOutcome: "did_not_go_live", completedAt: null, reviewer: "Sam Rivera", feedback: null, executedBy: null } });
+  const view = await a.shown();
+  const words = a.label(view);
+  assert.match(words, /Approved by Sam Rivera · couldn't finish/);
+  assert.match(words, /The agent couldn't make this change, so it isn't live\. Your team's approval is saved, so there's nothing to decide here\. Waiting on Menu agent\./);
+  assert.equal(a.button(view, "Approve"), null);
+  const report = a.find(view, (node) => node.type === "button" && a.label(node) === "What the agent reported");
+  assert.ok(report);
+  assert.equal(report.props["aria-expanded"], false, "closed until asked for");
+});
+
+test("a workspace follow-up keeps its item across panel changes and Back clears the item", async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, blocked: followUps(2), blockedTotal: 2 }) });
+  let commands;
+  const registerCommands = next => { commands = next; };
+  const props = { workspaceBusiness: { businessId: "business-crumb" }, registerCommands };
+  const page = () => a.expand({ type: a.registered.page.component, props, children: [] });
+  await settle(); page(); await settle(); page(); await settle();
+  assert.deepEqual(commands.getParams(), {}, "the automatic preview does not hide the list on a small screen");
+  lane(a, page(), "Not finished").props.onClick();
+  const row = a.find(page(), node => node.type === "button" && a.label(node).includes("Approved change 2"));
+  row.props.onClick();
+  const view = page();
+  assert.ok(a.find(view, n => n.props?.["aria-label"] === "More"));
+  const params = commands.getParams();
+  assert.deepEqual(params, { lane: "follow", asset: "rv_follow1", item: "main" });
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { ...props, params,
+    target: "https://app.black4.ai/r/rv_follow1?business=business-crumb&item=main" }, children: [] });
+  const back = a.find(panel(), n => n.type === "button" && a.label(n).trim() === "All reviews");
+  back.props.onClick();
+  assert.ok(lane(a, panel(), "Not finished"));
+  assert.deepEqual(commands.getParams(), { lane: "follow" });
+  assert.equal(decided(a).length, 0);
 });

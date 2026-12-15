@@ -1,0 +1,1507 @@
+// ---- Black 4 Context: Buzz UI kit screens -----------------------------------
+// Drawn strictly with kit/buzz-ui.js + Buzz's native Markdown, DocumentEditor and Dialog.
+// Zero className, zero inline style, zero raw HTML controls.
+
+function contextScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const HostMarkdown = helpers.Markdown ?? null;
+  const HostDocumentEditor = helpers.DocumentEditor ?? null;
+  const HostDialog = helpers.Dialog ?? null;
+  const workStore = helpers.workStore ?? null;
+
+  // A sidebar or another card can finish loading between render and subscription.
+  const snapshot = () => store.revision;
+  const useStoreTick = () => React.useSyncExternalStore(store.subscribe, snapshot, snapshot);
+
+  function ContextMarkdown({ content, session }) {
+    const text = String(content ?? "");
+    if (!text.trim()) return h(ui.EmptyState, { glyph: "edit", title: "Empty document", description: "Edit this document to add content.", frame: "none" });
+    if (HostMarkdown) return h(HostMarkdown, { content: text, session, scale: "document" });
+    return h(ui.Stack, { gap: 2 }, ...text.split(/\n\s*\n/).map((part, i) => h(React.Fragment, { key: i }, ui.Paragraph(part))));
+  }
+
+  function DialogFrame({ title, close, children }) {
+    if (HostDialog) {
+      return h(HostDialog, {
+        open: true,
+        title,
+        onOpenChange: (open) => { if (!open) close?.(); },
+        dismissOnOutsideClick: false,
+      }, children);
+    }
+    return h(ui.Notice, { title },
+      h(ui.Stack, { gap: 4 },
+        children,
+        h(ui.Actions, null, h(ui.Button, { variant: "outline", onClick: close }, "Close"))));
+  }
+
+  // ---- Inline Document Editor (Create, Upload, Edit, Template, Rename) -------
+  function ContextDocEditor({
+    businessId,
+    initial = {},
+    existingDoc = null,
+    compact = false,
+    onSaved,
+    onCancel,
+    onReloadLatest,
+    onUnsaved,
+  }) {
+    const isCreate = !existingDoc;
+    const [createMode, setCreateMode] = React.useState(initial.upload ? "upload" : "write");
+    const [group, setGroup] = React.useState(
+      initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context"),
+    );
+    const [pickedGroup, setPickedGroup] = React.useState(Boolean(initial.group));
+    const [path, setPath] = React.useState(initial.path ?? existingDoc?.path ?? "");
+    const [pathEdited, setPathEdited] = React.useState(Boolean(initial.path || existingDoc?.path));
+    const [title, setTitle] = React.useState(initial.title ?? existingDoc?.title ?? "");
+    const [body, setBody] = React.useState(initial.body ?? existingDoc?.body ?? "");
+    const [note, setNote] = React.useState(initial.note ?? "");
+    const [audience, setAudience] = React.useState(
+      initial.audience ?? (contextIsInternal(existingDoc) ? "internal" : "customer"),
+    );
+    const [summary, setSummary] = React.useState("");
+    const [pickedFile, setPickedFile] = React.useState(null); // { name, contentType, sizeBytes, sizeLabel, bytes }
+    const [fileError, setFileError] = React.useState("");
+    const [editorSource, setEditorSource] = React.useState(false);
+    const [editorLinkOpen, setEditorLinkOpen] = React.useState(false);
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+    const [conflict, setConflict] = React.useState(false);
+
+    useUnsavedText(React, onUnsaved, !!pickedFile || !!summary.trim()
+      || title !== (initial.title ?? existingDoc?.title ?? "")
+      || body !== (initial.body ?? existingDoc?.body ?? "")
+      || path !== (initial.path ?? existingDoc?.path ?? "")
+      || note !== (initial.note ?? ""));
+
+    const derivedPath = isCreate && !pathEdited
+      ? contextPathForDraft({
+          title,
+          group,
+          audience,
+          fileName: pickedFile?.name || "",
+        })
+      : path;
+    const effectivePath = (pathEdited ? path : derivedPath).trim();
+    const isRestrictedPath = (p) => /^internal\//i.test(p) || /^sources\/meetings\//i.test(p);
+    // Lock visibility ONLY when an existing doc or manually edited path is restricted,
+    // or when the user explicitly chose the Meetings section. An untouched auto-derived
+    // draft switching Customer -> Staff only -> Customer must switch back freely.
+    const pathLockedInternal = Boolean(
+      (existingDoc && (isRestrictedPath(existingDoc.path || "") || contextDocGroup(existingDoc) === "Meetings"))
+      || (pathEdited && isRestrictedPath(path.trim()))
+      || (isCreate && group === "Meetings"),
+    );
+    const effectiveAudience = pathLockedInternal ? "internal" : audience;
+
+    const metadata = { version: 1, groups: [group], links: [] };
+    const destination = [helpers.businessName, group, helpers.staff ? (effectiveAudience === "internal" ? "Staff only" : "Shared with business") : null].filter(Boolean).join(" · ");
+    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || existingDoc?.file);
+    const ready = valid && !!effectivePath && (!isCreate || !!title.trim() || pathEdited);
+    const changeBody = next => { setBody(next); setError(""); };
+    const handleFilePick = async (rawFile) => {
+      setFileError("");
+      setError("");
+      if (!rawFile) return;
+      const sizeBytes = Number(rawFile.size ?? 0);
+      if (!sizeBytes) { setFileError("Choose a nonempty file."); return; }
+      if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
+        setFileError(`File is ${contextFormatBytes(sizeBytes)} — max upload size is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB.`);
+        return;
+      }
+      try {
+        const buffer = typeof rawFile.arrayBuffer === "function"
+          ? await rawFile.arrayBuffer()
+          : await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(reader.result);
+              reader.onerror = () => reject(new Error("Could not read file."));
+              reader.readAsArrayBuffer(rawFile);
+            });
+        const bytes = new Uint8Array(buffer);
+        const fileName = String(rawFile.name || "document");
+        const contentType = String(rawFile.type || "application/octet-stream");
+        setPickedFile({
+          name: fileName,
+          contentType,
+          sizeBytes: bytes.byteLength,
+          sizeLabel: contextFormatBytes(bytes.byteLength),
+          bytes,
+        });
+        if (!title.trim()) {
+          setTitle(fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
+        }
+      } catch (err) {
+        setFileError(String(err?.message ?? err ?? "Could not read file."));
+      }
+    };
+
+    const save = async (event) => {
+      event?.preventDefault?.();
+      if (saving) return;
+      if (isCreate && !title.trim() && !pathEdited) { setError("Give this document a title."); return; }
+      if (!effectivePath) { setError("Enter a title or document path before saving."); return; }
+      if (isCreate && createMode === "upload") {
+        if (!pickedFile) { setError("Choose a file to upload (PDF, Word, Markdown, CSV, or text)."); return; }
+        setSaving(true);
+        setError("");
+        setConflict(false);
+        try {
+          const saved = await store.uploadDocument({
+            businessId,
+            path: effectivePath,
+            title: title.trim() || pickedFile.name.replace(/\.[^.]+$/, ""),
+            // A supplied body replaces the extracted text on the server.
+            description: summary.trim() || undefined,
+            audience: effectiveAudience,
+            note: note.trim() || `Uploaded ${pickedFile.name} in Buzz`,
+            contextMetadata: metadata,
+            file: pickedFile,
+          });
+          onSaved?.(saved);
+        } catch (err) {
+          setError(String(err?.message ?? err ?? "Could not upload document."));
+        } finally {
+          setSaving(false);
+        }
+        return;
+      }
+      if (!body.trim() && !existingDoc?.file) { setError("Write document content before saving."); return; }
+      const trimmedNote = note.trim() || (isCreate ? `Created ${effectivePath} in Buzz` : `Updated ${effectivePath} in Buzz`);
+      setSaving(true);
+      setError("");
+      setConflict(false);
+      try {
+        const payload = {
+          businessId,
+          path: existingDoc ? existingDoc.path : effectivePath,
+          body,
+          note: trimmedNote,
+          ...(title.trim() ? { title: title.trim() } : {}),
+          audience: effectiveAudience,
+          ...(isCreate && group ? { contextMetadata: metadata } : {}),
+          ...(existingDoc ? { expectedRevision: existingDoc.revision } : {}),
+          ...(existingDoc && effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+        };
+        const saved = await store.saveDocument(payload);
+        onSaved?.(saved);
+      } catch (err) {
+        const msg = String(err?.message ?? err ?? "Could not save document.");
+        setError(msg);
+        setConflict(contextIsRevisionConflict(err));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const header = h(ui.PanelHeader, {
+      title: isCreate ? (createMode === "upload" ? "Upload file" : "New document") : "Edit document",
+      hideTrailing: true,
+      navigation: h(ui.BackButton, { label: "Cancel", disabled: saving, onClick: onCancel }),
+    });
+
+    const groupOptions = CONTEXT_GROUP_DEFS.filter(g => helpers.staff || g.id !== "Meetings").map((g) => ({ id: g.id, label: g.label }));
+
+    const formBody = h(ui.PanelBody, { fit: !compact },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
+        conflict
+          ? h(ui.Notice, { title: "This document changed while you were editing" },
+              h(ui.Stack, { gap: 2 },
+                ui.Line("Reload the latest revision to compare, or copy your edits before refreshing."),
+                onReloadLatest
+                  ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => onReloadLatest() }, "Reload latest"))
+                  : null))
+          : null,
+        isCreate
+          ? h(ui.Tabs, {
+              variant: "segmented",
+              label: "Creation mode",
+              fullWidth: true,
+              value: createMode,
+              items: [
+                { value: "write", label: "Write" },
+                { value: "upload", label: "Upload file" },
+              ],
+              onChange: (next) => {
+                if (!pickedGroup) setGroup(next === "upload" ? "Sources & evidence" : "Additional context");
+                setCreateMode(next);
+                setError("");
+              },
+            })
+          : null,
+        isCreate && createMode === "upload"
+          ? h(ui.FileDropZone, {
+              label: "Drop a file or click to browse",
+              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 2 MiB). Black 4 extracts text when available. Scanned pages may need a text copy.",
+              file: pickedFile,
+              disabled: saving,
+              error: fileError,
+              onPick: handleFilePick,
+              onClear: () => { setPickedFile(null); setFileError(""); },
+            })
+          : null,
+        h(ui.TextField, {
+          label: "Title",
+          rows: 1,
+          placeholder: createMode === "upload" ? "Auto-filled from filename" : "Returns policy",
+          value: title,
+          autoFocus: isCreate && createMode === "write",
+          disabled: saving,
+          onChange: next => { setTitle(next); setError(""); },
+        }),
+        isCreate
+          ? h(ui.Group, null,
+              h(ui.Row, {
+                title: "Save in",
+                trailing: h(ui.Pill, {
+                  label: "Save in",
+                  value: group,
+                  options: groupOptions,
+                  disabled: saving,
+                  onChange: next => { setGroup(next); setPickedGroup(true); setError(""); },
+                }),
+              }))
+          : null,
+        h(ui.Stack, { gap: 2 },
+          helpers.staff ? ui.Strong("Visibility") : null,
+          helpers.staff && h(ui.ChoiceCards, {
+            label: "Visibility",
+            size: "sm",
+            value: effectiveAudience,
+            disabled: saving || pathLockedInternal,
+            options: [
+              {
+                id: "customer",
+                title: "Shared with business",
+                description: pathLockedInternal
+                  ? "This section is for Black 4 staff only."
+                  : "Everyone in this business and its agents can read this.",
+                disabled: pathLockedInternal,
+              },
+              {
+                id: "internal",
+                title: "Staff only",
+                description: "Only Black 4 staff can read this document.",
+              },
+            ],
+            onChange: (next) => { if (!pathLockedInternal) setAudience(next); },
+          })),
+        isCreate && createMode === "upload"
+          ? h(ui.TextField, {
+              label: "Context summary",
+              optional: true,
+              rows: 4,
+              description: "Optional note or summary saved alongside the extracted text.",
+              placeholder: "What this file is and when agents should rely on it…",
+              value: summary, maxLength: 500,
+              disabled: saving,
+              onChange: setSummary,
+            })
+          : (HostDocumentEditor
+              ? h(ui.Stack, { gap: 2 },
+                  ui.Strong("Document content"),
+                  h(HostDocumentEditor, {
+                    value: body,
+                    onChange: changeBody,
+                    source: editorSource,
+                    onSourceChange: setEditorSource,
+                    linkOpen: editorLinkOpen,
+                    onLinkOpenChange: setEditorLinkOpen,
+                    editing: true,
+                    disabled: saving,
+                    maxLength: 200_000,
+                    onSave: save,
+                    label: "Document content",
+                    placeholder: "Write or paste your document…",
+                  }))
+              : h(ui.TextField, {
+                  label: "Document content",
+                  rows: compact ? 12 : 18,
+                  value: body,
+                  disabled: saving,
+                  placeholder: "Write or paste your document…",
+                  onChange: changeBody,
+                })),
+        h(ui.Disclosure, { title: "File path and change note", defaultOpen: false },
+          h(ui.Stack, { gap: 3 },
+            h(ui.TextField, {
+              label: "Path",
+              rows: 1,
+              description: isCreate ? "Set from the title and section. Change it here if needed." : "Change to move or rename this document",
+              placeholder: "operations/returns-policy.md",
+              value: pathEdited ? path : derivedPath,
+              disabled: saving,
+              onChange: (next) => { setPathEdited(true); setPath(next); },
+            }),
+            h(ui.TextField, {
+              label: "Change note",
+              rows: 1,
+              optional: true,
+              description: "Recorded in revision history",
+              placeholder: isCreate ? "Initial draft" : "Why this changed",
+              value: note,
+              disabled: saving,
+              onChange: setNote,
+            }))),
+        error && !conflict ? ui.ErrorLine(/invalid arguments for tool|input validation error/i.test(error) ? "Couldn’t save this document. Check the title, section and content, then try again." : error) : null));
+
+    const footer = h(ui.DecisionBar, {
+      status: saving
+        ? ui.Status(createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
+        : ui.Caption(destination),
+      stacked: compact,
+    },
+      h(ui.Button, { key: "save", variant: "prominent", loading: saving, disabled: !ready, onClick: save },
+        isCreate ? (createMode === "upload" ? "Upload document" : "Create document") : "Save changes"));
+
+    return h(ui.Subview, { header, footer }, formBody);
+  }
+
+  // ---- Document Reader + History + Links & Receipts ---------------------------
+  function ContextDocView({
+    businessId,
+    savedTo,
+    path,
+    compact = false,
+    onBack,
+    onOpenDoc,
+    onOpenFull,
+    onCopyLink,
+    openTab,
+    openExternal,
+    onArchived,
+    onEditRequested,
+    onUnsaved,
+    editRequestTick = 0,
+    session,
+  }) {
+    useStoreTick();
+    const [, setWorkTick] = React.useState(0);
+    React.useEffect(() => (workStore ? workStore.subscribe(() => setWorkTick((n) => n + 1)) : undefined), []);
+    React.useEffect(() => {
+      if (businessId && workStore) {
+        void workStore.loadGoals(businessId).catch(() => {});
+      }
+    }, [businessId]);
+    const [tab, setTab] = React.useState("document");
+    const [editing, setEditing] = React.useState(false);
+    const [copyStatus, setCopyStatus] = React.useState("");
+    const [archiving, setArchiving] = React.useState(false);
+    const [archiveNote, setArchiveNote] = React.useState("");
+    const [archiveBusy, setArchiveBusy] = React.useState(false);
+    const [archiveError, setArchiveError] = React.useState("");
+    useUnsavedText(React, onUnsaved, archiving && !!archiveNote.trim());
+
+    const docState = store.docState(businessId, path);
+    const doc = docState?.doc ?? null;
+    const bizState = store.businessState(businessId);
+    const histState = store.historyState(businessId, doc?.path ?? path);
+
+    React.useEffect(() => {
+      setTab("document");
+      setEditing(false);
+      setArchiving(false);
+      setArchiveError("");
+      if (businessId && path) void store.loadDocument(businessId, path).catch(() => {});
+    }, [businessId, path]);
+
+    React.useEffect(() => {
+      if (editRequestTick > 0 && doc) setEditing(true);
+    }, [editRequestTick]);
+
+    React.useEffect(() => {
+      if (!businessId || !doc?.path) return;
+      void store.loadHistory(businessId, doc.path, { revision: doc.revision }).catch(() => {});
+      if (tab === "links") {
+        void store.loadReferences(businessId).catch(() => {});
+        void store.loadDeliveries(businessId).catch(() => {});
+      }
+    }, [businessId, doc?.path, doc?.revision, tab]);
+
+    if (editing && doc) {
+      return h(ContextDocEditor, {
+        key: `edit:${businessId}:${doc.path}:${doc.revision}`,
+        businessId,
+        existingDoc: doc,
+        onUnsaved,
+        compact,
+        onSaved: (saved) => {
+          setEditing(false);
+          if (saved?.path && saved.path !== path) onOpenDoc?.(saved.path);
+        },
+        onCancel: () => setEditing(false),
+        onReloadLatest: async () => {
+          await store.loadDocument(businessId, doc.path, { force: true }).catch(() => {});
+          setEditing(false);
+        },
+      });
+    }
+
+    const handleCopy = async () => {
+      try {
+        const write = onCopyLink?.(contextUrlFor({ businessId, doc: doc?.id ?? path }));
+        if (!write) throw new Error("Clipboard unavailable");
+        await write;
+        setCopyStatus("Link copied");
+      } catch {
+        setCopyStatus("Couldn’t copy the link.");
+      }
+      setTimeout(() => setCopyStatus(""), 2000);
+    };
+
+    const confirmArchive = async () => {
+      if (!doc) return;
+      setArchiveBusy(true);
+      setArchiveError("");
+      try {
+        await store.archiveDocument({
+          businessId,
+          path: doc.path,
+          expectedRevision: doc.revision,
+          note: archiveNote.trim() || `Archived ${doc.path} in Buzz`,
+        });
+        setArchiving(false);
+        onArchived?.(doc.path);
+      } catch (err) {
+        setArchiveError(String(err?.message ?? err ?? "Could not archive document."));
+      } finally {
+        setArchiveBusy(false);
+      }
+    };
+
+    const menuItems = [
+      ...(doc ? [
+        { label: "History", onSelect: () => setTab("history") },
+        { label: "Links", onSelect: () => setTab("links") },
+      ] : []),
+      { label: "Copy link", onSelect: handleCopy },
+      ...(compact && onOpenFull ? [{ label: "Open full workspace", onSelect: () => onOpenFull(doc?.path ?? path) }] : []),
+      { label: "Refresh document", onSelect: () => void store.loadDocument(businessId, doc?.path ?? path, { force: true }).catch(() => {}) },
+      ...(doc?.origin?.url && openExternal ? [{ label: "Open in SharePoint", onSelect: () => openExternal(doc.origin.url) }] : []),
+      ...(openExternal ? [
+        { label: "Open in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { docId: doc?.id })) },
+        { label: "Open Brand Kit in Black 4", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
+      ] : []),
+      ...(doc ? [{ label: "Archive document…", tone: "danger", onSelect: () => { setArchiving(true); setArchiveError(""); } }] : []),
+    ];
+
+    const reading = tab === "document";
+    const header = h(ui.PanelHeader, {
+      hideTrailing: archiving,
+      navigation: reading
+        ? onBack && h(ui.BackButton, { label: "All documents", onClick: onBack })
+        : h(ui.BackButton, { label: "Document", onClick: () => setTab("document") }),
+      title: reading ? undefined : tab === "history" ? "History" : "Links",
+      actions: reading && !archiving ? h(ui.Actions, null,
+        doc ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setEditing(true); onEditRequested?.(); } }, compact ? "Edit" : "Edit document") : null,
+        h(ui.Menu, { label: "Document actions", items: menuItems })) : null,
+    });
+
+    if (docState?.loading && !doc) {
+      return h(ui.Subview, { header }, h(ui.PanelBody, null, h(ui.Skeleton, { layout: "item" })));
+    }
+    if (docState?.error && !doc) {
+      return h(ui.Subview, { header },
+        h(ui.PanelBody, null,
+          h(ui.Failure, {
+            message: docState.error,
+            retry: () => void store.loadDocument(businessId, path, { force: true }).catch(() => {}),
+          })));
+    }
+    if (!doc) {
+      return h(ui.Subview, { header },
+        h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "search", title: "Select a document", description: "Choose a context document to read or edit.", frame: "none" })));
+    }
+
+    const internal = contextIsInternal(doc);
+    const author = contextDocAuthor(doc, histState?.data);
+    const edited = [doc.updatedAt && "Edited " + contextFormatAge(doc.updatedAt), author && "by " + author].filter(Boolean).join(" ");
+    const fileLabel = doc.file?.name || (doc.origin ? "SharePoint" : null);
+
+    const readWithLinks = (doc.contextMetadata?.links ?? []).filter(l => (l.mode ?? l.kind) === "read_with");
+    const relatedDocs = Array.isArray(doc.relatedDocuments) ? doc.relatedDocuments : [];
+    const aboutTargets = Array.isArray(doc.contextMetadata?.about) ? doc.contextMetadata.about : [];
+
+    // References from get_context_references
+    const refData = bizState?.references;
+    const incomingRefs = (refData?.references ?? []).filter((r) => r.targetDocumentId === doc.id || r.targetPath === doc.path);
+    const outgoingRefs = (refData?.references ?? []).filter((r) => r.sourceDocumentId === doc.id || r.sourcePath === doc.path);
+    const refDocById = new Map((refData?.documents ?? []).map((d) => [d.id, d]));
+
+    // Delivery receipts from get_context_deliveries
+    const deliveries = contextDeliverySummary(bizState?.deliveries ?? [], doc.id);
+
+    const breadcrumb = compact ? null : contextDocGroup(doc);
+    const outline = contextExtractHeadings(doc);
+    const cleanBody = contextStripLeadingTitle(doc.body, doc.title || path);
+    const goalsList = Array.isArray(workStore?.goals?.(businessId)?.data?.goals) ? workStore.goals(businessId).data.goals : [];
+    const linkedPaths = new Set(
+      [
+        doc.path,
+        ...relatedDocs.map((r) => r?.path),
+        ...readWithLinks.map((link) => {
+          const targetDoc = (bizState?.documents ?? []).find((d) => d.id === link.targetDocumentId || d.path === link.targetPath);
+          return targetDoc?.path ?? link.targetPath;
+        }),
+        ...incomingRefs.map((ref) => refDocById.get(ref.sourceDocumentId)?.path ?? ref.sourcePath),
+        ...outgoingRefs.map((ref) => refDocById.get(ref.targetDocumentId)?.path ?? ref.targetPath),
+      ]
+        .filter((p) => typeof p === "string" && p.trim())
+        .map((p) => p.toLowerCase()),
+    );
+    const linkedGoals = goalsList.filter((g) => {
+      const gPath = String(g?.path ?? "").toLowerCase();
+      return Boolean(gPath && linkedPaths.has(gPath));
+    });
+
+    let tabBody = null;
+    if (tab === "document") {
+      tabBody = h(ui.Stack, { gap: 4 },
+        /^goals\.md$/i.test(doc.path) && openTab
+          ? h(ui.ListGroup, null, h(ui.SelectRow, {
+              title: "View current goals",
+              subtitle: "Track progress and see the jobs behind each goal.",
+              onOpen: () => openTab("home", { businessId }),
+            }))
+          : null,
+        linkedGoals.length && openTab
+          ? h(ui.ListGroup, null,
+              ...linkedGoals.map((g) => {
+                const count = Array.isArray(g.jobs) ? g.jobs.length : 0;
+                const ref = g.id || g.path;
+                return h(ui.SelectRow, {
+                  key: ref,
+                  avatar: h(ui.GlyphTile, { glyph: "radar", tone: "blue" }),
+                  title: g.title || g.path,
+                  subtitle: count > 0 ? `Goal · ${count} job${count === 1 ? "" : "s"}` : "Goal · No jobs yet",
+                  meta: count > 0 ? "View jobs" : "Open goal",
+                  onOpen: () => openTab(count > 0 ? "jobs" : "home", { businessId, params: { goal: ref, ...(count > 0 ? { view: "list" } : {}) } }),
+                });
+              }))
+          : null,
+        h(ui.DocCanvas, {
+          breadcrumb,
+          title: doc.title || path,
+          description: doc.description || undefined,
+          properties: h(ui.Stack, { gap: 2 },
+            edited ? h(ui.QuietLine, { glyph: "clock" }, edited) : null,
+            internal ? h(ui.QuietLine, { glyph: "lock" }, "Staff only") : null,
+            fileLabel ? h(ui.QuietLine, { glyph: doc.file ? "pin" : "link" }, fileLabel) : null),
+          outline,
+        },
+          doc.file && !cleanBody.trim()
+            ? h(ui.EmptyState, { title: "Original file saved", description: "No readable text was found. Edit the document to add text for your agents.", frame: "none" })
+            : h(ContextMarkdown, { content: cleanBody, session })),
+        doc.file && openExternal
+          ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link",
+              onClick: () => openExternal(contextPlatformUrl(businessId, { docId: doc.id })) },
+              "View original on web · " + contextFormatBytes(doc.file.sizeBytes)))
+          : null,
+        relatedDocs.length
+          ? h(ui.ListGroup, { label: "Read together", count: relatedDocs.length },
+              ...relatedDocs.map((rel) => h(ui.SelectRow, {
+                key: rel.id || rel.path,
+                title: rel.title || rel.path,
+                subtitle: rel.description || rel.path,
+                meta: `v${rel.revision}`,
+                onOpen: () => onOpenDoc?.(rel.path),
+              })))
+          : null);
+    } else if (tab === "history") {
+      const revisions = histState?.data?.revisions ?? [];
+      tabBody = histState?.loading && !revisions.length
+        ? h(ui.Skeleton, { layout: "item" })
+        : histState?.error && !revisions.length
+          ? h(ui.Failure, { message: histState.error, retry: () => void store.loadHistory(businessId, doc.path, { force: true }).catch(() => {}) })
+          : !revisions.length
+            ? h(ui.EmptyState, { glyph: "clock", title: "No revision history", frame: "none" })
+            : compact
+              ? h(ui.ListGroup, { label: "Revisions", count: revisions.length },
+                  ...revisions.map((rev) => {
+                    const by = contextRevisionByline(rev);
+                    const sub = [by.detail, rev.changeNote].filter(Boolean).join(" — ");
+                    return h(ui.SelectRow, {
+                      key: rev.revision,
+                      title: `${by.actor} · v${rev.revision}`,
+                      subtitle: sub || undefined,
+                      meta: contextFormatAge(rev.changedAt),
+                      chips: [{ label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" }],
+                    });
+                  }))
+              : h(ui.Group, null,
+                  ...revisions.map((rev) => {
+                    const by = contextRevisionByline(rev);
+                    const descParts = [by.detail, rev.changeNote].filter(Boolean);
+                    return h(ui.Row, {
+                      key: rev.revision,
+                      title: `${by.actor} · v${rev.revision}`,
+                      description: descParts.join(" — "),
+                      trailing: h(ui.ChipRow, null,
+                        h(ui.Badge, { tone: by.badge === "Agent" ? "success" : "neutral" }, by.badge),
+                        ui.Caption(contextFormatAge(rev.changedAt))),
+                    });
+                  }));
+    } else {
+      const loadingMeta = bizState?.referencesLoading || bizState?.deliveriesLoading;
+      tabBody = h(ui.Stack, { gap: 4 },
+        loadingMeta && !refData && !bizState?.deliveries ? ui.Status("Loading references and delivery receipts") : null,
+        deliveries.latest ? h(ui.Disclosure, { title: "Delivery history", defaultOpen: false },
+          h(ui.Stack, { gap: 2 },
+            deliveries.latest.status !== "unchanged" ? ui.Note("This document changed after the last delivery.") : null,
+            ...deliveries.recent.slice(0, 5).map(hit => h(ui.QuietLine, { key: hit.id, glyph: hit.purpose === "mcp" ? "robot" : "clock" },
+              `${hit.purpose === "mcp" ? "Agents" : hit.purpose} received version ${hit.deliveredRevision} ${contextFormatAge(hit.createdAt)}`)))) : null,
+        aboutTargets.length
+          ? h(ui.ContextBox, { label: "Terms and measures", trailing: aboutTargets.length },
+              h(ui.ChipRow, null, ...aboutTargets.map((t, i) => h(ui.Chip, {
+                key: `${t.kind}:${t.key}:${i}`,
+                label: `${t.kind}: ${t.key}`,
+                glyph: "bulb",
+                tone: "blue",
+              }))))
+          : null,
+        readWithLinks.length
+          ? h(ui.ListGroup, { label: "Read together", count: readWithLinks.length },
+              ...readWithLinks.map((link, idx) => {
+                const targetDoc = (bizState?.documents ?? []).find((d) => d.id === link.targetDocumentId || d.path === link.targetPath);
+                const targetPath = targetDoc?.path ?? link.targetPath ?? link.targetDocumentId;
+                return h(ui.SelectRow, {
+                  key: link.id || `${targetPath}-${idx}`,
+                  title: targetDoc?.title || targetPath,
+                  subtitle: link.reason || targetPath,
+                  onOpen: targetPath ? () => onOpenDoc?.(targetPath) : undefined,
+                });
+              }))
+          : null,
+        h(ui.ListGroup, { label: "Links to this document", count: incomingRefs.length },
+          ...(incomingRefs.length
+            ? incomingRefs.map((ref, idx) => {
+                const src = refDocById.get(ref.sourceDocumentId);
+                const srcPath = src?.path ?? ref.sourcePath;
+                return h(ui.SelectRow, {
+                  key: `${ref.sourceDocumentId ?? srcPath}-${idx}`,
+                  title: src?.title || srcPath || "Document",
+                  subtitle: ref.excerpt || srcPath,
+                  onOpen: srcPath ? () => onOpenDoc?.(srcPath) : undefined,
+                });
+              })
+            : [h(ui.Row, { key: "none-in", title: "No other documents link here yet." })])),
+        outgoingRefs.length
+          ? h(ui.ListGroup, { label: "Links from this document", count: outgoingRefs.length },
+              ...outgoingRefs.map((ref, idx) => {
+                const tgt = refDocById.get(ref.targetDocumentId);
+                const tgtPath = tgt?.path ?? ref.targetPath;
+                return h(ui.SelectRow, {
+                  key: `${ref.targetDocumentId ?? tgtPath}-${idx}`,
+                  title: tgt?.title || tgtPath || "Document",
+                  subtitle: ref.excerpt || tgtPath,
+                  onOpen: tgtPath ? () => onOpenDoc?.(tgtPath) : undefined,
+                });
+              }))
+          : null);
+    }
+
+    const body = h(ui.PanelBody, { fit: !compact },
+      h(ui.Stack, { gap: 3 },
+        copyStatus ? h(ui.QuietLine, { glyph: "link" }, copyStatus) : null,
+        savedTo && tab === "document" && !archiving ? h(ui.QuietLine, { glyph: "circleCheck" }, savedTo) : null,
+        archiving
+          ? h(ui.Notice, { title: `Archive ${doc.title || doc.path}?` },
+              h(ui.Stack, { gap: 2 },
+                ui.Line("Archiving removes this document from active agent context. Revision history is preserved."),
+                h(ui.Input, {
+                  "aria-label": "Archive reason",
+                  placeholder: "Why archiving (optional)",
+                  value: archiveNote,
+                  disabled: archiveBusy,
+                  onChange: (e) => setArchiveNote(e.target.value),
+                }),
+                archiveError ? ui.ErrorLine(archiveError) : null,
+                h(ui.Actions, null,
+                  h(ui.Button, { variant: "destructive", size: "sm", loading: archiveBusy, onClick: confirmArchive }, "Confirm archive"),
+                  h(ui.Button, { variant: "outline", size: "sm", disabled: archiveBusy, onClick: () => setArchiving(false) }, "Cancel"))))
+          : null,
+        !reading ? ui.Heading(doc.title || path) : null,
+        tabBody));
+
+    return h(ui.Subview, { header }, body);
+  }
+
+  // ---- Browse / List Pane (used in both Split page and Side Panel) ------------
+  function useContextListPane({
+    businessId,
+    selectedPath,
+    filter,
+    onFilter,
+    search,
+    onSearch,
+    onSelectDoc,
+    onStartFoundation,
+    onCreateNew,
+    onUploadNew,
+    openTab,
+    showRecent,
+    openExternal,
+    compact = false,
+  }) {
+    const biz = store.businessState(businessId);
+    const recallRequest = React.useRef(0);
+    const [recallMode, setRecallMode] = React.useState(false);
+    const [recallLoading, setRecallLoading] = React.useState(false);
+    const [recallResult, setRecallResult] = React.useState(null);
+    const [recallError, setRecallError] = React.useState("");
+    const [selectedSection, setSelectedSection] = React.useState(null); // null = Topics home, "Foundations" or group name = drilled-in topic
+
+    const resetRecall = () => {
+      recallRequest.current++;
+      setRecallMode(false);
+      setRecallResult(null);
+      setRecallError("");
+      setRecallLoading(false);
+    };
+    React.useEffect(() => {
+      resetRecall();
+      setSelectedSection(null);
+    }, [businessId]);
+
+    // Typing filters the index locally. Only selecting Ask sends the query.
+    const runRecall = async () => {
+      const query = search.trim();
+      if (!query || !businessId || recallLoading) return;
+      const request = ++recallRequest.current;
+      setRecallMode(true);
+      setRecallLoading(true);
+      setRecallError("");
+      try {
+        const result = await store.recall(businessId, query);
+        if (request === recallRequest.current) setRecallResult(result);
+      } catch {
+        if (request === recallRequest.current) setRecallError("Couldn’t search across documents.");
+      } finally {
+        if (request === recallRequest.current) setRecallLoading(false);
+      }
+    };
+
+    const organized = contextOrganize(biz?.documents ?? [], biz?.defaults, { filter, search });
+    const sourceInfo = biz?.source;
+    const isSharePoint = sourceInfo && sourceInfo.provider && sourceInfo.provider !== "black4" && sourceInfo.provider !== "black4.context";
+    const activeTopic = selectedSection
+      && (selectedSection === "__foundations__" || organized.groups.some((g) => g.name === selectedSection))
+      ? selectedSection
+      : null;
+
+    const recentDocs = [...(biz?.documents ?? [])]
+      .filter((doc) => {
+        if (filter === "internal") return contextIsInternal(doc);
+        if (filter === "customer") return !contextIsInternal(doc);
+        return true;
+      })
+      .sort((a, b) => (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0))
+      .slice(0, 3);
+    // The index doesn't carry editor names. Only request the three recent
+    // summaries, never fan out over a business or read history from a new form.
+    const recentKey = showRecent && !activeTopic && !search.trim() && !recallMode
+      ? JSON.stringify(recentDocs.map(d => [d.path, d.revision])) : "";
+    React.useEffect(() => {
+      if (!recentKey || !businessId) return;
+      for (const [path, revision] of JSON.parse(recentKey)) {
+        void store.loadHistory(businessId, path, { revision }).catch(() => {});
+      }
+    }, [businessId, recentKey]);
+
+    const selectedGroup = !search.trim() && CONTEXT_GROUP_DEFS.some(g => g.id === activeTopic) ? activeTopic : null;
+    const draft = {
+      ...(selectedGroup ? { group: selectedGroup } : {}),
+      ...(helpers.staff && filter === "internal" ? { audience: "internal" } : {}),
+    };
+    const newDocument = () => onCreateNew(draft);
+    const upload = () => onUploadNew({ ...draft, upload: true });
+    const headerControls = h(ui.Stack, { gap: 2 },
+      h(ui.SearchField, {
+        width: "100%", value: search, label: "Search documents", placeholder: "Search documents…",
+        onChange: value => { resetRecall(); onSearch(value); },
+      }),
+      !recallMode && (helpers.staff && organized.internalCount > 0 || filter !== "all" || !compact)
+        ? h(ui.Tabs, {
+            variant: "segmented", label: "Filter context documents", value: filter, onChange: onFilter,
+            items: [
+              { value: "all", label: "All" },
+              ...(!compact ? [{ value: "foundations", label: "Foundations" }] : []),
+              ...(helpers.staff ? [{ value: "customer", label: "Shared" }, { value: "internal", label: "Staff" }] : []),
+            ],
+          }) : null,
+      isSharePoint ? h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
+        openExternal ? h(ui.Button, { size: "text", variant: "link", onClick: () => openExternal(contextPlatformUrl(businessId, { source: true })) }, "Settings") : null) : null);
+
+    let listNavigation = null;
+    let listContent;
+    if (biz?.loading && !(biz.documents?.length)) {
+      listContent = h(ui.Skeleton, { layout: "list" });
+    } else if (biz?.error && !(biz.documents?.length)) {
+      listContent = h(ui.Failure, {
+        message: biz.error,
+        retry: () => void store.loadBusiness(businessId, { force: true }).catch(() => {}),
+      });
+    } else if (recallMode) {
+      listNavigation = h(ui.BackButton, { label: "Search results", onClick: resetRecall });
+      const matchedIds = new Set(recallResult?.memory?.matchedDocumentIds ?? []);
+      const recalledDocs = (recallResult?.context?.documents ?? []).filter((d) => !matchedIds.size || matchedIds.has(d.id));
+      listContent = h(ui.Stack, { gap: 4 },
+        recallError ? h(ui.Failure, { message: recallError, retry: runRecall }) : null,
+        recallLoading ? ui.Status("Searching across documents") : null,
+        recallResult
+          ? h(ui.Stack, { gap: 4 },
+              recallResult.memory?.evidence
+                ? h(ui.ContextBox, { label: "Answer" },
+                    ui.Paragraph(recallResult.memory.evidence))
+                : null,
+              recalledDocs.length
+                ? h(ui.ListGroup, { label: "Sources", count: recalledDocs.length },
+                    ...recalledDocs.map((doc) => h(ui.SelectRow, {
+                      key: doc.id || doc.path,
+                      title: doc.title || doc.path,
+                      meta: contextFormatAge(doc.updatedAt),
+                      selected: selectedPath?.toLowerCase() === doc.path.toLowerCase(),
+                      onOpen: () => onSelectDoc?.(doc.path),
+                    })))
+                : h(ui.EmptyState, { glyph: "search", title: "No matching documents", description: "Try a broader phrase.", frame: "none" }))
+          : null);
+    } else if (!organized.foundations.length && !organized.groups.length) {
+      listContent = h(ui.EmptyState, {
+        glyph: "search",
+        title: search.trim() ? "No matching documents" : "No documents yet",
+        description: search.trim() ? `Nothing matched "${search.trim()}".` : "Upload a file or create a document here. You can find it again by title or filename.",
+        action: search.trim() ? h(ui.Button, { variant: "subtle", onClick: () => onSearch("") }, "Clear search") : null,
+        frame: "none",
+      });
+    } else {
+      const flatDocs = organized.groups.flatMap((g) => g.documents.map((doc) => ({ doc, groupName: g.name })));
+      const isSearching = Boolean(search.trim());
+      const useTopicsHome = !isSearching && (organized.groups.length >= 2 || flatDocs.length > 8);
+
+      const topicGlyph = (name) => {
+        const lower = String(name ?? "").toLowerCase();
+        if (lower.includes("foundation") || lower.includes("business")) return "bulb";
+        if (lower.includes("operation") || lower.includes("rule")) return "radar";
+        if (lower.includes("customer") || lower.includes("market")) return "people";
+        if (lower.includes("note") || lower.includes("decision")) return "edit";
+        if (lower.includes("meeting")) return "message";
+        if (lower.includes("source") || lower.includes("evidence")) return "pin";
+        return "sparkles";
+      };
+
+      // Never repeat a section's own group name as the subtitle inside that section;
+      // show the topic name only inside cross-topic "Recently updated" / search views.
+      const renderDocRow = (doc, { showTopic = null } = {}) => {
+        const internal = contextIsInternal(doc);
+        const desc = typeof doc.description === "string" && doc.description.trim() ? doc.description.trim() : null;
+        const kind = doc.file ? "File" : "Document";
+        const author = contextDocAuthor(doc, store.historyState(businessId, doc.path)?.data);
+        const detail = doc.file?.name || (desc && desc !== doc.title ? desc.split(/\r?\n/)[0] : "");
+        return h(ui.SelectRow, {
+          key: doc.id || doc.path,
+          avatar: h(ui.GlyphTile, { glyph: doc.file ? "pin" : "edit", tone: doc.file ? "purple" : "blue", label: kind }),
+          title: doc.title || doc.path,
+          subtitle: [author, showTopic, doc.file ? (doc.file.name !== doc.title && detail) : !showTopic && detail].filter(Boolean).join(" · ") || kind,
+          meta: doc.updatedAt ? "Edited " + contextFormatAge(doc.updatedAt) : null,
+          chips: [
+            ...(internal ? [{ label: "Staff only", glyph: "lock", tone: "amber" }] : []),
+            ...(doc.origin ? [{ label: "SharePoint", tone: "blue" }] : []),
+          ],
+          selected: selectedPath?.toLowerCase() === doc.path.toLowerCase(),
+          onOpen: () => onSelectDoc?.(doc.path),
+        });
+      };
+
+      const renderFoundationsGroup = () => (
+        organized.foundations.length
+          ? h(ui.ListGroup, {
+              label: "Foundations",
+              description: "Core business profile, goals, rules and notes read by every agent.",
+              count: `${organized.foundations.filter((f) => f.coverageState !== "missing").length}/${organized.foundations.length}`,
+              tone: organized.missingFoundationsCount > 0 ? "attention" : undefined,
+            },
+              ...organized.foundations.map((topic) => {
+                const doc = topic.document;
+                const openPath = doc?.path ?? (topic.coverageState === "section" ? topic.coveragePath : null);
+                const isSelected = !!openPath && selectedPath?.toLowerCase() === openPath.toLowerCase();
+                return h(ui.SelectRow, {
+                  key: topic.id,
+                  avatar: h(ui.GlyphTile, { glyph: openPath ? "edit" : "plus", tone: openPath ? "blue" : undefined, label: openPath ? "Document" : "New document" }),
+                  title: topic.title,
+                  subtitle: doc
+                    ? (compact ? (doc.description || undefined) : `${doc.path} · ${contextFormatAge(doc.updatedAt)}`)
+                    : topic.coverageState === "section"
+                      ? `Covered in ${topic.coveragePath}${topic.coverageHeading ? ` (${topic.coverageHeading})` : ""}`
+                      : (compact ? "Not written yet" : `Missing · ${topic.path}`),
+                  meta: doc ? "Edited " + contextFormatAge(doc.updatedAt) : topic.coverageState === "missing" ? "Start" : "Covered",
+                  quiet: topic.coverageState === "missing",
+                  selected: isSelected,
+                  onOpen: () => {
+                    if (openPath) onSelectDoc?.(openPath);
+                    else onStartFoundation?.(topic);
+                  },
+                });
+              }))
+          : null
+      );
+
+      if (useTopicsHome && activeTopic) {
+        const pickedGroup = activeTopic === "__foundations__"
+          ? null
+          : organized.groups.find((g) => g.name === activeTopic);
+        const desc = pickedGroup ? contextGroupDescription(pickedGroup.name, biz?.defaults) : "";
+        listNavigation = h(ui.BackButton, { label: "Topics", size: "text", onClick: () => setSelectedSection(null) });
+        listContent = h(ui.Stack, { gap: 3 },
+          activeTopic === "__foundations__"
+            ? renderFoundationsGroup()
+            : pickedGroup
+              ? h(ui.ListGroup, {
+                  label: pickedGroup.name,
+                  description: desc || undefined,
+                  count: pickedGroup.documents.length,
+                }, ...pickedGroup.documents.map((doc) => renderDocRow(doc)))
+              : null,
+          pickedGroup && openTab ? h(ui.ListGroup, null, h(ui.SelectRow, {
+            avatar: h(ui.GlyphTile, { glyph: "clock", tone: "blue" }),
+            title: "View jobs",
+            subtitle: "This topic lists saved documents. Find ongoing and recurring work in Jobs.",
+            onOpen: () => openTab("jobs", { businessId, params: { view: "list" } }),
+          })) : null);
+      } else if (useTopicsHome) {
+        // Put the latest edits in view before the folders, including newly uploaded files.
+        const foundationPresent = organized.foundations.filter((f) => f.coverageState !== "missing").length;
+        listContent = h(ui.Stack, { gap: 4 },
+          recentDocs.length
+            ? h(ui.ListGroup, { label: "Recently edited documents" },
+                ...recentDocs.map((doc) => renderDocRow(doc, { showTopic: contextDocGroup(doc) })))
+            : null,
+          h(ui.ListGroup, {
+            label: "Topics",
+            count: (organized.foundations.length ? 1 : 0) + organized.groups.length,
+          },
+            organized.foundations.length
+              ? h(ui.SelectRow, {
+                  key: "__foundations__",
+                  avatar: h(ui.GlyphTile, { glyph: "bulb", tone: organized.missingFoundationsCount > 0 ? "amber" : "blue" }),
+                  title: "Foundations",
+                  subtitle: organized.missingFoundationsCount > 0
+                    ? `${organized.missingFoundationsCount} core topic${organized.missingFoundationsCount === 1 ? "" : "s"} missing`
+                    : "Profile, goals, rules and notes",
+                  meta: `${foundationPresent}/${organized.foundations.length}`,
+                  onOpen: () => setSelectedSection("__foundations__"),
+                })
+              : null,
+            ...organized.groups.map((group) => h(ui.SelectRow, {
+              key: group.name,
+              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name) }),
+              title: group.name,
+              subtitle: compact ? undefined : contextGroupDescription(group.name, biz?.defaults) || undefined,
+              meta: group.documents.length === 1 ? "1 doc" : group.documents.length + " docs",
+              onOpen: () => setSelectedSection(group.name),
+            }))));
+      } else {
+        const docSections = organized.groups.map((group) =>
+          h(ui.ListGroup, {
+            key: group.name,
+            label: group.name,
+            description: contextGroupDescription(group.name, biz?.defaults) || undefined,
+            count: group.documents.length,
+          }, ...group.documents.map((doc) => renderDocRow(doc))));
+        listContent = h(ui.Stack, { gap: 4 },
+          renderFoundationsGroup(),
+          ...docSections);
+      }
+    }
+
+    if (search.trim() && !recallMode) {
+      listContent = h(ui.Stack, { gap: 3 },
+        h(ui.ListGroup, null, h(ui.SelectRow, {
+          avatar: h(ui.GlyphTile, { glyph: "sparkles", tone: "blue" }),
+          title: `Ask about “${search.trim()}”`,
+          subtitle: "Find answers in your documents",
+          onOpen: runRecall,
+        })), listContent);
+    }
+    const clearFilters = () => {
+      onSearch("");
+      onFilter("all");
+      resetRecall();
+      setSelectedSection(null);
+    };
+    if (!compact && listNavigation) listContent = h(ui.Stack, { gap: 2 }, listNavigation, listContent);
+    return { headerControls, listContent, listNavigation, recallMode, clearFilters, startNew: newDocument, upload, totalCount: organized.totalCount };
+  }
+
+  // ---- Main Workspace (Full Dock Page + Side Panel / Embedded Tab) ------------
+  function ContextWorkspace({
+    workspaceBusiness,
+    businessId: requestedBusinessId = null,
+    initialPath = null,
+    initialDocRef = null,
+    initialMode = null,
+    communityOrigin = null,
+    compact = false,
+    embedded = false,
+    openTab,
+    onOpenFull,
+    onCopyLink,
+    openExternal,
+    session,
+    registerCommands,
+  }) {
+    useStoreTick();
+    const [selectedBusinessId, setSelectedBusinessId] = React.useState(requestedBusinessId);
+    const [selectedPath, setSelectedPath] = React.useState(initialPath);
+    const [lastSave, setLastSave] = React.useState(null);
+    const [creating, setCreating] = React.useState(initialMode === "new" ? {} : null);
+    React.useEffect(() => {
+      if (lastSave && (creating || lastSave.path !== selectedPath)) setLastSave(null);
+    }, [lastSave, creating, selectedPath]);
+    const [filter, setFilter] = React.useState("all");
+    const [search, setSearch] = React.useState("");
+    const [listCollapsed, setListCollapsed] = React.useState(false);
+    const [editingDoc, setEditingDoc] = React.useState(false);
+    const [editRequestTick, setEditRequestTick] = React.useState(0);
+
+    React.useEffect(() => {
+      if (!embedded || !requestedBusinessId) void store.loadBusinesses().catch(() => {});
+    }, [embedded, requestedBusinessId]);
+
+    React.useEffect(() => {
+      if (requestedBusinessId) setSelectedBusinessId(requestedBusinessId);
+    }, [requestedBusinessId]);
+
+    React.useEffect(() => {
+      if (initialPath) { setSelectedPath(initialPath); setCreating(null); }
+    }, [initialPath]);
+
+    React.useEffect(() => {
+      if (initialMode === "new") setCreating({});
+    }, [initialMode]);
+
+    const activeBusiness = contextPickBusiness(store.businesses, {
+      requestedId: selectedBusinessId,
+      communityOrigin,
+      rememberedId: store.rememberedBusinessId,
+    });
+    const businessId = embedded && requestedBusinessId ? requestedBusinessId : activeBusiness?.businessId ?? selectedBusinessId ?? null;
+    const bizState = store.businessState(businessId);
+
+    // Resolve a chat link once against a fresh, visible index. Never pass
+    // a pasted path directly to the document API or reopen on Back.
+    const [linkState, setLinkState] = React.useState(initialDocRef ? "loading" : null);
+    const [linkAttempt, retryLink] = React.useReducer(n => n + 1, 0);
+    React.useEffect(() => {
+      if (!businessId) return;
+      let active = true;
+      if (initialDocRef) setLinkState("loading");
+      void store.loadBusiness(businessId, { force: true }).then(index => {
+        if (!active || !initialDocRef) return;
+        const found = contextFindDoc(index.documents, initialDocRef);
+        if (!found?.path) { setLinkState("missing"); return; }
+        setSelectedPath(found.path);
+        setCreating(null);
+        setLinkState(null);
+        void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
+      }).catch(() => { if (active && initialDocRef) setLinkState("failed"); });
+      return () => { active = false; };
+    }, [businessId, initialDocRef, linkAttempt]);
+
+    const switchBusiness = (nextId) => {
+      setSelectedBusinessId(nextId);
+      store.rememberBusiness(nextId);
+      setSelectedPath(null);
+      setCreating(null);
+    };
+
+    const refreshAll = () => {
+      if (!embedded || !requestedBusinessId) void store.loadBusinesses({ force: true }).catch(() => {});
+      if (businessId) {
+        void store.loadBusiness(businessId, { force: true }).catch(() => {});
+        if (selectedPath) void store.loadDocument(businessId, selectedPath, { force: true }).catch(() => {});
+      }
+    };
+
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({
+        editing: editingDoc,
+        getParams: () => selectedPath ? { path: selectedPath } : {},
+        edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
+        create: () => { setCreating({}); },
+        toggleList: () => setListCollapsed((v) => !v),
+        refresh: refreshAll,
+      });
+      return () => registerCommands(null);
+    }, [selectedPath, businessId, registerCommands, editingDoc]);
+
+    const businessOptions = store.businesses.map((b) => ({
+      id: b.businessId,
+      label: b.name || b.businessId,
+    }));
+
+    const businessPicker = !embedded && businessOptions.length > 0
+      ? h(ui.Pill, {
+          label: "Business",
+          value: businessId ?? "",
+          options: businessOptions,
+          placeholder: "Choose business",
+          onChange: switchBusiness,
+        })
+      : null;
+
+    const startFoundation = (topic) => {
+      setCreating({
+        path: topic.path,
+        title: topic.title,
+        body: topic.template || `# ${topic.title}\n\n`,
+        note: `Created foundation topic ${topic.title} in Buzz`,
+        audience: "customer",
+      });
+    };
+
+    const { headerControls, listContent, listNavigation, recallMode, clearFilters, startNew, upload, totalCount } = useContextListPane({
+      businessId,
+      selectedPath,
+      filter,
+      onFilter: setFilter,
+      search,
+      onSearch: setSearch,
+      onSelectDoc: (docPath) => { setCreating(null); setSelectedPath(docPath); },
+      onStartFoundation: startFoundation,
+      onCreateNew: setCreating,
+      onUploadNew: setCreating,
+      openTab,
+      showRecent: !creating && (compact ? !selectedPath : !listCollapsed),
+      openExternal,
+      compact,
+    });
+
+    if (!embedded && store.businessesLoading && !store.businesses.length) {
+      const hdr = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      return compact
+        ? h(ui.Subview, { header: hdr }, h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" })))
+        : h(ui.Page, { label: "Black 4 Context", header: hdr }, h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" })));
+    }
+    if (!embedded && store.businessesError && !store.businesses.length) {
+      const hdr = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      const err = h(ui.PanelBody, null, h(ui.Failure, { message: store.businessesError, retry: () => void store.loadBusinesses({ force: true }).catch(() => {}) }));
+      return compact ? h(ui.Subview, { header: hdr }, err) : h(ui.Page, { label: "Black 4 Context", header: hdr }, err);
+    }
+    if (!businessId) {
+      const empty = h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "bulb", title: "No businesses available", description: "Choose a community where you manage a business.", frame: "none" }));
+      if (embedded) return empty;
+      const hdr = h(ui.PanelHeader, { title: CONTEXT_TITLE, glyph: "bulb" });
+      return compact ? h(ui.Subview, { header: hdr }, empty) : h(ui.Page, { label: "Black 4 Context", header: hdr }, empty);
+    }
+
+    if (linkState === "loading") return h(ui.PanelBody, null, ui.Status("Opening document"));
+    if (linkState) return h(ui.PanelBody, null,
+      h(ui.Failure, { message: linkState === "failed" ? "Couldn’t load Context." : "This document is no longer available to you.", retry: retryLink }),
+      h(ui.Button, { variant: "outline", onClick: () => setLinkState(null) }, "Browse Context"));
+
+    const detailNode = creating
+      ? h(ContextDocEditor, {
+          key: `create:${businessId}:${creating.path ?? (creating.upload ? "upload" : "blank")}`,
+          businessId,
+          initial: creating,
+          onUnsaved: setEditingDoc,
+          compact,
+          onSaved: (saved) => {
+            setCreating(null);
+            if (saved?.path) {
+              clearFilters();
+              setSelectedPath(saved.path);
+              setLastSave({ path: saved.path, group: contextDocGroup(saved) });
+            }
+          },
+          onCancel: () => setCreating(null),
+        })
+      : selectedPath
+        ? h(ContextDocView, {
+            key: `doc:${businessId}:${selectedPath}`,
+            businessId,
+            path: selectedPath,
+            savedTo: lastSave?.path === selectedPath
+              ? `Saved to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
+            compact,
+            onBack: compact ? () => setSelectedPath(null) : null,
+            onOpenDoc: (nextPath) => { setCreating(null); setSelectedPath(nextPath); },
+            onOpenFull: onOpenFull ? (p) => onOpenFull({ business: businessId, path: p }) : null,
+            onCopyLink,
+            openTab,
+            openExternal,
+            onArchived: () => setSelectedPath(null),
+            onUnsaved: setEditingDoc,
+            editRequestTick,
+            session,
+          })
+        : h(ui.PanelBody, null,
+            h(ui.EmptyState, {
+              glyph: "bulb",
+              title: activeBusiness?.name ? `${activeBusiness.name} Context` : "Business Context",
+              description: "Choose a document on the left to read or edit it.",
+              frame: "none",
+            }));
+
+    const listActions = h(compact ? React.Fragment : ui.Actions, null,
+      compact && recallMode ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: startNew }, "New document"),
+      h(ui.Menu, { label: "Context actions", items: [
+        { label: "Upload", onSelect: upload },
+        { label: "Refresh", onSelect: refreshAll },
+        ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
+        ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
+        ...(openExternal ? [
+          { label: "Open Context on web", onSelect: () => openExternal(contextPlatformUrl(businessId)) },
+          { label: "Brand Kit", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
+          { label: "Source settings", onSelect: () => openExternal(contextPlatformUrl(businessId, { source: true })) },
+        ] : []),
+      ] }));
+    if (compact) {
+      if (creating || selectedPath) return detailNode;
+      return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
+        h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
+    }
+
+    // Full Dock Workspace mode: Split list + live reader/editor.
+    const pageHeader = h(ui.PanelHeader, {
+      title: CONTEXT_TITLE,
+      lead: h(ui.HeaderTab, {
+        label: CONTEXT_TITLE,
+        art: typeof BLACK4_MARK === "string" ? h(ui.Picture, { src: BLACK4_MARK, size: 16 }) : undefined,
+        main: true,
+      }),
+      meta: activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
+      actions: h(ui.Actions, null, businessPicker, listActions),
+    });
+
+    const split = h(ui.Split, {
+      label: "Context documents",
+      listHeader: embedded ? h(ui.Stack, { gap: 2 }, listActions, headerControls) : headerControls,
+      list: listContent,
+      listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · N new · L toggle list · R refresh"),
+      detail: detailNode,
+      showing: Boolean(creating || selectedPath),
+      collapsed: listCollapsed,
+    });
+    if (embedded) return listCollapsed
+      ? h(ui.Subview, { header: h(ui.PanelHeader, { actions: listActions }) }, split)
+      : split;
+
+    return h(ui.Page, { label: "Black 4 Context", header: pageHeader, fill: true }, split);
+  }
+
+  // ---- Save Message to Context Dialog (Message Action) ------------------------
+  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved }) {
+    useStoreTick();
+    const ch = session?.channels?.get?.(message?.channelId);
+    const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
+    const channelName = ch?.name ?? "";
+    const initialDraft = React.useMemo(
+      () => contextDraftFromMessage(message, { channelName, isPublic }),
+      [message?.id, message?.content, channelName, isPublic],
+    );
+
+    const [selectedBusinessId, setSelectedBusinessId] = React.useState(null);
+    const [mode, setMode] = React.useState("append"); // "append" | "create"
+    const [targetPath, setTargetPath] = React.useState("");
+    const [newPath, setNewPath] = React.useState(initialDraft.newPath);
+    const [title, setTitle] = React.useState(initialDraft.title);
+    const [body, setBody] = React.useState(initialDraft.appendBlock);
+    const [audience, setAudience] = React.useState("customer");
+    const [note, setNote] = React.useState(initialDraft.note);
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    React.useEffect(() => {
+      void store.loadBusinesses().catch(() => {});
+    }, []);
+
+    const activeBusiness = contextPickBusiness(store.businesses, {
+      requestedId: selectedBusinessId,
+      communityOrigin,
+      rememberedId: store.rememberedBusinessId,
+    });
+    const businessId = activeBusiness?.businessId ?? null;
+    const bizState = store.businessState(businessId);
+    const docs = bizState?.documents ?? [];
+
+    React.useEffect(() => {
+      if (businessId) void store.loadBusiness(businessId).catch(() => {});
+    }, [businessId]);
+
+    // Default append target to NOTES.md when available, otherwise first document.
+    React.useEffect(() => {
+      if (!docs.length) { setTargetPath(""); return; }
+      if (targetPath && docs.some((d) => d.path === targetPath)) return;
+      const notes = docs.find((d) => d.path.toLowerCase() === "notes.md");
+      setTargetPath(notes ? notes.path : docs[0].path);
+    }, [businessId, docs.length]);
+
+    const switchMode = (next) => {
+      setMode(next);
+      setBody(next === "append" ? initialDraft.appendBlock : initialDraft.body);
+      setError("");
+    };
+
+    const submit = async (event) => {
+      event?.preventDefault?.();
+      if (!businessId) { setError("Choose a business first."); return; }
+      setSaving(true);
+      setError("");
+      try {
+        let saved;
+        if (mode === "append" && targetPath) {
+          const latest = await store.loadDocument(businessId, targetPath, { force: true });
+          const combined = contextAppendMarkdown(latest?.body ?? "", body);
+          saved = await store.saveDocument({
+            businessId,
+            path: latest.path,
+            body: combined,
+            expectedRevision: latest.revision,
+            note: note.trim() || initialDraft.note,
+          });
+        } else {
+          const pathToSave = newPath.trim();
+          if (!pathToSave) { setError("Enter a document path."); setSaving(false); return; }
+          saved = await store.saveDocument({
+            businessId,
+            path: pathToSave,
+            title: title.trim() || initialDraft.title,
+            body,
+            audience: /^internal\//i.test(pathToSave) ? "internal" : audience,
+            note: note.trim() || initialDraft.note,
+          });
+        }
+        store.rememberBusiness(businessId);
+        onSaved?.({ businessId, path: saved?.path ?? targetPath ?? newPath });
+        close?.();
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Could not save to Context."));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const bizOptions = store.businesses.map((b) => ({ id: b.businessId, label: b.name || b.businessId }));
+    const docOptions = docs.map((d) => ({ id: d.path, label: d.title ? `${d.title} (${d.path})` : d.path }));
+
+    return h(DialogFrame, { title: "Save to Black 4 Context", close },
+      h(ui.Stack, { as: "form", gap: 4, onSubmit: submit },
+        h(ui.Group, null,
+          h(ui.Row, {
+            title: "Business",
+            description: "Which business's context receives this note",
+            trailing: bizOptions.length
+              ? h(ui.Pill, { label: "Business", value: businessId ?? "", options: bizOptions, onChange: setSelectedBusinessId, disabled: saving })
+              : ui.Status("Loading businesses"),
+          }),
+          h(ui.Row, {
+            title: "Save mode",
+            description: "Append to an existing doc (like NOTES.md) or create a new file",
+            trailing: h(ui.Tabs, {
+              variant: "segmented",
+              label: "Save mode",
+              value: mode,
+              items: [
+                { value: "append", label: "Append to doc" },
+                { value: "create", label: "New doc" },
+              ],
+              onChange: switchMode,
+            }),
+          }),
+          mode === "append"
+            ? h(ui.Row, {
+                title: "Target document",
+                description: docs.length ? "Latest revision is fetched automatically before appending" : "No documents yet — switch to New doc",
+                trailing: docOptions.length
+                  ? h(ui.Pill, { label: "Target document", value: targetPath, options: docOptions, onChange: setTargetPath, disabled: saving })
+                  : ui.Caption("None"),
+              })
+            : h(React.Fragment, null,
+                h(ui.Row, {
+                  title: "Path",
+                  description: "For example, notes/decision.md",
+                  trailing: h(ui.Input, { "aria-label": "New path", value: newPath, disabled: saving, width: "16rem", onChange: (e) => setNewPath(e.target.value) }),
+                }),
+                h(ui.Row, {
+                  title: "Title",
+                  trailing: h(ui.Input, { "aria-label": "Title", value: title, disabled: saving, width: "16rem", onChange: (e) => setTitle(e.target.value) }),
+                }),
+                h(ui.SegmentedField, {
+                  label: "Visibility",
+                  value: /^internal\//i.test(newPath.trim()) ? "internal" : audience,
+                  disabled: /^internal\//i.test(newPath.trim()),
+                  items: [
+                    { value: "customer", label: "Customer" },
+                    { value: "internal", label: "Staff" },
+                  ],
+                  onChange: setAudience,
+                })),
+          h(ui.Row, {
+            title: "Change note",
+            trailing: h(ui.Input, { "aria-label": "Change note", value: note, disabled: saving, width: "16rem", onChange: (e) => setNote(e.target.value) }),
+          })),
+        h(ui.TextField, {
+          label: mode === "append" ? "Markdown section to append" : "Markdown body",
+          rows: 7,
+          value: body,
+          disabled: saving,
+          onChange: setBody,
+        }),
+        error ? ui.ErrorLine(error) : null,
+        h(ui.Actions, null,
+          h(ui.Button, { variant: "prominent", type: "submit", loading: saving, disabled: mode === "append" && !targetPath },
+            mode === "append" ? "Append to Context" : "Create Context doc"),
+          h(ui.Button, { variant: "outline", disabled: saving, onClick: close }, "Cancel"))));
+  }
+
+  // ---- Rich In-Chat Link Card -------------------------------------------------
+  function ContextLinkCard({ url, onOpenPanel }) {
+    useStoreTick();
+    const [failed, setFailed] = React.useState(false);
+    const visit = async () => {
+      setFailed(false);
+      try { if (await onOpenPanel?.(url) === false) setFailed(true); }
+      catch { setFailed(true); }
+    };
+    const parsed = contextUrlParse(url);
+    const businessId = parsed?.businessId ?? null;
+    const docRef = parsed?.doc ?? null;
+    const biz = store.businessState(businessId);
+
+    React.useEffect(() => {
+      if (businessId && docRef) void store.loadBusiness(businessId, { force: true }).catch(() => {});
+    }, [businessId, docRef]);
+
+    if (!parsed) return null;
+    const found = docRef ? contextFindDoc(biz?.documents ?? [], docRef) : null;
+    const bizName = helpers.businessName || biz?.business?.name || "Black 4";
+    const title = found?.title || (docRef ? "Context document" : bizName + " Context");
+    const subtitle = found
+      ? [bizName, contextDocGroup(found), contextIsInternal(found) ? "Staff only" : null].filter(Boolean).join(" · ")
+      : docRef ? bizName : "Browse existing documents";
+
+    return h(ui.MessageCard, { label: "Black 4 Context" },
+      h(ui.MessageRow, {
+        avatar: h(ui.GlyphTile, { glyph: "bulb", tone: "blue" }),
+        title, subtitle,
+        loading: Boolean(docRef && !found && (!biz || biz.loading)),
+        onOpen: visit,
+        onActivate: visit,
+        activateLabel: `Open ${title} in side panel`,
+        openLabel: "Open",
+      }),
+      failed ? h(ui.Failure, { message: "Couldn't open the side panel.", retry: visit }) : null);
+  }
+
+  return {
+    ContextWorkspace,
+    ContextDocView,
+    ContextDocEditor,
+    ContextCaptureDialog,
+    ContextLinkCard,
+  };
+}

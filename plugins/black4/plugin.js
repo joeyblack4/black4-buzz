@@ -25916,7 +25916,7 @@ export function installWorkspace(ctx, options) {
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
       const helpers = { workStore: work, agents, openCoreReview, reviewsStore: reviews, reportsStore: reports,
-        Thread: hostUi.Thread, BrowserView: ctx.browser?.View, openExternal: external, toast: lookup?.("toast") };
+        Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: ctx.browser?.View, openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,

@@ -39,7 +39,7 @@ export function qaAuditLine(entry) {
   return parts.filter(Boolean).join(" · ");
 }
 
-export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null } = {}) {
+export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null, jobResult = () => null } = {}) {
   const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Button, Badge, Tabs, EmptyState, Note } = ui;
   const h = React.createElement;
   return function PluginQaPage() {
@@ -50,6 +50,7 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
     const elevation = policy.elevation();
     const last = coverage();
     const seen = usability();
+    const lastJob = jobResult();
     const entries = qaFilterAudit(policy.audit(), filter).slice(0, 100);
     const stop = session ? h(Button, { variant: "destructive", size: "sm", onClick: () => policy.stop("stopped") }, "Stop & Restore") : null;
     return h(Page, { label: "Plugin QA", header: h(PanelHeader, { title: "Plugin QA", glyph: "radar", actions: stop }) },
@@ -70,6 +71,10 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),
               trailing: h(Badge, { tone: value === "ran" ? "success" : "neutral" }, value.replace(/_/g, " ")) })))) : null,
+          lastJob?.job ? h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Job checks", subtitle: lastJob.job.title ?? lastJob.job.id }),
+            h(Group, null, ...lastJob.checks.map((check) => h(Row, { key: check.id, title: check.expect, description: check.evidence ?? undefined,
+              trailing: h(Badge, { tone: check.result === "pass" ? "success" : "neutral" }, check.result.replace(/_/g, " ")) })))) : null,
           seen ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Usability", subtitle: `Last snapshot of ${seen.route?.pluginId ?? seen.route?.channelId ?? "the screen"} at ${clock(seen.at)}` }),
             h(Group, null,

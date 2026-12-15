@@ -277,6 +277,10 @@ it on Windows yet.
    - `b4qa_console`: read errors from the run.
    - `b4qa_act`: click and type on screen.
    - `b4qa_chat_send` and `b4qa_chat_read`: send a test message and read the test agents' replies.
+   - `b4qa_check`: mark a job check pass, fail or not checked.
+4. **To test against a job**, name the Black 4 job, for example "test Core against the Reviews UX job". The driver reads the job's goals, instructions, decisions and linked PRs with Black 4's own tools and turns them into checks. It passes those to `b4qa_session_start`, marks each one as it goes, and posts the scorecard to the job with `record_job_activity`.
+   - Every run still checks whether the plugin breaks (errors, failed screens, layout problems, broken tools). The job adds a second section: does the plugin do what the job says.
+   - The plugin never contacts Black 4 itself, so this adds no permissions.
 
 **What is always true:**
 - QA is off until a person turns it on.

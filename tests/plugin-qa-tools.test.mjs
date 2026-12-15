@@ -137,7 +137,7 @@ function setup({ settings = open, route = { kind: "page", pluginId: "example.plu
 
 test("every tool is a valid Buzz agent tool with the b4qa_ prefix", () => {
   const { qa } = setup();
-  assert.deepEqual(qa.tools.map((tool) => tool.name), ["b4qa_policy", "b4qa_session_start", "b4qa_session_end", "b4qa_audit_plugin", "b4qa_open", "b4qa_snapshot", "b4qa_console", "b4qa_act", "b4qa_screenshot", "b4qa_chat_send", "b4qa_chat_read"]);
+  assert.deepEqual(qa.tools.map((tool) => tool.name), ["b4qa_policy", "b4qa_session_start", "b4qa_session_end", "b4qa_audit_plugin", "b4qa_open", "b4qa_snapshot", "b4qa_console", "b4qa_check", "b4qa_act", "b4qa_screenshot", "b4qa_chat_send", "b4qa_chat_read"]);
   for (const tool of qa.tools) assert.deepEqual(qaToolProblems(tool), [], tool.name);
 });
 
@@ -474,5 +474,42 @@ test("a run's summary reports audit, navigation, snapshot and console coverage s
   await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin" });
   await call("b4qa_snapshot", { sessionId });
   const ended = await call("b4qa_session_end", { sessionId });
-  assert.deepEqual(ended.summary.coverage, { audit: "ran", navigation: "ran", snapshot: "scope_unavailable", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" });
+  assert.deepEqual(ended.summary.coverage, { audit: "ran", navigation: "ran", snapshot: "scope_unavailable", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run", job: "not_run" });
+});
+
+test("a run can test against a Black 4 job: checks are kept, marked and summarised, and spend nothing", async () => {
+  const { policy, call } = setup();
+  const job = { id: "sw_EXAMPLE12345", title: "Example job" };
+  const checks = [
+    { id: "tabs", expect: "Reviews shows To decide and Decided tabs", source: "decision" },
+    { expect: "From the job goes back to the job" },
+  ];
+  const started = await call("b4qa_session_start", { targetPluginId: "example.plugin", job, checks });
+  assert.equal(started.ok, true);
+  assert.deepEqual(started.job, job);
+  assert.deepEqual(started.checks.map((check) => check.id), ["tabs", "c2"]);
+  const before = policy.budgets().actionsRemaining;
+  assert.equal((await call("b4qa_check", { sessionId: started.sessionId, checkId: "tabs", result: "pass", evidence: "snapshot e3, e4" })).ok, true);
+  assert.equal((await call("b4qa_check", { sessionId: started.sessionId, checkId: "c2", result: "not_checked", evidence: "needs a click; switch off" })).ok, true);
+  assert.equal((await call("b4qa_check", { sessionId: started.sessionId, checkId: "nope", result: "pass" })).denied, "unknown_check");
+  assert.equal((await call("b4qa_check", { sessionId: started.sessionId, checkId: "tabs", result: "maybe" })).denied, "bad_result");
+  assert.equal(policy.budgets().actionsRemaining, before, "checks spend nothing");
+  const ended = await call("b4qa_session_end", { sessionId: started.sessionId });
+  assert.deepEqual(ended.summary.job, job);
+  assert.deepEqual(ended.summary.checkTotals, { pass: 1, fail: 0, not_checked: 1 });
+  assert.equal(ended.summary.checks[0].evidence, "snapshot e3, e4");
+  assert.equal(ended.summary.coverage.job, "ran");
+});
+
+test("job input is validated, and a run without a job refuses checks", async () => {
+  const { call } = setup();
+  assert.equal((await call("b4qa_session_start", { targetPluginId: "example.plugin", job: { id: "bad id!" } })).denied, "bad_job");
+  assert.equal((await call("b4qa_session_start", { targetPluginId: "example.plugin", job: { id: "sw_x" }, checks: [{ expect: "" }] })).denied, "check_expect_required");
+  assert.equal((await call("b4qa_session_start", { targetPluginId: "example.plugin", job: { id: "sw_x" }, checks: [{ id: "a", expect: "x" }, { id: "a", expect: "y" }] })).denied, "duplicate_check");
+  assert.equal((await call("b4qa_session_start", { targetPluginId: "example.plugin", job: { id: "sw_x" }, checks: Array.from({ length: 41 }, (_, i) => ({ expect: `c${i}` })) })).denied, "too_many_checks");
+  const plain = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await call("b4qa_check", { sessionId: plain.sessionId, checkId: "c1", result: "pass" })).denied, "no_job");
+  const ended = await call("b4qa_session_end", { sessionId: plain.sessionId });
+  assert.equal(ended.summary.job, null);
+  assert.deepEqual(ended.summary.checks, []);
 });

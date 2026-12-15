@@ -196,7 +196,7 @@ export function createQaTools(policy, host) {
   // What each part of a run actually did, reported apart so nobody mistakes
   // a run whose screens couldn't be read for a full pass.
   let coverage = null;
-  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" }; };
+  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run", job: "not_run" }; };
   const mark = (part, value) => {
     if (!coverage) return;
     const rank = { not_run: 0, scope_unavailable: 1, refused: 1, failed: 2, ran: 3 };
@@ -205,7 +205,8 @@ export function createQaTools(policy, host) {
   const dropRefs = () => { refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null }; };
   let lastCoverage = null;
   let lastUsability = null;
-  const offEnd = policy.onSessionEnd(() => { if (coverage) lastCoverage = { ...coverage }; dropRefs(); consoleLog.stop(); });
+  let lastJob = null;
+  const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks } : lastJob; dropRefs(); consoleLog.stop(); });
 
   const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
@@ -356,17 +357,21 @@ export function createQaTools(policy, host) {
     },
     {
       name: "b4qa_session_start",
-      description: "Black 4 Plugin QA: start a test run. Standard mode tests one installed plugin (targetPluginId). Staff Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
+      description: "Black 4 Plugin QA: start a test run. Every run checks whether the plugin breaks (errors, failed screens, layout, tools). Add job and checks to also test whether it does what a Black 4 job says. Standard mode tests one installed plugin (targetPluginId). Staff Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
       inputSchema: { type: "object", additionalProperties: false, properties: {
         targetPluginId: { type: "string" }, targetPluginIds: { anyOf: [{ type: "array", items: { type: "string" } }, { const: "*" }] },
         mode: { enum: ["ui", "chat", "full"] }, channelId: { type: "string" }, label: { type: "string" },
         claimedAcceptedBy: { type: "string", description: "Pubkey you say accepted the assignment being tested. Recorded only as your claim; verifiedAcceptedBy stays empty until Buzz can confirm it." },
+        job: { type: "object", additionalProperties: false, required: ["id"], description: "Optional Black 4 job to test against. Read it first with Black 4's get_standing_work.",
+          properties: { id: { type: "string" }, title: { type: "string" } } },
+        checks: { type: "array", maxItems: 40, description: "With job: what the job says should be true, one check each, from its goals, instructions and decisions. Mark each with b4qa_check.",
+          items: { type: "object", additionalProperties: false, required: ["expect"], properties: { id: { type: "string" }, expect: { type: "string" }, source: { type: "string" } } } },
       } },
       async call(client, _context, args = {}) {
         const result = policy.startSession(client, {
           targetPluginId: args.targetPluginId, targetPluginIds: args.targetPluginIds, mode: args.mode ?? "ui",
           channelId: args.channelId, channelKind: args.channelId ? channelKind(args.channelId) : undefined,
-          label: args.label, claimedAcceptedBy: args.claimedAcceptedBy, priorRoute: current(),
+          label: args.label, claimedAcceptedBy: args.claimedAcceptedBy, job: args.job, checks: args.checks, priorRoute: current(),
         }, options());
         if (!result.ok) return refuse(result);
         dropRefs();
@@ -384,7 +389,7 @@ export function createQaTools(policy, host) {
         const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
         if (!result.ok) return refuse(result);
         const { priorRoute: _route, ...summary } = result.summary;
-        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" };
+        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run", job: "not_run" };
         coverage = null;
         return json({ ok: true, summary: { ...summary, consoleErrors: errors, coverage: ran } });
       },
@@ -539,6 +544,21 @@ export function createQaTools(policy, host) {
         return json({ ok: true, entries, unattributedCount: unattributed(args.sessionId, args.sinceSeq ?? 0), lastSeq: consoleLog.lastSeq });
       },
     },
+    {
+      name: "b4qa_check",
+      description: "Black 4 Plugin QA: mark one of your run's job checks pass, fail or not_checked, with the evidence (what you saw, which tool showed it). Spends no budget. When the run ends, post its summary to the job with Black 4's record_job_activity.",
+      inputSchema: { type: "object", required: ["sessionId", "checkId", "result"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, checkId: { type: "string" }, result: { enum: ["pass", "fail", "not_checked"] }, evidence: { type: "string", maxLength: 500 },
+      } },
+      async call(client, _context, args = {}) {
+        const held = policy.holds(client, args.sessionId, options());
+        if (!held.ok) return refuse(held);
+        const result = policy.recordCheck(client, args);
+        if (!result.ok) return refuse(result);
+        mark("job", "ran");
+        return json(result);
+      },
+    },
   ];
   tools.push(...qaActTools({
     policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
@@ -564,6 +584,8 @@ export function createQaTools(policy, host) {
     lastCoverage: () => lastCoverage,
     /** The latest snapshot's usability figures, for the dashboard scorecard. */
     lastUsability: () => lastUsability,
+    /** The last run's job and its checks, for the dashboard. */
+    lastJob: () => lastJob,
     dispose() { offEnd(); dropRefs(); consoleLog.stop(); },
   };
 }

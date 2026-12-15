@@ -375,6 +375,54 @@ test("enroll refuses a grant for another owner, of another type, or empty, and i
   assert.equal(server.seen.length, 0, "nothing is sent for a bad session or a missing attestation");
 });
 
+test("enroll distinguishes a dead owner session from an agent refusal on 400 invalid_grant", async () => {
+  // Revoked/expired owner session: /v1/session answers 401 -> surfaces session_required/session_expired
+  const deadCalls = [];
+  const deadErr = await enroll({
+    key: agent, authTag: AUTH_TAG, session: SESSION, issuer: ISSUER,
+    fetchImpl: async (url, init) => {
+      deadCalls.push({ url: String(url), init });
+      if (String(url).endsWith("/v1/session")) {
+        return { status: 401, text: async () => JSON.stringify({ error: "session_required" }) };
+      }
+      return { status: 400, text: async () => JSON.stringify({ error: "invalid_grant" }) };
+    },
+  }).then(() => null, (e) => e);
+  assert.equal(deadErr?.code, "session_required");
+  assert.doesNotMatch(deadErr?.message ?? "", new RegExp(SESSION));
+  assert.equal(deadCalls.length, 2);
+  assert.equal(deadCalls[1].url, ISSUER + "/v1/session");
+  assert.equal(deadCalls[1].init.headers.authorization, `Bearer ${SESSION}`);
+
+  // 401 with unknown/empty body falls back to session_expired
+  const fallbackErr = await enroll({
+    key: agent, authTag: AUTH_TAG, session: SESSION, issuer: ISSUER,
+    fetchImpl: async (url) => String(url).endsWith("/v1/session")
+      ? { status: 401, text: async () => "" }
+      : { status: 400, text: async () => JSON.stringify({ error: "invalid_grant" }) },
+  }).then(() => null, (e) => e);
+  assert.equal(fallbackErr?.code, "session_expired");
+
+  // Valid owner session (/v1/session 200) keeps invalid_grant so callers don't discard a good session
+  const agentErr = await enroll({
+    key: agent, authTag: AUTH_TAG, session: SESSION, issuer: ISSUER,
+    fetchImpl: async (url) => String(url).endsWith("/v1/session")
+      ? { status: 200, text: async () => JSON.stringify({ expires_at: "2027-01-01T00:00:00Z" }) }
+      : { status: 400, text: async () => JSON.stringify({ error: "invalid_grant" }) },
+  }).then(() => null, (e) => e);
+  assert.equal(agentErr?.code, "invalid_grant");
+
+  // Network error during /v1/session probe keeps invalid_grant
+  const netErr = await enroll({
+    key: agent, authTag: AUTH_TAG, session: SESSION, issuer: ISSUER,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/v1/session")) throw Object.assign(new Error("boom"), { code: "ECONNREFUSED" });
+      return { status: 400, text: async () => JSON.stringify({ error: "invalid_grant" }) };
+    },
+  }).then(() => null, (e) => e);
+  assert.equal(netErr?.code, "invalid_grant");
+});
+
 test("saveGrant writes fi-grant.json for the agent's user only, in the shape assertions() reads", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fi-enroll-"));
   try {

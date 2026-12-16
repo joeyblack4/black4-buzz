@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { workStore, useWorkStore, workLiveReplies, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
+const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
 const later = () => { let done; const wait = new Promise((resolve) => { done = resolve; }); return { wait, done }; };
 const goals = (...titles) => ({ businessId: "biz", goals: titles.map((title) => ({ id: title, path: `goals/${title}.md`, title, description: "A number", revision: 1, jobs: [] })), unlinkedJobs: [] });
 
@@ -288,12 +288,11 @@ test("a job shows what is being said in its conversations now, not when an updat
   const view = stage((React) => jobsScreens(React, store).JobsView, { businessId: "biz-live", params: { job: "sw_1" }, session: live.session });
   view.draw(); await settle(); view.draw(); await settle();
   let now = words(view.draw());
-  assert.match(now, /Latest update The prices are final\. Pat · Menu copy · 4 minutes ago.*The photos are in/);
-  assert.match(now, /Pat replied 4 minutes ago/);
+  assert.match(now, /Latest update The photos are in\..*Conversations Menu copy 4 minutes ago Pat: The prices are final\. Signs/, "each conversation says its last words");
   assert.ok(now.indexOf("Menu copy", now.indexOf("Conversations")) < now.indexOf("Signs", now.indexOf("Conversations")), "the one people are talking in comes first");
   live.push(said("m2", "alpha", root("a"), soon(0), "Sending it to print."));
   now = words(view.draw());
-  assert.match(now, /Latest update Sending it to print\. Pat · Signs · just now/);
+  assert.match(now, /Conversations Signs just now Pat: Sending it to print\./);
   assert.ok(now.indexOf("Signs", now.indexOf("Conversations")) < now.indexOf("Menu copy", now.indexOf("Conversations")));
   view.close();
   assert.equal(live.open.size, 0, "leaving stops listening");
@@ -301,10 +300,63 @@ test("a job shows what is being said in its conversations now, not when an updat
   const busy = buzz([said("z", "alpha", root("9"), soon(2), "Last one.")], { pat: "Pat" });
   const big = stage((React) => jobsScreens(React, jobStore({ threads: many })).JobsView, { businessId: "biz-many", params: { job: "sw_1" }, session: busy.session });
   big.draw(); await settle(); big.draw(); await settle();
-  assert.match(words(big.draw()), /Last one\. Pat · Talk 9 · 2 minutes ago/);
+  assert.match(words(big.draw()), /Conversations Talk 9 2 minutes ago Pat: Last one\./);
   assert.equal(new Set(busy.asked.flat().map((filter) => filter["#e"][0])).size, 10, "every conversation is asked for");
   big.close();
   assert.equal(busy.open.size, 0);
+});
+
+test("a job opens with why it exists, its goal, who owns it and who does it, before anything else", async () => {
+  const opening = { id: root("a"), kind: 9, pubkey: "pat", created_at: soon(3 * 24 * 60), content: "Holiday orders start Monday and the menu still shows summer. Can we fix it?", tags: [["h", "alpha"]] };
+  const store = jobStore({ job: { summary: "A holiday menu live before the season starts.", owner: "sam@example.test", sourceThreadUrl: `buzz://message?channel=alpha&id=${root("a")}` },
+    updates: [{ id: "u1", kind: "moving", body: "The photos are in.", agent: "Wanda", createdAt: new Date(Date.now() - 3600e3).toISOString() },
+      ...["prices", "fonts", "print"].map((word, at) => ({ id: `q${at}`, kind: at === 2 ? "blocker" : "question", body: `Who signs off the ${word}?`, agent: "Wanda", createdAt: new Date(Date.now() - 7200e3).toISOString() }))] });
+  const live = buzz([opening], { pat: "Pat" });
+  const view = stage((React) => jobsScreens(React, store).JobsView, { businessId: "biz-why", params: { job: "sw_1" }, session: live.session });
+  view.draw(); await settle(); view.draw(); await settle();
+  const now = words(view.draw());
+  assert.match(now, /A holiday menu live before the season starts\. Why Pat asked 3 days ago “Holiday orders start Monday.*?” Goal Sell more Owner sam@example\.test Person Done by Wanda Agent/);
+  assert.ok(now.indexOf("Done by") < now.indexOf("Latest update"));
+  assert.match(now, /sign(?:s)? off the print.*Show all 3 open questions and problems/, "a problem first, and no wall of questions");
+  assert.equal((now.match(/signs off the/g) ?? []).length, 2);
+  view.close();
+});
+
+test("who did the last work, and who answers for it, are never mixed up", () => {
+  const note = (agent, at) => ({ agent, createdAt: at });
+  assert.equal(jobWorkedBy({}, null, []), null);
+  assert.deepEqual(jobWorkedBy({ lastResult: { agent: "Wanda", at: "2026-12-10T00:00:00Z" } }, null, [note("Iris", "2026-12-12T00:00:00Z"), note("Wanda", "2026-12-11T00:00:00Z")]), { name: "Iris", at: "2026-12-12T00:00:00Z" });
+  assert.equal(jobWorkedBy({}, { lastRun: { agent: "act_9f2c81d0" } }), null, "an id is nobody's name");
+  assert.equal(jobOwnerName({ owner: "sam@example.test" }, null, "Sam@example.test"), "You");
+  assert.equal(jobOwnerName({ owner: "sam@example.test" }, { name: "Pat", email: "pat@example.test" }, "sam@example.test"), "Pat", "the person it was given to, over whoever set it up");
+  assert.equal(jobOwnerName({}, null), "");
+});
+
+test("only words worth reading before a decision are quoted", () => {
+  const event = (content, pubkey = "pat") => ({ pubkey, content });
+  for (const chatter of ["go", "ok thanks", "@Wanda do it now", "https://example.test/a/b/c/d", "👍👍👍👍"]) assert.equal(workWorthQuoting(event(chatter), "me"), false, chatter);
+  assert.equal(workWorthQuoting(event("Please hold the prices until Friday", "me"), "me"), false, "nor the reader's own");
+  assert.equal(workWorthQuoting(event("Please hold the prices until Friday"), "me"), true);
+  const events = [said("a1", "alpha", root("a"), 100, "Hold the prices until Friday."), said("a2", "alpha", root("a"), 200, "go")];
+  assert.equal([...workLiveReplies(events, null, (entry) => workWorthQuoting(entry)).values()][0].id, "a1", "the last one that says something");
+});
+
+test("an answer that only carries a new time redraws nothing, and a screen that joins a read ahead is told", async () => {
+  let at = 0, hold = null;
+  const store = workStore(async (name) => { if (hold) await hold.wait; return name === "get_standing_work" ? { job: talk, threads: [], asOf: ++at } : { ...goals("Sell more"), asOf: ++at }; });
+  await store.loadGoals("biz"); await store.loadJob("biz", "sw_1");
+  let drawn = 0;
+  store.subscribe(() => { drawn += 1; });
+  await store.loadGoals("biz", { force: true, quiet: true });
+  await store.loadJob("biz", "sw_1", { force: true, quiet: true });
+  assert.equal(drawn, 0);
+  await store.loadJob("biz", "sw_2", { force: true, unseen: true });
+  assert.equal(drawn, 0, "read ahead, not shown");
+  hold = later();
+  const ahead = store.loadJob("biz", "sw_3", { force: true, unseen: true }), opened = store.loadJob("biz", "sw_3");
+  hold.done(); await Promise.all([ahead, opened]);
+  assert.equal(drawn, 1);
+  assert.ok(store.job("biz", "sw_3").data);
 });
 
 test("a job opened from a goal goes back to that goal, and doesn't offer it again as a link", async () => {
@@ -313,7 +365,8 @@ test("a job opened from a goal goes back to that goal, and doesn't offer it agai
   const open = (params) => stage((React) => jobsScreens(React, store).JobsView, { businessId: "biz-from", params, compact: true, openTab: (...to) => went.push(to) });
   const view = open({ job: "sw_1", from: "Sell more" });
   view.draw(); await settle(); view.draw(); await settle();
-  assert.doesNotMatch(words(view.draw()), /Sell more/);
+  assert.match(words(view.draw()), /Goal Sell more/, "a job always names its goal");
+  assert.equal(all(view.draw(), "button").some((b) => /Sell more/.test(words(b))), false);
   const back = all(view.draw(), "button").find((b) => /Back to goal/.test(`${words(b)} ${b.props["aria-label"] ?? ""}`));
   assert.ok(back);
   back.props.onClick();

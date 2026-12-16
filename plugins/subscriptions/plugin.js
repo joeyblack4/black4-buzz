@@ -380,8 +380,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * draw theirs (PanelHeaderLabel: inset, with its icon). `transparent` sits
    * cleanly over a Page's aurora wash. `hideTrailing`: a form leaves out the
    * frame's full-page button, which would drop what was typed. */
-  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
+  const PanelHeader = ({ title, lead, meta: own, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
     const frame = FRAME && React.useContext ? React.useContext(FRAME) : null;
+    const meta = own ?? (glyph && frame?.whose ? Caption(frame.whose) : null);
     React.useLayoutEffect?.(() => frame?.claim(), [frame?.claim]);
     const trailing = hideTrailing ? null : frame?.trailing ?? null;
     return h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
@@ -397,11 +398,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       actions || trailing ? h("div", { className: "panel-header-actions" }, ...each(actions ?? null), trailing) : null);
   };
   /** One bar per panel: `header` is the panel's own bar until a screen inside draws a PanelHeader, which
-   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing. */
-  const PanelFrame = ({ header, trailing, children }) => {
+   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing, and `whose` (the
+   * business, when there is more than one) stays beside a section's own title. */
+  const PanelFrame = ({ header, trailing, whose = null, children }) => {
     const [claims, setClaims] = React.useState(0);
     const claim = React.useCallback(() => { setClaims((n) => n + 1); return () => setClaims((n) => n - 1); }, []);
-    const value = React.useMemo(() => ({ claim, trailing }), [claim, trailing]);
+    const value = React.useMemo(() => ({ claim, trailing, whose }), [claim, trailing, whose]);
     return h(Subview, { header: claims ? null : header },
       FRAME ? h(FRAME.Provider, { value }, ...each(children)) : children);
   };
@@ -1134,6 +1136,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("p", { className: "m-0 text-caption text-subtle", style: { display: "flex", gap: "var(--space-1)", alignItems: "baseline", minWidth: 0 } },
       glyph && ICON[glyph] ? icon(ICON[glyph], 12, { style: { flex: "none", alignSelf: "flex-start", marginBlockStart: "0.125rem" } }) : null,
       h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, children));
+  /** What something is, as a short list of named facts: `{ label, value, avatar, note, quote, onOpen }`. The name is a quiet
+   * column, so the answers line up; `note` says more under an answer; `quote` is someone's own words, three lines at most. */
+  const FactList = ({ label, items }) =>
+    h("dl", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "var(--space-3)" } },
+      ...items.filter(Boolean).flatMap((item) => [
+        h("dt", { key: `${item.label}-name`, className: "text-body-sm text-subtle" }, item.label),
+        h("dd", { key: item.label, style: { margin: 0, minWidth: 0, display: "grid", gap: "var(--space-half)", justifyItems: "start" } },
+          h("span", { className: "text-body-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1h)", minWidth: 0, overflowWrap: "anywhere" } },
+            item.avatar ? h("span", { style: { flex: "none", display: "grid" } }, item.avatar) : null,
+            item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen }, h("span", { style: { whiteSpace: "normal", textAlign: "start" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
+            item.chip ? h(Chip, item.chip) : null),
+          item.quote ? h("span", { className: "text-body-sm text-subtle", style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" } }, `“${item.quote}”`) : null,
+          item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
   /** The heading and details scroll within their rows when live work fills
@@ -2630,7 +2645,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,

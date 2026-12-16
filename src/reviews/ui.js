@@ -226,7 +226,8 @@ function reviewScreens(React, store, bridge) {
     const session = bridge.session?.() ?? null;
     const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null;
     const threads = detail ? reviewJobTalk(detail, { businessId, jobId, session, threadId: item.threadId ?? item.origin?.threadId ?? null }) : [];
-    const said = useWorkLiveReplies(React, session, threads, { opening: true });
+    const viewer = bridge.viewer?.() ?? null;
+    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 5, worth: (event) => workWorthQuoting(event, viewer) });
     const problems = reviewJobProblems(detail);
     // Only what this person can read in Buzz has words; the rest is on the job's own page.
     const talk = threads.map((thread) => ({ ...thread, live: said.get(thread.key) ?? null })).filter((thread) => thread.live?.text)

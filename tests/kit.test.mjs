@@ -60,7 +60,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
     "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
-    "DocCanvas", "FileDropZone", "GlyphTile", "ItemCard", "SegmentedField", "TitleBlock",
+    "DocCanvas", "FactList", "FileDropZone", "GlyphTile", "ItemCard", "SegmentedField", "TitleBlock",
     // How Agents Work
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews

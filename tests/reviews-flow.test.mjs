@@ -744,7 +744,7 @@ test("the page: its title drawn as Buzz's pages draw theirs, and the Customer an
   assert.deepEqual(menus(scrolling), [], "and only once");
 });
 
-test("every Reviews header names the account and signs out in one click, as Settings does", async (t) => {
+test("every Reviews header can sign out, and the side panel has a close button", async (t) => {
   const a = await app(t);
   await settle();
   let view = a.page();
@@ -753,9 +753,12 @@ test("every Reviews header names the account and signs out in one click, as Sett
   assert.ok(signOut, "Sign out sits in the page header");
   assert.match(signOut.props.title, /operator@example\.test/);
   // The side panel's queue has it too (no room for the address there).
-  assert.ok(a.button(a.panel("https://app.black4.ai/reviews"), "Sign out"), "Sign out sits in the side panel's header");
+  const inMenu = (view) => a.button(view, "More") && a.find(view, (node) => node.props?.role === "menuitem" && /Sign out of operator@example\.test/.test(a.label(node)));
+  assert.ok(inMenu(a.panel("https://app.black4.ai/reviews")), "Sign out is in the side panel's More menu");
   // A review opened straight into the side panel keeps it in its own header.
-  assert.ok(a.button(await a.shown(), "Sign out"), "Sign out sits in a side-panel review's header");
+  assert.ok(inMenu(await a.shown()), "and in a side-panel review's");
+  // Buzz draws a "side" panel under whatever is already open and gives it no close button.
+  assert.equal(a.registered.panel.channelPlacement, "tab");
   signOut.props.onClick();
   await settle(); await settle();
   view = a.page();

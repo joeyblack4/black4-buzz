@@ -142,6 +142,11 @@ test("a job's long notes are one line each until opened, and its reviews are nam
       runs: [1, 2, 3, 4, 5].map((n) => ({ id: `run${n}`, state: "succeeded", summary: NOTE, finishedAt: "2026-12-13T00:00:00Z" })) } } });
   let now = words(view.draw());
   assert.doesNotMatch(now, /run_id|##|\*\*/, "no raw note on the page");
+  // One closed line on the job: Reviews is where they are decided.
+  assert.match(now, /Reviews 1 to decide · 1 not finished/);
+  assert.doesNotMatch(now, /Publish the menu/);
+  press(view.draw(), "Reviews");
+  now = words(view.draw());
   // Split as the Reviews page splits them, each one a click away from its job.
   assert.match(now, /Reviews To decide · 1 Not finished · 1 Decided · 1 Publish the menu/);
   assert.doesNotMatch(now, /Old titles|Restore the redirect/);
@@ -196,11 +201,13 @@ test("the word Project is gone from what people read in Goals and Jobs", () => {
   }
 });
 
-test("a job whose reviews are all decided still shows them, and leads to Reviews", () => {
+test("a job whose reviews are all decided still shows them", () => {
   const sweep = job("a", "recurring");
   const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
     reviews: [{ id: "rv_3", title: "Old titles", pendingDecisions: 0, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" }] });
-  assert.match(words(view.draw()), /Reviews Open all Reviews Decided 1 Old titles /);
+  assert.match(words(view.draw()), /Reviews 1 decided/);
+  press(view.draw(), "Reviews");
+  assert.match(words(view.draw()), /Decided 1 Old titles /);
   press(view.draw(), "Old titles");
   assert.deepEqual(view.opened, ["rv_3"]);
 });
@@ -218,6 +225,7 @@ test("a job left open shows new reviews and decisions without reopening it", asy
   const view = screen([job("a", "recurring")], { params: { job: "a" }, details: { a: { job: job("a", "recurring"), links: [], threads: [], updates: [], runs: [] } },
     helpers: { reviewsStore: reviewsTabStore(call), reportsStore: reportsStore(call), onReviewDecided: (fn) => { decided = fn; } } });
   view.draw(); await settle();
+  press(view.draw(), "Reviews");
   assert.match(words(view.draw()), /Publish the menu/);
 
   rows = [...rows, row("rv_2", "Send the newsletter")];
@@ -242,5 +250,6 @@ test("a job's review names the system it changes, with Reviews' own mark beside 
   const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
     reviews: [one("rv_1", "Add two keywords"), one("rv_2", "Something else")],
     helpers: { reviewMark: (review) => review.id === "rv_1" ? { tile: "LOGO", system: "Google Ads" } : { tile: "MARK", system: null } } });
+  press(view.draw(), "Reviews");
   assert.match(words(view.draw()), /Reviews .*LOGO Add two keywords .*Google Ads · Two new keywords\. · [^·]*MARK Something else Two new keywords\./);
 });

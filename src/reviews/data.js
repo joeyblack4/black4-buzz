@@ -896,11 +896,32 @@ async function retryReviewRead(run, current, { now = Date.now, setTimer = setTim
   }
 }
 
+/** A small copy of the top of a picture, for a list row: the whole page at full size costs about 16 MB of memory each.
+ * The picture itself where there is no way to draw one. */
+async function reviewThumbnail(src, { width = 960, height = 480 } = {}) {
+  if (typeof document === "undefined" || typeof Image !== "function") return src;
+  try {
+    const picture = new Image();
+    picture.src = src;
+    await picture.decode();
+    const scale = Math.min(1, width / picture.naturalWidth), canvas = document.createElement("canvas");
+    canvas.width = Math.round(picture.naturalWidth * scale);
+    canvas.height = Math.min(height, Math.round(picture.naturalHeight * scale));
+    const draw = canvas.getContext("2d");
+    draw.fillStyle = "#fff"; // a see-through picture would turn black
+    draw.fillRect(0, 0, canvas.width, canvas.height);
+    draw.drawImage(picture, 0, 0, canvas.width, picture.naturalHeight * scale);
+    const small = canvas.toDataURL("image/jpeg", 0.82);
+    canvas.width = canvas.height = 0;
+    return small.startsWith("data:image/jpeg") ? small : src;
+  } catch { return src; }
+}
+
 /** The Reviews data: reads, the decision tokens and every decision's receipt.
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   undoMs = REVIEW_UNDO_MS, timeoutMs = REVIEW_DECIDE_TIMEOUT_MS } = {}) {
-  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 80, pictures: 40 };
+  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 40, pictures: 40, thumbs: 400 };
   const setBounded = (map, key, value, max) => {
     if (map.has(key)) map.delete(key);
     map.set(key, value);
@@ -1352,30 +1373,32 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   /** A picture behind a link the server shared: read through get_review_file
    * (the MCP origin; an image part) when its path is a review file; a capture,
    * which may not be, is shown from its own exact-file link if that read fails. */
-  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false, thumbnail = false } = {}) => {
+  const readPicture = async (businessId, assetId, version, link, { direct = false, thumbnail = false } = {}) => {
+    const at = epoch;
+    if (!link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
+    const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
+    if (match) {
+      const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
+      try {
+        const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
+        if (!isCurrent(at)) return null;
+        const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
+        if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
+      } catch {}
+    }
+    return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
+  };
+  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false } = {}) => {
     if (images.has(cacheKey)) return images.get(cacheKey);
     if (imageFlights.has(cacheKey)) return imageFlights.get(cacheKey);
     const at = epoch;
-    const pending = (async () => {
-      if (!isCurrent(at) || !link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
-      const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
-      if (match) {
-        const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
-        try {
-          const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
-          if (!isCurrent(at)) return null;
-          const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
-          if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
-        } catch {}
-      }
-      return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
-    })().catch(() => null);
+    const pending = Promise.resolve().then(() => (isCurrent(at) ? readPicture(businessId, assetId, version, link, { direct }) : null)).catch(() => null);
     imageFlights.set(cacheKey, pending);
     pending.then((src) => {
       if (!isCurrent(at)) return;
       imageFlights.delete(cacheKey);
       setBounded(images, cacheKey, pending, REVIEW_CACHE_LIMITS.images);
-      if (!src) { if (thumbnail) changed(); return; } // the row gives its room back
+      if (!src) return;
       setBounded(pictures, cacheKey, src, REVIEW_CACHE_LIMITS.pictures);
       changed();
     });
@@ -1399,34 +1422,37 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const version = cachedReview(businessId, assetId)?.items?.find((entry) => entry.key === key)?.version;
     return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: REVIEW_SHOTS.includes(which) });
   };
-  /** The capture the queue lists for a review (a later platform slice), once read. */
-  const queuePicture = (entry) => {
+  // The list's pictures are kept small and apart from the full ones: a hundred rows of whole-page pictures is gigabytes
+  // of memory, and a cache shorter than the list reads every picture again at every refresh.
+  const thumbs = new Map(), thumbFlights = new Set();
+  const thumbOf = (entry) => {
     const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
     if (typeof link?.url !== "string") return null;
-    // The queue signs a fresh link on every read (the badge reads it each minute), but the file behind it is
-    // the same: a picture read through get_review_file is kept by the version's file, so it is read once, not
-    // once a minute. A picture shown from its own link stays keyed by that link, which expires.
+    // The queue signs a fresh link on every read, but the file behind it is the same: kept by the version's file.
     const file = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/([^?#]+)/)?.[1];
-    const fileKey = file && Number.isInteger(entry.version) ? `${entry.businessId}/${entry.assetId}/${entry.version}/queue-file/${file}` : null;
-    const kept = fileKey ? pictures.get(fileKey) : null;
-    if (kept) return kept;
-    const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
-    const ready = pictures.get(cacheKey);
-    if (!ready) {
-      const at = epoch;
-      void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
-        .then((src) => {
-          if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
-          setBounded(pictures, fileKey, src, REVIEW_CACHE_LIMITS.pictures);
-        });
-    }
-    return ready ?? null;
+    return { link, key: `${entry.businessId}/${entry.assetId}/${file && Number.isInteger(entry.version) ? `${entry.version}/${file}` : link.url}` };
+  };
+  /** The capture the queue lists for a review, as a small picture of its top, once read. One that can't be read
+   * through Black 4 is shown from its own link, always the newest: those expire. */
+  const queuePicture = (entry) => {
+    const thumb = thumbOf(entry);
+    if (!thumb) return null;
+    const { key, link } = thumb, kept = thumbs.get(key);
+    if (kept) return kept.src ?? (kept.linked ? link.url : null);
+    if (thumbFlights.has(key)) return null;
+    const at = epoch;
+    thumbFlights.add(key);
+    void readPicture(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, { direct: true, thumbnail: true })
+      .then(async (src) => (src?.startsWith("data:") ? { src: await reviewThumbnail(src) } : { src: null, linked: !!src })).catch(() => ({ src: null })).then((found) => {
+        if (!isCurrent(at)) return;
+        thumbFlights.delete(key);
+        setBounded(thumbs, key, found, REVIEW_CACHE_LIMITS.thumbs);
+        changed(); // no picture: the row gives its room back
+      });
+    return null;
   };
   /** Whether the queue's picture of this row is still being read: the row keeps its room until then. */
-  const queuePictureComing = (entry) => {
-    const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
-    return typeof link?.url === "string" && !queuePicture(entry) && imageFlights.has(`${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`);
-  };
+  const queuePictureComing = (entry) => { const thumb = thumbOf(entry); return !!thumb && !queuePicture(entry) && thumbFlights.has(thumb.key); };
 
   // ---- deciding ----------------------------------------------------------------
   const setReceipt = (id, receipt) => {
@@ -1684,7 +1710,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;

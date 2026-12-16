@@ -5595,8 +5595,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * draw theirs (PanelHeaderLabel: inset, with its icon). `transparent` sits
    * cleanly over a Page's aurora wash. `hideTrailing`: a form leaves out the
    * frame's full-page button, which would drop what was typed. */
-  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
+  const PanelHeader = ({ title, lead, meta: own, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
     const frame = FRAME && React.useContext ? React.useContext(FRAME) : null;
+    const meta = own ?? (glyph && frame?.whose ? Caption(frame.whose) : null);
     React.useLayoutEffect?.(() => frame?.claim(), [frame?.claim]);
     const trailing = hideTrailing ? null : frame?.trailing ?? null;
     return h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
@@ -5612,11 +5613,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       actions || trailing ? h("div", { className: "panel-header-actions" }, ...each(actions ?? null), trailing) : null);
   };
   /** One bar per panel: `header` is the panel's own bar until a screen inside draws a PanelHeader, which
-   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing. */
-  const PanelFrame = ({ header, trailing, children }) => {
+   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing, and `whose` (the
+   * business, when there is more than one) stays beside a section's own title. */
+  const PanelFrame = ({ header, trailing, whose = null, children }) => {
     const [claims, setClaims] = React.useState(0);
     const claim = React.useCallback(() => { setClaims((n) => n + 1); return () => setClaims((n) => n - 1); }, []);
-    const value = React.useMemo(() => ({ claim, trailing }), [claim, trailing]);
+    const value = React.useMemo(() => ({ claim, trailing, whose }), [claim, trailing, whose]);
     return h(Subview, { header: claims ? null : header },
       FRAME ? h(FRAME.Provider, { value }, ...each(children)) : children);
   };
@@ -6349,6 +6351,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("p", { className: "m-0 text-caption text-subtle", style: { display: "flex", gap: "var(--space-1)", alignItems: "baseline", minWidth: 0 } },
       glyph && ICON[glyph] ? icon(ICON[glyph], 12, { style: { flex: "none", alignSelf: "flex-start", marginBlockStart: "0.125rem" } }) : null,
       h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, children));
+  /** What something is, as a short list of named facts: `{ label, value, avatar, note, quote, onOpen }`. The name is a quiet
+   * column, so the answers line up; `note` says more under an answer; `quote` is someone's own words, three lines at most. */
+  const FactList = ({ label, items }) =>
+    h("dl", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "var(--space-3)" } },
+      ...items.filter(Boolean).flatMap((item) => [
+        h("dt", { key: `${item.label}-name`, className: "text-body-sm text-subtle" }, item.label),
+        h("dd", { key: item.label, style: { margin: 0, minWidth: 0, display: "grid", gap: "var(--space-half)", justifyItems: "start" } },
+          h("span", { className: "text-body-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1h)", minWidth: 0, overflowWrap: "anywhere" } },
+            item.avatar ? h("span", { style: { flex: "none", display: "grid" } }, item.avatar) : null,
+            item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen }, h("span", { style: { whiteSpace: "normal", textAlign: "start" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
+            item.chip ? h(Chip, item.chip) : null),
+          item.quote ? h("span", { className: "text-body-sm text-subtle", style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" } }, `“${item.quote}”`) : null,
+          item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
   /** The heading and details scroll within their rows when live work fills
@@ -7845,7 +7860,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -8795,11 +8810,32 @@ async function retryReviewRead(run, current, { now = Date.now, setTimer = setTim
   }
 }
 
+/** A small copy of the top of a picture, for a list row: the whole page at full size costs about 16 MB of memory each.
+ * The picture itself where there is no way to draw one. */
+async function reviewThumbnail(src, { width = 960, height = 480 } = {}) {
+  if (typeof document === "undefined" || typeof Image !== "function") return src;
+  try {
+    const picture = new Image();
+    picture.src = src;
+    await picture.decode();
+    const scale = Math.min(1, width / picture.naturalWidth), canvas = document.createElement("canvas");
+    canvas.width = Math.round(picture.naturalWidth * scale);
+    canvas.height = Math.min(height, Math.round(picture.naturalHeight * scale));
+    const draw = canvas.getContext("2d");
+    draw.fillStyle = "#fff"; // a see-through picture would turn black
+    draw.fillRect(0, 0, canvas.width, canvas.height);
+    draw.drawImage(picture, 0, 0, canvas.width, picture.naturalHeight * scale);
+    const small = canvas.toDataURL("image/jpeg", 0.82);
+    canvas.width = canvas.height = 0;
+    return small.startsWith("data:image/jpeg") ? small : src;
+  } catch { return src; }
+}
+
 /** The Reviews data: reads, the decision tokens and every decision's receipt.
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   undoMs = REVIEW_UNDO_MS, timeoutMs = REVIEW_DECIDE_TIMEOUT_MS } = {}) {
-  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 80, pictures: 40 };
+  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 40, pictures: 40, thumbs: 400 };
   const setBounded = (map, key, value, max) => {
     if (map.has(key)) map.delete(key);
     map.set(key, value);
@@ -9251,30 +9287,32 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   /** A picture behind a link the server shared: read through get_review_file
    * (the MCP origin; an image part) when its path is a review file; a capture,
    * which may not be, is shown from its own exact-file link if that read fails. */
-  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false, thumbnail = false } = {}) => {
+  const readPicture = async (businessId, assetId, version, link, { direct = false, thumbnail = false } = {}) => {
+    const at = epoch;
+    if (!link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
+    const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
+    if (match) {
+      const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
+      try {
+        const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
+        if (!isCurrent(at)) return null;
+        const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
+        if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
+      } catch {}
+    }
+    return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
+  };
+  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false } = {}) => {
     if (images.has(cacheKey)) return images.get(cacheKey);
     if (imageFlights.has(cacheKey)) return imageFlights.get(cacheKey);
     const at = epoch;
-    const pending = (async () => {
-      if (!isCurrent(at) || !link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
-      const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
-      if (match) {
-        const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
-        try {
-          const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
-          if (!isCurrent(at)) return null;
-          const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
-          if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
-        } catch {}
-      }
-      return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
-    })().catch(() => null);
+    const pending = Promise.resolve().then(() => (isCurrent(at) ? readPicture(businessId, assetId, version, link, { direct }) : null)).catch(() => null);
     imageFlights.set(cacheKey, pending);
     pending.then((src) => {
       if (!isCurrent(at)) return;
       imageFlights.delete(cacheKey);
       setBounded(images, cacheKey, pending, REVIEW_CACHE_LIMITS.images);
-      if (!src) { if (thumbnail) changed(); return; } // the row gives its room back
+      if (!src) return;
       setBounded(pictures, cacheKey, src, REVIEW_CACHE_LIMITS.pictures);
       changed();
     });
@@ -9298,34 +9336,37 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const version = cachedReview(businessId, assetId)?.items?.find((entry) => entry.key === key)?.version;
     return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: REVIEW_SHOTS.includes(which) });
   };
-  /** The capture the queue lists for a review (a later platform slice), once read. */
-  const queuePicture = (entry) => {
+  // The list's pictures are kept small and apart from the full ones: a hundred rows of whole-page pictures is gigabytes
+  // of memory, and a cache shorter than the list reads every picture again at every refresh.
+  const thumbs = new Map(), thumbFlights = new Set();
+  const thumbOf = (entry) => {
     const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
     if (typeof link?.url !== "string") return null;
-    // The queue signs a fresh link on every read (the badge reads it each minute), but the file behind it is
-    // the same: a picture read through get_review_file is kept by the version's file, so it is read once, not
-    // once a minute. A picture shown from its own link stays keyed by that link, which expires.
+    // The queue signs a fresh link on every read, but the file behind it is the same: kept by the version's file.
     const file = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/([^?#]+)/)?.[1];
-    const fileKey = file && Number.isInteger(entry.version) ? `${entry.businessId}/${entry.assetId}/${entry.version}/queue-file/${file}` : null;
-    const kept = fileKey ? pictures.get(fileKey) : null;
-    if (kept) return kept;
-    const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
-    const ready = pictures.get(cacheKey);
-    if (!ready) {
-      const at = epoch;
-      void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
-        .then((src) => {
-          if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
-          setBounded(pictures, fileKey, src, REVIEW_CACHE_LIMITS.pictures);
-        });
-    }
-    return ready ?? null;
+    return { link, key: `${entry.businessId}/${entry.assetId}/${file && Number.isInteger(entry.version) ? `${entry.version}/${file}` : link.url}` };
+  };
+  /** The capture the queue lists for a review, as a small picture of its top, once read. One that can't be read
+   * through Black 4 is shown from its own link, always the newest: those expire. */
+  const queuePicture = (entry) => {
+    const thumb = thumbOf(entry);
+    if (!thumb) return null;
+    const { key, link } = thumb, kept = thumbs.get(key);
+    if (kept) return kept.src ?? (kept.linked ? link.url : null);
+    if (thumbFlights.has(key)) return null;
+    const at = epoch;
+    thumbFlights.add(key);
+    void readPicture(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, { direct: true, thumbnail: true })
+      .then(async (src) => (src?.startsWith("data:") ? { src: await reviewThumbnail(src) } : { src: null, linked: !!src })).catch(() => ({ src: null })).then((found) => {
+        if (!isCurrent(at)) return;
+        thumbFlights.delete(key);
+        setBounded(thumbs, key, found, REVIEW_CACHE_LIMITS.thumbs);
+        changed(); // no picture: the row gives its room back
+      });
+    return null;
   };
   /** Whether the queue's picture of this row is still being read: the row keeps its room until then. */
-  const queuePictureComing = (entry) => {
-    const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
-    return typeof link?.url === "string" && !queuePicture(entry) && imageFlights.has(`${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`);
-  };
+  const queuePictureComing = (entry) => { const thumb = thumbOf(entry); return !!thumb && !queuePicture(entry) && thumbFlights.has(thumb.key); };
 
   // ---- deciding ----------------------------------------------------------------
   const setReceipt = (id, receipt) => {
@@ -9583,7 +9624,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -9921,7 +9962,8 @@ function reviewScreens(React, store, bridge) {
     const session = bridge.session?.() ?? null;
     const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null;
     const threads = detail ? reviewJobTalk(detail, { businessId, jobId, session, threadId: item.threadId ?? item.origin?.threadId ?? null }) : [];
-    const said = useWorkLiveReplies(React, session, threads, { opening: true });
+    const viewer = bridge.viewer?.() ?? null;
+    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 5, worth: (event) => workWorthQuoting(event, viewer) });
     const problems = reviewJobProblems(detail);
     // Only what this person can read in Buzz has words; the rest is on the job's own page.
     const talk = threads.map((thread) => ({ ...thread, live: said.get(thread.key) ?? null })).filter((thread) => thread.live?.text)
@@ -11944,7 +11986,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
   const carry = reviewCarry(bridge.call);
   const { Carrier } = reviewCarryScreens(React, carry, { ui, onHanded: () => bridge.queue.refresh() });
-  const screens = reviewScreens(React, store, { jobs, jobDetails, openTalk, session: () => relayNow()?.session ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const screens = reviewScreens(React, store, { jobs, jobDetails, openTalk, session: () => relayNow()?.session ?? null, viewer: () => relayNow()?.viewer ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
@@ -11958,7 +12000,8 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   // ---- who is signed in, and Sign out, where Reviews shows ---------------------
   // Signing out lived only in Settings → Black 4 (Joey, 2026-11-28: "extremely hard to sign out of"):
-  // every Reviews header names the account and carries Sign out. `wide`: the page, with room for the address.
+  // every Reviews header carries it. `wide`: the page, with room for the address. `embedded`: a narrow header, where it
+  // waits in More beside Refresh.
   function accountActions(link, wide, embedded = false) {
     // Connected, or signed in but asked to approve again (idle): either way there is a sign-in to end.
     if (!bridge.signOut || (link.status !== "connected" && link.status !== "idle")) return [];
@@ -12318,7 +12361,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const onLane = relist(setLane);
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
-    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, !!workspaceBusiness) });
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, true) });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
@@ -12336,9 +12379,9 @@ function reviewsPart(ctx, bridge, services = {}) {
       // The whole queue's total, else the server's total for what is shown.
       const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
       const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
-      body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews",
+      body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
-        actions: [...accountActions(link, false), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
+        actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
           only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
             work.order.length > 1 && picks.live.size < work.order.length ? h(ui.Button, { key: "every", size: "sm", variant: "outline", onClick: picks.pickAll }, "Select all") : null,
@@ -12383,7 +12426,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     // As the workspace panel: it can be put back beside a thread, and stays a side panel there.
     addressable: true, inline: false,
     component: ReviewPanel,
-    channelPlacement: "side",
+    // A tab beside the thread, as Roadmap is: Buzz gives it a close button and never draws it under another panel.
+    // "side" had neither, so Reviews sat below Jobs with no way to close it (Rocha, 2026-12-16).
+    channelPlacement: "tab",
     channelLauncher: function ReviewsLauncher({ available, toggle, pressed }) {
       if (!available()) return null;
       return ui.IconButton({ label: "Open your Black 4 review queue", glyph: "decisions", "aria-expanded": pressed, "data-channel-panel-toggle": "",
@@ -21748,6 +21793,25 @@ export function workJobThreads(detail, businessId, session, jobId) {
   ];
 }
 
+/** The agent that last worked on a job and when: its last run, or the newest note an agent filed. */
+export function jobWorkedBy(job, full, updates = []) {
+  const run = full?.lastRun?.agent ? { name: full.lastRun.agent, at: full.lastRun.finishedAt ?? full.lastRun.startedAt ?? full.lastRun.at ?? null }
+    : job?.lastResult?.agent ? { name: job.lastResult.agent, at: job.lastResult.at ?? null } : null;
+  const note = updates.filter((update) => update?.agent && update.createdAt).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  const filed = note ? { name: note.agent, at: note.createdAt } : null;
+  const when = (entry) => Date.parse(entry?.at ?? "") || 0;
+  const last = run && filed ? (when(filed) > when(run) ? filed : run) : run ?? filed;
+  // An id is not a name anyone knows.
+  return last && !/^(?:act|usr|agent)_[a-zA-Z0-9]{4,}$/.test(last.name) ? last : null;
+}
+
+/** The person who answers for a job: its reviewer, else whoever set it up. */
+export function jobOwnerName(job, reviewer, viewerEmail = null) {
+  const email = String(reviewer?.email ?? (reviewer ? "" : job?.owner) ?? "").trim();
+  const name = String(reviewer?.name ?? "").trim() || email;
+  return email && viewerEmail && email.toLowerCase() === String(viewerEmail).toLowerCase() ? `${name === email ? "You" : `${name} (you)`}` : name;
+}
+
 function workFindJobForThread(data, jobDetailLookup, channelId, messageId, businessId = data?.businessId, session = null) {
   if (!channelId) return null;
   const jobs = workAllJobs(data);
@@ -21895,17 +21959,22 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   };
 
   // Reads into `map[key]`; a failed refresh keeps the last good answer beside its error.
+  const ahead = new Set(); // reads nobody is showing yet
   // `quiet`: a refresh nobody asked for. What is on screen stays as it is until
   // the answer differs, and a passing failure says nothing.
   // `after`: start only once any read already under way has ended (it may predate a write).
-  const read = (map, kind, key, name, args, { force = false, quiet = false, after = false } = {}) => {
+  const read = (map, kind, key, name, args, { force = false, quiet = false, after = false, unseen = false } = {}) => {
     const state = entry(map, key);
     const flight = `${kind}:${key}`;
     if (after && inflight.has(flight)) {
       return inflight.get(flight).catch(() => {}).then(() => read(map, kind, key, name, args, { force: true, quiet }));
     }
     if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
-    const silent = quiet && Boolean(state.data);
+    // `unseen`: read ahead for a screen that isn't showing it, so nothing is drawn again for it.
+    const silent = unseen || (quiet && Boolean(state.data));
+    // A screen that opens onto a read already under way must still be told when it lands.
+    if (!unseen && ahead.has(flight) && inflight.has(flight)) return inflight.get(flight).finally(emit);
+    if (unseen && !inflight.has(flight)) ahead.add(flight);
     return dedup(flight, async () => {
       if (!silent) {
         state.loading = true;
@@ -21915,7 +21984,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       let changed = !silent;
       try {
         const data = (await invoke(name, args)) ?? null;
-        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+        if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
@@ -21927,7 +21996,8 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
         throw error;
       } finally {
         if (!silent) state.loading = false;
-        if (changed) emit();
+        ahead.delete(flight);
+        if (changed && !unseen) emit();
       }
     });
   };
@@ -21961,7 +22031,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
             return state.data;
           }
           const nextGoals = synced.data?.goalsAndJobs ?? null;
-          if (state.error || JSON.stringify(nextGoals) !== JSON.stringify(state.data)) {
+          if (state.error || workDiffers(nextGoals, state.data)) {
             state.data = nextGoals;
             changed = true;
           }
@@ -21979,7 +22049,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           return state.data;
         }
         const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
-        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+        if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
@@ -22278,6 +22348,13 @@ function screenAge(now = () => Date.now()) {
 
 /** After this long with no mouse, key or scroll in Buzz, nobody is taken to be looking. */
 const WORK_AWAY_MS = 5 * 60 * 1000;
+/** Whether a fresh answer says anything new. Each carries the time it was made, which alone is not news: drawing every
+ * list again for it, every few seconds, is what made a busy business slow. */
+function workDiffers(next, held) {
+  const told = (value) => JSON.stringify(value, (key, part) => (key === "asOf" ? undefined : part));
+  return told(next) !== told(held);
+}
+
 /** How often an open screen still reads while nobody is there, so a wall display stays roughly right. */
 const WORK_AWAY_REFRESH_MS = 5 * 60 * 1000;
 const WORK_TOUCHES = ["pointerdown", "pointermove", "keydown", "wheel"];
@@ -22350,10 +22427,11 @@ const WORK_LIVE_FILTERS = 3;
 
 /** The last thing said in each linked conversation, from messages the signed-in person can read in Buzz.
  * Nobody has to file an update for a job to show that people and agents are working on it. */
-export function workLiveReplies(events, session) {
+export function workLiveReplies(events, session, worth = null) {
   const latest = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.kind !== 9 || !Number.isFinite(event.created_at)) continue;
+    if (worth && !worth(event)) continue;
     const tags = Array.isArray(event.tags) ? event.tags : [];
     const channelId = tags.find((tag) => tag[0] === "h")?.[1];
     if (!channelId) continue;
@@ -22369,9 +22447,40 @@ export function workLiveReplies(events, session) {
   return latest;
 }
 
+/** Words worth quoting to someone about to decide: not their own, and not a bare "go" or "thanks". */
+export function workWorthQuoting(event, viewer = null) {
+  if (viewer && event?.pubkey === viewer) return false;
+  const words = String(event?.content ?? "").replace(/(?:https?|buzz|nostr):\S+|@[\w.-]+/g, " ").match(/[\p{L}\p{N}$%]+/gu) ?? [];
+  return words.length >= 4;
+}
+
+/** The message a job started from, when the signed-in person can read it in Buzz: who asked, when, and in what words. */
+function useWorkOpening(React, session, messageId) {
+  const [found, setFound] = React.useState(null);
+  React.useEffect(() => {
+    if (!messageId || typeof session?.observe !== "function") return undefined;
+    let open = true, asked = false, view = null, off = null;
+    const read = () => {
+      if (!open || !view) return;
+      const [message] = workLiveReplies((view.snapshot()?.events ?? []).filter((event) => event.id === messageId), session).values();
+      if (!message) return;
+      if (!message.name && !asked) { asked = true; void Promise.resolve(session.profiles?.ensure?.([message.pubkey])).then(read, () => {}); }
+      setFound({ messageId, message });
+    };
+    try {
+      view = session.observe([{ kinds: [9], ids: [messageId], limit: 1 }]);
+      off = view.subscribe(read);
+      void Promise.resolve(view.refresh()).then(read, () => {});
+      read();
+    } catch { /* An older Buzz, or too many open views: the job still says where it started. */ }
+    return () => { open = false; try { off?.(); view?.dispose?.(); } catch { /* Already gone with its session. */ } };
+  }, [session, messageId]);
+  return found?.messageId === messageId ? found.message : null;
+}
+
 /** Follows the newest message in each of these conversations while the screen is open. `opening`: a conversation
  * nobody has replied to yet gives the message that started it. */
-function useWorkLiveReplies(React, session, threads, { opening = false } = {}) {
+function useWorkLiveReplies(React, session, threads, { opening = false, worth = null, deep = 1 } = {}) {
   const wanted = threads.filter((thread) => thread.channelId && thread.messageId).slice(0, WORK_LIVE_THREADS);
   const key = wanted.map((thread) => `${thread.channelId}:${thread.messageId}`).sort().join(",");
   const [replies, setReplies] = React.useState(null);
@@ -22379,12 +22488,12 @@ function useWorkLiveReplies(React, session, threads, { opening = false } = {}) {
     if (!key || typeof session?.observe !== "function") { setReplies(null); return undefined; }
     const filters = key.split(",").map((entry) => {
       const at = entry.lastIndexOf(":");
-      return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: 1 };
+      return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: deep };
     });
     if (opening) filters.push({ kinds: [9], ids: key.split(",").map((entry) => entry.slice(entry.lastIndexOf(":") + 1)), limit: filters.length });
     const views = [], offs = [];
     let asked = "", open = true;
-    const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session);
+    const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session, worth);
     const read = () => {
       if (!open) return;
       const map = latest();
@@ -24616,6 +24725,7 @@ function jobsScreens(React, store, helpers = {}) {
   const BrowserView = typeof helpers.BrowserView === "function" ? helpers.BrowserView : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
   const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
+  const linkedRead = new Map(); // business|job -> how many conversations it had when they were read
   const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
 
   function useActiveConversation() {
@@ -24791,6 +24901,7 @@ function jobsScreens(React, store, helpers = {}) {
     const [reviewLane, setReviewLane] = React.useState(null); // null: the first list with anything in it
     const [showBrief, setShowBrief] = React.useState(false);
     const [allThreads, setAllThreads] = React.useState(false);
+    const [allQuestions, setAllQuestions] = React.useState(false);
     // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
     const [activePane, setActivePane] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -24822,6 +24933,7 @@ function jobsScreens(React, store, helpers = {}) {
       setShowResolved(false);
       setShowBrief(false);
       setAllThreads(false);
+      setAllQuestions(false);
       setExpandedRun(null);
       setPicked(null);
       setOpenNote(null);
@@ -24855,6 +24967,8 @@ function jobsScreens(React, store, helpers = {}) {
     const savedThreads = workDedupeThreads(threads, channel, session);
     // Buzz knows about a reply the moment it lands; what Black 4 saved can be hours behind.
     const replies = useWorkLiveReplies(React, session, savedThreads);
+    const started = job?.sourceThreadUrl ? workResolveThread(job.sourceThreadUrl, session) : null;
+    const asked = useWorkOpening(React, session, started?.messageId ?? null);
     const resolvedThreads = savedThreads.map((entry) => {
       const live = replies.get(`${entry.channelId}:${entry.messageId}`) ?? null;
       return { ...entry, live, replyAt: Math.max(entry.replyAt || 0, live?.at ?? 0),
@@ -25215,20 +25329,19 @@ function jobsScreens(React, store, helpers = {}) {
     const missing = workMissingSkills(job);
     const skills = Array.isArray(job.skills) ? job.skills : [];
     const openQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && !u.resolvedAt);
+    const shownQuestions = allQuestions || openQuestions.length <= 2 ? openQuestions : [...openQuestions].sort((a, b) => (b.kind === "blocker") - (a.kind === "blocker")).slice(0, 2);
     const resolvedQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && Boolean(u.resolvedAt));
     const activity = updates.filter(u => u.kind !== "question" && u.kind !== "blocker");
     const recent = activity.slice(0, 1);
-    // What was just said in a linked conversation, when that is newer than any update filed here.
-    const newest = resolvedThreads.find((item) => item.live?.text);
-    const said = newest && newest.live.at > (Date.parse(updates[0]?.createdAt ?? "") || 0) ? newest : null;
     const timeline = activity.slice(1);
     const jobChannels = workJobChannels(threads, channel, session).filter((entry) => entry.name);
     const suggestions = isProject && !fullState.error && !linkDraft && !logging && !resolving && !busy && !pendingThread
       ? workProjectSuggestions(fullState.data, goalsData, businessId, jobId) : [];
     const threadSubtitle = item => {
-      const who = item.live && item.live.at >= item.replyAt ? item.live.name : "";
-      const reply = item.replyAt ? (who ? who + " replied " : "Replied ") + workAgo(item.replyAt, now()) : null;
-      return [item.name && item.title !== item.label ? item.label : null, reply].filter(Boolean).join(" · ") || undefined;
+      // Its last words, so the list says what each is about before anyone opens one.
+      const words = item.live && item.live.at >= item.replyAt ? jobsSanitizeLine(item.live.text, 110) : "";
+      if (words) return `${item.live.name ? `${item.live.name}: ` : ""}${words}`;
+      return (item.name && item.title !== item.label && item.label) || undefined;
     };
     const threadChips = (item, here = false) => {
       const chips = here ? [{ label: "You’re here", tone: "blue" }] : [];
@@ -25238,7 +25351,8 @@ function jobsScreens(React, store, helpers = {}) {
       return chips;
     };
     const compactChips = (chips) => chips.length ? chips : undefined;
-    const THREADS_SHOWN = 4;
+    const threadWhen = (item) => (item.replyAt ? workAgo(item.replyAt, now()) : undefined);
+    const THREADS_SHOWN = 3;
     const hereKey = resolvedThreads.find((item) => currentConv?.rootId && currentConv.channelId === item.channelId && currentConv.rootId === item.messageId)?.key;
     const shownThreads = allThreads || resolvedThreads.length <= THREADS_SHOWN + 1 ? resolvedThreads
       : resolvedThreads.filter((item, index) => index < THREADS_SHOWN || item.key === hereKey || item.key === activeThread?.key);
@@ -25268,7 +25382,7 @@ function jobsScreens(React, store, helpers = {}) {
           openAction ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: openAction }, uThread ? "Open the conversation" : "Open link")) : null)) : null);
     };
     const brief = jobsWithoutIds(workBriefSummary(full ?? job)).trim();
-    const briefLine = workUpdateHeadline(brief, 150);
+    const briefLine = workUpdateHeadline(brief, 240);
     const recurringStatus = !isProject
       ? jobsRecurringStatus(job, full, historyRuns, businessId, now(), { loading: fullState.loading })
       : null;
@@ -25344,13 +25458,14 @@ function jobsScreens(React, store, helpers = {}) {
       { value: "decided", label: "Decided", reviews: decidedReviews, count: decidedReviews.length },
     ].filter((entry) => entry.reviews.length);
     const shownLane = reviewLanes.find((entry) => entry.value === reviewLane) ?? reviewLanes[0];
-    const reviewsSection = shownLane ? h(ui.Section, { title: "Reviews", glyph: "decisions",
-      action: openTab ? h(ui.Button, { size: "sm", variant: "ghost",
-        onClick: () => openTab("reviews", { businessId, params: shownLane.value === "follow" ? { lane: "follow" } : {} }) }, "Open all Reviews") : null },
-      reviewLanes.length > 1 ? h(ui.Tabs, { variant: "segmented", label: "Show reviews", value: shownLane.value, onChange: (value) => { setReviewLane(value); setAllReviews(false); },
-        items: reviewLanes.map((entry) => ({ value: entry.value, label: `${entry.label} · ${entry.count}` })) }) : null,
-      reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane)) : null;
-    const reviewsNeedYou = waiting.length > 0 || inMotionReviews.length > 0;
+    // One line, closed: a job says where the work stands, and Reviews is where decisions are made (Rocha, 2026-12-16).
+    const reviewsSection = shownLane ? h(ui.Disclosure, { key: "reviews", title: "Reviews", glyph: "decisions",
+        summary: [waiting.length ? `${jobRev.waiting || waiting.length} to decide` : "", inMotionReviews.length ? `${inMotionReviews.length} not finished` : "",
+          !waiting.length && !inMotionReviews.length ? `${decidedReviews.length} decided` : ""].filter(Boolean).join(" · ") },
+      h(ui.Stack, { gap: 3 },
+        reviewLanes.length > 1 ? h(ui.Tabs, { variant: "segmented", label: "Show reviews", value: shownLane.value, onChange: (value) => { setReviewLane(value); setAllReviews(false); },
+          items: reviewLanes.map((entry) => ({ value: entry.value, label: `${entry.label} · ${entry.count}` })) }) : null,
+        reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane))) : null;
     const openReportItem = (rep) => {
       if (!rep?.id) return;
       openTab?.("reports", { businessId, params: { job: job.id, reportId: rep.id } });
@@ -25377,6 +25492,26 @@ function jobsScreens(React, store, helpers = {}) {
       } finally { setBusy(false); }
     };
     const runner = isProject ? null : agents.find(full?.lastRun?.agent ?? job.lastResult?.agent);
+    // Who answers for it and who does the work, each called what it is: a person or an agent.
+    const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
+    const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
+    const talk = resolvedThreads.find((item) => item.messageId) ?? null;
+    const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
+    const facts = full ? h(ui.FactList, { label: "About this job", items: [
+      { label: "Why", value: asked?.name ? `${asked.name} asked ${workAgo(asked.at, now()) ?? ""}`.trim() : started ? `Started in ${started.label}` : "Nobody wrote down why",
+        quote: askedWords || undefined, note: !started && workAgo(full.createdAt, now()) ? `Set up ${workAgo(full.createdAt, now())}` : undefined,
+        onOpen: started && (openChannel || openChannelBesidePanel || (canEmbedThread && started.messageId)) ? () => openThreadOrEmbed({ ...started, title: started.label }) : undefined },
+      ...(goalLabels.length ? goalLabels.map((goal, at) => ({ label: at ? "Also helps" : "Goal", value: goal.title,
+        onOpen: openTab ? () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }) : undefined })).slice(0, 2)
+        : cameFrom ? [{ label: "Goal", value: cameFrom.title }] : [{ label: "Goal", value: "Not tied to a goal yet" }]),
+      ownerName ? { label: "Owner", value: ownerName, chip: { label: "Person", glyph: "user" } } : null,
+      workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
+        note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
+        : { label: "Done by", value: "No agent has worked on it yet" },
+      // One click from the top: finding the latest conversation is what most people open a job for.
+      talk ? { label: "Last talk", value: talk.title || talk.label, note: [threadSubtitle(talk), threadWhen(talk)].filter(Boolean).join(" · ") || undefined,
+        onOpen: openChannel || openChannelBesidePanel ? () => openThreadOrEmbed(talk) : openExternal && talk.url ? () => openExternal(talk.url) : undefined } : null,
+    ] }) : null;
     // A run under way has nothing to read yet: the newest one that's over does.
     const newestRun = runs.find((run) => run.state !== "running") ?? runs[0] ?? null;
     const failedNote = recurringStatus?.latestAttempt?.alert ? jobsSanitizeLine(historyRuns[0]?.summary, 200) : "";
@@ -25390,6 +25525,78 @@ function jobsScreens(React, store, helpers = {}) {
       && !updates.length && !resolvedThreads.length && !links.length && !jobRev.items.length && !reports.count && !runs.length);
     const linkButton = quickLink && quickLink !== pendingThread && !nothingYet
       ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setPendingThread(quickLink) }, "Add this conversation")) : null;
+    // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
+    const conversations = resolvedThreads.length > 0
+      ? h(ui.Section, { title: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel", glyph: "message" },
+          navFailure
+            ? h(ui.Notice, {
+                title: navFailure.reason === "malformed_thread"
+                  ? "That link is broken"
+                  : "Couldn't open that conversation",
+              },
+                h(ui.Stack, { gap: 2 },
+                  ui.Line(
+                    navFailure.reason === "malformed_thread"
+                      ? `${navFailure.target.title || navFailure.target.label} can't be found. Nothing here has changed.`
+                      : `${navFailure.target.title || navFailure.target.label} didn't open. You may not be in that channel.`,
+                  ),
+                  h(ui.Actions, null,
+                    h(ui.Button, { size: "sm", variant: "outline", onClick: () => openChannelKeepJob(navFailure.target) }, "Retry"),
+                    navFailure.canOpenChannel
+                      ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openChannelKeepJob(navFailure.target, { channelOnly: true }) }, `Open ${navFailure.target.label || "channel"}`)
+                      : null,
+                    h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
+            : null,
+          h(ui.ListGroup, null,
+            ...(canEmbedThread && embeddable.length > 0
+              ? shownThreads.map((item) => {
+                  const isActive = Boolean(activeThread && activeThread.key === item.key);
+                  return h(ui.SelectRow, {
+                    key: item.key,
+                    title: item.title || item.label,
+                    subtitle: threadSubtitle(item),
+                    chips: compactChips(threadChips(item)),
+                    meta: isActive ? "Open" : threadWhen(item),
+                    selected: isActive,
+                    onOpen: () => openThreadOrEmbed(item),
+                  });
+                })
+              : shownThreads.map((item) => {
+                  const isHere = Boolean(
+                    currentConv?.channelId === item.channelId
+                    && (item.messageId ? currentConv.rootId === item.messageId : !currentConv.rootId),
+                  );
+                  return h(ui.SelectRow, {
+                    key: item.key,
+                    title: item.title || item.label,
+                    subtitle: threadSubtitle(item),
+                    meta: threadWhen(item),
+                    selected: isHere,
+                    chips: compactChips(threadChips(item, isHere)),
+                    onOpen: openChannel || openChannelBesidePanel
+                      ? () => openChannelKeepJob(item)
+                      : openExternal && item.url ? () => openExternal(item.url) : undefined,
+                  });
+                }))),
+          shownThreads.length < resolvedThreads.length
+            ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllThreads(true) }, `Show all ${resolvedThreads.length}`)) : null,
+          jobChannels.length > 0 && (openChannel || openChannelBesidePanel) && resolvedThreads.some((item) => item.messageId)
+            ? h(ui.Actions, null,
+                jobChannels.length === 1
+                  ? h(ui.Button, {
+                      size: "sm",
+                      variant: "subtle",
+                      onClick: () => openChannelKeepJob({ channelId: jobChannels[0].channelId }),
+                    }, "Start a conversation")
+                  : h(ui.Pill, {
+                      label: "Channel to start a conversation in",
+                      placeholder: "Start a conversation in…",
+                      value: "",
+                      options: jobChannels.map((ch) => ({ id: ch.channelId, label: ch.label })),
+                      onChange: (channelId) => { if (channelId) openChannelKeepJob({ channelId }); },
+                    }))
+            : null)
+      : null;
     const briefContent = h(ui.Stack, { gap: 4 },
       linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
@@ -25435,6 +25642,7 @@ function jobsScreens(React, store, helpers = {}) {
         ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine),
             briefLine !== brief ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", "aria-expanded": showBrief, onClick: () => setShowBrief((v) => !v) }, showBrief ? "Show less" : "Show more")) : null)
         : null,
+      facts,
       // What went wrong last time comes before when it runs next.
       recurringStatus?.latestAttempt ? h(ui.Callout, {
         tone: recurringStatus.latestAttempt.alert ? "bad" : recurringStatus.latestAttempt.value === "In progress" ? "moving" : "off",
@@ -25471,8 +25679,6 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       isProject && blocked && !openQuestions.length ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
         action: h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => change("active") }, "No longer stuck") }) : null,
-      // Reviews lead while one needs a decision or a finish; once all are decided they sit below the latest news.
-      reviewsNeedYou ? reviewsSection : null,
       // Open questions & blockers: full-width cards with actions cleanly below the text,
       // resolved ones fold with the history below.
       (openQuestions.length > 0 || resolving || recentResolved)
@@ -25501,7 +25707,7 @@ function jobsScreens(React, store, helpers = {}) {
               : null,
             openQuestions.length > 0
               ? h(ui.Stack, { gap: 2 },
-                  ...openQuestions.map((u) => {
+                  ...shownQuestions.map((u) => {
                     const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
                     const note = jobsNoteLine(u.body, 220);
                     const open = openNote === u.id;
@@ -25516,7 +25722,8 @@ function jobsScreens(React, store, helpers = {}) {
                           note.more ? h(ui.Button, { key: "note", size: "sm", variant: "ghost", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Show less" : "Show more") : null),
                       }),
                       open ? h(ui.ContextBox, { label: u.kind === "blocker" ? "The whole problem" : "The whole question" }, fullNote(jobsWithoutIds(u.body), session)) : null);
-                  }))
+                  }),
+                  shownQuestions.length < openQuestions.length ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllQuestions(true) }, `Show all ${openQuestions.length} open questions and problems`)) : null)
               : null)
         : null,
       quickLink && quickLink === pendingThread
@@ -25526,14 +25733,9 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmThread }, "Add it"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setPendingThread(null) }, "Cancel")))
         : null,
-      said || recent.length ? h(ui.Section, { title: "Latest update", glyph: "circleDot" }, h(ui.ListGroup, null,
-        said ? h(ui.SelectRow, {
-          key: "said",
-          title: jobsSanitizeLine(said.live.text, 90) || "New message",
-          subtitle: [said.live.name, said.title, workAgo(said.live.at, now())].filter(Boolean).join(" · "),
-          onOpen: () => openThreadOrEmbed(said),
-        }) : null,
-        ...recent.map(activityRow))) : null,
+      recent.length ? h(ui.Section, { title: "Latest update", glyph: "circleDot" }, h(ui.ListGroup, null, ...recent.map(activityRow))) : null,
+      isProject ? conversations : null,
+      isProject ? reviewsSection : null,
       nothingYet
         ? h(ui.Stack, { gap: 4 },
             full.instructions && jobsNoteLine(full.instructions, 4000).line !== brief
@@ -25568,87 +25770,9 @@ function jobsScreens(React, store, helpers = {}) {
       // A run that published the report above would only say it again.
       shownRun ? h(ui.Section, { title: pickedRun && pickedRun !== newestRun ? "This run" : "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
-      reviewsNeedYou ? null : reviewsSection,
-      // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
-      resolvedThreads.length > 0
-        ? h(ui.Section, { title: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel", glyph: "message" },
-            navFailure
-              ? h(ui.Notice, {
-                  title: navFailure.reason === "malformed_thread"
-                    ? "That link is broken"
-                    : "Couldn't open that conversation",
-                },
-                  h(ui.Stack, { gap: 2 },
-                    ui.Line(
-                      navFailure.reason === "malformed_thread"
-                        ? `${navFailure.target.title || navFailure.target.label} can't be found. Nothing here has changed.`
-                        : `${navFailure.target.title || navFailure.target.label} didn't open. You may not be in that channel.`,
-                    ),
-                    h(ui.Actions, null,
-                      h(ui.Button, { size: "sm", variant: "outline", onClick: () => openChannelKeepJob(navFailure.target) }, "Retry"),
-                      navFailure.canOpenChannel
-                        ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openChannelKeepJob(navFailure.target, { channelOnly: true }) }, `Open ${navFailure.target.label || "channel"}`)
-                        : null,
-                      h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
-              : null,
-            h(ui.ListGroup, null,
-              ...(canEmbedThread && embeddable.length > 0
-                ? shownThreads.map((item) => {
-                    const isActive = Boolean(activeThread && activeThread.key === item.key);
-                    return h(ui.SelectRow, {
-                      key: item.key,
-                      title: item.title || item.label,
-                      subtitle: threadSubtitle(item),
-                      chips: compactChips(threadChips(item)),
-                      meta: isActive ? "Open" : undefined,
-                      selected: isActive,
-                      onOpen: () => openThreadOrEmbed(item),
-                    });
-                  })
-                : shownThreads.map((item) => {
-                    const isHere = Boolean(
-                      currentConv?.channelId === item.channelId
-                      && (item.messageId ? currentConv.rootId === item.messageId : !currentConv.rootId),
-                    );
-                    return h(ui.SelectRow, {
-                      key: item.key,
-                      title: item.title || item.label,
-                      subtitle: threadSubtitle(item),
-                      selected: isHere,
-                      chips: compactChips(threadChips(item, isHere)),
-                      onOpen: openChannel || openChannelBesidePanel
-                        ? () => openChannelKeepJob(item)
-                        : openExternal && item.url ? () => openExternal(item.url) : undefined,
-                    });
-                  }))),
-            shownThreads.length < resolvedThreads.length
-              ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllThreads(true) }, `Show all ${resolvedThreads.length}`)) : null,
-            jobChannels.length > 0 && (openChannel || openChannelBesidePanel) && resolvedThreads.some((item) => item.messageId)
-              ? h(ui.Actions, null,
-                  jobChannels.length === 1
-                    ? h(ui.Button, {
-                        size: "sm",
-                        variant: "subtle",
-                        onClick: () => openChannelKeepJob({ channelId: jobChannels[0].channelId }),
-                      }, "Start a conversation")
-                    : h(ui.Pill, {
-                        label: "Channel to start a conversation in",
-                        placeholder: "Start a conversation in…",
-                        value: "",
-                        options: jobChannels.map((ch) => ({ id: ch.channelId, label: ch.label })),
-                        onChange: (channelId) => { if (channelId) openChannelKeepJob({ channelId }); },
-                      }))
-              : null)
-        : null,
+      isProject ? null : conversations,
+      isProject ? null : reviewsSection,
       linkButton,
-      goalLabels.length > 0 && openTab
-        ? h(ui.ListGroup, { label: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps" }, ...goalLabels.map((goal) => h(ui.SelectRow, {
-            key: goal.id || goal.path,
-            avatar: h(ui.GlyphTile, { glyph: "radar", tone: "green" }),
-            title: goal.title,
-            onOpen: () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }),
-          })))
-        : null,
       // Everything older in one place, closed until someone wants it.
       historyCount
         ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock", defaultOpen: showResolved },
@@ -26079,14 +26203,20 @@ function jobsScreens(React, store, helpers = {}) {
     const here = useWorkLiveReplies(React, session, compact && !jobId && currentConv?.rootId
       ? [{ channelId: currentConv.channelId, messageId: currentConv.rootId }] : []);
     const candidates = businessId ? store.goals(businessId).data : null;
+    const [, setLinked] = React.useState(0);
     React.useEffect(() => {
       if (!compact || jobId || !currentConv?.rootId || !candidates || view !== "jobs") return;
       let live = true;
-      const pending = workAllJobs(candidates).filter(j => j.threadCount > 0);
+      // Each job's conversations are read once, and again only when one was added: not at every refresh of the list.
+      const key = (job) => `${businessId}|${job.id}`;
+      const pending = workAllJobs(candidates).filter((job) => job.threadCount > 0 && linkedRead.get(key(job)) !== job.threadCount);
       async function readLinkedJobs() {
         while (live && pending.length) {
           const job = pending.shift();
-          await store.loadJob(businessId, job.id).catch(() => null);
+          const detail = await store.loadJob(businessId, job.id, { force: true, unseen: true }).catch(() => null);
+          if (!detail) continue;
+          linkedRead.set(key(job), job.threadCount);
+          if (live && workFindJobForThread({ unlinkedJobs: [job] }, () => detail, currentConv.channelId, currentConv.rootId, businessId, session)) setLinked((n) => n + 1);
         }
       }
       void readLinkedJobs();
@@ -26167,11 +26297,15 @@ function jobsScreens(React, store, helpers = {}) {
         value: view,
         items: [
           { value: "jobs", label: "Jobs" },
-          { value: "skills", label: "Skills" },
           ...(helpers.ActivityView ? [{ value: "activity", label: "Activity" }] : []),
         ],
         onChange: (next) => { setCreating(null); setView(next); },
       }));
+
+    // Skills are how agents know a job's steps: set up once and rarely opened, so a quiet line under the list, never a tab.
+    const skillsLink = h(ui.QuietLine, { glyph: "sparkles" }, "Skills are the steps agents follow on these jobs. ",
+      h(ui.Button, { size: "text", variant: "link", onClick: () => { setCreating(null); setView("skills"); } }, "See skills"));
+    const backToJobs = () => back(() => setView("jobs"));
 
     // Compact side-panel mode: clean single-column drill-in (also used when pinned beside a Buzz channel).
     if (compact) {
@@ -26205,8 +26339,7 @@ function jobsScreens(React, store, helpers = {}) {
         });
       }
       if (view === "skills") {
-        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
-          sectionTabs,
+        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
           h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
       }
       if (view === "activity" && helpers.ActivityView) {
@@ -26256,7 +26389,8 @@ function jobsScreens(React, store, helpers = {}) {
                   keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }));
                 }, false, businessReviews,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
-                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)));
+                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)),
+        counts.all ? skillsLink : null);
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
 
@@ -26315,6 +26449,7 @@ function jobsScreens(React, store, helpers = {}) {
         view === "jobs" && !creating && job.id === effectiveJobId,
         businessReviews,
       ));
+      listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }
 
     // Auto-collapse the outer Jobs list when an embedded Buzz thread is open so the
@@ -26369,8 +26504,7 @@ function jobsScreens(React, store, helpers = {}) {
     };
 
     if (view === "skills") {
-      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
-        sectionTabs,
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
         h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
     }
     if (view === "activity" && helpers.ActivityView) {
@@ -38480,11 +38614,12 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
+    const whose = s.choices.length > 1 ? workspaceHeading(s) : null;
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
-    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }), live);
+    return h(ui.PanelFrame, { header: bar(expand), trailing: expand, whose }, screen, notice, h(PanelMark, { tab }), live);
   }
   // Which side panels a person can see now: mounted, laid out and not put away.
   const marks = new Map();

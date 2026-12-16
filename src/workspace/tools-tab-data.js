@@ -100,16 +100,19 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   /** What agents may do with one tool beyond reading and editing: its accounts, groups or websites. */
   const loadSettings = (businessId, connectionId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if (s.settings.get(connectionId)?.value && !force) return Promise.resolve();
-    return once(`settings:${businessId}:${connectionId}`, force, async () => {
+    const key = `settings:${businessId}:${connectionId}`;
+    if (s.settings.get(connectionId)?.value && !force && age.current(key)) return Promise.resolve();
+    return once(key, force, async () => {
       // What was read stays on screen while it is read again.
-      const held = s.settings.get(connectionId)?.value ?? null;
-      s.settings.set(connectionId, { value: held, error: null }); emit();
+      const held = { value: s.settings.get(connectionId)?.value ?? null, error: null };
+      s.settings.set(connectionId, held); emit();
+      // A change saved meanwhile is newer than this answer.
+      const keep = (next) => { const now = s.settings.get(connectionId); if (!now || now === held) s.settings.set(connectionId, next); };
       try {
         const value = await ask("get_tool_settings", { businessId, connectionId });
         if (typeof value?.canChange !== "boolean") throw new Error("Black 4 couldn't read this tool's settings.");
-        s.settings.set(connectionId, { value, error: null });
-      } catch (error) { s.settings.set(connectionId, { value: null, error: toolsProblem(error) }); }
+        keep({ value, error: null }); age.seen(key);
+      } catch (error) { keep({ value: null, error: toolsProblem(error) }); }
     });
   };
 

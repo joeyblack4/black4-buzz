@@ -385,7 +385,8 @@ def write_exe(path, text):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # A process that is still stopping can write here while the folder is removed; that fails no test.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         self.saved_env = dict(os.environ)
         os.environ.update({"HOME": str(self.home), "AGENTCTL_NO_CRON": "1"})
@@ -478,12 +479,14 @@ class Base(unittest.TestCase):
     def sign_in(self):
         self.a.save_claude_token(FAKE_TOKEN, None)
 
-    def wait_env(self, d):
-        for _ in range(30):
-            if (d / "work" / "env.json").exists(): break
-            time.sleep(0.1)
-        time.sleep(0.1)
-        return json.loads((d / "work" / "env.json").read_text())
+    def wait_env(self, d, seconds=10):
+        """What the stand-in agent was started with. It writes this once it runs, which on a busy computer is after start has answered."""
+        deadline = time.time() + seconds
+        while True:
+            try: return json.loads((d / "work" / "env.json").read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                if time.time() > deadline: raise
+                time.sleep(0.05)
 
     def wait_running(self, d, seconds=15):
         """A sign-in's helper restarts the agents after login.finish has replied."""
@@ -787,10 +790,7 @@ class Start(Base):
         r = self.req(op="start", pubkey=d.name)
         self.assertTrue(r["ok"], r)
         self.assertNotIn(FAKE_TOKEN, json.dumps(r))
-        for _ in range(30):
-            if (d / "work" / "env.json").exists(): break
-            time.sleep(0.1)
-        env = json.loads((d / "work" / "env.json").read_text())
+        env = self.wait_env(d)
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], FAKE_TOKEN)
         self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "claude-agent-acp")
         self.assertTrue(env["PATH"].startswith(str(self.a.BIN)))
@@ -871,13 +871,6 @@ class Start(Base):
         self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
         env = self.wait_env(d)
         self.assertEqual(env["BUZZ_ACP_DISPLAY_NAME"], self.a.read_settings(d)["name"])
-
-    def wait_env(self, d):
-        for _ in range(30):
-            if (d / "work" / "env.json").exists(): break
-            time.sleep(0.1)
-        time.sleep(0.1)
-        return json.loads((d / "work" / "env.json").read_text())
 
 
 class Identity(Base):
@@ -1094,7 +1087,7 @@ class SelfChange(Base):
         (self.home / "turn.txt").write_text("x")  # buzz-acp with a turn in flight
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         pid = self.a.running(agent)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env.get("RUST_LOG"), self.a.TURN_LOG["RUST_LOG"], "started so buzz-acp logs its turns' end")
         self.as_agent(pid)
         self.a.spawn_apply = lambda d: None
@@ -1112,7 +1105,7 @@ class SelfChange(Base):
         waiter.join(30)
         new = self.a.running(agent)
         self.assertTrue(new and new != pid, "restarted once the turn ended")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], str(45 * 60), "on the saved setting")
         self.assertFalse(self.a.applying(agent))
         self.assertIn("applied", (self.a.RUN / "supervisor.log").read_text())
@@ -1271,7 +1264,7 @@ class SelfChange(Base):
         waiter.join(30)
         new = self.a.running(agent)
         self.assertTrue(new and new != pid, "restarted once the turn ended")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_DISPLAY_NAME"], "Renamed Helper")
         self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], str(30 * 60))
         (self.home / "turn.txt").unlink()
@@ -1318,16 +1311,16 @@ class SelfChange(Base):
         self.sign_in()
         agent = self.make_agent("claude")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "a first start hears from now")
         before = time.time()
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertLessEqual(abs(int(env["BUZZ_ACP_REPLAY_FLOOR"]) - before), 3, "a restart hears again from the moment it stopped")
         self.assertIn("hears again what came since", (self.a.RUN / "supervisor.log").read_text())
         self.a.stop(agent)
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "after a deliberate stop it does not")
 
     def test_every_harness_home_tells_the_agent_what_it_is_and_how_to_change_itself(self):
@@ -1364,7 +1357,7 @@ class SelfChange(Base):
         agent = self.make_agent("claude")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         try:
-            env = json.loads((agent / "work" / "env.json").read_text())
+            env = self.wait_env(agent)
             self.assertEqual(env.get("BLACK4_WORKFORCE_ROOT"), str(self.a.ROOT))
         finally:
             self.a.stop(agent)
@@ -1509,7 +1502,7 @@ class DeviceBase(Base):
 
     def env_after_start(self, agent):
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        return json.loads((agent / "work" / "env.json").read_text())
+        return self.wait_env(agent)
 
     def approve(self, answer="ok"):
         (self.home / "approve.txt").write_text(answer)
@@ -1563,7 +1556,7 @@ class DeviceLogin(DeviceBase):
                 self.assertEqual(stat.S_IMODE((self.a.HOMES / harness).stat().st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(self.a.HOMES.stat().st_mode), 0o700)
                 self.assertTrue(self.wait_running(agent))
-                env = json.loads((agent / "work" / "env.json").read_text())
+                env = self.wait_env(agent)
                 home_env = "CODEX_HOME" if harness == "codex" else "GROK_HOME"
                 self.assertEqual(env[home_env], str(self.a.HOMES / harness))
                 for key in env:  # the subscription pays: no API key reaches the agent
@@ -1789,7 +1782,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("grok")
         agent = self.make_agent("grok")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "grok")
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "agent,--model,grok-4.7,--reasoning-effort,high,--always-approve,stdio")
         self.assertEqual(env["GROK_HOME"], str(self.a.HOMES / "grok"))
@@ -1797,7 +1790,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("codex")
         agent = self.make_agent("codex")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["CODEX_HOME"], str(self.a.HOMES / "codex"))
         self.assertEqual(env["NO_BROWSER"], "1")
         self.assertIn('cli_auth_credentials_store = "file"', (self.a.HOMES / "codex" / "config.toml").read_text())
@@ -1806,7 +1799,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("codex")
         agent = self.make_agent("codex")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["INITIAL_AGENT_MODE"], "agent-full-access")
         self.assertNotIn("sandbox", (self.a.HOMES / "codex" / "config.toml").read_text(), "the mode decides, not config.toml")
 
@@ -1814,7 +1807,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("grok")
         agent = self.make_agent("grok")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertIn("--always-approve", env["BUZZ_ACP_AGENT_ARGS"].split(","))
         self.assertEqual(env["GROK_SANDBOX"], "off")
 
@@ -1869,7 +1862,7 @@ class KeyLogin(DeviceBase):
         self.assertFalse(rows["qwen"]["signedIn"], "the membership is another sign-in")
         self.assertTrue(self.wait_running(agent))
         self.assertIsNone(self.a.running(other), "a key sign-in restarts only the agents paying by key")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "qwen")
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "--acp,--approval-mode,yolo,--auth-type,openai")
         self.assertEqual(env["OPENAI_API_KEY"], FAKE_QWEN_KEY)
@@ -2038,7 +2031,7 @@ class MemberLogin(DeviceBase):
         self.assertFalse(rows["qwen"]["key"]["signedIn"])
         self.assertTrue(self.wait_running(agent))
         self.assertIsNone(self.a.running(key_agent), "the key agents wait for a key")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "--acp,--approval-mode,yolo,--auth-type,qwen-subscription,-m,qwen4-max")
         self.assertEqual(env["QWEN_HOME"], str(self.a.HOMES / "qwen"))
         self.assertNotIn("OPENAI_API_KEY", env)
@@ -2173,7 +2166,7 @@ class Pays(DeviceBase):
                       "the membership does not list it")
         done = self.req(op="settings.set", pubkey=agent.name, pays="key", model="qwen3.7-plus")
         self.assertEqual((done["pays"], done["model"]), ("key", "qwen3.7-plus"))
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual((env["OPENAI_MODEL"], env["QWEN_HOME"]), ("qwen3.7-plus", str(self.a.HOMES / "qwen-key")))
         back = self.req(op="settings.set", pubkey=agent.name, pays="subscription")
         self.assertEqual((back["pays"], back["model"], back["modelChosen"]), ("subscription", "qwen4-max", False), "a new way of paying drops a model not sent with it")
@@ -2364,10 +2357,10 @@ class CompactAt(DeviceBase):
         self.assertEqual(self.req(op="settings.set", pubkey=agent.name, compactAt="lots")["error"], "compactAt is a number of tokens, or null for the harness's default")
         done = self.req(op="settings.set", pubkey=agent.name, compactAt=250000)
         self.assertEqual((done["compactAt"], done["model"]), (250000, "claude-fable-5-2"))
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "250000")
+        self.assertEqual(self.wait_env(agent)["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "250000")
         done = self.req(op="settings.set", pubkey=agent.name, compactAt=None)
         self.assertIsNone(done["compactAt"])
-        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", json.loads((agent / "work" / "env.json").read_text()), "the harness's own default again")
+        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", self.wait_env(agent), "the harness's own default again")
         qwen_agent = self.make_agent("qwen")
         self.env_after_start(qwen_agent)
         (qwen_agent / "work" / ".qwen" / "settings.json").write_text(json.dumps({"context": {"autoCompactThreshold": 0.15}, "ui": {"theme": "dark"}}))
@@ -2388,13 +2381,13 @@ class CompactAt(DeviceBase):
         # anyone is an explicit choice here, and its gate is buzz-acp's anyone; allow is kept but never used.
         done = self.req(op="settings.set", pubkey=agent.name, respondTo="anyone", allow=["f" * 64, "e" * 64, "f" * 64])
         self.assertEqual((done["respondTo"], done["allow"]), ("anyone", ["f" * 64, "e" * 64]))
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_RESPOND_TO"], "anyone", "applied at the restart")
         self.assertNotIn("BUZZ_ACP_RESPOND_TO_ALLOWLIST", env, "no key outside an audience list")
         status = self.req(op="status", pubkey=agent.name)
         self.assertEqual((status["respondTo"], status["audience"]["gate"]), ("anyone", "anyone"))
         self.req(op="settings.set", pubkey=agent.name, respondTo="owner-only", allow=[])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_RESPOND_TO"], "owner-only")
         self.assertNotIn("BUZZ_ACP_RESPOND_TO_ALLOWLIST", env)
         self.assertEqual(self.req(op="settings.set", pubkey=agent.name, model="")["respondTo"], "owner-only", "left out: unchanged")
@@ -2410,7 +2403,7 @@ class CompactAt(DeviceBase):
         activated = self.req(op="activate", pubkey=agent.name, auth=["auth", "a" * 64, "", "b" * 128],
                              community="wss://relay.example.com", config={"heartbeat": 15})
         self.assertTrue(activated["ok"], activated)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual((env["BUZZ_ACP_AGENTS"], env["BUZZ_ACP_SESSION_POLICY"]), ("3", "thread"))
         self.assertEqual(self.a.heartbeat_minutes(self.a.read_settings(agent)), 15, "activate takes the heartbeat from the form")
 
@@ -2424,7 +2417,7 @@ class CompactAt(DeviceBase):
         self.assertTrue(activated["ok"], activated)
         view = self.req(op="heartbeat.get", pubkey=agent.name)
         self.assertEqual((view["heartbeat"], view["custom"], view["prompt"]), (30, True, "Check the Paid media board for every business."))
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(Path(env["BUZZ_ACP_HEARTBEAT_PROMPT_FILE"]).read_text().strip(), "Check the Paid media board for every business.")
         other = self.make_agent("claude", activate=False)
         self.assertTrue(self.req(op="activate", pubkey=other.name, auth=auth, community="wss://relay.example.com", config={"heartbeat": 30, "heartbeatPrompt": ""})["ok"])
@@ -2438,20 +2431,20 @@ class CompactAt(DeviceBase):
                         maxTurnsPerSession=40, maxTurnDuration=900, contextMessageLimit=0)
         self.assertEqual(done["controls"], {"memory": None, "agents": 3, "sessionPolicy": "thread", "multipleEventHandling": "queue",
                                             "maxTurnsPerSession": 40, "maxTurnDuration": 900, "contextMessageLimit": 0})
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual([env[k] for k in ("BUZZ_ACP_AGENTS", "BUZZ_ACP_SESSION_POLICY", "BUZZ_ACP_MULTIPLE_EVENT_HANDLING", "BUZZ_ACP_MAX_TURNS_PER_SESSION", "BUZZ_ACP_MAX_TURN_DURATION", "BUZZ_ACP_CONTEXT_MESSAGE_LIMIT")],
                          ["3", "thread", "queue", "40", "900", "0"])
         self.req(op="settings.set", pubkey=agent.name, agents=None, maxTurnDuration="")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_AGENTS", env, "buzz-acp's default again")
         self.assertNotIn("BUZZ_ACP_MAX_TURN_DURATION", env)
         self.assertEqual(self.req(op="status", pubkey=agent.name)["controls"]["agents"], None)
         self.req(op="heartbeat.set", pubkey=agent.name, minutes=15)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["BUZZ_ACP_AGENTS"], "2", "a heartbeat agent keeps two")
+        self.assertEqual(self.wait_env(agent)["BUZZ_ACP_AGENTS"], "2", "a heartbeat agent keeps two")
         self.req(op="settings.set", pubkey=agent.name, agents=4)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["BUZZ_ACP_AGENTS"], "4")
+        self.assertEqual(self.wait_env(agent)["BUZZ_ACP_AGENTS"], "4")
         self.req(op="settings.set", pubkey=agent.name, agents=1)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["BUZZ_ACP_AGENTS"], "2", "never below two while it has a heartbeat")
+        self.assertEqual(self.wait_env(agent)["BUZZ_ACP_AGENTS"], "2", "never below two while it has a heartbeat")
         schema = self.req(op="models")["controls"]
         self.assertEqual(schema["memory"], {"type": "boolean", "default": True})
         self.assertEqual(schema["multipleEventHandling"], {"values": ["steer", "queue", "interrupt", "owner-interrupt"], "default": "steer"})
@@ -2469,7 +2462,7 @@ class CompactAt(DeviceBase):
         activated = self.req(op="activate", pubkey=agent.name, auth=["auth", "a" * 64, "", "b" * 128],
                              community="wss://relay.example.com")
         self.assertTrue(activated["ok"], activated)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_NO_MEMORY"], "true")
         self.assertEqual(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
         self.assertNotIn("BUZZ_ACP_MEMORY", env)
@@ -2479,14 +2472,14 @@ class CompactAt(DeviceBase):
         re_enabled = self.req(op="settings.set", pubkey=agent.name, memory=None)
         self.assertTrue(re_enabled["ok"], re_enabled)
         self.assertIsNone(re_enabled["controls"]["memory"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_NO_MEMORY", env)
         self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
 
         explicit_on = self.req(op="settings.set", pubkey=agent.name, memory=True)
         self.assertTrue(explicit_on["ok"], explicit_on)
         self.assertIs(explicit_on["controls"]["memory"], True)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_NO_MEMORY", env)
         self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
 
@@ -3674,7 +3667,7 @@ class ModelAndEffort(DeviceBase):
 
     def env_of(self, agent):
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        return json.loads((agent / "work" / "env.json").read_text())
+        return self.wait_env(agent)
 
     def test_each_harness_offers_what_its_own_listing_says(self):
         r = self.req(op="models")
@@ -3780,7 +3773,7 @@ class ModelAndEffort(DeviceBase):
         self.assertTrue(r["ok"], r)
         self.assertEqual((r["model"], r["effort"]), ("grok-4.5", "low"))
         self.assertNotEqual(self.a.running(agent), old, "restarted on the change")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "agent,--model,grok-4.5,--reasoning-effort,low,--always-approve,stdio")
         r = self.req(op="settings.set", pubkey=agent.name, effort="")
         self.assertEqual((r["model"], r["effort"]), ("grok-4.5", "medium"), "Grok 4.5 has no high: the highest below it")
@@ -3874,7 +3867,7 @@ class ModelAndEffort(DeviceBase):
         self.listed()
         self.a.supervise_pass()
         self.assertNotEqual(self.a.running(agent), old)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["ANTHROPIC_MODEL"], "fable")
+        self.assertEqual(self.wait_env(agent)["ANTHROPIC_MODEL"], "fable")
         self.assertTrue(self.req(op="status", pubkey=agent.name)["modelChecked"])
         # Its own choice, not offered: stopped and said, not left failing every turn.
         other = self.make_agent("claude")
@@ -5812,7 +5805,7 @@ class CloudAgentGovernance(Base):
             community="wss://meadowlark.communities.buzz.xyz",
         )
         self.assertTrue(act["ok"], act)
-        env = json.loads((self.a.AGENTS / pubkey / "work" / "env.json").read_text())
+        env = self.wait_env(self.a.AGENTS / pubkey)
         self.assertEqual(env.get("ANTHROPIC_API_KEY"), "sk-ant-company-pool-key")
         self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env, "owner-only default omits BUZZ_ACP_DM_RESPOND_TO")
 
@@ -5909,7 +5902,7 @@ class CloudAgentGovernance(Base):
             community="wss://meadowlark.communities.buzz.xyz",
         )
         self.assertTrue(act["ok"], act)
-        env = json.loads((d / "work" / "env.json").read_text())
+        env = self.wait_env(d)
         self.assertEqual(env.get("BUZZ_ACP_RESPOND_TO"), "allowlist")
         self.assertEqual(env.get("BUZZ_ACP_DM_RESPOND_TO"), "allowlist")
 
@@ -5917,7 +5910,7 @@ class CloudAgentGovernance(Base):
         upd = self.req(op="settings.set", pubkey=pk, dmRespondTo="nobody")
         self.assertTrue(upd["ok"], upd)
         self.assertEqual(upd["dmRespondTo"], "nobody")
-        env2 = json.loads((d / "work" / "env.json").read_text())
+        env2 = self.wait_env(d)
         self.assertEqual(env2.get("BUZZ_ACP_DM_RESPOND_TO"), "nobody")
 
 

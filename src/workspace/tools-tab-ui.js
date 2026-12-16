@@ -47,27 +47,61 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const groups = toolsGroups(state.connections, { google: state.google });
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
+    const statusPill = (c, status) => {
+      if (status === "attention") return h(ui.SignalPill, { tone: "attention" }, "Needs reconnect");
+      if (status === "off") return h(ui.SignalPill, { tone: "off" }, "Disconnected");
+      const tone = c.access?.writes ? "good" : c.access?.reads ? "moving" : "off";
+      return h(ui.SignalPill, { tone }, toolsAccessWords(c.access));
+    };
     const toolRow = (c) => {
       const label = toolsName(c.displayName), status = toolsStatus(c);
-      return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id, avatar: mark(c.id, label, c.connectorName), title: label,
+      const markTone = status === "attention" ? "attention" : status === "off" ? "off" : c.access?.reads === false ? "off" : "good";
+      const markLabel = status === "attention" ? "Needs attention" : status === "off" ? "Disconnected" : "Connected";
+      return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id,
+        avatar: h(ui.Marked, { tone: markTone, label: markLabel }, mark(c.id, label, c.connectorName)), title: label,
         subtitle: status === "attention" ? "Stopped working. Reconnect it to fix it." : c.connectedAccountLabel || undefined,
-        meta: status === "active" ? toolsAccessWords(c.access) : undefined, quiet: status === "off", selected: selectedTool === c.id,
-        trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
+        meta: statusPill(c, status), quiet: status === "off", selected: selectedTool === c.id,
+        trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { variant: status === "attention" ? "prominent" : "outline", disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
         onOpen: () => open({ tool: c.id }) }) } : null;
     };
-    const googleRow = (g) => match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider, avatar: mark(g.provider, g.label, g.provider), title: g.label,
-      subtitle: g.summary || undefined, selected: selectedGoogle === g.provider, onOpen: () => open({ google: g.provider }) }) } : null;
+    const googleRow = (g) => {
+      const tone = g.status === "attention" ? "attention" : g.status === "active" ? "good" : "off";
+      return match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider,
+        avatar: h(ui.Marked, { tone, label: g.status === "attention" ? "Needs attention" : "Connected" }, mark(g.provider, g.label, g.provider)),
+        title: g.label, subtitle: g.summary || undefined,
+        meta: h(ui.SignalPill, { tone }, g.status === "attention" ? "Needs reconnect" : "Connected"),
+        selected: selectedGoogle === g.provider, onOpen: () => open({ google: g.provider }) }) } : null;
+    };
     const list = (tools, cards) => [...tools.map(toolRow), ...cards.map(googleRow)].filter(Boolean).sort((a, b) => a.label.localeCompare(b.label)).map((entry) => entry.row);
-    const attention = list(groups.attention, google.filter((g) => g.status === "attention"));
-    const active = list(groups.active, google.filter((g) => g.status === "active"));
+    const attentionGoogle = google.filter((g) => g.status === "attention");
+    const activeGoogle = google.filter((g) => g.status === "active");
+    const attention = list(groups.attention, attentionGoogle);
+    const active = list(groups.active, activeGoogle);
     const off = list(groups.off, []);
-    const total = groups.attention.length + groups.active.length + groups.off.length + google.filter((g) => g.status !== "none").length;
+    const attentionCount = groups.attention.length + attentionGoogle.length;
+    const activeCount = groups.active.length + activeGoogle.length;
+    const offCount = groups.off.length;
+    const total = attentionCount + activeCount + offCount;
     if (!total) {
       return h(ui.EmptyState, { glyph: "key", title: "No tools connected yet", frame: "none",
         description: "Connect your store, ads, email or CRM so your agents can work with your real numbers.",
         action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
     }
     return h(ui.Stack, { gap: 4 },
+      !wanted ? h(ui.SignalSummary, {
+        label: "Connected tools status",
+        items: [
+          { tone: "attention", label: "Needs attention", count: attentionCount },
+          { tone: "good", label: "Connected", count: activeCount },
+          { tone: "off", label: "Disconnected", count: offCount },
+        ],
+      }) : null,
+      !wanted && attentionCount > 0 ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Action needed",
+        title: attentionCount === 1 ? "1 tool stopped working" : `${attentionCount} tools stopped working`,
+        detail: "Reconnect below so agents and nightly data loads can keep running.",
+      }) : null,
       total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
       state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
       attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
@@ -193,14 +227,24 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
     const access = connection.access?.writes ? "edit" : connection.access?.reads ? "read" : "off";
     const checked = connection.lastVerifiedAt ? `Last checked ${reviewsTabFormatAge(connection.lastVerifiedAt)}` : "Not checked yet";
+    const detailTone = status === "attention" ? "attention" : status === "off" ? "off" : access === "off" ? "off" : "good";
+    const detailLabel = status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null,
-        h(ui.Row, { icon: mark(connection.id, label, connection.connectorName), title: connection.connectedAccountLabel || label,
-          description: status === "off" ? "Disconnected. Agents can't use it."
-            : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked,
-          trailing: !permissions.manage ? undefined : status === "active"
-            ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
-            : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }) })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
+        title: connection.connectedAccountLabel || label,
+        status: h(ui.SignalPill, { tone: detailTone }, detailLabel),
+        detail: status === "off" ? "Disconnected. Agents can't use it."
+          : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked,
+        action: !permissions.manage ? undefined : status === "active"
+          ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
+          : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }),
+      }),
+      status === "attention" ? h(ui.Callout, {
+        tone: "attention",
+        title: `${label} needs to be reconnected`,
+        detail: `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`,
+      }) : null,
       status === "off" ? null : h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents can do" }),
         permissions.manage
@@ -246,9 +290,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const starting = state.busy === `google:${card.provider}`;
     const signIn = (label, variant = "outline") => small(label, () => connectGoogle(card), { variant, disabled: !!state.busy, loading: starting });
     const usable = card.logins.filter((login) => toolsLoginWorks(login) && login.canManageResources !== false);
+    const broken = card.logins.some((login) => !toolsLoginWorks(login));
+    const gTone = !card.logins.length ? "off" : broken ? "attention" : "good";
+    const gLabel = !card.logins.length ? "Not signed in" : broken ? "Needs reconnect" : "Connected";
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: mark(card.provider, card.label, card.provider), title: card.label, description: card.summary ?? card.what,
-        trailing: !card.logins.length ? signIn("Sign in", "prominent") : card.logins.some((login) => !toolsLoginWorks(login)) ? signIn("Reconnect", "prominent") : signIn("Sign in again") })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: gTone, label: gLabel }, mark(card.provider, card.label, card.provider)),
+        title: card.label,
+        status: h(ui.SignalPill, { tone: gTone }, gLabel),
+        detail: card.summary ?? card.what,
+        action: !card.logins.length ? signIn("Sign in", "prominent") : broken ? signIn("Reconnect", "prominent") : signIn("Sign in again"),
+      }),
       // A saved change remounts the picker, so it starts from what was saved.
       ...usable.map((login) => h(GooglePicker, { key: `${login.connectionId}:${(login.pinned ?? []).map((p) => p.id).join(",")}`, businessId, state, card, login })),
       card.logins.length && !usable.length && card.logins.some(toolsLoginWorks)

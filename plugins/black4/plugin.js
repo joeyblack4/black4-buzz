@@ -28584,39 +28584,41 @@ function contextScreens(React, store, helpers = {}) {
       const deliveredDocs = Array.isArray(bundle?.documents) ? bundle.documents : [];
       const unavailable = Array.isArray(bundle?.unavailable) ? bundle.unavailable : [];
       const budget = bundle?.budget;
+      const pct = budget && budget.maxBytes > 0 ? Math.min(100, Math.round((budget.usedBytes / budget.maxBytes) * 100)) : 0;
       tabBody = h(ui.Stack, { gap: 4 },
-        h(ui.Actions, null,
-          h(ui.Button, {
-            size: "sm",
-            variant: "outline",
-            loading: Boolean(bundleState?.loading),
-            onClick: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}),
-          }, "Refresh preview")),
         bundleState?.loading && !bundle ? h(ui.Skeleton, { layout: "list" }) : null,
         bundleState?.error && !bundle
           ? h(ui.Failure, { message: bundleState.error, retry: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}) })
           : null,
         bundle
           ? h(ui.Stack, { gap: 4 },
-              h(ui.Group, null,
-                h(ui.Row, {
-                  title: "Delivery status",
-                  description: bundle.status === "complete"
-                    ? "Every selected document and Read-with dependency fits in one agent bundle."
-                    : "Some dependencies were unavailable or exceeded the byte budget.",
-                  trailing: h(ui.Chip, { label: bundle.status === "complete" ? "Complete" : "Incomplete", tone: bundle.status === "complete" ? "green" : "amber" }),
-                }),
-                budget
-                  ? h(ui.Row, {
-                      title: "Bundle size",
-                      description: `${deliveredDocs.length} document${deliveredDocs.length === 1 ? "" : "s"} delivered (max ${budget.maxDocuments})`,
-                      trailing: ui.Value(`${contextFormatBytes(budget.usedBytes)} / ${contextFormatBytes(budget.maxBytes)}`),
-                    })
-                  : null),
+              h(ui.StatusHeader, {
+                mark: h(ui.GlyphTile, { glyph: "robot", tone: bundle.status === "complete" ? "green" : "amber", label: "Agent bundle" }),
+                title: `${deliveredDocs.length} document${deliveredDocs.length === 1 ? "" : "s"} delivered`,
+                status: h(ui.SignalPill, { tone: bundle.status === "complete" ? "good" : "attention" }, bundle.status === "complete" ? "Complete" : "Incomplete"),
+                detail: bundle.status === "complete"
+                  ? "Every selected document and Read-with dependency fits in one agent bundle."
+                  : "Some dependencies were unavailable or exceeded the byte budget.",
+                action: h(ui.Button, {
+                  size: "sm",
+                  variant: "outline",
+                  loading: Boolean(bundleState?.loading),
+                  onClick: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}),
+                }, "Refresh"),
+              }),
+              budget ? h(ui.LeftMeter, {
+                percent: pct,
+                text: `${contextFormatBytes(budget.usedBytes)} of ${contextFormatBytes(budget.maxBytes)}`,
+                detail: `${pct}% of agent bundle budget · max ${budget.maxDocuments} docs`,
+                label: "Bundle byte budget",
+              }) : null,
               unavailable.length
-                ? h(ui.Notice, { title: `${unavailable.length} unavailable in this bundle` },
-                    h(ui.Stack, { gap: 1 }, ...unavailable.map((u, i) =>
-                      h(React.Fragment, { key: i }, ui.Line(`${u.path || u.documentId || "Document"} — ${u.reason}`)))))
+                ? h(ui.Callout, {
+                    tone: "attention",
+                    eyebrow: "Not delivered",
+                    title: `${unavailable.length} unavailable in this bundle`,
+                    detail: unavailable.map((u) => `${u.path || u.documentId || "Document"} (${u.reason})`).join(", "),
+                  })
                 : null,
               deliveredDocs.length
                 ? h(ui.Stack, { gap: 2 },
@@ -28943,13 +28945,25 @@ function contextScreens(React, store, helpers = {}) {
       (() => {
         const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
         if (isSharePoint) {
-          const line = standing?.failure ? `SharePoint: ${standing.word}` : "Synced with SharePoint";
-          return h(ui.QuietLine, { glyph: "link" }, line,
+          if (standing?.failure) {
+            return h(ui.Callout, {
+              tone: "attention",
+              eyebrow: "SharePoint sync",
+              title: standing.word || "Sync needs attention",
+              detail: "Open source settings to check permissions or re-sync.",
+              onOpen: onOpenSource || undefined,
+            });
+          }
+          return h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
             onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "Settings") : null);
         }
         if (sourceInfo?.switch && ["awaiting_decision", "approved", "in_progress", "blocked"].includes(sourceInfo.switch.state)) {
-          return h(ui.QuietLine, { glyph: "link" }, standing?.word || "SharePoint switch",
-            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "View") : null);
+          return h(ui.Callout, {
+            tone: sourceInfo.switch.state === "blocked" ? "attention" : "moving",
+            eyebrow: "Context source",
+            title: standing?.word || "SharePoint switch",
+            onOpen: onOpenSource || undefined,
+          });
         }
         return null;
       })());
@@ -28999,6 +29013,17 @@ function contextScreens(React, store, helpers = {}) {
       const flatDocs = organized.groups.flatMap((g) => g.documents.map((doc) => ({ doc, groupName: g.name })));
       const isSearching = Boolean(search.trim());
       const useTopicsHome = !isSearching && (organized.groups.length >= 2 || flatDocs.length > 8);
+
+      const topicTone = (name) => {
+        const lower = String(name ?? "").toLowerCase();
+        if (lower.includes("foundation") || lower.includes("business")) return "blue";
+        if (lower.includes("operation") || lower.includes("rule")) return "purple";
+        if (lower.includes("customer") || lower.includes("market")) return "green";
+        if (lower.includes("note") || lower.includes("decision")) return "blue";
+        if (lower.includes("meeting")) return "amber";
+        if (lower.includes("source") || lower.includes("evidence")) return "purple";
+        return "blue";
+      };
 
       const topicGlyph = (name) => {
         const lower = String(name ?? "").toLowerCase();
@@ -29092,7 +29117,25 @@ function contextScreens(React, store, helpers = {}) {
       } else if (useTopicsHome) {
         // Put the latest edits in view before the folders, including newly uploaded files.
         const foundationPresent = organized.foundations.filter((f) => f.coverageState !== "missing").length;
+        const foundationMissing = organized.missingFoundationsCount;
         listContent = h(ui.Stack, { gap: 4 },
+          h(ui.SignalSummary, {
+            label: "Context coverage",
+            items: [
+              { tone: "attention", label: "Missing foundations", count: foundationMissing },
+              { tone: "good", label: "Foundations ready", count: foundationPresent },
+              { tone: "moving", label: "Documents", count: organized.totalCount },
+            ],
+          }),
+          foundationMissing > 0
+            ? h(ui.Callout, {
+                tone: "attention",
+                eyebrow: "Foundations",
+                title: `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`,
+                detail: "Fill in your profile, goals, and rules so every agent starts with accurate business context.",
+                onOpen: () => setSelectedSection("__foundations__"),
+              })
+            : null,
           recentDocs.length
             ? h(ui.ListGroup, { label: "Recently edited documents" },
                 ...recentDocs.map((doc) => renderDocRow(doc, { showTopic: contextDocGroup(doc) })))
@@ -29104,18 +29147,19 @@ function contextScreens(React, store, helpers = {}) {
             organized.foundations.length
               ? h(ui.SelectRow, {
                   key: "__foundations__",
-                  avatar: h(ui.GlyphTile, { glyph: "bulb", tone: organized.missingFoundationsCount > 0 ? "amber" : "blue" }),
+                  avatar: h(ui.Marked, { tone: foundationMissing > 0 ? "attention" : "good", label: foundationMissing > 0 ? "Needs foundations" : "Complete" },
+                    h(ui.GlyphTile, { glyph: "bulb", tone: foundationMissing > 0 ? "amber" : "green" })),
                   title: "Foundations",
-                  subtitle: organized.missingFoundationsCount > 0
-                    ? `${organized.missingFoundationsCount} core topic${organized.missingFoundationsCount === 1 ? "" : "s"} missing`
+                  subtitle: foundationMissing > 0
+                    ? `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`
                     : "Profile, goals, rules and notes",
-                  meta: `${foundationPresent}/${organized.foundations.length}`,
+                  meta: h(ui.SignalPill, { tone: foundationMissing > 0 ? "attention" : "good" }, `${foundationPresent}/${organized.foundations.length}`),
                   onOpen: () => setSelectedSection("__foundations__"),
                 })
               : null,
             ...organized.groups.map((group) => h(ui.SelectRow, {
               key: group.name,
-              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name) }),
+              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name), tone: topicTone(group.name) }),
               title: group.name,
               subtitle: compact ? undefined : contextGroupDescription(group.name, biz?.defaults) || undefined,
               meta: group.documents.length === 1 ? "1 doc" : group.documents.length + " docs",
@@ -31617,27 +31661,61 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const groups = toolsGroups(state.connections, { google: state.google });
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
+    const statusPill = (c, status) => {
+      if (status === "attention") return h(ui.SignalPill, { tone: "attention" }, "Needs reconnect");
+      if (status === "off") return h(ui.SignalPill, { tone: "off" }, "Disconnected");
+      const tone = c.access?.writes ? "good" : c.access?.reads ? "moving" : "off";
+      return h(ui.SignalPill, { tone }, toolsAccessWords(c.access));
+    };
     const toolRow = (c) => {
       const label = toolsName(c.displayName), status = toolsStatus(c);
-      return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id, avatar: mark(c.id, label, c.connectorName), title: label,
+      const markTone = status === "attention" ? "attention" : status === "off" ? "off" : c.access?.reads === false ? "off" : "good";
+      const markLabel = status === "attention" ? "Needs attention" : status === "off" ? "Disconnected" : "Connected";
+      return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id,
+        avatar: h(ui.Marked, { tone: markTone, label: markLabel }, mark(c.id, label, c.connectorName)), title: label,
         subtitle: status === "attention" ? "Stopped working. Reconnect it to fix it." : c.connectedAccountLabel || undefined,
-        meta: status === "active" ? toolsAccessWords(c.access) : undefined, quiet: status === "off", selected: selectedTool === c.id,
-        trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
+        meta: statusPill(c, status), quiet: status === "off", selected: selectedTool === c.id,
+        trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { variant: status === "attention" ? "prominent" : "outline", disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
         onOpen: () => open({ tool: c.id }) }) } : null;
     };
-    const googleRow = (g) => match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider, avatar: mark(g.provider, g.label, g.provider), title: g.label,
-      subtitle: g.summary || undefined, selected: selectedGoogle === g.provider, onOpen: () => open({ google: g.provider }) }) } : null;
+    const googleRow = (g) => {
+      const tone = g.status === "attention" ? "attention" : g.status === "active" ? "good" : "off";
+      return match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider,
+        avatar: h(ui.Marked, { tone, label: g.status === "attention" ? "Needs attention" : "Connected" }, mark(g.provider, g.label, g.provider)),
+        title: g.label, subtitle: g.summary || undefined,
+        meta: h(ui.SignalPill, { tone }, g.status === "attention" ? "Needs reconnect" : "Connected"),
+        selected: selectedGoogle === g.provider, onOpen: () => open({ google: g.provider }) }) } : null;
+    };
     const list = (tools, cards) => [...tools.map(toolRow), ...cards.map(googleRow)].filter(Boolean).sort((a, b) => a.label.localeCompare(b.label)).map((entry) => entry.row);
-    const attention = list(groups.attention, google.filter((g) => g.status === "attention"));
-    const active = list(groups.active, google.filter((g) => g.status === "active"));
+    const attentionGoogle = google.filter((g) => g.status === "attention");
+    const activeGoogle = google.filter((g) => g.status === "active");
+    const attention = list(groups.attention, attentionGoogle);
+    const active = list(groups.active, activeGoogle);
     const off = list(groups.off, []);
-    const total = groups.attention.length + groups.active.length + groups.off.length + google.filter((g) => g.status !== "none").length;
+    const attentionCount = groups.attention.length + attentionGoogle.length;
+    const activeCount = groups.active.length + activeGoogle.length;
+    const offCount = groups.off.length;
+    const total = attentionCount + activeCount + offCount;
     if (!total) {
       return h(ui.EmptyState, { glyph: "key", title: "No tools connected yet", frame: "none",
         description: "Connect your store, ads, email or CRM so your agents can work with your real numbers.",
         action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
     }
     return h(ui.Stack, { gap: 4 },
+      !wanted ? h(ui.SignalSummary, {
+        label: "Connected tools status",
+        items: [
+          { tone: "attention", label: "Needs attention", count: attentionCount },
+          { tone: "good", label: "Connected", count: activeCount },
+          { tone: "off", label: "Disconnected", count: offCount },
+        ],
+      }) : null,
+      !wanted && attentionCount > 0 ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Action needed",
+        title: attentionCount === 1 ? "1 tool stopped working" : `${attentionCount} tools stopped working`,
+        detail: "Reconnect below so agents and nightly data loads can keep running.",
+      }) : null,
       total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
       state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
       attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
@@ -31763,14 +31841,24 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
     const access = connection.access?.writes ? "edit" : connection.access?.reads ? "read" : "off";
     const checked = connection.lastVerifiedAt ? `Last checked ${reviewsTabFormatAge(connection.lastVerifiedAt)}` : "Not checked yet";
+    const detailTone = status === "attention" ? "attention" : status === "off" ? "off" : access === "off" ? "off" : "good";
+    const detailLabel = status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null,
-        h(ui.Row, { icon: mark(connection.id, label, connection.connectorName), title: connection.connectedAccountLabel || label,
-          description: status === "off" ? "Disconnected. Agents can't use it."
-            : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked,
-          trailing: !permissions.manage ? undefined : status === "active"
-            ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
-            : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }) })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
+        title: connection.connectedAccountLabel || label,
+        status: h(ui.SignalPill, { tone: detailTone }, detailLabel),
+        detail: status === "off" ? "Disconnected. Agents can't use it."
+          : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked,
+        action: !permissions.manage ? undefined : status === "active"
+          ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
+          : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }),
+      }),
+      status === "attention" ? h(ui.Callout, {
+        tone: "attention",
+        title: `${label} needs to be reconnected`,
+        detail: `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`,
+      }) : null,
       status === "off" ? null : h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents can do" }),
         permissions.manage
@@ -31816,9 +31904,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const starting = state.busy === `google:${card.provider}`;
     const signIn = (label, variant = "outline") => small(label, () => connectGoogle(card), { variant, disabled: !!state.busy, loading: starting });
     const usable = card.logins.filter((login) => toolsLoginWorks(login) && login.canManageResources !== false);
+    const broken = card.logins.some((login) => !toolsLoginWorks(login));
+    const gTone = !card.logins.length ? "off" : broken ? "attention" : "good";
+    const gLabel = !card.logins.length ? "Not signed in" : broken ? "Needs reconnect" : "Connected";
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: mark(card.provider, card.label, card.provider), title: card.label, description: card.summary ?? card.what,
-        trailing: !card.logins.length ? signIn("Sign in", "prominent") : card.logins.some((login) => !toolsLoginWorks(login)) ? signIn("Reconnect", "prominent") : signIn("Sign in again") })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: gTone, label: gLabel }, mark(card.provider, card.label, card.provider)),
+        title: card.label,
+        status: h(ui.SignalPill, { tone: gTone }, gLabel),
+        detail: card.summary ?? card.what,
+        action: !card.logins.length ? signIn("Sign in", "prominent") : broken ? signIn("Reconnect", "prominent") : signIn("Sign in again"),
+      }),
       // A saved change remounts the picker, so it starts from what was saved.
       ...usable.map((login) => h(GooglePicker, { key: `${login.connectionId}:${(login.pinned ?? []).map((p) => p.id).join(",")}`, businessId, state, card, login })),
       card.logins.length && !usable.length && card.logins.some(toolsLoginWorks)
@@ -34657,12 +34753,25 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   const ToolPicker = companyToolPicker(React), PersonAccess = companyPersonAccess(React, store, { staff, viewerEmail });
   const face = (name) => h(ui.Avatar, { name, size: "compact" });
 
+  const roleChip = (slug, label) => {
+    const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : slug === "business-teammate" ? "green" : undefined;
+    return h(ui.Chip, { label, tone });
+  };
+
   function Waiting({ businessId, state, open }) {
     const requests = companyPending(state.requests);
     if (state.requestsError) return h(ui.Failure, { message: state.requestsError, retry: () => store.load(businessId) });
     if (!requests.length) return null;
-    return h(ui.ListGroup, { label: "Asked to join", count: requests.length, tone: "attention" }, ...requests.map((r) => h(ui.SelectRow, { key: r.id, avatar: face(r.email), title: r.email,
-      subtitle: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline", meta: reviewsTabFormatAge(r.askedAt), onOpen: () => open({ request: r.id }) })));
+    return h(ui.Stack, { gap: 2 },
+      ...requests.map((r) => h(ui.Callout, {
+        key: r.id,
+        tone: "attention",
+        mark: face(r.email),
+        eyebrow: `Asked to join · ${reviewsTabFormatAge(r.askedAt)}`,
+        title: r.email,
+        detail: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline this access request.",
+        onOpen: () => open({ request: r.id }),
+      })));
   }
 
   function PeopleList({ businessId, state, list, open }) {
@@ -34671,6 +34780,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
     const agents = companyAgents(state.access, state.bindings);
+    const pendingRequests = companyPending(state.requests);
     const people = list.people.filter((p) => (filter === "all" || (filter === "admins" && p.role === "business-admin")) && match(p.name, p.email, p.roleName, p.jobTitle));
     const invited = (filter === "all" || filter === "invited") ? list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle)) : [];
     const shownAgents = (filter === "all" || filter === "agents") ? agents.filter((a) => match(a.label, a.principalEmail, a.worksFor, a.agentKey)) : [];
@@ -34687,18 +34797,33 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       ...(agents.length ? [{ value: "agents", label: `Agents (${agents.length})` }] : []),
     ];
     return h(ui.Stack, { gap: 4 },
+      !wanted ? h(ui.SignalSummary, {
+        label: "Company directory",
+        items: [
+          { tone: "attention", label: "Asked to join", count: pendingRequests.length },
+          { tone: "good", label: "People", count: list.people.length },
+          { tone: "moving", label: "Invited", count: list.invited.length },
+          { tone: "ready", label: "Agents", count: agents.length },
+        ],
+      }) : null,
       h(Waiting, { businessId, state, open }),
       showFilters && filterItems.length > 2
         ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
         : null,
       list.people.length + list.invited.length + agents.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person or agent", value: query, onChange: setQuery }) : null,
-      people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id, avatar: face(p.name), title: p.you ? `${p.name} (you)` : p.name,
-        subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: p.roleName, quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
-      invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id, avatar: face(i.email), title: i.email, subtitle: i.words, meta: i.roleName,
+      people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id,
+        avatar: h(ui.Marked, { tone: p.leaving ? "attention" : "good", label: p.leaving ? "Being removed" : "Active" }, face(p.name)),
+        title: p.you ? `${p.name} (you)` : p.name,
+        subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: roleChip(p.role, p.roleName), quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
+      invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id,
+        avatar: h(ui.Marked, { tone: i.status === "expired" ? "attention" : "moving", label: i.status === "expired" ? "Expired" : "Invited" }, face(i.email)),
+        title: i.email, subtitle: i.words, meta: roleChip(i.role, i.roleName),
         onOpen: () => open({ invitation: i.id }) }))) : null,
-      shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey, avatar: h(ui.GlyphTile, { glyph: "sparkles", label: a.label }),
+      shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey,
+        avatar: h(ui.Marked, { tone: a.inEffect ? "ready" : "off", label: a.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: a.label })),
         title: a.label, subtitle: [a.worksFor === "team" ? "Team seat" : a.principalEmail ? `Works for ${a.principalEmail}` : "Agent", a.lastUsedAt ? `Active ${reviewsTabFormatAge(a.lastUsedAt)}` : null].filter(Boolean).join(" · "),
-        meta: companyToolWords(a.tools, companyTools(state.access)), onOpen: () => open({ agent: a.agentKey }) }))) : null,
+        meta: h(ui.Chip, { label: companyToolWords(a.tools, companyTools(state.access)), tone: a.tools?.all ? "blue" : undefined }),
+        onOpen: () => open({ agent: a.agentKey }) }))) : null,
       wanted && !people.length && !invited.length && !shownAgents.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
       !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length ? ui.Caption("Nothing in this view.") : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
@@ -34758,8 +34883,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const remove = async () => { const result = await store.remove(businessId, person); if (result.ok) open({}, { keepNotice: true }); };
     const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: face(person.name), title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
-        description: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · ") })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: person.leaving ? "attention" : "good", label: person.leaving ? "Being removed" : "Active" }, face(person.name)),
+        title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
+        status: roleChip(person.role, person.roleName),
+        detail: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · "),
+      }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
         !person.editable || person.onlyAdmin
           ? ui.Paragraph(`${person.roleName}. ${companyRole(person.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : person.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
@@ -34794,7 +34923,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const ask = (next) => { store.dismiss(businessId); setAsking(next); };
     const finish = async (work) => { const result = await work; if (result.ok) open({}, { keepNotice: true }); };
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: face(invitation.email), title: invitation.email, description: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · ") })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: invitation.status === "expired" ? "attention" : "moving", label: invitation.status === "expired" ? "Expired" : "Invited" }, face(invitation.email)),
+        title: invitation.email,
+        status: h(ui.SignalPill, { tone: invitation.status === "expired" ? "attention" : "moving" }, invitation.status === "expired" ? "Expired" : "Invited"),
+        detail: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · "),
+      }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "When they join" }),
         h(ui.Group, null, h(ui.Row, { title: "Role", description: companyRole(invitation.role)?.summary, trailing: ui.Value(invitation.roleName) }),
           h(ui.Row, { title: "Tools", description: companyToolWords(invitation.tools, companyTools(state.access)) }))),
@@ -34824,11 +34958,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       if (result.ok) open({}, { keepNotice: true });
     };
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, {
-        icon: h(ui.GlyphTile, { glyph: "sparkles", label: agent.label }),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: agent.inEffect ? "ready" : "off", label: agent.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: agent.label })),
         title: agent.label,
-        description: [agent.worksFor === "team" ? "Team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
-      })),
+        status: h(ui.SignalPill, { tone: agent.inEffect ? "ready" : "off" }, agent.worksFor === "team" ? "Team seat" : "Person agent"),
+        detail: [agent.worksFor === "team" ? "Dedicated team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
+      }),
       h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: setTools, disabled: busy, mine, allowReports: false }),
       h(Problem, { state }),
       changed ? h(ui.Actions, null,
@@ -34841,13 +34976,29 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   }
 
   function Roles({ list }) {
+    const ROLE_LOOK = {
+      "business-admin": { glyph: "lock", tone: "purple", accent: "purple" },
+      "business-reviewer": { glyph: "circleCheck", tone: "blue", accent: "blue" },
+      "business-teammate": { glyph: "people", tone: "green", accent: "green" },
+      "business-viewer": { glyph: "search", tone: undefined, accent: undefined },
+    };
     return h(ui.Stack, { gap: 4 },
       ui.Paragraph("Everyone at the company has one role. Their agents can never do more than they can."),
-      ...COMPANY_ROLES.map((role) => {
-        const count = list?.people.filter((p) => p.role === role.id).length;
-        return h(ui.InfoCard, { key: role.id, title: role.name, lead: role.summary, badge: count ? ui.Caption(toolsPlural(count, "person", "people")) : undefined },
-          ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
-      }),
+      h(ui.CardGrid, { label: "Company roles", min: "16rem", fit: true },
+        ...COMPANY_ROLES.map((role) => {
+          const count = list?.people.filter((p) => p.role === role.id).length;
+          const look = ROLE_LOOK[role.id] ?? {};
+          return h(ui.InfoCard, {
+            key: role.id,
+            glyph: look.glyph,
+            tone: look.tone,
+            accent: look.accent,
+            title: role.name,
+            lead: role.summary,
+            badge: count ? h(ui.Chip, { label: toolsPlural(count, "person", "people"), tone: look.tone }) : undefined,
+          },
+            ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
+        })),
       ui.Line("Which tools someone can use is set for each person, whatever their role."));
   }
 
@@ -35552,6 +35703,13 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const personOptions = [{ id: "", label: "Everyone" }, ...members.map((m) => ({ id: m.userId, label: m.name }))];
     const busy = state.busy === "log" || state.busy === "log:more";
     const visible = accessLogFilter(state.log, outcomeFilter);
+    const counts = { ok: 0, refused: 0, failed: 0 };
+    for (const e of state.log) {
+      const o = accessLogOutcome(e);
+      if (o === "succeeded") counts.ok += 1;
+      else if (o === "refused") counts.refused += 1;
+      else counts.failed += 1;
+    }
 
     React.useEffect(() => {
       if (!state.logLoaded && !busy && !state.logError) {
@@ -35560,6 +35718,14 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     }, [businessId, state.logLoaded]);
 
     return h(ui.Stack, { gap: 4 },
+      state.log.length ? h(ui.SignalSummary, {
+        label: "Access log outcomes",
+        items: [
+          { tone: "bad", label: "Failed", count: counts.failed },
+          { tone: "attention", label: "Refused", count: counts.refused },
+          { tone: "good", label: "Succeeded", count: counts.ok },
+        ],
+      }) : null,
       h(ui.Actions, null,
         h(ui.Pill, {
           label: "Filter by person",
@@ -35595,7 +35761,9 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
               title: row.title,
               description: row.subtitle,
               trailing: h(ui.Actions, null,
-                row.outcome === "failed" ? h(ui.Chip, { label: "Failed", tone: "amber" }) : row.outcome === "refused" ? h(ui.Chip, { label: "Refused" }) : null,
+                row.outcome === "failed" ? h(ui.SignalPill, { tone: "bad" }, "Failed")
+                  : row.outcome === "refused" ? h(ui.SignalPill, { tone: "attention" }, "Refused")
+                  : h(ui.SignalPill, { tone: "good" }, "OK"),
                 row.meta ? ui.Caption(row.meta) : null),
             });
           }))
@@ -35717,15 +35885,41 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
 
+      // Access overview stat tiles
+      h(ui.CardGrid, { label: "Access overview", min: "10rem", fit: true },
+        h(ui.StatTile, {
+          key: "groups",
+          label: "Access groups",
+          value: String(groups.length),
+          note: groups.length ? "Team bundles active" : "None yet",
+          status: { tone: groups.length ? "good" : "off", label: groups.length ? "Configured" : "No groups" },
+        }),
+        h(ui.StatTile, {
+          key: "areas",
+          label: "Data restrictions",
+          value: dataAccess?.enabled ? "Active" : "All areas",
+          words: true,
+          note: dataAccess ? accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas) : "Loading…",
+          status: { tone: dataAccess?.enabled ? "good" : "off", label: dataAccess?.enabled ? "Restricted" : "Open" },
+          onOpen: dataAccess ? () => open({ section: "access", view: "data-default" }) : undefined,
+        }),
+        h(ui.StatTile, {
+          key: "resources",
+          label: "Classified resources",
+          value: String(resources.length),
+          note: resources.length ? "Warehouse & ERP tables" : "None classified",
+        })),
+
       // Access groups
       h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "Access groups", subtitle: "Share tool access, job labels and data areas across a team." }),
         groups.length
           ? h(ui.ListGroup, null, ...groups.map((g) => h(ui.SelectRow, {
               key: g.groupId,
+              avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: g.name }),
               title: g.name,
               subtitle: `${toolsPlural((g.members ?? []).length, "person", "people")} · ${companyToolWords(g, tools)}`,
-              meta: dataAccess?.enabled ? accessDataSelectionWords(accessGroupPolicy(dataAccess, g.groupId), dataAccess.areas) : undefined,
+              meta: dataAccess?.enabled ? h(ui.Chip, { label: accessDataSelectionWords(accessGroupPolicy(dataAccess, g.groupId), dataAccess.areas), tone: "blue" }) : undefined,
               onOpen: () => open({ section: "access", group: g.groupId }),
             })))
           : ui.Line("No access groups yet."),
@@ -35743,7 +35937,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
                   h(ui.Row, {
                     title: "Area restrictions",
                     description: dataAccess.enabled ? "People read only the data areas granted to them." : "Not restricted — people with tool access can read all areas.",
-                    trailing: h(ui.Chip, { label: dataAccess.enabled ? "Active" : "All areas", tone: dataAccess.enabled ? "green" : undefined }),
+                    trailing: h(ui.SignalPill, { tone: dataAccess.enabled ? "good" : "off" }, dataAccess.enabled ? "Active" : "All areas"),
                   }),
                   h(ui.Row, {
                     title: "Company default",
@@ -36186,14 +36380,46 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const updated = kit.updatedAt ? `Updated ${reviewsTabFormatAge(kit.updatedAt)}` : null;
     const ruleRow = (rule) => entryRow(props, "rule", rule, { subtitle: rule.appliesWhen ? `Only when: ${rule.appliesWhen}` : rule.guidance });
     const fontRow = (font) => entryRow(props, "font", font, { subtitle: brandFontLine(font) });
+    const kitTone = waiting === "running" ? "moving" : waiting === "ready" ? "attention" : missing.length ? "attention" : "good";
+    const kitStatusLabel = waiting === "running" ? "Reading website" : waiting === "ready" ? "Ready to review" : missing.length ? `Missing ${missing.length}` : "Complete";
+    const entryTone = (entry) => (entry.status === "approved" ? "good" : entry.status === "draft" ? "moving" : "off");
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { title: kit.name || businessName, description: [brandHost(kit.website), updated].filter(Boolean).join(" · "),
-        trailing: manage ? small(waiting === "running" ? "Reading…" : waiting === "ready" ? "See what it found" : "Read website", website, { variant: waiting === "ready" ? "prominent" : "outline" }) : undefined })),
-      ui.Line("Every agent uses this for the work it makes you."),
-      missing.length ? ui.Line(`Still missing: ${brandList(missing)}.`) : null,
+      h(ui.StatusHeader, {
+        mark: parts.logos[0] ? h(Thumb, { businessId, brand, asset: parts.logos[0] }) : h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: kit.name || businessName }),
+        title: kit.name || businessName,
+        status: h(ui.SignalPill, { tone: kitTone, busy: waiting === "running" }, kitStatusLabel),
+        detail: [brandHost(kit.website), updated, "Every agent uses this for the work it makes you."].filter(Boolean).join(" · "),
+        action: manage ? small(waiting === "running" ? "Reading…" : waiting === "ready" ? "See what it found" : "Read website", website, { variant: waiting === "ready" ? "prominent" : "outline" }) : undefined,
+      }),
+      missing.length ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Incomplete kit",
+        title: `Still missing: ${brandList(missing)}`,
+        detail: "Add them below or read your website so every agent stays on-brand.",
+      }) : null,
       manage ? h(ui.Actions, null, ...["rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
-      parts.logos.length ? h(ui.ListGroup, { label: "Logos", count: parts.logos.length }, ...parts.logos.map((asset) => entryRow(props, "file", asset, { avatar: h(Thumb, { businessId, brand, asset }), subtitle: asset.usage || undefined }))) : null,
-      parts.colors.length ? h(ui.ListGroup, { label: "Colors", count: parts.colors.length }, ...parts.colors.map((color) => entryRow(props, "color", color, { avatar: swatch(color), subtitle: color.role, meta: color.value }))) : null,
+      parts.logos.length ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: `Logos (${parts.logos.length})` }),
+        h(ui.CardGrid, { label: "Logos", min: "13rem" },
+          ...parts.logos.map((asset) => h(ui.StatusCard, {
+            key: asset.id,
+            mark: h(Thumb, { businessId, brand, asset }),
+            title: brandEntryName("file", asset),
+            detail: asset.usage || undefined,
+            status: statusWord(asset) ? h(ui.SignalPill, { tone: entryTone(asset) }, statusWord(asset)) : null,
+            onOpen: () => open(at(brand, { item: asset.id })),
+          })))) : null,
+      parts.colors.length ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: `Colors (${parts.colors.length})` }),
+        h(ui.CardGrid, { label: "Colors", min: "11rem" },
+          ...parts.colors.map((color) => h(ui.StatusCard, {
+            key: color.id,
+            mark: swatch(color),
+            title: brandEntryName("color", color),
+            detail: [color.role, color.value].filter(Boolean).join(" · "),
+            status: statusWord(color) ? h(ui.SignalPill, { tone: entryTone(color) }, statusWord(color)) : null,
+            onOpen: () => open(at(brand, { item: color.id })),
+          })))) : null,
       parts.fonts.length ? h(ui.ListGroup, { label: "Fonts", count: parts.fonts.length }, ...parts.fonts.map(fontRow)) : null,
       ...parts.rules.map((group) => h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length }, ...group.rows.map(ruleRow))),
       parts.files.length ? h(ui.ListGroup, { label: "Files", count: parts.files.length }, ...parts.files.map((asset) => entryRow(props, "file", asset, { subtitle: asset.usage || undefined }))) : null,

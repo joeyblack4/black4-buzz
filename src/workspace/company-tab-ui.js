@@ -24,12 +24,25 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   const ToolPicker = companyToolPicker(React), PersonAccess = companyPersonAccess(React, store, { staff, viewerEmail });
   const face = (name) => h(ui.Avatar, { name, size: "compact" });
 
+  const roleChip = (slug, label) => {
+    const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : slug === "business-teammate" ? "green" : undefined;
+    return h(ui.Chip, { label, tone });
+  };
+
   function Waiting({ businessId, state, open }) {
     const requests = companyPending(state.requests);
     if (state.requestsError) return h(ui.Failure, { message: state.requestsError, retry: () => store.load(businessId) });
     if (!requests.length) return null;
-    return h(ui.ListGroup, { label: "Asked to join", count: requests.length, tone: "attention" }, ...requests.map((r) => h(ui.SelectRow, { key: r.id, avatar: face(r.email), title: r.email,
-      subtitle: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline", meta: reviewsTabFormatAge(r.askedAt), onOpen: () => open({ request: r.id }) })));
+    return h(ui.Stack, { gap: 2 },
+      ...requests.map((r) => h(ui.Callout, {
+        key: r.id,
+        tone: "attention",
+        mark: face(r.email),
+        eyebrow: `Asked to join · ${reviewsTabFormatAge(r.askedAt)}`,
+        title: r.email,
+        detail: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline this access request.",
+        onOpen: () => open({ request: r.id }),
+      })));
   }
 
   function PeopleList({ businessId, state, list, open }) {
@@ -38,6 +51,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
     const agents = companyAgents(state.access, state.bindings);
+    const pendingRequests = companyPending(state.requests);
     const people = list.people.filter((p) => (filter === "all" || (filter === "admins" && p.role === "business-admin")) && match(p.name, p.email, p.roleName, p.jobTitle));
     const invited = (filter === "all" || filter === "invited") ? list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle)) : [];
     const shownAgents = (filter === "all" || filter === "agents") ? agents.filter((a) => match(a.label, a.principalEmail, a.worksFor, a.agentKey)) : [];
@@ -54,18 +68,33 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       ...(agents.length ? [{ value: "agents", label: `Agents (${agents.length})` }] : []),
     ];
     return h(ui.Stack, { gap: 4 },
+      !wanted ? h(ui.SignalSummary, {
+        label: "Company directory",
+        items: [
+          { tone: "attention", label: "Asked to join", count: pendingRequests.length },
+          { tone: "good", label: "People", count: list.people.length },
+          { tone: "moving", label: "Invited", count: list.invited.length },
+          { tone: "ready", label: "Agents", count: agents.length },
+        ],
+      }) : null,
       h(Waiting, { businessId, state, open }),
       showFilters && filterItems.length > 2
         ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
         : null,
       list.people.length + list.invited.length + agents.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person or agent", value: query, onChange: setQuery }) : null,
-      people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id, avatar: face(p.name), title: p.you ? `${p.name} (you)` : p.name,
-        subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: p.roleName, quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
-      invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id, avatar: face(i.email), title: i.email, subtitle: i.words, meta: i.roleName,
+      people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id,
+        avatar: h(ui.Marked, { tone: p.leaving ? "attention" : "good", label: p.leaving ? "Being removed" : "Active" }, face(p.name)),
+        title: p.you ? `${p.name} (you)` : p.name,
+        subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: roleChip(p.role, p.roleName), quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
+      invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id,
+        avatar: h(ui.Marked, { tone: i.status === "expired" ? "attention" : "moving", label: i.status === "expired" ? "Expired" : "Invited" }, face(i.email)),
+        title: i.email, subtitle: i.words, meta: roleChip(i.role, i.roleName),
         onOpen: () => open({ invitation: i.id }) }))) : null,
-      shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey, avatar: h(ui.GlyphTile, { glyph: "sparkles", label: a.label }),
+      shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey,
+        avatar: h(ui.Marked, { tone: a.inEffect ? "ready" : "off", label: a.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: a.label })),
         title: a.label, subtitle: [a.worksFor === "team" ? "Team seat" : a.principalEmail ? `Works for ${a.principalEmail}` : "Agent", a.lastUsedAt ? `Active ${reviewsTabFormatAge(a.lastUsedAt)}` : null].filter(Boolean).join(" · "),
-        meta: companyToolWords(a.tools, companyTools(state.access)), onOpen: () => open({ agent: a.agentKey }) }))) : null,
+        meta: h(ui.Chip, { label: companyToolWords(a.tools, companyTools(state.access)), tone: a.tools?.all ? "blue" : undefined }),
+        onOpen: () => open({ agent: a.agentKey }) }))) : null,
       wanted && !people.length && !invited.length && !shownAgents.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
       !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length ? ui.Caption("Nothing in this view.") : null,
       ui.Line("Black 4's own team runs the account with you and always has access."));
@@ -125,8 +154,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const remove = async () => { const result = await store.remove(businessId, person); if (result.ok) open({}, { keepNotice: true }); };
     const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: face(person.name), title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
-        description: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · ") })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: person.leaving ? "attention" : "good", label: person.leaving ? "Being removed" : "Active" }, face(person.name)),
+        title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
+        status: roleChip(person.role, person.roleName),
+        detail: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · "),
+      }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
         !person.editable || person.onlyAdmin
           ? ui.Paragraph(`${person.roleName}. ${companyRole(person.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : person.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
@@ -161,7 +194,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const ask = (next) => { store.dismiss(businessId); setAsking(next); };
     const finish = async (work) => { const result = await work; if (result.ok) open({}, { keepNotice: true }); };
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: face(invitation.email), title: invitation.email, description: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · ") })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: invitation.status === "expired" ? "attention" : "moving", label: invitation.status === "expired" ? "Expired" : "Invited" }, face(invitation.email)),
+        title: invitation.email,
+        status: h(ui.SignalPill, { tone: invitation.status === "expired" ? "attention" : "moving" }, invitation.status === "expired" ? "Expired" : "Invited"),
+        detail: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · "),
+      }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "When they join" }),
         h(ui.Group, null, h(ui.Row, { title: "Role", description: companyRole(invitation.role)?.summary, trailing: ui.Value(invitation.roleName) }),
           h(ui.Row, { title: "Tools", description: companyToolWords(invitation.tools, companyTools(state.access)) }))),
@@ -191,11 +229,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       if (result.ok) open({}, { keepNotice: true });
     };
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, {
-        icon: h(ui.GlyphTile, { glyph: "sparkles", label: agent.label }),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: agent.inEffect ? "ready" : "off", label: agent.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: agent.label })),
         title: agent.label,
-        description: [agent.worksFor === "team" ? "Team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
-      })),
+        status: h(ui.SignalPill, { tone: agent.inEffect ? "ready" : "off" }, agent.worksFor === "team" ? "Team seat" : "Person agent"),
+        detail: [agent.worksFor === "team" ? "Dedicated team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
+      }),
       h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: setTools, disabled: busy, mine, allowReports: false }),
       h(Problem, { state }),
       changed ? h(ui.Actions, null,
@@ -208,13 +247,29 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   }
 
   function Roles({ list }) {
+    const ROLE_LOOK = {
+      "business-admin": { glyph: "lock", tone: "purple", accent: "purple" },
+      "business-reviewer": { glyph: "circleCheck", tone: "blue", accent: "blue" },
+      "business-teammate": { glyph: "people", tone: "green", accent: "green" },
+      "business-viewer": { glyph: "search", tone: undefined, accent: undefined },
+    };
     return h(ui.Stack, { gap: 4 },
       ui.Paragraph("Everyone at the company has one role. Their agents can never do more than they can."),
-      ...COMPANY_ROLES.map((role) => {
-        const count = list?.people.filter((p) => p.role === role.id).length;
-        return h(ui.InfoCard, { key: role.id, title: role.name, lead: role.summary, badge: count ? ui.Caption(toolsPlural(count, "person", "people")) : undefined },
-          ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
-      }),
+      h(ui.CardGrid, { label: "Company roles", min: "16rem", fit: true },
+        ...COMPANY_ROLES.map((role) => {
+          const count = list?.people.filter((p) => p.role === role.id).length;
+          const look = ROLE_LOOK[role.id] ?? {};
+          return h(ui.InfoCard, {
+            key: role.id,
+            glyph: look.glyph,
+            tone: look.tone,
+            accent: look.accent,
+            title: role.name,
+            lead: role.summary,
+            badge: count ? h(ui.Chip, { label: toolsPlural(count, "person", "people"), tone: look.tone }) : undefined,
+          },
+            ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
+        })),
       ui.Line("Which tools someone can use is set for each person, whatever their role."));
   }
 

@@ -217,6 +217,13 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const personOptions = [{ id: "", label: "Everyone" }, ...members.map((m) => ({ id: m.userId, label: m.name }))];
     const busy = state.busy === "log" || state.busy === "log:more";
     const visible = accessLogFilter(state.log, outcomeFilter);
+    const counts = { ok: 0, refused: 0, failed: 0 };
+    for (const e of state.log) {
+      const o = accessLogOutcome(e);
+      if (o === "succeeded") counts.ok += 1;
+      else if (o === "refused") counts.refused += 1;
+      else counts.failed += 1;
+    }
 
     React.useEffect(() => {
       if (!state.logLoaded && !busy && !state.logError) {
@@ -225,6 +232,14 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     }, [businessId, state.logLoaded]);
 
     return h(ui.Stack, { gap: 4 },
+      state.log.length ? h(ui.SignalSummary, {
+        label: "Access log outcomes",
+        items: [
+          { tone: "bad", label: "Failed", count: counts.failed },
+          { tone: "attention", label: "Refused", count: counts.refused },
+          { tone: "good", label: "Succeeded", count: counts.ok },
+        ],
+      }) : null,
       h(ui.Actions, null,
         h(ui.Pill, {
           label: "Filter by person",
@@ -260,7 +275,9 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
               title: row.title,
               description: row.subtitle,
               trailing: h(ui.Actions, null,
-                row.outcome === "failed" ? h(ui.Chip, { label: "Failed", tone: "amber" }) : row.outcome === "refused" ? h(ui.Chip, { label: "Refused" }) : null,
+                row.outcome === "failed" ? h(ui.SignalPill, { tone: "bad" }, "Failed")
+                  : row.outcome === "refused" ? h(ui.SignalPill, { tone: "attention" }, "Refused")
+                  : h(ui.SignalPill, { tone: "good" }, "OK"),
                 row.meta ? ui.Caption(row.meta) : null),
             });
           }))
@@ -382,15 +399,41 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     return h(ui.Stack, { gap: 4 },
       state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
 
+      // Access overview stat tiles
+      h(ui.CardGrid, { label: "Access overview", min: "10rem", fit: true },
+        h(ui.StatTile, {
+          key: "groups",
+          label: "Access groups",
+          value: String(groups.length),
+          note: groups.length ? "Team bundles active" : "None yet",
+          status: { tone: groups.length ? "good" : "off", label: groups.length ? "Configured" : "No groups" },
+        }),
+        h(ui.StatTile, {
+          key: "areas",
+          label: "Data restrictions",
+          value: dataAccess?.enabled ? "Active" : "All areas",
+          words: true,
+          note: dataAccess ? accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas) : "Loading…",
+          status: { tone: dataAccess?.enabled ? "good" : "off", label: dataAccess?.enabled ? "Restricted" : "Open" },
+          onOpen: dataAccess ? () => open({ section: "access", view: "data-default" }) : undefined,
+        }),
+        h(ui.StatTile, {
+          key: "resources",
+          label: "Classified resources",
+          value: String(resources.length),
+          note: resources.length ? "Warehouse & ERP tables" : "None classified",
+        })),
+
       // Access groups
       h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "Access groups", subtitle: "Share tool access, job labels and data areas across a team." }),
         groups.length
           ? h(ui.ListGroup, null, ...groups.map((g) => h(ui.SelectRow, {
               key: g.groupId,
+              avatar: h(ui.GlyphTile, { glyph: "people", tone: "purple", label: g.name }),
               title: g.name,
               subtitle: `${toolsPlural((g.members ?? []).length, "person", "people")} · ${companyToolWords(g, tools)}`,
-              meta: dataAccess?.enabled ? accessDataSelectionWords(accessGroupPolicy(dataAccess, g.groupId), dataAccess.areas) : undefined,
+              meta: dataAccess?.enabled ? h(ui.Chip, { label: accessDataSelectionWords(accessGroupPolicy(dataAccess, g.groupId), dataAccess.areas), tone: "blue" }) : undefined,
               onOpen: () => open({ section: "access", group: g.groupId }),
             })))
           : ui.Line("No access groups yet."),
@@ -408,7 +451,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
                   h(ui.Row, {
                     title: "Area restrictions",
                     description: dataAccess.enabled ? "People read only the data areas granted to them." : "Not restricted — people with tool access can read all areas.",
-                    trailing: h(ui.Chip, { label: dataAccess.enabled ? "Active" : "All areas", tone: dataAccess.enabled ? "green" : undefined }),
+                    trailing: h(ui.SignalPill, { tone: dataAccess.enabled ? "good" : "off" }, dataAccess.enabled ? "Active" : "All areas"),
                   }),
                   h(ui.Row, {
                     title: "Company default",

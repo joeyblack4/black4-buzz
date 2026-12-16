@@ -22005,22 +22005,46 @@ function screenAge(now = () => Date.now()) {
   return { seen(key) { at.set(key, now()); }, current: (key) => at.has(key) && now() - at.get(key) < SCREEN_CURRENT_MS };
 }
 
+/** After this long with no mouse, key or scroll in Buzz, nobody is taken to be looking. */
+const WORK_AWAY_MS = 5 * 60 * 1000;
+/** How often an open screen still reads while nobody is there, so a wall display stays roughly right. */
+const WORK_AWAY_REFRESH_MS = 5 * 60 * 1000;
+const WORK_TOUCHES = ["pointerdown", "pointermove", "keydown", "wheel"];
+
 /** Keep an open screen current: agents add goals and move jobs while a person is
- * looking. Reads at once, then every 20 s and on coming back to the window, only while visible. */
+ * looking. Reads at once, then every 20 s, and on coming back to the window, only while visible.
+ * A window left open on a desk stays "visible" all night, so once nobody has touched Buzz for a while
+ * it reads every few minutes instead, and again at the first touch. */
+export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval } = {}) {
+  let touchedAt = now(), readAt = -Infinity;
+  const read = () => {
+    if (doc?.visibilityState === "hidden") return;
+    readAt = now();
+    try { void Promise.resolve(refresh()).catch(() => {}); } catch { /* The next read tries again. */ }
+  };
+  const tick = () => {
+    if (now() - touchedAt >= WORK_AWAY_MS && now() - readAt < WORK_AWAY_REFRESH_MS) return;
+    read();
+  };
+  const touched = () => {
+    touchedAt = now();
+    if (now() - readAt > WORK_REFRESH_MS * 1.5) read();
+  };
+  const shown = () => { touchedAt = now(); read(); };
+  read();
+  const timer = every(tick, WORK_REFRESH_MS);
+  timer?.unref?.();
+  doc?.addEventListener?.("visibilitychange", shown);
+  for (const touch of WORK_TOUCHES) doc?.addEventListener?.(touch, touched, { passive: true, capture: true });
+  return () => {
+    stop(timer);
+    doc?.removeEventListener?.("visibilitychange", shown);
+    for (const touch of WORK_TOUCHES) doc?.removeEventListener?.(touch, touched, { capture: true });
+  };
+}
+
 function useWorkRefresh(React, refresh, deps) {
-  React.useEffect(() => {
-    const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
-    const run = () => { if (visible()) void Promise.resolve(refresh()).catch(() => {}); };
-    run();
-    const timer = setInterval(run, WORK_REFRESH_MS);
-    timer?.unref?.();
-    const doc = typeof document === "undefined" ? null : document;
-    doc?.addEventListener?.("visibilitychange", run);
-    return () => {
-      clearInterval(timer);
-      doc?.removeEventListener?.("visibilitychange", run);
-    };
-  }, deps);
+  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document }), deps);
 }
 
 /** Tells the workspace this screen holds text nobody has saved, so moving on can't lose it. */

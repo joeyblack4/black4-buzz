@@ -6,14 +6,14 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
 
 /** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
  * the person is away in their browser finishing one of these. */
-function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0, stopped = false;
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
       businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), signIn: null, busy: null, notice: null });
+        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -97,6 +97,21 @@ function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait
     });
   };
 
+  const keyId = (catalogId, connectionId) => `${catalogId}:${connectionId ?? ""}`;
+  /** The form a tool's key is typed into, as Black 4 describes it. `browser` says an older Black 4 only takes it on its web page. */
+  const loadKeyForm = (businessId, catalogId, connectionId, { force = false } = {}) => {
+    const s = stateOf(businessId), id = keyId(catalogId, connectionId), held = s.keyForms.get(id);
+    if (held?.fields && !force) return Promise.resolve();
+    return once(`key:${businessId}:${id}`, force, async () => {
+      s.keyForms.set(id, { fields: null, error: null, browser: false }); emit();
+      try {
+        const form = await toolKey(businessId, catalogId, { connectionId });
+        if (!Array.isArray(form?.fields) || !form.fields.length) throw new Error("Black 4 couldn't read what this tool needs.");
+        s.keyForms.set(id, { fields: form.fields, error: null, browser: false });
+      } catch (error) { s.keyForms.set(id, { fields: null, error: toolsProblem(error), browser: error?.code === "unavailable" }); }
+    });
+  };
+
   /** One change at a time per business. `busy` names it, so its button shows progress and the others wait. */
   const change = async (businessId, key, run) => {
     const s = stateOf(businessId);
@@ -160,7 +175,33 @@ function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
 
   return {
-    stateOf, load, loadCatalog, loadPeople, loadResources, check,
+    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, check,
+    canTakeKeys: typeof toolKey === "function",
+    keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
+    /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
+     * Answers { ok } or { problem }, which the form shows beside what was typed. */
+    saveKey: async (businessId, { catalogId, connectionId, label, setup }, values) => {
+      let problem = "Finish the other change first.";
+      const result = await change(businessId, `key:${catalogId}`, async (s) => {
+        let saved;
+        try { saved = await toolKey(businessId, catalogId, { connectionId, values }); }
+        catch (error) {
+          problem = toolsKeyProblem(setup, toolsProblem(error));
+          if (error?.code === "offline") void loadConnections(businessId, { force: true });
+          return false;
+        }
+        // The next key for this tool may need a different form: its website is known now.
+        for (const id of [...s.keyForms.keys()]) if (id.startsWith(`${catalogId}:`)) s.keyForms.delete(id);
+        await loadConnections(businessId, { force: true });
+        if (saved?.connection?.status !== "active") {
+          problem = toolsKeyProblem(setup, `${label} didn't accept this, so agents can't use it yet. Check each field and save again.`);
+          return false;
+        }
+        s.notice = { tone: "done", text: `${label} is connected.`, connectionId: saved.connection.id };
+        return saved.connection.id;
+      });
+      return result.ok && result.value ? { ok: true, connectionId: result.value } : { ok: false, problem };
+    },
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */

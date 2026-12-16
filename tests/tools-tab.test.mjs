@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { toolsPermissions, toolsName, toolsAccessWords, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsWebUrl, toolsPeople, toolsProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
@@ -67,8 +67,8 @@ test("only tools that can be connected are offered, and keys are never typed int
   const offered = toolsAddable([entry("hubspot"), entry("shopify"), entry("figma", { providerConfigured: false }), entry("later", { status: "planned" }),
     entry("google-marketing"), entry("sharepoint", { authType: "service-account" }), entry("posthog", { authType: "api_key", credentialEntry: true }), entry("salesforce")],
   [conn("shopify"), conn("salesforce"), conn("hubspot", { status: "disconnected" })]);
-  assert.deepEqual(offered.map((tool) => [tool.name, tool.way, tool.another]), [["hubspot", "signin", false], ["posthog", "web", false], ["salesforce", "signin", true]]);
-  assert.equal(toolsConnectWay({ catalogId: "catalog-ahrefs", authType: "api_key" }), "web");
+  assert.deepEqual(offered.map((tool) => [tool.name, tool.way, tool.another]), [["hubspot", "signin", false], ["posthog", "key", false], ["salesforce", "signin", true]]);
+  assert.equal(toolsConnectWay({ catalogId: "catalog-ahrefs", authType: "api_key" }), "key");
   assert.equal(toolsWebUrl("lark field", "catalog-posthog"), "https://app.black4.ai/integrations?businessId=lark+field&connect=catalog-posthog");
 });
 
@@ -203,4 +203,58 @@ test("the answer goes with the call that takes it, and is still there after Buzz
   await again.store.connect("larkfield", { catalogId: "catalog-jira", connectionId: "c1", label: "Jira" });
   await again.run();
   assert.equal("jiraSiteUrl" in again.named("finalize_connection")[0], false, "a reconnect keeps its own site");
+});
+
+// ---- A key typed here ----
+// Short on purpose: a made-up value no secret scan can read as a credential.
+const KEY = "tok-fake1";
+const form = { fields: [{ key: "apiKey", label: "API key", secret: true }] };
+const working = { connection: { id: "c1", status: "active" } };
+const keyRig = (toolKey, answers = {}) => rig({ get_business_connections: { connections: [] }, ...answers }, { toolKey });
+/** Everything the store holds for a business, as text, so a test can look for a key in it. */
+const held = (state) => JSON.stringify(state, (_, value) => value instanceof Map ? [...value] : value instanceof Error ? value.message : value);
+
+test("a key goes to the one call that takes it, and is in no tool call and no state", async () => {
+  const asked = [];
+  const { store, calls } = keyRig(async (businessId, catalogId, input) => { asked.push([businessId, catalogId, input]); return input.values ? working : form; });
+  await store.loadKeyForm("larkfield", "catalog-posthog");
+  assert.deepEqual(store.keyForm("larkfield", "catalog-posthog").fields, form.fields);
+  assert.deepEqual(await store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog" }, { apiKey: KEY }), { ok: true, connectionId: "c1" });
+  assert.deepEqual(asked.at(-1), ["larkfield", "catalog-posthog", { connectionId: undefined, values: { apiKey: KEY } }]);
+  assert.equal(store.stateOf("larkfield").notice.text, "PostHog is connected.");
+  assert.equal(JSON.stringify(calls).includes(KEY), false);
+  assert.equal(held(store.stateOf("larkfield")).includes(KEY), false);
+  assert.equal(store.keyForm("larkfield", "catalog-posthog"), null, "the next key asks for its form again");
+});
+
+test("a key that didn't work says so, with the fix the tool's setup names, and never reads as connected", async () => {
+  const setup = { errorHints: [{ match: "invalid_client", fix: "Add a new secret." }] };
+  const refused = keyRig(async () => { throw refuse("key_not_saved", "The tool refused it (invalid_client)."); });
+  assert.deepEqual(await refused.store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog", setup }, { apiKey: KEY }), { ok: false, problem: "The tool refused it (invalid_client). Add a new secret." });
+  const warned = keyRig(async () => ({ connection: { id: "c1", status: "warning" } }));
+  const answer = await warned.store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog" }, { apiKey: KEY });
+  assert.equal(answer.ok, false);
+  assert.match(answer.problem, /didn't accept this/);
+  assert.equal(warned.store.stateOf("larkfield").notice, null);
+  assert.equal(warned.named("get_business_connections").length, 1, "the tool it left behind shows in the list");
+  const odd = keyRig(async () => ({}));
+  assert.equal((await odd.store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog" }, { apiKey: KEY })).ok, false, "an answer without a connection is not a success");
+});
+
+test("an older Black 4 that has no form sends the person to its web page", async () => {
+  const { store } = keyRig(async () => { throw Object.assign(new Error("Add this one in your browser for now."), { code: "unavailable" }); });
+  await store.loadKeyForm("larkfield", "catalog-posthog");
+  assert.equal(store.keyForm("larkfield", "catalog-posthog").browser, true);
+  assert.equal(toolsTabStore(async () => ({})).canTakeKeys, false);
+});
+
+test("the page where a key is made opens only once its address is known", () => {
+  assert.equal(toolsKeyPage({ createUrl: "https://app.example.com/keys" }), "https://app.example.com/keys");
+  const site = { createUrl: "https://{siteBaseUrl}/wp-admin/profile.php" };
+  assert.equal(toolsKeyPage(site, {}), null);
+  assert.equal(toolsKeyPage(site, { siteBaseUrl: "https://larkfield.example/" }), "https://larkfield.example/wp-admin/profile.php");
+  for (const wrong of ["larkfield.example/x", "a b", "evil.example@larkfield.example", "javascript:alert(1)"]) assert.equal(toolsKeyPage(site, { siteBaseUrl: wrong }), null, wrong);
+  assert.equal(toolsKeyPage({ createUrl: "http://app.example.com" }), null);
+  assert.equal(toolsKeyPage(undefined), null);
+  assert.equal(toolsKeyProblem(undefined, " No. "), "No.");
 });

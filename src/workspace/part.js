@@ -465,7 +465,15 @@ export function installWorkspace(ctx, options) {
         },
       };
       const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
-      const tools = toolsTabStore(invoke, { pending: pendingSignIns(s) });
+      // A key goes to the business on screen only, the same as every other change here.
+      const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
+        const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
+        here();
+        const answer = await options.toolKey(businessId, ...rest);
+        here();
+        return answer;
+      };
+      const tools = toolsTabStore(invoke, { pending: pendingSignIns(s), toolKey });
       // Tools lists who can use each one, so it reads people again once they change here.
       const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
       const companyAccess = companyAccessStore(invoke, { companyStore: company });

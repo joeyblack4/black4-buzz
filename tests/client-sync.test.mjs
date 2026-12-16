@@ -184,3 +184,26 @@ test("installWorkspace registers save-to-context and yields dynamically to legac
   assert.equal(saveAction.matches({ content: "Key decision from chat", delivery: "seen" }), false, "yields when legacy Staff owns save-to-context");
   ws.dispose();
 });
+
+test("toolKey: the key is only in the body of one request to Black 4, and no error repeats it", async () => {
+  const KEY = "tok-fake1", seen = [];
+  let answer = () => ({ status: 201, body: JSON.stringify({ connection: { id: "c1", status: "active" } }) });
+  const sync = createClientSync({ origin: "https://api.black4.ai", session: { accessToken: async ({ force } = {}) => (force ? "fresh" : "stale") }, request: async (input) => { seen.push(input); return answer(input); } });
+  await sync.toolKey("b/1", "catalog-posthog", { connectionId: "c 9" });
+  assert.deepEqual([seen[0].method, seen[0].url, seen[0].body], ["GET", "https://api.black4.ai/api/v1/client/businesses/b%2F1/tools/catalog-posthog/key?connectionId=c%209", undefined]);
+  await sync.toolKey("b1", "catalog-posthog", { connectionId: "c9", values: { apiKey: KEY } });
+  assert.deepEqual(JSON.parse(seen[1].body), { values: { apiKey: KEY }, connectionId: "c9" });
+  assert.equal(JSON.stringify({ ...seen[1], body: "" }).includes(KEY), false);
+
+  answer = (input) => input.headers.Authorization === "Bearer stale" ? { status: 401, body: "" } : { status: 201, body: JSON.stringify({ connection: { id: "c1" } }) };
+  const before = seen.length;
+  await sync.toolKey("b1", "catalog-posthog", { values: { apiKey: KEY } });
+  assert.equal(seen.length - before, 2, "a lapsed sign-in is renewed once");
+
+  const fails = async (reply) => { answer = reply; try { await sync.toolKey("b1", "catalog-posthog", { values: { apiKey: KEY } }); } catch (error) { assert.equal(`${error.message}${error.stack}`.includes(KEY), false); return error; } return assert.fail("expected a failure"); };
+  assert.equal((await fails(() => { throw new Error(`socket closed sending ${KEY}`); })).code, "offline");
+  assert.equal((await fails(() => ({ status: 404, body: JSON.stringify({ code: "not_found", error: "Unknown client sync route." }) }))).code, "unavailable");
+  const refused = await fails(() => ({ status: 409, body: JSON.stringify({ code: "site_already_connected", error: "Already connected." }) }));
+  assert.deepEqual([refused.message, refused.serverCode], ["Already connected.", "site_already_connected"]);
+  await fails(() => ({ status: 502, body: `<html>${KEY}</html>` }));
+});

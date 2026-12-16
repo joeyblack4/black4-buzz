@@ -254,3 +254,15 @@ test("a job's review names the system it changes, with Reviews' own mark beside 
   press(view.draw(), "Reviews");
   assert.match(words(view.draw()), /Reviews .*LOGO Add two keywords .*Google Ads · Two new keywords\. · [^·]*MARK Something else Two new keywords\./);
 });
+
+test("a job's newest report says its finding, never the agent's note to itself", () => {
+  const sweep = job("a", "recurring");
+  const drawnWith = (takeaway) => {
+    const report = { id: "rv_9", title: "Weekly sales", kind: "report", takeaway, latestNote: "v14 update: 89 waiting, narrow layout fixed.", pendingDecisions: 1, job: { id: "a", name: "Job a" }, updatedAt: "2026-12-13T00:00:00Z" };
+    const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
+      helpers: { reportsStore: { subscribe: () => () => {}, load: async () => {}, stateOf: () => ({ loaded: true, reports: [report] }) } } });
+    return words(view.draw());
+  };
+  assert.match(drawnWith("Sales were up 8% on last week."), /Latest report .*Weekly sales .*Sales were up 8% on last week\./);
+  assert.doesNotMatch(drawnWith("Sales were up 8% on last week.") + drawnWith(null), /v14 update/);
+});

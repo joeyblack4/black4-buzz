@@ -814,12 +814,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, several items (variant "form") in one SettingsGroup card,
-   * so they read as Buzz's rows: `items` { id, title, content }; `open`: the
-   * ids open at first. */
+   * so they read as Buzz's rows: `items` { id, title, summary, content }; `open`: the
+   * ids open at first. `summary`: what is inside, on the same line, while it is closed. */
   const Accordion = ({ label, items = [], open = [] }) =>
     h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": "rows", role: "list", "aria-label": label },
       ...items.map((item) => h("div", { key: item.id, role: "listitem", style: { paddingBlock: "var(--space-1)" } },
-        h(Disclosure, { title: item.title, defaultOpen: open.includes(item.id) }, item.content))));
+        h(Disclosure, { title: item.title, summary: item.summary, defaultOpen: open.includes(item.id) }, item.content))));
 
   /** A table in Diffs' card frame (as ChangeTable draws its rows): column
    * heads in the caption role, a row per entry, each cell a kit part.

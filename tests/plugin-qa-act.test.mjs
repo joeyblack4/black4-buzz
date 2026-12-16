@@ -49,6 +49,8 @@ class El {
       if (role) return this.attrs.role === role[1];
       if (simple === "[contenteditable=true]") return this.attrs.contenteditable === "true";
       if (simple === "a[href]") return this.tagName === "A" && "href" in this.attrs;
+      const present = /^\[([a-z-]+)\]$/.exec(simple);
+      if (present) return present[1] in this.attrs;
       if (simple.startsWith("[")) return false;
       return /^[a-z0-9]+$/.test(simple) && this.tagName === simple.toUpperCase();
     });
@@ -96,7 +98,9 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const form = new El("form", {}, [composer, sendButton]);
   const conversation = new El("div", { "data-conversation": "" }, [form]);
   const workspace = new El("div", { "data-main-workspace": "" }, [route.kind === "conversation" ? conversation : surface]);
-  const html = new El("html", { "data-color-mode": "light" }, [workspace]);
+  const panelWrites = { count: 0 };
+  const sidePanel = new El("div", { "data-panel-workspace": "" }, [new El("button", { "aria-label": "Approve in panel" }, [], { on: (event) => { if (event.type === "click") panelWrites.count += 1; } })]);
+  const html = new El("html", { "data-color-mode": "light" }, [workspace, sidePanel]);
   const dialogs = [];
   const valueSets = [];
   const proto = {};
@@ -150,7 +154,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
     return JSON.parse(await promise);
   };
   const refOf = (shot, name) => shot.nodes.find((node) => node.name === name)?.ref;
-  return { policy, qa, hostRef, call, advance, state, dialogs, writes, published, relayEvents, valueSets, refOf, els: { input, create, toggle, select, list, manage, surface, composer, sendButton, workspace, token } };
+  return { policy, qa, hostRef, call, advance, state, dialogs, writes, panelWrites, published, relayEvents, valueSets, refOf, els: { input, create, toggle, select, list, manage, surface, composer, sendButton, workspace, token } };
 }
 
 async function uiRun(w, start = { targetPluginId: "example.plugin" }) {
@@ -645,4 +649,20 @@ test("screenshot: an empty surface costs nothing, and a refusal after drawing ke
   const result = JSON.parse(await pending);
   assert.equal(result.denied, "covered", "the real reason, not session_ended");
   assert.ok(w.policy.audit().some((entry) => entry.tool === "screenshot" && entry.outcome === "denied" && entry.reason === "covered"));
+});
+
+test("a side panel's controls are unclassified: clicking needs the staff toggle and is logged as the person's session", async () => {
+  const w = world({ resolveExecution: null });
+  w.policy.elevate();
+  const { sessionId } = await uiRun(w, { targetPluginIds: "*" });
+  const shot = await w.call("b4qa_snapshot", { sessionId, scope: "panel" });
+  const ref = w.refOf(shot, "Approve in panel");
+  assert.ok(ref);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).denied, "scope_unavailable", "toggle off: nothing fires");
+  assert.equal(w.panelWrites.count, 0);
+  w.policy.allowUnclassifiedActions(true);
+  const done = await w.call("b4qa_act", { sessionId, ref, action: "click" });
+  assert.equal(done.ok, true);
+  assert.equal(done.executionAttribution, "staff_viewer_session_unclassified");
+  assert.equal(w.panelWrites.count, 1);
 });

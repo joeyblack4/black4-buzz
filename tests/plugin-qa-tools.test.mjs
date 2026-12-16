@@ -677,3 +677,48 @@ test("text inside a chat message (an li) is read, and a 1x1 hidden label is not 
   assert.equal(shot.nodes.some((node) => node.name === "Open problem on this job"), true);
   assert.equal(shot.diagnostics.overflow.length, 0);
 });
+
+test("panel and dialog scopes keep the channel, DM and settled-screen gates", async () => {
+  const dm = setup({ route: { kind: "conversation", channelId: DM_CHANNEL } });
+  dm.policy.elevate();
+  const run = await dm.call("b4qa_session_start", { targetPluginIds: "*", mode: "full", channelId: QA_CHANNEL });
+  assert.equal((await dm.call("b4qa_snapshot", { sessionId: run.sessionId, scope: "panel" })).denied, "channel_outside_session");
+  assert.equal((await dm.call("b4qa_snapshot", { sessionId: run.sessionId, scope: "dialog" })).denied, "channel_outside_session");
+  const ui = setup({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  ui.policy.elevate();
+  const uiRun = await ui.call("b4qa_session_start", { targetPluginIds: "*" });
+  assert.equal((await ui.call("b4qa_snapshot", { sessionId: uiRun.sessionId, scope: "panel" })).denied, "mode_forbids_chat");
+  const loading = setup({ navStatus: "loading" });
+  loading.policy.elevate();
+  const loadRun = await loading.call("b4qa_session_start", { targetPluginIds: "*" });
+  assert.equal((await loading.call("b4qa_snapshot", { sessionId: loadRun.sessionId, scope: "panel" })).denied, "not_settled");
+});
+
+test("a Settings, identity or QA dialog stays out of scope dialog", async () => {
+  const { policy, call, host } = setup({ dialog: true });
+  policy.elevate();
+  const run = await call("b4qa_session_start", { targetPluginIds: "*" });
+  const prompt = host.doc.querySelectorAll("[role=dialog],[role=alertdialog]")[0];
+  prompt.attrs["aria-label"] = "Identity";
+  assert.equal((await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "dialog" })).denied, "hard_denied");
+  prompt.attrs["aria-label"] = "Buzz Settings";
+  assert.equal((await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "dialog" })).denied, "hard_denied");
+  prompt.attrs["aria-label"] = "Thread";
+  prompt.children.push(Object.assign(new El("div", { "data-plugin-id": QA_SELF_ID }), { parent: prompt }));
+  assert.equal((await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "dialog" })).denied, "hard_denied");
+});
+
+test("a panel under a hidden ancestor is not counted or picked", async () => {
+  const { policy, call, host } = setup();
+  const sidePanel = host.doc.querySelectorAll("[data-panel-workspace]").at(-1);
+  const retainedPanel = new El("div", { "data-panel-workspace": "" }, [new El("button", { "aria-label": "RETAINED PANEL" })]);
+  const retained = new El("div", { display: "none" }, [retainedPanel]);
+  sidePanel.parent.children.push(retained);
+  retained.parent = sidePanel.parent;
+  for (const el of [retained, ...retained.all()]) el.ownerDocument = sidePanel.ownerDocument;
+  policy.elevate();
+  const run = await call("b4qa_session_start", { targetPluginIds: "*" });
+  const shot = await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "panel" });
+  assert.equal(shot.panelsShown, 2);
+  assert.equal(JSON.stringify(shot.nodes).includes("RETAINED PANEL"), false);
+});

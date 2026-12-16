@@ -129,7 +129,8 @@ function qaActTools(k) {
         // The one exception is the person's own opt-in during Staff Elevated Mode: the action then runs with
         // the signed-in person's access and is logged as a UI test under that session, never as a verified agent grant.
         let unverifiedUi = false;
-        if (pluginId && exec === undefined && !declared && QA_MUTATING.includes(args.action)) {
+        // A side panel or dialog has no plugin route, so its controls are unclassified too.
+        if ((pluginId || place.surface) && exec === undefined && !declared && QA_MUTATING.includes(args.action)) {
           const session = policy.session();
           if (!(session?.elevated && policy.elevation()?.unclassifiedActions)) return block(client, "scope_unavailable", { out: { next: "This control is not classified by the host yet." } });
           unverifiedUi = true;
@@ -158,7 +159,8 @@ function qaActTools(k) {
           const enter = args.action === "key" && /^(Enter|NumpadEnter)$/.test(String(args.value ?? "Enter"));
           const submits = enter || ((args.action === "click" || args.action === "toggle") && isSend(el));
           // The Buzz composer posts as the signed-in person, not the driver: QA never sends as a person.
-          if (submits) return block(client, "use_b4qa_chat_send", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
+          // A side panel beside the chat is not the composer; a thread drawer (dialog) does hold one.
+          if (submits && place.surface !== "panel") return block(client, "use_b4qa_chat_send", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
           check = { kind: "chat", channelId, channelKind: channelKind(channelId), grant };
         } else check = { kind: "ui", target: { pluginId, label }, grant };
         if (unverifiedUi) executionIdentity = { pubkey: viewer() };

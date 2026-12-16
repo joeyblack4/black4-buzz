@@ -310,18 +310,36 @@ export function createQaTools(policy, host) {
       if (active.targetPluginIds !== "*") return { denied: "scope_unavailable" };
       if (active.mode === "chat") return { denied: "mode_forbids_ui" };
       if (route.kind === "settings") return { denied: "scope_unavailable" };
+      // The same gates as any other read: a settled screen, and beside a conversation only the run's own QA channel, never a DM.
+      const settled = (() => { try { return navigation?.snapshot?.()?.status ?? null; } catch { return null; } })();
+      if (["failed", "waiting", "pending", "loading", "opening"].includes(settled)) return { denied: "not_settled" };
+      if (route.channelId) {
+        if (active.mode === "ui") return { denied: "mode_forbids_chat" };
+        if (route.channelId !== active.channelId) return { denied: "channel_outside_session" };
+        if (channelKind(route.channelId) !== "channel") return { denied: "dm_blocked" };
+      }
       const hiddenEl = (el) => {
         if (el.hasAttribute?.("hidden") || el.hasAttribute?.("inert") || el.getAttribute?.("aria-hidden") === "true") return true;
         const style = doc?.defaultView?.getComputedStyle?.(el);
         return style?.display === "none" || style?.visibility === "hidden";
       };
       const isSelf = (el) => qaId(el.getAttribute?.("data-plugin-id")) === QA_SELF_ID;
-      const visible = (selector) => [...(doc?.querySelectorAll?.(selector) ?? [])].filter((el) => !hiddenEl(el) && !isSelf(el) && !el.closest?.(`[data-plugin-id="${QA_SELF_ID}"]`));
+      // A panel retained under a hidden ancestor (Buzz keeps inactive surfaces mounted) is not on screen.
+      const visible = (selector) => [...(doc?.querySelectorAll?.(selector) ?? [])].filter((el) => !concealedUp(el) && !isSelf(el) && !el.closest?.(`[data-plugin-id="${QA_SELF_ID}"]`));
       const dialogs = visible("[role=dialog],[role=alertdialog]");
       const panelsShown = visible("[data-panel-workspace]");
       const root = scope === "dialog" ? dialogs.at(-1) : panelsShown.at(-1);
       if (!root) return { denied: scope === "dialog" ? "no_dialog" : "no_panel" };
       if (scope === "panel" && dialogs.length) return { denied: "covered" };
+      if (scope === "dialog") {
+        // A dialog over any route can be Settings, identity, a key, leaving a community or QA itself: those stay out.
+        const labelledBy = root.getAttribute?.("aria-labelledby");
+        const heading = root.querySelectorAll?.("h1,h2,h3,[role=heading]")?.[0];
+        const names = [root.getAttribute?.("aria-label"), labelledBy ? doc?.getElementById?.(labelledBy)?.textContent : null, heading?.textContent]
+          .filter((value) => typeof value === "string" && value.trim()).map((value) => value.replace(/\s+/g, " ").trim());
+        if (names.some((name) => qaIsHardDenied({ label: name }) || /\bsettings\b/i.test(name))) return { denied: "hard_denied" };
+        if ((root.querySelectorAll?.(`[data-plugin-id="${QA_SELF_ID}"]`) ?? []).length) return { denied: "hard_denied" };
+      }
       const exclude = (el) => {
         for (let up = el; up && up !== root; up = up.parentElement ?? up.parent ?? null) if (hiddenEl(up) || isSelf(up)) return true;
         return false;

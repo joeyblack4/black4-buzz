@@ -361,6 +361,24 @@ function reviewScreens(React, store, bridge) {
       shelfButton);
   }
 
+  // ---- whose it is -----------------------------------------------------------------
+  /** Who reviews it: a menu while it waits and this person may change it, else the name alone. */
+  function Reviewer({ review, item }) {
+    useStore();
+    const whose = reviewAssigneeOf(review, item);
+    if (!store.canAssign?.(review)) {
+      const label = reviewAssigneeLabel({ assignedToMe: whose.assignedToMe, assigneeName: whose.name });
+      return label ? h(Chip, { glyph: "people", label, tone: whose.assignedToMe ? "blue" : undefined }) : null;
+    }
+    const options = store.assignableReviewers(review).map((option) => (whose.assignedToMe && option.id === whose.userId ? { ...option, label: "You", detail: option.label } : option));
+    return h(ui.Pill, { label: "Reviewer", title: "Who reviews this", value: whose.userId ?? "", options, disabled: store.assignStatus(review)?.state === "saving", onChange: (next) => void store.assign(review, next || null) });
+  }
+  /** Why the last change of reviewer didn't save. */
+  const reviewerProblem = (review) => {
+    const status = store.assignStatus?.(review);
+    return status?.state === "failed" ? Line(status.message, { danger: true, role: "alert" }) : null;
+  };
+
   // ---- one item --------------------------------------------------------------------
   /** Footer for read-only reports: Mark read / Done (never Approve / Reject). */
   function ReportBar({ review }) {
@@ -454,13 +472,11 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
-    const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
-    const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
     // Inside a business there is nothing to name. A queue across businesses says whose this is.
     const header = (title) => h(PanelHeader, { title: embedded ? undefined : title,
       navigation: onBack ? h(ui.BackButton, { label: "All reviews", onClick: onBack }) : null,
       actions: [
-        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
+        item ? h(Reviewer, { key: "reviewer", review, item }) : null,
         destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
@@ -498,13 +514,15 @@ function reviewScreens(React, store, bridge) {
     // Keyed by version too: a new version is a new card, with nothing carried over.
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
+        reviewerProblem(review),
         h(Byline, { review, item }),
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
         !isReport && item.decidable ? h(NewerWork, { review }) : null,
         contextChips.length ? h(ChipRow, null, ...contextChips) : null),
-      details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null, h(Details, { review, item })) },
+      details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
+        !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
     return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) })), fit);
   }
@@ -677,9 +695,9 @@ function reviewScreens(React, store, bridge) {
         h(Actions, null,
           Strong(review.businessName),
           ...goals.map((goal) => h(Chip, { key: goal.path, label: `Goal: ${goal.title}` }))),
-        h(Byline, { review, item, size: "tiny" })),
+        h(Byline, { review, item, size: "tiny" }), reviewerProblem(review)),
       h(Actions, { key: "controls" },
-        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
+        h(Reviewer, { key: "reviewer", review, item }),
         destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
         h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),

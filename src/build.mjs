@@ -68,7 +68,7 @@ export const MODULES = [
     "src/workspace/company-billing-ui.js",
     "src/workspace/part.js",
   ] },
-  { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/reports.js", "src/reviews/past.js", "src/reviews/part.js"] },
+  { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/reports.js", "src/reviews/past.js", "src/reviews/carry.js", "src/reviews/part.js"] },
   { name: "updates", files: ["src/updates/watch.js", "src/updates/stock.js", "src/updates/staff-move.js"] },
   { name: "guide", files: ["src/guide/agent-guide.js"] },
   { name: "welcome", files: ["src/welcome/welcome.js"] },

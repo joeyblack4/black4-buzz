@@ -99,7 +99,9 @@ function reviewsPart(ctx, bridge, services = {}) {
   // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
   const businessNames = new Map();
   const jobs = reviewJobs(bridge.call);
-  const screens = reviewScreens(React, store, { jobs, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const carry = reviewCarry(bridge.call);
+  const { Carrier } = reviewCarryScreens(React, carry, { ui, onHanded: () => bridge.queue.refresh() });
+  const screens = reviewScreens(React, store, { jobs, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
@@ -760,6 +762,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       past.reset();
+      carry.reset();
       jobs.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });

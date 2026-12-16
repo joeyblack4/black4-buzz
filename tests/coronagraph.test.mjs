@@ -88,3 +88,75 @@ test("Coronagraph offers a single dock page only for a staff identity", async ()
   finish();
   assert.equal(pages.size, 0);
 });
+
+test("Coronagraph excludes the official Buzz community from current and comparison days", async () => {
+  const official = "https://buzz.communities.buzz.xyz";
+  const included = "https://team.example.com";
+  const today = coronaDay(new Date());
+  const shownDays = [-1, -8].map((offset) => coronaDay(today, offset).getTime() / 1000);
+  const requested = new Set();
+  const snapshot = {
+    viewer: "staff-viewer",
+    memberships: [
+      { id: official, name: "Renamed community" },
+      { id: included, name: "Buzz" },
+      { id: "https://seed.example.com", seeded: true },
+    ],
+  };
+  const react = {
+    createElement(type, props, ...children) { return { type, props, children }; },
+    useMemo(run) { return run(); },
+    useSyncExternalStore(_subscribe, read) { return read(); },
+  };
+  let page;
+  const unsubscribe = () => {};
+  const authority = { snapshot: () => ({ staff: true }), subscribe: () => unsubscribe };
+  apply({
+    react,
+    communityReader: {
+      snapshot: () => snapshot,
+      subscribe: () => unsubscribe,
+      retained({ communityOrigin }) {
+        requested.add(communityOrigin);
+        return {
+          status: "ready",
+          session: {
+            async snapshotRead([{ since }]) {
+              if (!shownDays.includes(since)) return [];
+              return [{
+                id: `${communityOrigin}:${since}`,
+                kind: 9,
+                created_at: since,
+                pubkey: communityOrigin,
+                tags: communityOrigin === included ? [] : [["auth", "owner"]],
+              }];
+            },
+          },
+        };
+      },
+    },
+    effect(run) { run(); },
+    reflect: { get: () => authority },
+    on: () => unsubscribe,
+    plugin({ apply: activate }) {
+      activate({ pages: { register(value) { page = value; } } });
+    },
+  });
+  await Promise.resolve();
+  const registered = page.component();
+  const rendered = registered.type(registered.props);
+  assert.equal(rendered.props.header.props.meta.children[0], "1 community");
+  const [historyPage] = rendered.children;
+  const { dayHistory } = historyPage.type(historyPage.props).props;
+  await dayHistory.ensure();
+
+  assert.deepEqual([...requested], [included]);
+  for (const day of shownDays) {
+    const row = dayHistory.days.get(day);
+    assert.equal(row.total, 1);
+    assert.equal(row.human[0], 1);
+    assert.equal(row.humans.length, 1);
+    assert.equal(row.agents.length, 0);
+    assert.equal(row.coverage, "1 of 1 communities fully read");
+  }
+});

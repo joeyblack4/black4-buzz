@@ -1,3 +1,5 @@
+const CORONA_BUZZ_COMMUNITY = "https://buzz.communities.buzz.xyz";
+
 function coronaScreen(React, ui, reader) {
   const h = React.createElement;
   const Artwork = createCoronagraphArtwork(React);
@@ -16,7 +18,9 @@ function coronaScreen(React, ui, reader) {
   function CoronagraphPage({ authority }) {
     const identity = React.useSyncExternalStore(authority.subscribe, authority.snapshot);
     const snapshot = React.useSyncExternalStore(reader.subscribe, reader.snapshot);
-    const memberships = React.useMemo(() => snapshot.memberships.filter((item) => !item.seeded), [snapshot.memberships]);
+    const memberships = React.useMemo(() => snapshot.memberships.filter(
+      ({ id, seeded }) => !seeded && id !== CORONA_BUZZ_COMMUNITY,
+    ), [snapshot.memberships]);
     if (identity?.staff !== true) return null;
     const scope = JSON.stringify([identity.generation, snapshot.viewer, memberships.map((item) => item.id).sort()]);
     return h(ui.Page, {

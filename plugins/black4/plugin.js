@@ -1501,19 +1501,33 @@ export function apply(ctx) {
   const pollQueue = async () => {
     if (stopped || state.status !== "connected" || queueFlight) return;
     const attempt = generation;
-    const flight = queueFlight = retryReviewRead(
-      () => request("tools/call", { name: "review_queue", arguments: QUEUE_ARGS }, { timeoutMs: QUEUE_TIMEOUT_MS }),
-      () => attempt === generation && !stopped && state.status === "connected",
-    );
+    let unchanged = false;
     let queue = null;
-    try {
-      const result = await flight;
-      // { data: queue } today; older servers answered the queue bare.
-      if (!result?.isError) queue = reviewQueueOf(result);
-    } catch {}
+    const flight = queueFlight = (async () => {
+      try {
+        const syncRes = await clientSync.get("/api/v1/client/queue", { timeoutMs: QUEUE_TIMEOUT_MS });
+        if (syncRes?.notModified) {
+          unchanged = true;
+          return;
+        }
+        if (syncRes?.data?.kind === "black4_review_queue") {
+          queue = syncRes.data;
+          return;
+        }
+      } catch {}
+      try {
+        const result = await retryReviewRead(
+          () => request("tools/call", { name: "review_queue", arguments: QUEUE_ARGS }, { timeoutMs: QUEUE_TIMEOUT_MS }),
+          () => attempt === generation && !stopped && state.status === "connected",
+        );
+        // { data: queue } today; older servers answered the queue bare.
+        if (!result?.isError) queue = reviewQueueOf(result);
+      } catch {}
+    })();
+    try { await flight; } catch {}
     if (queueFlight === flight) queueFlight = null;
     if (attempt !== generation || stopped || state.status !== "connected") return;
-    noteQueue(queue);
+    if (!unchanged) noteQueue(queue);
     clearTimeout(queueTimer);
     queueTimer = setTimeout(pollQueue, QUEUE_POLL_MS);
   };
@@ -2005,27 +2019,58 @@ export function apply(ctx) {
       listedNames = new Set((listed?.tools ?? []).map((tool) => tool.name));
       register(listed?.tools ?? [], init?.instructions ?? "");
       let account = null;
+      let bootBusinesses = null;
+      let bootQueue = null;
+      let bootstrapped = false;
       try {
-        // whoami answers { data: { kind, email, … } }; older servers answered the fields bare.
-        const who = readAnswer(await request("tools/call", { name: "whoami", arguments: {} }));
-        const me = who?.data ?? who;
-        const whoName = typeof me?.name === "string" && me.name.trim()
-          ? me.name.trim()
-          : typeof me?.displayName === "string" && me.displayName.trim()
-            ? me.displayName.trim()
-            : undefined;
-        account = {
-          kind: me?.kind,
-          email: me?.email,
-          ...(whoName ? { name: whoName } : {}),
-          ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
-        };
+        const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS });
+        if (boot?.data && typeof boot.data === "object") {
+          const me = boot.data.viewer?.data ?? boot.data.viewer;
+          if (me && typeof me === "object") {
+            const whoName = typeof me?.name === "string" && me.name.trim()
+              ? me.name.trim()
+              : typeof me?.displayName === "string" && me.displayName.trim()
+                ? me.displayName.trim()
+                : undefined;
+            account = {
+              kind: me?.kind,
+              email: me?.email,
+              ...(whoName ? { name: whoName } : {}),
+              ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
+            };
+            const rows = (boot.data.businesses?.data ?? boot.data.businesses)?.businesses;
+            if (Array.isArray(rows)) bootBusinesses = rows;
+            if (boot.data.reviewQueue?.kind === "black4_review_queue") bootQueue = boot.data.reviewQueue;
+            bootstrapped = true;
+          }
+        }
       } catch {}
+      if (!bootstrapped) {
+        try {
+          // whoami answers { data: { kind, email, … } }; older servers answered the fields bare.
+          const who = readAnswer(await request("tools/call", { name: "whoami", arguments: {} }));
+          const me = who?.data ?? who;
+          const whoName = typeof me?.name === "string" && me.name.trim()
+            ? me.name.trim()
+            : typeof me?.displayName === "string" && me.displayName.trim()
+              ? me.displayName.trim()
+              : undefined;
+          account = {
+            kind: me?.kind,
+            email: me?.email,
+            ...(whoName ? { name: whoName } : {}),
+            ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
+          };
+        } catch {}
+      }
       if (attempt !== generation || stopped) return;
       retry = 0;
       signInPrompt.connected = true; // from here, signed out means a sign-in ended
-      update({ status: "connected", detail: "", account, instructions: init?.instructions ?? "" });
-      if (listedNames.has("list_businesses")) {
+      update({
+        status: "connected", detail: "", account, instructions: init?.instructions ?? "",
+        ...(bootBusinesses ? { businesses: bootBusinesses } : {}),
+      });
+      if (!bootBusinesses && listedNames.has("list_businesses")) {
         void request("tools/call", { name: "list_businesses", arguments: {} }, { timeoutMs: LINK_TIMEOUT_MS })
           .then((result) => {
             if (attempt !== generation || stopped || state.status !== "connected" || result?.isError) return;
@@ -2035,7 +2080,13 @@ export function apply(ctx) {
           }, () => {});
       }
       syncHardware();
-      void pollQueue();
+      if (bootQueue) {
+        noteQueue(bootQueue);
+        clearTimeout(queueTimer);
+        queueTimer = setTimeout(pollQueue, QUEUE_POLL_MS);
+      } else {
+        void pollQueue();
+      }
       const link = linkOnConnect;
       linkOnConnect = false;
       void checkLink({ link });
@@ -2453,6 +2504,7 @@ export function apply(ctx) {
         sync: (path, opts) => (state.status === "connected" ? clientSync.get(path, opts) : Promise.resolve(null)),
         getReviews: () => reviews?.part, getBoard: () => boardView,
         legacyStaff: () => !!staffExtension && !staffExtension.workspaceVersion,
+        legacySaveToContext: () => !!staffExtension && (staffExtension.workspaceVersion ?? 0) < 2,
         listen(fn) { listeners.add(fn); return () => listeners.delete(fn); },
         onQueue(fn) { queueListeners.add(fn); return () => queueListeners.delete(fn); },
       });
@@ -2549,7 +2601,7 @@ export function apply(ctx) {
       };
       return Object.freeze({
         active: allowed,
-        workspaceVersion: businessWorkspace ? 1 : 0,
+        workspaceVersion: businessWorkspace ? 2 : 0,
         subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
         dispose() {
           if (staffExtension !== extension) return;
@@ -25636,7 +25688,7 @@ function contextScreens(React, store, helpers = {}) {
   }
 
   // ---- Save Message to Context Dialog (Message Action) ------------------------
-  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved }) {
+  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved, staff = true }) {
     useStoreTick();
     const ch = session?.channels?.get?.(message?.channelId);
     const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
@@ -25713,7 +25765,7 @@ function contextScreens(React, store, helpers = {}) {
             path: pathToSave,
             title: title.trim() || initialDraft.title,
             body,
-            audience: /^internal\//i.test(pathToSave) ? "internal" : audience,
+            ...(staff ? { audience: /^internal\//i.test(pathToSave) ? "internal" : audience } : {}),
             note: note.trim() || initialDraft.note,
           });
         }
@@ -25772,7 +25824,7 @@ function contextScreens(React, store, helpers = {}) {
                   title: "Title",
                   trailing: h(ui.Input, { "aria-label": "Title", value: title, disabled: saving, width: "16rem", onChange: (e) => setTitle(e.target.value) }),
                 }),
-                h(ui.SegmentedField, {
+                staff ? h(ui.SegmentedField, {
                   label: "Visibility",
                   value: /^internal\//i.test(newPath.trim()) ? "internal" : audience,
                   disabled: /^internal\//i.test(newPath.trim()),
@@ -25781,7 +25833,7 @@ function contextScreens(React, store, helpers = {}) {
                     { value: "internal", label: "Staff" },
                   ],
                   onChange: setAudience,
-                })),
+                }) : null),
           h(ui.Row, {
             title: "Change note",
             trailing: h(ui.Input, { "aria-label": "Change note", value: note, disabled: saving, width: "16rem", onChange: (e) => setNote(e.target.value) }),
@@ -25890,7 +25942,7 @@ function reviewsTabProducerLine(producer) {
 }
 
 // Job history only. All decisions and live queue counts belong to Core Reviews.
-function reviewsTabStore(call) {
+function reviewsTabStore(call, { sync } = {}) {
   const listeners = new Set();
   const emit = () => {
     for (const fn of [...listeners]) {
@@ -25956,9 +26008,23 @@ function reviewsTabStore(call) {
       emit();
     }
     const job = (async () => {
+      let unchanged = false;
       try {
         const args = { businessId, kind: normalized, limit: 50, ...(filterKey ? { job: filterKey } : {}) };
-        const res = panelUnwrap(await call("list_reviews", args));
+        let res = null;
+        if (typeof sync === "function") {
+          const syncPath = `/api/v1/client/businesses/${encodeURIComponent(businessId)}/reviews?view=list&kind=${encodeURIComponent(normalized)}&limit=50${filterKey ? `&job=${encodeURIComponent(filterKey)}` : ""}`;
+          const syncRes = await sync(syncPath).catch((err) => {
+            if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+            return null;
+          });
+          if (syncRes?.notModified && entry.loaded) {
+            unchanged = true;
+            return entry;
+          }
+          if (syncRes?.data) res = syncRes.data;
+        }
+        if (!res) res = panelUnwrap(await call("list_reviews", args));
         if (!Array.isArray(res?.reviews) || (res.businessId && res.businessId !== businessId)
           || res.reviews.some((row) => !row?.id || (row.businessId && row.businessId !== businessId))) {
           throw new Error("Couldn't load this business's reviews. Try again.");
@@ -25977,7 +26043,7 @@ function reviewsTabStore(call) {
       } finally {
         entry.loading = false;
         inflight.delete(key);
-        emit();
+        if (!unchanged || !silent) emit();
       }
     })();
     inflight.set(key, job);
@@ -26252,7 +26318,7 @@ function reportsStoreFor(call) {
   return store;
 }
 
-function reportsStore(call) {
+function reportsStore(call, { sync } = {}) {
   const listeners = new Set();
   const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
   // One list per business and whom it is for: "me" (reports whose job sends to you, or names nobody) or "all".
@@ -26303,8 +26369,23 @@ function reportsStore(call) {
       emit();
     }
     const task = (async () => {
+      let unchanged = false;
       try {
-        const res = panelUnwrap(await call("list_reviews", { businessId, kind: "report", limit: entry.job ? 10 : 50, ...(entry.job ? { job: entry.job } : {}), ...(entry.who === "me" ? { to: "me" } : {}) }));
+        const limit = entry.job ? 10 : 50;
+        let res = null;
+        if (typeof sync === "function") {
+          const syncPath = `/api/v1/client/businesses/${encodeURIComponent(businessId)}/reviews?view=list&kind=report&limit=${limit}${entry.job ? `&job=${encodeURIComponent(entry.job)}` : ""}${entry.who === "me" ? "&to=me" : ""}`;
+          const syncRes = await sync(syncPath).catch((err) => {
+            if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+            return null;
+          });
+          if (syncRes?.notModified && entry.loaded) {
+            unchanged = true;
+            return entry;
+          }
+          if (syncRes?.data) res = syncRes.data;
+        }
+        if (!res) res = panelUnwrap(await call("list_reviews", { businessId, kind: "report", limit, ...(entry.job ? { job: entry.job } : {}), ...(entry.who === "me" ? { to: "me" } : {}) }));
         if (!Array.isArray(res?.reviews) || (res.businessId && res.businessId !== businessId)
           || res.reviews.some((row) => !row?.id || (row.businessId && row.businessId !== businessId))) {
           throw new Error("Couldn't load this business's reports. Try again.");
@@ -26324,7 +26405,7 @@ function reportsStore(call) {
       } finally {
         entry.loading = false;
         inflight.delete(key);
-        emit();
+        if (!unchanged || !silent) emit();
       }
     })();
     inflight.set(key, task);
@@ -27898,9 +27979,9 @@ export function installWorkspace(ctx, options) {
         },
       };
       const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
-      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
+      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
+        invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
         context, team: teamTabStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -27910,6 +27991,9 @@ export function installWorkspace(ctx, options) {
           }
           return cachedContextLinkCard;
         },
+        contextCaptureDialog: () => (cachedCaptureDialog ??= contextScreens(React, context, {
+          Dialog: lookup?.("ui")?.Dialog ?? null,
+        }).ContextCaptureDialog),
       });
     }
     return stores.get(s);
@@ -28358,6 +28442,46 @@ export function installWorkspace(ctx, options) {
             subtitle: "Write a document or upload a file. You choose when to save.",
             onOpen: () => openCard(newContext, open), openLabel: "Open",
           }));
+      },
+    });
+    ctx.conversation.registerMessageAction?.({
+      id: "save-to-context",
+      title: "Save to Context",
+      matches: (message) => !options.legacySaveToContext?.()
+        && Boolean(message?.content && String(message.content).trim())
+        && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+      component: function SaveToContextAction({ message, session: msgSession, close }) {
+        const s = useScope();
+        if (!s.current || !scope.valid(s) || !workspaceCanSee(s.account, s.current.businessId, "context")) {
+          return h(ui.Stack, { gap: 4 },
+            ui.Paragraph(s.account
+              ? "Switch to a business community where you have Context access to save messages."
+              : "Sign in to Black 4 to save messages to business Context."),
+            h(ui.Actions, null, h(ui.Button, { variant: "outline", onClick: close }, "Close")));
+        }
+        const CaptureDialog = resources(s).contextCaptureDialog();
+        const hostUi = lookup?.("ui");
+        return h(CaptureDialog, {
+          message,
+          session: msgSession,
+          communityOrigin: s.origin,
+          staff: s.staff,
+          close,
+          onSaved: ({ businessId, path }) => {
+            try {
+              hostUi?.toast?.({
+                message: `Saved to ${path}`,
+                action: {
+                  label: "Open",
+                  onClick: () => {
+                    const url = contextUrlFor({ businessId, doc: path });
+                    void openCard(url, () => navigate(target("context", { business: businessId, path })));
+                  },
+                },
+              });
+            } catch {}
+          },
+        });
       },
     });
     // Desktop-plugin-local UI affordances only (ADR-023): shared saved-URL,

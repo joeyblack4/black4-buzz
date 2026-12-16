@@ -1,5 +1,5 @@
 // Job history only. All decisions and live queue counts belong to Core Reviews.
-function reviewsTabStore(call) {
+function reviewsTabStore(call, { sync } = {}) {
   const listeners = new Set();
   const emit = () => {
     for (const fn of [...listeners]) {
@@ -65,9 +65,23 @@ function reviewsTabStore(call) {
       emit();
     }
     const job = (async () => {
+      let unchanged = false;
       try {
         const args = { businessId, kind: normalized, limit: 50, ...(filterKey ? { job: filterKey } : {}) };
-        const res = panelUnwrap(await call("list_reviews", args));
+        let res = null;
+        if (typeof sync === "function") {
+          const syncPath = `/api/v1/client/businesses/${encodeURIComponent(businessId)}/reviews?view=list&kind=${encodeURIComponent(normalized)}&limit=50${filterKey ? `&job=${encodeURIComponent(filterKey)}` : ""}`;
+          const syncRes = await sync(syncPath).catch((err) => {
+            if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+            return null;
+          });
+          if (syncRes?.notModified && entry.loaded) {
+            unchanged = true;
+            return entry;
+          }
+          if (syncRes?.data) res = syncRes.data;
+        }
+        if (!res) res = panelUnwrap(await call("list_reviews", args));
         if (!Array.isArray(res?.reviews) || (res.businessId && res.businessId !== businessId)
           || res.reviews.some((row) => !row?.id || (row.businessId && row.businessId !== businessId))) {
           throw new Error("Couldn't load this business's reviews. Try again.");
@@ -86,7 +100,7 @@ function reviewsTabStore(call) {
       } finally {
         entry.loading = false;
         inflight.delete(key);
-        emit();
+        if (!unchanged || !silent) emit();
       }
     })();
     inflight.set(key, job);

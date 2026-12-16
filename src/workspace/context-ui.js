@@ -1294,7 +1294,7 @@ function contextScreens(React, store, helpers = {}) {
   }
 
   // ---- Save Message to Context Dialog (Message Action) ------------------------
-  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved }) {
+  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved, staff = true }) {
     useStoreTick();
     const ch = session?.channels?.get?.(message?.channelId);
     const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
@@ -1371,7 +1371,7 @@ function contextScreens(React, store, helpers = {}) {
             path: pathToSave,
             title: title.trim() || initialDraft.title,
             body,
-            audience: /^internal\//i.test(pathToSave) ? "internal" : audience,
+            ...(staff ? { audience: /^internal\//i.test(pathToSave) ? "internal" : audience } : {}),
             note: note.trim() || initialDraft.note,
           });
         }
@@ -1430,7 +1430,7 @@ function contextScreens(React, store, helpers = {}) {
                   title: "Title",
                   trailing: h(ui.Input, { "aria-label": "Title", value: title, disabled: saving, width: "16rem", onChange: (e) => setTitle(e.target.value) }),
                 }),
-                h(ui.SegmentedField, {
+                staff ? h(ui.SegmentedField, {
                   label: "Visibility",
                   value: /^internal\//i.test(newPath.trim()) ? "internal" : audience,
                   disabled: /^internal\//i.test(newPath.trim()),
@@ -1439,7 +1439,7 @@ function contextScreens(React, store, helpers = {}) {
                     { value: "internal", label: "Staff" },
                   ],
                   onChange: setAudience,
-                })),
+                }) : null),
           h(ui.Row, {
             title: "Change note",
             trailing: h(ui.Input, { "aria-label": "Change note", value: note, disabled: saving, width: "16rem", onChange: (e) => setNote(e.target.value) }),

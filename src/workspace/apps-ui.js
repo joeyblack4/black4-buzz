@@ -43,25 +43,26 @@ function appsScreens(React, store, { canManage = false } = {}) {
             ? h(ui.Skeleton, { layout: "list" })
             : data
               ? h(ui.Stack, { gap: 4 },
-                  h(ui.Group, null,
-                    h(ui.Row, {
-                      title: data.name || app.name,
-                      description: data.version ? `Release ${data.version}` : app.pluginId,
-                      trailing: h(ui.Chip, appsHealthChip(data)),
-                    }),
-                    data.health?.state === "failed"
-                      ? h(ui.Row, {
-                          title: "Latest failure",
-                          description: data.health.message || data.health.errorCode,
-                          trailing: canManage && data.canRecover
-                            ? h(ui.Actions, null,
-                                small("Retry", () => void store.recover(businessId, app.pluginId, { action: "retry", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:retry` }),
-                                data.rollbackTo
-                                  ? small("Roll back", () => void store.recover(businessId, app.pluginId, { action: "rollback", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:rollback` })
-                                  : null)
-                            : undefined,
-                        })
-                      : null),
+                  h(ui.StatusHeader, {
+                    mark: h(ui.GlyphTile, { glyph: "sparkles", label: data.name || app.name }),
+                    title: data.name || app.name,
+                    detail: data.version ? `Release ${data.version}` : app.pluginId,
+                    status: h(ui.SignalPill, { tone: data.health?.state === "failed" ? "attention" : "good" }, appsHealthChip(data).label),
+                  }),
+                  data.health?.state === "failed"
+                    ? h(ui.Callout, {
+                        tone: "bad",
+                        eyebrow: "Latest failure",
+                        title: data.health.message || data.health.errorCode || "App error",
+                        action: canManage && data.canRecover
+                          ? h(ui.Actions, null,
+                              small("Retry", () => void store.recover(businessId, app.pluginId, { action: "retry", expectedVersion: data.version }), { variant: "prominent", loading: state.busy === `${app.pluginId}:retry` }),
+                              data.rollbackTo
+                                ? small("Roll back", () => void store.recover(businessId, app.pluginId, { action: "rollback", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:rollback` })
+                                : null)
+                          : undefined,
+                      })
+                    : null,
                   actions.length
                     ? h(ui.Stack, { gap: 2 },
                         h(ui.SectionTitle, { title: "Available actions", subtitle: "Actions agents and people can run through this app." }),
@@ -69,7 +70,7 @@ function appsScreens(React, store, { canManage = false } = {}) {
                           key: act.id,
                           title: act.label,
                           description: act.description || undefined,
-                          trailing: h(ui.Chip, { label: act.mode }),
+                          trailing: h(ui.SignalPill, { tone: act.mode === "read" ? "moving" : "off" }, act.mode),
                         }))))
                     : null,
                   h(ui.Stack, { gap: 2 },
@@ -136,6 +137,7 @@ function appsScreens(React, store, { canManage = false } = {}) {
             })
           : h(ui.ListGroup, null, ...apps.map((app) => h(ui.SelectRow, {
               key: app.pluginId,
+              avatar: h(ui.GlyphTile, { glyph: "sparkles", label: app.name || app.pluginId }),
               title: app.name || app.pluginId,
               subtitle: app.presentation?.summary || app.pluginId,
               selected: selectedId === app.pluginId,

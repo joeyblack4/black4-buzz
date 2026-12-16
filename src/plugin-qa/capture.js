@@ -7,7 +7,9 @@
 // drawn to a canvas. Where the webview refuses to export that canvas, the
 // tool says so instead of pretending.
 
-const QA_OPAQUE = new Set(["IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "IFRAME", "OBJECT", "EMBED", "SVG", "IMAGE"]);
+const QA_OPAQUE = new Set(["IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "IFRAME", "OBJECT", "EMBED", "WEBVIEW", "SVG", "IMAGE"]);
+/** Live pages drawn by another browser view: a screenshot can only show them as grey, never their content. */
+const QA_EMBEDDED = new Set(["IFRAME", "OBJECT", "EMBED", "WEBVIEW"]);
 const QA_DROP = new Set(["SCRIPT", "LINK", "STYLE", "SOURCE", "TRACK", "META", "NOSCRIPT", "TEMPLATE"]);
 const QA_CAPTURE_NODES = 4000;
 const QA_PLACEHOLDER = "#9ca3af";
@@ -34,7 +36,7 @@ function qaInlineStyle(style) {
  * styles inlined without any url(). `report` counts what was removed.
  */
 export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis.document, exclude = () => false, inlineStyles = true } = {}) {
-  const report = { excluded: 0, media: 0, secrets: 0, nodes: 0, truncated: false };
+  const report = { excluded: 0, media: 0, embeddedViews: 0, secrets: 0, nodes: 0, truncated: false };
   const view = doc?.defaultView;
   const copyOf = (orig) => {
     report.nodes += 1;
@@ -52,6 +54,7 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
     const imageInput = tag === "INPUT" && String(orig.getAttribute?.("type") ?? "").toLowerCase() === "image";
     if (QA_OPAQUE.has(tag) || imageInput) {
       report.media += 1;
+      if (QA_EMBEDDED.has(tag)) report.embeddedViews += 1;
       const stand = doc.createElement("div");
       stand.setAttribute("data-qa-placeholder", tag.toLowerCase());
       // Keep where the media sat (position, flex, grid), so the grey box covers the same spot.

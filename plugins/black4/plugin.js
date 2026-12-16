@@ -21620,15 +21620,34 @@ export function jobsFilterCounts(jobs) {
   return { all: jobs.length, projects: jobs.filter(workIsProject).length, recurring: jobs.filter((job) => !workIsProject(job)).length };
 }
 
-/** The type of job last picked for a business ("filter": how it was saved before), and whose: everyone's, or yours. */
+/** The type of job last picked for a business ("filter": how it was saved before), and whose, when picked: "mine" or "all". */
 export function jobsFilterFrom(remembered) {
   const type = remembered?.type ?? remembered?.filter;
-  return { type: ["projects", "recurring"].includes(type) ? type : "all", ...(remembered?.whose === "mine" ? { whose: "mine" } : {}) };
+  return { type: ["projects", "recurring"].includes(type) ? type : "all", ...(["mine", "all"].includes(remembered?.whose) ? { whose: remembered.whose } : {}) };
 }
 
 /** Platform Control marks each job yours or not (`mine`). An older server marks none, so there is nothing to filter on. */
 export function jobsKnowsMine(jobs) {
   return jobs.some((job) => typeof job.mine === "boolean");
+}
+
+/** Whether a list shows only your jobs: what you picked, else yours whenever any of them is open, so nobody lands on an
+ * empty page. A goal's jobs start with everyone's: they were opened to see how the goal is going. */
+export function jobsOnlyMine(jobs, whose, { goal = false } = {}) {
+  if (!jobsKnowsMine(jobs) || whose === "all") return false;
+  return whose === "mine" || (!goal && jobs.some((job) => job.mine === true && !["paused", "done"].includes(job.status)));
+}
+
+/** How many jobs need attention among the ones Jobs opens on, so its row never counts what the list then hides. */
+export function jobsAttention(businessId, data) {
+  const jobs = workAllJobs(data);
+  return jobs.filter((job) => workNeedsAttention(job) && (job.mine === true || !jobsOnlyMine(jobs, jobsReadRemembered(businessId)?.whose))).length;
+}
+const JOBS_WHOSE_LISTENERS = new Set();
+/** Calls `notify` when the person picks My jobs or Everyone's. */
+export function jobsWhoseSubscribe(notify) {
+  JOBS_WHOSE_LISTENERS.add(notify);
+  return () => JOBS_WHOSE_LISTENERS.delete(notify);
 }
 
 /** A long agent note as one plain line: no Markdown marks, no lone heading,
@@ -23063,6 +23082,7 @@ function jobsScreens(React, store, helpers = {}) {
       const next = { ...filter, ...patch };
       setFilter(next);
       if (businessId) jobsWriteRemembered(businessId, { ...next, filter: undefined });
+      if ("whose" in patch) for (const notify of JOBS_WHOSE_LISTENERS) notify();
     };
 
     const routeParamsFor = React.useCallback((selectedId) => {
@@ -23156,7 +23176,7 @@ function jobsScreens(React, store, helpers = {}) {
     };
     const goalJobs = workAllJobs(data).filter(matchesGoal);
     const knowsMine = jobsKnowsMine(goalJobs);
-    const onlyMine = knowsMine && filter.whose === "mine";
+    const onlyMine = jobsOnlyMine(goalJobs, filter.whose, { goal: !!goalFilter });
     const matchesWhose = (job) => !onlyMine || job.mine === true;
     const counts = jobsFilterCounts(goalJobs);
     const mineCount = goalJobs.filter((job) => job.mine === true).length;
@@ -23165,7 +23185,7 @@ function jobsScreens(React, store, helpers = {}) {
     const whose = knowsMine ? h(ui.FilterPills, {
       key: "whose", label: "Whose jobs", value: onlyMine ? "mine" : "all",
       items: [{ value: "mine", label: mineCount ? `My jobs · ${mineCount}` : "My jobs" }, { value: "all", label: "Everyone's" }],
-      onChange: (value) => selectFilter({ whose: value === "mine" ? "mine" : undefined }),
+      onChange: (value) => selectFilter({ whose: value }),
     }) : null;
     const types = h(ui.Tabs, {
       key: "type",
@@ -23188,7 +23208,7 @@ function jobsScreens(React, store, helpers = {}) {
         : onlyMine ? "Yours are the ones assigned to you, that you set up, or that you or your agents worked on in the last 30 days."
         : filter.type === "projects" ? "Ongoing jobs are work you move forward over time." : "Recurring jobs are work an agent repeats on a schedule.",
       frame: "none",
-      action: filter.type !== "all" || onlyMine ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", whose: undefined }) }, "Show all jobs") : undefined,
+      action: filter.type !== "all" || onlyMine ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", whose: "all" }) }, "Show all jobs") : undefined,
     });
     const listGroups = (groups, row) => h(ui.Stack, { gap: 4 }, ...groups.map((group) => group.folded
       ? h(ui.Disclosure, { key: group.key, title: `${group.label} (${group.jobs.length})`, glyph: "clock", defaultOpen: Boolean(search.trim()) || groups.length === 1 },
@@ -28101,7 +28121,7 @@ export function installWorkspace(ctx, options) {
     const { businessId } = s.current, { work, reports } = resources(s);
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-      const offs = [work.subscribe(tick), reports.subscribe(tick)];
+      const offs = [work.subscribe(tick), reports.subscribe(tick), jobsWhoseSubscribe(tick)];
       tick(); // a read another screen made may have landed between the draw and this
       void work.loadGoals(businessId).catch(() => {});
       void reports.load(businessId).catch(() => {});
@@ -28111,7 +28131,7 @@ export function installWorkspace(ctx, options) {
       () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
-    const counts = { jobs: data && workCounts(data).attention,
+    const counts = { jobs: data && jobsAttention(businessId, data),
       reports: reports.unreadCount(businessId) };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),

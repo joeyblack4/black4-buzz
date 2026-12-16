@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { jobsFilterCounts, jobsFilterFrom, jobsNoteLine, jobsSanitizeLine, jobsScheduleWords, jobsWithoutIds } from "../plugins/black4/plugin.js";
 
-const { jobsScreens, workResultText, reviewsTabStore, reportsStore } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "reviews-tab-data", "reports-tab-data", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobsScreens, workResultText, reviewsTabStore, reportsStore };").join("\n"))();
+const { jobsScreens, jobsAttention, workResultText, reviewsTabStore, reportsStore } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "reviews-tab-data", "reports-tab-data", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobsScreens, jobsAttention, workResultText, reviewsTabStore, reportsStore };").join("\n"))();
 const job = (id, kind, extra = {}) => ({ id, name: `Job ${id}`, kind, status: "active", health: "on_time", goalPaths: [], skills: [], ...extra });
 const NOTE = "## Weekly sweep result\n\n**Done:** checked 214 pages and fixed 9 titles. Two pages still return 404 after the redirect rule `/breads/*` was removed.\n\n- run_id=8f2c19d0";
 
@@ -23,6 +23,7 @@ test("a filter remembered from an earlier version never hides jobs", () => {
   assert.deepEqual(jobsFilterFrom({ type: "recurring", state: "paused" }), { type: "recurring" }, "a status filter has no control any more, so it can't apply unseen");
   assert.deepEqual(jobsFilterFrom({ type: "nonsense", state: 4 }), { type: "all" });
   assert.deepEqual(jobsFilterFrom({ type: "projects", whose: "mine" }), { type: "projects", whose: "mine" });
+  assert.deepEqual(jobsFilterFrom({ whose: "all" }), { type: "all", whose: "all" });
   assert.deepEqual(jobsFilterFrom({ whose: "nonsense" }), { type: "all" });
 });
 
@@ -100,21 +101,30 @@ for (const compact of [true, false]) {
     assert.match(words(view.draw()), /Job a.*Job c/);
   });
 
-  test(`${place}: My jobs shows only yours, with any type, and stays chosen on the next visit`, () => {
+  test(`${place}: Jobs opens on yours, with any type, and Everyone's stays chosen on the next visit`, () => {
     const businessId = `biz-mine-${compact}`;
-    const jobs = [job("a", "recurring", { mine: true }), job("b", "recurring", { mine: false }), job("c", "project", { mine: false })];
+    const jobs = [job("a", "recurring", { mine: true }), job("b", "recurring", { mine: false, health: "late" }), job("c", "project", { mine: false })];
     const view = screen(jobs, { compact, businessId });
-    assert.match(words(view.draw()), /My jobs · 1 Everyone's.*Job c.*Job a.*Job b/, "everyone's to start with");
-    press(view.draw(), "My jobs");
-    assert.match(words(view.draw()), /Job a/);
+    const data = { goals: [], unlinkedJobs: jobs };
+    assert.match(words(view.draw()), /My jobs · 1 Everyone's.*Job a/, "yours to start with");
     assert.doesNotMatch(words(view.draw()), /Job b|Job c/);
+    assert.equal(jobsAttention(businessId, data), 0, "the sidebar counts what the list shows");
     press(view.draw(), "Ongoing");
     assert.match(words(view.draw()), /None of the ongoing jobs are yours Yours are the ones assigned to you/);
+    press(view.draw(), "Show all jobs");
+    assert.match(words(view.draw()), /Job b.*Job c.*Job a/);
+    assert.equal(jobsAttention(businessId, data), 1);
     const next = screen(jobs, { compact, businessId, params: { view: "list" } });
-    assert.match(words(next.draw()), /Job a/);
-    assert.doesNotMatch(words(next.draw()), /Job b|Job c/, "still yours");
-    press(next.draw(), "Everyone's");
-    assert.match(words(next.draw()), /Job c.*Job a.*Job b/);
+    assert.match(words(next.draw()), /Job b.*Job c.*Job a/, "still everyone's");
+    press(next.draw(), "My jobs");
+    assert.doesNotMatch(words(next.draw()), /Job b|Job c/);
+  });
+
+  test(`${place}: with no open job of your own, or under a goal, Jobs opens on everyone's`, () => {
+    const none = [job("a", "recurring", { mine: false }), job("b", "recurring", { mine: true, status: "done", health: "done" })];
+    assert.match(words(screen(none, { compact, businessId: `biz-none-${compact}` }).draw()), /Job a/);
+    const jobs = [job("a", "recurring", { mine: true }), job("b", "recurring", { mine: false })].map((row) => ({ ...row, goalPaths: ["goals/grow.md"] }));
+    assert.match(words(screen(jobs, { compact, businessId: `biz-goal-${compact}`, params: { goal: "goals/grow.md" } }).draw()), /Job a.*Job b/);
   });
 
   test(`${place}: a server that doesn't say whose jobs they are gets no My jobs filter, and nothing is hidden`, () => {

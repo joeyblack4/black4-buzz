@@ -6376,8 +6376,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("p", { className: "m-0 text-caption text-subtle", style: { display: "flex", gap: "var(--space-1)", alignItems: "baseline", minWidth: 0 } },
       glyph && ICON[glyph] ? icon(ICON[glyph], 12, { style: { flex: "none", alignSelf: "flex-start", marginBlockStart: "0.125rem" } }) : null,
       h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, children));
-  /** What something is, as a short list of named facts: `{ label, value, avatar, note, quote, onOpen }`. The name is a quiet
-   * column, so the answers line up; `note` says more under an answer; `quote` is someone's own words, three lines at most. */
+  /** What something is, as a short list of named facts: `{ label, value, avatar, more, note, quote, onOpen }`. The name is a quiet
+   * column, so the answers line up; `note` says more under an answer; `quote` is someone's own words, three lines at most; `more` is a button under the answer. */
   const FactList = ({ label, items }) =>
     h("dl", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "var(--space-3)" } },
       ...items.filter(Boolean).flatMap((item) => [
@@ -6388,6 +6388,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen }, h("span", { style: { whiteSpace: "normal", textAlign: "start" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
             item.chip ? h(Chip, item.chip) : null),
           item.quote ? h("span", { className: "text-body-sm text-subtle", style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" } }, `“${item.quote}”`) : null,
+          item.more ?? null,
           item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
@@ -9741,10 +9742,22 @@ function reviewJobProblems(detail) {
     .map((update) => ({ id: update.id, text: jobsNoteLine(update.body).line, at: update.createdAt ?? null, by: plain(update.agent ?? "", 80), threadUrl: update.threadUrl ?? null }));
 }
 
-/** The job's conversations, leaving out the one the review itself was sent from (the maker's line opens that). */
+/** The job's conversations, leaving out the one the review itself was sent from (the maker's line opens that).
+ * `source`: the one the job was started from. It is often about something else by now, so it is quoted last. */
 function reviewJobTalk(detail, { businessId, jobId, threadId, session } = {}) {
+  const started = String(detail?.job?.sourceThreadUrl ?? ""), from = workParseBuzzLink(started)?.messageId ?? null;
+  const asked = /[?&]id=([a-f0-9]{64})\b/i.exec(started)?.[1] ?? from;
   return workDedupeThreads(workScopedThreads(detail, businessId, jobId), null, session)
-    .filter((thread) => thread.messageId && thread.messageId !== threadId);
+    .filter((thread) => thread.messageId && thread.messageId !== threadId)
+    .map((thread) => (thread.messageId === from ? { ...thread, source: true, asked } : thread));
+}
+
+/** What people last said in them, the likeliest to bear on the decision first. The message that started the job is
+ * why the job exists, which its own page says. */
+function reviewTalkSaid(threads, said) {
+  return threads.map((thread) => ({ ...thread, live: said.get(thread.key) ?? null }))
+    .filter((thread) => thread.live?.text && !(thread.source && [thread.asked, thread.messageId].includes(thread.live.id)))
+    .sort((a, b) => Number(!!a.source) - Number(!!b.source) || b.live.at - a.live.at);
 }
 
 /** Decisions of one review whose keys are the same but for a version ("pricing-v1", "pricing-v2"), both still waiting.
@@ -9973,8 +9986,8 @@ function reviewScreens(React, store, bridge) {
       h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
       open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
   }
-  /** What its job knows, before you decide: a problem nobody has sorted out, and the last thing said in the job's
-   * other conversations. Quoted, never judged. `line`: the one thing that matters most, on one line, so a live page
+  /** What its job knows, before you decide: a problem nobody has sorted out, and the last thing a person said in
+   * the job's other conversations (an agent's status is not a reason to stop; its blocker is the open problem). Quoted, never judged. `line`: the one thing that matters most, on one line, so a live page
    * under it keeps its height; the rest is in Before you decide. `loud`: a problem keeps its whole card even so. */
   function JobContext({ review, item, line = false, loud = false }) {
     const job = useJob(review, item), jobId = job?.id ?? null, { businessId } = review;
@@ -9988,11 +10001,10 @@ function reviewScreens(React, store, bridge) {
     const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null;
     const threads = detail ? reviewJobTalk(detail, { businessId, jobId, session, threadId: item.threadId ?? item.origin?.threadId ?? null }) : [];
     const viewer = bridge.viewer?.() ?? null;
-    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 5, worth: (event) => workWorthQuoting(event, viewer) });
+    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 20, worth: (event, profile) => workSaidByPerson(event, profile) && workWorthQuoting(event, viewer) });
     const problems = reviewJobProblems(detail);
     // Only what this person can read in Buzz has words; the rest is on the job's own page.
-    const talk = threads.map((thread) => ({ ...thread, live: said.get(thread.key) ?? null })).filter((thread) => thread.live?.text)
-      .sort((a, b) => b.live.at - a.live.at);
+    const talk = reviewTalkSaid(threads, said);
     if (!problems.length && !talk.length) return null;
     const open = (thread) => bridge.openTalk?.(thread, { businessId, assetId: review.assetId, itemKey: item.key }) ?? null;
     const [problem] = problems, where = problem?.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;
@@ -21842,6 +21854,12 @@ export function jobWorkedBy(job, full, updates = []) {
   return last && !/^(?:act|usr|agent)_[a-zA-Z0-9]{4,}$/.test(last.name) ? last : null;
 }
 
+/** What a person gets from a job, always a line: the written words, else who may write them is asked to. */
+export function jobDeliversFact({ summary = "", write } = {}) {
+  return summary ? { label: "Delivers", value: summary }
+    : { label: "Delivers", value: write ? "Say what this job delivers" : "Nobody wrote down what it delivers", onOpen: write };
+}
+
 /** Why a job exists, as facts: the written reason and who asked, else the message it started from in its own words,
  * else that nobody wrote it down, which opens the editor for someone who may. */
 export function jobWhyFacts({ why = "", asked = null, words = "", place = "", askedAgo = "", madeAgo = "", open, write } = {}) {
@@ -22497,7 +22515,9 @@ export function workLiveReplies(events, session, worth = null) {
   const latest = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.kind !== 9 || !Number.isFinite(event.created_at)) continue;
-    if (worth && !worth(event)) continue;
+    let profile;
+    try { profile = session?.profiles?.snapshot?.()?.get?.(event.pubkey); } catch { /* The time still helps without a name. */ }
+    if (worth && !worth(event, profile)) continue;
     const tags = Array.isArray(event.tags) ? event.tags : [];
     const channelId = tags.find((tag) => tag[0] === "h")?.[1];
     if (!channelId) continue;
@@ -22505,8 +22525,6 @@ export function workLiveReplies(events, session, worth = null) {
     const root = (refs.find((tag) => tag[3] === "root") ?? refs[0])?.[1] ?? event.id;
     const key = `${channelId}:${root}`, known = latest.get(key);
     if (known && (known.at > event.created_at * 1000 || (known.at === event.created_at * 1000 && known.id > event.id))) continue;
-    let profile;
-    try { profile = session?.profiles?.snapshot?.()?.get?.(event.pubkey); } catch { /* The time still helps without a name. */ }
     latest.set(key, { id: event.id, at: event.created_at * 1000, text: String(event.content ?? "").trim(),
       pubkey: event.pubkey, name: profile && !profile.nameIsFallback ? profile.name : "" });
   }
@@ -22518,6 +22536,13 @@ export function workWorthQuoting(event, viewer = null) {
   if (viewer && event?.pubkey === viewer) return false;
   const words = String(event?.content ?? "").replace(/(?:https?|buzz|nostr):\S+|@[\w.-]+/g, " ").match(/[\p{L}\p{N}$%]+/gu) ?? [];
   return words.length >= 4;
+}
+
+/** Whether a person wrote it: an agent's account, or an agent's words posted for it, is not one. Nobody known yet is not
+ * called a person; their profile is asked for, and the message counts once it says who they are. */
+export function workSaidByPerson(event, profile) {
+  if ((Array.isArray(event?.tags) ? event.tags : []).some((tag) => tag?.[0] === "relayed-from")) return false;
+  return Boolean(profile) && !profile.nameIsFallback && profile.isAgent !== true && !profile.ownerPubkey;
 }
 
 /** The message a job started from, when the signed-in person can read it in Buzz: who asked, when, and in what words. */
@@ -22563,7 +22588,12 @@ function useWorkLiveReplies(React, session, threads, { opening = false, worth = 
     const read = () => {
       if (!open) return;
       const map = latest();
-      const people = [...new Set([...map.values()].filter((reply) => !reply.name).map((reply) => reply.pubkey))].sort();
+      const nameless = [...map.values()].filter((reply) => !reply.name);
+      // Who wrote it decides whether it is worth showing: everyone in it has to be known, not only the last.
+      let known = null;
+      try { known = worth ? session.profiles?.snapshot?.() ?? null : null; } catch { /* Asked for below. */ }
+      const strangers = worth ? views.flatMap((view) => view.snapshot()?.events ?? []).filter((event) => event?.pubkey && (known?.get?.(event.pubkey)?.nameIsFallback ?? true)) : [];
+      const people = [...new Set([...nameless, ...strangers].map((reply) => reply.pubkey))].sort();
       if (people.length && people.join() !== asked) {
         asked = people.join();
         void Promise.resolve(session.profiles?.ensure?.(people)).then(() => { if (open) setReplies({ key, map: latest() }); }, () => {});
@@ -25474,6 +25504,7 @@ function jobsScreens(React, store, helpers = {}) {
     };
     const brief = jobsWithoutIds(workBriefSummary(full ?? job)).trim();
     const briefLine = workUpdateHeadline(brief, 240);
+    const briefMore = briefLine !== brief ? h(ui.Button, { size: "text", variant: "link", "aria-expanded": showBrief, onClick: () => setShowBrief((v) => !v) }, showBrief ? "Show less" : "Show more") : null;
     const recurringStatus = !isProject
       ? jobsRecurringStatus(job, full, historyRuns, businessId, now(), { loading: fullState.loading })
       : null;
@@ -25602,7 +25633,9 @@ function jobsScreens(React, store, helpers = {}) {
     const openNewest = !newest ? undefined : newest.kind === "report" ? () => openReportItem(newest.item) : newest.kind === "review" ? () => openReview(newest.item)
       : openExternal ? () => openReferenceLink(newest.item) : undefined;
     const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
+    const delivers = jobsWithoutIds(full?.summary ?? "").trim();
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
+      { ...jobDeliversFact({ summary: showBrief ? delivers : delivers && briefLine, write: mayEdit ? () => setEditing("edit") : undefined }), more: delivers ? briefMore : null },
       ...jobWhyFacts({ why: jobsWithoutIds(full.why ?? "").trim(), asked, words: askedWords, place: started?.label, askedAgo: workAgo(asked?.at, now()), madeAgo: workAgo(full.createdAt, now()),
         open: started && (openChannel || openChannelBesidePanel || (canEmbedThread && started.messageId)) ? () => openThreadOrEmbed({ ...started, title: started.label }) : undefined,
         write: mayEdit ? () => setEditing("edit") : undefined }),
@@ -25746,10 +25779,8 @@ function jobsScreens(React, store, helpers = {}) {
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
         : `Private to ${sendTo[0].name || sendTo[0].email || "one person"} and ${sendTo.length - 1} others`) : null,
-      briefLine
-        ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine),
-            briefLine !== brief ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", "aria-expanded": showBrief, onClick: () => setShowBrief((v) => !v) }, showBrief ? "Show less" : "Show more")) : null)
-        : null,
+      // What it delivers is the first fact; without it, the start of the instructions stands in.
+      briefLine && !delivers ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine), briefMore ? h(ui.Actions, null, briefMore) : null) : null,
       facts,
       // What went wrong last time comes before when it runs next.
       recurringStatus?.latestAttempt ? h(ui.Callout, {

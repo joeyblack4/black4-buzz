@@ -527,7 +527,9 @@ export function workLiveReplies(events, session, worth = null) {
   const latest = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.kind !== 9 || !Number.isFinite(event.created_at)) continue;
-    if (worth && !worth(event)) continue;
+    let profile;
+    try { profile = session?.profiles?.snapshot?.()?.get?.(event.pubkey); } catch { /* The time still helps without a name. */ }
+    if (worth && !worth(event, profile)) continue;
     const tags = Array.isArray(event.tags) ? event.tags : [];
     const channelId = tags.find((tag) => tag[0] === "h")?.[1];
     if (!channelId) continue;
@@ -535,8 +537,6 @@ export function workLiveReplies(events, session, worth = null) {
     const root = (refs.find((tag) => tag[3] === "root") ?? refs[0])?.[1] ?? event.id;
     const key = `${channelId}:${root}`, known = latest.get(key);
     if (known && (known.at > event.created_at * 1000 || (known.at === event.created_at * 1000 && known.id > event.id))) continue;
-    let profile;
-    try { profile = session?.profiles?.snapshot?.()?.get?.(event.pubkey); } catch { /* The time still helps without a name. */ }
     latest.set(key, { id: event.id, at: event.created_at * 1000, text: String(event.content ?? "").trim(),
       pubkey: event.pubkey, name: profile && !profile.nameIsFallback ? profile.name : "" });
   }
@@ -548,6 +548,13 @@ export function workWorthQuoting(event, viewer = null) {
   if (viewer && event?.pubkey === viewer) return false;
   const words = String(event?.content ?? "").replace(/(?:https?|buzz|nostr):\S+|@[\w.-]+/g, " ").match(/[\p{L}\p{N}$%]+/gu) ?? [];
   return words.length >= 4;
+}
+
+/** Whether a person wrote it: an agent's account, or an agent's words posted for it, is not one. Nobody known yet is not
+ * called a person; their profile is asked for, and the message counts once it says who they are. */
+export function workSaidByPerson(event, profile) {
+  if ((Array.isArray(event?.tags) ? event.tags : []).some((tag) => tag?.[0] === "relayed-from")) return false;
+  return Boolean(profile) && !profile.nameIsFallback && profile.isAgent !== true && !profile.ownerPubkey;
 }
 
 /** The message a job started from, when the signed-in person can read it in Buzz: who asked, when, and in what words. */
@@ -593,7 +600,12 @@ function useWorkLiveReplies(React, session, threads, { opening = false, worth = 
     const read = () => {
       if (!open) return;
       const map = latest();
-      const people = [...new Set([...map.values()].filter((reply) => !reply.name).map((reply) => reply.pubkey))].sort();
+      const nameless = [...map.values()].filter((reply) => !reply.name);
+      // Who wrote it decides whether it is worth showing: everyone in it has to be known, not only the last.
+      let known = null;
+      try { known = worth ? session.profiles?.snapshot?.() ?? null : null; } catch { /* Asked for below. */ }
+      const strangers = worth ? views.flatMap((view) => view.snapshot()?.events ?? []).filter((event) => event?.pubkey && (known?.get?.(event.pubkey)?.nameIsFallback ?? true)) : [];
+      const people = [...new Set([...nameless, ...strangers].map((reply) => reply.pubkey))].sort();
       if (people.length && people.join() !== asked) {
         asked = people.join();
         void Promise.resolve(session.profiles?.ensure?.(people)).then(() => { if (open) setReplies({ key, map: latest() }); }, () => {});

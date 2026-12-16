@@ -790,6 +790,12 @@ export function jobWorkedBy(job, full, updates = []) {
   return last && !/^(?:act|usr|agent)_[a-zA-Z0-9]{4,}$/.test(last.name) ? last : null;
 }
 
+/** What a person gets from a job, always a line: the written words, else who may write them is asked to. */
+export function jobDeliversFact({ summary = "", write } = {}) {
+  return summary ? { label: "Delivers", value: summary }
+    : { label: "Delivers", value: write ? "Say what this job delivers" : "Nobody wrote down what it delivers", onOpen: write };
+}
+
 /** Why a job exists, as facts: the written reason and who asked, else the message it started from in its own words,
  * else that nobody wrote it down, which opens the editor for someone who may. */
 export function jobWhyFacts({ why = "", asked = null, words = "", place = "", askedAgo = "", madeAgo = "", open, write } = {}) {

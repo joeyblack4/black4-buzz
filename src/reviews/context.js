@@ -38,10 +38,22 @@ function reviewJobProblems(detail) {
     .map((update) => ({ id: update.id, text: jobsNoteLine(update.body).line, at: update.createdAt ?? null, by: plain(update.agent ?? "", 80), threadUrl: update.threadUrl ?? null }));
 }
 
-/** The job's conversations, leaving out the one the review itself was sent from (the maker's line opens that). */
+/** The job's conversations, leaving out the one the review itself was sent from (the maker's line opens that).
+ * `source`: the one the job was started from. It is often about something else by now, so it is quoted last. */
 function reviewJobTalk(detail, { businessId, jobId, threadId, session } = {}) {
+  const started = String(detail?.job?.sourceThreadUrl ?? ""), from = workParseBuzzLink(started)?.messageId ?? null;
+  const asked = /[?&]id=([a-f0-9]{64})\b/i.exec(started)?.[1] ?? from;
   return workDedupeThreads(workScopedThreads(detail, businessId, jobId), null, session)
-    .filter((thread) => thread.messageId && thread.messageId !== threadId);
+    .filter((thread) => thread.messageId && thread.messageId !== threadId)
+    .map((thread) => (thread.messageId === from ? { ...thread, source: true, asked } : thread));
+}
+
+/** What people last said in them, the likeliest to bear on the decision first. The message that started the job is
+ * why the job exists, which its own page says. */
+function reviewTalkSaid(threads, said) {
+  return threads.map((thread) => ({ ...thread, live: said.get(thread.key) ?? null }))
+    .filter((thread) => thread.live?.text && !(thread.source && [thread.asked, thread.messageId].includes(thread.live.id)))
+    .sort((a, b) => Number(!!a.source) - Number(!!b.source) || b.live.at - a.live.at);
 }
 
 /** Decisions of one review whose keys are the same but for a version ("pricing-v1", "pricing-v2"), both still waiting.

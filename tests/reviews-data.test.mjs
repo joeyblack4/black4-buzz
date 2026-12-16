@@ -306,6 +306,21 @@ test("the queue's picture is read once per version's file, though each queue rea
   assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 2);
 });
 
+test("a long queue keeps every small picture, so a fresh set of links reads none of them again", async () => {
+  const { store, calls } = data({ get_review_file: () => imagePart });
+  const rows = (grant) => Array.from({ length: 45 }, (_, n) => ({ businessId: "business-crumb", assetId: `rv_${n}`, version: 1,
+    capture: { url: `https://content.example.test/v/${grant}/_captures/${n}.jpg?e=${grant}`, contentType: "image/jpeg" } }));
+  rows("g1").forEach(store.queuePicture);
+  for (let n = 0; n < 60; n += 1) await settle();
+  const read = () => calls.filter(({ name }) => name === "get_review_file").length;
+  assert.equal(read(), 45);
+  for (const grant of ["g2", "g3"]) {
+    assert.equal(rows(grant).filter((row) => store.queuePicture(row)).length, 45, "all still showing");
+    await settle();
+  }
+  assert.equal(read(), 45);
+});
+
 test("a 25-row queue uses one thumbnail slot and foreground reads go before the next row", async () => {
   const firstImage = Promise.withResolvers();
   const open = Promise.withResolvers();

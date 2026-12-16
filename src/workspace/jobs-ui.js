@@ -448,6 +448,7 @@ function jobsScreens(React, store, helpers = {}) {
   const BrowserView = typeof helpers.BrowserView === "function" ? helpers.BrowserView : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
   const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
+  const linkedRead = new Map(); // business|job -> how many conversations it had when they were read
   const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
 
   function useActiveConversation() {
@@ -623,6 +624,7 @@ function jobsScreens(React, store, helpers = {}) {
     const [reviewLane, setReviewLane] = React.useState(null); // null: the first list with anything in it
     const [showBrief, setShowBrief] = React.useState(false);
     const [allThreads, setAllThreads] = React.useState(false);
+    const [allQuestions, setAllQuestions] = React.useState(false);
     // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
     const [activePane, setActivePane] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -654,6 +656,7 @@ function jobsScreens(React, store, helpers = {}) {
       setShowResolved(false);
       setShowBrief(false);
       setAllThreads(false);
+      setAllQuestions(false);
       setExpandedRun(null);
       setPicked(null);
       setOpenNote(null);
@@ -687,6 +690,8 @@ function jobsScreens(React, store, helpers = {}) {
     const savedThreads = workDedupeThreads(threads, channel, session);
     // Buzz knows about a reply the moment it lands; what Black 4 saved can be hours behind.
     const replies = useWorkLiveReplies(React, session, savedThreads);
+    const started = job?.sourceThreadUrl ? workResolveThread(job.sourceThreadUrl, session) : null;
+    const asked = useWorkOpening(React, session, started?.messageId ?? null);
     const resolvedThreads = savedThreads.map((entry) => {
       const live = replies.get(`${entry.channelId}:${entry.messageId}`) ?? null;
       return { ...entry, live, replyAt: Math.max(entry.replyAt || 0, live?.at ?? 0),
@@ -1047,20 +1052,19 @@ function jobsScreens(React, store, helpers = {}) {
     const missing = workMissingSkills(job);
     const skills = Array.isArray(job.skills) ? job.skills : [];
     const openQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && !u.resolvedAt);
+    const shownQuestions = allQuestions || openQuestions.length <= 2 ? openQuestions : [...openQuestions].sort((a, b) => (b.kind === "blocker") - (a.kind === "blocker")).slice(0, 2);
     const resolvedQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && Boolean(u.resolvedAt));
     const activity = updates.filter(u => u.kind !== "question" && u.kind !== "blocker");
     const recent = activity.slice(0, 1);
-    // What was just said in a linked conversation, when that is newer than any update filed here.
-    const newest = resolvedThreads.find((item) => item.live?.text);
-    const said = newest && newest.live.at > (Date.parse(updates[0]?.createdAt ?? "") || 0) ? newest : null;
     const timeline = activity.slice(1);
     const jobChannels = workJobChannels(threads, channel, session).filter((entry) => entry.name);
     const suggestions = isProject && !fullState.error && !linkDraft && !logging && !resolving && !busy && !pendingThread
       ? workProjectSuggestions(fullState.data, goalsData, businessId, jobId) : [];
     const threadSubtitle = item => {
-      const who = item.live && item.live.at >= item.replyAt ? item.live.name : "";
-      const reply = item.replyAt ? (who ? who + " replied " : "Replied ") + workAgo(item.replyAt, now()) : null;
-      return [item.name && item.title !== item.label ? item.label : null, reply].filter(Boolean).join(" · ") || undefined;
+      // Its last words, so the list says what each is about before anyone opens one.
+      const words = item.live && item.live.at >= item.replyAt ? jobsSanitizeLine(item.live.text, 110) : "";
+      if (words) return `${item.live.name ? `${item.live.name}: ` : ""}${words}`;
+      return (item.name && item.title !== item.label && item.label) || undefined;
     };
     const threadChips = (item, here = false) => {
       const chips = here ? [{ label: "You’re here", tone: "blue" }] : [];
@@ -1070,7 +1074,8 @@ function jobsScreens(React, store, helpers = {}) {
       return chips;
     };
     const compactChips = (chips) => chips.length ? chips : undefined;
-    const THREADS_SHOWN = 4;
+    const threadWhen = (item) => (item.replyAt ? workAgo(item.replyAt, now()) : undefined);
+    const THREADS_SHOWN = 3;
     const hereKey = resolvedThreads.find((item) => currentConv?.rootId && currentConv.channelId === item.channelId && currentConv.rootId === item.messageId)?.key;
     const shownThreads = allThreads || resolvedThreads.length <= THREADS_SHOWN + 1 ? resolvedThreads
       : resolvedThreads.filter((item, index) => index < THREADS_SHOWN || item.key === hereKey || item.key === activeThread?.key);
@@ -1100,7 +1105,7 @@ function jobsScreens(React, store, helpers = {}) {
           openAction ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: openAction }, uThread ? "Open the conversation" : "Open link")) : null)) : null);
     };
     const brief = jobsWithoutIds(workBriefSummary(full ?? job)).trim();
-    const briefLine = workUpdateHeadline(brief, 150);
+    const briefLine = workUpdateHeadline(brief, 240);
     const recurringStatus = !isProject
       ? jobsRecurringStatus(job, full, historyRuns, businessId, now(), { loading: fullState.loading })
       : null;
@@ -1176,13 +1181,14 @@ function jobsScreens(React, store, helpers = {}) {
       { value: "decided", label: "Decided", reviews: decidedReviews, count: decidedReviews.length },
     ].filter((entry) => entry.reviews.length);
     const shownLane = reviewLanes.find((entry) => entry.value === reviewLane) ?? reviewLanes[0];
-    const reviewsSection = shownLane ? h(ui.Section, { title: "Reviews", glyph: "decisions",
-      action: openTab ? h(ui.Button, { size: "sm", variant: "ghost",
-        onClick: () => openTab("reviews", { businessId, params: shownLane.value === "follow" ? { lane: "follow" } : {} }) }, "Open all Reviews") : null },
-      reviewLanes.length > 1 ? h(ui.Tabs, { variant: "segmented", label: "Show reviews", value: shownLane.value, onChange: (value) => { setReviewLane(value); setAllReviews(false); },
-        items: reviewLanes.map((entry) => ({ value: entry.value, label: `${entry.label} · ${entry.count}` })) }) : null,
-      reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane)) : null;
-    const reviewsNeedYou = waiting.length > 0 || inMotionReviews.length > 0;
+    // One line, closed: a job says where the work stands, and Reviews is where decisions are made (Rocha, 2026-12-16).
+    const reviewsSection = shownLane ? h(ui.Disclosure, { key: "reviews", title: "Reviews", glyph: "decisions",
+        summary: [waiting.length ? `${jobRev.waiting || waiting.length} to decide` : "", inMotionReviews.length ? `${inMotionReviews.length} not finished` : "",
+          !waiting.length && !inMotionReviews.length ? `${decidedReviews.length} decided` : ""].filter(Boolean).join(" · ") },
+      h(ui.Stack, { gap: 3 },
+        reviewLanes.length > 1 ? h(ui.Tabs, { variant: "segmented", label: "Show reviews", value: shownLane.value, onChange: (value) => { setReviewLane(value); setAllReviews(false); },
+          items: reviewLanes.map((entry) => ({ value: entry.value, label: `${entry.label} · ${entry.count}` })) }) : null,
+        reviewGroup(reviewLanes.length > 1 ? undefined : shownLane.label, shownLane.reviews, shownLane))) : null;
     const openReportItem = (rep) => {
       if (!rep?.id) return;
       openTab?.("reports", { businessId, params: { job: job.id, reportId: rep.id } });
@@ -1209,6 +1215,26 @@ function jobsScreens(React, store, helpers = {}) {
       } finally { setBusy(false); }
     };
     const runner = isProject ? null : agents.find(full?.lastRun?.agent ?? job.lastResult?.agent);
+    // Who answers for it and who does the work, each called what it is: a person or an agent.
+    const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
+    const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
+    const talk = resolvedThreads.find((item) => item.messageId) ?? null;
+    const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
+    const facts = full ? h(ui.FactList, { label: "About this job", items: [
+      { label: "Why", value: asked?.name ? `${asked.name} asked ${workAgo(asked.at, now()) ?? ""}`.trim() : started ? `Started in ${started.label}` : "Nobody wrote down why",
+        quote: askedWords || undefined, note: !started && workAgo(full.createdAt, now()) ? `Set up ${workAgo(full.createdAt, now())}` : undefined,
+        onOpen: started && (openChannel || openChannelBesidePanel || (canEmbedThread && started.messageId)) ? () => openThreadOrEmbed({ ...started, title: started.label }) : undefined },
+      ...(goalLabels.length ? goalLabels.map((goal, at) => ({ label: at ? "Also helps" : "Goal", value: goal.title,
+        onOpen: openTab ? () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }) : undefined })).slice(0, 2)
+        : cameFrom ? [{ label: "Goal", value: cameFrom.title }] : [{ label: "Goal", value: "Not tied to a goal yet" }]),
+      ownerName ? { label: "Owner", value: ownerName, chip: { label: "Person", glyph: "user" } } : null,
+      workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
+        note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
+        : { label: "Done by", value: "No agent has worked on it yet" },
+      // One click from the top: finding the latest conversation is what most people open a job for.
+      talk ? { label: "Last talk", value: talk.title || talk.label, note: [threadSubtitle(talk), threadWhen(talk)].filter(Boolean).join(" · ") || undefined,
+        onOpen: openChannel || openChannelBesidePanel ? () => openThreadOrEmbed(talk) : openExternal && talk.url ? () => openExternal(talk.url) : undefined } : null,
+    ] }) : null;
     // A run under way has nothing to read yet: the newest one that's over does.
     const newestRun = runs.find((run) => run.state !== "running") ?? runs[0] ?? null;
     const failedNote = recurringStatus?.latestAttempt?.alert ? jobsSanitizeLine(historyRuns[0]?.summary, 200) : "";
@@ -1222,6 +1248,78 @@ function jobsScreens(React, store, helpers = {}) {
       && !updates.length && !resolvedThreads.length && !links.length && !jobRev.items.length && !reports.count && !runs.length);
     const linkButton = quickLink && quickLink !== pendingThread && !nothingYet
       ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setPendingThread(quickLink) }, "Add this conversation")) : null;
+    // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
+    const conversations = resolvedThreads.length > 0
+      ? h(ui.Section, { title: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel", glyph: "message" },
+          navFailure
+            ? h(ui.Notice, {
+                title: navFailure.reason === "malformed_thread"
+                  ? "That link is broken"
+                  : "Couldn't open that conversation",
+              },
+                h(ui.Stack, { gap: 2 },
+                  ui.Line(
+                    navFailure.reason === "malformed_thread"
+                      ? `${navFailure.target.title || navFailure.target.label} can't be found. Nothing here has changed.`
+                      : `${navFailure.target.title || navFailure.target.label} didn't open. You may not be in that channel.`,
+                  ),
+                  h(ui.Actions, null,
+                    h(ui.Button, { size: "sm", variant: "outline", onClick: () => openChannelKeepJob(navFailure.target) }, "Retry"),
+                    navFailure.canOpenChannel
+                      ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openChannelKeepJob(navFailure.target, { channelOnly: true }) }, `Open ${navFailure.target.label || "channel"}`)
+                      : null,
+                    h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
+            : null,
+          h(ui.ListGroup, null,
+            ...(canEmbedThread && embeddable.length > 0
+              ? shownThreads.map((item) => {
+                  const isActive = Boolean(activeThread && activeThread.key === item.key);
+                  return h(ui.SelectRow, {
+                    key: item.key,
+                    title: item.title || item.label,
+                    subtitle: threadSubtitle(item),
+                    chips: compactChips(threadChips(item)),
+                    meta: isActive ? "Open" : threadWhen(item),
+                    selected: isActive,
+                    onOpen: () => openThreadOrEmbed(item),
+                  });
+                })
+              : shownThreads.map((item) => {
+                  const isHere = Boolean(
+                    currentConv?.channelId === item.channelId
+                    && (item.messageId ? currentConv.rootId === item.messageId : !currentConv.rootId),
+                  );
+                  return h(ui.SelectRow, {
+                    key: item.key,
+                    title: item.title || item.label,
+                    subtitle: threadSubtitle(item),
+                    meta: threadWhen(item),
+                    selected: isHere,
+                    chips: compactChips(threadChips(item, isHere)),
+                    onOpen: openChannel || openChannelBesidePanel
+                      ? () => openChannelKeepJob(item)
+                      : openExternal && item.url ? () => openExternal(item.url) : undefined,
+                  });
+                }))),
+          shownThreads.length < resolvedThreads.length
+            ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllThreads(true) }, `Show all ${resolvedThreads.length}`)) : null,
+          jobChannels.length > 0 && (openChannel || openChannelBesidePanel) && resolvedThreads.some((item) => item.messageId)
+            ? h(ui.Actions, null,
+                jobChannels.length === 1
+                  ? h(ui.Button, {
+                      size: "sm",
+                      variant: "subtle",
+                      onClick: () => openChannelKeepJob({ channelId: jobChannels[0].channelId }),
+                    }, "Start a conversation")
+                  : h(ui.Pill, {
+                      label: "Channel to start a conversation in",
+                      placeholder: "Start a conversation in…",
+                      value: "",
+                      options: jobChannels.map((ch) => ({ id: ch.channelId, label: ch.label })),
+                      onChange: (channelId) => { if (channelId) openChannelKeepJob({ channelId }); },
+                    }))
+            : null)
+      : null;
     const briefContent = h(ui.Stack, { gap: 4 },
       linkDraft?.url
         ? h(ui.Notice, { title: `Attach ${linkDraft.channelName ? `#${linkDraft.channelName.replace(/^#/, "")}` : "Buzz"} conversation to this job?` },
@@ -1267,6 +1365,7 @@ function jobsScreens(React, store, helpers = {}) {
         ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine),
             briefLine !== brief ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", "aria-expanded": showBrief, onClick: () => setShowBrief((v) => !v) }, showBrief ? "Show less" : "Show more")) : null)
         : null,
+      facts,
       // What went wrong last time comes before when it runs next.
       recurringStatus?.latestAttempt ? h(ui.Callout, {
         tone: recurringStatus.latestAttempt.alert ? "bad" : recurringStatus.latestAttempt.value === "In progress" ? "moving" : "off",
@@ -1303,8 +1402,6 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       isProject && blocked && !openQuestions.length ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
         action: h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => change("active") }, "No longer stuck") }) : null,
-      // Reviews lead while one needs a decision or a finish; once all are decided they sit below the latest news.
-      reviewsNeedYou ? reviewsSection : null,
       // Open questions & blockers: full-width cards with actions cleanly below the text,
       // resolved ones fold with the history below.
       (openQuestions.length > 0 || resolving || recentResolved)
@@ -1333,7 +1430,7 @@ function jobsScreens(React, store, helpers = {}) {
               : null,
             openQuestions.length > 0
               ? h(ui.Stack, { gap: 2 },
-                  ...openQuestions.map((u) => {
+                  ...shownQuestions.map((u) => {
                     const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
                     const note = jobsNoteLine(u.body, 220);
                     const open = openNote === u.id;
@@ -1348,7 +1445,8 @@ function jobsScreens(React, store, helpers = {}) {
                           note.more ? h(ui.Button, { key: "note", size: "sm", variant: "ghost", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Show less" : "Show more") : null),
                       }),
                       open ? h(ui.ContextBox, { label: u.kind === "blocker" ? "The whole problem" : "The whole question" }, fullNote(jobsWithoutIds(u.body), session)) : null);
-                  }))
+                  }),
+                  shownQuestions.length < openQuestions.length ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllQuestions(true) }, `Show all ${openQuestions.length} open questions and problems`)) : null)
               : null)
         : null,
       quickLink && quickLink === pendingThread
@@ -1358,14 +1456,9 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmThread }, "Add it"),
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setPendingThread(null) }, "Cancel")))
         : null,
-      said || recent.length ? h(ui.Section, { title: "Latest update", glyph: "circleDot" }, h(ui.ListGroup, null,
-        said ? h(ui.SelectRow, {
-          key: "said",
-          title: jobsSanitizeLine(said.live.text, 90) || "New message",
-          subtitle: [said.live.name, said.title, workAgo(said.live.at, now())].filter(Boolean).join(" · "),
-          onOpen: () => openThreadOrEmbed(said),
-        }) : null,
-        ...recent.map(activityRow))) : null,
+      recent.length ? h(ui.Section, { title: "Latest update", glyph: "circleDot" }, h(ui.ListGroup, null, ...recent.map(activityRow))) : null,
+      isProject ? conversations : null,
+      isProject ? reviewsSection : null,
       nothingYet
         ? h(ui.Stack, { gap: 4 },
             full.instructions && jobsNoteLine(full.instructions, 4000).line !== brief
@@ -1400,87 +1493,9 @@ function jobsScreens(React, store, helpers = {}) {
       // A run that published the report above would only say it again.
       shownRun ? h(ui.Section, { title: pickedRun && pickedRun !== newestRun ? "This run" : "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
-      reviewsNeedYou ? null : reviewsSection,
-      // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
-      resolvedThreads.length > 0
-        ? h(ui.Section, { title: resolvedThreads.some((item) => item.messageId) ? "Conversations" : "Channel", glyph: "message" },
-            navFailure
-              ? h(ui.Notice, {
-                  title: navFailure.reason === "malformed_thread"
-                    ? "That link is broken"
-                    : "Couldn't open that conversation",
-                },
-                  h(ui.Stack, { gap: 2 },
-                    ui.Line(
-                      navFailure.reason === "malformed_thread"
-                        ? `${navFailure.target.title || navFailure.target.label} can't be found. Nothing here has changed.`
-                        : `${navFailure.target.title || navFailure.target.label} didn't open. You may not be in that channel.`,
-                    ),
-                    h(ui.Actions, null,
-                      h(ui.Button, { size: "sm", variant: "outline", onClick: () => openChannelKeepJob(navFailure.target) }, "Retry"),
-                      navFailure.canOpenChannel
-                        ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openChannelKeepJob(navFailure.target, { channelOnly: true }) }, `Open ${navFailure.target.label || "channel"}`)
-                        : null,
-                      h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
-              : null,
-            h(ui.ListGroup, null,
-              ...(canEmbedThread && embeddable.length > 0
-                ? shownThreads.map((item) => {
-                    const isActive = Boolean(activeThread && activeThread.key === item.key);
-                    return h(ui.SelectRow, {
-                      key: item.key,
-                      title: item.title || item.label,
-                      subtitle: threadSubtitle(item),
-                      chips: compactChips(threadChips(item)),
-                      meta: isActive ? "Open" : undefined,
-                      selected: isActive,
-                      onOpen: () => openThreadOrEmbed(item),
-                    });
-                  })
-                : shownThreads.map((item) => {
-                    const isHere = Boolean(
-                      currentConv?.channelId === item.channelId
-                      && (item.messageId ? currentConv.rootId === item.messageId : !currentConv.rootId),
-                    );
-                    return h(ui.SelectRow, {
-                      key: item.key,
-                      title: item.title || item.label,
-                      subtitle: threadSubtitle(item),
-                      selected: isHere,
-                      chips: compactChips(threadChips(item, isHere)),
-                      onOpen: openChannel || openChannelBesidePanel
-                        ? () => openChannelKeepJob(item)
-                        : openExternal && item.url ? () => openExternal(item.url) : undefined,
-                    });
-                  }))),
-            shownThreads.length < resolvedThreads.length
-              ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllThreads(true) }, `Show all ${resolvedThreads.length}`)) : null,
-            jobChannels.length > 0 && (openChannel || openChannelBesidePanel) && resolvedThreads.some((item) => item.messageId)
-              ? h(ui.Actions, null,
-                  jobChannels.length === 1
-                    ? h(ui.Button, {
-                        size: "sm",
-                        variant: "subtle",
-                        onClick: () => openChannelKeepJob({ channelId: jobChannels[0].channelId }),
-                      }, "Start a conversation")
-                    : h(ui.Pill, {
-                        label: "Channel to start a conversation in",
-                        placeholder: "Start a conversation in…",
-                        value: "",
-                        options: jobChannels.map((ch) => ({ id: ch.channelId, label: ch.label })),
-                        onChange: (channelId) => { if (channelId) openChannelKeepJob({ channelId }); },
-                      }))
-              : null)
-        : null,
+      isProject ? null : conversations,
+      isProject ? null : reviewsSection,
       linkButton,
-      goalLabels.length > 0 && openTab
-        ? h(ui.ListGroup, { label: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps" }, ...goalLabels.map((goal) => h(ui.SelectRow, {
-            key: goal.id || goal.path,
-            avatar: h(ui.GlyphTile, { glyph: "radar", tone: "green" }),
-            title: goal.title,
-            onOpen: () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }),
-          })))
-        : null,
       // Everything older in one place, closed until someone wants it.
       historyCount
         ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock", defaultOpen: showResolved },
@@ -1911,14 +1926,20 @@ function jobsScreens(React, store, helpers = {}) {
     const here = useWorkLiveReplies(React, session, compact && !jobId && currentConv?.rootId
       ? [{ channelId: currentConv.channelId, messageId: currentConv.rootId }] : []);
     const candidates = businessId ? store.goals(businessId).data : null;
+    const [, setLinked] = React.useState(0);
     React.useEffect(() => {
       if (!compact || jobId || !currentConv?.rootId || !candidates || view !== "jobs") return;
       let live = true;
-      const pending = workAllJobs(candidates).filter(j => j.threadCount > 0);
+      // Each job's conversations are read once, and again only when one was added: not at every refresh of the list.
+      const key = (job) => `${businessId}|${job.id}`;
+      const pending = workAllJobs(candidates).filter((job) => job.threadCount > 0 && linkedRead.get(key(job)) !== job.threadCount);
       async function readLinkedJobs() {
         while (live && pending.length) {
           const job = pending.shift();
-          await store.loadJob(businessId, job.id).catch(() => null);
+          const detail = await store.loadJob(businessId, job.id, { force: true, unseen: true }).catch(() => null);
+          if (!detail) continue;
+          linkedRead.set(key(job), job.threadCount);
+          if (live && workFindJobForThread({ unlinkedJobs: [job] }, () => detail, currentConv.channelId, currentConv.rootId, businessId, session)) setLinked((n) => n + 1);
         }
       }
       void readLinkedJobs();
@@ -1999,11 +2020,15 @@ function jobsScreens(React, store, helpers = {}) {
         value: view,
         items: [
           { value: "jobs", label: "Jobs" },
-          { value: "skills", label: "Skills" },
           ...(helpers.ActivityView ? [{ value: "activity", label: "Activity" }] : []),
         ],
         onChange: (next) => { setCreating(null); setView(next); },
       }));
+
+    // Skills are how agents know a job's steps: set up once and rarely opened, so a quiet line under the list, never a tab.
+    const skillsLink = h(ui.QuietLine, { glyph: "sparkles" }, "Skills are the steps agents follow on these jobs. ",
+      h(ui.Button, { size: "text", variant: "link", onClick: () => { setCreating(null); setView("skills"); } }, "See skills"));
+    const backToJobs = () => back(() => setView("jobs"));
 
     // Compact side-panel mode: clean single-column drill-in (also used when pinned beside a Buzz channel).
     if (compact) {
@@ -2037,8 +2062,7 @@ function jobsScreens(React, store, helpers = {}) {
         });
       }
       if (view === "skills") {
-        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
-          sectionTabs,
+        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
           h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
       }
       if (view === "activity" && helpers.ActivityView) {
@@ -2088,7 +2112,8 @@ function jobsScreens(React, store, helpers = {}) {
                   keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }));
                 }, false, businessReviews,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
-                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)));
+                  ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)),
+        counts.all ? skillsLink : null);
       return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
 
@@ -2147,6 +2172,7 @@ function jobsScreens(React, store, helpers = {}) {
         view === "jobs" && !creating && job.id === effectiveJobId,
         businessReviews,
       ));
+      listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }
 
     // Auto-collapse the outer Jobs list when an embedded Buzz thread is open so the
@@ -2201,8 +2227,7 @@ function jobsScreens(React, store, helpers = {}) {
     };
 
     if (view === "skills") {
-      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
-        sectionTabs,
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Skills", navigation: backToJobs() }) },
         h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
     }
     if (view === "activity" && helpers.ActivityView) {

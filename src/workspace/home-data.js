@@ -54,17 +54,22 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   };
 
   // Reads into `map[key]`; a failed refresh keeps the last good answer beside its error.
+  const ahead = new Set(); // reads nobody is showing yet
   // `quiet`: a refresh nobody asked for. What is on screen stays as it is until
   // the answer differs, and a passing failure says nothing.
   // `after`: start only once any read already under way has ended (it may predate a write).
-  const read = (map, kind, key, name, args, { force = false, quiet = false, after = false } = {}) => {
+  const read = (map, kind, key, name, args, { force = false, quiet = false, after = false, unseen = false } = {}) => {
     const state = entry(map, key);
     const flight = `${kind}:${key}`;
     if (after && inflight.has(flight)) {
       return inflight.get(flight).catch(() => {}).then(() => read(map, kind, key, name, args, { force: true, quiet }));
     }
     if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
-    const silent = quiet && Boolean(state.data);
+    // `unseen`: read ahead for a screen that isn't showing it, so nothing is drawn again for it.
+    const silent = unseen || (quiet && Boolean(state.data));
+    // A screen that opens onto a read already under way must still be told when it lands.
+    if (!unseen && ahead.has(flight) && inflight.has(flight)) return inflight.get(flight).finally(emit);
+    if (unseen && !inflight.has(flight)) ahead.add(flight);
     return dedup(flight, async () => {
       if (!silent) {
         state.loading = true;
@@ -74,7 +79,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
       let changed = !silent;
       try {
         const data = (await invoke(name, args)) ?? null;
-        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+        if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
@@ -86,7 +91,8 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
         throw error;
       } finally {
         if (!silent) state.loading = false;
-        if (changed) emit();
+        ahead.delete(flight);
+        if (changed && !unseen) emit();
       }
     });
   };
@@ -120,7 +126,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
             return state.data;
           }
           const nextGoals = synced.data?.goalsAndJobs ?? null;
-          if (state.error || JSON.stringify(nextGoals) !== JSON.stringify(state.data)) {
+          if (state.error || workDiffers(nextGoals, state.data)) {
             state.data = nextGoals;
             changed = true;
           }
@@ -138,7 +144,7 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
           return state.data;
         }
         const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
-        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+        if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
@@ -437,6 +443,13 @@ function screenAge(now = () => Date.now()) {
 
 /** After this long with no mouse, key or scroll in Buzz, nobody is taken to be looking. */
 const WORK_AWAY_MS = 5 * 60 * 1000;
+/** Whether a fresh answer says anything new. Each carries the time it was made, which alone is not news: drawing every
+ * list again for it, every few seconds, is what made a busy business slow. */
+function workDiffers(next, held) {
+  const told = (value) => JSON.stringify(value, (key, part) => (key === "asOf" ? undefined : part));
+  return told(next) !== told(held);
+}
+
 /** How often an open screen still reads while nobody is there, so a wall display stays roughly right. */
 const WORK_AWAY_REFRESH_MS = 5 * 60 * 1000;
 const WORK_TOUCHES = ["pointerdown", "pointermove", "keydown", "wheel"];
@@ -509,10 +522,11 @@ const WORK_LIVE_FILTERS = 3;
 
 /** The last thing said in each linked conversation, from messages the signed-in person can read in Buzz.
  * Nobody has to file an update for a job to show that people and agents are working on it. */
-export function workLiveReplies(events, session) {
+export function workLiveReplies(events, session, worth = null) {
   const latest = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.kind !== 9 || !Number.isFinite(event.created_at)) continue;
+    if (worth && !worth(event)) continue;
     const tags = Array.isArray(event.tags) ? event.tags : [];
     const channelId = tags.find((tag) => tag[0] === "h")?.[1];
     if (!channelId) continue;
@@ -528,9 +542,40 @@ export function workLiveReplies(events, session) {
   return latest;
 }
 
+/** Words worth quoting to someone about to decide: not their own, and not a bare "go" or "thanks". */
+export function workWorthQuoting(event, viewer = null) {
+  if (viewer && event?.pubkey === viewer) return false;
+  const words = String(event?.content ?? "").replace(/(?:https?|buzz|nostr):\S+|@[\w.-]+/g, " ").match(/[\p{L}\p{N}$%]+/gu) ?? [];
+  return words.length >= 4;
+}
+
+/** The message a job started from, when the signed-in person can read it in Buzz: who asked, when, and in what words. */
+function useWorkOpening(React, session, messageId) {
+  const [found, setFound] = React.useState(null);
+  React.useEffect(() => {
+    if (!messageId || typeof session?.observe !== "function") return undefined;
+    let open = true, asked = false, view = null, off = null;
+    const read = () => {
+      if (!open || !view) return;
+      const [message] = workLiveReplies((view.snapshot()?.events ?? []).filter((event) => event.id === messageId), session).values();
+      if (!message) return;
+      if (!message.name && !asked) { asked = true; void Promise.resolve(session.profiles?.ensure?.([message.pubkey])).then(read, () => {}); }
+      setFound({ messageId, message });
+    };
+    try {
+      view = session.observe([{ kinds: [9], ids: [messageId], limit: 1 }]);
+      off = view.subscribe(read);
+      void Promise.resolve(view.refresh()).then(read, () => {});
+      read();
+    } catch { /* An older Buzz, or too many open views: the job still says where it started. */ }
+    return () => { open = false; try { off?.(); view?.dispose?.(); } catch { /* Already gone with its session. */ } };
+  }, [session, messageId]);
+  return found?.messageId === messageId ? found.message : null;
+}
+
 /** Follows the newest message in each of these conversations while the screen is open. `opening`: a conversation
  * nobody has replied to yet gives the message that started it. */
-function useWorkLiveReplies(React, session, threads, { opening = false } = {}) {
+function useWorkLiveReplies(React, session, threads, { opening = false, worth = null, deep = 1 } = {}) {
   const wanted = threads.filter((thread) => thread.channelId && thread.messageId).slice(0, WORK_LIVE_THREADS);
   const key = wanted.map((thread) => `${thread.channelId}:${thread.messageId}`).sort().join(",");
   const [replies, setReplies] = React.useState(null);
@@ -538,12 +583,12 @@ function useWorkLiveReplies(React, session, threads, { opening = false } = {}) {
     if (!key || typeof session?.observe !== "function") { setReplies(null); return undefined; }
     const filters = key.split(",").map((entry) => {
       const at = entry.lastIndexOf(":");
-      return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: 1 };
+      return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: deep };
     });
     if (opening) filters.push({ kinds: [9], ids: key.split(",").map((entry) => entry.slice(entry.lastIndexOf(":") + 1)), limit: filters.length });
     const views = [], offs = [];
     let asked = "", open = true;
-    const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session);
+    const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session, worth);
     const read = () => {
       if (!open) return;
       const map = latest();

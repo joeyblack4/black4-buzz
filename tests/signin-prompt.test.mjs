@@ -672,7 +672,7 @@ test("idle (HTTP 403 signin_idle): signed in still, every surface offers Approve
     assert.equal(button(view, "Sign in to Black 4"), null, "not signed out");
   }
   assert.ok(button(app.settings(), "Sign out"), "Sign out stays possible");
-  for (const view of [app.panel(), app.workspace()]) assert.ok(button(view, "Sign out"), "and from Reviews too, not only Settings");
+  for (const view of [app.panel(), app.workspace()]) assert.ok(button(view, "Sign out") ?? find(view, (n) => n.props?.role === "menuitem" && /^Sign out/.test(texts(n).join(""))), "and from Reviews too, not only Settings");
   assert.match(app.badge().props["aria-label"], /Approve your Black 4 sign-in/);
   assert.equal(device.get(KEY), kept, "kept");
   assert.deepEqual(app.opened, []);

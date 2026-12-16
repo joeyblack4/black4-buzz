@@ -778,6 +778,25 @@ export function workJobThreads(detail, businessId, session, jobId) {
   ];
 }
 
+/** The agent that last worked on a job and when: its last run, or the newest note an agent filed. */
+export function jobWorkedBy(job, full, updates = []) {
+  const run = full?.lastRun?.agent ? { name: full.lastRun.agent, at: full.lastRun.finishedAt ?? full.lastRun.startedAt ?? full.lastRun.at ?? null }
+    : job?.lastResult?.agent ? { name: job.lastResult.agent, at: job.lastResult.at ?? null } : null;
+  const note = updates.filter((update) => update?.agent && update.createdAt).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  const filed = note ? { name: note.agent, at: note.createdAt } : null;
+  const when = (entry) => Date.parse(entry?.at ?? "") || 0;
+  const last = run && filed ? (when(filed) > when(run) ? filed : run) : run ?? filed;
+  // An id is not a name anyone knows.
+  return last && !/^(?:act|usr|agent)_[a-zA-Z0-9]{4,}$/.test(last.name) ? last : null;
+}
+
+/** The person who answers for a job: its reviewer, else whoever set it up. */
+export function jobOwnerName(job, reviewer, viewerEmail = null) {
+  const email = String(reviewer?.email ?? (reviewer ? "" : job?.owner) ?? "").trim();
+  const name = String(reviewer?.name ?? "").trim() || email;
+  return email && viewerEmail && email.toLowerCase() === String(viewerEmail).toLowerCase() ? `${name === email ? "You" : `${name} (you)`}` : name;
+}
+
 function workFindJobForThread(data, jobDetailLookup, channelId, messageId, businessId = data?.businessId, session = null) {
   if (!channelId) return null;
   const jobs = workAllJobs(data);

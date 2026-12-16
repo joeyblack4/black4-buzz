@@ -31927,6 +31927,7 @@ export function companyPeople(access, viewerEmail = null) {
     const you = !!me && companyEmail(m.email) === me;
     const leaving = m.status === "removal_pending";
     return { id: m.id, userId: m.workosUserId, email: m.email, name: m.name?.trim() || m.email, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), jobTitle: m.jobTitle?.trim() || null,
+      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
       you, leaving, onlyAdmin: admins.length === 1 && admins[0].id === m.id, editable: m.status === "active" && !you,
       seen: leaving ? "Being removed" : m.status !== "active" ? "Joining" : m.lastSignInAt ? `Signed in ${reviewsTabFormatAge(m.lastSignInAt)}` : "Hasn't signed in yet" };
   }).sort((a, b) => a.name.localeCompare(b.name));
@@ -31934,6 +31935,45 @@ export function companyPeople(access, viewerEmail = null) {
     status: i.status, words: companyInvitationWords(i), tools: i.tools ?? { all: true, allowed: [] }, jobTitle: i.jobTitle?.trim() || null, canResend: ["pending", "expired"].includes(i.status) }))
     .sort((a, b) => a.email.localeCompare(b.email));
   return { people, invited, hasAdmin: admins.length > 0 || invited.some((i) => i.role === "business-admin" && ["pending", "accepted"].includes(i.status)) };
+}
+
+/** Agents working for the company (team seats and person-bound agents), merged by agentKey. */
+export function companyAgents(access, bindings) {
+  const byKey = new Map();
+  const seats = Array.isArray(access?.memberships) ? access.memberships.filter((m) => m?.agent?.agentKey && m.status !== "inactive") : [];
+  for (const m of seats) {
+    const key = m.agent.agentKey;
+    const ownTools = (access?.toolAccess?.people ?? []).find((p) => p.workosUserId === m.workosUserId) ?? null;
+    byKey.set(key, {
+      agentKey: key,
+      label: m.agent.label?.trim() || m.name?.trim() || `Agent ${key.slice(0, 8)}`,
+      worksFor: "team",
+      principalEmail: m.email || null,
+      seated: true,
+      seatMembershipId: m.id,
+      tools: ownTools ?? { all: true, allowed: [], readOnly: [] },
+      revision: null,
+      lastUsedAt: m.lastSignInAt ?? null,
+      inEffect: m.status === "active",
+    });
+  }
+  const rows = Array.isArray(bindings) ? bindings.filter((b) => b?.agentKey && !b.revokedAt) : [];
+  for (const b of rows) {
+    const prev = byKey.get(b.agentKey);
+    byKey.set(b.agentKey, {
+      agentKey: b.agentKey,
+      label: b.label?.trim() || prev?.label || `Agent ${b.agentKey.slice(0, 8)}`,
+      worksFor: b.worksFor || prev?.worksFor || "team",
+      principalEmail: b.principal?.email || prev?.principalEmail || null,
+      seated: Boolean(prev?.seated || b.worksFor === "team"),
+      seatMembershipId: prev?.seatMembershipId ?? null,
+      tools: b.tools ?? prev?.tools ?? { all: true, allowed: [], readOnly: [] },
+      revision: b.revision ?? null,
+      lastUsedAt: b.lastUsedAt ?? prev?.lastUsedAt ?? null,
+      inEffect: typeof b.inEffect === "boolean" ? b.inEffect : (prev?.inEffect ?? true),
+    });
+  }
+  return [...byKey.values()].sort((a, b) => a.label.localeCompare(b.label));
 }
 
 /** The connected tools a person can be given, without Black 4's own warehouse. `null`: they couldn't be read. */
@@ -31969,12 +32009,12 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
 /** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, brand, item, group } = params;
-  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone"].includes(view) ? { view } : {}) } : { section: "roles" };
+  const { section, view, person, invitation, request, agent, brand, item, group } = params;
+  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
   if (section === "roles" || !manage) return { section: "roles" };
-  return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : view === "invite" ? { view } : {};
+  return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
 }
 
 /** A failed call as one sentence a person can act on. */
@@ -31995,7 +32035,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, dataAccess: null, dataError: null, reading: 0, readingData: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -32004,7 +32044,11 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   async function load(businessId) {
     const s = stateOf(businessId), read = ++s.reading;
     emit();
-    const [access, asked] = await Promise.allSettled([ask("list_customer_access", { businessId }), ask("list_access_requests", { businessId })]);
+    const [access, asked, bound] = await Promise.allSettled([
+      ask("list_customer_access", { businessId }),
+      ask("list_access_requests", { businessId }),
+      ask("list_agent_bindings", { businessId }),
+    ]);
     if (read !== s.reading) return;
     if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) { s.access = access.value; s.error = null; }
     else {
@@ -32013,6 +32057,8 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     }
     if (asked.status === "fulfilled" && Array.isArray(asked.value?.requests)) { s.requests = asked.value.requests; s.requestsError = null; }
     else s.requestsError = "Black 4 couldn't check who asked to join.";
+    if (bound.status === "fulfilled" && Array.isArray(bound.value?.bindings)) { s.bindings = bound.value.bindings; s.bindingsError = null; }
+    else s.bindingsError = null;
     emit();
   }
 
@@ -32031,7 +32077,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   async function change(businessId, key, run) {
     const s = stateOf(businessId);
     if (s.busy) return { ok: false };
-    s.busy = key; s.notice = null; emit();
+    s.busy = key; s.notice = null; s.lastCancelledInvite = null; emit();
     let outcome;
     try { outcome = { ok: true, value: await run(s) }; }
     catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
@@ -32045,7 +32091,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     stateOf, load, loadDataAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
     /** Sends each invitation in turn and reports the ones that didn't go. Losing the connection stops the rest,
      * and an address that then shows as invited did go: the answer was lost, not the invitation. */
     async invite(businessId, { emails, role, tools, jobTitle = "", request = null }) {
@@ -32082,8 +32128,23 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     }),
     cancelInvitation: (businessId, invitation) => change(businessId, `cancel:${invitation.id}`, async (s) => {
       await ask("revoke_customer_access", { businessId, invitationId: invitation.id });
+      s.lastCancelledInvite = { email: invitation.email, role: invitation.role, tools: invitation.tools, jobTitle: invitation.jobTitle };
       s.notice = { tone: "done", text: `Cancelled ${invitation.email}'s invitation. Their link no longer works.` };
     }),
+    undoCancelInvitation: (businessId) => {
+      const saved = stateOf(businessId).lastCancelledInvite;
+      if (!saved) return Promise.resolve({ ok: false });
+      return change(businessId, "undo-cancel", async (s) => {
+        await ask("invite_customer_admin", {
+          businessId,
+          email: saved.email,
+          role: saved.role,
+          ...(saved.tools ? { tools: saved.tools } : {}),
+          ...(saved.jobTitle ? { jobTitle: saved.jobTitle } : {}),
+        });
+        s.notice = { tone: "done", text: `Sent ${saved.email} a fresh invitation.` };
+      });
+    },
     decline: (businessId, request) => change(businessId, `decline:${request.id}`, async (s) => {
       await ask("decline_access_request", { businessId, requestId: request.id });
       s.notice = { tone: "done", text: `Declined ${request.email}'s request.` };
@@ -32091,6 +32152,28 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     setRole: (businessId, person, role) => change(businessId, `role:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, role });
       s.notice = { tone: "done", text: `${person.name} is now ${companyRole(role).a}.` };
+    }),
+    setBuildAgents: (businessId, person, buildAgents) => change(businessId, `build-agents:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, buildAgents });
+      s.notice = { tone: "done", text: buildAgents ? `${person.name} can now build agents.` : `${person.name} can no longer build agents.` };
+    }),
+    setAgentTools: (businessId, agent, tools) => change(businessId, `agent-tools:${agent.agentKey}`, async (s) => {
+      const cap = tools?.all
+        ? { all: true }
+        : { all: false, allowed: Array.isArray(tools?.allowed) ? tools.allowed : [], readOnly: Array.isArray(tools?.readOnly) ? tools.readOnly : [] };
+      await ask("set_agent_binding", {
+        agentKey: agent.agentKey,
+        worksFor: agent.worksFor,
+        businessId,
+        ...(agent.worksFor === "person" && agent.principalEmail ? { personEmail: agent.principalEmail } : {}),
+        ...(agent.label ? { label: agent.label } : {}),
+        tools: cap,
+      });
+      s.notice = { tone: "done", text: `Saved tools for ${agent.label}.` };
+    }),
+    unseatAgent: (businessId, agent) => change(businessId, `unseat:${agent.agentKey}`, async (s) => {
+      await ask("unseat_agent", { businessId, agentKey: agent.agentKey });
+      s.notice = { tone: "done", text: `Removed ${agent.label}'s seat.` };
     }),
     setJobTitle: (businessId, person, title) => change(businessId, `title:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });
@@ -32201,7 +32284,7 @@ const companySameData = (a, b) => (!a || !b) ? a === b : a.all === b.all && (a.a
 /** Every tool or chosen ones, and how far each goes. `mine`: what the Admin holds (`companyMyLevels`); `groups`: what already comes another way. */
 function companyToolPicker(React) {
   const h = React.createElement, ui = buzzUi(React);
-  return function ToolPicker({ title = "Tools they can use", subtitle = "Their agents get the same access they do.", tools, value, onChange, disabled, mine = null, groups = [], unread = "Black 4 couldn't read your tools just now." }) {
+  return function ToolPicker({ title = "Tools they can use", subtitle = "Their agents get the same access they do.", tools, value, onChange, disabled, mine = null, groups = [], allowReports = true, unread = "Black 4 couldn't read your tools just now." }) {
     const everything = groups.find((group) => group.all);
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title, subtitle }),
@@ -32212,10 +32295,12 @@ function companyToolPicker(React) {
       value.all ? null : !tools ? ui.Line(unread) : !tools.length ? ui.Line("No tools are connected yet.")
         : h(ui.Stack, { gap: 2 }, h(ui.Group, null, ...tools.map((tool) => {
           const logo = bindingToolLogo(tool.id, tool.label, tool.provider), level = companyLevelOf(value, tool);
+          const rawOpts = companyLevelOptions(tool, level, mine);
+          const opts = allowReports ? rawOpts : rawOpts.filter((o) => o.id !== "reports");
           return h(ui.Row, { key: tool.id, icon: logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: tool.label }) : h(ui.GlyphTile, { glyph: "key", label: tool.label }), title: tool.label,
             description: (everything ? null : companyThroughGroups(groups, tool)) ?? undefined,
-            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: level, options: companyLevelOptions(tool, level, mine), disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
-        })), ui.Line("Reports only means loaded data, never the live tool.")));
+            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: !allowReports && level === "reports" ? "read" : level, options: opts, disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
+        })), allowReports ? ui.Line("Reports only means loaded data, never the live tool.") : null));
   };
 }
 
@@ -32308,24 +32393,41 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
 
   function PeopleList({ businessId, state, list, open }) {
     const [query, setQuery] = React.useState("");
+    const [filter, setFilter] = React.useState("all");
     const wanted = query.trim().toLowerCase();
     const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
-    const people = list.people.filter((p) => match(p.name, p.email, p.roleName, p.jobTitle));
-    const invited = list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle));
-    if (!list.people.length && !list.invited.length) {
+    const agents = companyAgents(state.access, state.bindings);
+    const people = list.people.filter((p) => (filter === "all" || (filter === "admins" && p.role === "business-admin")) && match(p.name, p.email, p.roleName, p.jobTitle));
+    const invited = (filter === "all" || filter === "invited") ? list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle)) : [];
+    const shownAgents = (filter === "all" || filter === "agents") ? agents.filter((a) => match(a.label, a.principalEmail, a.worksFor, a.agentKey)) : [];
+    if (!list.people.length && !list.invited.length && !agents.length) {
       return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
         h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
           action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
     }
+    const showFilters = list.people.length + list.invited.length + agents.length > 0;
+    const filterItems = [
+      { value: "all", label: "All" },
+      { value: "admins", label: `Admins (${list.people.filter((p) => p.role === "business-admin").length})` },
+      ...(list.invited.length ? [{ value: "invited", label: `Invited (${list.invited.length})` }] : []),
+      ...(agents.length ? [{ value: "agents", label: `Agents (${agents.length})` }] : []),
+    ];
     return h(ui.Stack, { gap: 4 },
       h(Waiting, { businessId, state, open }),
-      list.people.length + list.invited.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person", value: query, onChange: setQuery }) : null,
-      people.length ? h(ui.ListGroup, { label: "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id, avatar: face(p.name), title: p.you ? `${p.name} (you)` : p.name,
+      showFilters && filterItems.length > 2
+        ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
+        : null,
+      list.people.length + list.invited.length + agents.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person or agent", value: query, onChange: setQuery }) : null,
+      people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id, avatar: face(p.name), title: p.you ? `${p.name} (you)` : p.name,
         subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: p.roleName, quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
       invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id, avatar: face(i.email), title: i.email, subtitle: i.words, meta: i.roleName,
         onOpen: () => open({ invitation: i.id }) }))) : null,
-      wanted && !people.length && !invited.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
-      ui.Line("Black 4's own team runs the account with you and always has access. Your agents are in Team Agents."));
+      shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey, avatar: h(ui.GlyphTile, { glyph: "sparkles", label: a.label }),
+        title: a.label, subtitle: [a.worksFor === "team" ? "Team seat" : a.principalEmail ? `Works for ${a.principalEmail}` : "Agent", a.lastUsedAt ? `Active ${reviewsTabFormatAge(a.lastUsedAt)}` : null].filter(Boolean).join(" · "),
+        meta: companyToolWords(a.tools, companyTools(state.access)), onOpen: () => open({ agent: a.agentKey }) }))) : null,
+      wanted && !people.length && !invited.length && !shownAgents.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
+      !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length ? ui.Caption("Nothing in this view.") : null,
+      ui.Line("Black 4's own team runs the account with you and always has access."));
   }
 
   function Invite({ businessId, state, list, request, open, onDraft }) {
@@ -32392,6 +32494,16 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [`They're ${companyRole(person.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
           yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
       !person.editable ? null : h(JobTitle, { key: person.jobTitle ?? "", businessId, state, person, onDraft }),
+      person.leaving ? null : h(ui.Group, null,
+        h(ui.SwitchRow, {
+          label: "Can build agents",
+          description: person.role === "business-admin"
+            ? "Admins can always set up their own assistant in Buzz."
+            : "Lets them set up their own assistant in Buzz. Setting one up for the team still needs an Admin.",
+          checked: person.role === "business-admin" || !!person.buildAgents,
+          disabled: busy || !person.editable || person.role === "business-admin",
+          onCheckedChange: (checked) => { void store.setBuildAgents(businessId, person, checked); },
+        })),
       person.leaving ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
@@ -32417,6 +32529,41 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         : asking === "cancel" ? h(Confirm, { title: `Cancel ${invitation.email}'s invitation?`, lines: ["The link in their email stops working. You can invite them again."], yes: "Cancel invitation", no: "Keep it", danger: true, state, loading: state.busy === `cancel:${invitation.id}`,
           onYes: () => finish(store.cancelInvitation(businessId, invitation)), onNo: () => ask(null) })
         : h(ui.Actions, null, invitation.canResend ? small("Send again", () => ask("resend"), { disabled: busy }) : null, small("Cancel invitation", () => ask("cancel"), { variant: "ghost", disabled: busy })));
+  }
+
+  function AgentDetail({ businessId, state, agent, open, onDraft }) {
+    const tools = companyTools(state.access);
+    const saved = companyToolSelection(agent.tools, tools);
+    const [toolDraft, setTools] = React.useState(null);
+    const [removing, setRemoving] = React.useState(false);
+    const chosen = toolDraft ?? saved;
+    const changed = !companySameTools(chosen, saved);
+    const busy = !!state.busy;
+    const mine = companyMyLevels(state.access, viewerEmail, staff);
+    React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
+    const save = async () => {
+      const result = await store.setAgentTools(businessId, agent, chosen);
+      if (result.ok) setTools(null);
+    };
+    const removeSeat = async () => {
+      const result = await store.unseatAgent(businessId, agent);
+      if (result.ok) open({}, { keepNotice: true });
+    };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, {
+        icon: h(ui.GlyphTile, { glyph: "sparkles", label: agent.label }),
+        title: agent.label,
+        description: [agent.worksFor === "team" ? "Team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
+      })),
+      h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: setTools, disabled: busy, mine, allowReports: false }),
+      h(Problem, { state }),
+      changed ? h(ui.Actions, null,
+        h(ui.Button, { variant: "prominent", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
+        small("Cancel", () => setTools(null), { variant: "ghost", disabled: busy })) : null,
+      agent.seated ? (removing
+        ? h(Confirm, { title: `Remove ${agent.label}'s seat?`, lines: ["Its next request will be refused and its seat account removed."], yes: "Remove seat", no: "Keep it", danger: true, state,
+            loading: state.busy === `unseat:${agent.agentKey}`, onYes: removeSeat, onNo: () => { store.dismiss(businessId); setRemoving(false); } })
+        : h(ui.Actions, null, small("Remove seat", () => { store.dismiss(businessId); setRemoving(true); }, { variant: "ghost", disabled: busy }))) : null);
   }
 
   function Roles({ list }) {
@@ -32454,10 +32601,14 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       const invitation = list.invited.find((i) => i.id === place.invitation);
       return invitation ? h(Invitation, { key: invitation.id, ...shared, invitation }) : gone("This invitation isn't open any more");
     }
+    if (place.agent) {
+      const agent = companyAgents(state.access, state.bindings).find((a) => a.agentKey === place.agent);
+      return agent ? h(AgentDetail, { key: agent.agentKey, ...shared, agent, onDraft }) : gone("This agent isn't in the company any more");
+    }
     return h(PeopleList, shared);
   }
 
-  function CompanyView({ businessId, params = {}, openExternal, openTab, registerCommands }) {
+  function CompanyView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
     const [place, setPlace] = React.useState(() => companyPlace(params, manage));
@@ -32471,8 +32622,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       return () => registerCommands(null);
     }, [registerCommands, place, draft]);
     const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
-    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation
-      ? { title: place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : "Invite", ...(place.person && place.view === "tools" ? { back: "Person", to: { person: place.person } } : { back: "People", to: {} }) } : null;
+    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent
+      ? { title: place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite", ...(place.person && place.view === "tools" ? { back: "Person", to: { person: place.person } } : { back: "People", to: {} }) } : null;
     const ready = !!state.access?.binding, notice = state.notice;
     // Someone who can't manage people gets no empty People tab.
     const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
@@ -32482,8 +32633,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       inside || tabs.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: tabs.map((s) => ({ value: s.id, label: s.label })),
         onChange: (id) => open(id === "people" ? {} : { section: id }) })),
       // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
-      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
-        !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, copyText, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
+        !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
+          : state.lastCancelledInvite ? h(ui.Actions, null, ui.Line(notice.text, { role: "status" }), small("Undo", () => { void store.undoCancelInvitation(businessId); }, { loading: state.busy === "undo-cancel", disabled: !!state.busy }))
+          : ui.Line(notice.text, { role: "status" }),
         section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
         manage ? null : ui.Line("Admins at your company invite people and change their roles."),
         section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
@@ -32571,6 +32724,20 @@ function accessCanGrantArea(ownAccess, areaId) {
   return Array.isArray(ownAccess.areas) && ownAccess.areas.includes(areaId);
 }
 
+const ACCESS_REFUSAL_CODE = /read_only|readonly|forbidden|denied|not_allowed|not_permitted|unauthori[sz]ed|refused|no_access|requires_approval|review_required/i;
+
+/** Classify an access-log call: succeeded, refused (policy working), or failed (unexpected error). */
+function accessLogOutcome(entry) {
+  if (entry?.outcome === "ok") return "succeeded";
+  return entry?.code && ACCESS_REFUSAL_CODE.test(entry.code) ? "refused" : "failed";
+}
+
+/** Narrow loaded log entries to all calls or only calls that did not succeed. */
+function accessLogFilter(entries, filter = "all") {
+  const list = Array.isArray(entries) ? entries : [];
+  return filter === "failed" ? list.filter((e) => e?.outcome !== "ok") : list;
+}
+
 /** Format one access-log row into readable title, subtitle and meta. */
 function accessLogRow(entry, memberMap) {
   const who = entry?.workosUserId
@@ -32580,15 +32747,102 @@ function accessLogRow(entry, memberMap) {
       : "Unknown caller";
   const actor = entry?.agentKey ? `${who} (via agent)` : who;
   const ms = Number.isFinite(entry?.ms) ? `${entry.ms} ms` : null;
-  const status = entry?.outcome === "error" ? (entry.code ? `Error (${entry.code})` : "Error") : "OK";
+  const outcome = accessLogOutcome(entry);
+  const status = outcome === "succeeded"
+    ? "OK"
+    : outcome === "refused"
+      ? (entry.code ? `Refused (${entry.code})` : "Refused")
+      : (entry.code ? `Failed (${entry.code})` : "Failed");
   const subtitle = [actor, entry?.effect, status, ms].filter(Boolean).join(" · ");
   return {
     id: entry?.id || `${entry?.at}:${entry?.operation}`,
     title: entry?.operation || "Tool call",
     subtitle,
     meta: entry?.at ? reviewsTabFormatAge(entry.at) : "",
+    outcome,
     failed: entry?.outcome === "error",
   };
+}
+
+/** Validate optional YYYY-MM-DD date filters for record export. */
+function accessExportDateProblem({ from = "", to = "" } = {}) {
+  const iso = /^\d{4}-\d{2}-\d{2}$/;
+  const f = String(from ?? "").trim();
+  const t = String(to ?? "").trim();
+  if (f && !iso.test(f)) return "Use YYYY-MM-DD for the start date.";
+  if (t && !iso.test(t)) return "Use YYYY-MM-DD for the end date.";
+  if (f && t && f > t) return "Start date must be on or before the end date.";
+  return "";
+}
+
+/** Counts of sections inside an export_business_record response. */
+function accessExportSummary(record) {
+  if (!record || typeof record !== "object") return null;
+  const goals = Array.isArray(record.goals?.items) ? record.goals.items.length : 0;
+  const jobs = Array.isArray(record.jobs?.items) ? record.jobs.items.length : 0;
+  const runs = Array.isArray(record.jobs?.runs) ? record.jobs.runs.length : 0;
+  const ownSkills = Array.isArray(record.skills?.own) ? record.skills.own.length : 0;
+  const sharedSkills = Array.isArray(record.skills?.shared) ? record.skills.shared.length : 0;
+  const reviews = Array.isArray(record.reviews?.items) ? record.reviews.items.length : 0;
+  const apps = Array.isArray(record.managedApps?.apps) ? record.managedApps.apps.length : 0;
+  return { goals, jobs, runs, skills: ownSkills + sharedSkills, ownSkills, sharedSkills, reviews, apps };
+}
+
+/** Format an export_business_record payload into JSON, Markdown, or CSV for copy or download. */
+function accessFormatExport(record, format = "json") {
+  if (!record || typeof record !== "object") return { text: "", mime: "text/plain", ext: "txt" };
+  const slug = String(record.business?.id || "business").replace(/[^a-z0-9_-]+/gi, "-");
+  if (format === "markdown") {
+    const sum = accessExportSummary(record);
+    const lines = [
+      `# ${record.business?.name || "Business"} — Record Export`,
+      "",
+      `- Generated: ${record.generatedAt || ""}`,
+      `- Period: ${record.period?.from || "start"} to ${record.period?.to || "now"}`,
+      `- Review scope: ${record.reviewScope || "shared"}`,
+      `- Totals: ${sum.goals} goals, ${sum.jobs} jobs (${sum.runs} runs), ${sum.skills} skills, ${sum.reviews} reviews, ${sum.apps} apps`,
+      "",
+    ];
+    if (record.goals?.items?.length) {
+      lines.push("## Goals", "");
+      for (const g of record.goals.items) lines.push(`- **${g.title}** (${g.path})${g.description ? ` — ${g.description}` : ""}`);
+      lines.push("");
+    }
+    if (record.jobs?.items?.length) {
+      lines.push("## Jobs", "");
+      for (const j of record.jobs.items) lines.push(`- **${j.name}** [${j.status}]${j.schedule ? ` (${j.schedule})` : ""}`);
+      lines.push("");
+    }
+    if (record.skills?.own?.length || record.skills?.shared?.length) {
+      lines.push("## Skills", "");
+      for (const s of record.skills.own ?? []) lines.push(`- **${s.name}** (own, v${s.version}) — ${s.description}`);
+      for (const s of record.skills.shared ?? []) lines.push(`- **${s.name}** (shared · ${s.folder}) — ${s.description}`);
+      lines.push("");
+    }
+    if (record.reviews?.items?.length) {
+      lines.push("## Reviews", "");
+      for (const r of record.reviews.items) {
+        const count = Array.isArray(r.items) ? r.items.length : 0;
+        lines.push(`- **${r.title}** (${r.createdAt?.slice(0, 10) || ""}) · ${count} item${count === 1 ? "" : "s"}${r.voided ? " · voided" : ""}`);
+      }
+      lines.push("");
+    }
+    return { text: lines.join("\n"), mime: "text/markdown;charset=utf-8", ext: "md", filename: `${slug}-record.md` };
+  }
+  if (format === "csv") {
+    const esc = (v) => {
+      const s = String(v ?? "");
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const rows = [["kind", "id", "title", "status_or_path", "updated_at", "detail"]];
+    for (const g of record.goals?.items ?? []) rows.push(["goal", g.id, g.title, g.path, g.updatedAt, g.description ?? ""]);
+    for (const j of record.jobs?.items ?? []) rows.push(["job", j.id, j.name, j.status, j.updatedAt, j.schedule ?? ""]);
+    for (const s of record.skills?.own ?? []) rows.push(["skill_own", s.name, s.name, `v${s.version}`, s.updatedAt, s.description ?? ""]);
+    for (const s of record.skills?.shared ?? []) rows.push(["skill_shared", s.name, s.name, s.folder, "", s.description ?? ""]);
+    for (const r of record.reviews?.items ?? []) rows.push(["review", r.id, r.title, r.voided ? "voided" : "active", r.updatedAt, `${(r.items ?? []).length} items`]);
+    return { text: rows.map((r) => r.map(esc).join(",")).join("\n") + "\n", mime: "text/csv;charset=utf-8", ext: "csv", filename: `${slug}-record.csv` };
+  }
+  return { text: JSON.stringify(record, null, 2), mime: "application/json;charset=utf-8", ext: "json", filename: `${slug}-record.json` };
 }
 
 /** Validate a group draft before saving. Returns error string or "". */
@@ -32633,6 +32887,8 @@ function companyAccessStore(call, { companyStore = null } = {}) {
         logLoaded: false,
         logError: null,
         timezone: null,
+        exportRecord: null,
+        exportError: null,
         busy: null,
         notice: null,
         reading: 0,
@@ -32759,6 +33015,29 @@ function companyAccessStore(call, { companyStore = null } = {}) {
     }
   }
 
+  async function runExport(businessId, { from = "", to = "" } = {}) {
+    if (!businessId) return { ok: false };
+    const s = stateOf(businessId);
+    s.busy = "export";
+    s.exportError = null;
+    emit();
+    try {
+      const args = { businessId };
+      if (String(from ?? "").trim()) args.from = String(from).trim();
+      if (String(to ?? "").trim()) args.to = String(to).trim();
+      const res = await ask("export_business_record", args);
+      s.exportRecord = res;
+      s.exportError = null;
+      return { ok: true, record: res };
+    } catch (err) {
+      s.exportError = errText(err);
+      return { ok: false };
+    } finally {
+      s.busy = null;
+      emit();
+    }
+  }
+
   function dismiss(businessId) {
     const s = businesses.get(businessId);
     if (!s?.notice) return;
@@ -32775,6 +33054,7 @@ function companyAccessStore(call, { companyStore = null } = {}) {
     saveGroup,
     saveDefaultDataAccess,
     saveTimezone,
+    runExport,
     dismiss,
   };
 }
@@ -32992,10 +33272,12 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   }
 
   function AccessLogView({ businessId, state }) {
+    const [outcomeFilter, setOutcomeFilter] = React.useState("all");
     const members = accessMembers(state.access);
     const memberMap = new Map(members.map((m) => [m.userId, m]));
     const personOptions = [{ id: "", label: "Everyone" }, ...members.map((m) => ({ id: m.userId, label: m.name }))];
     const busy = state.busy === "log" || state.busy === "log:more";
+    const visible = accessLogFilter(state.log, outcomeFilter);
 
     React.useEffect(() => {
       if (!state.logLoaded && !busy && !state.logError) {
@@ -33011,27 +33293,113 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           options: personOptions,
           onChange: (next) => void store.loadLog(businessId, { person: next }),
         }),
+        h(ui.Pill, {
+          label: "Filter by outcome",
+          value: outcomeFilter,
+          options: [
+            { id: "all", label: "All calls" },
+            { id: "failed", label: "Failed & refused only" },
+          ],
+          onChange: setOutcomeFilter,
+        }),
         small("Refresh", () => void store.loadLog(businessId, { person: state.logPerson }), { loading: state.busy === "log", disabled: busy })),
       state.logError ? h(ui.Failure, { message: state.logError, retry: () => void store.loadLog(businessId, { person: state.logPerson }) }) : null,
       !state.logLoaded && busy ? h(ui.Skeleton, { layout: "list" }) : null,
-      state.logLoaded && !state.log.length
-        ? h(ui.EmptyState, { glyph: "list", title: "No activity recorded", description: "Tool calls made by people and agents appear here.", frame: "none" })
+      state.logLoaded && !visible.length
+        ? h(ui.EmptyState, {
+            glyph: "list",
+            title: outcomeFilter === "failed" && state.log.length ? "No failed or refused calls loaded" : "No activity recorded",
+            description: outcomeFilter === "failed" && state.log.length ? "Everything in the loaded log succeeded." : "Tool calls made by people and agents appear here.",
+            frame: "none",
+          })
         : null,
-      state.log.length
-        ? h(ui.Group, null, ...state.log.map((entry) => {
+      visible.length
+        ? h(ui.Group, null, ...visible.map((entry) => {
             const row = accessLogRow(entry, memberMap);
             return h(ui.Row, {
               key: row.id,
               title: row.title,
               description: row.subtitle,
               trailing: h(ui.Actions, null,
-                row.failed ? h(ui.Chip, { label: "Error", tone: "amber" }) : null,
+                row.outcome === "failed" ? h(ui.Chip, { label: "Failed", tone: "amber" }) : row.outcome === "refused" ? h(ui.Chip, { label: "Refused" }) : null,
                 row.meta ? ui.Caption(row.meta) : null),
             });
           }))
         : null,
       state.logNextBefore
         ? h(ui.Actions, null, small("Load older", () => void store.loadLog(businessId, { append: true }), { loading: state.busy === "log:more", disabled: busy }))
+        : null);
+  }
+
+  function ExportView({ businessId, state, copyText }) {
+    const [from, setFrom] = React.useState("");
+    const [to, setTo] = React.useState("");
+    const [format, setFormat] = React.useState("json");
+    const [copied, setCopied] = React.useState(false);
+    const busy = state.busy === "export";
+    const problem = accessExportDateProblem({ from, to });
+    const record = state.exportRecord;
+    const summary = accessExportSummary(record);
+    const formatted = record ? accessFormatExport(record, format) : null;
+
+    const doCopy = () => {
+      if (!formatted?.text || !copyText) return;
+      copyText(formatted.text);
+      setCopied(true);
+    };
+
+    const doDownload = () => {
+      if (!formatted?.text || typeof document === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) return;
+      const blob = new Blob([formatted.text], { type: formatted.mime });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = formatted.filename || "business-record.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+    };
+
+    return h(ui.Stack, { gap: 4 },
+      h(ui.SectionTitle, {
+        title: "Export business record",
+        subtitle: "Download or copy goals, jobs, runs, skills, Reviews and published apps for this business.",
+      }),
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "From date",
+          description: "Optional start date (YYYY-MM-DD) for runs and Reviews.",
+          trailing: h(ui.Input, { value: from, placeholder: "2026-01-01", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setFrom(e.target.value); } }),
+        }),
+        h(ui.Row, {
+          title: "To date",
+          description: "Optional end date (YYYY-MM-DD).",
+          trailing: h(ui.Input, { value: to, placeholder: "2026-12-31", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setTo(e.target.value); } }),
+        })),
+      h(ui.SegmentedField, {
+        label: "Format",
+        value: format,
+        disabled: busy,
+        items: [
+          { value: "json", label: "JSON" },
+          { value: "markdown", label: "Markdown" },
+          { value: "csv", label: "CSV" },
+        ],
+        onChange: (next) => { setCopied(false); setFormat(next); },
+      }),
+      problem ? ui.ErrorLine(problem) : null,
+      state.exportError ? h(ui.Failure, { message: state.exportError }) : null,
+      h(ui.Actions, null,
+        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
+        formatted && typeof document !== "undefined" ? small(`Download .${formatted.ext}`, doDownload, { disabled: busy }) : null),
+      summary ? h(ui.Group, null,
+        h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
+        h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),
+        h(ui.Row, { title: "Skills", trailing: ui.Value(`${summary.ownSkills} own · ${summary.sharedSkills} shared`) }),
+        h(ui.Row, { title: "Reviews", trailing: ui.Value(String(summary.reviews)) }),
+        h(ui.Row, { title: "Managed apps", trailing: ui.Value(String(summary.apps)) })) : null,
+      record?.reviews?.truncated || record?.jobs?.truncated
+        ? ui.Line("Some older runs or Reviews were trimmed to fit one export. Narrow the date range to export a slice in full.")
         : null);
   }
 
@@ -33137,6 +33505,11 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
             subtitle: "See every tool call made by people and agents in this company.",
             onOpen: () => open({ section: "access", view: "log" }),
           }),
+          h(ui.SelectRow, {
+            title: "Export business record",
+            subtitle: "Copy or download goals, jobs, skills and Reviews in JSON, Markdown or CSV.",
+            onOpen: () => open({ section: "access", view: "export" }),
+          }),
           canTimezone
             ? h(ui.SelectRow, {
                 title: "Reporting timezone",
@@ -33148,7 +33521,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function View(props) {
     useStore();
-    const { businessId, place, open, onDraft } = props;
+    const { businessId, place, open, onDraft, copyText } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
       return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
@@ -33164,6 +33537,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     }
     if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
     if (place.view === "log") return h(AccessLogView, { businessId, state });
+    if (place.view === "export") return h(ExportView, { businessId, state, copyText });
     if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
 
     return h(ui.Stack, { gap: 4 },
@@ -33177,6 +33551,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     if (place.group) return { title: "Edit group", back: "Access", to: { section: "access" } };
     if (place.view === "data-default") return { title: "Default data access", back: "Access", to: { section: "access" } };
     if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
+    if (place.view === "export") return { title: "Export record", back: "Access", to: { section: "access" } };
     if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };
     return null;
   };
@@ -33694,9 +34069,9 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
             opened && !archived ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("archive") }, "Archive") : null));
   }
 
-  function SignInForm({ businessId, state, openExternal, onDraft }) {
+  function SignInForm({ businessId, state, openExternal, copyText, onDraft }) {
     const now = state.signIn, published = now.branding;
-    const [draft, setDraft] = React.useState(null), [asking, setAsking] = React.useState(null);
+    const [draft, setDraft] = React.useState(null), [asking, setAsking] = React.useState(null), [copied, setCopied] = React.useState(false);
     // What this person is changing, as it was when they started.
     const opened = draft?.opened ?? now, kitLogo = opened.primaryLogo, busy = !!state.busy;
     const logo = draft?.logo ?? (published?.logoUrl ? "keep" : !published && kitLogo ? "kit" : "black4"), name = draft?.name ?? published?.displayName ?? businessName;
@@ -33706,9 +34081,13 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const save = async (input) => { const result = await store.saveSignIn(businessId, opened, input); setAsking(null); if (result.ok || ["workspace_branding_changed", "workspace_logo_changed"].includes(result.error?.serverCode)) setDraft(null); };
     const logos = [published?.logoUrl ? { id: "keep", title: "The logo it has now" } : null, kitLogo ? { id: "kit", title: "Your Brand Kit's main logo" } : null, { id: "black4", title: "Black 4's logo" }].filter(Boolean);
     const link = new URL(now.signInPath, BLACK4_PANEL_ORIGIN).href;
+    const copyLink = () => { if (!copyText) return; copyText(link); setCopied(true); };
     return h(ui.Stack, { gap: 4 },
-      published ? h(ui.Group, null, h(ui.Row, { icon: published.logoUrl ? h(ui.LogoTile, { src: new URL(published.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : undefined, title: published.displayName, description: brandHost(link), trailing: small("Open it", () => openExternal(link)) }))
-        : ui.Paragraph("People sign in on Black 4's own page today. You can put your company's name and logo on it."),
+      published ? h(ui.Group, null, h(ui.Row, { icon: published.logoUrl ? h(ui.LogoTile, { src: new URL(published.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : undefined, title: published.displayName, description: brandHost(link),
+        trailing: h(ui.Actions, null, copyText ? small(copied ? "Copied" : "Copy link", copyLink, { variant: "ghost" }) : null, small("Open it", () => openExternal(link))) }))
+        : h(ui.Stack, { gap: 2 },
+            ui.Paragraph("People sign in on Black 4's own page today. You can put your company's name and logo on it."),
+            copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy sign-in link", copyLink)) : null),
       manage ? h(ui.TextField, { label: "Name", rows: 1, maxLength: 80, value: name, disabled: busy, onChange: (value) => set({ name: value }) }) : ui.Line("Admins at your company can change the name and logo."),
       !manage ? null : logos.length > 1 ? h(ui.ChoiceCards, { label: "Logo", value: logo, disabled: busy, onChange: (id) => set({ logo: id }), options: logos })
         : ui.Line("It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),
@@ -34226,6 +34605,7 @@ const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "arc
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
+  "set_agent_binding", "unseat_agent",
   "set_access_group", "set_data_access_default", "set_reporting_timezone",
   "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
 // What the You screen asks for belongs to the person, not to a business.
@@ -34276,7 +34656,7 @@ export function workspaceCall(scope, current, invoke) {
   };
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
-    if (WORKSPACE_PERSONAL.has(name) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
+    if ((WORKSPACE_PERSONAL.has(name) && !(name === "set_agent_binding" && args.businessId !== undefined)) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
     // Black 4's own list of connectors: it belongs to no business and takes no input.
     if (name === "list_integration_catalog") {

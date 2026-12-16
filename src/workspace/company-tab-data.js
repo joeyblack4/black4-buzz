@@ -7,7 +7,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, dataAccess: null, dataError: null, reading: 0, readingData: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -16,7 +16,11 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   async function load(businessId) {
     const s = stateOf(businessId), read = ++s.reading;
     emit();
-    const [access, asked] = await Promise.allSettled([ask("list_customer_access", { businessId }), ask("list_access_requests", { businessId })]);
+    const [access, asked, bound] = await Promise.allSettled([
+      ask("list_customer_access", { businessId }),
+      ask("list_access_requests", { businessId }),
+      ask("list_agent_bindings", { businessId }),
+    ]);
     if (read !== s.reading) return;
     if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) { s.access = access.value; s.error = null; }
     else {
@@ -25,6 +29,8 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     }
     if (asked.status === "fulfilled" && Array.isArray(asked.value?.requests)) { s.requests = asked.value.requests; s.requestsError = null; }
     else s.requestsError = "Black 4 couldn't check who asked to join.";
+    if (bound.status === "fulfilled" && Array.isArray(bound.value?.bindings)) { s.bindings = bound.value.bindings; s.bindingsError = null; }
+    else s.bindingsError = null;
     emit();
   }
 
@@ -43,7 +49,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   async function change(businessId, key, run) {
     const s = stateOf(businessId);
     if (s.busy) return { ok: false };
-    s.busy = key; s.notice = null; emit();
+    s.busy = key; s.notice = null; s.lastCancelledInvite = null; emit();
     let outcome;
     try { outcome = { ok: true, value: await run(s) }; }
     catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
@@ -57,7 +63,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     stateOf, load, loadDataAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
     /** Sends each invitation in turn and reports the ones that didn't go. Losing the connection stops the rest,
      * and an address that then shows as invited did go: the answer was lost, not the invitation. */
     async invite(businessId, { emails, role, tools, jobTitle = "", request = null }) {
@@ -94,8 +100,23 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     }),
     cancelInvitation: (businessId, invitation) => change(businessId, `cancel:${invitation.id}`, async (s) => {
       await ask("revoke_customer_access", { businessId, invitationId: invitation.id });
+      s.lastCancelledInvite = { email: invitation.email, role: invitation.role, tools: invitation.tools, jobTitle: invitation.jobTitle };
       s.notice = { tone: "done", text: `Cancelled ${invitation.email}'s invitation. Their link no longer works.` };
     }),
+    undoCancelInvitation: (businessId) => {
+      const saved = stateOf(businessId).lastCancelledInvite;
+      if (!saved) return Promise.resolve({ ok: false });
+      return change(businessId, "undo-cancel", async (s) => {
+        await ask("invite_customer_admin", {
+          businessId,
+          email: saved.email,
+          role: saved.role,
+          ...(saved.tools ? { tools: saved.tools } : {}),
+          ...(saved.jobTitle ? { jobTitle: saved.jobTitle } : {}),
+        });
+        s.notice = { tone: "done", text: `Sent ${saved.email} a fresh invitation.` };
+      });
+    },
     decline: (businessId, request) => change(businessId, `decline:${request.id}`, async (s) => {
       await ask("decline_access_request", { businessId, requestId: request.id });
       s.notice = { tone: "done", text: `Declined ${request.email}'s request.` };
@@ -103,6 +124,28 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     setRole: (businessId, person, role) => change(businessId, `role:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, role });
       s.notice = { tone: "done", text: `${person.name} is now ${companyRole(role).a}.` };
+    }),
+    setBuildAgents: (businessId, person, buildAgents) => change(businessId, `build-agents:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, buildAgents });
+      s.notice = { tone: "done", text: buildAgents ? `${person.name} can now build agents.` : `${person.name} can no longer build agents.` };
+    }),
+    setAgentTools: (businessId, agent, tools) => change(businessId, `agent-tools:${agent.agentKey}`, async (s) => {
+      const cap = tools?.all
+        ? { all: true }
+        : { all: false, allowed: Array.isArray(tools?.allowed) ? tools.allowed : [], readOnly: Array.isArray(tools?.readOnly) ? tools.readOnly : [] };
+      await ask("set_agent_binding", {
+        agentKey: agent.agentKey,
+        worksFor: agent.worksFor,
+        businessId,
+        ...(agent.worksFor === "person" && agent.principalEmail ? { personEmail: agent.principalEmail } : {}),
+        ...(agent.label ? { label: agent.label } : {}),
+        tools: cap,
+      });
+      s.notice = { tone: "done", text: `Saved tools for ${agent.label}.` };
+    }),
+    unseatAgent: (businessId, agent) => change(businessId, `unseat:${agent.agentKey}`, async (s) => {
+      await ask("unseat_agent", { businessId, agentKey: agent.agentKey });
+      s.notice = { tone: "done", text: `Removed ${agent.label}'s seat.` };
     }),
     setJobTitle: (businessId, person, title) => change(businessId, `title:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });

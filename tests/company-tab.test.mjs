@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { companyPlace, COMPANY_ROLES, companyEmails, companyPeople, companyToolWords, companyInviteProblem, companyProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { companyPlace, COMPANY_ROLES, companyEmails, companyPeople, companyAgents, companyToolWords, companyInviteProblem, companyProblem, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "company-")), "plugin.mjs");
@@ -248,5 +248,48 @@ test("a link into Company opens only a place that exists, and keeps nothing it c
   assert.deepEqual(companyPlace({ section: "billing", view: "contact", person: "om_sam" }), { section: "billing", view: "contact" });
   assert.deepEqual(companyPlace({ person: "om_sam" }, false), { section: "roles" });
   assert.deepEqual(companyPlace({ person: "om_sam" }, true), { person: "om_sam" });
+  assert.deepEqual(companyPlace({ agent: "a".repeat(64) }, true), { agent: "a".repeat(64) });
   assert.deepEqual(companyPlace({ section: "elsewhere" }, true), {});
+});
+
+test("buildAgents toggle, undo cancelled invite, and team agent tool editing / unseat work via workspaceCall", async () => {
+  const agentKey = "a".repeat(64);
+  const { store, named } = rig({
+    list_customer_access: access({
+      memberships: [
+        member("pat", { roleSlug: "business-admin", name: "Pat Doe" }),
+        member("sam", { name: "Sam Lee", buildAgents: false }),
+        member("bot", { name: "Scout", agent: { agentKey, label: "Scout", linkId: "lnk-1", seatedAt: "2026-12-01T00:00:00Z" } }),
+      ],
+      invitations: [invitation("new", { roleSlug: "business-reviewer", tools: { all: false, allowed: ["shop"] }, jobTitle: "Ops" })],
+      toolAccess: { tools: [{ connectionId: "shop", label: "Shopify", provider: "shopify" }], people: [] },
+    }),
+    list_agent_bindings: {
+      bindings: [{ agentKey, worksFor: "team", label: "Scout", tools: { all: false, allowed: ["shop"], readOnly: ["shop"] }, principal: { workosUserId: "user_bot", email: "bot@larkfield.example" }, revokedAt: null, inEffect: true }],
+    },
+  });
+  await store.load("larkfield");
+  const list = companyPeople(store.stateOf("larkfield").access, "pat@larkfield.example");
+  assert.equal(list.people.find((p) => p.id === "om_sam").buildAgents, false);
+  assert.equal(list.people.find((p) => p.id === "om_pat").buildAgents, true);
+
+  await store.setBuildAgents("larkfield", list.people.find((p) => p.id === "om_sam"), true);
+  assert.deepEqual(named("set_customer_role"), [{ businessId: "larkfield", membershipId: "om_sam", buildAgents: true }]);
+
+  const inv = list.invited[0];
+  await store.cancelInvitation("larkfield", inv);
+  assert.equal(store.stateOf("larkfield").lastCancelledInvite.email, inv.email);
+  await store.undoCancelInvitation("larkfield");
+  assert.deepEqual(named("invite_customer_admin"), [{ businessId: "larkfield", email: inv.email, role: "business-reviewer", tools: { all: false, allowed: ["shop"] }, jobTitle: "Ops" }]);
+
+  const agents = companyAgents(store.stateOf("larkfield").access, store.stateOf("larkfield").bindings);
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].label, "Scout");
+  assert.equal(agents[0].seated, true);
+
+  await store.setAgentTools("larkfield", agents[0], { all: false, allowed: ["shop"], readOnly: ["shop"], warehouseOnly: ["shop"] });
+  assert.deepEqual(named("set_agent_binding"), [{ agentKey, worksFor: "team", businessId: "larkfield", label: "Scout", tools: { all: false, allowed: ["shop"], readOnly: ["shop"] } }]);
+
+  await store.unseatAgent("larkfield", agents[0]);
+  assert.deepEqual(named("unseat_agent"), [{ businessId: "larkfield", agentKey }]);
 });

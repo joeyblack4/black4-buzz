@@ -180,9 +180,9 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
             opened && !archived ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("archive") }, "Archive") : null));
   }
 
-  function SignInForm({ businessId, state, openExternal, onDraft }) {
+  function SignInForm({ businessId, state, openExternal, copyText, onDraft }) {
     const now = state.signIn, published = now.branding;
-    const [draft, setDraft] = React.useState(null), [asking, setAsking] = React.useState(null);
+    const [draft, setDraft] = React.useState(null), [asking, setAsking] = React.useState(null), [copied, setCopied] = React.useState(false);
     // What this person is changing, as it was when they started.
     const opened = draft?.opened ?? now, kitLogo = opened.primaryLogo, busy = !!state.busy;
     const logo = draft?.logo ?? (published?.logoUrl ? "keep" : !published && kitLogo ? "kit" : "black4"), name = draft?.name ?? published?.displayName ?? businessName;
@@ -192,9 +192,13 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const save = async (input) => { const result = await store.saveSignIn(businessId, opened, input); setAsking(null); if (result.ok || ["workspace_branding_changed", "workspace_logo_changed"].includes(result.error?.serverCode)) setDraft(null); };
     const logos = [published?.logoUrl ? { id: "keep", title: "The logo it has now" } : null, kitLogo ? { id: "kit", title: "Your Brand Kit's main logo" } : null, { id: "black4", title: "Black 4's logo" }].filter(Boolean);
     const link = new URL(now.signInPath, BLACK4_PANEL_ORIGIN).href;
+    const copyLink = () => { if (!copyText) return; copyText(link); setCopied(true); };
     return h(ui.Stack, { gap: 4 },
-      published ? h(ui.Group, null, h(ui.Row, { icon: published.logoUrl ? h(ui.LogoTile, { src: new URL(published.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : undefined, title: published.displayName, description: brandHost(link), trailing: small("Open it", () => openExternal(link)) }))
-        : ui.Paragraph("People sign in on Black 4's own page today. You can put your company's name and logo on it."),
+      published ? h(ui.Group, null, h(ui.Row, { icon: published.logoUrl ? h(ui.LogoTile, { src: new URL(published.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : undefined, title: published.displayName, description: brandHost(link),
+        trailing: h(ui.Actions, null, copyText ? small(copied ? "Copied" : "Copy link", copyLink, { variant: "ghost" }) : null, small("Open it", () => openExternal(link))) }))
+        : h(ui.Stack, { gap: 2 },
+            ui.Paragraph("People sign in on Black 4's own page today. You can put your company's name and logo on it."),
+            copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy sign-in link", copyLink)) : null),
       manage ? h(ui.TextField, { label: "Name", rows: 1, maxLength: 80, value: name, disabled: busy, onChange: (value) => set({ name: value }) }) : ui.Line("Admins at your company can change the name and logo."),
       !manage ? null : logos.length > 1 ? h(ui.ChoiceCards, { label: "Logo", value: logo, disabled: busy, onChange: (id) => set({ logo: id }), options: logos })
         : ui.Line("It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),

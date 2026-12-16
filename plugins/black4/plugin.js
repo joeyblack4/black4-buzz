@@ -2988,6 +2988,8 @@ export function apply(ctx) {
         });
         setCreated(result);
         setStartState((prev) => prev ? { ...prev, allowed: false, started: { businessId: result.businessId, organizationId: result.organizationId, status: "ready" } } : prev);
+        // The sign-in this Buzz already holds reaches the new business: nobody signs in twice.
+        reconnect();
       } catch (failure) {
         setStartError(failure?.message ?? String(failure));
       } finally { setStarting(false); }
@@ -3021,11 +3023,10 @@ export function apply(ctx) {
         h(ui.Group, null,
           h(ui.Row, {
             title: businessName.trim() || "Workspace created",
-            description: "Finish signing in once so Buzz connects to your new business. Your tools, context, goals and agents will all open right here.",
+            description: "It opens here by itself in a moment. If it doesn't, choose Open it.",
           })),
         h(ui.Actions, null,
-          h(ui.Button, { variant: "prominent", onClick: () => void signIn() }, "Finish signing in"),
-          h(ui.Button, { variant: "outline", onClick: reconnect }, "Try again")));
+          h(ui.Button, { variant: "prominent", onClick: reconnect }, "Open it")));
     }
     return h(ui.Column, null,
       startState?.allowed

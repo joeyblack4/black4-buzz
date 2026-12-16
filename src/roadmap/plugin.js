@@ -1022,7 +1022,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, children }) => {
     const mark = originGlyph && ICON[originGlyph] ? originGlyph : null;
     const from = !origin ? null : onOrigin
-      ? h(Button, { variant: "link", size: "text", title: inline ? origin : undefined, onClick: onOrigin }, h(Fragment, null, mark ? icon(ICON[mark], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin))
+      ? h(Button, { variant: "link", size: "text", title: inline ? `From ${origin}` : undefined, onClick: onOrigin }, h(Fragment, null, mark ? icon(ICON[mark], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin))
       : h("span", { className: "flex items-center gap-1 text-caption text-subtle" }, mark ? icon(ICON[mark], 12) : null, origin);
     return (
     h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },

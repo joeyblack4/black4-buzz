@@ -145,3 +145,29 @@ test("kit: AgentPortrait and Backdrop stay static poster images at rest (no idle
   const tree = JSON.stringify(card);
   assert.ok(!tree.includes('"type":"video"'), "AgentCard backdrop and portrait spawn zero <video> elements at rest");
 });
+
+test("kit: a page's capture on a card keeps every line of the page and drops only the blank end", () => {
+  let state = null;
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: () => [state, (next) => { state = typeof next === "function" ? next(state) : next; }] });
+  // A white page 40 wide and 1000 tall; `ink` says how dark each pixel is.
+  const node = (ink, { blocked = false } = {}) => ({ complete: true, naturalWidth: 40, naturalHeight: 1000, ownerDocument: { createElement: () => {
+    let from = 0;
+    return { getContext: () => ({ drawImage: (_, x, top) => { from = top; }, getImageData: (x, y, width, rows) => {
+      if (blocked) throw new Error("tainted");
+      const data = new Uint8ClampedArray(width * rows * 4).fill(255);
+      for (let row = 0; row < rows; row += 1) for (let col = 0; col < width; col += 1) data.fill(255 - ink(from + row, col), (row * width + col) * 4, (row * width + col) * 4 + 3);
+      return { data };
+    } }) };
+  } } });
+  const shown = (ink, options) => {
+    state = null;
+    const draw = () => ui.CanvasImage({ src: "data:image/jpeg;base64,aGk=", alt: "The work", natural: true });
+    draw().props.ref(node(ink, options));
+    return draw().props.style.aspectRatio;
+  };
+  assert.equal(shown((row) => (row < 300 ? 200 : 0)), "40 / 323", "cut just under the last line, with a little room");
+  assert.equal(shown((row, col) => (row < 300 ? 200 : row === 610 && col === 7 ? 40 : 0)), "40 / 634", "one pale dot far below still counts");
+  assert.equal(shown((row) => (row < 300 ? 200 : row % 2 ? 6 : 0)), "40 / 323", "a JPEG's own noise doesn't");
+  assert.equal(shown((row) => (row < 300 ? 200 : 0), { blocked: true }), "40 / 1000", "a picture that can't be read is shown whole");
+});

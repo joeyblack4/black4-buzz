@@ -55,6 +55,8 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
   const docsCache = new Map();
   // Revision history keyed by `${businessId}|${path.toLowerCase()}`
   const historyCache = new Map();
+  // Bundle previews keyed by `${businessId}|${docId}`
+  const bundleCache = new Map();
   // Inflight dedup map
   const inflight = new Map();
 
@@ -328,6 +330,28 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     return result;
   }
 
+  async function loadBundle(businessId, { documentId = null, path = null, force = false } = {}) {
+    if (!businessId || (!documentId && !path)) return null;
+    const key = `${businessId}|${documentId || String(path).toLowerCase()}`;
+    const cached = bundleCache.get(key);
+    if (!force && cached?.data && !cached.error) return cached.data;
+    return dedup(`bundle:${key}`, async () => {
+      setBounded(bundleCache, key, { data: cached?.data ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_HISTORY_CACHE_MAX);
+      emit();
+      try {
+        const args = { businessId, ...(documentId ? { documentIds: [documentId] } : { paths: [path] }) };
+        const data = await invoke("get_context_bundle", args);
+        setBounded(bundleCache, key, { data, loading: false, error: null, loadedAt: now() }, CONTEXT_HISTORY_CACHE_MAX);
+        return data;
+      } catch (error) {
+        setBounded(bundleCache, key, { data: cached?.data ?? null, loading: false, error: contextErrorText(error), loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_HISTORY_CACHE_MAX);
+        throw error;
+      } finally {
+        emit();
+      }
+    });
+  }
+
   async function recall(businessId, query) {
     const q = String(query ?? "").trim();
     if (!businessId || !q) return null;
@@ -346,6 +370,9 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     }
     setBounded(docsCache, nextKey, { doc: saved, loading: false, error: null, loadedAt: now() }, CONTEXT_DOCS_CACHE_MAX);
     historyCache.delete(nextKey);
+    if (saved?.id) bundleCache.delete(`${businessId}|${saved.id}`);
+    bundleCache.delete(oldKey);
+    bundleCache.delete(nextKey);
     const entry = ensureBiz(businessId);
     const summary = { ...saved };
     delete summary.body;
@@ -366,8 +393,8 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
   }
 
   /** Save a Context document with an attached file: both server routes cap at 2 MiB.
-   * Use the Core bridge throughout, without requiring external storage permissions. */
-  async function uploadDocument({ businessId, path, title, description, body, audience, note, contextMetadata, file }) {
+   * Works for both new uploads and attaching/replacing the file on an existing document. */
+  async function uploadDocument({ businessId, path, newPath, expectedRevision, title, description, body, audience, note, contextMetadata, file }) {
     if (!file || !file.name) throw new Error("Choose a file to upload.");
     const sizeBytes = file.bytes?.byteLength ?? (file.contentBase64
       ? Math.floor(file.contentBase64.replace(/=+$/, "").length * 3 / 4) : Number(file.sizeBytes ?? 0));
@@ -392,6 +419,8 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     return saveDocument({
       businessId,
       path,
+      ...(newPath ? { newPath } : {}),
+      ...(expectedRevision != null ? { expectedRevision } : {}),
       ...(title ? { title } : {}),
       ...(description ? { description } : {}),
       ...(body != null ? { body } : {}),
@@ -463,6 +492,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     }
     docsCache.clear();
     historyCache.clear();
+    bundleCache.clear();
     emit();
   }
 
@@ -477,12 +507,14 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     businessState(businessId) { return businessId ? byBusiness.get(businessId) ?? null : null; },
     docState(businessId, path) { return businessId && path ? docsCache.get(docKey(businessId, path)) ?? null : null; },
     historyState(businessId, path) { return businessId && path ? historyCache.get(docKey(businessId, path)) ?? null : null; },
+    bundleState(businessId, idOrPath) { return businessId && idOrPath ? bundleCache.get(`${businessId}|${idOrPath}`) ?? null : null; },
     loadBusinesses,
     loadBusiness,
     loadDocument,
     loadHistory,
     loadReferences,
     loadDeliveries,
+    loadBundle,
     loadSource,
     syncSource,
     connectSharePoint,

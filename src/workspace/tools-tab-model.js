@@ -24,7 +24,17 @@ const TOOLS_QUESTIONS = Object.freeze({
     read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9][a-z0-9-]{0,62})(?:(?:\.cdn)?\.prismic\.io(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? name.toLowerCase() : null; } },
   "catalog-salesforce": { key: "salesforceEnvironment", at: "start", label: "Which Salesforce is it?", choices: [
     { id: "production", title: "Live", description: "The org your company works in." },
-    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }] },
+    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }],
+    // Either way goes through an app in the company's own Salesforce, so its admin has something to do first.
+    ways: { key: "salesforceAuthFlow", label: "Who should agents work as?", choices: [
+      { id: "browser", title: "Whoever signs in", description: "Someone signs in to Salesforce on the next page." },
+      { id: "client_credentials", title: "A user your admin picks", description: "Nobody signs in. The app itself is trusted." }] },
+    setup: (way) => ({ whoCanCreate: "A Salesforce admin, once.", steps: [
+      "In Salesforce Setup, open External Client App Manager and make an app named Black 4. Set Distribution State to Local.",
+      way === "client_credentials"
+        ? "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scope api. Turn on Client Credentials Flow, then under Policies set Run As to the user agents should work as. Give that user only the access agents need."
+        : "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scopes api, id, openid and refresh_token. Require the secret for the Web Server and Refresh Token flows.",
+      "Connect below. On the page that opens, enter the app's Consumer Key as Client ID, its Consumer Secret as Client Secret, and your Salesforce address as Hostname, such as yourcompany.my.salesforce.com. A new app can take 30 minutes to start working."] }) },
 });
 /** What a new sign-in to this tool has to know first, or null. */
 export const toolsQuestion = (catalogId) => TOOLS_QUESTIONS[catalogId] ?? null;
@@ -193,7 +203,7 @@ export function toolsProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (code === "connect_session_pending") return null;
   if (code === "treg_not_enabled") return "Google sign-ins aren't turned on for this business yet. Ask Black 4 to turn them on.";
-  if (code === "stale_social_configuration") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
+  if (code === "stale_social_configuration" || code === "stale_tracked_sites") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
   if (code === "x_ads_not_ready") return "Check the connection for this ad account before agents can change ads or spend.";
   if (code === "connection_access_denied" || code === "customer_admin_required") return "Your role doesn't include changing this tool. Ask an admin at your company.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";

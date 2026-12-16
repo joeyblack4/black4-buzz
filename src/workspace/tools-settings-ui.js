@@ -47,17 +47,19 @@ function toolsSettingsParts(React, ui, store) {
     const [text, setText] = React.useState("");
     const { list, max } = websites, next = toolsWebsite(text, list), [asked, setAsked] = React.useState(false);
     const sites = (kept) => kept.map((site) => ({ url: site.url, ...(site.label ? { label: site.label } : {}) }));
+    // The list is saved whole: Black 4 refuses it if someone else changed the one shown here.
+    const seen = list.map((site) => site.url);
     const add = async (event) => {
       event?.preventDefault?.();
       if (frozen) return;
       if (!next.value) return setAsked(true);
-      if ((await save({ websites: [...sites(list), { url: next.value }] }, "add")).ok) { setText(""); setAsked(false); }
+      if ((await save({ websites: [...sites(list), { url: next.value }], websitesSeen: seen }, "add")).ok) { setText(""); setAsked(false); }
     };
     return h(ui.Stack, { gap: 2 },
       heading("Websites to follow", `Up to ${max}.`),
       list.length ? h(ui.Group, null, ...list.map((site) => h(ui.Row, { key: site.url, title: site.label || toolsResourceName(site.url), description: site.label ? toolsResourceName(site.url) : undefined,
         // Ahrefs always follows one; stopping altogether is Paused or Disconnect.
-        trailing: list.length > 1 ? small("Remove", () => save({ websites: sites(list.filter((other) => other !== site)) }, `remove:${site.url}`), { variant: "ghost", disabled: frozen, loading: saving === `remove:${site.url}` }) : undefined }))) : null,
+        trailing: list.length > 1 ? small("Remove", () => save({ websites: sites(list.filter((other) => other !== site)), websitesSeen: seen }, `remove:${site.url}`), { variant: "ghost", disabled: frozen, loading: saving === `remove:${site.url}` }) : undefined }))) : null,
       problemAt(() => true),
       list.length >= max ? null : h(ui.Stack, { as: "form", gap: 2, onSubmit: add },
         h(ui.TextField, { label: "Add a website", rows: 1, maxLength: 200, placeholder: "example.com", value: text, disabled: frozen, error: asked && next.problem ? next.problem : undefined,

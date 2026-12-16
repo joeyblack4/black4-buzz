@@ -858,3 +858,83 @@ test("the Reviews row counts what Reviews opens on: yours, or everyone's once th
   assert.equal(row(), none, "none of yours: no number, though the team has 40");
   scope.dispose();
 });
+
+test("clicking Reviews from Settings restores the side panel when Buzz drops it on landing in the channel", async () => {
+  const origin = a.buzzCommunity.communityId, viewer = "e".repeat(64);
+  const runCase = async ({ dropDetail = true, requestOpenWorks = true, shownAfterFirst = false, moveAway = false }) => {
+    let current = { version: 1, kind: "conversation", channelId: "devops", scope: { viewer, communityOrigin: origin } };
+    const navListeners = new Set(), opened = [], asked = [];
+    const nav = {
+      snapshot: () => ({ entry: { target: current } }),
+      subscribe: (fn) => { navListeners.add(fn); return () => navListeners.delete(fn); },
+      open(t, how) {
+        opened.push([t, how]);
+        current = { ...t };
+        if (!how && dropDetail) delete current.detail;
+        return { status: "opened" };
+      },
+    };
+    const sim = harness(admin);
+    let card, shown = false;
+    const createElement = (type, props, ...children) => ({ type, props: props ?? {}, children });
+    const ctx = {
+      ...sim.ctx,
+      relay: { snapshot: () => ({ origin, viewer }), subscribe: () => () => {} },
+      react: { createElement, useState: value => [value, () => {}], useReducer: () => [0, () => {}], useEffect() {}, useSyncExternalStore: (_, read) => read() },
+      pages: { register() {}, snapshot: () => [] },
+      panels: { register() {}, requestOpen: (r) => { asked.push(r); if (requestOpenWorks) shown = true; return requestOpenWorks; } },
+      effect() {},
+    };
+    let waitCount = 0;
+    const scope = installWorkspace(ctx, {
+      ...sim,
+      call: async () => ({ businesses: [a] }),
+      sections: { registerCard: c => { card = c; } },
+      lookup: name => name === "navigation" ? nav : null,
+      panelShown: (want) => shown && want === "reviews",
+      wait: async () => {
+        waitCount += 1;
+        if (shownAfterFirst && waitCount === 1) shown = true;
+        if (moveAway && waitCount === 1) current = { version: 1, kind: "conversation", channelId: "other", scope: { viewer, communityOrigin: origin } };
+      },
+    });
+    await tick();
+    // Simulate being on Settings -> Plugins right after installing an update (last conversation is #devops).
+    current = { version: 1, kind: "settings", section: "plugins" };
+    for (const fn of navListeners) fn();
+    const find = node => {
+      if (Array.isArray(node)) { for (const child of node) { const found = find(child); if (found) return found; } return null; }
+      if (!node?.props) return null;
+      if (node.props.label === "Reviews") return node;
+      if (node.type?.name === "BusinessRows") return find(node.type(node.props));
+      return find(node.children);
+    };
+    const reviewsRow = find(card.component({ Row: "row", target: current }));
+    await reviewsRow.props.onClick();
+    for (let i = 0; i < 10; i++) await tick();
+    scope.dispose();
+    return { opened, asked, shown };
+  };
+
+  // Case 1: Buzz drops detail on landing in #devops; requestOpen restores Reviews panel right beside #devops.
+  const recovered = await runCase({ dropDetail: true, requestOpenWorks: true });
+  assert.equal(recovered.opened.length, 1);
+  assert.equal(recovered.asked.length, 1, "re-opens the dropped Reviews panel once via requestOpen");
+  assert.match(recovered.asked[0].target, /tab=reviews/);
+
+  // Case 2: If requestOpen returns false, falls back to replace nav.open with detail intact.
+  const fallback = await runCase({ dropDetail: true, requestOpenWorks: false });
+  assert.ok(fallback.opened.length >= 2, "falls back to replace nav.open when requestOpen declines");
+  assert.equal(fallback.opened[1][1].replace, true);
+  assert.match(fallback.opened[1][0].detail.target, /tab=reviews/);
+
+  // Case 3: If the panel opened normally, restore does nothing.
+  const clean = await runCase({ dropDetail: false, shownAfterFirst: true });
+  assert.equal(clean.asked.length, 0);
+  assert.equal(clean.opened.length, 1);
+
+  // Case 4: If user navigated to another channel before settle, never pulls them back.
+  const moved = await runCase({ dropDetail: true, moveAway: true });
+  assert.equal(moved.asked.length, 0);
+  assert.equal(moved.opened.length, 1);
+});

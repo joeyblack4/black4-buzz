@@ -87,10 +87,20 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       else copy.setAttribute("value", value);
       return copy;
     }
+    // foreignObject draws a scrolled box from its top: shift its content by the scroll so the picture matches the screen.
+    const scrolled = (orig.scrollTop ?? 0) > 0 || (orig.scrollLeft ?? 0) > 0;
+    let target = copy;
+    if (scrolled) {
+      target = doc.createElement("div");
+      target.setAttribute("data-qa-scroll", "");
+      target.setAttribute("style", `transform:translate(${-Math.round(orig.scrollLeft ?? 0)}px,${-Math.round(orig.scrollTop ?? 0)}px)`);
+      copy.setAttribute("style", `${copy.getAttribute?.("style") ?? ""};overflow:hidden`);
+      copy.appendChild(target);
+    }
     for (const child of [...(orig.childNodes ?? orig.children ?? [])]) {
       if (child.nodeType === 1 && (exclude(child) || child.getAttribute?.("aria-hidden") === "true" || child.hasAttribute?.("hidden"))) { report.excluded += 1; continue; }
       const next = copyOf(child);
-      if (next) copy.appendChild(next);
+      if (next) target.appendChild(next);
       if (report.truncated) break;
     }
     return copy;

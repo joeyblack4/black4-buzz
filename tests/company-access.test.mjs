@@ -12,10 +12,13 @@ const mod = new Function(
     "src/workspace/company-tab-model.js",
     "src/workspace/company-access-model.js",
     "src/workspace/company-access-data.js",
+    "src/workspace/company-tools-model.js",
+    "src/workspace/company-tools-ui.js",
     "src/workspace/company-access-ui.js",
   ]
     .map((path) => readFileSync(new URL("../" + path, import.meta.url), "utf8").replace(/^export /gm, ""))
     .concat(
+      "const companyParts = () => ({}), bindingToolLogo = () => null;",
       "return { companyAccessStore, companyAccessScreens, accessGroupsList, accessMembers, accessAreasBySource, accessCompanyPolicy, accessGroupPolicy, accessDataSelectionWords, accessCanGrantArea, accessLogRow, accessGroupProblem, accessTimezoneProblem, companyPlace };",
     )
     .join("\n"),

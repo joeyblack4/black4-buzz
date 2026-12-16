@@ -1,9 +1,10 @@
 // ---- Black 4 Company Access: groups, data areas, audit log & timezone UI ----
 // Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function companyAccessScreens(React, store, { manage = false, canTimezone = false } = {}) {
+function companyAccessScreens(React, store, { manage = false, canTimezone = false, staff = false, viewerEmail = null } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
+  const ToolPicker = companyToolPicker(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
@@ -16,8 +17,8 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const initialPolicy = group ? accessGroupPolicy(dataAccess, group.groupId) : null;
 
     const [name, setName] = React.useState(group?.name ?? "");
-    const [allTools, setAllTools] = React.useState(group ? group.all === true : false);
-    const [allowed, setAllowed] = React.useState(Array.isArray(group?.allowed) ? group.allowed : []);
+    const [picked, setPicked] = React.useState(() => companyToolSelection(group ?? { all: false }, tools));
+    const mine = companyMyLevels(state.access, viewerEmail, staff);
     const [pickedMembers, setPickedMembers] = React.useState(Array.isArray(group?.members) ? group.members : []);
     const [pickedLabels, setPickedLabels] = React.useState(Array.isArray(group?.labels) ? group.labels : []);
     const [dataMode, setDataMode] = React.useState(initialPolicy ? (initialPolicy.all ? "all" : "areas") : "inherit");
@@ -27,7 +28,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     const busy = !!state.busy;
     const problem = accessGroupProblem({ name });
     const dirty = isNew
-      ? Boolean(name.trim() || allowed.length || pickedMembers.length || pickedLabels.length)
+      ? Boolean(name.trim() || picked.all || picked.allowed.length || pickedMembers.length || pickedLabels.length)
       : true;
     React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
 
@@ -38,14 +39,13 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
     const save = async () => {
       if (problem) return;
-      const dataChange = dataAccess?.enabled
-        ? (dataMode === "inherit" ? { inherit: true } : dataMode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas })
-        : undefined;
+      const chosen = dataMode === "inherit" ? null : dataMode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas };
+      // Sent only when it changed: an Admin limited to some data may still rename a group they couldn't reset.
+      const dataChange = dataAccess?.enabled && !companySameData(chosen, initialPolicy) ? chosen ?? { inherit: true } : undefined;
       const res = await store.saveGroup(businessId, {
         ...(group ? { groupId: group.groupId } : {}),
         name: name.trim(),
-        all: allTools,
-        allowed: allTools ? [] : allowed,
+        ...picked,
         members: pickedMembers,
         ...(labels.length ? { labels: pickedLabels } : {}),
         ...(dataChange ? { dataAccess: dataChange } : {}),
@@ -87,30 +87,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           : ui.Line("No active company members yet.")),
 
       // Connected tools
-      h(ui.Stack, { gap: 2 },
-        h(ui.SectionTitle, { title: "Tools this group can use" }),
-        h(ui.ChoiceCards, {
-          label: "Tools for group",
-          value: allTools ? "all" : "some",
-          disabled: busy,
-          onChange: (val) => setAllTools(val === "all"),
-          options: [
-            { id: "some", title: "Only chosen tools", description: "Pick the exact connections this team needs." },
-            { id: "all", title: "Every connected tool", description: "Includes tools connected later." },
-          ],
-        }),
-        !allTools
-          ? (tools.length
-              ? h(ui.ListGroup, null, ...tools.map((tool) => h(ui.SelectRow, {
-                  key: tool.id,
-                  title: tool.label,
-                  picked: allowed.includes(tool.id),
-                  pickLabel: `Allow ${tool.label}`,
-                  onPick: () => toggleId(allowed, setAllowed, tool.id),
-                  onOpen: () => toggleId(allowed, setAllowed, tool.id),
-                })))
-              : ui.Line("No connected tools yet."))
-          : null),
+      h(ToolPicker, { title: "Tools this group can use", subtitle: "Added to whatever each person already has.", tools, value: picked, onChange: setPicked, disabled: busy, mine }),
 
       // Job labels (when present)
       labels.length

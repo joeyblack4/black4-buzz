@@ -30,5 +30,8 @@ export function drawn(screen, props) {
     async click(label) { const hit = (await settle()).find((n) => n.type === "button" && (n.props["aria-label"] === label || words(n) === label)); assert.ok(hit, `a ${label} button`); assert.ok(!hit.props.disabled, `${label} can be pressed`); await hit.props.onClick({ stopPropagation() {} }); },
     /** Types into the field with this label. */
     async type(label, value) { const nodes = await settle(), field = nodes.find((n) => n.type === "label" && words(n).startsWith(label)); assert.ok(field, `a ${label} field`); const box = nodes.find((n) => (n.type === "input" || n.type === "textarea") && n.props.id === field.props.htmlFor); assert.ok(box, `${label} can be typed in`); box.props.onChange({ target: { value }, currentTarget: { value } }); },
+    /** Opens nothing: the list is drawn beside its pill, so this picks `option` from the dropdown called `label`. */
+    async choose(label, option) { const nodes = await settle(), box = nodes.find((n) => n.props?.role === "combobox" && n.props["aria-label"] === label)?.props, id = box?.["aria-controls"]; assert.ok(id, `a ${label} dropdown`); assert.ok(!box.disabled, `${label} can be changed`);
+      const from = nodes.findIndex((n) => n.props?.id === id && n.props.role === "listbox"), hit = nodes.slice(from).find((n) => n.props?.role === "option" && words(n).startsWith(option)); assert.ok(hit, `${option} in ${label}`); hit.props.onClick(); },
     async pick(title) { const nodes = await settle(); const at = nodes.findIndex((n) => n.props?.className === "buzz-choice-label" && words(n) === title); assert.ok(at > 0, `a ${title} choice`); nodes.slice(0, at).findLast((n) => n.props?.role === "radio").props.onClick(); } };
 }

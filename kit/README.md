@@ -68,7 +68,7 @@ is.
 | `SearchField` | `SearchField` (`InputGroup`) | Search icon, native search input and clear button. |
 | `BoardWorkspace`, `BoardColumns`, `BoardColumn`, `BoardCard` | Buzz's inset/panel surfaces and `NavigationCard` | A four-column Kanban board beside a card inspector, with raised cards and column counts. |
 | `EmptyState`, `Failure`, `Notice` | `EmptyState`, relay-staff's failure, `.notice` | Nothing here; something broke (with Retry); something needs a person. |
-| `Tabs`, `Disclosure` | `Tabs` (panel), `Accordion` (form) | Pick one of a few items; a section that opens. |
+| `Tabs`, `Disclosure` | `Tabs` (panel), `Accordion` (form) | Pick one of a few items (`fit`: each as wide as its words, for four in a narrow list); a section that opens. |
 | `OneTimeCode`, `CodeColumn` | Pairing's code | A code to confirm elsewhere, with its Copy button. |
 | `LinkChip` | `InlineChip` (link) | A link renderer's chip in a message. |
 | `Chip`, `ChipRow`, `Glyph` | `ValueChip` | A short read-only value (a stake, a fact), with an optional 12px mark; one icon alone. |

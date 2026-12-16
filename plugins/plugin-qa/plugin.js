@@ -3180,6 +3180,10 @@ export function createQaPolicy({
       if (!allowed.ok) return allowed;
       return requireSession(sessionId, allowed.driver);
     },
+    inCommunity(origin) {
+      const active = live();
+      return !!active && active.communityOrigin === origin;
+    },
     /** True while that exact session is still running. */
     isLive(sessionId) { const active = live(); return !!active && active.id === sessionId; },
     /** Core's staff sign-in. Losing it ends any session at once. */
@@ -3250,10 +3254,11 @@ export function createQaPolicy({
           const place = qaChannelCheck(channelId, channelKind);
           if (!place.ok) return place;
         } else if (channelId) return deny("channel_needs_chat_mode");
+        if (typeof options.communityOrigin !== "string" || !options.communityOrigin.trim()) return deny("community_unavailable");
         const startedAt = now();
         const id = makeId();
         session = {
-          id, driver, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
+          id, driver, communityOrigin: options.communityOrigin, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
           // What the driver says; Buzz offers no accepted-assignment record to check it against yet.
           claimedAcceptedBy: typeof claimedAcceptedBy === "string" && claimedAcceptedBy ? claimedAcceptedBy.toLowerCase() : null, verifiedAcceptedBy: null, mode, channelId: mode === "ui" ? null : channelId,
           label: typeof label === "string" ? label.slice(0, 120) : null, priorRoute: priorRoute ?? null,
@@ -3770,7 +3775,8 @@ export function createQaTools(policy, host) {
   let lastJob = null;
   const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks, checkTotals: summary.checkTotals } : null; dropRefs(); consoleLog.stop(); });
 
-  const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
+  const relaySnapshot = () => { try { return relay?.snapshot?.(); } catch { return null; } };
+  const viewer = () => relaySnapshot()?.viewer ?? null;
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
   const current = () => { try { return navigation?.snapshot?.()?.entry?.target ?? null; } catch { return null; } };
   /** The channel's kind, from Buzz's own channel list: "channel" for a stream or forum, "dm" for any DM. */
@@ -3804,15 +3810,13 @@ export function createQaTools(policy, host) {
       .map((tool) => ({ name: tool.name, problems: qaToolProblems(tool) })),
   });
 
+  const sameCommunity = () => policy.inCommunity(relaySnapshot()?.origin);
   /** Where a snapshot may look: the workspace showing an in-scope plugin, or the session's own channel. */
-  // The community a run started in. If the person switches communities mid-run, every read stops with a clear reason.
-  let pinnedOrigin = null;
-  const originNow = () => { try { return relay?.snapshot?.()?.origin ?? null; } catch { return null; } };
   const snapshotRoot = (sessionId, scope) => {
     const route = scopeOfRoute(current());
     const active = policy.session();
     if (!active || active.sessionId !== sessionId) return { denied: "no_session" };
-    if (pinnedOrigin && originNow() !== pinnedOrigin) return { denied: "community_changed" };
+    if (!sameCommunity()) return { denied: "community_changed" };
     // Elevated "*" runs may read a side panel (Jobs, Reviews beside a chat) or the topmost dialog (a thread
     // drawer, a pop-up), which Buzz draws outside the main workspace. QA's own surfaces stay out, and so does
     // Settings. panelsShown reports how many side panels are open at once, so stacked panels are a finding.
@@ -3980,15 +3984,15 @@ export function createQaTools(policy, host) {
           items: { type: "object", additionalProperties: false, required: ["expect"], properties: { id: { type: "string" }, expect: { type: "string" }, source: { type: "string" } } } },
       } },
       async call(client, _context, args = {}) {
+        const snapshot = relaySnapshot();
         const result = policy.startSession(client, {
           targetPluginId: args.targetPluginId, targetPluginIds: args.targetPluginIds, mode: args.mode ?? "ui",
           channelId: args.channelId, channelKind: args.channelId ? channelKind(args.channelId) : undefined,
           label: args.label, claimedAcceptedBy: args.claimedAcceptedBy, job: args.job, checks: args.checks, priorRoute: current(),
-        }, options());
+        }, { viewer: snapshot?.viewer, communityOrigin: snapshot?.origin });
         if (!result.ok) return refuse(result);
         dropRefs();
         resetCoverage();
-        pinnedOrigin = originNow();
         consoleLog.start();
         return json(result);
       },
@@ -4060,7 +4064,7 @@ export function createQaTools(policy, host) {
         // Who is asking comes first, so an outsider learns nothing about the session.
         const held = policy.holds(client, sessionId, options());
         if (!held.ok) { policy.recordError("open", held.denied, client); return refuse(held); }
-        if (pinnedOrigin && originNow() !== pinnedOrigin) { policy.recordError("open", "community_changed", client); return refuse({ denied: "community_changed" }); }
+        if (!sameCommunity()) { policy.recordError("open", "community_changed", client); return refuse({ denied: "community_changed" }); }
         const pluginId = qaId(args.pluginId);
         const need = { plugin_page: ["pluginId"], settings_card: ["pluginId", "cardId"], panel: ["pluginId", "panel"], channel: ["channelId"] }[args.kind];
         if (!need) return refuse({ denied: "bad_kind" });
@@ -4108,6 +4112,7 @@ export function createQaTools(policy, host) {
         // Elevation or the session may have ended while Buzz navigated: return nothing from a surface no longer in reach.
         if (!policy.isLive(sessionId)) { dropRefs(); return refuse({ denied: "session_ended" }); }
         if (check.kind === "ui" && !policy.inScope(sessionId, pluginId)) { dropRefs(); return refuse({ denied: "surface_outside_session" }); }
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         const status = navigation?.snapshot?.()?.status ?? null;
         mark("navigation", opened?.status === "failed" ? "failed" : "ran");
         if (opened?.status === "failed") consoleLog.note("error", "open", `Could not open: ${opened.reason ?? "unknown"}`, check.kind === "ui" ? pluginId : null);
@@ -4179,7 +4184,7 @@ export function createQaTools(policy, host) {
   tools.push(...qaActTools({
     policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
     refs: () => refs, dropRefs, current, scopeOfRoute,
-    sameCommunity: () => !pinnedOrigin || originNow() === pinnedOrigin,
+    sameCommunity,
   }));
 
   function viewerScope() {
@@ -4195,7 +4200,7 @@ export function createQaTools(policy, host) {
     tools,
     /** The element behind a ref, only for the live session that took the snapshot. M3's act uses this. */
     element(client, sessionId, ref) {
-      if (!policy.holds(client, sessionId, options()).ok || refs.sessionId !== sessionId) return null;
+      if (!policy.holds(client, sessionId, options()).ok || refs.sessionId !== sessionId || !sameCommunity()) return null;
       const index = /^e(\d+)$/.exec(String(ref ?? ""))?.[1];
       return index ? refs.elements[Number(index) - 1] ?? null : null;
     },
@@ -4222,8 +4227,7 @@ const QA_SEND_LABEL = /^(send|post|submit)\b/i;
 const QA_HEX = /^[0-9a-f]{64}$/;
 
 function qaActTools(k) {
-  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse, refs } = k;
-  const sameCommunity = k.sameCommunity ?? (() => true);
+  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, sameCommunity, ownedBy, unattributed, mark, json, refuse, refs } = k;
   const view = doc?.defaultView ?? globalThis;
   const upOf = (el) => el?.parentElement ?? el?.parent ?? null;
   const inside = (outer, el) => { for (let up = el; up; up = upOf(up)) if (up === outer) return true; return false; };

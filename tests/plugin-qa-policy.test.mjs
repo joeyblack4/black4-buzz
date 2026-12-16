@@ -15,6 +15,7 @@ const HUMAN = "e".repeat(64);
 const QA_CHANNEL = "qa-sandbox-1";
 const OTHER_CHANNEL = "general-chat";
 const driver = { pubkey: DRIVER };
+const relay = { communityOrigin: "wss://relay.example" };
 
 function memoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
@@ -40,7 +41,7 @@ function harness({ settings, staff = true, storage = memoryStorage(), start = ne
 }
 
 const open = { enabled: true, allowedDriverAgentPubkeys: [DRIVER], allowedChannelIds: [QA_CHANNEL], allowedTargetAgentPubkeys: [TARGET_AGENT] };
-const chatSession = (policy, extra = {}) => policy.startSession(driver, { targetPluginId: "example.plugin", mode: "full", channelId: QA_CHANNEL, channelKind: "channel", ...extra });
+const chatSession = (policy, extra = {}) => policy.startSession(driver, { targetPluginId: "example.plugin", mode: "full", channelId: QA_CHANNEL, channelKind: "channel", ...extra }, relay);
 
 test("Plugin QA is off and allows nobody by default", () => {
   assert.equal(QA_DEFAULTS.enabled, false);
@@ -125,7 +126,7 @@ test("a session needs a target plugin, a known mode, and an allowed channel for 
 
 test("actions check the session, its driver, its mode and its channel", () => {
   const { policy } = harness({ settings: open });
-  const { sessionId } = policy.startSession(driver, { targetPluginId: "example.plugin", mode: "ui" });
+  const { sessionId } = policy.startSession(driver, { targetPluginId: "example.plugin", mode: "ui" }, relay);
   assert.equal(policy.checkAction(driver, { sessionId: "forged" }).denied, "no_session");
   const second = { pubkey: OTHER_DRIVER };
   policy.saveSettings({ allowedDriverAgentPubkeys: [DRIVER, OTHER_DRIVER] });
@@ -135,7 +136,7 @@ test("actions check the session, its driver, its mode and its channel", () => {
   assert.equal(policy.checkAction(driver, { sessionId, kind: "ui", trigger: true }).denied, "trigger_outside_chat");
   assert.equal(policy.checkAction(driver, { sessionId, kind: "elsewhere" }).denied, "bad_kind");
   policy.stop();
-  const chat = policy.startSession(driver, { targetPluginId: "example.plugin", mode: "chat", channelId: QA_CHANNEL, channelKind: "channel" });
+  const chat = policy.startSession(driver, { targetPluginId: "example.plugin", mode: "chat", channelId: QA_CHANNEL, channelKind: "channel" }, relay);
   assert.equal(policy.checkAction(driver, { sessionId: chat.sessionId, kind: "ui" }).denied, "mode_forbids_ui");
   assert.equal(policy.checkAction(driver, { sessionId: chat.sessionId, kind: "chat", channelId: OTHER_CHANNEL, channelKind: "channel" }).denied, "channel_not_allowed");
   assert.equal(policy.checkAction(driver, { sessionId: chat.sessionId, kind: "chat", channelKind: "channel" }).denied, "channel_not_allowed");
@@ -231,7 +232,7 @@ test("sessions time out, abort their waits and hand back the prior route", () =>
   const ended = [];
   policy.onSessionEnd((summary) => ended.push(summary));
   const priorRoute = { version: 1, kind: "page", pluginId: "buzz.home", pageId: "home" };
-  const { sessionId } = policy.startSession(driver, { targetPluginId: "example.plugin", priorRoute });
+  const { sessionId } = policy.startSession(driver, { targetPluginId: "example.plugin", priorRoute }, relay);
   const { signal } = policy.session();
   advance(60_000);
   assert.equal(signal.aborted, true);
@@ -389,7 +390,7 @@ test("sessions and audit entries name the driver, the signed-in viewer and the t
   const viewer = HUMAN;
   const ended = [];
   policy.onSessionEnd((summary) => ended.push(summary));
-  const { sessionId } = policy.startSession(driver, { targetPluginId: "example.plugin", mode: "chat", channelId: QA_CHANNEL, channelKind: "channel" }, { viewer });
+  const { sessionId } = policy.startSession(driver, { targetPluginId: "example.plugin", mode: "chat", channelId: QA_CHANNEL, channelKind: "channel" }, { ...relay, viewer });
   policy.checkAction(driver, { sessionId, kind: "chat", channelId: QA_CHANNEL, channelKind: "channel", mentions: [{ pubkey: TARGET_AGENT, agent: true }] }, { viewer });
   policy.checkAction(driver, { sessionId, kind: "chat", channelId: QA_CHANNEL, channelKind: "channel", mentions: [{ pubkey: PROD_AGENT, agent: true }] }, { viewer });
   policy.stop();

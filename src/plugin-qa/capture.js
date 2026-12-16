@@ -93,7 +93,13 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
     if (scrolled) {
       target = doc.createElement("div");
       target.setAttribute("data-qa-scroll", "");
-      target.setAttribute("style", `transform:translate(${-Math.round(orig.scrollLeft ?? 0)}px,${-Math.round(orig.scrollTop ?? 0)}px)`);
+      // Keep the box's own layout (flex, grid, gaps) on the shifted wrapper, so its children lay out as on screen.
+      const computed = view?.getComputedStyle?.(orig);
+      const layout = inlineStyles && computed ? ["display", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-content", "gap", "row-gap", "column-gap",
+        "grid-template-columns", "grid-template-rows", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows"]
+        .map((name) => [name, computed.getPropertyValue?.(name)]).filter(([, value]) => value && value !== "normal" && !/url\(/i.test(value))
+        .map(([name, value]) => `${name}:${value}`).join(";") : "";
+      target.setAttribute("style", `${layout}${layout ? ";" : ""}min-width:100%;transform:translate(${-Math.round(orig.scrollLeft ?? 0)}px,${-Math.round(orig.scrollTop ?? 0)}px)`);
       copy.setAttribute("style", `${copy.getAttribute?.("style") ?? ""};overflow:hidden`);
       copy.appendChild(target);
     }

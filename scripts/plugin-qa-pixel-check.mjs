@@ -20,7 +20,7 @@ writeFileSync(join(dir, "index.html"), `<!doctype html><meta charset="utf-8">
   <div id="marker" style="position:absolute;left:10px;top:10px;width:80px;height:80px;background:rgb(0,200,0)"></div>
   <img id="secret-image" src="${red}" style="position:absolute;left:110px;top:10px;width:80px;height:80px">
   <div id="secret-bg" style="position:absolute;left:210px;top:10px;width:80px;height:80px;background-image:url('${red}');background-size:cover"></div>
-  <div id="scroller" style="position:absolute;left:10px;top:100px;width:80px;height:15px;overflow:auto"><div style="height:15px;background:rgb(255,255,255)"></div><div style="height:15px;background:rgb(0,0,255)"></div></div>
+  <div id="scroller" style="position:absolute;left:10px;top:100px;width:80px;height:15px;overflow:auto;display:flex;flex-direction:column;gap:5px"><div style="flex:0 0 15px;background:rgb(255,255,255)"></div><div style="flex:0 0 15px;background:rgb(0,0,255)"></div></div>
   <svg id="secret-vector" style="position:absolute;left:310px;top:10px" width="80" height="80"><rect width="80" height="80" fill="rgb(255,0,0)"/></svg>
 </div>
 <pre id="out">pending</pre>
@@ -29,7 +29,7 @@ writeFileSync(join(dir, "index.html"), `<!doctype html><meta charset="utf-8">
   const out = document.getElementById("out");
   try {
     const root = document.getElementById("root");
-    document.getElementById("scroller").scrollTop = 15;
+    document.getElementById("scroller").scrollTop = 20;
     await new Promise((r) => setTimeout(r, 200));
     const { clone, report } = qaPrepareCapture(root, { doc: document });
     const box = root.getBoundingClientRect();

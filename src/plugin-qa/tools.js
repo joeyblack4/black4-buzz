@@ -167,6 +167,8 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
     const interactive = el.matches?.(INTERACTIVE) ?? false;
     const plain = !interactive && !(el.matches?.(LANDMARK) ?? false);
     let leafText = "";
+    // A closed <details> hides its body without marking it hidden.
+    if (plain && el.closest?.("details:not([open])")) continue;
     if (plain) { leafText = ownText(el, root); if (leafText.length < 2) continue; }
     const role = plain ? "text" : el.getAttribute?.("role") ?? el.tagName.toLowerCase();
     const box = el.getBoundingClientRect?.() ?? { x: 0, y: 0, width: 0, height: 0 };

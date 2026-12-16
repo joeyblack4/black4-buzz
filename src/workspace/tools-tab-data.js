@@ -168,7 +168,9 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
       if (s.signIn !== signIn) return;
-      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id });
+      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id,
+        // A new social or ads account starts with everything allowed, so whoever connected it hears that now.
+        choose: !signIn.connectionId && toolsSettingsKind(data?.connection) === "social" && data.connection.access?.writes === true });
       s.settings.clear();
       await loadConnections(businessId, { force: true });
     } catch (error) {

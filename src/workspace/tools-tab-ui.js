@@ -12,6 +12,13 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   const back = (label, onClick) => h(ui.BackButton, { label, onClick });
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
+  /** For an account someone else owns: they open the link and sign in, with no Black 4 account needed. */
+  function CopyLink({ link }) {
+    const [said, setSaid] = React.useState(null);
+    return small(said ?? "Copy link for its owner", async () => {
+      try { await globalThis.navigator.clipboard.writeText(link); setSaid("Copied"); } catch { setSaid("Couldn't copy"); }
+    });
+  }
   /** The sign-in the person is finishing in their browser, wherever in Tools they are. */
   function SignInCard({ businessId, signIn, openExternal }) {
     return h(ui.Notice, { title: `Finish signing in to ${signIn.label}` },
@@ -21,13 +28,15 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Actions, null,
           small("Check now", () => store.check(businessId), { loading: !!signIn.checking }),
           small("Open the page again", () => openExternal(signIn.link)),
+          TOOLS_BY_ACCOUNT.has(signIn.catalogId) && !signIn.connectionId ? h(CopyLink, { key: signIn.link, link: signIn.link }) : null,
           small("Cancel", () => store.cancelSignIn(businessId), { variant: "ghost" }))));
   }
-  function Messages({ businessId, state, openExternal, onChoose }) {
+  function Messages({ businessId, state, openExternal, onChoose, onOpen }) {
     const notice = state.notice;
     return h(React.Fragment, null,
       state.signIn ? h(SignInCard, { businessId, signIn: state.signIn, openExternal }) : null,
       !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
+        : notice.choose && notice.connectionId && onOpen ? h(ui.Callout, { tone: "attention", title: notice.text, detail: "Agents can already post and make changes with it. Choose what needs a yes first.", action: small("Choose", () => onOpen(notice.connectionId), { variant: "prominent" }) })
         : h(ui.Actions, null, ui.Line(notice.text, { role: "status" }),
           notice.provider && onChoose ? small(`Choose ${TOOLS_GOOGLE.find((g) => g.provider === notice.provider)?.units ?? "what to use"}`, () => onChoose(notice.provider), { variant: "prominent" }) : null));
   }
@@ -308,7 +317,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             label: "Connected tools",
             showing: Boolean(connection || card),
             list: h(ui.Stack, { gap: 4 },
-              h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
+              h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
               state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
               h(ToolList, { ...shared, selectedTool: place.tool ?? null, selectedGoogle: place.google ?? null })),
             detail: (narrow) => {
@@ -332,7 +341,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         : { title, glyph: "key", actions: addAction }),
       sectionBar,
       h(ui.PanelBody, { narrow: true },
-        h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
+        h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
         loading || (place.google && !state.google && !state.googleOff && !state.googleError) ? h(ui.Skeleton, { layout: "list" })
           : !state.connections ? null

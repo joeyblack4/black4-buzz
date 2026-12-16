@@ -30934,8 +30934,6 @@ const TOOLS_GOOGLE = Object.freeze([
 const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
 // One key for each website, so a business can add another.
 const TOOLS_BY_SITE = new Set(["catalog-wordpress", "catalog-woocommerce"]);
-// X adds each account through its own page.
-const TOOLS_ON_WEB = new Set(["catalog-x-social"]);
 // These take a key or a sign-in, and the sign-in is the easier one.
 const TOOLS_SIGNIN_TOO = new Set(["catalog-prismic-mcp"]);
 // One thing to know before the sign-in opens. `at` is the call that carries the answer.
@@ -31051,12 +31049,12 @@ export function toolsGoogleCards(logins) {
 }
 
 /** Whether a tool can be connected with a key someone types. */
-export const toolsTakesKey = (connector) => !!connector && !TOOLS_ON_WEB.has(connector.catalogId) && (connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? ""));
+export const toolsTakesKey = (connector) => !!connector && (connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? ""));
 /** How a tool is connected: signed in from Buzz, with a key typed here, or on the web page. */
 export function toolsConnectWay(connector) {
   if (TOOLS_SIGNIN_TOO.has(connector.catalogId)) return "signin";
   if (toolsTakesKey(connector)) return "key";
-  return /^oauth/.test(connector.authType ?? "") && !TOOLS_ON_WEB.has(connector.catalogId) ? "signin" : "web";
+  return /^oauth/.test(connector.authType ?? "") ? "signin" : "web";
 }
 
 /** Where the key is made, once the address it needs has been typed. Null when that isn't known. */
@@ -31293,7 +31291,9 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
       if (s.signIn !== signIn) return;
-      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id });
+      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id,
+        // A new social or ads account starts with everything allowed, so whoever connected it hears that now.
+        choose: !signIn.connectionId && toolsSettingsKind(data?.connection) === "social" && data.connection.access?.writes === true });
       s.settings.clear();
       await loadConnections(businessId, { force: true });
     } catch (error) {
@@ -31529,6 +31529,13 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   const back = (label, onClick) => h(ui.BackButton, { label, onClick });
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
+  /** For an account someone else owns: they open the link and sign in, with no Black 4 account needed. */
+  function CopyLink({ link }) {
+    const [said, setSaid] = React.useState(null);
+    return small(said ?? "Copy link for its owner", async () => {
+      try { await globalThis.navigator.clipboard.writeText(link); setSaid("Copied"); } catch { setSaid("Couldn't copy"); }
+    });
+  }
   /** The sign-in the person is finishing in their browser, wherever in Tools they are. */
   function SignInCard({ businessId, signIn, openExternal }) {
     return h(ui.Notice, { title: `Finish signing in to ${signIn.label}` },
@@ -31538,13 +31545,15 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(ui.Actions, null,
           small("Check now", () => store.check(businessId), { loading: !!signIn.checking }),
           small("Open the page again", () => openExternal(signIn.link)),
+          TOOLS_BY_ACCOUNT.has(signIn.catalogId) && !signIn.connectionId ? h(CopyLink, { key: signIn.link, link: signIn.link }) : null,
           small("Cancel", () => store.cancelSignIn(businessId), { variant: "ghost" }))));
   }
-  function Messages({ businessId, state, openExternal, onChoose }) {
+  function Messages({ businessId, state, openExternal, onChoose, onOpen }) {
     const notice = state.notice;
     return h(React.Fragment, null,
       state.signIn ? h(SignInCard, { businessId, signIn: state.signIn, openExternal }) : null,
       !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
+        : notice.choose && notice.connectionId && onOpen ? h(ui.Callout, { tone: "attention", title: notice.text, detail: "Agents can already post and make changes with it. Choose what needs a yes first.", action: small("Choose", () => onOpen(notice.connectionId), { variant: "prominent" }) })
         : h(ui.Actions, null, ui.Line(notice.text, { role: "status" }),
           notice.provider && onChoose ? small(`Choose ${TOOLS_GOOGLE.find((g) => g.provider === notice.provider)?.units ?? "what to use"}`, () => onChoose(notice.provider), { variant: "prominent" }) : null));
   }
@@ -31825,7 +31834,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             label: "Connected tools",
             showing: Boolean(connection || card),
             list: h(ui.Stack, { gap: 4 },
-              h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
+              h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
               state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
               h(ToolList, { ...shared, selectedTool: place.tool ?? null, selectedGoogle: place.google ?? null })),
             detail: (narrow) => {
@@ -31849,7 +31858,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         : { title, glyph: "key", actions: addAction }),
       sectionBar,
       h(ui.PanelBody, { narrow: true },
-        h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
+        h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
         loading || (place.google && !state.google && !state.googleOff && !state.googleError) ? h(ui.Skeleton, { layout: "list" })
           : !state.connections ? null

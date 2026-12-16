@@ -249,7 +249,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (step.found) remembered.current = step.index;
     const go = (target) => target ? () => setEntry({ businessId: target.businessId, assetId: target.assetId, itemKey: target.key }) : null;
     const upcoming = step.next ? { businessId: step.next.businessId, assetId: step.next.assetId, itemKey: step.next.key } : null;
-    return { position: step.found ? step.index + 1 : 0, total: order.length, next: go(step.next), previous: go(step.previous), upcoming };
+    // Out of as many as the tab counts: the server lists only the first of a long queue.
+    const total = order === work.order && assignee === REVIEW_ASSIGNEE_ALL && work.exact ? Math.max(work.queue?.total ?? 0, order.length) : order.length;
+    return { position: step.found ? step.index + 1 : 0, total, next: go(step.next), previous: go(step.previous), upcoming };
   }
 
   /** A queue read on demand, for surfaces opened before the badge's first read. */
@@ -420,7 +422,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
-      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false });
+      picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact });
     // The Assignee, Customer, and Goal menus stay above the list while it scrolls.
     const waitingCount = current.assignee === REVIEW_ASSIGNEE_ALL && work.exact ? (work.queue?.total ?? order.length) : order.length;
     const following = reviewFollowUps(work.queue ?? queue, { businessId: current.filter, goal: work.goal, assignee: current.assignee }).total;
@@ -513,7 +515,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
       else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
         ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
-      else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes });
+      else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
       const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;

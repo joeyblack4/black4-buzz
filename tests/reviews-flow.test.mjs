@@ -1399,3 +1399,34 @@ test("a decision made here reaches an open Decided list", async (t) => {
   page(); await settle();
   assert.equal(seen.length, before + 1, "read again once it is saved");
 });
+
+for (const where of ["page", "panel"]) test(`the Reviews ${where} with none of yours says how many the server counts for the team`, async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, total: 107, listed: 50, truncated: true,
+    reviews: queue.reviews.map((review) => ({ ...review, assignedToMe: false, assigneeUserId: null, assigneeName: null })) }) });
+  const view = () => a.expand({ type: a.registered[where].component, props: where === "panel" ? { target: "https://app.black4.ai/reviews" } : {}, children: [] });
+  await settle(); view(); await settle();
+  const said = a.label(view());
+  assert.match(said, /Nothing assigned to you/);
+  assert.match(said, /107 waiting for the team\./);
+  assert.doesNotMatch(said, /Decide some to see the rest/);
+});
+
+test("what approving allows gets its own line beside the buttons before it gets narrow; a short status doesn't", async (t) => {
+  const a = await app(t);
+  await settle(); a.page(); await settle();
+  const bar = (view) => a.find(view, (node) => node.props?.["aria-label"] === "Decision").children.find((node) => node?.props?.["aria-live"]);
+  const asks = await a.shown();
+  assert.match(a.label(bar(asks)), /Update the bakery's menu page\./, "the whole of what is approved, beside the choice");
+  assert.equal(bar(asks).props.style.flex, "1 1 22rem");
+  a.button(asks, "Approve").props.onClick();
+  assert.equal(bar(a.panel()).props.style.flex, "1 1 8rem");
+  a.button(a.panel(), "Undo").props.onClick();
+});
+
+test("an open decision is counted out of as many as the tab says, though the server lists only the first", async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, total: 107, listed: 50, truncated: true }) });
+  await settle(); a.page(); await settle(); a.page(); await settle();
+  a.button(a.page(), "All").props.onClick(); await settle();
+  const said = a.label(a.page());
+  assert.match(said, /107 waiting/); assert.match(said, /\b1 of 107\b/);
+});

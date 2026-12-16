@@ -12,6 +12,7 @@ const QA_HEX = /^[0-9a-f]{64}$/;
 
 function qaActTools(k) {
   const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse, refs } = k;
+  const sameCommunity = k.sameCommunity ?? (() => true);
   const view = doc?.defaultView ?? globalThis;
   const upOf = (el) => el?.parentElement ?? el?.parent ?? null;
   const inside = (outer, el) => { for (let up = el; up; up = upOf(up)) if (up === outer) return true; return false; };
@@ -62,7 +63,32 @@ function qaActTools(k) {
     const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
     if (setter) setter.call(el, value); else el.value = value;
   };
-  const dispatch = (el, action, value) => {
+  /** "Meta+[" or "Cmd+Shift+K" into a key and its modifiers. A lone "+" is the plus key. */
+  const parseChord = (value) => {
+    const raw = String(value ?? "Enter");
+    const parts = raw.length > 1 && raw.endsWith("++") ? [...raw.slice(0, -2).split("+"), "+"] : raw === "+" ? ["+"] : raw.split("+");
+    const key = parts.pop() || "Enter";
+    const mods = { metaKey: false, ctrlKey: false, altKey: false, shiftKey: false };
+    for (const part of parts) {
+      const name = part.trim().toLowerCase();
+      if (["meta", "cmd", "command"].includes(name)) mods.metaKey = true;
+      else if (["ctrl", "control"].includes(name)) mods.ctrlKey = true;
+      else if (["alt", "option", "opt"].includes(name)) mods.altKey = true;
+      else if (name === "shift") mods.shiftKey = true;
+    }
+    return { key, ...mods };
+  };
+  /** The element itself, or the nearest ancestor inside the run's surface, that can actually scroll vertically. */
+  const scrollTarget = (el, root) => {
+    for (let up = el; up && (!root || inside(root, up)); up = upOf(up)) {
+      const style = view?.getComputedStyle?.(up);
+      const scrollable = !style || /(auto|scroll|overlay)/.test(style.overflowY ?? "");
+      if (scrollable && up.scrollHeight > up.clientHeight + 1 && typeof up.scrollBy === "function") return up;
+      if (up === root) break;
+    }
+    return null;
+  };
+  const dispatch = (el, action, value, root) => {
     el.focus?.();
     switch (action) {
       case "hover": fire(el, "pointerover", "PointerEvent"); fire(el, "mouseover", "MouseEvent"); fire(el, "mouseenter", "MouseEvent", { bubbles: false }); return;
@@ -73,8 +99,19 @@ function qaActTools(k) {
         if (el.tagName === "SELECT") { setValue(el, String(value ?? "")); fire(el, "input", "InputEvent"); fire(el, "change", "Event"); }
         else { fire(el, "pointerdown", "PointerEvent"); fire(el, "click", "MouseEvent"); }
         return;
-      case "scroll": if (typeof el.scrollBy === "function") el.scrollBy({ top: Number(value) || 200 }); else el.scrollIntoView?.(); fire(el, "scroll", "Event", { bubbles: false }); return;
-      case "key": for (const type of ["keydown", "keypress", "keyup"]) fire(el, type, "KeyboardEvent", { key: String(value ?? "Enter") }); return;
+      case "scroll": {
+        // The ref is often a row inside the list, not the list: scroll whatever actually scrolls, and say how far it moved.
+        // With no measurable scroller (layout not known yet), fall back to the element itself, as before.
+        const target = scrollTarget(el, root) ?? (typeof el.scrollBy === "function" ? el : null);
+        if (!target) { el.scrollIntoView?.(); return { scrolled: false }; }
+        const before = target.scrollTop ?? 0;
+        target.scrollBy({ top: Number(value) || 200 });
+        fire(target, "scroll", "Event", { bubbles: false });
+        const after = Math.round(target.scrollTop ?? 0);
+        // A real browser gives every element scrollBy, so only movement counts as a scroll.
+        return { scrolled: after !== Math.round(before), before: Math.round(before), after };
+      }
+      case "key": { const chord = parseChord(value); for (const type of ["keydown", "keypress", "keyup"]) fire(el, type, "KeyboardEvent", chord); return { key: chord.key, metaKey: chord.metaKey, ctrlKey: chord.ctrlKey, altKey: chord.altKey, shiftKey: chord.shiftKey }; }
       default:
     }
   };
@@ -156,7 +193,8 @@ function qaActTools(k) {
         }
         let check;
         if (channelId) {
-          const enter = args.action === "key" && /^(Enter|NumpadEnter)$/.test(String(args.value ?? "Enter"));
+          // A chord such as Meta+Enter still sends: judge the key, not the text.
+          const enter = args.action === "key" && /^(Enter|NumpadEnter)$/.test(parseChord(args.value).key);
           const submits = enter || ((args.action === "click" || args.action === "toggle") && isSend(el));
           // The Buzz composer posts as the signed-in person, not the driver: QA never sends as a person.
           // A side panel beside the chat is not the composer; a thread drawer (dialog) does hold one.
@@ -170,7 +208,7 @@ function qaActTools(k) {
         if (!allowed.ok) return refuse(allowed);
         const since = consoleLog.lastSeq;
         const before = unattributed(sessionId);
-        dispatch(el, args.action, args.value);
+        const effect = dispatch(el, args.action, args.value, place.root);
         mark("act", "ran");
         const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
         await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
@@ -179,7 +217,7 @@ function qaActTools(k) {
         const visible = !after.denied && inside(after.root, el) && !after.exclude(el);
         const secret = visible && isSecretField(el, fieldLabels(el, doc, after.root, after.exclude));
         return json({
-          ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution,
+          ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution, ...(effect ? { effect } : {}),
           after: { connected: el.isConnected !== false, value: visible && "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
             checked: visible ? el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) : undefined },
           newErrors: consoleLog.read({ sinceSeq: since, owned: ownedBy(sessionId) }),
@@ -227,7 +265,9 @@ function qaActTools(k) {
           return block(client, denied, {}, "screenshot");
         }
         mark("screenshot", "ran");
-        return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report, budgets: policy.budgets() }) };
+        return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report,
+          ...(report.embeddedViews ? { note: `${report.embeddedViews} live embedded view(s) show as grey boxes here. That is the screenshot, not a blank page: check them by eye.` } : {}),
+          budgets: policy.budgets() }) };
       },
     },
     {
@@ -242,6 +282,7 @@ function qaActTools(k) {
         if (!held.ok) return block(client, held.denied);
         const active = policy.session();
         if (active.mode === "ui") return block(client, "mode_forbids_chat");
+        if (!sameCommunity()) return block(client, "community_changed", {}, "chat_send");
         const text = String(args.text ?? "").trim();
         if (!text) return block(client, "text_required");
         if (/@\S/.test(text) || /nostr:(npub|nprofile)1/i.test(text)) return block(client, "mention_in_text", {}, "chat_send");
@@ -257,7 +298,7 @@ function qaActTools(k) {
           mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
         }, options());
         if (!allowed.ok) return refuse(allowed);
-        const current = () => policy.holds(client, sessionId, options()).ok && chatGrant(channelId, sender, mentions).ok
+        const current = () => policy.holds(client, sessionId, options()).ok && sameCommunity() && chatGrant(channelId, sender, mentions).ok
           && mentions.every((key) => policy.settings().allowedTargetAgentPubkeys.includes(key))
           && String(client?.pubkey ?? client?.key ?? "").toLowerCase() === sender;
         let event;
@@ -281,6 +322,7 @@ function qaActTools(k) {
         const sessionId = args.sessionId;
         const held = policy.holds(client, sessionId, options());
         if (!held.ok) return refuse(held);
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         const active = policy.session();
         if (active.mode === "ui") return refuse({ denied: "mode_forbids_chat" });
         if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
@@ -296,6 +338,7 @@ function qaActTools(k) {
         // Ask again once the query is back: the caller, the viewer and the allowlist as they are now.
         const still = policy.holds(client, sessionId, options());
         if (!still.ok) return refuse(still);
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         if (viewer() !== viewerBefore) return refuse({ denied: "viewer_changed" });
         if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
         const nowAuthors = policy.settings().allowedTargetAgentPubkeys;

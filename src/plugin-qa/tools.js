@@ -299,10 +299,14 @@ export function createQaTools(policy, host) {
   });
 
   /** Where a snapshot may look: the workspace showing an in-scope plugin, or the session's own channel. */
+  // The community a run started in. If the person switches communities mid-run, every read stops with a clear reason.
+  let pinnedOrigin = null;
+  const originNow = () => { try { return relay?.snapshot?.()?.origin ?? null; } catch { return null; } };
   const snapshotRoot = (sessionId, scope) => {
     const route = scopeOfRoute(current());
     const active = policy.session();
     if (!active || active.sessionId !== sessionId) return { denied: "no_session" };
+    if (pinnedOrigin && originNow() !== pinnedOrigin) return { denied: "community_changed" };
     // Elevated "*" runs may read a side panel (Jobs, Reviews beside a chat) or the topmost dialog (a thread
     // drawer, a pop-up), which Buzz draws outside the main workspace. QA's own surfaces stay out, and so does
     // Settings. panelsShown reports how many side panels are open at once, so stacked panels are a finding.
@@ -478,6 +482,7 @@ export function createQaTools(policy, host) {
         if (!result.ok) return refuse(result);
         dropRefs();
         resetCoverage();
+        pinnedOrigin = originNow();
         consoleLog.start();
         return json(result);
       },
@@ -549,6 +554,7 @@ export function createQaTools(policy, host) {
         // Who is asking comes first, so an outsider learns nothing about the session.
         const held = policy.holds(client, sessionId, options());
         if (!held.ok) { policy.recordError("open", held.denied, client); return refuse(held); }
+        if (pinnedOrigin && originNow() !== pinnedOrigin) { policy.recordError("open", "community_changed", client); return refuse({ denied: "community_changed" }); }
         const pluginId = qaId(args.pluginId);
         const need = { plugin_page: ["pluginId"], settings_card: ["pluginId", "cardId"], panel: ["pluginId", "panel"], channel: ["channelId"] }[args.kind];
         if (!need) return refuse({ denied: "bad_kind" });
@@ -667,6 +673,7 @@ export function createQaTools(policy, host) {
   tools.push(...qaActTools({
     policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
     refs: () => refs, dropRefs, current, scopeOfRoute,
+    sameCommunity: () => !pinnedOrigin || originNow() === pinnedOrigin,
   }));
 
   function viewerScope() {

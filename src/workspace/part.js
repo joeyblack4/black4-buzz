@@ -465,8 +465,8 @@ export function installWorkspace(ctx, options) {
       const companyAccess = companyAccessStore(invoke, { companyStore: company });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
+        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -619,10 +619,10 @@ export function installWorkspace(ctx, options) {
       } });
   }
   function BusinessRows({ s, Row, conversation, open }) {
-    const { businessId } = s.current, { work, reports } = resources(s);
+    const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-      const offs = [work.subscribe(tick), reports.subscribe(tick), jobsWhoseSubscribe(tick)];
+      const offs = [work.subscribe(tick), reports.subscribe(tick), tools.subscribe(tick), dataStore.subscribe(tick), jobsWhoseSubscribe(tick)];
       tick(); // a read another screen made may have landed between the draw and this
       void work.loadGoals(businessId).catch(() => {});
       void reports.load(businessId).catch(() => {});
@@ -632,8 +632,18 @@ export function installWorkspace(ctx, options) {
       () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
+    const toolsState = tools.stateOf(businessId);
+    const toolsAttention = toolsState?.connections
+      ? toolsGroups(toolsState.connections, { google: toolsState.google }).attention.length
+      : 0;
+    const dataState = dataStore.stateOf(businessId);
+    const dataAttention = Array.isArray(dataState?.loading?.sources)
+      ? dataState.loading.sources.filter((src) => src?.state === "attention" || src?.state === "error" || src?.needsHuman).length
+      : 0;
     const counts = { jobs: data && jobsAttention(businessId, data),
-      reports: reports.unreadCount(businessId) };
+      reports: reports.unreadCount(businessId),
+      tools: toolsAttention || undefined,
+      data: dataAttention || undefined };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
       ...WORKSPACE_ROWS.map(([id, label, glyph]) => {
@@ -694,7 +704,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, context, reviews, reports, tools, data, numbers, company, companyAccess, brand, billing, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -720,7 +730,7 @@ export function installWorkspace(ctx, options) {
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,
@@ -730,9 +740,11 @@ export function installWorkspace(ctx, options) {
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
-        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
+          apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
-          numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null }).DataView,
+          numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
+          explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {

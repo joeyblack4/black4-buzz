@@ -1,7 +1,7 @@
 // ---- Black 4 Tools: what is connected, what needs a person, and adding more ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false } } = {}) {
+function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false }, apps = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label, provider) => {
@@ -31,7 +31,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           notice.provider && onChoose ? small(`Choose ${TOOLS_GOOGLE.find((g) => g.provider === notice.provider)?.units ?? "what to use"}`, () => onChoose(notice.provider), { variant: "prominent" }) : null));
   }
 
-  function ToolList({ businessId, state, open, reconnect }) {
+  function ToolList({ businessId, state, open, reconnect, selectedTool = null, selectedGoogle = null }) {
     const [query, setQuery] = React.useState("");
     const google = permissions.manage ? toolsGoogleCards(state.google) : [];
     const groups = toolsGroups(state.connections, { google: state.google });
@@ -41,12 +41,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const label = toolsName(c.displayName), status = toolsStatus(c);
       return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id, avatar: mark(c.id, label, c.connectorName), title: label,
         subtitle: status === "attention" ? "Stopped working. Sign in again to fix it." : c.connectedAccountLabel || undefined,
-        meta: status === "active" ? toolsAccessWords(c.access) : undefined, quiet: status === "off",
+        meta: status === "active" ? toolsAccessWords(c.access) : undefined, quiet: status === "off", selected: selectedTool === c.id,
         trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
         onOpen: () => open({ tool: c.id }) }) } : null;
     };
     const googleRow = (g) => match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider, avatar: mark(g.provider, g.label, g.provider), title: g.label,
-      subtitle: g.summary || undefined, onOpen: () => open({ google: g.provider }) }) } : null;
+      subtitle: g.summary || undefined, selected: selectedGoogle === g.provider, onOpen: () => open({ google: g.provider }) }) } : null;
     const list = (tools, cards) => [...tools.map(toolRow), ...cards.map(googleRow)].filter(Boolean).sort((a, b) => a.label.localeCompare(b.label)).map((entry) => entry.row);
     const attention = list(groups.attention, google.filter((g) => g.status === "attention"));
     const active = list(groups.active, google.filter((g) => g.status === "active"));
@@ -58,7 +58,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
     }
     return h(ui.Stack, { gap: 4 },
-      total > 8 ? h(ui.SearchField, { label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
+      total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
       state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
       attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
       active.length ? h(ui.ListGroup, { label: "Connected", count: active.length }, ...active) : null,
@@ -184,10 +184,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ? ui.Paragraph(`What's chosen keeps working. To change it, sign in with your company's own Google account.`) : null);
   }
 
-  function ToolsView({ businessId, params = {}, openExternal, openTab, registerCommands }) {
+  function ToolsView({ businessId, params = {}, compact = false, openExternal, openTab, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : apps && params.section === "apps" ? { section: "apps" } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
     React.useEffect(() => { if (permissions.view) void store.load(businessId, { manage: permissions.manage }); }, [businessId]);
     React.useEffect(() => {
@@ -213,13 +213,61 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     };
     const connection = place.tool ? state.connections?.find((c) => c.id === place.tool) : null;
     const card = place.google ? toolsGoogleCards(state.google).find((g) => g.provider === place.google) : null;
+    const inApps = Boolean(apps && place.section === "apps");
     const title = connection ? toolsName(connection.displayName) : card ? card.label : place.view === "add" ? "Add a tool" : "Tools";
     const inside = !!(place.tool || place.google || place.view);
     const shared = { businessId, state, open, reconnect, connect, connectGoogle, openExternal, openTab };
     const loading = !state.connections && !state.error;
+    const sectionBar = !apps || (compact && inside) ? null : h(ui.Toolbar, { flush: true },
+      h(ui.Tabs, {
+        label: "Tools sections",
+        value: inApps ? "apps" : "connections",
+        items: [{ value: "connections", label: "Connections" }, { value: "apps", label: "Business apps" }],
+        onChange: (section) => open(section === "apps" ? { section } : {}),
+      }));
+    const addAction = !inApps && permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : undefined;
+
+    if (inApps) {
+      return h(React.Fragment, null,
+        h(ui.PanelHeader, { title: "Tools", glyph: "key" }),
+        sectionBar,
+        compact
+          ? h(ui.PanelBody, null, h(apps.AppsSection, { businessId, compact: true }))
+          : h(ui.PanelFrame, null, h(apps.AppsSection, { businessId, compact: false })));
+    }
+
+    if (!compact && state.connections && place.view !== "add") {
+      return h(React.Fragment, null,
+        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: addAction }),
+        sectionBar,
+        h(ui.PanelFrame, null,
+          h(ui.Split, {
+            label: "Connected tools",
+            showing: Boolean(connection || card),
+            list: h(ui.Stack, { gap: 4 },
+              h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
+              state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
+              h(ToolList, { ...shared, selectedTool: place.tool ?? null, selectedGoogle: place.google ?? null })),
+            detail: (narrow) => {
+              const detailBody = (place.google && !state.google && !state.googleOff && !state.googleError)
+                ? h(ui.Skeleton, { layout: "list" })
+                : connection ? h(ToolDetail, { key: connection.id, ...shared, connection })
+                : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
+                : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "Inspect access, reconnect sign-ins, or add another tool.", frame: "none",
+                    action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
+              return h(ui.Subview, {
+                header: (connection || card)
+                  ? h(ui.PanelHeader, { title, navigation: narrow ? back("Tools", () => open({})) : undefined })
+                  : undefined,
+              }, h(ui.PanelBody, { narrow: true }, detailBody));
+            },
+          })));
+    }
+
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : undefined }),
+        : { title, glyph: "key", actions: addAction }),
+      sectionBar,
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,

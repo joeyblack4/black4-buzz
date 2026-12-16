@@ -47,7 +47,7 @@
     "set_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "resourceIds", "agent", "model", "requestedBy"] },
     "get_warehouse_loading": { "tabs": ["data"], "sends": ["businessId"] },
     "start_warehouse_loading": { "tabs": ["data"], "sends": ["businessId", "sourceKey", "resourceId", "sync", "resume", "idempotencyKey", "agent", "model"] },
-    "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "connection", "setup"] },
+    "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "connection", "setup", "compact", "keys"] },
     "query_metric": { "tabs": ["data"], "sends": ["businessId", "name", "also", "window", "grain"] },
     "get_glossary_questions": { "tabs": ["data"], "sends": ["businessId"] },
     "answer_glossary_question": { "tabs": ["data"], "sends": ["businessId", "object", "questionId", "answer", "agent", "model", "requestedBy"] },
@@ -84,6 +84,9 @@
     "get_billing": { "tabs": ["company"], "sends": ["businessId"] },
     "get_billing_agreement": { "tabs": ["company"], "sends": ["businessId"] },
     "get_billing_contact": { "tabs": ["company"], "sends": ["businessId"] },
-    "set_billing_contact": { "tabs": ["company"], "sends": ["businessId", "billingEmail", "ccEmails", "legalName", "address", "poNumber", "agent", "model", "requestedBy"] }
+    "set_billing_contact": { "tabs": ["company"], "sends": ["businessId", "billingEmail", "ccEmails", "legalName", "address", "poNumber", "agent", "model", "requestedBy"] },
+    "get_agent_activity": { "tabs": ["jobs"], "sends": ["businessId", "before"] },
+    "inspect_managed_app": { "tabs": ["tools"], "sends": ["businessId", "pluginId", "recordId", "after"] },
+    "recover_managed_app": { "tabs": ["tools"], "sends": ["businessId", "pluginId", "action", "expectedVersion", "agent", "model"] }
   }
 }

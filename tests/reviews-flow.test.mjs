@@ -547,6 +547,50 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   assert.equal(renderShelved(), null, "shelved review renders no inline card in chat");
 });
 
+/** A message's cards, drawn until their reads land. */
+async function cards(a, content) {
+  const draw = () => a.expand(a.registered.accessory.component({ message: { content }, open: () => true }));
+  for (let i = 0; i < 4; i += 1) { draw(); await settle(); }
+  return draw;
+}
+
+test("a card in chat says what is wrong on the job before Approve, as the Reviews page does", async (t) => {
+  const job = { jobId: "sw_1", jobName: "Menu refresh" }, problem = "The payment provider refuses saved cards.";
+  const standing = { job: { id: "sw_1" }, threads: [], updates: [{ id: "b", kind: "blocker", body: problem, createdAt: "2026-12-15T00:00:00Z" }] };
+  const tool = (message) => (message.params?.name === "get_standing_work" ? { result: { content: [{ type: "text", text: JSON.stringify({ data: standing }) }] } } : undefined);
+  const a = await app(t, { stateful: true, tool });
+  for (const item of a.reviews.review.items) item.job = job;
+  const card = (await cards(a, LINK))(), words = a.label(card);
+  assert.ok(a.button(card, "Approve"));
+  assert.match(words, /Open problem on this job/);
+  assert.ok(words.indexOf(problem) >= 0 && words.indexOf(problem) < words.indexOf("Before you decide"), "in sight, not folded away");
+});
+
+test("one decision is one card, however many links a message has to it", async (t) => {
+  const a = await app(t, { stateful: true });
+  a.reviews.review.version = 2;
+  const count = (view) => a.all(view, (node) => node.type === "button" && a.label(node) === "Approve").length;
+  const twice = (await cards(a, `First https://app.black4.ai/r/rv_bakery?v=1&item=hero then https://app.black4.ai/r/rv_bakery?v=2&item=hero and https://app.black4.ai/r/rv_bakery?v=2`))();
+  assert.equal(count(twice), 1, "the old version, the new one and the whole review all ask the same thing");
+  assert.equal(a.button(twice, "Open together"), null);
+  // Alone in an earlier message, an old version waits folded and says why.
+  const old = (await cards(a, LINK))();
+  assert.equal(count(old), 0); assert.match(a.label(old), /Changed since this message. Now version 2/); assert.ok(a.button(old, "Expand"));
+});
+
+test("deciding one of several cards leaves the others folded", async (t) => {
+  const a = await app(t, { stateful: true }), [hero] = a.reviews.review.items;
+  a.reviews.review.items.push({ ...hero, key: "footer", title: "Change footer", card: { ...hero.card, question: "Change the footer?" } });
+  const draw = await cards(a, ["hero", "price", "footer"].map((key) => `https://app.black4.ai/r/rv_bakery?v=1&item=${key}`).join(" "));
+  a.button(draw(), "Expand").props.onClick();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(draw(), "Approve").props.onClick(); t.mock.timers.tick(8100); await settle(); await settle(); t.mock.timers.reset();
+  const after = draw();
+  assert.equal(decided(a).length, 1); assert.doesNotMatch(a.label(after), /Change the hero\?/);
+  assert.equal(a.all(after, (node) => node.type === "button" && a.label(node) === "Expand").length, 2);
+  assert.equal(a.button(after, "Approve"), null, "nothing opened by itself");
+});
+
 test("the queue the badge polls carries each review's capture into the queue rows, from _meta", async (t) => {
   const a = await app(t);
   const queueView = () => a.expand(a.registered.panel.component({ target: "https://app.black4.ai/reviews" }));

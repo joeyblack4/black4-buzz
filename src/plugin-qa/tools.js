@@ -87,6 +87,17 @@ export function createQaConsole({ win = globalThis.window, con = globalThis.cons
 
 const INTERACTIVE = "a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=switch],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[tabindex]:not([tabindex='-1']),[contenteditable=true]";
 const LANDMARK = "h1,h2,h3,h4,[role=heading],[role=alert],[role=status],label,p,li";
+/** Plain blocks that may hold body text (the inside of a collapsible card, a banner). Only leaves with their own text count. */
+const TEXT_BLOCK = "div,span,dd,dt,td,small,strong,em,blockquote,pre";
+/** A plain block's own text, when it is not inside a control or a landmark already read, and holds text directly. */
+function ownText(el, root) {
+  for (let up = el.parentElement ?? el.parent ?? null; up && up !== root; up = up.parentElement ?? up.parent ?? null) {
+    if (up.matches?.(INTERACTIVE) || up.matches?.(LANDMARK)) return "";
+  }
+  let text = "";
+  for (const child of el.childNodes ?? []) if (child.nodeType === 3) text += child.data ?? child.textContent ?? "";
+  return text.replace(/\s+/g, " ").trim();
+}
 
 /** Visible text of `el`, leaving out any descendant `exclude` skips, so a parent never carries a skipped surface's text. */
 function textOf(el, exclude) {
@@ -146,7 +157,7 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
   const diagnostics = { overflow: [], zeroArea: [], unnamed: [], alerts: [] };
   if (!root) return { nodes, elements, diagnostics, truncated: false };
   const seen = new Set();
-  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK}`)];
+  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK},${TEXT_BLOCK}`)];
   let truncated = false;
   for (const el of pick) {
     if (seen.has(el)) continue;
@@ -154,9 +165,14 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
     if (el.closest?.("[aria-hidden=true],[hidden]")) continue;
     if (exclude(el)) continue;
     const interactive = el.matches?.(INTERACTIVE) ?? false;
-    const role = el.getAttribute?.("role") ?? el.tagName.toLowerCase();
+    const plain = !interactive && !(el.matches?.(LANDMARK) ?? false);
+    let leafText = "";
+    // A closed <details> hides its body without marking it hidden.
+    if (plain && el.closest?.("details:not([open])")) continue;
+    if (plain) { leafText = ownText(el, root); if (leafText.length < 2) continue; }
+    const role = plain ? "text" : el.getAttribute?.("role") ?? el.tagName.toLowerCase();
     const box = el.getBoundingClientRect?.() ?? { x: 0, y: 0, width: 0, height: 0 };
-    const name = qaScrub(nameOf(el, doc, exclude)).slice(0, 120);
+    const name = qaScrub(plain ? leafText : nameOf(el, doc, exclude)).slice(0, plain ? 240 : 120);
     if (role === "alert" || el.matches?.("[role=alert]")) diagnostics.alerts.push(name || "(alert)");
     if (!interactive && !name) continue;
     if (nodes.length >= limit) { truncated = true; break; }

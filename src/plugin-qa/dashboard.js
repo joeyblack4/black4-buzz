@@ -67,7 +67,7 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
                   h(Row, { title: "Left", description: `${budgets.actionsRemaining} actions, ${budgets.chatTriggersRemaining} chat sends, ${budgets.dailyChatTriggersRemaining} sends today` }),
                   h(Row, { title: "Ends", description: clock(session.expiresAt) }),
                   h(Row, { title: "Stop", description: "Ends the run now and puts Buzz back where you were.", trailing: stop }))
-              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Elevated Mode is on until ${clock(elevation.until)}.` : "An allowed agent starts a run with b4qa_session_start." })),
+              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Elevated Mode is on until ${clock(elevation.until)}. Clicking unclassified screens is ${elevation.unclassifiedActions ? "on" : "off"}.` : "An allowed agent starts a run with b4qa_session_start." })),
           last ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),

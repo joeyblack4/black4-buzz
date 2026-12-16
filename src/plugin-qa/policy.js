@@ -445,7 +445,7 @@ export function createQaPolicy({
       return { enabled: settings.enabled, staff, caller: caller.ok ? "allowed" : caller.denied, needs,
         allowedChannelIds: settings.allowedChannelIds.slice(), allowedTargetAgentPubkeys: settings.allowedTargetAgentPubkeys.slice(),
         allowHumanMentions: settings.allowHumanMentions, limits: Object.fromEntries(Object.keys(QA_LIMITS).map((name) => [name, settings[name]])),
-        profile: elevated() ? "elevated" : "standard", elevation: elevation ? { until: elevation.until } : null,
+        profile: elevated() ? "elevated" : "standard", elevation: this.elevation(),
         budgets: budgets(), session: this.session() };
     },
     /** Starts the one QA session. `priorRoute` is handed back to the restore hook when it ends. */

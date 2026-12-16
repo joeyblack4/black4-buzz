@@ -563,3 +563,48 @@ test("audit reports where a plugin came from, without local paths", async () => 
   assert.equal(JSON.stringify(local).includes("/Users"), false);
   assert.equal(qaInstallSource(null), null);
 });
+
+test("policy shows whether clicking unclassified screens is on", () => {
+  const { policy } = setup();
+  policy.elevate();
+  assert.equal(policy.describe(driver).elevation.unclassifiedActions, false);
+  policy.allowUnclassifiedActions(true);
+  assert.equal(policy.describe(driver).elevation.unclassifiedActions, true);
+});
+
+test("snapshots read plain text leaves without duplicating controls or landmarks", () => {
+  const text = (value) => ({ nodeType: 3, data: value, textContent: value });
+  const mk = (tag, attrs, kids) => {
+    const el = new El(tag, attrs, kids.filter((k) => k.nodeType !== 3));
+    el.childNodes = kids;
+    for (const k of kids) if (k.nodeType !== 3) k.parent = el;
+    return el;
+  };
+  const blocker = mk("div", {}, [text("Blocked in the engineering thread: hold the payment step")]);
+  const wrapper = mk("div", {}, [blocker]);
+  const insideButton = mk("span", {}, [text("Approve")]);
+  const button = new El("button", { "aria-label": "Approve" }, [insideButton]);
+  const para = mk("p", {}, [text("A paragraph")]);
+  const inPara = mk("span", {}, [text("A paragraph")]);
+  para.children.push(inPara); inPara.parent = para;
+  const root = new El("div", {}, [wrapper, button, para]);
+  const doc = { getElementById: () => null, querySelector: () => null, defaultView: { getComputedStyle: () => ({ overflowX: "visible" }) } };
+  const shot = qaSnapshotDom(root, { doc });
+  const names = shot.nodes.map((node) => `${node.role}:${node.name}`);
+  assert.ok(names.includes("text:Blocked in the engineering thread: hold the payment step"));
+  assert.equal(names.filter((n) => n.startsWith("text:")).length, 1, "wrappers, text inside controls and inside landmarks are not repeated");
+});
+
+test("snapshots skip text inside a closed <details>", () => {
+  const text = (value) => ({ nodeType: 3, data: value, textContent: value });
+  const mk = (tag, attrs, kids) => { const el = new El(tag, attrs, kids.filter((k) => k.nodeType !== 3)); el.childNodes = kids; return el; };
+  const hiddenLeaf = mk("div", {}, [text("Closed body text")]);
+  const details = new El("details", {}, [hiddenLeaf]);
+  const shown = mk("div", {}, [text("Open body text")]);
+  const root = new El("div", {}, [details, shown]);
+  hiddenLeaf.closest = (sel) => (sel === "details:not([open])" ? details : null);
+  const doc = { getElementById: () => null, querySelector: () => null, defaultView: { getComputedStyle: () => ({ overflowX: "visible" }) } };
+  const names = qaSnapshotDom(root, { doc }).nodes.map((node) => node.name);
+  assert.ok(names.includes("Open body text"));
+  assert.equal(names.includes("Closed body text"), false);
+});

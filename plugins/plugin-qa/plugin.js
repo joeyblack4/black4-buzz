@@ -3133,7 +3133,7 @@ export function createQaPolicy({
       return { enabled: settings.enabled, staff, caller: caller.ok ? "allowed" : caller.denied, needs,
         allowedChannelIds: settings.allowedChannelIds.slice(), allowedTargetAgentPubkeys: settings.allowedTargetAgentPubkeys.slice(),
         allowHumanMentions: settings.allowHumanMentions, limits: Object.fromEntries(Object.keys(QA_LIMITS).map((name) => [name, settings[name]])),
-        profile: elevated() ? "elevated" : "standard", elevation: elevation ? { until: elevation.until } : null,
+        profile: elevated() ? "elevated" : "standard", elevation: this.elevation(),
         budgets: budgets(), session: this.session() };
     },
     /** Starts the one QA session. `priorRoute` is handed back to the restore hook when it ends. */
@@ -3507,6 +3507,17 @@ export function createQaConsole({ win = globalThis.window, con = globalThis.cons
 
 const INTERACTIVE = "a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=switch],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[tabindex]:not([tabindex='-1']),[contenteditable=true]";
 const LANDMARK = "h1,h2,h3,h4,[role=heading],[role=alert],[role=status],label,p,li";
+/** Plain blocks that may hold body text (the inside of a collapsible card, a banner). Only leaves with their own text count. */
+const TEXT_BLOCK = "div,span,dd,dt,td,small,strong,em,blockquote,pre";
+/** A plain block's own text, when it is not inside a control or a landmark already read, and holds text directly. */
+function ownText(el, root) {
+  for (let up = el.parentElement ?? el.parent ?? null; up && up !== root; up = up.parentElement ?? up.parent ?? null) {
+    if (up.matches?.(INTERACTIVE) || up.matches?.(LANDMARK)) return "";
+  }
+  let text = "";
+  for (const child of el.childNodes ?? []) if (child.nodeType === 3) text += child.data ?? child.textContent ?? "";
+  return text.replace(/\s+/g, " ").trim();
+}
 
 /** Visible text of `el`, leaving out any descendant `exclude` skips, so a parent never carries a skipped surface's text. */
 function textOf(el, exclude) {
@@ -3566,7 +3577,7 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
   const diagnostics = { overflow: [], zeroArea: [], unnamed: [], alerts: [] };
   if (!root) return { nodes, elements, diagnostics, truncated: false };
   const seen = new Set();
-  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK}`)];
+  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK},${TEXT_BLOCK}`)];
   let truncated = false;
   for (const el of pick) {
     if (seen.has(el)) continue;
@@ -3574,9 +3585,14 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
     if (el.closest?.("[aria-hidden=true],[hidden]")) continue;
     if (exclude(el)) continue;
     const interactive = el.matches?.(INTERACTIVE) ?? false;
-    const role = el.getAttribute?.("role") ?? el.tagName.toLowerCase();
+    const plain = !interactive && !(el.matches?.(LANDMARK) ?? false);
+    let leafText = "";
+    // A closed <details> hides its body without marking it hidden.
+    if (plain && el.closest?.("details:not([open])")) continue;
+    if (plain) { leafText = ownText(el, root); if (leafText.length < 2) continue; }
+    const role = plain ? "text" : el.getAttribute?.("role") ?? el.tagName.toLowerCase();
     const box = el.getBoundingClientRect?.() ?? { x: 0, y: 0, width: 0, height: 0 };
-    const name = qaScrub(nameOf(el, doc, exclude)).slice(0, 120);
+    const name = qaScrub(plain ? leafText : nameOf(el, doc, exclude)).slice(0, plain ? 240 : 120);
     if (role === "alert" || el.matches?.("[role=alert]")) diagnostics.alerts.push(name || "(alert)");
     if (!interactive && !name) continue;
     if (nodes.length >= limit) { truncated = true; break; }
@@ -4421,10 +4437,26 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       else copy.setAttribute("value", value);
       return copy;
     }
+    // foreignObject draws a scrolled box from its top: shift its content by the scroll so the picture matches the screen.
+    const scrolled = (orig.scrollTop ?? 0) > 0 || (orig.scrollLeft ?? 0) > 0;
+    let target = copy;
+    if (scrolled) {
+      target = doc.createElement("div");
+      target.setAttribute("data-qa-scroll", "");
+      // Keep the box's own layout (flex, grid, gaps) on the shifted wrapper, so its children lay out as on screen.
+      const computed = view?.getComputedStyle?.(orig);
+      const layout = inlineStyles && computed ? ["display", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-content", "gap", "row-gap", "column-gap",
+        "grid-template-columns", "grid-template-rows", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows"]
+        .map((name) => [name, computed.getPropertyValue?.(name)]).filter(([, value]) => value && value !== "normal" && !/url\(/i.test(value))
+        .map(([name, value]) => `${name}:${value}`).join(";") : "";
+      target.setAttribute("style", `${layout}${layout ? ";" : ""}min-width:100%;transform:translate(${-Math.round(orig.scrollLeft ?? 0)}px,${-Math.round(orig.scrollTop ?? 0)}px)`);
+      copy.setAttribute("style", `${copy.getAttribute?.("style") ?? ""};overflow:hidden`);
+      copy.appendChild(target);
+    }
     for (const child of [...(orig.childNodes ?? orig.children ?? [])]) {
       if (child.nodeType === 1 && (exclude(child) || child.getAttribute?.("aria-hidden") === "true" || child.hasAttribute?.("hidden"))) { report.excluded += 1; continue; }
       const next = copyOf(child);
-      if (next) copy.appendChild(next);
+      if (next) target.appendChild(next);
       if (report.truncated) break;
     }
     return copy;
@@ -4530,7 +4562,7 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
                   h(Row, { title: "Left", description: `${budgets.actionsRemaining} actions, ${budgets.chatTriggersRemaining} chat sends, ${budgets.dailyChatTriggersRemaining} sends today` }),
                   h(Row, { title: "Ends", description: clock(session.expiresAt) }),
                   h(Row, { title: "Stop", description: "Ends the run now and puts Buzz back where you were.", trailing: stop }))
-              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Elevated Mode is on until ${clock(elevation.until)}.` : "An allowed agent starts a run with b4qa_session_start." })),
+              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Elevated Mode is on until ${clock(elevation.until)}. Clicking unclassified screens is ${elevation.unclassifiedActions ? "on" : "off"}.` : "An allowed agent starts a run with b4qa_session_start." })),
           last ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),

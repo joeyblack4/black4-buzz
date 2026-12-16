@@ -1,7 +1,7 @@
 // ---- Black 4 Data: can I trust these numbers, and where do they live? ---------
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false } } = {}) {
+function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false }, numbers = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label) => {
@@ -171,16 +171,17 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
 
   function DataView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
     useStore();
-    const state = store.stateOf(businessId), able = permissions.loading || permissions.places;
+    const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
+      : numbers && params.number ? { number: params.number } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
     React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
     React.useEffect(() => {
       if (!registerCommands) return undefined;
-      registerCommands({ editing: place.view === "snowflake", getParams: () => place });
+      registerCommands({ editing: place.view === "snowflake" || draft, getParams: () => place });
       return () => registerCommands(null);
-    }, [registerCommands, place]);
+    }, [registerCommands, place, draft]);
     // The sidebar row is the same for everyone, so this says who can help instead of vanishing.
     if (!able) return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "database", title: "Your role doesn't include data", description: "An admin at your company can see what's loading and where it lives.", frame: "none" }));
     const open = (next, { keep = false } = {}) => { if (!keep) store.dismiss(businessId); setPlace(next); };
@@ -188,15 +189,18 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const link = place.link ? state.loading?.exportLinks?.find((l) => l.linkId === place.link) : null;
     const connection = place.place && place.place !== "home" ? state.places?.connections.find((c) => c.name === place.place) : null;
     const home = place.place === "home" ? state.places?.home : null;
-    const inside = !!(place.source || place.link || place.place || place.view);
-    const title = source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
+    const counting = !!(place.number || place.question), inside = counting || !!(place.source || place.link || place.place || place.view);
+    const title = counting ? numbers.titleOf(businessId, place) : source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
     const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
     const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
-    const problem = inside && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
+    const problem = inside && !counting && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: "Data", onClick: () => open({}) }) } : { title, glyph: "database" }),
-      h(ui.PanelBody, { narrow: true },
-        !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: counting ? "Numbers" : "Data", onClick: () => open(counting ? { section: "numbers" } : {}) }) } : { title, glyph: "database" }),
+      inside || !numbers ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: [{ value: "sources", label: "Sources" }, { value: "numbers", label: "Numbers" }],
+        onChange: (section) => open(section === "numbers" ? { section } : {}) })),
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
+        counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
+        : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
         waiting ? h(ui.Skeleton, { layout: "list" })
           : problem ? h(ui.Failure, { message: problem, retry: () => store.load(businessId, { loading: permissions.loading, places: permissions.places, force: true }) })
           : place.view === "snowflake" ? h(ui.Stack, { gap: 4 }, ui.Paragraph("Black 4 reads your Snowflake metrics where they are and never changes anything. Ask whoever runs Snowflake for a service user with a read-only role."),
@@ -207,7 +211,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           : home ? h(HomeDetail, { home })
           : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
           : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
-              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" })))));
+              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" }))))));
   }
   return { DataView };
 }

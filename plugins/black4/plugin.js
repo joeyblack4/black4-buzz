@@ -2486,7 +2486,7 @@ export function apply(ctx) {
         if (name !== "open_review") return callBlack4(name, args, {
           unavailable: "This feature isn't available for your account. Try refreshing Black 4.",
           // These wait on the provider (Google, Shopify), which can take longer than Black 4 itself.
-          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|^(?:invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
+          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
         });
         // Reports need the preview URLs, never the private decision metadata.
         const result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
@@ -27987,6 +27987,284 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   return { ToolsView };
 }
 
+// ---- Black 4 Data, Numbers: what each number means, in a person's words --------
+// Zero React, zero network. Platform Control defines and counts every number; this
+// groups the reads and says each answer plainly. Unknown is never shown as zero.
+
+const NUMBERS_WINDOWS = Object.freeze([["last_7_days", "7 days"], ["last_30_days", "30 days"], ["last_90_days", "90 days"]]);
+const NUMBERS_PER_READ = 20;
+
+/** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for. */
+export function numbersPermissions(account, businessId) {
+  if (account?.kind === "staff") return { view: true, answer: true, dispute: true };
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const has = (permission) => row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage") };
+}
+
+const numbersTracked = (metric) => !metric?.unbound_objects?.length;
+const numbersGap = (metric) => metric?.unmapped_fields?.[0] ?? null;
+/** ready: the business's data can answer it. waiting: it needs data that isn't loaded yet. */
+export function numbersSplit(metrics) {
+  const split = { ready: [], waiting: [] };
+  for (const metric of Array.isArray(metrics) ? metrics : []) if (metric?.key) split[numbersTracked(metric) && !numbersGap(metric) ? "ready" : "waiting"].push(metric);
+  for (const list of Object.values(split)) list.sort((a, b) => numbersName(a).localeCompare(numbersName(b)));
+  return split;
+}
+export const numbersName = (metric) => String(metric?.label || metric?.key || "").replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+
+/** Numbers counted from one thing are read together. One made of a fixed query can only be read alone. */
+export function numbersReads(metrics) {
+  const together = new Map(), alone = [];
+  for (const metric of numbersSplit(metrics).ready) {
+    const thing = metric.object ?? metric.objects?.[0];
+    if (!thing || ["sql", "external"].includes(metric.type)) alone.push([metric.key]);
+    else together.set(thing, [...(together.get(thing) ?? []), metric.key]);
+  }
+  return [...[...together.values()].flatMap((keys) => Array.from({ length: Math.ceil(keys.length / NUMBERS_PER_READ) }, (_, i) => keys.slice(i * NUMBERS_PER_READ, (i + 1) * NUMBERS_PER_READ))), ...alone];
+}
+
+/** One answer's value for each number it was asked for. Data is only as fresh as its stalest part. */
+export function numbersFrom(keys, answer) {
+  const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
+  const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
+  const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
+  const finite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  return keys.map((key, i) => [key, { ...base, value: finite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+}
+
+export function numbersText(value, metric) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "Unknown";
+  const show = (maximumFractionDigits, of = value) => of.toLocaleString("en-US", { maximumFractionDigits });
+  if (metric?.format === "currency" || /^(currency|usd)$/i.test(metric?.unit ?? "")) {
+    const cents = Math.abs(value) < 100 && !Number.isInteger(value);
+    return `${value < 0 ? "-" : ""}$${Math.abs(value).toLocaleString("en-US", cents ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { maximumFractionDigits: 0 })}`;
+  }
+  if (metric?.format === "percent") return `${show(1, value * 100)}%`;
+  if (metric?.format === "ratio" || metric?.unit === "ratio") return show(2);
+  return show(Math.abs(value) < 10 ? 1 : 0);
+}
+
+/** How far a number can be trusted: the business's word on it, or that nobody has given one. */
+export function numbersStanding(metric) {
+  if (metric?.verified_status === "disputed") return { tone: "bad", label: "Disputed" };
+  if (metric?.certification?.certified) return { tone: "good", label: "Checked against your report" };
+  if (["business_confirmed", "verified"].includes(metric?.verified_status)) return { tone: "good", label: "Confirmed" };
+  return { tone: "unknown", label: "Not confirmed yet" };
+}
+
+export const numbersMatch = (metric, query) => { const wanted = String(query ?? "").trim().toLowerCase();
+  return !wanted || [metric.label, metric.key, metric.description, ...(metric.synonyms ?? [])].some((word) => String(word ?? "").toLowerCase().includes(wanted)); };
+
+/** "a", "a and b", "a, b and 3 more". */
+export function numbersList(words, max = 3) {
+  if (words.length <= 1) return words[0] ?? "";
+  return words.length > max ? `${words.slice(0, max - 1).join(", ")} and ${words.length - max + 1} more` : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+}
+export const numbersQuestionId = (question) => `${question.object}:${question.questionId}`;
+/** A sign-in such as "black4-mcp:pat@larkfield.example|client_01|Codex" reads as "pat@larkfield.example with Codex". */
+export function numbersWho(raw) {
+  const parts = String(raw ?? "").split("|").map((part) => part.replace(/^black4-mcp:/, "").trim()).filter((part) => part && !/^(client_|nostr:|service_key)/.test(part));
+  return parts.length > 1 ? `${parts[0]} with ${parts.at(-1)}` : parts[0] ?? "";
+}
+/** "2026-11-15" to "2026-12-14" as "Nov 15 to Dec 14". Calendar days, so no time zone moves them. */
+export function numbersRange(from, to) {
+  const day = (value) => new Date(`${value}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  return /^\d{4}-\d\d-\d\d$/.test(from ?? "") && /^\d{4}-\d\d-\d\d$/.test(to ?? "") ? `${day(from)} to ${day(to)}` : "";
+}
+
+// ---- Black 4 Data, Numbers: definitions, values and the business's answers -----
+// Every read and change is Platform Control's, under the signed-in person.
+
+const NUMBERS_AT_ONCE = 4;
+
+function numbersStore(call) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+
+  /** Reads what the numbers mean and the open questions. Only the newest read counts. */
+  async function load(businessId, { force = false } = {}) {
+    const s = stateOf(businessId);
+    if (!force && (s.model || s.loading)) return s.loading;
+    const read = ++s.reading;
+    s.loading = (async () => {
+      const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
+      if (read !== s.reading) return;
+      const result = model.value?.result;
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.error = null; s.empty = false; }
+      else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
+      else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
+      if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
+      else if (!s.empty) s.questionsError = "Black 4 couldn't check for questions.";
+      s.loading = null; emit();
+    })();
+    emit();
+    return s.loading;
+  }
+
+  /** Values for one period, a few reads at a time so each number shows as soon as it's known.
+   * If a group is refused its numbers are read one by one: one broken definition never hides the rest. */
+  async function loadValues(businessId, { force = false } = {}) {
+    const s = stateOf(businessId), window = s.window;
+    if (!s.model || (s.values.has(window) && !force)) return;
+    const held = new Map(); s.values.set(window, held);
+    const current = () => s.values.get(window) === held;
+    const queue = numbersReads(s.model.metrics);
+    for (const key of queue.flat()) held.set(key, { reading: true });
+    emit();
+    const work = async () => {
+      for (let keys = queue.shift(); keys && current(); keys = queue.shift()) {
+        try {
+          const answer = await ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" });
+          for (const [key, value] of numbersFrom(keys, answer)) held.set(key, value);
+        } catch (error) {
+          if (keys.length > 1) queue.push(...keys.map((key) => [key]));
+          else held.set(keys[0], { value: null, problem: dataProblem(error) });
+        }
+        if (current()) emit();
+      }
+    };
+    // A group refused at the end goes back on the queue, so a worker that found it empty looks again.
+    while (queue.length && current()) await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, work));
+  }
+
+  /** One change at a time. The list is read again afterwards, so the screen shows what is true. */
+  async function change(businessId, key, run) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    try { await run(s); await load(businessId, { force: true }); return { ok: true }; }
+    catch (error) { s.notice = { tone: "problem", text: dataProblem(error) }; return { ok: false, error }; }
+    finally { s.busy = null; emit(); }
+  }
+
+  return {
+    stateOf, load, loadValues,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    setWindow(businessId, window) { stateOf(businessId).window = window; emit(); return loadValues(businessId); },
+    answer: (businessId, question, text) => change(businessId, `answer:${numbersQuestionId(question)}`, async (s) => {
+      await ask("answer_glossary_question", { businessId, object: question.object, questionId: question.questionId, answer: text.trim() });
+      s.notice = { tone: "done", text: "Answer saved. Black 4 will change how it counts to match, or say why nothing needs to change." };
+    }),
+    dispute: (businessId, metric, note) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "disputed", note: note.trim() });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is marked as disputed. Agents that look it up see that, and why.` };
+    }),
+    settle: (businessId, metric) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "needs_review" });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is no longer disputed.` };
+    }),
+  };
+}
+
+// ---- Black 4 Data, Numbers: what is this number, and can I rely on it? ---------
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function numbersScreens(React, store, { permissions = { view: false, answer: false, dispute: false } } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const webUrl = (businessId) => `${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`;
+  const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
+  const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
+  const Windows = ({ businessId, state }) => h(ui.Tabs, { label: "Period", variant: "segmented", value: state.window, items: NUMBERS_WINDOWS.map(([value, label]) => ({ value, label })), onChange: (window) => void store.setWindow(businessId, window) });
+
+  function List({ businessId, state, open, openTab }) {
+    const [query, setQuery] = React.useState("");
+    const { ready, waiting } = numbersSplit(state.model.metrics), questions = state.questions ?? [];
+    const asked = questions.filter((q) => q.state === "open"), answered = questions.filter((q) => q.state !== "open"), found = ready.filter((metric) => numbersMatch(metric, query));
+    const thing = (key) => state.model.objects.find((object) => object.key === key)?.plural?.toLowerCase() ?? String(key).replace(/_/g, " ");
+    const missing = [...new Set(waiting.flatMap((metric) => metric.unbound_objects ?? []))].map(thing);
+    const questionRow = (q) => h(ui.SelectRow, { key: numbersQuestionId(q), title: q.question,
+      subtitle: q.state === "open" ? (q.affects?.length ? `Changes ${numbersList(q.affects)}` : q.objectLabel) : q.state === "waiting" ? "Answered. Black 4 hasn't applied it yet." : "Answered and applied", onOpen: () => open({ question: numbersQuestionId(q) }) });
+    return h(ui.Stack, { gap: 4 },
+      state.questionsError ? h(ui.Failure, { message: state.questionsError, retry: () => store.load(businessId, { force: true }) }) : null,
+      asked.length && !query ? h(ui.ListGroup, { label: "Only you can answer", count: asked.length, tone: "attention" }, ...asked.map(questionRow)) : null,
+      ready.length ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }),
+        ready.length > 8 ? h(ui.SearchField, { label: "Find a number", placeholder: "Find a number", value: query, onChange: setQuery }) : null) : null,
+      found.length ? h(ui.ListGroup, { label: "Your numbers", count: found.length }, ...found.map((metric) => {
+        const standing = numbersStanding(metric);
+        return h(ui.SelectRow, { key: metric.key, title: numbersName(metric), meta: shown(valueOf(state, metric), metric), subtitle: metric.description,
+          chips: standing.tone === "unknown" ? undefined : [{ label: standing.label }], onOpen: () => open({ number: metric.key }) });
+      })) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
+        : h(ui.EmptyState, { glyph: "database", title: "No numbers yet", frame: "none", description: "Black 4 starts counting once a connected tool's data has loaded.",
+            action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
+      waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
+        missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
+        h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,
+      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(questionRow))) : null);
+  }
+
+  function NumberDetail({ businessId, state, metric, openExternal, onDraft }) {
+    const [note, setNote] = React.useState(null), held = valueOf(state, metric), standing = numbersStanding(metric), busy = state.busy === `status:${metric.key}`;
+    const ready = numbersSplit([metric]).ready.length > 0, range = numbersRange(held?.from, held?.to);
+    React.useEffect(() => { onDraft(!!note?.trim()); return () => onDraft(false); }, [!!note?.trim()]);
+    const uses = (metric.objects ?? []).map((key) => state.model.objects.find((object) => object.key === key)?.plural).filter(Boolean);
+    const facts = [
+      ["What it counts", metric.description], ["How your business counts it", metric.counting_note], ["Counted from", numbersList(uses, 6)],
+      ["Also called", numbersList(metric.synonyms ?? [], 6)], ["Why it's disputed", metric.verified_status === "disputed" ? metric.dispute_note : ""],
+    ].filter(([, text]) => text);
+    return h(ui.Stack, { gap: 4 },
+      ready ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }), ui.Question(shown(held, metric)),
+        held && !held.reading ? ui.Line(held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", range ? `${range}.` : "", held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is."].filter(Boolean).join(" ")) : null)
+        : ui.Paragraph("This can't be counted yet. It needs data that isn't loaded."),
+      h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))),
+      h(ui.Group, null, h(ui.Row, { title: standing.label, description: standing.tone === "good" ? "Someone said this is how your business counts it." : standing.tone === "bad" ? "Agents that look it up see this, with the reason." : "Nobody has said yet whether this is how your business counts it.",
+        trailing: !permissions.dispute ? undefined : standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy })
+          : note === null ? small("This looks wrong", () => setNote("")) : undefined })),
+      note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
+        h(ui.TextField, { label: "What looks wrong?", rows: 3, maxLength: 4000, value: note, onChange: setNote, disabled: busy, placeholder: "It should leave out refunded orders" }),
+        h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "prominent", disabled: !note.trim() || !!state.busy, loading: busy }),
+          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))),
+      standing.tone === "good" || note !== null || !permissions.dispute ? null : h(ui.Actions, null, small("Confirm it on the web", () => openExternal(webUrl(businessId)), { variant: "ghost" })));
+  }
+
+  function QuestionDetail({ businessId, state, question, open, onDraft }) {
+    const [text, setText] = React.useState(""), busy = state.busy === `answer:${numbersQuestionId(question)}`;
+    React.useEffect(() => { onDraft(!!text.trim()); return () => onDraft(false); }, [!!text.trim()]);
+    const isOpen = question.state === "open", by = numbersWho(question.answeredBy);
+    const facts = [[isOpen ? "Until you answer" : "Before your answer", question.assumed], ["Numbers this changes", numbersList(question.affects ?? [], 6)],
+      ["Your answer", question.answer], ["Answered by", by && question.answeredAt ? `${by}, ${reviewsTabFormatAge(question.answeredAt)}` : by],
+      ["What Black 4 did", question.state === "followed" ? question.followedNote || "Changed how it counts to match." : question.state === "waiting" ? "Not applied yet. An agent picks this up." : ""]].filter(([, value]) => value);
+    const save = async () => { if ((await store.answer(businessId, question, text)).ok) { onDraft(false); open({ section: "numbers" }, { keep: true }); } };
+    return h(ui.Stack, { gap: 4 }, ui.Question(question.question),
+      h(ui.Group, null, ...facts.map(([title, value]) => h(ui.Row, { key: title, title, description: value }))),
+      !isOpen ? null : permissions.answer ? h(ui.Stack, { gap: 2 },
+        h(ui.TextField, { label: "Your answer", rows: 4, maxLength: 4000, value: text, onChange: setText, disabled: busy, placeholder: "In your own words" }),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !text.trim() || !!state.busy, loading: busy, onClick: save }, "Save answer")))
+        : ui.Line("Your role can't answer this. Ask an admin at your company."));
+  }
+
+  const numberAt = (state, place) => (place.number ? state.model?.metrics.find((metric) => metric.key === place.number) : null);
+  const questionAt = (state, place) => (place.question ? state.questions?.find((q) => numbersQuestionId(q) === place.question) : null);
+  const titleOf = (businessId, place) => { const state = store.stateOf(businessId), metric = numberAt(state, place); return metric ? numbersName(metric) : place.question ? questionAt(state, place)?.objectLabel ?? "Question" : "Number"; };
+
+  function NumbersSection(props) {
+    const { businessId, place, open } = props, state = store.stateOf(businessId);
+    React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+    React.useEffect(() => { void store.load(businessId).then(() => store.loadValues(businessId)); }, [businessId]);
+    const notice = state.notice, inside = !!(place.number || place.question), metric = numberAt(state, place), question = questionAt(state, place);
+    return h(ui.Stack, { gap: 4 },
+      !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+      state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { force: true }).then(() => store.loadValues(businessId)) }) : null,
+      state.empty ? h(ui.EmptyState, { glyph: "database", title: "No numbers yet", description: "Black 4 starts counting once a connected tool's data has loaded.", frame: "none" })
+        : !state.model ? (state.error ? null : h(ui.Skeleton, { layout: "list" }))
+        : metric ? h(NumberDetail, { key: metric.key, ...props, state, metric })
+        : question ? h(QuestionDetail, { key: place.question, ...props, state, question })
+        : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All numbers", () => open({ section: "numbers" })) })
+        : h(List, { ...props, state }));
+  }
+  return { NumbersSection, titleOf };
+}
+
 // ---- Black 4 Data: what is loading, how fresh it is, and where it lives -------
 // Zero React, zero network. Platform Control decides who may read or change it; this
 // chooses a person's words and the one action that moves each source on.
@@ -28216,7 +28494,7 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
 // ---- Black 4 Data: can I trust these numbers, and where do they live? ---------
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false } } = {}) {
+function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false }, numbers = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label) => {
@@ -28386,16 +28664,17 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
 
   function DataView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
     useStore();
-    const state = store.stateOf(businessId), able = permissions.loading || permissions.places;
+    const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
+      : numbers && params.number ? { number: params.number } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
     React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
     React.useEffect(() => {
       if (!registerCommands) return undefined;
-      registerCommands({ editing: place.view === "snowflake", getParams: () => place });
+      registerCommands({ editing: place.view === "snowflake" || draft, getParams: () => place });
       return () => registerCommands(null);
-    }, [registerCommands, place]);
+    }, [registerCommands, place, draft]);
     // The sidebar row is the same for everyone, so this says who can help instead of vanishing.
     if (!able) return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "database", title: "Your role doesn't include data", description: "An admin at your company can see what's loading and where it lives.", frame: "none" }));
     const open = (next, { keep = false } = {}) => { if (!keep) store.dismiss(businessId); setPlace(next); };
@@ -28403,15 +28682,18 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const link = place.link ? state.loading?.exportLinks?.find((l) => l.linkId === place.link) : null;
     const connection = place.place && place.place !== "home" ? state.places?.connections.find((c) => c.name === place.place) : null;
     const home = place.place === "home" ? state.places?.home : null;
-    const inside = !!(place.source || place.link || place.place || place.view);
-    const title = source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
+    const counting = !!(place.number || place.question), inside = counting || !!(place.source || place.link || place.place || place.view);
+    const title = counting ? numbers.titleOf(businessId, place) : source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
     const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
     const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
-    const problem = inside && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
+    const problem = inside && !counting && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: "Data", onClick: () => open({}) }) } : { title, glyph: "database" }),
-      h(ui.PanelBody, { narrow: true },
-        !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: counting ? "Numbers" : "Data", onClick: () => open(counting ? { section: "numbers" } : {}) }) } : { title, glyph: "database" }),
+      inside || !numbers ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: [{ value: "sources", label: "Sources" }, { value: "numbers", label: "Numbers" }],
+        onChange: (section) => open(section === "numbers" ? { section } : {}) })),
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
+        counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
+        : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
         waiting ? h(ui.Skeleton, { layout: "list" })
           : problem ? h(ui.Failure, { message: problem, retry: () => store.load(businessId, { loading: permissions.loading, places: permissions.places, force: true }) })
           : place.view === "snowflake" ? h(ui.Stack, { gap: 4 }, ui.Paragraph("Black 4 reads your Snowflake metrics where they are and never changes anything. Ask whoever runs Snowflake for a service user with a read-only role."),
@@ -28422,7 +28704,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           : home ? h(HomeDetail, { home })
           : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
           : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
-              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" })))));
+              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" }))))));
   }
   return { DataView };
 }
@@ -29381,7 +29663,7 @@ export function workspaceSession({ ctx, account, listen, list }) {
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
-  "start_warehouse_loading", "save_warehouse_connection",
+  "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
@@ -29586,7 +29868,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, company, data: dataTabStore(invoke),
+        context, tools, company, data: dataTabStore(invoke), numbers: numbersStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -29814,7 +30096,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, tools, data, company, you, sidebar } = resources(s);
+    const { work, context, reviews, reports, tools, data, numbers, company, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -29844,7 +30126,8 @@ export function installWorkspace(ctx, options) {
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
-        data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId) }).DataView,
+        data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
+          numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name }).CompanyView,

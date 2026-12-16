@@ -1801,7 +1801,7 @@ function jobsScreens(React, store, helpers = {}) {
     const hasParamFilter = Boolean(params?.type || params?.whose);
     const [view, setView] = React.useState(params?.view === "skills" ? "skills" : "jobs");
     const [jobId, setJobId] = React.useState(isListVisit ? null : (compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null)));
-    const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered)); // { type: all|projects|recurring }
+    const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered ?? { whose: jobsReadRemembered(businessId)?.whose })); // { type: all|projects|recurring }
     // The goal this job was opened from, so Back returns there.
     const [from, setFrom] = React.useState(params?.job ? params?.from ?? null : null);
     const visibleJob = React.useRef(null);

@@ -379,3 +379,26 @@ test("visible cards share an authorized index read without switching or loading 
   viewer = "one";
   assert.equal(title("brook/context?doc=late"), "Context");
 });
+
+test("a quiet Context refresh keeps the list on screen, says nothing on a passing failure, and shows what's new", async () => {
+  let answer = { data: { business: { businessId: "alpine" }, documents: [{ id: "d1", path: "profile.md", revision: 1 }] } };
+  const store = contextStore(async () => { throw new Error("offline"); }, {
+    sync: async () => { if (answer instanceof Error) throw answer; return answer; },
+    changes: async (businessId, area) => `${businessId}:${area}`,
+  });
+  assert.equal(await store.changed("alpine"), "alpine:context");
+  await store.loadBusiness("alpine", { force: true });
+  let drawn = 0;
+  store.subscribe(() => { drawn += 1; assert.equal(store.businessState("alpine").loading, false, "never goes back to loading"); });
+  answer = { data: answer.data, notModified: true };
+  await store.loadBusiness("alpine", { force: true, quiet: true });
+  answer = Object.assign(new Error("Can't reach Black 4."), { code: "offline" });
+  await store.loadBusiness("alpine", { force: true, quiet: true }).catch(() => {});
+  assert.equal(drawn, 0);
+  assert.equal(store.businessState("alpine").error, null);
+  assert.equal(store.businessState("alpine").documents.length, 1);
+  answer = { data: { documents: [{ id: "d1", path: "profile.md", revision: 2 }, { id: "d2", path: "goals/more.md", revision: 1 }] } };
+  await store.loadBusiness("alpine", { force: true, quiet: true });
+  assert.equal(drawn, 1);
+  assert.deepEqual(store.businessState("alpine").documents.map((doc) => doc.revision), [2, 1]);
+});

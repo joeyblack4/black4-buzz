@@ -1430,6 +1430,22 @@ function contextScreens(React, store, helpers = {}) {
       return () => { active = false; };
     }, [businessId, initialDocRef, linkAttempt]);
 
+    // Agents write Context while a person has it open. The list follows along, and so does the document on
+    // screen, except one being edited: saving that says so when someone else saved first.
+    const openDoc = React.useRef(null);
+    openDoc.current = { path: selectedPath, editing: editingDoc };
+    useWorkRefresh(React, () => {
+      // The first read is the effect above.
+      if (!businessId || !store.businessState(businessId)?.loadedAt) return undefined;
+      return store.loadBusiness(businessId, { force: true, quiet: true }).then((index) => {
+        const { path, editing } = openDoc.current;
+        const shown = path && !editing ? store.docState(businessId, path)?.doc : null;
+        const latest = shown && index?.documents?.find((doc) => doc.id === shown.id);
+        if (latest && latest.revision > shown.revision) return store.loadDocument(businessId, shown.path, { force: true });
+        return undefined;
+      });
+    }, [businessId], () => store.changed?.(businessId));
+
     const switchBusiness = (nextId) => {
       setSelectedBusinessId(nextId);
       store.rememberBusiness(nextId);

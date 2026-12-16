@@ -461,14 +461,14 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => { const off = agents.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
   }
   // New reviews show while the screen is open, and a decision made beside it shows at once.
-  function useLiveReviews(refresh, deps) {
-    useWorkRefresh(React, refresh, deps);
+  function useLiveReviews(businessId, refresh, deps) {
+    useWorkRefresh(React, refresh, deps, () => (reviewsStore ?? reportsStore)?.changed?.(businessId));
     React.useEffect(() => helpers.onReviewDecided?.(() => { void Promise.resolve(refresh()).catch(() => {}); }), deps);
   }
   function useReviews(businessId) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const off = reviewsStore?.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
-    useLiveReviews(() => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
+    useLiveReviews(businessId, () => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
     return businessId && reviewsStore ? (reviewsStore.stateOf(businessId)?.reviews ?? []) : [];
   }
 
@@ -486,7 +486,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (reportsStore) void reportsStore.load(businessId, { force: true, quiet, who: "all", job: jobId }).catch(() => {});
     };
     const refresh = () => read(false);
-    useLiveReviews(() => read(true), [businessId, jobId]);
+    useLiveReviews(businessId, () => read(true), [businessId, jobId]);
     const reviews = businessId && jobId ? reviewsStore?.stateOf?.(businessId, { kind: "review", filters: { job: jobId } }) ?? null : null;
     const reports = businessId && jobId ? reportsStore?.stateOf?.(businessId, "all", jobId) ?? null : null;
     return {
@@ -596,7 +596,7 @@ function jobsScreens(React, store, helpers = {}) {
     const currentConv = useActiveConversation();
     const businessReviews = useReviews(businessId);
     const outputs = useJobOutputs(businessId, jobId);
-    useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId]);
+    useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId], () => store.changed?.(businessId));
     const goalsData = store.goals(businessId).data;
     const summary = workFindJob(goalsData, jobId);
     const fullState = store.job(businessId, jobId);
@@ -1893,7 +1893,7 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (businessId) void store.loadSkills(businessId).catch(() => {});
     }, [businessId]);
-    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
     React.useEffect(() => {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({

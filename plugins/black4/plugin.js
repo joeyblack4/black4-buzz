@@ -687,7 +687,8 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
   const cache = new Map(); // path -> { etag, data }
   let unsupportedUntil = 0;
 
-  const get = async (path, { timeoutMs = 20 * 1000, retried = false } = {}) => {
+  // `optional`: an address an older Black 4 may lack while it has the others, so its 404 says nothing about them.
+  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false } = {}) => {
     if (typeof request !== "function" || !session || now() < unsupportedUntil) return null;
     let token;
     try { token = await session.accessToken({ force: retried }); } catch (error) {
@@ -704,9 +705,9 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     try { response = await request({ url: `${origin}${path}`, method: "GET", headers, timeoutMs }); } catch (error) {
       throw Object.assign(new Error(error?.message || "Can't reach Black 4."), { code: "offline" });
     }
-    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true });
+    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional });
     if (response.status === 401) throw Object.assign(new Error("Sign in to Black 4 again."), { code: "signin" });
-    if (response.status === 404) { unsupportedUntil = now() + BACKOFF_MS; return null; }
+    if (response.status === 404) { if (!optional) unsupportedUntil = now() + BACKOFF_MS; return null; }
     if (response.status === 304 && cached) return { data: cached.data, notModified: true };
     if (response.status < 200 || response.status >= 300) {
       let parsed;
@@ -12544,6 +12545,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   return {
     store,
     ReviewsPage,
+    /** Reads the queue now instead of at its next minute. */
+    refreshQueue: () => bridge.queue.refresh(),
     ReviewPanel,
     waker,
     noteJob: jobs.note,
@@ -21772,7 +21775,7 @@ function workStoreFor(call) {
   return store;
 }
 
-function workStore(call, { now = () => Date.now(), sync = null } = {}) {
+function workStore(call, { now = () => Date.now(), sync = null, changes = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -22112,6 +22115,7 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
       return () => listeners.delete(listener);
     },
     get revision() { return revision; },
+    changed: (businessId) => changes?.(businessId, "work") ?? null,
   };
 }
 
@@ -22144,6 +22148,38 @@ function workAgentDirectory(ctx) {
 }
 
 const WORK_REFRESH_MS = 20 * 1000;
+/** How often an open screen asks whether anything changed. That answer is tiny; its whole list is not. */
+const WORK_ASK_MS = 5 * 1000;
+/** A list on screen is never read again sooner than this, however busy its business is. */
+const WORK_SOONEST_MS = 10 * 1000;
+/** With that answer to go by, the whole list is still read this often, for what no change marks: a job becoming late. */
+const WORK_FULL_MS = 60 * 1000;
+/** Screens open together share one answer. */
+const WORK_MARK_SHARE_MS = 3 * 1000;
+/** After no answer, screens go back to reading every 20 s for this long before it's asked for again. */
+const WORK_MARK_PAUSE_MS = 60 * 1000;
+
+/** "Has anything changed?" per business, from Black 4: one mark for `reviews`, one for `work` (goals and jobs), one
+ * for `context`. The same mark means nothing was written since. Null when Black 4 can't say, such as an older server
+ * or no connection; the screen then just reads on its own clock. */
+export function changeMarks(sync, { now = () => Date.now() } = {}) {
+  if (typeof sync !== "function") return null;
+  const asked = new Map();
+  let pausedUntil = 0;
+  return async (businessId, area) => {
+    if (!businessId || now() < pausedUntil) return null;
+    let last = asked.get(businessId);
+    if (!last || now() - last.at >= WORK_MARK_SHARE_MS) {
+      last = { at: now(), answer: Promise.resolve().then(() => sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/changes`, { optional: true, timeoutMs: 10_000 }))
+        .then((res) => res?.data ?? null, () => null) };
+      asked.set(businessId, last);
+    }
+    const mark = (await last.answer)?.[area];
+    if (typeof mark === "string" && mark) return mark;
+    pausedUntil = now() + WORK_MARK_PAUSE_MS;
+    return null;
+  };
+}
 
 /** What a screen read counts as current for a minute: opening it later reads it again, with the last answer on screen
  * meanwhile. Agents and other people change these while Buzz stays open for days. `seen(key)` after each good read. */
@@ -22161,38 +22197,56 @@ const WORK_TOUCHES = ["pointerdown", "pointermove", "keydown", "wheel"];
 
 /** Keep an open screen current: agents add goals and move jobs while a person is
  * looking. Reads at once, then every 20 s, and on coming back to the window, only while visible.
+ * With `changed` (a mark that moves when something was written), it asks for the mark every 5 s instead and
+ * reads when it moved, so news shows in seconds and an unchanged list is read once a minute.
  * A window left open on a desk stays "visible" all night, so once nobody has touched Buzz for a while
  * it reads every few minutes instead, and again at the first touch. */
-export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval } = {}) {
+export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval, changed = null } = {}) {
   let touchedAt = now(), readAt = -Infinity;
-  const read = () => {
+  // The mark what's on screen was read under; null while Black 4 can't say.
+  let mark = null, asking = false, closed = false;
+  const ask = (then) => {
+    if (typeof changed !== "function" || asking) return;
+    asking = true;
+    void Promise.resolve().then(changed).catch(() => null).then((next) => { asking = false; if (!closed) then(next ?? null); });
+  };
+  const read = (known) => {
     if (doc?.visibilityState === "hidden") return;
     readAt = now();
+    // Asked for before the list, so a write in between moves the next mark and is never missed.
+    if (known) mark = known; else ask((next) => { mark = next; });
     try { void Promise.resolve(refresh()).catch(() => {}); } catch { /* The next read tries again. */ }
   };
   const tick = () => {
-    if (now() - touchedAt >= WORK_AWAY_MS && now() - readAt < WORK_AWAY_REFRESH_MS) return;
-    read();
+    const since = now() - readAt;
+    if (now() - touchedAt >= WORK_AWAY_MS && since < WORK_AWAY_REFRESH_MS) return;
+    // A timer runs a little early or late; half a tick of slack keeps the beat.
+    if (since >= (mark ? WORK_FULL_MS : WORK_REFRESH_MS) - WORK_ASK_MS / 2) { read(); return; }
+    if (!mark || doc?.visibilityState === "hidden" || since < WORK_SOONEST_MS - WORK_ASK_MS / 2) return;
+    ask((next) => { if (next && next !== mark) read(next); else mark = next; });
   };
   const touched = () => {
+    const away = now() - touchedAt >= WORK_AWAY_MS;
     touchedAt = now();
-    if (now() - readAt > WORK_REFRESH_MS * 1.5) read();
+    if (away && now() - readAt > WORK_REFRESH_MS * 1.5) read();
   };
   const shown = () => { touchedAt = now(); read(); };
   read();
-  const timer = every(tick, WORK_REFRESH_MS);
+  const timer = every(tick, WORK_ASK_MS);
   timer?.unref?.();
   doc?.addEventListener?.("visibilitychange", shown);
   for (const touch of WORK_TOUCHES) doc?.addEventListener?.(touch, touched, { passive: true, capture: true });
   return () => {
+    closed = true;
     stop(timer);
     doc?.removeEventListener?.("visibilitychange", shown);
     for (const touch of WORK_TOUCHES) doc?.removeEventListener?.(touch, touched, { capture: true });
   };
 }
 
-function useWorkRefresh(React, refresh, deps) {
-  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document }), deps);
+/** `changed`: the store's own "has anything changed?" for what this screen shows, when it has one. */
+function useWorkRefresh(React, refresh, deps, changed = null) {
+  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document, changed }), deps);
 }
 
 /** Tells the workspace this screen holds text nobody has saved, so moving on can't lose it. */
@@ -22297,7 +22351,7 @@ function homeScreens(React, store, helpers = {}) {
 
   function useGoals(businessId) {
     useWorkStore(React, store);
-    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
     return store.goals(businessId);
   }
 
@@ -24488,14 +24542,14 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => { const off = agents.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
   }
   // New reviews show while the screen is open, and a decision made beside it shows at once.
-  function useLiveReviews(refresh, deps) {
-    useWorkRefresh(React, refresh, deps);
+  function useLiveReviews(businessId, refresh, deps) {
+    useWorkRefresh(React, refresh, deps, () => (reviewsStore ?? reportsStore)?.changed?.(businessId));
     React.useEffect(() => helpers.onReviewDecided?.(() => { void Promise.resolve(refresh()).catch(() => {}); }), deps);
   }
   function useReviews(businessId) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const off = reviewsStore?.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
-    useLiveReviews(() => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
+    useLiveReviews(businessId, () => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
     return businessId && reviewsStore ? (reviewsStore.stateOf(businessId)?.reviews ?? []) : [];
   }
 
@@ -24513,7 +24567,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (reportsStore) void reportsStore.load(businessId, { force: true, quiet, who: "all", job: jobId }).catch(() => {});
     };
     const refresh = () => read(false);
-    useLiveReviews(() => read(true), [businessId, jobId]);
+    useLiveReviews(businessId, () => read(true), [businessId, jobId]);
     const reviews = businessId && jobId ? reviewsStore?.stateOf?.(businessId, { kind: "review", filters: { job: jobId } }) ?? null : null;
     const reports = businessId && jobId ? reportsStore?.stateOf?.(businessId, "all", jobId) ?? null : null;
     return {
@@ -24623,7 +24677,7 @@ function jobsScreens(React, store, helpers = {}) {
     const currentConv = useActiveConversation();
     const businessReviews = useReviews(businessId);
     const outputs = useJobOutputs(businessId, jobId);
-    useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId]);
+    useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId], () => store.changed?.(businessId));
     const goalsData = store.goals(businessId).data;
     const summary = workFindJob(goalsData, jobId);
     const fullState = store.job(businessId, jobId);
@@ -25920,7 +25974,7 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (businessId) void store.loadSkills(businessId).catch(() => {});
     }, [businessId]);
-    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
     React.useEffect(() => {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({
@@ -26948,7 +27002,7 @@ function contextErrorText(error) {
 }
 
 /** Reactive store for Black 4 Context across businesses. */
-function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
+function contextStore(call, { now = () => Date.now(), sync = null, changes = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -27052,16 +27106,21 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     return businessesInflight;
   }
 
-  async function loadBusiness(businessId, { force = false } = {}) {
+  /** `quiet`: a refresh nobody asked for. What's on screen stays, and a passing failure says nothing. */
+  async function loadBusiness(businessId, { force = false, quiet = false } = {}) {
     if (!businessId) return null;
     const entry = ensureBiz(businessId);
     if (!force && entry.loadedAt && (now() - entry.loadedAt) < CONTEXT_INDEX_TTL_MS && !entry.error) {
       return entry;
     }
+    const silent = quiet && Boolean(entry.loadedAt);
     return dedup(`biz:${businessId}`, async () => {
-      entry.loading = true;
-      entry.error = null;
-      emit();
+      let unchanged = false;
+      if (!silent) {
+        entry.loading = true;
+        entry.error = null;
+        emit();
+      }
       try {
         const synced = typeof sync === "function"
           ? await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/context`).catch((err) => {
@@ -27069,6 +27128,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
             return null;
           })
           : null;
+        if (synced?.notModified && silent) {
+          unchanged = true;
+          entry.loadedAt = now();
+          return entry;
+        }
         if (synced?.data) {
           const data = synced.data;
           entry.business = data.business ?? entry.business;
@@ -27099,11 +27163,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
         entry.error = null;
         return entry;
       } catch (error) {
-        entry.error = contextErrorText(error);
+        if (!silent) entry.error = contextErrorText(error); else unchanged = true;
         throw error;
       } finally {
-        entry.loading = false;
-        emit();
+        if (!silent) entry.loading = false;
+        if (!unchanged) emit();
       }
     });
   }
@@ -27452,6 +27516,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     docState(businessId, path) { return businessId && path ? docsCache.get(docKey(businessId, path)) ?? null : null; },
     historyState(businessId, path) { return businessId && path ? historyCache.get(docKey(businessId, path)) ?? null : null; },
     bundleState(businessId, idOrPath) { return businessId && idOrPath ? bundleCache.get(`${businessId}|${idOrPath}`) ?? null : null; },
+    changed: (businessId) => changes?.(businessId, "context") ?? null,
     loadBusinesses,
     loadBusiness,
     loadDocument,
@@ -29533,6 +29598,22 @@ function contextScreens(React, store, helpers = {}) {
       return () => { active = false; };
     }, [businessId, initialDocRef, linkAttempt]);
 
+    // Agents write Context while a person has it open. The list follows along, and so does the document on
+    // screen, except one being edited: saving that says so when someone else saved first.
+    const openDoc = React.useRef(null);
+    openDoc.current = { path: selectedPath, editing: editingDoc };
+    useWorkRefresh(React, () => {
+      // The first read is the effect above.
+      if (!businessId || !store.businessState(businessId)?.loadedAt) return undefined;
+      return store.loadBusiness(businessId, { force: true, quiet: true }).then((index) => {
+        const { path, editing } = openDoc.current;
+        const shown = path && !editing ? store.docState(businessId, path)?.doc : null;
+        const latest = shown && index?.documents?.find((doc) => doc.id === shown.id);
+        if (latest && latest.revision > shown.revision) return store.loadDocument(businessId, shown.path, { force: true });
+        return undefined;
+      });
+    }, [businessId], () => store.changed?.(businessId));
+
     const switchBusiness = (nextId) => {
       setSelectedBusinessId(nextId);
       store.rememberBusiness(nextId);
@@ -29991,7 +30072,7 @@ function reviewsTabProducerLine(producer) {
 }
 
 // Job history only. All decisions and live queue counts belong to Core Reviews.
-function reviewsTabStore(call, { sync } = {}) {
+function reviewsTabStore(call, { sync, changes = null } = {}) {
   const listeners = new Set();
   const emit = () => {
     for (const fn of [...listeners]) {
@@ -30110,7 +30191,7 @@ function reviewsTabStore(call, { sync } = {}) {
   };
 
 
-  return { load, stateOf, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+  return { load, stateOf, changed: (businessId) => changes?.(businessId, "reviews") ?? null, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
 }
 
 // ---- Black 4 Reports: what jobs tell you, apart from the Reviews you decide ----
@@ -30367,7 +30448,7 @@ function reportsStoreFor(call) {
   return store;
 }
 
-function reportsStore(call, { sync } = {}) {
+function reportsStore(call, { sync, changes = null } = {}) {
   const listeners = new Set();
   const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
   // One list per business and whom it is for: "me" (reports whose job sends to you, or names nobody) or "all".
@@ -30580,6 +30661,7 @@ function reportsStore(call, { sync } = {}) {
     mark,
     share,
     refresh,
+    changed: (businessId) => changes?.(businessId, "reviews") ?? null,
     saving: (businessId, id) => Boolean(marks.get(markKey(businessId, id))?.pending),
     unreadCount: (businessId) => reportsUnreadCount(byBusiness.get(keyOf(businessId, "me"))?.reports ?? []),
     invalidate(businessId) {
@@ -30805,10 +30887,15 @@ function reportsScreens(React, store, helpers = {}) {
     }, [businessId, params?.job, params?.reportId, params.who]);
 
     const audience = jobId ? "all" : who;
-    const load = (force = false) => store.load(businessId, { who: audience, job: jobId, force }).catch(() => {});
-    React.useEffect(() => {
-      if (businessId) void load(true);
-    }, [businessId, audience, jobId]);
+    const load = (force = false, quiet = false) => store.load(businessId, { who: audience, job: jobId, force, quiet }).catch(() => {});
+    // Reads at once, then again when a report arrives while this is open.
+    const opened = React.useRef(null);
+    useWorkRefresh(React, () => {
+      if (!businessId) return undefined;
+      const list = JSON.stringify([businessId, audience, jobId]), again = opened.current === list;
+      opened.current = list;
+      return load(true, again);
+    }, [businessId, audience, jobId], () => store.changed?.(businessId));
 
     const [, setWorkRevision] = React.useState(0);
     React.useEffect(() => { const off = workStore?.subscribe?.(() => setWorkRevision((n) => n + 1)); setWorkRevision((n) => n + 1); return off; }, []);
@@ -37856,7 +37943,8 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
+      const changes = changeMarks(scopedSync);
+      const work = workStore(invoke, { sync: scopedSync, changes }), context = contextStore(invoke, { sync: scopedSync, changes });
       // A key goes to the business on screen only, the same as every other change here.
       const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
         const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
@@ -37871,7 +37959,7 @@ export function installWorkspace(ctx, options) {
       const companyAccess = companyAccessStore(invoke, { companyStore: company });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
         context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -38108,6 +38196,11 @@ export function installWorkspace(ctx, options) {
       pageRow("guide", "How it works", "list"));
   }
 
+  /** The queue is read once a minute for the badge. With Reviews open, a new or decided review shows within seconds. */
+  function LiveQueue({ businessId, reviews }) {
+    useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
+    return null;
+  }
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
@@ -38202,14 +38295,15 @@ export function installWorkspace(ctx, options) {
     // different address and must not be replayed on the way out.
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
     const screen = h(Component, { ...shared, key: JSON.stringify([args, list ? visit : 0]) });
+    const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
       return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
-        : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
+        : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
-    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }));
+    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }), live);
   }
   // Which side panels a person can see now: mounted, laid out and not put away.
   const marks = new Map();

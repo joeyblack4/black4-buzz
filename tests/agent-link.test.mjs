@@ -1124,16 +1124,20 @@ test("black4Staff.call lets through every tool in the side panel's contract", as
   await Promise.resolve(futureCall).catch(() => {});
 });
 
-test("what a person does on a Staff or roadmap screen is marked theirs, directly and through call_tool", async (t) => {
+test("what a person does on a screen is marked theirs, directly and through call_tool", async (t) => {
   for (const direct of [false, true]) {
-    const listed = ["whoami", "call_tool", "read_product_roadmap", "save_roadmap_item", ...(direct ? ["save_goal"] : [])];
+    const listed = ["whoami", "call_tool", "list_agent_owner_keys", "read_product_roadmap", "save_roadmap_item", ...(direct ? ["save_goal"] : [])];
     const black4 = server({ kind: "staff", listed });
     const answer = black4.answer;
-    const recorded = [];
+    const recorded = [], settings = [];
     black4.answer = (message) => {
       const { params } = message;
       const name = params?.name === "call_tool" ? params.arguments.name : params?.name;
-      if (message.method !== "tools/call" || !["save_goal", "save_roadmap_item"].includes(name)) return answer(message);
+      if (message.method !== "tools/call" || !["save_goal", "save_roadmap_item"].includes(name)) {
+        // Core's own screens (the workspace, Settings) all call Black 4 the way this one does.
+        if (name === "list_agent_owner_keys") settings.push(params._meta);
+        return answer(message);
+      }
       recorded.push([name, params.name, params._meta]);
       return { result: ok({}) };
     };
@@ -1146,5 +1150,7 @@ test("what a person does on a Staff or roadmap screen is marked theirs, directly
     await roadmap.call(roadmap.snapshot(), "save_roadmap_item", {});
     const person = { "ai.black4/buzz-action": "person" };
     assert.deepEqual(recorded, [["save_goal", direct ? "save_goal" : "call_tool", person], ["save_roadmap_item", "save_roadmap_item", person]]);
+    assert.ok(settings.length);
+    for (const meta of settings) assert.deepEqual(meta, person);
   }
 });

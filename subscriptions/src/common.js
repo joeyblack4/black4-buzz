@@ -2623,7 +2623,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const SplitBar = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
     ...items.filter((item) => item.count > 0).map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).fill ?? signal(item.tone).mark } })));
 
-  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out. */
+  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out, and one state alone has no bar: there's nothing to compare. */
   const SignalSummary = ({ label, items = [] }) => {
     const shown = items.filter((item) => item.count > 0);
     if (!shown.length) return null;
@@ -2633,7 +2633,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
           h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
             h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
-      h(SplitBar, { items: shown }));
+      shown.length > 1 ? h(SplitBar, { items: shown }) : null);
   };
 
   /** Something that needs this person, tinted so it's seen first. `mark` stands in for the tone's own icon (a tool's logo). */

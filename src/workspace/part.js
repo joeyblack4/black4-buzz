@@ -464,7 +464,8 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
+      const changes = changeMarks(scopedSync);
+      const work = workStore(invoke, { sync: scopedSync, changes }), context = contextStore(invoke, { sync: scopedSync, changes });
       // A key goes to the business on screen only, the same as every other change here.
       const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
         const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
@@ -479,7 +480,7 @@ export function installWorkspace(ctx, options) {
       const companyAccess = companyAccessStore(invoke, { companyStore: company });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
         context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -716,6 +717,11 @@ export function installWorkspace(ctx, options) {
       pageRow("guide", "How it works", "list"));
   }
 
+  /** The queue is read once a minute for the badge. With Reviews open, a new or decided review shows within seconds. */
+  function LiveQueue({ businessId, reviews }) {
+    useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
+    return null;
+  }
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
@@ -810,14 +816,15 @@ export function installWorkspace(ctx, options) {
     // different address and must not be replayed on the way out.
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
     const screen = h(Component, { ...shared, key: JSON.stringify([args, list ? visit : 0]) });
+    const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
       return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
-        : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
+        : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
-    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }));
+    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }), live);
   }
   // Which side panels a person can see now: mounted, laid out and not put away.
   const marks = new Map();

@@ -105,7 +105,7 @@ function setup({ settings = open, route = { kind: "page", pluginId: "example.plu
     snapshot: () => ({ entry: { target: nav.target }, status: nav.status ?? navStatus }),
     open(target) { nav.opened.push(target); if (nav.pending) return nav.pending.then(() => { nav.target = target; return { status: "opened" }; }); nav.target = target; return Promise.resolve({ status: "opened" }); },
   };
-  const relay = { snapshot: () => ({ viewer: VIEWER, scope: { viewer: VIEWER, communityOrigin: "relay.example" },
+  const relay = { snapshot: () => ({ viewer: VIEWER, scope: `wss://relay.example:${VIEWER}`, origin: "wss://relay.example",
     session: { channels: { list: () => ({ channels: [{ id: QA_CHANNEL, channelType: "stream" }, { id: "qa-sandbox-2", channelType: "stream" }, { id: DM_CHANNEL, channelType: "dm" }] }) } } }) };
   const exampleTool = { pluginId: "example.plugin", name: "example_lookup", description: "Looks up an example.", inputSchema: { type: "object" }, call() {} };
   const brokenTool = { pluginId: "example.plugin", name: "Bad-Name", description: "", inputSchema: { type: "array" }, call() {} };
@@ -630,4 +630,11 @@ test("snapshots skip text inside a closed <details>", () => {
   const names = qaSnapshotDom(root, { doc }).nodes.map((node) => node.name);
   assert.ok(names.includes("Open body text"));
   assert.equal(names.includes("Closed body text"), false);
+});
+
+test("opening the QA channel sends Buzz a { viewer, communityOrigin } scope, not the relay's storage key", async () => {
+  const { call, nav } = setup();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin", mode: "full", channelId: QA_CHANNEL });
+  assert.equal((await call("b4qa_open", { sessionId, kind: "channel", channelId: QA_CHANNEL })).ok, true);
+  assert.deepEqual(nav.opened.at(-1), { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: "wss://relay.example" }, channelId: QA_CHANNEL });
 });

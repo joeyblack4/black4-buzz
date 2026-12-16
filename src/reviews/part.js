@@ -797,6 +797,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   return {
     store,
     ReviewsPage,
+    /** Reads the queue now instead of at its next minute. */
+    refreshQueue: () => bridge.queue.refresh(),
     ReviewPanel,
     waker,
     noteJob: jobs.note,

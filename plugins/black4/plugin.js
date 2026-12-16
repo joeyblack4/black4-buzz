@@ -687,7 +687,8 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
   const cache = new Map(); // path -> { etag, data }
   let unsupportedUntil = 0;
 
-  const get = async (path, { timeoutMs = 20 * 1000, retried = false } = {}) => {
+  // `optional`: an address an older Black 4 may lack while it has the others, so its 404 says nothing about them.
+  const get = async (path, { timeoutMs = 20 * 1000, retried = false, optional = false } = {}) => {
     if (typeof request !== "function" || !session || now() < unsupportedUntil) return null;
     let token;
     try { token = await session.accessToken({ force: retried }); } catch (error) {
@@ -704,9 +705,9 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     try { response = await request({ url: `${origin}${path}`, method: "GET", headers, timeoutMs }); } catch (error) {
       throw Object.assign(new Error(error?.message || "Can't reach Black 4."), { code: "offline" });
     }
-    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true });
+    if (response.status === 401 && !retried) return get(path, { timeoutMs, retried: true, optional });
     if (response.status === 401) throw Object.assign(new Error("Sign in to Black 4 again."), { code: "signin" });
-    if (response.status === 404) { unsupportedUntil = now() + BACKOFF_MS; return null; }
+    if (response.status === 404) { if (!optional) unsupportedUntil = now() + BACKOFF_MS; return null; }
     if (response.status === 304 && cached) return { data: cached.data, notModified: true };
     if (response.status < 200 || response.status >= 300) {
       let parsed;
@@ -8717,7 +8718,7 @@ function reviewState(item, receipt) {
     if (!item || item.status === "awaiting_decision" || item.decidable) return { tone: "waiting", text: "Waiting for you" };
     const not = { decided: "Decided", newer_version: "A newer version is coming", customer_approver: "The customer's approver decides",
       another_approver: "Another approver decides", administrator_only: "An administrator decides", view_only: "View only" };
-    return { tone: "quiet", text: not[item.status] ?? "Not yours to decide" };
+    return { tone: "quiet", text: item.withdrawn ? "Taken back by its agent" : not[item.status] ?? "Not yours to decide" };
   }
   const by = decision.reviewer ? ` by ${plain(decision.reviewer, 80)}` : "";
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
@@ -10278,6 +10279,8 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
+        // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
+        plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null,
         !isReport && item.decidable ? h(OtherVersion, { review, item, onItem }) : null,
         !isReport && item.decidable ? h(NewerWork, { review }) : null,
         !isReport && item.decidable ? h(JobContext, { key: `context-${id}`, review, item, line: fit }) : null),
@@ -12592,6 +12595,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   return {
     store,
     ReviewsPage,
+    /** Reads the queue now instead of at its next minute. */
+    refreshQueue: () => bridge.queue.refresh(),
     ReviewPanel,
     waker,
     noteJob: jobs.note,
@@ -21820,7 +21825,7 @@ function workStoreFor(call) {
   return store;
 }
 
-function workStore(call, { now = () => Date.now(), sync = null } = {}) {
+function workStore(call, { now = () => Date.now(), sync = null, changes = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -22160,6 +22165,7 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
       return () => listeners.delete(listener);
     },
     get revision() { return revision; },
+    changed: (businessId) => changes?.(businessId, "work") ?? null,
   };
 }
 
@@ -22192,6 +22198,38 @@ function workAgentDirectory(ctx) {
 }
 
 const WORK_REFRESH_MS = 20 * 1000;
+/** How often an open screen asks whether anything changed. That answer is tiny; its whole list is not. */
+const WORK_ASK_MS = 5 * 1000;
+/** A list on screen is never read again sooner than this, however busy its business is. */
+const WORK_SOONEST_MS = 10 * 1000;
+/** With that answer to go by, the whole list is still read this often, for what no change marks: a job becoming late. */
+const WORK_FULL_MS = 60 * 1000;
+/** Screens open together share one answer. */
+const WORK_MARK_SHARE_MS = 3 * 1000;
+/** After no answer, screens go back to reading every 20 s for this long before it's asked for again. */
+const WORK_MARK_PAUSE_MS = 60 * 1000;
+
+/** "Has anything changed?" per business, from Black 4: one mark for `reviews`, one for `work` (goals and jobs), one
+ * for `context`. The same mark means nothing was written since. Null when Black 4 can't say, such as an older server
+ * or no connection; the screen then just reads on its own clock. */
+export function changeMarks(sync, { now = () => Date.now() } = {}) {
+  if (typeof sync !== "function") return null;
+  const asked = new Map();
+  let pausedUntil = 0;
+  return async (businessId, area) => {
+    if (!businessId || now() < pausedUntil) return null;
+    let last = asked.get(businessId);
+    if (!last || now() - last.at >= WORK_MARK_SHARE_MS) {
+      last = { at: now(), answer: Promise.resolve().then(() => sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/changes`, { optional: true, timeoutMs: 10_000 }))
+        .then((res) => res?.data ?? null, () => null) };
+      asked.set(businessId, last);
+    }
+    const mark = (await last.answer)?.[area];
+    if (typeof mark === "string" && mark) return mark;
+    pausedUntil = now() + WORK_MARK_PAUSE_MS;
+    return null;
+  };
+}
 
 /** What a screen read counts as current for a minute: opening it later reads it again, with the last answer on screen
  * meanwhile. Agents and other people change these while Buzz stays open for days. `seen(key)` after each good read. */
@@ -22209,38 +22247,56 @@ const WORK_TOUCHES = ["pointerdown", "pointermove", "keydown", "wheel"];
 
 /** Keep an open screen current: agents add goals and move jobs while a person is
  * looking. Reads at once, then every 20 s, and on coming back to the window, only while visible.
+ * With `changed` (a mark that moves when something was written), it asks for the mark every 5 s instead and
+ * reads when it moved, so news shows in seconds and an unchanged list is read once a minute.
  * A window left open on a desk stays "visible" all night, so once nobody has touched Buzz for a while
  * it reads every few minutes instead, and again at the first touch. */
-export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval } = {}) {
+export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval, changed = null } = {}) {
   let touchedAt = now(), readAt = -Infinity;
-  const read = () => {
+  // The mark what's on screen was read under; null while Black 4 can't say.
+  let mark = null, asking = false, closed = false;
+  const ask = (then) => {
+    if (typeof changed !== "function" || asking) return;
+    asking = true;
+    void Promise.resolve().then(changed).catch(() => null).then((next) => { asking = false; if (!closed) then(next ?? null); });
+  };
+  const read = (known) => {
     if (doc?.visibilityState === "hidden") return;
     readAt = now();
+    // Asked for before the list, so a write in between moves the next mark and is never missed.
+    if (known) mark = known; else ask((next) => { mark = next; });
     try { void Promise.resolve(refresh()).catch(() => {}); } catch { /* The next read tries again. */ }
   };
   const tick = () => {
-    if (now() - touchedAt >= WORK_AWAY_MS && now() - readAt < WORK_AWAY_REFRESH_MS) return;
-    read();
+    const since = now() - readAt;
+    if (now() - touchedAt >= WORK_AWAY_MS && since < WORK_AWAY_REFRESH_MS) return;
+    // A timer runs a little early or late; half a tick of slack keeps the beat.
+    if (since >= (mark ? WORK_FULL_MS : WORK_REFRESH_MS) - WORK_ASK_MS / 2) { read(); return; }
+    if (!mark || doc?.visibilityState === "hidden" || since < WORK_SOONEST_MS - WORK_ASK_MS / 2) return;
+    ask((next) => { if (next && next !== mark) read(next); else mark = next; });
   };
   const touched = () => {
+    const away = now() - touchedAt >= WORK_AWAY_MS;
     touchedAt = now();
-    if (now() - readAt > WORK_REFRESH_MS * 1.5) read();
+    if (away && now() - readAt > WORK_REFRESH_MS * 1.5) read();
   };
   const shown = () => { touchedAt = now(); read(); };
   read();
-  const timer = every(tick, WORK_REFRESH_MS);
+  const timer = every(tick, WORK_ASK_MS);
   timer?.unref?.();
   doc?.addEventListener?.("visibilitychange", shown);
   for (const touch of WORK_TOUCHES) doc?.addEventListener?.(touch, touched, { passive: true, capture: true });
   return () => {
+    closed = true;
     stop(timer);
     doc?.removeEventListener?.("visibilitychange", shown);
     for (const touch of WORK_TOUCHES) doc?.removeEventListener?.(touch, touched, { capture: true });
   };
 }
 
-function useWorkRefresh(React, refresh, deps) {
-  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document }), deps);
+/** `changed`: the store's own "has anything changed?" for what this screen shows, when it has one. */
+function useWorkRefresh(React, refresh, deps, changed = null) {
+  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document, changed }), deps);
 }
 
 /** Tells the workspace this screen holds text nobody has saved, so moving on can't lose it. */
@@ -22345,7 +22401,7 @@ function homeScreens(React, store, helpers = {}) {
 
   function useGoals(businessId) {
     useWorkStore(React, store);
-    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
     return store.goals(businessId);
   }
 
@@ -23023,6 +23079,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 
     const usedBy = skillsJobsUsing(jobs, item.name);
     const chip = skillsStateChip(item);
+    const signalTone = item.state === "on" ? "good" : item.state === "waiting" ? "attention" : "off";
     const fileState = openFile && detailStore ? detailStore.fileState(businessId, item.name, openFile) : null;
     const files = Array.isArray(loaded.data?.files) ? loaded.data.files : [];
 
@@ -23031,13 +23088,25 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         navigation: h(ui.BackButton, { label: "Skills", onClick: () => onBack() }),
         title: item.name,
         glyph: "sparkles",
-        actions: h(ui.Actions, null,
-          h(ui.Chip, { label: chip.label, tone: chip.tone }),
-          item.version ? h(ui.Chip, { label: `v${item.version}` }) : null,
-          canEditCustom && onEdit
-            ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body ?? "", team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading })
-            : null),
+        actions: canEditCustom && onEdit
+          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body ?? "", team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading })
+          : undefined,
       }),
+
+      h(ui.StatusHeader, {
+        mark: h(ui.GlyphTile, { glyph: "sparkles", label: item.name }),
+        detail: [item.description, item.version ? `v${item.version}` : null].filter(Boolean).join(" · ") || undefined,
+        status: h(ui.SignalPill, { tone: signalTone }, chip.label),
+      }),
+
+      item.missing?.length
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Waiting on tools",
+            title: `Needs ${item.missing.join(", ")}`,
+            detail: "Connect these tools in Tools so agents can run this skill.",
+          })
+        : null,
 
       status ? h(ui.QuietLine, { glyph: "circleCheck" }, status.text, " ",
         status.undo ? h(ui.Button, { size: "text", variant: "link", disabled: busy === "undo", onClick: undoSwitch }, "Undo") : null) : null,
@@ -23045,14 +23114,13 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 
       // Overview & switch card
       h(ui.Group, null,
-        item.description ? h(ui.Row, { title: "When agents use it", description: item.description }) : null,
         kind === "shared" ? h(ui.Row, { title: "Folder", trailing: ui.Value(item.folder) }) : null,
         kind === "team" ? h(ui.Row, { title: "Team", trailing: ui.Value(teamInfo?.name || item.team) }) : null,
         (kind === "own" || kind === "team") && item.maintainedBy
           ? h(ui.Row, {
               title: "Maintained by",
               trailing: h(ui.Actions, null,
-                h(ui.Chip, { label: item.maintainedBy === "team" ? "Your team" : "Black 4", tone: item.maintainedBy === "team" ? "blue" : undefined }),
+                h(ui.SignalPill, { tone: item.maintainedBy === "team" ? "moving" : "off" }, item.maintainedBy === "team" ? "Your team" : "Black 4"),
                 canEditCustom ? small(item.maintainedBy === "team" ? "Hand to Black 4" : "Take over", handoffMaintenance, { loading: busy === "handoff", disabled: Boolean(busy) }) : null),
             })
           : null,
@@ -23084,12 +23152,15 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
               subtitle: "Your own rules delivered alongside this skill — they win where they conflict.",
             }),
             item.note?.stale
-              ? h(ui.Notice, { title: "Skill updated since your note" },
-                  h(ui.Stack, { gap: 2 },
-                    ui.Line(`Your note was written against v${item.note.baseVersion}; the skill is now v${item.version}.`),
-                    canChange ? h(ui.Actions, null,
-                      small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) }),
-                      small("Edit note", () => setEditingNote(true), { disabled: Boolean(busy) })) : null))
+              ? h(ui.Callout, {
+                  tone: "attention",
+                  eyebrow: "Note needs review",
+                  title: "Skill updated since your note",
+                  detail: `Your note was written against v${item.note.baseVersion}; the skill is now v${item.version}.`,
+                  action: canChange ? h(ui.Actions, null,
+                    small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) }),
+                    small("Edit note", () => setEditingNote(true), { disabled: Boolean(busy) })) : undefined,
+                })
               : null,
             editingNote
               ? h(ui.Stack, { gap: 2 },
@@ -23286,6 +23357,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
       waiting: sharedSkills.filter((s) => s.state === "waiting").length + ownSkills.filter((s) => s.state === "waiting").length,
       off: sharedSkills.filter((s) => s.state === "off").length,
     };
+    const staleNoteSkills = sharedSkills.filter((s) => s.note?.stale);
 
     const skillRow = (skill, kind) => {
       const chip = skillsStateChip(skill);
@@ -23319,13 +23391,34 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         : null,
       error ? ui.ErrorLine(error) : null,
 
-      // Summary counts & New skill action
-      h(ui.Actions, null,
-        h(ui.ChipRow, null,
-          h(ui.Chip, { label: `${counts.on} on`, tone: "green" }),
-          counts.waiting ? h(ui.Chip, { label: `${counts.waiting} waiting on tools`, tone: "amber" }) : null,
-          h(ui.Chip, { label: `${counts.off} off` })),
-        canCreate ? small("New skill", () => setEditing({}), { variant: "prominent" }) : null),
+      // Summary bar & New skill action
+      !hasSearchOrFilter
+        ? h(ui.SignalSummary, {
+            label: "Skills status",
+            items: [
+              { tone: "attention", label: "Waiting on tools", count: counts.waiting },
+              { tone: "good", label: "On", count: counts.on },
+              { tone: "off", label: "Off", count: counts.off },
+            ],
+          })
+        : null,
+      !hasSearchOrFilter && counts.waiting > 0
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Waiting on tools",
+            title: counts.waiting === 1 ? "1 skill is waiting on a connected tool" : `${counts.waiting} skills are waiting on connected tools`,
+            detail: "Open to see which tools to connect.",
+            onOpen: () => setFilter("waiting"),
+          })
+        : !hasSearchOrFilter && staleNoteSkills.length > 0
+          ? h(ui.Callout, {
+              tone: "attention",
+              eyebrow: "Notes to review",
+              title: staleNoteSkills.length === 1 ? `1 business note was written for an older version of ${staleNoteSkills[0].name}` : `${staleNoteSkills.length} business notes need review after skill updates`,
+              onOpen: staleNoteSkills.length === 1 ? () => setSelected({ kind: "shared", name: staleNoteSkills[0].name }) : undefined,
+            })
+          : null,
+      canCreate ? h(ui.Actions, null, small("New skill", () => setEditing({}), { variant: "prominent" })) : null,
 
       // Search & Filter
       h(ui.Stack, { gap: 2 },
@@ -23541,6 +23634,8 @@ function activityScreens(React, store, { openCoreReview } = {}) {
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
+  const kindSignal = (kind) => (kind === "change_published" || kind === "channel_action" ? "good" : kind === "review_published" || kind === "review_decided" ? "moving" : kind === "agent_write" ? "attention" : "off");
+
   function EventDetail({ event, businessId, onBack, openTab, openExternal }) {
     const link = event.link;
     const openLink = () => {
@@ -23566,12 +23661,13 @@ function activityScreens(React, store, { openCoreReview } = {}) {
     },
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
+          h(ui.StatusHeader, {
+            mark: h(ui.GlyphTile, { glyph: "clock", label: event.kindLabel || "Activity" }),
+            title: event.subject || event.kindLabel || "Event",
+            detail: event.outcome || undefined,
+            status: h(ui.SignalPill, { tone: kindSignal(event.kind) }, event.kindLabel || event.kind),
+          }),
           h(ui.Group, null,
-            h(ui.Row, {
-              title: event.subject || event.kindLabel || "Event",
-              description: event.outcome || undefined,
-              trailing: h(ui.Chip, { label: event.kindLabel || event.kind, tone: activityKindTone(event.kind) }),
-            }),
             h(ui.Row, { title: "When", trailing: ui.Value(activityWhen(event.at) || event.at || "—") }),
             event.agent ? h(ui.Row, { title: "Agent", trailing: ui.Value(event.agent) }) : null,
             event.model ? h(ui.Row, { title: "Model", trailing: ui.Value(event.model) }) : null,
@@ -23605,37 +23701,65 @@ function activityScreens(React, store, { openCoreReview } = {}) {
       return h(EventDetail, { event: selected, businessId, onBack: () => setSelectedId(null), openTab, openExternal });
     }
 
+    const rowVolume = (row) => (Number(row.published) || 0) + (Number(row.wentLive) || 0) + (Number(row.contextEdits) || 0) + (Number(row.agentWrites) || 0);
+    const breakdownItems = (rows, keyField, fallback) => [...rows]
+      .sort((a, b) => rowVolume(b) - rowVolume(a))
+      .map((row, idx) => ({
+        id: row[keyField] || String(idx),
+        label: row[keyField] || fallback,
+        value: rowVolume(row),
+        text: `${rowVolume(row)}${row.approvalRate != null ? ` · ${Math.round(row.approvalRate * 100)}% ok` : ""}`,
+      }));
+
+    const directEdits = totals.contextEdits + totals.agentWrites;
     const summary = state.data
-      ? h(ui.Stack, { gap: 2 },
-          h(ui.Group, null,
-            h(ui.Row, {
-              title: "Last 28 days",
-              description: `${totals.published} published · ${totals.decided} decided${totals.approvalRate !== null ? ` (${totals.approvalRate}% approved)` : ""} · ${totals.wentLive} went live`,
-              trailing: small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
+      ? h(ui.Stack, { gap: 3 },
+          h(ui.Section, {
+            title: "Last 28 days",
+            glyph: "clock",
+            action: small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
+          },
+          h(ui.CardGrid, { label: "Last 28 days activity", fit: true, min: "7.5rem" },
+            h(ui.StatTile, { key: "published", label: "Published", value: totals.published.toLocaleString("en-US") }),
+            h(ui.StatTile, {
+              key: "decided",
+              label: "Decided",
+              value: totals.decided.toLocaleString("en-US"),
+              note: totals.approvalRate !== null ? `${totals.approvalRate}% approved` : undefined,
             }),
-            (totals.contextEdits || totals.agentWrites)
-              ? h(ui.Row, {
-                  title: "Direct agent edits",
-                  description: `${totals.contextEdits} context edits · ${totals.agentWrites} provider writes`,
-                })
-              : null),
+            h(ui.StatTile, {
+              key: "live",
+              label: "Went live",
+              value: totals.wentLive.toLocaleString("en-US"),
+              status: totals.wentLive > 0 ? { tone: "good", label: "Shipped" } : undefined,
+            }),
+            directEdits > 0 ? h(ui.StatTile, {
+              key: "direct",
+              label: "Direct edits",
+              value: directEdits.toLocaleString("en-US"),
+              note: `${totals.contextEdits} context · ${totals.agentWrites} writes`,
+            }) : null)),
           byAgent.length
             ? h(ui.Disclosure, { title: `By agent (${byAgent.length})`, glyph: "sparkles" },
-                h(ui.Group, null, ...byAgent.map((row, idx) => h(ui.Row, {
-                  key: row.agent || idx,
-                  title: row.agent || "Unknown agent",
-                  description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
-                  trailing: row.approvalRate != null ? ui.Value(`${Math.round(row.approvalRate * 100)}%`) : undefined,
-                }))))
+                h(ui.Stack, { gap: 3 },
+                  byAgent.length > 1 ? h(ui.BarList, { label: "Activity by agent", items: breakdownItems(byAgent, "agent", "Unknown agent") }) : null,
+                  h(ui.Group, null, ...byAgent.map((row, idx) => h(ui.Row, {
+                    key: row.agent || idx,
+                    title: row.agent || "Unknown agent",
+                    description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                    trailing: row.approvalRate != null ? h(ui.SignalPill, { tone: row.approvalRate >= 0.7 ? "good" : "attention" }, `${Math.round(row.approvalRate * 100)}%`) : undefined,
+                  })))))
             : null,
           byModel.length
             ? h(ui.Disclosure, { title: `By model (${byModel.length})`, glyph: "bulb" },
-                h(ui.Group, null, ...byModel.map((row, idx) => h(ui.Row, {
-                  key: row.model || idx,
-                  title: row.model || "Unspecified",
-                  description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
-                  trailing: row.approvalRate != null ? ui.Value(`${Math.round(row.approvalRate * 100)}%`) : undefined,
-                }))))
+                h(ui.Stack, { gap: 3 },
+                  byModel.length > 1 ? h(ui.BarList, { label: "Activity by model", items: breakdownItems(byModel, "model", "Unspecified") }) : null,
+                  h(ui.Group, null, ...byModel.map((row, idx) => h(ui.Row, {
+                    key: row.model || idx,
+                    title: row.model || "Unspecified",
+                    description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                    trailing: row.approvalRate != null ? h(ui.SignalPill, { tone: row.approvalRate >= 0.7 ? "good" : "attention" }, `${Math.round(row.approvalRate * 100)}%`) : undefined,
+                  })))))
             : null)
       : null;
 
@@ -24468,14 +24592,14 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => { const off = agents.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
   }
   // New reviews show while the screen is open, and a decision made beside it shows at once.
-  function useLiveReviews(refresh, deps) {
-    useWorkRefresh(React, refresh, deps);
+  function useLiveReviews(businessId, refresh, deps) {
+    useWorkRefresh(React, refresh, deps, () => (reviewsStore ?? reportsStore)?.changed?.(businessId));
     React.useEffect(() => helpers.onReviewDecided?.(() => { void Promise.resolve(refresh()).catch(() => {}); }), deps);
   }
   function useReviews(businessId) {
     const [, setTick] = React.useState(0);
     React.useEffect(() => { const off = reviewsStore?.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
-    useLiveReviews(() => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
+    useLiveReviews(businessId, () => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
     return businessId && reviewsStore ? (reviewsStore.stateOf(businessId)?.reviews ?? []) : [];
   }
 
@@ -24493,7 +24617,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (reportsStore) void reportsStore.load(businessId, { force: true, quiet, who: "all", job: jobId }).catch(() => {});
     };
     const refresh = () => read(false);
-    useLiveReviews(() => read(true), [businessId, jobId]);
+    useLiveReviews(businessId, () => read(true), [businessId, jobId]);
     const reviews = businessId && jobId ? reviewsStore?.stateOf?.(businessId, { kind: "review", filters: { job: jobId } }) ?? null : null;
     const reports = businessId && jobId ? reportsStore?.stateOf?.(businessId, "all", jobId) ?? null : null;
     return {
@@ -24603,7 +24727,7 @@ function jobsScreens(React, store, helpers = {}) {
     const currentConv = useActiveConversation();
     const businessReviews = useReviews(businessId);
     const outputs = useJobOutputs(businessId, jobId);
-    useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId]);
+    useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId], () => store.changed?.(businessId));
     const goalsData = store.goals(businessId).data;
     const summary = workFindJob(goalsData, jobId);
     const fullState = store.job(businessId, jobId);
@@ -25900,7 +26024,7 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (businessId) void store.loadSkills(businessId).catch(() => {});
     }, [businessId]);
-    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
     React.useEffect(() => {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({
@@ -26928,7 +27052,7 @@ function contextErrorText(error) {
 }
 
 /** Reactive store for Black 4 Context across businesses. */
-function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
+function contextStore(call, { now = () => Date.now(), sync = null, changes = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -27032,16 +27156,21 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     return businessesInflight;
   }
 
-  async function loadBusiness(businessId, { force = false } = {}) {
+  /** `quiet`: a refresh nobody asked for. What's on screen stays, and a passing failure says nothing. */
+  async function loadBusiness(businessId, { force = false, quiet = false } = {}) {
     if (!businessId) return null;
     const entry = ensureBiz(businessId);
     if (!force && entry.loadedAt && (now() - entry.loadedAt) < CONTEXT_INDEX_TTL_MS && !entry.error) {
       return entry;
     }
+    const silent = quiet && Boolean(entry.loadedAt);
     return dedup(`biz:${businessId}`, async () => {
-      entry.loading = true;
-      entry.error = null;
-      emit();
+      let unchanged = false;
+      if (!silent) {
+        entry.loading = true;
+        entry.error = null;
+        emit();
+      }
       try {
         const synced = typeof sync === "function"
           ? await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/context`).catch((err) => {
@@ -27049,6 +27178,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
             return null;
           })
           : null;
+        if (synced?.notModified && silent) {
+          unchanged = true;
+          entry.loadedAt = now();
+          return entry;
+        }
         if (synced?.data) {
           const data = synced.data;
           entry.business = data.business ?? entry.business;
@@ -27079,11 +27213,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
         entry.error = null;
         return entry;
       } catch (error) {
-        entry.error = contextErrorText(error);
+        if (!silent) entry.error = contextErrorText(error); else unchanged = true;
         throw error;
       } finally {
-        entry.loading = false;
-        emit();
+        if (!silent) entry.loading = false;
+        if (!unchanged) emit();
       }
     });
   }
@@ -27432,6 +27566,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     docState(businessId, path) { return businessId && path ? docsCache.get(docKey(businessId, path)) ?? null : null; },
     historyState(businessId, path) { return businessId && path ? historyCache.get(docKey(businessId, path)) ?? null : null; },
     bundleState(businessId, idOrPath) { return businessId && idOrPath ? bundleCache.get(`${businessId}|${idOrPath}`) ?? null : null; },
+    changed: (businessId) => changes?.(businessId, "context") ?? null,
     loadBusinesses,
     loadBusiness,
     loadDocument,
@@ -27678,17 +27813,17 @@ function contextSourceScreens(React, store, helpers = {}) {
     return small(copied ? "Copied" : label, copy, { variant: "ghost" });
   }
 
-  function stepTone(state) {
-    if (state === "done") return "green";
-    if (state === "failed") return "amber";
-    if (state === "ready" || state === "waiting") return "blue";
-    return undefined;
+  function stepSignalTone(state) {
+    if (state === "done") return "good";
+    if (state === "failed") return "attention";
+    if (state === "ready" || state === "waiting") return "moving";
+    return "off";
   }
 
-  function standingTone(tone) {
-    if (tone === "ok") return "green";
-    if (tone === "bad") return "amber";
-    return undefined;
+  function standingSignalTone(tone) {
+    if (tone === "ok") return "good";
+    if (tone === "bad") return "attention";
+    return "off";
   }
 
   function SwitchNotice({ review, folder, businessId, onOpenReview, openExternal }) {
@@ -27734,9 +27869,9 @@ function contextSourceScreens(React, store, helpers = {}) {
     const m = source?.microsoft;
     return h(ui.Disclosure, { title: "Setup status", defaultOpen: Boolean(m?.lastError) },
       h(ui.Group, null,
-        h(ui.Row, { title: "1. Approve Black 4 in Microsoft", description: detail("consent") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent, tone: stepTone(states.consent) }) }),
-        h(ui.Row, { title: "2. Grant Black 4 the one site", description: detail("grant") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant, tone: stepTone(states.grant) }) }),
-        h(ui.Row, { title: "3. Pick the folder", description: detail("folder") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder, tone: stepTone(states.folder) }) }),
+        h(ui.Row, { title: "1. Approve Black 4 in Microsoft", description: detail("consent") || undefined, trailing: h(ui.SignalPill, { tone: stepSignalTone(states.consent) }, CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent) }),
+        h(ui.Row, { title: "2. Grant Black 4 the one site", description: detail("grant") || undefined, trailing: h(ui.SignalPill, { tone: stepSignalTone(states.grant) }, CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant) }),
+        h(ui.Row, { title: "3. Pick the folder", description: detail("folder") || undefined, trailing: h(ui.SignalPill, { tone: stepSignalTone(states.folder) }, CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder) }),
         h(ui.Row, {
           title: "4. Connect & check",
           description: states.sync === "failed"
@@ -27744,7 +27879,7 @@ function contextSourceScreens(React, store, helpers = {}) {
             : m?.lastSyncedAt
               ? `Last synced ${contextSourceWhen(m.lastSyncedAt)}. ${contextSourceSubscriptionWords(m.subscription)}.`
               : detail("sync") || detail("notifications") || undefined,
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync, tone: stepTone(states.sync) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.sync) }, CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync),
         })));
   }
 
@@ -27849,7 +27984,7 @@ function contextSourceScreens(React, store, helpers = {}) {
         h(ui.Row, {
           title: "1. Approve Black 4 in Microsoft",
           description: "A Global Administrator accepts Black 4 Context (Sites.Selected — opens no site on its own).",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent, tone: stepTone(states.consent) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.consent) }, CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent),
         }),
         h(ui.Row, {
           title: "Microsoft 365 domain (optional)",
@@ -27876,7 +28011,7 @@ function contextSourceScreens(React, store, helpers = {}) {
         h(ui.Row, {
           title: "2. Enter your SharePoint site URL",
           description: "The site that holds your context folder. Black 4 checks whether it can read it.",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant, tone: stepTone(states.grant) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.grant) }, CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant),
         }),
         h(ui.Row, {
           title: "Site URL",
@@ -27912,7 +28047,7 @@ function contextSourceScreens(React, store, helpers = {}) {
           description: current?.step === "folder"
             ? (folders.length ? "Choose an existing folder or type a folder path." : "No folders found yet — create one in SharePoint (for example Context) or name a path below.")
             : "Folders appear once step 2 passes.",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder, tone: stepTone(states.folder) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.folder) }, CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder),
         }),
         h(ui.Row, {
           title: "Folder",
@@ -27937,7 +28072,7 @@ function contextSourceScreens(React, store, helpers = {}) {
         h(ui.Row, {
           title: "4. Connect & check",
           description: "Makes this folder the business's context and reads it in. If Black 4 already holds documents, this sends a Review for approval first.",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync, tone: stepTone(states.sync) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.sync) }, CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync),
         }),
         h(ui.Row, {
           title: review && review.state !== "blocked" ? "Check approval status" : "Connect folder",
@@ -27998,12 +28133,13 @@ function contextSourceScreens(React, store, helpers = {}) {
     const m = source?.microsoft ?? null;
     const countsLine = m ? contextSourceCountsWords(m.lastCounts) : "";
 
+    const standingToneVal = standingSignalTone(standing.tone);
     const header = h(ui.PanelHeader, {
       navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : null,
       title: "Where Context lives",
       glyph: "link",
       actions: h(ui.Actions, null,
-        h(ui.Chip, { label: standing.word, tone: standingTone(standing.tone) }),
+        h(ui.SignalPill, { tone: standingToneVal }, standing.word),
         h(ui.IconButton, { label: "Refresh source status", glyph: "refresh", onClick: refresh })),
     });
 
@@ -28014,15 +28150,18 @@ function contextSourceScreens(React, store, helpers = {}) {
       body = h(ui.Failure, { message: sourceError, retry: refresh });
     } else {
       body = h(ui.Stack, { gap: 4 },
-        standing.failure ? h(ui.Notice, { title: "Needs attention" }, ui.ErrorLine(standing.failure)) : null,
+        h(ui.StatusHeader, {
+          mark: h(ui.GlyphTile, { glyph: standing.where === "sharepoint" ? "link" : "bulb", label: standing.title }),
+          title: standing.title,
+          detail: standing.where === "black4"
+            ? "Black 4 keeps your context by default. Connect SharePoint to keep editing Word, Excel, PowerPoint and PDF files where you already work."
+            : standing.detail || undefined,
+          status: h(ui.SignalPill, { tone: standingToneVal }, standing.word),
+          action: m && permissions.sync ? small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }) : undefined,
+        }),
+        standing.failure ? h(ui.Callout, { tone: "attention", eyebrow: "Sync issue", title: "Needs attention", detail: standing.failure }) : null,
 
         h(ui.Stack, { gap: 2 },
-          h(ui.SectionTitle, {
-            title: standing.title,
-            subtitle: standing.where === "black4"
-              ? "Black 4 keeps your context by default. Connect SharePoint to keep editing Word, Excel, PowerPoint and PDF files where you already work."
-              : undefined,
-          }),
           m ? h(ui.Group, null,
             h(ui.Row, {
               title: "Site",
@@ -28035,12 +28174,7 @@ function contextSourceScreens(React, store, helpers = {}) {
               trailing: ui.Value(m.lastSyncedAt ? `${contextSourceWhen(m.lastSyncedAt)} (${contextSourceAgo(m.lastSyncedAt)})` : "Never"),
             }),
             countsLine ? h(ui.Row, { title: "Last sync", description: countsLine }) : null,
-            h(ui.Row, { title: "Changes", description: contextSourceSubscriptionWords(m.subscription) }),
-            permissions.sync ? h(ui.Row, {
-              title: "Pull latest changes",
-              description: "Reads changes from SharePoint into Black 4 now.",
-              trailing: small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }),
-            }) : null)
+            h(ui.Row, { title: "Changes", description: contextSourceSubscriptionWords(m.subscription) }))
             : h(ui.Group, null,
               h(ui.Row, { title: "Kept in", trailing: ui.Value("Black 4 (the default)") })),
           syncResult ? ui.Line(contextSourceSyncWords(syncResult), { role: "status" }) : null,
@@ -28049,11 +28183,15 @@ function contextSourceScreens(React, store, helpers = {}) {
 
         m?.lateWrites?.length ? h(LateWritesNotice, { lateWrites: m.lateWrites }) : null,
 
-        justConnected?.connected ? h(ui.Notice, { title: "Connected" },
-          h(ui.Stack, { gap: 2 },
-            ui.Line(justConnected.next || "SharePoint is connected."),
-            justConnected.connected.sync ? ui.Line(contextSourceSyncWords(justConnected.connected.sync)) : null,
-            ui.Line(`Changes: ${contextSourceSubscriptionWords(justConnected.connected.subscription)}${justConnected.connected.subscription?.error ? ` (${justConnected.connected.subscription.error})` : ""}.`))) : null,
+        justConnected?.connected ? h(ui.Callout, {
+          tone: "good",
+          title: "Connected",
+          detail: [
+            justConnected.next || "SharePoint is connected.",
+            justConnected.connected.sync ? contextSourceSyncWords(justConnected.connected.sync) : null,
+            `Changes: ${contextSourceSubscriptionWords(justConnected.connected.subscription)}${justConnected.connected.subscription?.error ? ` (${justConnected.connected.subscription.error})` : ""}.`,
+          ].filter(Boolean).join(" "),
+        }) : null,
 
         standing.where === "sharepoint"
           ? h(ConnectedSteps, { source })
@@ -29510,6 +29648,22 @@ function contextScreens(React, store, helpers = {}) {
       return () => { active = false; };
     }, [businessId, initialDocRef, linkAttempt]);
 
+    // Agents write Context while a person has it open. The list follows along, and so does the document on
+    // screen, except one being edited: saving that says so when someone else saved first.
+    const openDoc = React.useRef(null);
+    openDoc.current = { path: selectedPath, editing: editingDoc };
+    useWorkRefresh(React, () => {
+      // The first read is the effect above.
+      if (!businessId || !store.businessState(businessId)?.loadedAt) return undefined;
+      return store.loadBusiness(businessId, { force: true, quiet: true }).then((index) => {
+        const { path, editing } = openDoc.current;
+        const shown = path && !editing ? store.docState(businessId, path)?.doc : null;
+        const latest = shown && index?.documents?.find((doc) => doc.id === shown.id);
+        if (latest && latest.revision > shown.revision) return store.loadDocument(businessId, shown.path, { force: true });
+        return undefined;
+      });
+    }, [businessId], () => store.changed?.(businessId));
+
     const switchBusiness = (nextId) => {
       setSelectedBusinessId(nextId);
       store.rememberBusiness(nextId);
@@ -29968,7 +30122,7 @@ function reviewsTabProducerLine(producer) {
 }
 
 // Job history only. All decisions and live queue counts belong to Core Reviews.
-function reviewsTabStore(call, { sync } = {}) {
+function reviewsTabStore(call, { sync, changes = null } = {}) {
   const listeners = new Set();
   const emit = () => {
     for (const fn of [...listeners]) {
@@ -30087,7 +30241,7 @@ function reviewsTabStore(call, { sync } = {}) {
   };
 
 
-  return { load, stateOf, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+  return { load, stateOf, changed: (businessId) => changes?.(businessId, "reviews") ?? null, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
 }
 
 // ---- Black 4 Reports: what jobs tell you, apart from the Reviews you decide ----
@@ -30344,7 +30498,7 @@ function reportsStoreFor(call) {
   return store;
 }
 
-function reportsStore(call, { sync } = {}) {
+function reportsStore(call, { sync, changes = null } = {}) {
   const listeners = new Set();
   const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
   // One list per business and whom it is for: "me" (reports whose job sends to you, or names nobody) or "all".
@@ -30557,6 +30711,7 @@ function reportsStore(call, { sync } = {}) {
     mark,
     share,
     refresh,
+    changed: (businessId) => changes?.(businessId, "reviews") ?? null,
     saving: (businessId, id) => Boolean(marks.get(markKey(businessId, id))?.pending),
     unreadCount: (businessId) => reportsUnreadCount(byBusiness.get(keyOf(businessId, "me"))?.reports ?? []),
     invalidate(businessId) {
@@ -30782,10 +30937,15 @@ function reportsScreens(React, store, helpers = {}) {
     }, [businessId, params?.job, params?.reportId, params.who]);
 
     const audience = jobId ? "all" : who;
-    const load = (force = false) => store.load(businessId, { who: audience, job: jobId, force }).catch(() => {});
-    React.useEffect(() => {
-      if (businessId) void load(true);
-    }, [businessId, audience, jobId]);
+    const load = (force = false, quiet = false) => store.load(businessId, { who: audience, job: jobId, force, quiet }).catch(() => {});
+    // Reads at once, then again when a report arrives while this is open.
+    const opened = React.useRef(null);
+    useWorkRefresh(React, () => {
+      if (!businessId) return undefined;
+      const list = JSON.stringify([businessId, audience, jobId]), again = opened.current === list;
+      opened.current = list;
+      return load(true, again);
+    }, [businessId, audience, jobId], () => store.changed?.(businessId));
 
     const [, setWorkRevision] = React.useState(0);
     React.useEffect(() => { const off = workStore?.subscribe?.(() => setWorkRevision((n) => n + 1)); setWorkRevision((n) => n + 1); return off; }, []);
@@ -31278,7 +31438,17 @@ const TOOLS_QUESTIONS = Object.freeze({
     read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9][a-z0-9-]{0,62})(?:(?:\.cdn)?\.prismic\.io(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? name.toLowerCase() : null; } },
   "catalog-salesforce": { key: "salesforceEnvironment", at: "start", label: "Which Salesforce is it?", choices: [
     { id: "production", title: "Live", description: "The org your company works in." },
-    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }] },
+    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }],
+    // Either way goes through an app in the company's own Salesforce, so its admin has something to do first.
+    ways: { key: "salesforceAuthFlow", label: "Who should agents work as?", choices: [
+      { id: "browser", title: "Whoever signs in", description: "Someone signs in to Salesforce on the next page." },
+      { id: "client_credentials", title: "A user your admin picks", description: "Nobody signs in. The app itself is trusted." }] },
+    setup: (way) => ({ whoCanCreate: "A Salesforce admin, once.", steps: [
+      "In Salesforce Setup, open External Client App Manager and make an app named Black 4. Set Distribution State to Local.",
+      way === "client_credentials"
+        ? "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scope api. Turn on Client Credentials Flow, then under Policies set Run As to the user agents should work as. Give that user only the access agents need."
+        : "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scopes api, id, openid and refresh_token. Require the secret for the Web Server and Refresh Token flows.",
+      "Connect below. On the page that opens, enter the app's Consumer Key as Client ID, its Consumer Secret as Client Secret, and your Salesforce address as Hostname, such as yourcompany.my.salesforce.com. A new app can take 30 minutes to start working."] }) },
 });
 /** What a new sign-in to this tool has to know first, or null. */
 export const toolsQuestion = (catalogId) => TOOLS_QUESTIONS[catalogId] ?? null;
@@ -31447,7 +31617,7 @@ export function toolsProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (code === "connect_session_pending") return null;
   if (code === "treg_not_enabled") return "Google sign-ins aren't turned on for this business yet. Ask Black 4 to turn them on.";
-  if (code === "stale_social_configuration") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
+  if (code === "stale_social_configuration" || code === "stale_tracked_sites") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
   if (code === "x_ads_not_ready") return "Check the connection for this ad account before agents can change ads or spend.";
   if (code === "connection_access_denied" || code === "customer_admin_required") return "Your role doesn't include changing this tool. Ask an admin at your company.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
@@ -31682,10 +31852,10 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    connect: (businessId, { catalogId, connectionId, label, answer = null }) => change(businessId, `connect:${catalogId}`, async () => {
+    connect: (businessId, { catalogId, connectionId, label, answer = null, worksAs = null }) => change(businessId, `connect:${catalogId}`, async () => {
       const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
       // A reconnect keeps the site, repository or org it already has, so it carries no answer.
-      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer } : {};
+      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer, ...(question.ways && worksAs ? { [question.ways.key]: worksAs } : {}) } : {};
       const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
       return begin(businessId, { label, catalogId, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),
@@ -31791,17 +31961,19 @@ function toolsSettingsParts(React, ui, store) {
     const [text, setText] = React.useState("");
     const { list, max } = websites, next = toolsWebsite(text, list), [asked, setAsked] = React.useState(false);
     const sites = (kept) => kept.map((site) => ({ url: site.url, ...(site.label ? { label: site.label } : {}) }));
+    // The list is saved whole: Black 4 refuses it if someone else changed the one shown here.
+    const seen = list.map((site) => site.url);
     const add = async (event) => {
       event?.preventDefault?.();
       if (frozen) return;
       if (!next.value) return setAsked(true);
-      if ((await save({ websites: [...sites(list), { url: next.value }] }, "add")).ok) { setText(""); setAsked(false); }
+      if ((await save({ websites: [...sites(list), { url: next.value }], websitesSeen: seen }, "add")).ok) { setText(""); setAsked(false); }
     };
     return h(ui.Stack, { gap: 2 },
       heading("Websites to follow", `Up to ${max}.`),
       list.length ? h(ui.Group, null, ...list.map((site) => h(ui.Row, { key: site.url, title: site.label || toolsResourceName(site.url), description: site.label ? toolsResourceName(site.url) : undefined,
         // Ahrefs always follows one; stopping altogether is Paused or Disconnect.
-        trailing: list.length > 1 ? small("Remove", () => save({ websites: sites(list.filter((other) => other !== site)) }, `remove:${site.url}`), { variant: "ghost", disabled: frozen, loading: saving === `remove:${site.url}` }) : undefined }))) : null,
+        trailing: list.length > 1 ? small("Remove", () => save({ websites: sites(list.filter((other) => other !== site)), websitesSeen: seen }, `remove:${site.url}`), { variant: "ghost", disabled: frozen, loading: saving === `remove:${site.url}` }) : undefined }))) : null,
       problemAt(() => true),
       list.length >= max ? null : h(ui.Stack, { as: "form", gap: 2, onSubmit: add },
         h(ui.TextField, { label: "Add a website", rows: 1, maxLength: 200, placeholder: "example.com", value: text, disabled: frozen, error: asked && next.problem ? next.problem : undefined,
@@ -32003,7 +32175,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   }
 
   function AddTool({ businessId, state, open, show, connect, connectGoogle, openExternal }) {
-    const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null), [given, setGiven] = React.useState("");
+    const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null), [given, setGiven] = React.useState(""), [worksAs, setWorksAs] = React.useState("");
     React.useEffect(() => { void store.loadCatalog(businessId); }, [businessId]);
     if (state.catalogError) return h(ui.Failure, { message: state.catalogError, retry: () => store.loadCatalog(businessId, { force: true }) });
     if (!state.catalog || !state.connections) return h(ui.Skeleton, { layout: "list" });
@@ -32013,23 +32185,28 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A key the tool didn't accept still leaves a connection, which takes the tool off this list; its form stays open.
     const picked = tools.find((tool) => tool.catalogId === chosen?.catalogId) ?? (chosen?.key ? chosen : undefined);
     if (picked) {
-      const another = h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { setChosen(null); setGiven(""); } }, "Choose another");
+      const another = h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { setChosen(null); setGiven(""); setWorksAs(""); } }, "Choose another");
       const typed = store.canTakeKeys && (picked.way === "key" || chosen?.key);
-      const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given);
-      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value });
+      const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
+      const ready = !question || (!!answer.value && (!ways || !!worksAs));
+      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
-          description: picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : "You'll sign in on their site, then come back here.") })),
+          description: picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") })),
         typed ? h(KeyForm, { key: picked.catalogId, businessId, state, tool: picked, openExternal, onDone: (id) => show({ tool: id }), other: another }) : h(React.Fragment, null,
-        h(Steps, { setup: picked.setup }),
+        question?.setup ? null : h(Steps, { setup: picked.setup }),
         !question || state.signIn ? null : question.choices
           ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: question.label }),
               h(ui.ChoiceCards, { label: question.label, value: given, options: question.choices, disabled: !!state.busy, onChange: setGiven }))
           : h(ui.TextField, { label: question.label, rows: 1, maxLength: 200, value: given, placeholder: question.placeholder, description: question.why,
               error: answer.problem ?? undefined, disabled: !!state.busy, onChange: setGiven }),
+        !ways || state.signIn ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: ways.label }),
+          h(ui.ChoiceCards, { label: ways.label, value: worksAs, options: ways.choices, disabled: !!state.busy, onChange: setWorksAs })),
+        // What to do differs by the answer. It stays up while the sign-in page is open, since that page asks for it.
+        question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || (!!question && !answer.value), loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -32040,7 +32217,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
       ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
         h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,
-          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setChosen({ ...tool, key: tool.way === "key" }); } })))));
+          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setWorksAs(""); setChosen({ ...tool, key: tool.way === "key" }); } })))));
   }
 
   function People({ businessId, state, connection, openTab }) {
@@ -32177,7 +32354,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
-    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer }));
+    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer, worksAs: tool.worksAs }));
     const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
@@ -32213,7 +32390,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           : h(ui.PanelFrame, null, h(apps.AppsSection, { businessId, compact: false })));
     }
 
-    if (!compact && state.connections && place.view !== "add") {
+    // With nothing connected there is nothing to choose between: one column, one way in.
+    const none = Boolean(state.connections) && !state.connections.length && !toolsGoogleCards(state.google).some((g) => g.status !== "none");
+    if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
         h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: addAction }),
         sectionBar,
@@ -32230,8 +32409,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 ? h(ui.Skeleton, { layout: "list" })
                 : connection ? h(ToolDetail, { key: connection.id, ...shared, connection, entering: place.key === true })
                 : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
-                : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "Inspect access, reconnect sign-ins, or add another tool.", frame: "none",
-                    action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
+                : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "See what agents can do with it, or sign in again.", frame: "none" });
               return h(ui.Subview, {
                 header: (connection || card)
                   ? h(ui.PanelHeader, { title, navigation: narrow ? back("Tools", () => open({})) : undefined })
@@ -32243,7 +32421,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
 
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: addAction }),
+        : { title, glyph: "key", actions: none ? undefined : addAction }),
       sectionBar,
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
@@ -32450,25 +32628,26 @@ function appsScreens(React, store, { canManage = false } = {}) {
             ? h(ui.Skeleton, { layout: "list" })
             : data
               ? h(ui.Stack, { gap: 4 },
-                  h(ui.Group, null,
-                    h(ui.Row, {
-                      title: data.name || app.name,
-                      description: data.version ? `Release ${data.version}` : app.pluginId,
-                      trailing: h(ui.Chip, appsHealthChip(data)),
-                    }),
-                    data.health?.state === "failed"
-                      ? h(ui.Row, {
-                          title: "Latest failure",
-                          description: data.health.message || data.health.errorCode,
-                          trailing: canManage && data.canRecover
-                            ? h(ui.Actions, null,
-                                small("Retry", () => void store.recover(businessId, app.pluginId, { action: "retry", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:retry` }),
-                                data.rollbackTo
-                                  ? small("Roll back", () => void store.recover(businessId, app.pluginId, { action: "rollback", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:rollback` })
-                                  : null)
-                            : undefined,
-                        })
-                      : null),
+                  h(ui.StatusHeader, {
+                    mark: h(ui.GlyphTile, { glyph: "sparkles", label: data.name || app.name }),
+                    title: data.name || app.name,
+                    detail: data.version ? `Release ${data.version}` : app.pluginId,
+                    status: h(ui.SignalPill, { tone: data.health?.state === "failed" ? "attention" : "good" }, appsHealthChip(data).label),
+                  }),
+                  data.health?.state === "failed"
+                    ? h(ui.Callout, {
+                        tone: "bad",
+                        eyebrow: "Latest failure",
+                        title: data.health.message || data.health.errorCode || "App error",
+                        action: canManage && data.canRecover
+                          ? h(ui.Actions, null,
+                              small("Retry", () => void store.recover(businessId, app.pluginId, { action: "retry", expectedVersion: data.version }), { variant: "prominent", loading: state.busy === `${app.pluginId}:retry` }),
+                              data.rollbackTo
+                                ? small("Roll back", () => void store.recover(businessId, app.pluginId, { action: "rollback", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:rollback` })
+                                : null)
+                          : undefined,
+                      })
+                    : null,
                   actions.length
                     ? h(ui.Stack, { gap: 2 },
                         h(ui.SectionTitle, { title: "Available actions", subtitle: "Actions agents and people can run through this app." }),
@@ -32476,7 +32655,7 @@ function appsScreens(React, store, { canManage = false } = {}) {
                           key: act.id,
                           title: act.label,
                           description: act.description || undefined,
-                          trailing: h(ui.Chip, { label: act.mode }),
+                          trailing: h(ui.SignalPill, { tone: act.mode === "read" ? "moving" : "off" }, act.mode),
                         }))))
                     : null,
                   h(ui.Stack, { gap: 2 },
@@ -32543,6 +32722,7 @@ function appsScreens(React, store, { canManage = false } = {}) {
             })
           : h(ui.ListGroup, null, ...apps.map((app) => h(ui.SelectRow, {
               key: app.pluginId,
+              avatar: h(ui.GlyphTile, { glyph: "sparkles", label: app.name || app.pluginId }),
               title: app.name || app.pluginId,
               subtitle: app.presentation?.summary || app.pluginId,
               selected: selectedId === app.pluginId,
@@ -33434,6 +33614,11 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
   const { QueryView } = explorerQueryScreens(React, store.query);
   const QUERY = Symbol("query");
 
+  const layerSignal = (l) => {
+    const tone = explorerLayerTone(l);
+    return tone === "green" ? "good" : tone === "blue" ? "moving" : "off";
+  };
+
   function TableDetail({ businessId, summary, detail, onBack, onQuery }) {
     React.useEffect(() => {
       if (summary?.name) void store.loadDetail(businessId, summary.name);
@@ -33441,6 +33626,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
 
     const dataset = detail?.dataset ?? summary;
     const columns = explorerColumnsList(detail?.dataset?.columns);
+    const columnCount = columns.length || dataset.column_count;
 
     return h(ui.Subview, {
       header: h(ui.PanelHeader, {
@@ -33451,16 +33637,17 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     },
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
-          h(ui.Group, null,
-            h(ui.Row, {
-              title: dataset.table || dataset.name,
-              description: detail?.dataset?.description || undefined,
-              trailing: dataset.layer ? h(ui.Chip, { label: dataset.layer, tone: explorerLayerTone(dataset.layer) }) : undefined,
-            }),
-            dataset.connector ? h(ui.Row, { title: "Source", trailing: ui.Value(dataset.connector) }) : null,
-            h(ui.Row, { title: "Rows", trailing: ui.Value(explorerRowCount(dataset.row_count)) }),
-            h(ui.Row, { title: "Last refreshed", trailing: ui.Value(activityWhen(dataset.last_refresh_at) || "Unknown") })),
-          onQuery ? h(ui.Actions, null, small("Query this table", () => onQuery(dataset.name || dataset.table))) : null,
+          h(ui.StatusHeader, {
+            mark: h(ui.GlyphTile, { glyph: "database", label: dataset.table || dataset.name }),
+            title: dataset.table || dataset.name,
+            detail: [detail?.dataset?.description, dataset.connector ? `Source: ${dataset.connector}` : null].filter(Boolean).join(" · ") || undefined,
+            status: dataset.layer ? h(ui.SignalPill, { tone: layerSignal(dataset.layer) }, dataset.layer) : undefined,
+            action: onQuery ? small("Query this table", () => onQuery(dataset.name || dataset.table), { variant: "prominent" }) : undefined,
+          }),
+          h(ui.CardGrid, { label: "Table stats", fit: true, min: "8rem" },
+            h(ui.StatTile, { key: "rows", label: "Rows", value: explorerRowCount(dataset.row_count), words: true }),
+            columnCount != null ? h(ui.StatTile, { key: "cols", label: "Columns", value: String(columnCount) }) : null,
+            h(ui.StatTile, { key: "refreshed", label: "Last refreshed", value: activityWhen(dataset.last_refresh_at) || "Unknown", words: true })),
           detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadDetail(businessId, summary.name, { force: true }) }) : null,
           detail?.loading && !columns.length
             ? h(ui.Skeleton, { layout: "list" })
@@ -33505,11 +33692,20 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null), onQuery: ask });
     }
 
-    const controls = h(ui.Stack, { gap: 2 },
+    const layerCounts = layers.filter((l) => l !== "all").map((l) => ({
+      tone: layerSignal(l),
+      label: l,
+      count: datasets.filter((d) => d.layer === l).length,
+    }));
+
+    const controls = h(ui.Stack, { gap: 3 },
+      !query.trim() && layer === "all" && layerCounts.length > 0
+        ? h(ui.SignalSummary, { label: "Tables by layer", items: layerCounts })
+        : null,
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search tables, layers, or connectors…", value: query, onChange: setQuery }),
         small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
-        mayQuery ? small("Write a query", () => setSelectedName(QUERY)) : null),
+        mayQuery ? small("Write a query", () => setSelectedName(QUERY), { variant: "prominent" }) : null),
       layers.length > 2
         ? h(ui.FilterPills, {
             label: "Layer",
@@ -34327,12 +34523,20 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const { profile, profileError, signIn } = store.state;
     const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in" : a.status === "attention" ? `${a.email} stopped working. Sign in again to fix it.` : a.status === "active" ? a.email : a.what;
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
-    const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: app.state === "pending" ? undefined : app.words, quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
+    const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
+    const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: appPill(app), quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
+    const accountTone = (a) => (signIn?.provider === a.provider || a.unfinished ? "moving" : a.status === "attention" ? "attention" : a.status === "active" ? "good" : "off");
+    const accountPill = (a) => (signIn?.provider === a.provider || a.unfinished
+      ? h(ui.SignalPill, { tone: "moving" }, "Signing in")
+      : a.status === "attention" ? h(ui.SignalPill, { tone: "attention" }, "Needs reconnect")
+      : a.status === "active" ? h(ui.SignalPill, { tone: "good" }, a.access)
+      : h(ui.SignalPill, { tone: "off" }, "Connect"));
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: "Your own accounts", subtitle: "Your own email, calendar and files. Admins at your company never see them." }),
       part(profile, profileError, () => h(ui.Stack, { gap: 4 },
-        h(ui.ListGroup, null, ...accounts.map((a) => h(ui.SelectRow, { key: a.provider, avatar: logo(a), title: a.label, subtitle: says(a),
-          meta: a.status === "active" ? a.access : a.status === "none" && signIn?.provider !== a.provider && !a.unfinished ? "Connect" : undefined, onOpen: () => open({ account: a.provider }) }))),
+        h(ui.ListGroup, null, ...accounts.map((a) => h(ui.SelectRow, { key: a.provider,
+          avatar: h(ui.Marked, { tone: accountTone(a), label: a.status === "attention" ? "Needs reconnect" : a.status === "active" ? "Connected" : "Not connected" }, logo(a)),
+          title: a.label, subtitle: says(a), meta: accountPill(a), onOpen: () => open({ account: a.provider }) }))),
         asking.length ? h(ui.ListGroup, { label: "Asking to use them", count: asking.length, tone: "attention" }, ...asking.map(appRow)) : null,
         asked.length ? h(ui.ListGroup, { label: "Who can use them" }, ...asked.map(appRow)) : asking.length ? null : ui.Line("No AI app or agent has used them yet. Each one that does shows here, and you can turn it off."))));
   }
@@ -34368,9 +34572,15 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address); } }, `Continue to ${account.label}`)),
       h(Approval, { account, copyText }));
     const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true }); else void store.setWrites(account, writes); };
+    const acctTone = account.status === "attention" ? "attention" : "good";
     return h(ui.Stack, { gap: 4 }, leftover,
-      h(ui.Group, null, h(ui.Row, { icon: logo(account), title: account.email, description: account.status === "attention" ? "Stopped working. Sign in again to fix it." : account.what,
-        trailing: small("Reconnect", () => { void connect(account.email, { requestWrites: account.canWrite && account.provider === "microsoft" }); }, { loading: starting, disabled: !!busy }) })),
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: acctTone, label: account.status === "attention" ? "Needs reconnect" : "Connected" }, logo(account)),
+        title: account.email,
+        detail: account.status === "attention" ? "Stopped working. Sign in again to fix it." : account.what,
+        status: h(ui.SignalPill, { tone: acctTone }, account.status === "attention" ? "Needs reconnect" : account.access),
+        action: small("Reconnect", () => { void connect(account.email, { requestWrites: account.canWrite && account.provider === "microsoft" }); }, { variant: account.status === "attention" ? "prominent" : "outline", loading: starting, disabled: !!busy }),
+      }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What your AI apps and agents can do" }),
         h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
           { id: "read", title: "Read only", description: "They can look things up and never change anything." },
@@ -34409,12 +34619,28 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
 
   function AppDetail({ app }) {
     const busy = !!store.state.busy, loading = store.state.busy === `app:${app.id}`;
+    const tone = app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off";
+    const summaryText = app.state === "allowed" ? "It can use the accounts you connected, the way you set each one." : app.state === "pending" ? "Someone else set this agent up for you. It can't reach your email, calendar or files until you allow it." : "It can't reach your email, calendar or files.";
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: appFace(app), title: app.words, description: app.askedAt ? `First asked ${reviewsTabFormatAge(app.askedAt)}` : undefined })),
-      ui.Paragraph(app.state === "allowed" ? "It can use the accounts you connected, the way you set each one." : app.state === "pending" ? "Someone else set this agent up for you. It can't reach your email, calendar or files until you allow it." : "It can't reach your email, calendar or files."),
-      app.state === "allowed" ? h(ui.Actions, null, small("Turn off", () => { void store.setApp(app, false); }, { variant: "destructive", disabled: busy, loading }))
-        : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"),
-          app.state === "pending" ? small("Don't allow", () => { void store.setApp(app, false); }, { variant: "ghost", disabled: busy }) : null));
+      h(ui.StatusHeader, {
+        mark: appFace(app),
+        detail: app.askedAt ? `First asked ${reviewsTabFormatAge(app.askedAt)}` : undefined,
+        status: h(ui.SignalPill, { tone }, app.words),
+      }),
+      app.state === "pending"
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Waiting for you",
+            title: "Allow access to your own accounts?",
+            detail: summaryText,
+            action: h(ui.Actions, null,
+              h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"),
+              small("Don't allow", () => { void store.setApp(app, false); }, { variant: "ghost", disabled: busy })),
+          })
+        : h(React.Fragment, null,
+            ui.Paragraph(summaryText),
+            app.state === "allowed" ? h(ui.Actions, null, small("Turn off", () => { void store.setApp(app, false); }, { variant: "destructive", disabled: busy, loading }))
+              : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"))));
   }
 
   function Titles({ titles, done, onDraft }) {
@@ -34433,17 +34659,45 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   function Overview({ businessId, agents, keys, accounts, apps, setups, open }) {
     const { me, meError, keysError, agentsError } = store.state;
     const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
+    const brokenAccounts = accounts.filter((a) => a.status === "attention");
+    const pendingApps = apps.filter((app) => app.state === "pending");
+    const attentionParts = [
+      agents.asking.length ? toolsPlural(agents.asking.length, "agent waiting to be accepted", "agents waiting to be accepted") : null,
+      brokenAccounts.length ? toolsPlural(brokenAccounts.length, "account needs reconnecting", "accounts need reconnecting") : null,
+      pendingApps.length ? toolsPlural(pendingApps.length, "app asking for your accounts", "apps asking for your accounts") : null,
+    ].filter(Boolean);
+    const singleJump = attentionParts.length === 1
+      ? (agents.asking.length === 1 ? () => open({ agent: agents.asking[0].key })
+        : brokenAccounts.length === 1 ? () => open({ account: brokenAccounts[0].provider })
+        : pendingApps.length === 1 ? () => open({ app: pendingApps[0].id }) : undefined)
+      : undefined;
     const agentRow = (agent) => h(ui.SelectRow, { key: agent.key, avatar: bot(agent.name), title: agent.name, quiet: agent.stopped,
       subtitle: agent.asking ? `${agent.setUp}. It's waiting for you to accept.` : agent.where || agent.canUse,
-      meta: agent.asking || agent.stopped ? undefined : agent.state, onOpen: () => open({ agent: agent.key }) });
+      meta: h(ui.SignalPill, { tone: agent.asking ? "attention" : agent.stopped ? "off" : "good" }, agent.asking ? "Waiting" : agent.stopped ? "Stopped" : agent.state),
+      onOpen: () => open({ agent: agent.key }) });
     return h(ui.Stack, { gap: "section" },
-      part(me, meError, () => h(ui.Stack, { gap: 2 },
-        h(ui.Group, null, h(ui.Row, { icon: person(name), title: name,
-          description: [me.name ? me.email : null, me.jobTitle].filter(Boolean).join(" · ") || undefined,
-          trailing: me.kind === "staff" ? ui.Value("Black 4 staff") : places.length === 1 ? ui.Value(places[0].role) : undefined })),
-        h(ui.Actions, null, small(me.jobTitle ? "Edit job title" : "Add your job title", () => open({ title: true }), { disabled: !store.state.profile })))),
+      part(me, meError, () => h(ui.StatusHeader, {
+        mark: person(name),
+        title: name,
+        detail: [me.name ? me.email : null, me.jobTitle].filter(Boolean).join(" · ") || undefined,
+        status: me.kind === "staff"
+          ? h(ui.SignalPill, { tone: "ready" }, "Black 4 staff")
+          : places.length === 1 ? h(ui.SignalPill, { tone: "good" }, places[0].role)
+          : places.length > 1 ? h(ui.SignalPill, { tone: "moving" }, toolsPlural(places.length, "company", "companies"))
+          : undefined,
+        action: small(me.jobTitle ? "Edit job title" : "Add your job title", () => open({ title: true }), { disabled: !store.state.profile }),
+      })),
+      attentionParts.length
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Needs your attention",
+            title: attentionParts[0].replace(/^./, (c) => c.toUpperCase()),
+            detail: attentionParts.length > 1 ? attentionParts.slice(1).join(" · ") : undefined,
+            onOpen: singleJump,
+          })
+        : null,
       places.length > 1 ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where you work" }),
-        h(ui.Group, null, ...places.map((b) => h(ui.Row, { key: b.id, title: b.name, description: [b.here ? "Open now" : null, b.jobTitle].filter(Boolean).join(" · ") || undefined, trailing: ui.Value(b.role) })))) : null,
+        h(ui.Group, null, ...places.map((b) => h(ui.Row, { key: b.id, title: b.name, description: [b.here ? "Open now" : null, b.jobTitle].filter(Boolean).join(" · ") || undefined, trailing: h(ui.SignalPill, { tone: b.here ? "good" : "off" }, b.role) })))) : null,
       h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "Agents that work for you", subtitle: "An agent never gets more access than you have." }),
         part(store.state.agents, agentsError, () => h(ui.Stack, { gap: 4 },
@@ -34454,8 +34708,12 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "Your Buzz keys", subtitle: "Your agents on a linked key act as you in Black 4." }),
         part(store.state.keys, keysError, () => h(React.Fragment, null,
-          keys.length ? h(ui.ListGroup, null, ...keys.map((key) => h(ui.SelectRow, { key: key.id, avatar: h(ui.GlyphTile, { glyph: "key", label: key.name }), title: key.name,
-            subtitle: [key.here ? "The one you're using now" : null, key.agents.length ? toolsPlural(key.agents.length, "agent", "agents") : "No agents", used(key.lastUsedAt)].filter(Boolean).join(" · "), onOpen: () => open({ key: key.id }) })))
+          keys.length ? h(ui.ListGroup, null, ...keys.map((key) => h(ui.SelectRow, { key: key.id,
+            avatar: h(ui.Marked, { tone: key.here ? "good" : "off", label: key.here ? "Current Buzz" : "Linked key" }, h(ui.GlyphTile, { glyph: "key", label: key.name })),
+            title: key.name,
+            subtitle: [key.here ? "The one you're using now" : null, key.agents.length ? toolsPlural(key.agents.length, "agent", "agents") : "No agents", used(key.lastUsedAt)].filter(Boolean).join(" · "),
+            meta: key.here ? h(ui.SignalPill, { tone: "good" }, "This Buzz") : undefined,
+            onOpen: () => open({ key: key.id }) })))
             : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
           keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
       h(Accounts, { accounts, apps, open }),
@@ -34464,16 +34722,25 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
 
   function AgentDetail({ agent, app, open }) {
     const busy = !!store.state.busy, accounts = { allowed: "It can use them.", pending: "Waiting for you to allow it.", revoked: "You turned this off.", }[agent.personal];
+    const tone = agent.asking ? "attention" : agent.stopped ? "off" : "good";
     return h(ui.Stack, { gap: 4 },
+      h(ui.StatusHeader, {
+        mark: bot(agent.name),
+        detail: agent.statusLine ?? used(agent.binding.lastUsedAt),
+        status: h(ui.SignalPill, { tone }, agent.state),
+      }),
+      agent.asking ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Waiting for you",
+        title: "Accept to let this agent work for you",
+        detail: "If you accept, it can use the company tools above as soon as it's next asked something. Your own email, calendar and files stay closed to it until you allow them here too.",
+        action: h(ui.Button, { variant: "prominent", disabled: busy, loading: store.state.busy === `accept:${agent.key}`, onClick: () => store.accept(agent) }, "Accept"),
+      }) : null,
       h(ui.Group, null,
-        h(ui.Row, { icon: bot(agent.name), title: agent.state, description: agent.statusLine ?? used(agent.binding.lastUsedAt) }),
         agent.where ? h(ui.Row, { title: "Where it works", description: agent.where }) : null,
         h(ui.Row, { title: "What it can use", description: agent.canUse }),
         h(ui.Row, { title: agent.setUp, description: reviewsTabFormatAge(agent.binding.createdAt) || undefined }),
         accounts ? h(ui.Row, { title: "Your own accounts", description: accounts, trailing: app ? small("Change", () => open({ app: app.id })) : undefined }) : null),
-      agent.asking ? h(ui.Stack, { gap: 2 },
-        ui.Paragraph("If you accept, it can use the company tools above as soon as it's next asked something. Your own email, calendar and files stay closed to it until you allow them here too."),
-        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading: store.state.busy === `accept:${agent.key}`, onClick: () => store.accept(agent) }, "Accept"))) : null,
       agent.stopped ? null : h(Confirm, { trigger: agent.asking ? "Decline" : "Stop this agent", title: agent.asking ? `Decline ${agent.name}?` : `Stop ${agent.name}?`, action: agent.asking ? "Decline" : "Stop it",
         keep: agent.asking ? "Not now" : "Keep it", line: "Black 4 refuses it everywhere from its next request. Only Black 4 can turn it back on.", onConfirm: () => store.stop(agent) }));
   }
@@ -37085,7 +37352,13 @@ function billingScreens(React, store, { view = false, manage = false, staff = fa
     if (!contact) return contactError ? h(ui.Failure, { message: contactError, retry: () => store.loadContact(businessId) }) : h(ui.Skeleton, { layout: "item" });
     return h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who gets the invoices" }),
       billingUnknown(contact) ? h(ui.Group, null, unknown("this", contact.reason)) : h(React.Fragment, null,
-        contact.poRequired && !contact.poNumber ? h(ui.Notice, { title: "Black 4 is waiting for a PO number" }, ui.Line("Your invoices are held until you add one.")) : null,
+        contact.poRequired && !contact.poNumber ? h(ui.Callout, {
+          tone: "attention",
+          eyebrow: "Action needed",
+          title: "Black 4 is waiting for a PO number",
+          detail: "Your invoices are held until you add one.",
+          action: manage ? small("Add PO number", () => open({ section: "billing", view: "contact" }), { variant: "prominent" }) : undefined,
+        }) : null,
         h(ui.Group, null, ...[["Email", contact.billingEmail || "Not set"], ["Copies", contact.ccEmails?.join(", ") || "Nobody"], ["Billed to", contact.legalName || "Not set"], ["Address", billingAddress(contact.address) || "Not set"],
           ["PO number", contact.poNumber || "None"], ["Time to pay", billingTerms(contact.paymentTermsDays)]].map(([label, value]) => h(ui.Row, { key: label, title: label, description: value }))),
         contact.ccEmails?.length ? ui.Line("Stripe can't copy people by itself. Your Black 4 team adds them there by hand.") : null,
@@ -37100,12 +37373,45 @@ function billingScreens(React, store, { view = false, manage = false, staff = fa
       return h(ui.EmptyState, { glyph: "file", title: "Billing isn't set up yet", frame: "none", description: staff ? "Link this business to its Stripe customer on the web. Its plan and invoices then show here." : "Your Black 4 team sets this up. Your plan and invoices then show here.", action: staff ? web : undefined });
     }
     const plan = billingPlan(billing, agreement), invoices = billingInvoices(billing), payment = billing.payment;
-    const row = (invoice) => h(ui.SelectRow, { key: invoice.id, title: invoice.owed ? `${invoice.amount} to pay` : invoice.amount, subtitle: [invoice.title, invoice.words].join(" · "), meta: invoice.issued,
+    const lateCount = invoices ? invoices.owed.filter((i) => i.late).length : 0;
+    const summaryTiles = [
+      invoices ? h(ui.StatTile, {
+        key: "owed",
+        label: "Open invoices",
+        value: invoices.owed.length ? String(invoices.owed.length) : "All paid",
+        words: !invoices.owed.length,
+        status: { tone: lateCount ? "attention" : invoices.owed.length ? "moving" : "good", label: lateCount ? "Past due" : invoices.owed.length ? "Open" : "Paid" },
+        note: lateCount ? `${lateCount} past due` : invoices.owed.length ? "Ready to pay in Stripe" : "Nothing owed right now",
+      }) : null,
+      plan && plan.length ? h(ui.StatTile, {
+        key: "plan",
+        label: "Current plan",
+        value: plan[0].price,
+        words: true,
+        note: plan[0].name,
+      }) : null,
+      !billingUnknown(payment) ? h(ui.StatTile, {
+        key: "payment",
+        label: "Payment method",
+        value: billingMethod(payment?.defaultMethodType),
+        words: true,
+        status: { tone: payment?.defaultMethodType ? "good" : "attention", label: payment?.defaultMethodType ? "On file" : "Not set" },
+      }) : null,
+    ].filter(Boolean);
+    const row = (invoice) => h(ui.SelectRow, { key: invoice.id, title: invoice.owed ? `${invoice.amount} to pay` : invoice.amount, subtitle: [invoice.title, invoice.words].join(" · "),
+      meta: invoice.owed ? h(ui.SignalPill, { tone: invoice.late ? "attention" : "moving" }, invoice.late ? "Past due" : "Open") : invoice.issued,
       trailing: invoice.owed && invoice.url ? small("Pay", () => openExternal(invoice.url), { variant: invoice.late ? "prominent" : "outline" }) : undefined, onOpen: () => openExternal(invoice.url ?? billingWebUrl(businessId)) });
     return h(ui.Stack, { gap: 4 },
       error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : null,
-      billing.stripe?.mode === "test" ? ui.Line("This is test billing. Nothing is charged.", { role: "status" }) : null,
-      invoices?.owed.length ? h(ui.ListGroup, { label: "To pay", count: invoices.owed.length, tone: invoices.owed.some((i) => i.late) ? "attention" : undefined }, ...invoices.owed.map(row)) : null,
+      billing.stripe?.mode === "test" ? h(ui.Callout, { tone: "moving", title: "This is test billing", detail: "Nothing is charged." }) : null,
+      lateCount > 0 ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Past due",
+        title: lateCount === 1 ? "1 invoice is past due" : `${lateCount} invoices are past due`,
+        detail: "Use Pay below to settle it in Stripe.",
+      }) : null,
+      summaryTiles.length ? h(ui.CardGrid, { label: "Billing overview", fit: true, min: "10rem" }, ...summaryTiles) : null,
+      invoices?.owed.length ? h(ui.ListGroup, { label: "To pay", count: invoices.owed.length, tone: lateCount ? "attention" : undefined }, ...invoices.owed.map(row)) : null,
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Your plan" }), h(ui.Group, null,
         ...(!plan ? [unknown("your plan", billing.subscriptions?.reason)] : plan.length ? plan.map((line) => h(ui.Row, { key: line.id, title: line.name, description: line.detail || undefined, trailing: ui.Value(line.price) }))
           : agreement === undefined ? [unknown("your plan", "Black 4 couldn't read your agreement. Open Billing again to retry.")] : [h(ui.Row, { title: "No fixed monthly fee", description: "Black 4 bills you by invoice, as your agreement says." })])),
@@ -37705,7 +38011,8 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
+      const changes = changeMarks(scopedSync);
+      const work = workStore(invoke, { sync: scopedSync, changes }), context = contextStore(invoke, { sync: scopedSync, changes });
       // A key goes to the business on screen only, the same as every other change here.
       const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
         const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
@@ -37720,7 +38027,7 @@ export function installWorkspace(ctx, options) {
       const companyAccess = companyAccessStore(invoke, { companyStore: company });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
         context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -37957,6 +38264,11 @@ export function installWorkspace(ctx, options) {
       pageRow("guide", "How it works", "list"));
   }
 
+  /** The queue is read once a minute for the badge. With Reviews open, a new or decided review shows within seconds. */
+  function LiveQueue({ businessId, reviews }) {
+    useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
+    return null;
+  }
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
@@ -38051,14 +38363,15 @@ export function installWorkspace(ctx, options) {
     // different address and must not be replayed on the way out.
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
     const screen = h(Component, { ...shared, key: JSON.stringify([args, list ? visit : 0]) });
+    const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
       return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
-        : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
+        : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
-    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }));
+    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }), live);
   }
   // Which side panels a person can see now: mounted, laid out and not put away.
   const marks = new Map();

@@ -233,6 +233,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 
     const usedBy = skillsJobsUsing(jobs, item.name);
     const chip = skillsStateChip(item);
+    const signalTone = item.state === "on" ? "good" : item.state === "waiting" ? "attention" : "off";
     const fileState = openFile && detailStore ? detailStore.fileState(businessId, item.name, openFile) : null;
     const files = Array.isArray(loaded.data?.files) ? loaded.data.files : [];
 
@@ -241,13 +242,25 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         navigation: h(ui.BackButton, { label: "Skills", onClick: () => onBack() }),
         title: item.name,
         glyph: "sparkles",
-        actions: h(ui.Actions, null,
-          h(ui.Chip, { label: chip.label, tone: chip.tone }),
-          item.version ? h(ui.Chip, { label: `v${item.version}` }) : null,
-          canEditCustom && onEdit
-            ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body ?? "", team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading })
-            : null),
+        actions: canEditCustom && onEdit
+          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body ?? "", team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading })
+          : undefined,
       }),
+
+      h(ui.StatusHeader, {
+        mark: h(ui.GlyphTile, { glyph: "sparkles", label: item.name }),
+        detail: [item.description, item.version ? `v${item.version}` : null].filter(Boolean).join(" · ") || undefined,
+        status: h(ui.SignalPill, { tone: signalTone }, chip.label),
+      }),
+
+      item.missing?.length
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Waiting on tools",
+            title: `Needs ${item.missing.join(", ")}`,
+            detail: "Connect these tools in Tools so agents can run this skill.",
+          })
+        : null,
 
       status ? h(ui.QuietLine, { glyph: "circleCheck" }, status.text, " ",
         status.undo ? h(ui.Button, { size: "text", variant: "link", disabled: busy === "undo", onClick: undoSwitch }, "Undo") : null) : null,
@@ -255,14 +268,13 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
 
       // Overview & switch card
       h(ui.Group, null,
-        item.description ? h(ui.Row, { title: "When agents use it", description: item.description }) : null,
         kind === "shared" ? h(ui.Row, { title: "Folder", trailing: ui.Value(item.folder) }) : null,
         kind === "team" ? h(ui.Row, { title: "Team", trailing: ui.Value(teamInfo?.name || item.team) }) : null,
         (kind === "own" || kind === "team") && item.maintainedBy
           ? h(ui.Row, {
               title: "Maintained by",
               trailing: h(ui.Actions, null,
-                h(ui.Chip, { label: item.maintainedBy === "team" ? "Your team" : "Black 4", tone: item.maintainedBy === "team" ? "blue" : undefined }),
+                h(ui.SignalPill, { tone: item.maintainedBy === "team" ? "moving" : "off" }, item.maintainedBy === "team" ? "Your team" : "Black 4"),
                 canEditCustom ? small(item.maintainedBy === "team" ? "Hand to Black 4" : "Take over", handoffMaintenance, { loading: busy === "handoff", disabled: Boolean(busy) }) : null),
             })
           : null,
@@ -294,12 +306,15 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
               subtitle: "Your own rules delivered alongside this skill — they win where they conflict.",
             }),
             item.note?.stale
-              ? h(ui.Notice, { title: "Skill updated since your note" },
-                  h(ui.Stack, { gap: 2 },
-                    ui.Line(`Your note was written against v${item.note.baseVersion}; the skill is now v${item.version}.`),
-                    canChange ? h(ui.Actions, null,
-                      small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) }),
-                      small("Edit note", () => setEditingNote(true), { disabled: Boolean(busy) })) : null))
+              ? h(ui.Callout, {
+                  tone: "attention",
+                  eyebrow: "Note needs review",
+                  title: "Skill updated since your note",
+                  detail: `Your note was written against v${item.note.baseVersion}; the skill is now v${item.version}.`,
+                  action: canChange ? h(ui.Actions, null,
+                    small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) }),
+                    small("Edit note", () => setEditingNote(true), { disabled: Boolean(busy) })) : undefined,
+                })
               : null,
             editingNote
               ? h(ui.Stack, { gap: 2 },
@@ -496,6 +511,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
       waiting: sharedSkills.filter((s) => s.state === "waiting").length + ownSkills.filter((s) => s.state === "waiting").length,
       off: sharedSkills.filter((s) => s.state === "off").length,
     };
+    const staleNoteSkills = sharedSkills.filter((s) => s.note?.stale);
 
     const skillRow = (skill, kind) => {
       const chip = skillsStateChip(skill);
@@ -529,13 +545,34 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         : null,
       error ? ui.ErrorLine(error) : null,
 
-      // Summary counts & New skill action
-      h(ui.Actions, null,
-        h(ui.ChipRow, null,
-          h(ui.Chip, { label: `${counts.on} on`, tone: "green" }),
-          counts.waiting ? h(ui.Chip, { label: `${counts.waiting} waiting on tools`, tone: "amber" }) : null,
-          h(ui.Chip, { label: `${counts.off} off` })),
-        canCreate ? small("New skill", () => setEditing({}), { variant: "prominent" }) : null),
+      // Summary bar & New skill action
+      !hasSearchOrFilter
+        ? h(ui.SignalSummary, {
+            label: "Skills status",
+            items: [
+              { tone: "attention", label: "Waiting on tools", count: counts.waiting },
+              { tone: "good", label: "On", count: counts.on },
+              { tone: "off", label: "Off", count: counts.off },
+            ],
+          })
+        : null,
+      !hasSearchOrFilter && counts.waiting > 0
+        ? h(ui.Callout, {
+            tone: "attention",
+            eyebrow: "Waiting on tools",
+            title: counts.waiting === 1 ? "1 skill is waiting on a connected tool" : `${counts.waiting} skills are waiting on connected tools`,
+            detail: "Open to see which tools to connect.",
+            onOpen: () => setFilter("waiting"),
+          })
+        : !hasSearchOrFilter && staleNoteSkills.length > 0
+          ? h(ui.Callout, {
+              tone: "attention",
+              eyebrow: "Notes to review",
+              title: staleNoteSkills.length === 1 ? `1 business note was written for an older version of ${staleNoteSkills[0].name}` : `${staleNoteSkills.length} business notes need review after skill updates`,
+              onOpen: staleNoteSkills.length === 1 ? () => setSelected({ kind: "shared", name: staleNoteSkills[0].name }) : undefined,
+            })
+          : null,
+      canCreate ? h(ui.Actions, null, small("New skill", () => setEditing({}), { variant: "prominent" })) : null,
 
       // Search & Filter
       h(ui.Stack, { gap: 2 },

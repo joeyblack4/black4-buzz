@@ -207,3 +207,17 @@ test("toolKey: the key is only in the body of one request to Black 4, and no err
   assert.deepEqual([refused.message, refused.serverCode], ["Already connected.", "site_already_connected"]);
   await fails(() => ({ status: 502, body: `<html>${KEY}</html>` }));
 });
+
+test("createClientSync: an optional address missing on an older Black 4 doesn't switch the others off", async () => {
+  const asked = [];
+  const sync = createClientSync({
+    origin: "https://api.black4.ai", session: { accessToken: async () => "tok" },
+    request: async ({ url }) => {
+      asked.push(new URL(url).pathname);
+      return url.endsWith("/changes") ? { status: 404, headers: {}, body: "{}" } : { status: 200, headers: {}, body: JSON.stringify({ ok: true }) };
+    },
+  });
+  assert.equal(await sync.get("/api/v1/client/businesses/b1/changes", { optional: true }), null);
+  assert.deepEqual((await sync.get("/api/v1/client/businesses/b1/workspace"))?.data, { ok: true });
+  assert.equal(asked.length, 2);
+});

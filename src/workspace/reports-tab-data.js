@@ -12,7 +12,7 @@ function reportsStoreFor(call) {
   return store;
 }
 
-function reportsStore(call, { sync } = {}) {
+function reportsStore(call, { sync, changes = null } = {}) {
   const listeners = new Set();
   const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
   // One list per business and whom it is for: "me" (reports whose job sends to you, or names nobody) or "all".
@@ -225,6 +225,7 @@ function reportsStore(call, { sync } = {}) {
     mark,
     share,
     refresh,
+    changed: (businessId) => changes?.(businessId, "reviews") ?? null,
     saving: (businessId, id) => Boolean(marks.get(markKey(businessId, id))?.pending),
     unreadCount: (businessId) => reportsUnreadCount(byBusiness.get(keyOf(businessId, "me"))?.reports ?? []),
     invalidate(businessId) {

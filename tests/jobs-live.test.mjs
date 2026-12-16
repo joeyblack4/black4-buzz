@@ -83,7 +83,7 @@ const all = (node, type) => Array.isArray(node) ? node.flatMap((kid) => all(kid,
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 test("a goal someone just saved appears in the open list by itself", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
   let answer = goals("Sell more");
   const store = workStore(async () => structuredClone(answer));
   const view = stage((React) => homeScreens(React, store).HomeView, { businessId: "biz" });

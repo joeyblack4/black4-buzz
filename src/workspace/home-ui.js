@@ -9,7 +9,7 @@ function homeScreens(React, store, helpers = {}) {
 
   function useGoals(businessId) {
     useWorkStore(React, store);
-    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
     return store.goals(businessId);
   }
 

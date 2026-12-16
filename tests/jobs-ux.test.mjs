@@ -206,7 +206,7 @@ test("a job whose reviews are all decided still shows them, and leads to Reviews
 });
 
 test("a job left open shows new reviews and decisions without reopening it", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
   const settle = () => new Promise((done) => setImmediate(done));
   const row = (id, title, pendingDecisions = 1) => ({ id, title, kind: "review", pendingDecisions, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" });
   let rows = [row("rv_1", "Publish the menu")], down = false, decided;

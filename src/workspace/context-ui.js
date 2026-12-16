@@ -739,39 +739,41 @@ function contextScreens(React, store, helpers = {}) {
       const deliveredDocs = Array.isArray(bundle?.documents) ? bundle.documents : [];
       const unavailable = Array.isArray(bundle?.unavailable) ? bundle.unavailable : [];
       const budget = bundle?.budget;
+      const pct = budget && budget.maxBytes > 0 ? Math.min(100, Math.round((budget.usedBytes / budget.maxBytes) * 100)) : 0;
       tabBody = h(ui.Stack, { gap: 4 },
-        h(ui.Actions, null,
-          h(ui.Button, {
-            size: "sm",
-            variant: "outline",
-            loading: Boolean(bundleState?.loading),
-            onClick: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}),
-          }, "Refresh preview")),
         bundleState?.loading && !bundle ? h(ui.Skeleton, { layout: "list" }) : null,
         bundleState?.error && !bundle
           ? h(ui.Failure, { message: bundleState.error, retry: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}) })
           : null,
         bundle
           ? h(ui.Stack, { gap: 4 },
-              h(ui.Group, null,
-                h(ui.Row, {
-                  title: "Delivery status",
-                  description: bundle.status === "complete"
-                    ? "Every selected document and Read-with dependency fits in one agent bundle."
-                    : "Some dependencies were unavailable or exceeded the byte budget.",
-                  trailing: h(ui.Chip, { label: bundle.status === "complete" ? "Complete" : "Incomplete", tone: bundle.status === "complete" ? "green" : "amber" }),
-                }),
-                budget
-                  ? h(ui.Row, {
-                      title: "Bundle size",
-                      description: `${deliveredDocs.length} document${deliveredDocs.length === 1 ? "" : "s"} delivered (max ${budget.maxDocuments})`,
-                      trailing: ui.Value(`${contextFormatBytes(budget.usedBytes)} / ${contextFormatBytes(budget.maxBytes)}`),
-                    })
-                  : null),
+              h(ui.StatusHeader, {
+                mark: h(ui.GlyphTile, { glyph: "robot", tone: bundle.status === "complete" ? "green" : "amber", label: "Agent bundle" }),
+                title: `${deliveredDocs.length} document${deliveredDocs.length === 1 ? "" : "s"} delivered`,
+                status: h(ui.SignalPill, { tone: bundle.status === "complete" ? "good" : "attention" }, bundle.status === "complete" ? "Complete" : "Incomplete"),
+                detail: bundle.status === "complete"
+                  ? "Every selected document and Read-with dependency fits in one agent bundle."
+                  : "Some dependencies were unavailable or exceeded the byte budget.",
+                action: h(ui.Button, {
+                  size: "sm",
+                  variant: "outline",
+                  loading: Boolean(bundleState?.loading),
+                  onClick: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}),
+                }, "Refresh"),
+              }),
+              budget ? h(ui.LeftMeter, {
+                percent: pct,
+                text: `${contextFormatBytes(budget.usedBytes)} of ${contextFormatBytes(budget.maxBytes)}`,
+                detail: `${pct}% of agent bundle budget · max ${budget.maxDocuments} docs`,
+                label: "Bundle byte budget",
+              }) : null,
               unavailable.length
-                ? h(ui.Notice, { title: `${unavailable.length} unavailable in this bundle` },
-                    h(ui.Stack, { gap: 1 }, ...unavailable.map((u, i) =>
-                      h(React.Fragment, { key: i }, ui.Line(`${u.path || u.documentId || "Document"} — ${u.reason}`)))))
+                ? h(ui.Callout, {
+                    tone: "attention",
+                    eyebrow: "Not delivered",
+                    title: `${unavailable.length} unavailable in this bundle`,
+                    detail: unavailable.map((u) => `${u.path || u.documentId || "Document"} (${u.reason})`).join(", "),
+                  })
                 : null,
               deliveredDocs.length
                 ? h(ui.Stack, { gap: 2 },
@@ -1098,13 +1100,25 @@ function contextScreens(React, store, helpers = {}) {
       (() => {
         const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
         if (isSharePoint) {
-          const line = standing?.failure ? `SharePoint: ${standing.word}` : "Synced with SharePoint";
-          return h(ui.QuietLine, { glyph: "link" }, line,
+          if (standing?.failure) {
+            return h(ui.Callout, {
+              tone: "attention",
+              eyebrow: "SharePoint sync",
+              title: standing.word || "Sync needs attention",
+              detail: "Open source settings to check permissions or re-sync.",
+              onOpen: onOpenSource || undefined,
+            });
+          }
+          return h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
             onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "Settings") : null);
         }
         if (sourceInfo?.switch && ["awaiting_decision", "approved", "in_progress", "blocked"].includes(sourceInfo.switch.state)) {
-          return h(ui.QuietLine, { glyph: "link" }, standing?.word || "SharePoint switch",
-            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "View") : null);
+          return h(ui.Callout, {
+            tone: sourceInfo.switch.state === "blocked" ? "attention" : "moving",
+            eyebrow: "Context source",
+            title: standing?.word || "SharePoint switch",
+            onOpen: onOpenSource || undefined,
+          });
         }
         return null;
       })());
@@ -1154,6 +1168,17 @@ function contextScreens(React, store, helpers = {}) {
       const flatDocs = organized.groups.flatMap((g) => g.documents.map((doc) => ({ doc, groupName: g.name })));
       const isSearching = Boolean(search.trim());
       const useTopicsHome = !isSearching && (organized.groups.length >= 2 || flatDocs.length > 8);
+
+      const topicTone = (name) => {
+        const lower = String(name ?? "").toLowerCase();
+        if (lower.includes("foundation") || lower.includes("business")) return "blue";
+        if (lower.includes("operation") || lower.includes("rule")) return "purple";
+        if (lower.includes("customer") || lower.includes("market")) return "green";
+        if (lower.includes("note") || lower.includes("decision")) return "blue";
+        if (lower.includes("meeting")) return "amber";
+        if (lower.includes("source") || lower.includes("evidence")) return "purple";
+        return "blue";
+      };
 
       const topicGlyph = (name) => {
         const lower = String(name ?? "").toLowerCase();
@@ -1247,7 +1272,25 @@ function contextScreens(React, store, helpers = {}) {
       } else if (useTopicsHome) {
         // Put the latest edits in view before the folders, including newly uploaded files.
         const foundationPresent = organized.foundations.filter((f) => f.coverageState !== "missing").length;
+        const foundationMissing = organized.missingFoundationsCount;
         listContent = h(ui.Stack, { gap: 4 },
+          h(ui.SignalSummary, {
+            label: "Context coverage",
+            items: [
+              { tone: "attention", label: "Missing foundations", count: foundationMissing },
+              { tone: "good", label: "Foundations ready", count: foundationPresent },
+              { tone: "moving", label: "Documents", count: organized.totalCount },
+            ],
+          }),
+          foundationMissing > 0
+            ? h(ui.Callout, {
+                tone: "attention",
+                eyebrow: "Foundations",
+                title: `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`,
+                detail: "Fill in your profile, goals, and rules so every agent starts with accurate business context.",
+                onOpen: () => setSelectedSection("__foundations__"),
+              })
+            : null,
           recentDocs.length
             ? h(ui.ListGroup, { label: "Recently edited documents" },
                 ...recentDocs.map((doc) => renderDocRow(doc, { showTopic: contextDocGroup(doc) })))
@@ -1259,18 +1302,19 @@ function contextScreens(React, store, helpers = {}) {
             organized.foundations.length
               ? h(ui.SelectRow, {
                   key: "__foundations__",
-                  avatar: h(ui.GlyphTile, { glyph: "bulb", tone: organized.missingFoundationsCount > 0 ? "amber" : "blue" }),
+                  avatar: h(ui.Marked, { tone: foundationMissing > 0 ? "attention" : "good", label: foundationMissing > 0 ? "Needs foundations" : "Complete" },
+                    h(ui.GlyphTile, { glyph: "bulb", tone: foundationMissing > 0 ? "amber" : "green" })),
                   title: "Foundations",
-                  subtitle: organized.missingFoundationsCount > 0
-                    ? `${organized.missingFoundationsCount} core topic${organized.missingFoundationsCount === 1 ? "" : "s"} missing`
+                  subtitle: foundationMissing > 0
+                    ? `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`
                     : "Profile, goals, rules and notes",
-                  meta: `${foundationPresent}/${organized.foundations.length}`,
+                  meta: h(ui.SignalPill, { tone: foundationMissing > 0 ? "attention" : "good" }, `${foundationPresent}/${organized.foundations.length}`),
                   onOpen: () => setSelectedSection("__foundations__"),
                 })
               : null,
             ...organized.groups.map((group) => h(ui.SelectRow, {
               key: group.name,
-              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name) }),
+              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name), tone: topicTone(group.name) }),
               title: group.name,
               subtitle: compact ? undefined : contextGroupDescription(group.name, biz?.defaults) || undefined,
               meta: group.documents.length === 1 ? "1 doc" : group.documents.length + " docs",

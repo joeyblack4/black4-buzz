@@ -33,14 +33,46 @@ function brandScreens(React, store, { manage = false, staff = false, businessNam
     const updated = kit.updatedAt ? `Updated ${reviewsTabFormatAge(kit.updatedAt)}` : null;
     const ruleRow = (rule) => entryRow(props, "rule", rule, { subtitle: rule.appliesWhen ? `Only when: ${rule.appliesWhen}` : rule.guidance });
     const fontRow = (font) => entryRow(props, "font", font, { subtitle: brandFontLine(font) });
+    const kitTone = waiting === "running" ? "moving" : waiting === "ready" ? "attention" : missing.length ? "attention" : "good";
+    const kitStatusLabel = waiting === "running" ? "Reading website" : waiting === "ready" ? "Ready to review" : missing.length ? `Missing ${missing.length}` : "Complete";
+    const entryTone = (entry) => (entry.status === "approved" ? "good" : entry.status === "draft" ? "moving" : "off");
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { title: kit.name || businessName, description: [brandHost(kit.website), updated].filter(Boolean).join(" · "),
-        trailing: manage ? small(waiting === "running" ? "Reading…" : waiting === "ready" ? "See what it found" : "Read website", website, { variant: waiting === "ready" ? "prominent" : "outline" }) : undefined })),
-      ui.Line("Every agent uses this for the work it makes you."),
-      missing.length ? ui.Line(`Still missing: ${brandList(missing)}.`) : null,
+      h(ui.StatusHeader, {
+        mark: parts.logos[0] ? h(Thumb, { businessId, brand, asset: parts.logos[0] }) : h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: kit.name || businessName }),
+        title: kit.name || businessName,
+        status: h(ui.SignalPill, { tone: kitTone, busy: waiting === "running" }, kitStatusLabel),
+        detail: [brandHost(kit.website), updated, "Every agent uses this for the work it makes you."].filter(Boolean).join(" · "),
+        action: manage ? small(waiting === "running" ? "Reading…" : waiting === "ready" ? "See what it found" : "Read website", website, { variant: waiting === "ready" ? "prominent" : "outline" }) : undefined,
+      }),
+      missing.length ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Incomplete kit",
+        title: `Still missing: ${brandList(missing)}`,
+        detail: "Add them below or read your website so every agent stays on-brand.",
+      }) : null,
       manage ? h(ui.Actions, null, ...["rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
-      parts.logos.length ? h(ui.ListGroup, { label: "Logos", count: parts.logos.length }, ...parts.logos.map((asset) => entryRow(props, "file", asset, { avatar: h(Thumb, { businessId, brand, asset }), subtitle: asset.usage || undefined }))) : null,
-      parts.colors.length ? h(ui.ListGroup, { label: "Colors", count: parts.colors.length }, ...parts.colors.map((color) => entryRow(props, "color", color, { avatar: swatch(color), subtitle: color.role, meta: color.value }))) : null,
+      parts.logos.length ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: `Logos (${parts.logos.length})` }),
+        h(ui.CardGrid, { label: "Logos", min: "13rem" },
+          ...parts.logos.map((asset) => h(ui.StatusCard, {
+            key: asset.id,
+            mark: h(Thumb, { businessId, brand, asset }),
+            title: brandEntryName("file", asset),
+            detail: asset.usage || undefined,
+            status: statusWord(asset) ? h(ui.SignalPill, { tone: entryTone(asset) }, statusWord(asset)) : null,
+            onOpen: () => open(at(brand, { item: asset.id })),
+          })))) : null,
+      parts.colors.length ? h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: `Colors (${parts.colors.length})` }),
+        h(ui.CardGrid, { label: "Colors", min: "11rem" },
+          ...parts.colors.map((color) => h(ui.StatusCard, {
+            key: color.id,
+            mark: swatch(color),
+            title: brandEntryName("color", color),
+            detail: [color.role, color.value].filter(Boolean).join(" · "),
+            status: statusWord(color) ? h(ui.SignalPill, { tone: entryTone(color) }, statusWord(color)) : null,
+            onOpen: () => open(at(brand, { item: color.id })),
+          })))) : null,
       parts.fonts.length ? h(ui.ListGroup, { label: "Fonts", count: parts.fonts.length }, ...parts.fonts.map(fontRow)) : null,
       ...parts.rules.map((group) => h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length }, ...group.rows.map(ruleRow))),
       parts.files.length ? h(ui.ListGroup, { label: "Files", count: parts.files.length }, ...parts.files.map((asset) => entryRow(props, "file", asset, { subtitle: asset.usage || undefined }))) : null,

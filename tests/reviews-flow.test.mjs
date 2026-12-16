@@ -337,6 +337,7 @@ test("Review links render inline decision cards by default, respect card=0 opt-o
 test("the message card: 1-2 review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {
+    stateful: true,
     reviews: {
       goals: { hero: [SPRING], price: [] },
       preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" },
@@ -348,9 +349,7 @@ test("the message card: 1-2 review links start expanded with inline Approve, Und
   const opened = [];
   const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, with ${LINK}&card=0 for reference.` };
   const renderCard = () => a.expand(a.registered.accessory.component({ message, open: (url) => { opened.push(url); return true; } }));
-  renderCard();
-  await settle();
-  await settle();
+  for (let i = 0; i < 6; i += 1) { renderCard(); await settle(); }
   let card = renderCard();
   const words = a.label(card);
   assert.match(words, /Crumb & Co/, "business name in header");
@@ -515,9 +514,7 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
     content: `Status: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
   };
   const renderMixed = () => c.expand(c.registered.accessory.component({ message: mixedMessage, open: () => true }));
-  renderMixed();
-  await settle();
-  await settle();
+  for (let i = 0; i < 3; i += 1) { renderMixed(); await settle(); }
   const mixedView = renderMixed();
   assert.match(c.label(mixedView), /Change the price\?/, "the one pending review still renders");
   assert.doesNotMatch(c.label(mixedView), /Change the hero\?/, "approved review is omitted from chat");
@@ -529,6 +526,7 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   // A review-level link (no item param) targets the remaining pending item, then disappears once that last item is approved.
   const reviewLevel = { content: "Review: https://app.black4.ai/r/rv_bakery?v=1" };
   const renderReviewLevel = () => c.expand(c.registered.accessory.component({ message: reviewLevel, open: () => true }));
+  for (let i = 0; i < 4; i += 1) { renderReviewLevel(); await settle(); }
   const levelView = renderReviewLevel();
   assert.match(c.label(levelView), /Change the price\?/, "review-level link skips already-decided hero and shows pending price");
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
@@ -564,6 +562,15 @@ test("a card in chat says what is wrong on the job before Approve, as the Review
   assert.ok(a.button(card, "Approve"));
   assert.match(words, /Open problem on this job/);
   assert.ok(words.indexOf(problem) >= 0 && words.indexOf(problem) < words.indexOf("Before you decide"), "in sight, not folded away");
+});
+
+test("a card in chat appears whole, and a job that doesn't answer never holds it for long", async (t) => {
+  const a = await app(t, { stateful: true, tool: (message) => (message.params?.name === "get_standing_work" ? new Promise(() => {}) : undefined) });
+  for (const item of a.reviews.review.items) item.job = { jobId: "sw_1", jobName: "Menu refresh" };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const draw = await cards(a, LINK);
+  assert.match(a.label(draw()), /Change the hero\?/); assert.equal(a.button(draw(), "Approve"), null, "nothing to press before its problems can show");
+  t.mock.timers.tick(1500); assert.ok(a.button(draw(), "Approve"));
 });
 
 test("one decision is one card, however many links a message has to it", async (t) => {

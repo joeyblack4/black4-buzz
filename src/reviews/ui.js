@@ -4,6 +4,9 @@
 // A thin strip at the bottom says what approving permits and decides; every
 // reason, the evidence and the exact request sit in one closed disclosure.
 
+/** How long an open card in chat waits for what its job knows before it shows without it. */
+const INLINE_JOB_WAIT_MS = 1500;
+
 /** The screens over one reviewData store. `bridge`: { use, SignInPrompt,
  * browser, openThread? }. */
 function reviewScreens(React, store, bridge) {
@@ -672,6 +675,18 @@ function reviewScreens(React, store, bridge) {
     const item = review ? reviewInlineItem(review, locator?.itemKey) : null;
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     React.useEffect(() => setCompose(null), [id, item?.version]);
+    // It appears whole: a problem on its job that came in a moment later would push Approve out from under the pointer,
+    // or come after the click. A slow job never holds the card for long.
+    const [whole, setWhole] = React.useState(null), asking = id && item.decidable && !reviewIsReport(review, item) ? id : null;
+    React.useEffect(() => {
+      if (!asking) return undefined;
+      let live = true;
+      const show = () => { if (live) setWhole(asking); }, timer = setTimeout(show, INLINE_JOB_WAIT_MS);
+      const told = reviewJobOf(review, item);
+      void Promise.resolve(told ?? bridge.jobs?.find(review.businessId, review.assetId))
+        .then((job) => (job && bridge.jobDetails ? bridge.jobDetails.read(review.businessId, job.id) : null)).then(show, show);
+      return () => { live = false; clearTimeout(timer); };
+    }, [asking]);
     const onFullView = openFullView ? () => openFullView(review, item) : open;
     if (failed && !review) {
       if (failed.code === "elsewhere") return null;
@@ -751,6 +766,10 @@ function reviewScreens(React, store, bridge) {
         }));
     }
 
+    const told = asking ? reviewJobOf(review, item) ?? bridge.jobs?.peek(review.businessId, review.assetId) : null;
+    if (asking && whole !== asking && !receipt && !(told && bridge.jobDetails?.peek(review.businessId, told.id))) {
+      return h(MessageCard, { label: "Loading Black 4 decision" }, h(MessageRow, { title: headline, loading: true }));
+    }
     const at = review.items.indexOf(item);
     // Once one is decided, the bar below counts what is left.
     const among = !isReport && review.items.length > 1 && !reviewProgress(review) ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;

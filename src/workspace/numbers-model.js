@@ -44,12 +44,14 @@ export function numbersReads(metrics) {
   return [...[...together.values()].flatMap((keys) => Array.from({ length: Math.ceil(keys.length / NUMBERS_PER_READ) }, (_, i) => keys.slice(i * NUMBERS_PER_READ, (i + 1) * NUMBERS_PER_READ))), ...alone];
 }
 
+/** Whether this is Black 4's last answer, with a newer one being counted. */
+export const numbersAgain = (answer) => answer?.stored?.refreshing === true;
 /** One answer's value for each number it was asked for. Data is only as fresh as its stalest part. */
 export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
-    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))], again: numbersAgain(answer) };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
 }
 /** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.

@@ -487,6 +487,16 @@ test("act never echoes a secret field's value", async () => {
   assert.equal(result.after.value, "[REDACTED]");
 });
 
+test("act checks the field's current label and surface before returning its value", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  const args = { sessionId, ref: w.refOf(shot, "Task name"), action: "type", value: "sample task" };
+  w.els.input.on = () => { w.els.input.attrs["aria-labelledby"] = "pending-label"; };
+  assert.equal((await w.call("b4qa_act", args)).after.value, "[REDACTED]");
+  w.els.input.on = () => { w.state.status = "loading"; };
+  assert.equal((await w.call("b4qa_act", args)).after.value, undefined);
+});
+
 test("chat_send needs a guarded publish, refuses a cached roster, and rechecks the allowlist right before signing", async () => {
   const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
   const { sessionId } = await chatRun(w);
@@ -587,15 +597,16 @@ test("screenshot: a webview that will not export the canvas is reported, not fak
 test("screenshot: contenteditable and label-named secret fields are redacted, and text scrubs are counted", async () => {
   const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
   const w = world();
-  const editable = new El("div", { contenteditable: "true", "aria-label": "API token" }, [], { text: "tok-live-123" });
+  const nestedText = new El("p", {}, [], { text: "fictional field contents" });
+  const editable = new El("div", { contenteditable: "true", "aria-label": "API token" }, [nestedText], { text: "tok-live-123" });
+  const notice = new El("div", { role: "alert" }, [editable], { text: "Form ready" });
   const roleBox = new El("div", { role: "textbox", "aria-labelledby": "lbl" }, [], { text: "seed words here" });
   const label = new El("label", { for: "plain" }, [], { text: "Secret key" });
   const plain = new El("input", { id: "plain" }, [], { value: "hidden-by-label" });
-  for (const el of [editable, roleBox, label, plain]) { w.els.surface.appendChild(el); el.ownerDocument = w.hostRef().doc; }
+  for (const el of [notice, roleBox, label, plain]) { w.els.surface.appendChild(el); el.ownerDocument = w.hostRef().doc; }
   const doc = w.hostRef().doc;
   doc.getElementById = (id) => (id === "lbl" ? { textContent: "Recovery seed" } : null);
-  const origQuery = doc.querySelector;
-  doc.querySelector = (selector) => (selector === 'label[for="plain"]' ? label : origQuery(selector));
+  plain.labels = [label];
   const drawn = [];
   const tools = make(w.policy, { ...w.hostRef(), rasterize: async (clone) => { drawn.push(clone); return "iVBORw0KGgo="; } });
   const call = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
@@ -606,7 +617,11 @@ test("screenshot: contenteditable and label-named secret fields are redacted, an
   const meta = JSON.parse(reply.text);
   assert.ok(meta.removed.secrets >= 4, `secrets counted: ${meta.removed.secrets}`);
   const shot = await call("b4qa_snapshot", { sessionId });
-  assert.equal(shot.nodes.find((node) => node.ref && node.value === "hidden-by-label"), undefined, "snapshot redacts label-named secrets too");
+  assert.deepEqual(shot.diagnostics.alerts, ["Form ready"]);
+  assert.equal(shot.nodes.find((node) => node.name === "Secret key" && node.role === "input").value, "[REDACTED]");
+  for (const value of ["fictional field contents", "tok-live-123", "seed words here", "hidden-by-label"]) {
+    assert.equal(JSON.stringify(shot).includes(value), false);
+  }
 });
 
 test("screenshot: an empty surface costs nothing, and a refusal after drawing keeps its real reason in the audit", async () => {

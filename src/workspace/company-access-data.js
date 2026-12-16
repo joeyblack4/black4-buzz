@@ -93,7 +93,7 @@ function companyAccessStore(call, { companyStore = null } = {}) {
       } else {
         if (input.name != null) args.name = String(input.name).trim();
         if (typeof input.all === "boolean") args.all = input.all;
-        if (Array.isArray(input.allowed)) args.allowed = input.allowed;
+        for (const key of ["allowed", "readOnly", "warehouseOnly"]) if (Array.isArray(input[key])) args[key] = input[key];
         if (Array.isArray(input.members)) args.members = input.members;
         if (Array.isArray(input.labels)) args.labels = input.labels;
         if (input.dataAccess) args.dataAccess = input.dataAccess;

@@ -6,7 +6,7 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const { reviewData, reviewReplaces, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, wordDiff, REVIEW_UNDO_MS,
-  reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy } = await freshPlugin();
+  reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy , reviewChecks } = await freshPlugin();
 
 const token = (n) => `b4rd_${String(n).padEnd(43, "x")}`;
 const tool = (data, meta) => ({ structuredContent: { data }, content: [{ type: "text", text: JSON.stringify({ data }) }], ...(meta ? { _meta: { "ai.black4/review-card": meta } } : {}) });
@@ -802,4 +802,32 @@ test("a page is shown live wherever Buzz's web view draws: a Mac, and the Window
   assert.equal(on("Win32", undefined), null, "Buzz in a web browser has no such view");
   assert.equal(pageView(undefined, { navigator: { platform: "Win32" }, desktop: true }), null);
   assert.equal(pageView({ available: true }), null);
+});
+
+test("a page's search result is its own view, live or as a picture, and never the work itself", async () => {
+  const page = (name, contentType = "text/html") => ({ url: `https://content.example.test/v/1/${name}`, contentType });
+  const at = ["business-crumb", "rv_bakery", "hero"];
+  const { store } = data({ open_review: () => tool(bakery(), { decisionTokens: {}, previews: { hero: page("after.html") }, searchPreviews: { hero: page("search.html") },
+    searchCaptures: { hero: { desktop: page("search.jpg", "image/jpeg") } } }) });
+  await store.open({ businessId: "business-crumb", assetId: "rv_bakery" });
+  assert.equal(store.preview(...at), page("after.html").url);
+  assert.equal(store.searchPreview(...at), page("search.html").url);
+  assert.equal(store.beforePreview(...at), null);
+  assert.equal(store.hasSearchCapture(...at), true);
+  const without = data();
+  await without.store.open({ businessId: "business-crumb", assetId: "rv_bakery" });
+  assert.equal(without.store.searchPreview(...at), null);
+  assert.equal(without.store.hasSearchCapture(...at), false);
+});
+
+test("the checks on a review's work: this item's and the whole page's, what needs a look first", () => {
+  const checks = { findings: [
+    { id: "a", severity: "note", message: "The page is long." },
+    { id: "b", severity: "warning", itemKey: "hero", message: "A placeholder is still on the page.", fix: "Use the real photo." },
+    { id: "c", severity: "warning", itemKey: "price", message: "Another decision's." },
+    { id: "d", severity: "warning", message: " " }] };
+  assert.deepEqual(reviewChecks({ checks }, { key: "hero" }), { warnings: 1, findings: [
+    { message: "A placeholder is still on the page.", fix: "Use the real photo.", warning: true }, { message: "The page is long.", fix: "", warning: false }] });
+  assert.equal(reviewChecks({}, { key: "hero" }), null, "a customer's view carries none");
+  assert.deepEqual(reviewChecks({ checks: { findings: [] } }, { key: "hero" }), { warnings: 0, findings: [] });
 });

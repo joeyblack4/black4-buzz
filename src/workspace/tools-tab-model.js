@@ -37,6 +37,33 @@ export function toolsAnswer(catalogId, text) {
   const value = question.choices ? (question.choices.some((choice) => choice.id === given) ? given : null) : given ? question.read(given) : null;
   return { value, problem: value || !given ? null : question.wrong ?? "Choose one to continue." };
 }
+// Which tools have more to set than reading and editing, by what it is.
+const TOOLS_SETTINGS = Object.freeze({ ahrefs: "websites", gitlab: "groups", ...Object.fromEntries(
+  ["x-social", "meta-social", "linkedin-social", "linkedin-member", "linkedin-ads", "x-ads", "meta-ads", "meta-ads-mcp", "reddit-ads", "youtube"].map((name) => [name, "social"])) });
+export const toolsSettingsKind = (connection) => TOOLS_SETTINGS[connection?.connectorName] ?? null;
+// Each kind of act in a person's words; Black 4's own label stands in for one that is new.
+const TOOLS_ACTIONS = Object.freeze({ read: "See posts and results", publish: "Publish posts", edit_delete: "Edit or delete posts", engage: "Reply and react", moderate: "Moderate comments",
+  lists: "Manage lists", profile: "Change the profile", direct_message: "Send direct messages", ads_read: "See ads and results", ads_mutate: "Change ads or spend" });
+export const toolsActionName = (row) => TOOLS_ACTIONS[row?.action] ?? row?.label ?? "Something else";
+const TOOLS_ACCOUNTS = Object.freeze({ facebook_page: "Facebook page", instagram_business_account: "Instagram account", linkedin_organization: "Company page", linkedin_member: "Personal profile",
+  x_account: "X account", youtube_channel: "YouTube channel", meta_ad_account: "Ad account", linkedin_ad_account: "Ad account", reddit_ad_account: "Ad account", x_ad_account: "Ad account" });
+/** What an account is, since a page and an Instagram account often share a name. */
+export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
+const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
+/** How many acts are allowed, asked about first and never done, leaving out what there is none of. */
+export function toolsModeCounts(actions) {
+  return TOOLS_MODES.map((mode) => ({ ...mode, count: (actions ?? []).filter((row) => row.mode === mode.id).length })).filter((mode) => mode.count);
+}
+/** A typed website as Black 4 takes it: { value } or { problem }. */
+export function toolsWebsite(text, held = []) {
+  const given = String(text ?? "").trim();
+  if (!given) return { value: null, problem: null };
+  const host = /^(?:https?:\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/?#].*)?$/i.exec(given)?.[1]?.toLowerCase();
+  if (!host) return { value: null, problem: "Enter a web address, such as example.com." };
+  const bare = (name) => toolsResourceName(name).toLowerCase().replace(/^www\./, "").replace(/\/.*$/, "");
+  if (held.some((site) => bare(site.url) === bare(host))) return { value: null, problem: "That website is already here." };
+  return { value: `https://${host}`, problem: null };
+}
 const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing", social: "Social", ecommerce: "Online store", crm: "Customers and sales", cms: "Website",
   productivity: "Work", workspace: "Work", "knowledge-base": "Work", engineering: "Engineering", creative: "Creative", erp: "Operations", finance: "Operations",
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
@@ -168,6 +195,8 @@ export function toolsProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (code === "connect_session_pending") return null;
   if (code === "treg_not_enabled") return "Google sign-ins aren't turned on for this business yet. Ask Black 4 to turn them on.";
+  if (code === "stale_social_configuration") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
+  if (code === "x_ads_not_ready") return "Check the connection for this ad account before agents can change ads or spend.";
   if (code === "connection_access_denied" || code === "customer_admin_required") return "Your role doesn't include changing this tool. Ask an admin at your company.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }

@@ -36,6 +36,7 @@ export const MODULES = [
     "src/workspace/reports-tab-ui.js",
     "src/workspace/tools-tab-model.js",
     "src/workspace/tools-tab-data.js",
+    "src/workspace/tools-settings-ui.js",
     "src/workspace/tools-tab-ui.js",
     "src/workspace/apps-model.js",
     "src/workspace/apps-data.js",

@@ -95,7 +95,7 @@ export const APP_ONLY_TOOLS = Object.freeze([
   "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review", "assign_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
   "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings",
-  "review_decision_history", "shelved_reviews",
+  "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
 ]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
@@ -30959,6 +30959,33 @@ export function toolsAnswer(catalogId, text) {
   const value = question.choices ? (question.choices.some((choice) => choice.id === given) ? given : null) : given ? question.read(given) : null;
   return { value, problem: value || !given ? null : question.wrong ?? "Choose one to continue." };
 }
+// Which tools have more to set than reading and editing, by what it is.
+const TOOLS_SETTINGS = Object.freeze({ ahrefs: "websites", gitlab: "groups", ...Object.fromEntries(
+  ["x-social", "meta-social", "linkedin-social", "linkedin-member", "linkedin-ads", "x-ads", "meta-ads", "meta-ads-mcp", "reddit-ads", "youtube"].map((name) => [name, "social"])) });
+export const toolsSettingsKind = (connection) => TOOLS_SETTINGS[connection?.connectorName] ?? null;
+// Each kind of act in a person's words; Black 4's own label stands in for one that is new.
+const TOOLS_ACTIONS = Object.freeze({ read: "See posts and results", publish: "Publish posts", edit_delete: "Edit or delete posts", engage: "Reply and react", moderate: "Moderate comments",
+  lists: "Manage lists", profile: "Change the profile", direct_message: "Send direct messages", ads_read: "See ads and results", ads_mutate: "Change ads or spend" });
+export const toolsActionName = (row) => TOOLS_ACTIONS[row?.action] ?? row?.label ?? "Something else";
+const TOOLS_ACCOUNTS = Object.freeze({ facebook_page: "Facebook page", instagram_business_account: "Instagram account", linkedin_organization: "Company page", linkedin_member: "Personal profile",
+  x_account: "X account", youtube_channel: "YouTube channel", meta_ad_account: "Ad account", linkedin_ad_account: "Ad account", reddit_ad_account: "Ad account", x_ad_account: "Ad account" });
+/** What an account is, since a page and an Instagram account often share a name. */
+export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
+const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
+/** How many acts are allowed, asked about first and never done, leaving out what there is none of. */
+export function toolsModeCounts(actions) {
+  return TOOLS_MODES.map((mode) => ({ ...mode, count: (actions ?? []).filter((row) => row.mode === mode.id).length })).filter((mode) => mode.count);
+}
+/** A typed website as Black 4 takes it: { value } or { problem }. */
+export function toolsWebsite(text, held = []) {
+  const given = String(text ?? "").trim();
+  if (!given) return { value: null, problem: null };
+  const host = /^(?:https?:\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/?#].*)?$/i.exec(given)?.[1]?.toLowerCase();
+  if (!host) return { value: null, problem: "Enter a web address, such as example.com." };
+  const bare = (name) => toolsResourceName(name).toLowerCase().replace(/^www\./, "").replace(/\/.*$/, "");
+  if (held.some((site) => bare(site.url) === bare(host))) return { value: null, problem: "That website is already here." };
+  return { value: `https://${host}`, problem: null };
+}
 const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing", social: "Social", ecommerce: "Online store", crm: "Customers and sales", cms: "Website",
   productivity: "Work", workspace: "Work", "knowledge-base": "Work", engineering: "Engineering", creative: "Creative", erp: "Operations", finance: "Operations",
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
@@ -31090,6 +31117,8 @@ export function toolsProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (code === "connect_session_pending") return null;
   if (code === "treg_not_enabled") return "Google sign-ins aren't turned on for this business yet. Ask Black 4 to turn them on.";
+  if (code === "stale_social_configuration") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
+  if (code === "x_ads_not_ready") return "Check the connection for this ad account before agents can change ads or spend.";
   if (code === "connection_access_denied" || code === "customer_admin_required") return "Your role doesn't include changing this tool. Ask an admin at your company.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }
@@ -31109,7 +31138,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
       businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), signIn: null, busy: null, notice: null });
+        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -31193,6 +31222,22 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     });
   };
 
+  /** What agents may do with one tool beyond reading and editing: its accounts, groups or websites. */
+  const loadSettings = (businessId, connectionId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.settings.get(connectionId)?.value && !force) return Promise.resolve();
+    return once(`settings:${businessId}:${connectionId}`, force, async () => {
+      // What was read stays on screen while it is read again.
+      const held = s.settings.get(connectionId)?.value ?? null;
+      s.settings.set(connectionId, { value: held, error: null }); emit();
+      try {
+        const value = await ask("get_tool_settings", { businessId, connectionId });
+        if (typeof value?.canChange !== "boolean") throw new Error("Black 4 couldn't read this tool's settings.");
+        s.settings.set(connectionId, { value, error: null });
+      } catch (error) { s.settings.set(connectionId, { value: null, error: toolsProblem(error) }); }
+    });
+  };
+
   const keyId = (catalogId, connectionId) => `${catalogId}:${connectionId ?? ""}`;
   /** The form a tool's key is typed into, as Black 4 describes it. `browser` says an older Black 4 only takes it on its web page. */
   const loadKeyForm = (businessId, catalogId, connectionId, { force = false } = {}) => {
@@ -31249,6 +31294,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
       if (s.signIn !== signIn) return;
       endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id });
+      s.settings.clear();
       await loadConnections(businessId, { force: true });
     } catch (error) {
       if (s.signIn !== signIn) return;
@@ -31271,7 +31317,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
 
   return {
-    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, check,
+    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
     canTakeKeys: typeof toolKey === "function",
     keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
     /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
@@ -31316,7 +31362,8 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     verify: (businessId, connection) => change(businessId, `verify:${connection.id}`, async (s) => {
       const result = await ask("verify_connection", { businessId, connectionId: connection.id });
-      await loadConnections(businessId, { force: true });
+      // A check is also what finds new accounts and lets an ad account spend.
+      await Promise.all([loadConnections(businessId, { force: true }), s.settings.has(connection.id) ? loadSettings(businessId, connection.id, { force: true }) : null]);
       const name = toolsName(connection.displayName), missing = result?.scopeStatus && result.scopeStatus.status !== "complete";
       s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
         : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
@@ -31327,6 +31374,25 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
           ...(connection.access?.updatedAt ? { expectedUpdatedAt: connection.access.updatedAt } : {}) });
       } finally { await loadConnections(businessId, { force: true }); }
     }),
+    /** Saves one kind of setting: { social }, { websites } or { gitlabGroups }. What comes back is what is true now. */
+    saveSettings: async (businessId, connection, settings, part = "") => {
+      let problem = "Finish the other change first.";
+      const result = await change(businessId, `settings:${connection.id}:${part}`, async (s) => {
+        try {
+          const value = await ask("save_tool_settings", { businessId, connectionId: connection.id, ...settings });
+          if (typeof value?.canChange !== "boolean") throw new Error("Black 4 didn't confirm this change.");
+          s.settings.set(connection.id, { value, error: null });
+          return true;
+        } catch (error) {
+          problem = toolsProblem(error);
+          // Refused, or never heard back: either way show what Black 4 has now, not what was clicked.
+          await loadSettings(businessId, connection.id, { force: true });
+          return false;
+        }
+      });
+      // Said beside the setting, which can be far below where the screen's own messages are.
+      return result.ok && result.value ? { ok: true } : { ok: false, problem };
+    },
     disconnect: (businessId, connection) => change(businessId, `disconnect:${connection.id}`, async (s) => {
       try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
       finally { await loadConnections(businessId, { force: true }); }
@@ -31341,6 +31407,114 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
 }
 
+// ---- Black 4 Tools: one tool's own settings ----------------------------------
+// What agents may do on a social or ads account, which GitLab groups they read, which websites Ahrefs
+// follows. Drawn only with the Buzz UI kit. A change saves when it is made, except picking several at once.
+
+function toolsSettingsParts(React, ui, store) {
+  const h = React.createElement;
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const heading = (title, subtitle) => h(ui.SectionTitle, { title, subtitle });
+
+  function Social({ social, save, saving, frozen, access, problemAt }) {
+    const [leaving, setLeaving] = React.useState(null);
+    const send = (change, part) => save({ social: { version: social.version, ...change } }, part);
+    const counts = toolsModeCounts(social.actions), ads = social.actions.some((row) => row.action === "ads_mutate");
+    const spends = social.actions.some((row) => row.action === "ads_mutate" && row.mode !== "disabled");
+    const account = (row, active) => ({ type: row.type, id: row.id, active });
+    const live = social.accounts.filter((row) => row.active);
+    // Agents can't spend from an ad account nobody has checked, so moving to one turns that off first.
+    const choose = (id) => send({ accounts: social.accounts.filter((row) => row.active !== (row.id === id)).map((row) => account(row, row.id === id)),
+      actions: spends ? [{ action: "ads_mutate", mode: "disabled" }] : [] }, "accounts");
+    const flip = (row) => row.active && !social.canTurnBackOn ? setLeaving(row) : send({ accounts: [account(row, !row.active)] }, "accounts");
+    return h(React.Fragment, null,
+      h(ui.Stack, { gap: 3 },
+        heading("What they can do by themselves", "Ask first means someone approves the exact change in Reviews."),
+        counts.length > 1 && social.actions.length > 2 ? h(ui.SignalSummary, { label: "What agents can do by themselves", items: counts }) : null,
+        access?.writes ? null : ui.Caption(access?.reads ? "Agents can only look things up right now. Choose Read and edit above for the rest to apply." : "This tool is paused, so none of this applies until you turn it back on above."),
+        h(ui.Group, null, ...social.actions.map((row) => h(ui.Row, { key: row.action, title: toolsActionName(row), description: row.locked ?? undefined,
+          trailing: h(ui.Popup, { label: toolsActionName(row), value: row.mode, disabled: frozen || !!row.locked,
+            options: TOOLS_MODES.map(({ id, label }) => ({ id, label })), onChange: (mode) => send({ actions: [{ action: row.action, mode }] }, row.action) }) }))),
+        problemAt((part) => part !== "accounts")),
+      !social.accounts.length ? h(ui.Stack, { gap: 2 }, heading(ads ? "Ad account" : "Accounts"), ui.Paragraph(social.canTurnBackOn ? "No account found yet. Check the connection above to look for them." : "No account is on. Check the connection above to look for one. If it was turned off, Black 4 has to turn it back on."), problemAt((part) => part === "accounts"))
+        : social.oneAccount && social.accounts.length > 1 ? h(ui.Stack, { gap: 2 },
+            heading("Which ad account to use", spends ? "Changing it stops agents spending until you check the connection again." : undefined),
+            h(ui.ChoiceCards, { label: "Which ad account to use", value: live[0]?.id ?? null, disabled: frozen, options: social.accounts.map((row) => ({ id: row.id, title: row.name, description: row.id })), onChange: choose }), problemAt((part) => part === "accounts"))
+        : h(ui.Stack, { gap: 2 },
+            heading("Which accounts to use", live.length ? undefined : "None is on, so agents can't use this tool."),
+            h(ui.Group, null, ...social.accounts.map((row) => social.oneAccount ? h(ui.Row, { key: row.id, title: row.name, description: row.id })
+              : h(ui.SwitchRow, { key: `${row.type}:${row.id}`, label: row.name, description: row.locked ?? toolsAccountKind(row) ?? undefined, checked: row.active, disabled: frozen || !!row.locked, onCheckedChange: () => flip(row) }))),
+            problemAt((part) => part === "accounts"),
+            leaving ? h(ui.Notice, { title: `Stop using ${leaving.name}?` }, h(ui.Stack, { gap: 2 },
+              ui.Line("Agents stop using it right away. You can't turn it back on yourself: Black 4 has to."),
+              h(ui.Actions, null,
+                small("Stop using it", () => { setLeaving(null); void send({ accounts: [account(leaving, false)] }, "accounts"); }, { variant: "destructive", disabled: frozen, loading: saving === "accounts" }),
+                small("Keep it", () => setLeaving(null))))) : null));
+  }
+
+  function Websites({ websites, save, saving, frozen, problemAt }) {
+    const [text, setText] = React.useState("");
+    const { list, max } = websites, next = toolsWebsite(text, list), [asked, setAsked] = React.useState(false);
+    const sites = (kept) => kept.map((site) => ({ url: site.url, ...(site.label ? { label: site.label } : {}) }));
+    const add = async (event) => {
+      event?.preventDefault?.();
+      if (frozen) return;
+      if (!next.value) return setAsked(true);
+      if ((await save({ websites: [...sites(list), { url: next.value }] }, "add")).ok) { setText(""); setAsked(false); }
+    };
+    return h(ui.Stack, { gap: 2 },
+      heading("Websites to follow", `Up to ${max}.`),
+      list.length ? h(ui.Group, null, ...list.map((site) => h(ui.Row, { key: site.url, title: site.label || toolsResourceName(site.url), description: site.label ? toolsResourceName(site.url) : undefined,
+        // Ahrefs always follows one; stopping altogether is Paused or Disconnect.
+        trailing: list.length > 1 ? small("Remove", () => save({ websites: sites(list.filter((other) => other !== site)) }, `remove:${site.url}`), { variant: "ghost", disabled: frozen, loading: saving === `remove:${site.url}` }) : undefined }))) : null,
+      problemAt(() => true),
+      list.length >= max ? null : h(ui.Stack, { as: "form", gap: 2, onSubmit: add },
+        h(ui.TextField, { label: "Add a website", rows: 1, maxLength: 200, placeholder: "example.com", value: text, disabled: frozen, error: asked && next.problem ? next.problem : undefined,
+          onChange: (value) => { setText(value); setAsked(false); } }),
+        h(ui.Actions, null, small("Add it", add, { type: "submit", disabled: frozen || !text.trim(), loading: saving === "add" }))));
+  }
+
+  function Groups({ gitlab, save, saving, frozen, retry, problemAt }) {
+    const saved = (gitlab.groups ?? []).filter((group) => group.selected).map((group) => group.id);
+    const [chosen, setChosen] = React.useState(() => new Set(saved)), [query, setQuery] = React.useState("");
+    const title = heading("Which GitLab groups to use", "Agents can read every project in the groups you tick.");
+    if (!gitlab.groups) return h(ui.Stack, { gap: 2 }, title, h(ui.Failure, { message: "GitLab didn't answer, so its groups can't be shown. What's chosen still applies.", retry }));
+    if (!gitlab.groups.length) return h(ui.Stack, { gap: 2 }, title, ui.Paragraph("This GitLab account isn't in any group. Sign in again with one that is."));
+    const gone = gitlab.selected - saved.length, changed = chosen.size !== saved.length || saved.some((id) => !chosen.has(id));
+    const toggle = (id) => setChosen((held) => { const next = new Set(held); if (!next.delete(id)) next.add(id); return next; });
+    const wanted = query.trim().toLowerCase(), shown = gitlab.groups.filter((group) => !wanted || `${group.name} ${group.path}`.toLowerCase().includes(wanted));
+    return h(ui.Stack, { gap: 2 }, title,
+      gitlab.selected ? ui.Caption(`Agents can read ${toolsPlural(gitlab.projects, "project", "projects")} now.`) : h(ui.Callout, { title: "Choose a group to get started", detail: "Agents can't read anything in GitLab until you do." }),
+      gitlab.groups.length > 8 ? h(ui.SearchField, { label: "Find a group", placeholder: "Find a group", value: query, onChange: setQuery }) : null,
+      h(ui.ListGroup, null, ...shown.map((group) => h(ui.SelectRow, { key: group.id, title: group.name, subtitle: group.path, picked: chosen.has(group.id), pickLabel: `Use ${group.name}`, onPick: () => toggle(group.id), onOpen: () => toggle(group.id) }))),
+      gone > 0 ? ui.Line(`${toolsPlural(gone, "chosen group", "chosen groups")} can't be reached with this sign-in any more. Saving leaves ${gone === 1 ? "it" : "them"} out.`) : null,
+      gitlab.someProjectsOnly && changed ? ui.Line("Only some projects are open to agents now. Saving opens every project in the groups you ticked.") : null,
+      problemAt(() => true),
+      h(ui.Actions, null, small("Save", () => save({ gitlabGroups: [...chosen].sort((a, b) => a - b) }, "groups"), { variant: "prominent", disabled: frozen || !chosen.size || (!changed && !gone), loading: saving === "groups" })));
+  }
+
+  /** Shown only for a tool that has settings of its own, to someone who manages the business's tools. */
+  return function ToolSettings({ businessId, state, connection }) {
+    const kind = toolsSettingsKind(connection), held = state.settings.get(connection.id), read = !!held;
+    const [problem, setProblem] = React.useState(null);
+    React.useEffect(() => { if (kind && !read) void store.loadSettings(businessId, connection.id); }, [businessId, connection.id, kind, read]);
+    if (!kind) return null;
+    const retry = () => store.loadSettings(businessId, connection.id, { force: true });
+    if (held?.error) return h(ui.Failure, { message: held.error, retry });
+    if (!held?.value) return h(ui.Skeleton, { layout: "list" });
+    const { canChange, social, websites, gitlab } = held.value, prefix = `settings:${connection.id}:`;
+    const shared = { problemAt: (here) => problem && here(problem.part) ? ui.ErrorLine(problem.text) : null,
+      save: async (change, part) => { setProblem(null); const result = await store.saveSettings(businessId, connection, change, part); if (!result.ok) setProblem({ part, text: result.problem }); return result; },
+       frozen: !canChange || !!state.busy, saving: state.busy?.startsWith(prefix) ? state.busy.slice(prefix.length) : null };
+    return h(React.Fragment, null,
+      social ? h(Social, { ...shared, social, access: connection.access }) : null,
+      websites ? h(Websites, { ...shared, websites }) : null,
+      // A saved change remounts the list, so it starts from what was saved.
+      gitlab ? h(Groups, { key: JSON.stringify([gitlab.selected, (gitlab.groups ?? []).filter((group) => group.selected).map((group) => group.id)]), ...shared, gitlab, retry }) : null,
+      canChange ? null : ui.Caption("Your access to this tool is read only, so you can see these but not change them."));
+  };
+}
+
 // ---- Black 4 Tools: what is connected, what needs a person, and adding more ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
@@ -31351,6 +31525,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const logo = typeof bindingToolLogo === "function" ? bindingToolLogo(id, label, provider) : null;
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: label }) : h(ui.GlyphTile, { glyph: "key", label });
   };
+  const ToolSettings = toolsSettingsParts(React, ui, store);
   const back = (label, onClick) => h(ui.BackButton, { label, onClick });
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
@@ -31540,6 +31715,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: ACCESS.map(({ id, title, description }) => ({ id, title, description })),
               onChange: (id) => { const next = ACCESS.find((choice) => choice.id === id); void store.setAccess(businessId, connection, { reads: next.reads, writes: next.writes }); } })
           : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`)),
+      status === "off" || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
       status === "off" ? null : h(People, { businessId, state, connection, openTab }),
       !permissions.manage || status === "off" ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },

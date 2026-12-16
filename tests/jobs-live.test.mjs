@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
+const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
 const later = () => { let done; const wait = new Promise((resolve) => { done = resolve; }); return { wait, done }; };
 const goals = (...titles) => ({ businessId: "biz", goals: titles.map((title) => ({ id: title, path: `goals/${title}.md`, title, description: "A number", revision: 1, jobs: [] })), unlinkedJobs: [] });
 
@@ -129,14 +129,16 @@ test("New job asks once what needs to get done, and the list line comes from it"
   const view = stage((React) => jobsScreens(React, store).JobForm, { businessId: "biz" });
   let tree = view.draw();
   assert.match(words(tree), /New job What needs to get done\?.*short name.*Ongoing.*Recurring.*Goal/);
-  assert.equal(all(tree, "textarea").length + all(tree, "input").length, 2, "a name and one box");
+  assert.equal(all(tree, "textarea").length + all(tree, "input").length, 3, "what, why and a name");
   const fields = [...all(tree, "input"), ...all(tree, "textarea")];
   const type = (like, value) => { const field = [...all(view.draw(), "input"), ...all(view.draw(), "textarea")].find((f) => like.test(f.props.placeholder)); field.props.onChange({ target: { value } }); };
-  assert.equal(fields.length, 2);
+  assert.equal(fields.length, 3);
   type(/spring catalog/i, "Holiday menu");
   type(/Photograph/, "Put the holiday menu on the site. Then email regulars about it.");
+  type(/Regulars/, " Regulars kept calling. ");
   await all(view.draw(), "button").find((b) => words(b) === "Create job").props.onClick();
   assert.equal(sent[0].kind, "project");
+  assert.equal(sent[0].why, "Regulars kept calling.");
   assert.equal(sent[0].summary, "Put the holiday menu on the site.");
   assert.equal(sent[0].instructions, "Put the holiday menu on the site. Then email regulars about it.");
   view.close();
@@ -320,6 +322,17 @@ test("a job opens with why it exists, its goal, who owns it and who does it, bef
   assert.match(now, /sign(?:s)? off the print.*Show all 3 open questions and problems/, "a problem first, and no wall of questions");
   assert.equal((now.match(/signs off the/g) ?? []).length, 2);
   view.close();
+});
+
+test("a written reason leads; without one the opening message is the reason; with neither, someone who may is asked", () => {
+  const open = () => {}, write = () => {}, asked = { name: "Pat" };
+  assert.deepEqual(jobWhyFacts({ why: "Regulars kept calling.", asked, words: "fix it", askedAgo: "3 days ago", open }), [{ label: "Why", value: "Regulars kept calling." }, { label: "Asked by", value: "Pat, 3 days ago", onOpen: open }]);
+  assert.deepEqual(jobWhyFacts({ why: "Regulars kept calling." }), [{ label: "Why", value: "Regulars kept calling." }], "nobody is made up");
+  assert.deepEqual(jobWhyFacts({ asked, words: "fix it", askedAgo: "3 days ago", open }), [{ label: "Why", value: "Pat asked 3 days ago", quote: "fix it", onOpen: open }]);
+  assert.deepEqual(jobWhyFacts({ place: "#shop", open }), [{ label: "Why", value: "Started in #shop", onOpen: open }]);
+  assert.equal(jobWhyFacts({ write })[0].onOpen, write);
+  assert.equal(jobWhyFacts({})[0].onOpen, undefined);
+  assert.equal(jobWhyFacts({})[0].value, "Nobody wrote down why");
 });
 
 test("who did the last work, and who answers for it, are never mixed up", () => {

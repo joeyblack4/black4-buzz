@@ -100,6 +100,8 @@ function jobEditScreens(React, store, helpers = {}) {
             h(ui.TitleBlock, { title: copy ? "Copy this job" : "Edit job", subtitle: copy ? "A new job with the same setup. Change what's different." : undefined }),
             several ? h(ui.Notice, { title: "This job runs for other businesses too" }, ui.Line("The reviewer, the note and files you add are for this business alone. Everything else changes for all of them.")) : null,
             h(ui.TextField, { label: "Name", rows: 1, maxLength: JOB_LIMITS.name, value: draft.name, disabled: saving, onChange: (name) => set({ name }) }),
+            h(ui.TextField, { label: "What it delivers", optional: true, rows: 2, maxLength: JOB_LIMITS.summary, value: draft.summary, disabled: saving, onChange: (summary) => set({ summary }), placeholder: "A price list on the site that's right every Monday." }),
+            h(ui.TextField, { label: "Why it exists", optional: true, rows: 2, maxLength: JOB_LIMITS.why, value: draft.why, disabled: saving, onChange: (why) => set({ why }), placeholder: "Regulars kept calling to ask about prices.", description: "So anyone who opens this job knows what led to it." }),
             h(ui.TextField, { label: recurring ? "What should the agent do each time?" : "What needs to get done?", rows: 8, maxLength: JOB_LIMITS.instructions, value: draft.instructions, disabled: saving, onChange: (instructions) => set({ instructions }) })),
           recurring ? h(ScheduleFields, { value: draft.schedule, disabled: saving, onChange: (schedule) => set({ schedule }) }) : null,
           h(ui.Stack, { gap: 2 },

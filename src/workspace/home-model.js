@@ -790,6 +790,19 @@ export function jobWorkedBy(job, full, updates = []) {
   return last && !/^(?:act|usr|agent)_[a-zA-Z0-9]{4,}$/.test(last.name) ? last : null;
 }
 
+/** Why a job exists, as facts: the written reason and who asked, else the message it started from in its own words,
+ * else that nobody wrote it down, which opens the editor for someone who may. */
+export function jobWhyFacts({ why = "", asked = null, words = "", place = "", askedAgo = "", madeAgo = "", open, write } = {}) {
+  const who = asked?.name ?? "";
+  if (why) {
+    const from = who ? [who, askedAgo].filter(Boolean).join(", ") : place;
+    return [{ label: "Why", value: why }, ...(from ? [{ label: who ? "Asked by" : "Started in", value: from, onOpen: open }] : [])];
+  }
+  if (who) return [{ label: "Why", value: [who, "asked", askedAgo].filter(Boolean).join(" "), quote: words || undefined, onOpen: open }];
+  if (place) return [{ label: "Why", value: `Started in ${place}`, onOpen: open }];
+  return [{ label: "Why", value: write ? "Say why this job exists" : "Nobody wrote down why", note: madeAgo ? `Set up ${madeAgo}` : undefined, onOpen: write }];
+}
+
 /** The person who answers for a job: its reviewer, else whoever set it up. */
 export function jobOwnerName(job, reviewer, viewerEmail = null) {
   const email = String(reviewer?.email ?? (reviewer ? "" : job?.owner) ?? "").trim();

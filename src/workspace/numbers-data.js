@@ -1,0 +1,91 @@
+// ---- Black 4 Data, Numbers: definitions, values and the business's answers -----
+// Every read and change is Platform Control's, under the signed-in person.
+
+const NUMBERS_AT_ONCE = 4;
+
+function numbersStore(call) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+
+  /** Reads what the numbers mean and the open questions. Only the newest read counts. */
+  async function load(businessId, { force = false } = {}) {
+    const s = stateOf(businessId);
+    if (!force && (s.model || s.loading)) return s.loading;
+    const read = ++s.reading;
+    s.loading = (async () => {
+      const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
+      if (read !== s.reading) return;
+      const result = model.value?.result;
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.error = null; s.empty = false; }
+      else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
+      else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
+      if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
+      else if (!s.empty) s.questionsError = "Black 4 couldn't check for questions.";
+      s.loading = null; emit();
+    })();
+    emit();
+    return s.loading;
+  }
+
+  /** Values for one period, a few reads at a time so each number shows as soon as it's known.
+   * If a group is refused its numbers are read one by one: one broken definition never hides the rest. */
+  async function loadValues(businessId, { force = false } = {}) {
+    const s = stateOf(businessId), window = s.window;
+    if (!s.model || (s.values.has(window) && !force)) return;
+    const held = new Map(); s.values.set(window, held);
+    const current = () => s.values.get(window) === held;
+    const queue = numbersReads(s.model.metrics);
+    for (const key of queue.flat()) held.set(key, { reading: true });
+    emit();
+    const work = async () => {
+      for (let keys = queue.shift(); keys && current(); keys = queue.shift()) {
+        try {
+          const answer = await ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" });
+          for (const [key, value] of numbersFrom(keys, answer)) held.set(key, value);
+        } catch (error) {
+          if (keys.length > 1) queue.push(...keys.map((key) => [key]));
+          else held.set(keys[0], { value: null, problem: dataProblem(error) });
+        }
+        if (current()) emit();
+      }
+    };
+    // A group refused at the end goes back on the queue, so a worker that found it empty looks again.
+    while (queue.length && current()) await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, work));
+  }
+
+  /** One change at a time. The list is read again afterwards, so the screen shows what is true. */
+  async function change(businessId, key, run) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    try { await run(s); await load(businessId, { force: true }); return { ok: true }; }
+    catch (error) { s.notice = { tone: "problem", text: dataProblem(error) }; return { ok: false, error }; }
+    finally { s.busy = null; emit(); }
+  }
+
+  return {
+    stateOf, load, loadValues,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    setWindow(businessId, window) { stateOf(businessId).window = window; emit(); return loadValues(businessId); },
+    answer: (businessId, question, text) => change(businessId, `answer:${numbersQuestionId(question)}`, async (s) => {
+      await ask("answer_glossary_question", { businessId, object: question.object, questionId: question.questionId, answer: text.trim() });
+      s.notice = { tone: "done", text: "Answer saved. Black 4 will change how it counts to match, or say why nothing needs to change." };
+    }),
+    dispute: (businessId, metric, note) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "disputed", note: note.trim() });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is marked as disputed. Agents that look it up see that, and why.` };
+    }),
+    settle: (businessId, metric) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "needs_review" });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is no longer disputed.` };
+    }),
+  };
+}

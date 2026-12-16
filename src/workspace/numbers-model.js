@@ -1,0 +1,86 @@
+// ---- Black 4 Data, Numbers: what each number means, in a person's words --------
+// Zero React, zero network. Platform Control defines and counts every number; this
+// groups the reads and says each answer plainly. Unknown is never shown as zero.
+
+const NUMBERS_WINDOWS = Object.freeze([["last_7_days", "7 days"], ["last_30_days", "30 days"], ["last_90_days", "90 days"]]);
+const NUMBERS_PER_READ = 20;
+
+/** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for. */
+export function numbersPermissions(account, businessId) {
+  if (account?.kind === "staff") return { view: true, answer: true, dispute: true };
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const has = (permission) => row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage") };
+}
+
+const numbersTracked = (metric) => !metric?.unbound_objects?.length;
+const numbersGap = (metric) => metric?.unmapped_fields?.[0] ?? null;
+/** ready: the business's data can answer it. waiting: it needs data that isn't loaded yet. */
+export function numbersSplit(metrics) {
+  const split = { ready: [], waiting: [] };
+  for (const metric of Array.isArray(metrics) ? metrics : []) if (metric?.key) split[numbersTracked(metric) && !numbersGap(metric) ? "ready" : "waiting"].push(metric);
+  for (const list of Object.values(split)) list.sort((a, b) => numbersName(a).localeCompare(numbersName(b)));
+  return split;
+}
+export const numbersName = (metric) => String(metric?.label || metric?.key || "").replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+
+/** Numbers counted from one thing are read together. One made of a fixed query can only be read alone. */
+export function numbersReads(metrics) {
+  const together = new Map(), alone = [];
+  for (const metric of numbersSplit(metrics).ready) {
+    const thing = metric.object ?? metric.objects?.[0];
+    if (!thing || ["sql", "external"].includes(metric.type)) alone.push([metric.key]);
+    else together.set(thing, [...(together.get(thing) ?? []), metric.key]);
+  }
+  return [...[...together.values()].flatMap((keys) => Array.from({ length: Math.ceil(keys.length / NUMBERS_PER_READ) }, (_, i) => keys.slice(i * NUMBERS_PER_READ, (i + 1) * NUMBERS_PER_READ))), ...alone];
+}
+
+/** One answer's value for each number it was asked for. Data is only as fresh as its stalest part. */
+export function numbersFrom(keys, answer) {
+  const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
+  const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
+  const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
+  const finite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  return keys.map((key, i) => [key, { ...base, value: finite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+}
+
+export function numbersText(value, metric) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "Unknown";
+  const show = (maximumFractionDigits, of = value) => of.toLocaleString("en-US", { maximumFractionDigits });
+  if (metric?.format === "currency" || /^(currency|usd)$/i.test(metric?.unit ?? "")) {
+    const cents = Math.abs(value) < 100 && !Number.isInteger(value);
+    return `${value < 0 ? "-" : ""}$${Math.abs(value).toLocaleString("en-US", cents ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { maximumFractionDigits: 0 })}`;
+  }
+  if (metric?.format === "percent") return `${show(1, value * 100)}%`;
+  if (metric?.format === "ratio" || metric?.unit === "ratio") return show(2);
+  return show(Math.abs(value) < 10 ? 1 : 0);
+}
+
+/** How far a number can be trusted: the business's word on it, or that nobody has given one. */
+export function numbersStanding(metric) {
+  if (metric?.verified_status === "disputed") return { tone: "bad", label: "Disputed" };
+  if (metric?.certification?.certified) return { tone: "good", label: "Checked against your report" };
+  if (["business_confirmed", "verified"].includes(metric?.verified_status)) return { tone: "good", label: "Confirmed" };
+  return { tone: "unknown", label: "Not confirmed yet" };
+}
+
+export const numbersMatch = (metric, query) => { const wanted = String(query ?? "").trim().toLowerCase();
+  return !wanted || [metric.label, metric.key, metric.description, ...(metric.synonyms ?? [])].some((word) => String(word ?? "").toLowerCase().includes(wanted)); };
+
+/** "a", "a and b", "a, b and 3 more". */
+export function numbersList(words, max = 3) {
+  if (words.length <= 1) return words[0] ?? "";
+  return words.length > max ? `${words.slice(0, max - 1).join(", ")} and ${words.length - max + 1} more` : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+}
+export const numbersQuestionId = (question) => `${question.object}:${question.questionId}`;
+/** A sign-in such as "black4-mcp:pat@larkfield.example|client_01|Codex" reads as "pat@larkfield.example with Codex". */
+export function numbersWho(raw) {
+  const parts = String(raw ?? "").split("|").map((part) => part.replace(/^black4-mcp:/, "").trim()).filter((part) => part && !/^(client_|nostr:|service_key)/.test(part));
+  return parts.length > 1 ? `${parts[0]} with ${parts.at(-1)}` : parts[0] ?? "";
+}
+/** "2026-11-15" to "2026-12-14" as "Nov 15 to Dec 14". Calendar days, so no time zone moves them. */
+export function numbersRange(from, to) {
+  const day = (value) => new Date(`${value}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  return /^\d{4}-\d\d-\d\d$/.test(from ?? "") && /^\d{4}-\d\d-\d\d$/.test(to ?? "") ? `${day(from)} to ${day(to)}` : "";
+}

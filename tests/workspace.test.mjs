@@ -167,7 +167,7 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
     assert.equal(glyph.children[0].props.width, "1rem");
   }
   assert.deepEqual(guide.destination, { version: 1, kind: "page", pluginId: "ai.black4", pageId: "how-agents-work" });
-  assert.equal(page.route.validate({ tab: "team", business: a.businessId }), true);
+  assert.equal(page.route.validate({ tab: "company", business: a.businessId }), true);
   registered = [{ ...roster, pluginId: "example.other" }];
   assert.equal(row("page"), undefined);
   registered = [roster];
@@ -179,13 +179,13 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   assert.ok(row("page"));
   sim.switchTo(b,admin); await tick();
   const memberRows = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
-  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "black4-agents", "how-agents-work"]);
+  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Roadmap", "You", "Team Agents", "How it works"]);
+  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "workspace", "workspace", "board", "workspace", "black4-agents", "how-agents-work"]);
   assert.ok(!card.actions.some(a => a.id === "tools"));
   assert.equal(scope.snapshot().current, null);
   sim.switchTo(b, null);
   const signedOut = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "how-agents-work"]);
+  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "workspace", "workspace", "board", "workspace", "how-agents-work"]);
   scope.dispose();
 });
 
@@ -643,8 +643,7 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     await tick();
     assert.equal(scope.snapshot().current, a);
     assert.equal(card.title, a.name);
-    assert.equal(workspaceCanSee(person, a.businessId, "team"), role.admin === true);
-    assert.equal(workspaceCanSee(person, a.businessId, "agents"), true);
+    assert.equal(workspaceCanSee(person, a.businessId), true);
     assert.deepEqual(card.actions, [], "Business tools is on Team Agents");
     shown.push(labels());
     assert.deepEqual(before, labels(), "the rows don't change while Black 4 connects");
@@ -653,12 +652,12 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     assert.deepEqual(scope.snapshot().choices, []);
     scope.dispose();
   }
-  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId, "context"), false);
-  assert.equal(workspaceCanSee(null, a.businessId, "context"), false);
-  assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId, "context"), false);
-  assert.equal(workspaceCanSee(staff, b.businessId, "context"), true);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId, "jobs"), false);
+  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Roadmap", "You", "Team Agents", "How it works"]);
+  assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId), false);
+  assert.equal(workspaceCanSee(null, a.businessId), false);
+  assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
+  assert.equal(workspaceCanSee(staff, b.businessId), true);
+  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId), false);
 });
 
 test("Reports expansion and return use the current selection and drop cleared filters", async () => {

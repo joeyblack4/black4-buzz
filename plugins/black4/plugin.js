@@ -1547,11 +1547,11 @@ export function apply(ctx) {
   const setLink = (agentLink) => update({ agentLink });
   /** A Black 4 tool by name, directly when listed, else through call_tool.
    * `unavailable` is the sentence for a server that does not have it. */
-  const callBlack4 = async (name, args, { unavailable = LINK_UNAVAILABLE } = {}) => {
+  const callBlack4 = async (name, args, { unavailable = LINK_UNAVAILABLE, timeoutMs = LINK_TIMEOUT_MS } = {}) => {
     let result;
     try {
-      if (listedNames.has(name)) result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
-      else if (listedNames.has("call_tool")) result = await request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs: LINK_TIMEOUT_MS });
+      if (listedNames.has(name)) result = await request("tools/call", { name, arguments: args }, { timeoutMs });
+      else if (listedNames.has("call_tool")) result = await request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });
       else throw Object.assign(new Error(unavailable), { code: "unavailable" });
     } catch (error) {
       if (error.code === "unavailable" || error.code === "signin") throw error;
@@ -2485,6 +2485,8 @@ export function apply(ctx) {
       const call = async (name, args) => {
         if (name !== "open_review") return callBlack4(name, args, {
           unavailable: "This feature isn't available for your account. Try refreshing Black 4.",
+          // These wait on someone else (Google, Shopify, Stripe, a website), which can take longer than Black 4 itself.
+          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|brand|billing|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
         });
         // Reports need the preview URLs, never the private decision metadata.
         const result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
@@ -2494,6 +2496,8 @@ export function apply(ctx) {
         } } };
       };
       businessWorkspace = installWorkspace(ctx, {
+        // A key removed on the You screen may be this Buzz's own: Settings says so at once.
+        keysChanged: () => { void checkLink(); },
         assignee: reviewsAssignee,
         sections, lookup: reflected, account, call,
         sync: (path, opts) => (state.status === "connected" ? clientSync.get(path, opts) : Promise.resolve(null)),
@@ -5069,6 +5073,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
     minus: "M5 12l14 0",
     // clock (a scheduled job), message (asked in a conversation), sparkles (on its own)
+    database: ["M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0", "M4 6v6a8 3 0 0 0 16 0v-6", "M4 12v6a8 3 0 0 0 16 0v-6"],
     clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0", "M12 7v5l3 3"],
     message: ["M8 9h8", "M8 13h6", "M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z"],
     sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"],
@@ -19751,7 +19756,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           onDone: () => refresh(),
         }));
     }
-    const canOpenBusinessTools = Boolean(openBusinessTools && activeBusinessId && typeof workspaceCanSee === "function" && workspaceCanSee(account, activeBusinessId, "team"));
+    const canOpenBusinessTools = Boolean(openBusinessTools && activeBusinessId && typeof workspaceCanSee === "function" && workspaceCanSee(account, activeBusinessId) && bindingViewerOf(account, activeBusinessId)?.admin);
     const headerButtons = [
       assignableHosts.length > 0 && assignments?.create
         ? h(Button, { key: "new-personal", size: "sm", variant: "prominent", onClick: () => setCreatingPersonal(true) }, "New personal assistant")
@@ -27413,373 +27418,2824 @@ function reportsScreens(React, store, helpers = {}) {
   return { ReportsView };
 }
 
-// ---- Black 4 Team & Tools Panel Tab: pure formatting & URL routing ----------
-// Zero React, zero network, zero DOM. Tested directly against plugins/black4/plugin.js.
+// ---- Black 4 Tools: what a business's connections say, in a person's words ----
+// Zero React, zero network. Platform Control decides who may read or change a
+// connection; this only chooses what to show and which sign-ins start in Buzz.
 
-function teamTabShortKey(key) {
-  const s = String(key ?? "");
-  return s.length > 14 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s;
+const TOOLS_GOOGLE = Object.freeze([
+  { provider: "google-analytics", label: "Google Analytics", what: "Website traffic, pages, events and purchases.", unit: "property", units: "properties" },
+  { provider: "google-search-console", label: "Search Console", what: "How your sites show up in Google Search.", unit: "site", units: "sites" },
+  { provider: "google-tag-manager", label: "Tag Manager", what: "The tags that measure your websites.", unit: "account", units: "accounts" },
+  { provider: "google-ads", label: "Google Ads", what: "Campaigns, spend and results.", unit: "account", units: "accounts" },
+]);
+// Reconnecting one of these names the exact account; any other tool has one per business.
+const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
+// These ask for more than a sign-in (a site, a repository, another account), which the web page collects.
+const TOOLS_ON_WEB = new Set(["catalog-x-social", "catalog-jira", "catalog-prismic-mcp"]);
+const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing", social: "Social", ecommerce: "Online store", crm: "Customers and sales", cms: "Website",
+  productivity: "Work", workspace: "Work", "knowledge-base": "Work", engineering: "Engineering", creative: "Creative", erp: "Operations", finance: "Operations",
+  communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
+const toolsPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/** What this person may do with the business's tools. Staff may do both; a customer, what their sign-in lists. */
+export function toolsPermissions(account, businessId) {
+  if (account?.kind === "staff") return { view: true, manage: true, people: true };
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const held = Array.isArray(row?.permissions) ? row.permissions : [];
+  const has = (permission) => row?.admin === true || held.includes(permission);
+  return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
 }
 
-function teamTabWorksForLabel(worksFor) {
-  if (worksFor === "team") return "Team agent";
-  if (worksFor === "person") return "Personal";
-  if (worksFor === "staff") return "Staff";
-  return "Agent";
+/** "Klaviyo (MCP)" and "Meta Ads REST" name our plumbing; people know the product. */
+export function toolsName(name) {
+  return String(name ?? "").replace(/\s*\((?:remote )?(?:mcp|rest api|direct rest)\)\s*$/i, "").replace(/\s+(?:mcp|rest|api)$/i, "").replace(/\s+organic(?: social)?$/i, "").trim() || "Tool";
 }
 
-function teamTabToolsSummary(tools) {
-  if (!tools) return "Default tools";
-  if (tools.all) return "All tools";
-  const allowed = Array.isArray(tools.allowed) ? tools.allowed.length : 0;
-  const ro = Array.isArray(tools.readOnly) ? tools.readOnly.length : 0;
-  if (allowed && ro) return `${allowed} allowed · ${ro} read-only`;
-  if (allowed) return `${allowed} tool${allowed === 1 ? "" : "s"}`;
-  if (ro) return `${ro} read-only`;
-  return "No tools";
+export function toolsAccessWords(access) {
+  if (!access?.reads && !access?.writes) return "Paused";
+  return access.writes ? "Read and edit" : "Read only";
 }
 
-function teamTabBindingChips(binding) {
-  const chips = [];
-  if (binding.worksFor === "team") chips.push({ label: "Team agent", tone: "blue" });
-  else if (binding.worksFor === "person") chips.push({ label: "Personal", tone: "purple" });
-  else if (binding.worksFor === "staff") chips.push({ label: "Staff", tone: "amber" });
-
-  if (binding.revokedAt) chips.push({ label: "Revoked", tone: "red" });
-  else if (binding.personalAccess === "pending") chips.push({ label: "Awaiting accept", tone: "amber" });
-  else if (!binding.inEffect) chips.push({ label: "Inactive", tone: "amber" });
-  else chips.push({ label: "Active", tone: "green" });
-  return chips;
+/** active, attention or off. A connection nobody can use until it is signed in again needs attention. */
+export function toolsStatus(connection) {
+  if (connection?.status === "disconnected") return "off";
+  return connection?.authFailure || connection?.status !== "active" ? "attention" : "active";
 }
 
-function teamTabConnectionAccess(conn) {
-  const reads = Boolean(conn?.access?.reads);
-  const writes = Boolean(conn?.access?.writes);
-  const mode = reads && writes ? "Read & write" : reads ? "Read only" : writes ? "Write only" : "Disabled";
-  const policy = conn?.approvalPolicy === "all"
-    ? "all actions require approval"
-    : conn?.approvalPolicy === "writes"
-      ? "writes require approval"
-      : "auto";
-  return writes ? `${mode} · ${policy}` : mode;
-}
-
-function teamTabWarehouseSummary(warehouse) {
-  if (!warehouse || typeof warehouse !== "object") return { label: "Unknown", tone: "amber", detail: "Warehouse status unavailable." };
-  if (warehouse.available === true) {
-    return {
-      label: warehouse.readsEnabled ? "Connected" : "Reads paused",
-      tone: warehouse.readsEnabled ? "green" : "amber",
-      detail: warehouse.readsEnabled
-        ? `${(warehouse.tools ?? []).length} tool${(warehouse.tools ?? []).length === 1 ? "" : "s"} · up to ${warehouse.rowLimit ?? 0} rows`
-        : "Warehouse provisioned, agent reads disabled.",
-    };
+/** A business's connections in reading order: what needs a person, what works, what is off.
+ * Google's four products sign in separately, so the connection that carries them is not a tool of its own. */
+export function toolsGroups(connections, { google = null } = {}) {
+  const groups = { attention: [], active: [], off: [] };
+  for (const connection of Array.isArray(connections) ? connections : []) {
+    if (!connection?.id || ["planned", "archived"].includes(connection.status)) continue;
+    if (connection.connectorName === "google-marketing" && connection.transport === "treg" && google) continue;
+    groups[toolsStatus(connection)].push(connection);
   }
-  const reasons = {
-    warehouse_not_provisioned: "Not provisioned for this business.",
-    warehouse_reads_disabled: "Agent reads are disabled.",
-    warehouse_not_connected: "Warehouse is not connected.",
-    customer_not_active: "Business is not active.",
-    business_not_found: "Business not found.",
-  };
-  return {
-    label: warehouse.available === "unknown" ? "Unknown" : "Not connected",
-    tone: "amber",
-    detail: reasons[warehouse.reason] ?? warehouse.reason ?? "Manage warehouse in Black 4.",
-  };
+  const order = (a, b) => toolsName(a.displayName).localeCompare(toolsName(b.displayName)) || String(a.connectedAccountLabel ?? "").localeCompare(String(b.connectedAccountLabel ?? ""));
+  for (const list of Object.values(groups)) list.sort(order);
+  return groups;
 }
 
-function teamTabPlatformUrl(businessId, section = "team") {
-  if (!businessId) return BLACK4_PANEL_ORIGIN;
-  const suffix = section === "tools" ? "connections" : "team";
-  return `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/${suffix}`;
+/** A property or site as a person names it, without Google's own prefixes. */
+export const toolsResourceName = (name) => String(name ?? "").replace(/^sc-domain:/, "").replace(/^https?:\/\//, "").replace(/\/$/, "");
+const toolsLoginWorks = (login) => login.health === "ok" || login.health === "unknown";
+
+/** The Google products: which are signed in, and what the business picked in each. */
+export function toolsGoogleCards(logins) {
+  return TOOLS_GOOGLE.map((product) => {
+    const mine = (Array.isArray(logins) ? logins : []).filter((login) => login?.provider === product.provider)
+      .sort((a, b) => Number(toolsLoginWorks(b)) - Number(toolsLoginWorks(a)));
+    const chosen = new Map();
+    for (const login of mine) for (const pin of Array.isArray(login.pinned) ? login.pinned : []) chosen.set(pin.id, toolsResourceName(pin.name || pin.id));
+    const names = [...chosen.values()], broken = mine.filter((login) => !toolsLoginWorks(login));
+    const problem = !mine.length ? null : broken.length === mine.length ? "Google sign-in stopped working"
+      : broken.length ? "One of its sign-ins stopped working" : !names.length ? `Choose which ${product.unit} to use` : null;
+    return { ...product, logins: mine, chosen: [...chosen].map(([id, name]) => ({ id, name })), problem,
+      status: !mine.length ? "none" : problem ? "attention" : "active",
+      summary: problem ?? (names.length ? `${toolsPlural(names.length, product.unit, product.units)}: ${names.join(", ")}` : null) };
+  });
 }
 
-function teamTabMatchUrl(url) {
-  let parsed;
-  try { parsed = new URL(String(url ?? "")); } catch { return null; }
-  if (parsed.origin !== BLACK4_PANEL_ORIGIN) return null;
-  const clean = parsed.pathname.replace(/\/+$/, "");
-  const m = /^\/businesses\/([^/]+)\/(team|connections)$/.exec(clean);
-  if (!m) return null;
-  try {
-    return {
-      businessId: decodeURIComponent(m[1]),
-      params: { section: m[2] === "connections" ? "tools" : "agents" },
-    };
-  } catch {
-    return null;
-  }
+/** How a tool is connected: signed in from Buzz, or on the web page that takes its key. */
+export function toolsConnectWay(connector) {
+  if (connector.credentialEntry || !/^oauth/.test(connector.authType ?? "") || TOOLS_ON_WEB.has(connector.catalogId)) return "web";
+  return "signin";
 }
 
-// ---- Black 4 Team & Tools Panel Tab: reactive store on bindings + tools -----
+/** The tools this business can add. Ones Black 4 can't connect yet are left out, not shown broken. */
+export function toolsAddable(catalog, connections = []) {
+  const active = new Set((connections ?? []).filter((c) => ["active", "warning"].includes(c.status)).map((c) => c.catalogId));
+  return (Array.isArray(catalog) ? catalog : [])
+    .filter((c) => c?.catalogId && c.status !== "planned" && c.providerConfigured && !c.connectUnavailableReason
+      && c.catalogId !== "catalog-google-marketing" && /^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? ""))
+    .filter((c) => !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId))
+    .map((c) => ({ ...c, label: toolsName(c.displayName), group: TOOLS_CATEGORIES[c.category] ?? "More", way: toolsConnectWay(c), another: active.has(c.catalogId) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
 
-function teamTabStore(call) {
-  let revision = 0;
-  const listeners = new Set();
-  const emit = () => {
-    revision += 1;
-    for (const fn of [...listeners]) {
-      try { fn(); } catch {}
+/** The web page for one tool, for what only it can do (a key to paste, an extra account). */
+export function toolsWebUrl(businessId, catalogId = null, connectionId = null) {
+  const query = new URLSearchParams({ businessId, ...(catalogId ? { connect: catalogId } : {}), ...(connectionId ? { connection: connectionId } : {}) });
+  return `${BLACK4_PANEL_ORIGIN}/integrations?${query}`;
+}
+
+const toolsLevel = (selection, id) => {
+  if (!selection) return 0;
+  if ((selection.warehouseOnly ?? []).includes(id)) return 1;
+  if ((selection.readOnly ?? []).includes(id)) return 2;
+  return selection.all || (selection.allowed ?? []).includes(id) ? 3 : 0;
+};
+/** Who at the company can use one tool, from their own setting and their groups'. A person with no setting has every tool. */
+export function toolsPeople(access, connectionId) {
+  const saved = access?.toolAccess;
+  if (!saved) return null;
+  return (access.memberships ?? []).filter((m) => m.status === "active" && !m.agent).map((m) => {
+    const own = (saved.people ?? []).find((p) => p.workosUserId === m.workosUserId) ?? { all: true };
+    const groups = (saved.groups ?? []).filter((g) => (g.members ?? []).includes(m.workosUserId));
+    const level = Math.max(toolsLevel(own, connectionId), ...groups.map((g) => toolsLevel(g, connectionId)));
+    const name = m.name?.trim() || m.email;
+    return { id: m.workosUserId, name, email: m.email, level, words: ["No access", "Reports only", "Read only", "Read and edit"][level] };
+  }).sort((a, b) => b.level - a.level || a.name.localeCompare(b.name));
+}
+
+/** A failed call as one sentence a person can act on. */
+export function toolsProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "connect_session_pending") return null;
+  if (code === "treg_not_enabled") return "Google sign-ins aren't turned on for this business yet. Ask Black 4 to turn them on.";
+  if (code === "connection_access_denied" || code === "customer_admin_required") return "Your role doesn't include changing this tool. Ask an admin at your company.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Tools: a business's connections and the sign-ins under way ------
+// Every read and change is Platform Control's, under the signed-in person. A sign-in opens in the
+// browser; this asks Platform Control until it is done, and never sees a credential.
+
+const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 30 * 60_000;
+
+/** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
+ * the person is away in their browser finishing one of these. */
+function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+  let revision = 0, stopped = false;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) {
+      businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
+        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), signIn: null, busy: null, notice: null });
     }
+    return businesses.get(businessId);
   };
-
-  const byBusiness = new Map();
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
   const inflight = new Map();
-
-  const ensure = (businessId) => {
-    let entry = byBusiness.get(businessId);
-    if (!entry) {
-      entry = {
-        bindings: [],
-        bindingsLoaded: false,
-        bindingsLoading: false,
-        bindingsError: null,
-        discovery: null,
-        toolsLoaded: false,
-        toolsLoading: false,
-        toolsError: null,
-      };
-      byBusiness.set(businessId, entry);
-    }
-    return entry;
-  };
-
-  const loadBindings = async (businessId, { force = false } = {}) => {
-    if (!businessId) return null;
-    const entry = ensure(businessId);
-    if (entry.bindingsLoaded && !force) return entry.bindings;
-    const key = `bindings:${businessId}`;
-    if (inflight.has(key)) return inflight.get(key);
-    entry.bindingsLoading = true;
-    entry.bindingsError = null;
-    emit();
-    const job = (async () => {
-      try {
-        const res = panelUnwrap(await call("list_agent_bindings", { businessId }));
-        entry.bindings = Array.isArray(res?.bindings) ? res.bindings : [];
-        entry.bindingsLoaded = true;
-        entry.bindingsError = null;
-        return entry.bindings;
-      } catch (err) {
-        entry.bindingsError = String(err?.message ?? err ?? "Could not load agent bindings.");
-        throw err;
-      } finally {
-        entry.bindingsLoading = false;
-        inflight.delete(key);
-        emit();
-      }
-    })();
+  /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
+  const once = async (key, force, read) => {
+    const running = inflight.get(key);
+    if (running && !force) return running;
+    const job = (async () => { await running?.catch(() => {}); return read(); })();
     inflight.set(key, job);
-    return job;
+    try { return await job; } finally { if (inflight.get(key) === job) inflight.delete(key); emit(); }
   };
 
-  const loadTools = async (businessId, { force = false } = {}) => {
-    if (!businessId) return null;
-    const entry = ensure(businessId);
-    if (entry.toolsLoaded && !force) return entry.discovery;
-    const key = `tools:${businessId}`;
-    if (inflight.has(key)) return inflight.get(key);
-    entry.toolsLoading = true;
-    entry.toolsError = null;
-    emit();
-    const job = (async () => {
+  const loadConnections = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.connections && !force) return Promise.resolve();
+    return once(`connections:${businessId}`, force, async () => {
+      s.loading = true; emit();
       try {
-        const res = panelUnwrap(await call("discover_business_tools", { businessId }));
-        entry.discovery = res ?? null;
-        entry.toolsLoaded = true;
-        entry.toolsError = null;
-        return entry.discovery;
-      } catch (err) {
-        entry.toolsError = String(err?.message ?? err ?? "Could not load connected tools.");
-        throw err;
-      } finally {
-        entry.toolsLoading = false;
-        inflight.delete(key);
-        emit();
+        const data = await ask("get_business_connections", { businessId });
+        if (!Array.isArray(data?.connections)) throw new Error("Black 4 couldn't read this business's tools.");
+        s.connections = data.connections; s.error = null;
+      } catch (error) { s.error = toolsProblem(error); }
+      finally { s.loading = false; }
+    });
+  };
+  const loadGoogle = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if ((s.google || s.googleOff) && !force) return Promise.resolve();
+    return once(`google:${businessId}`, force, async () => {
+      try {
+        const data = await ask("list_treg_resources", { businessId });
+        if (!Array.isArray(data?.logins)) throw new Error("Black 4 couldn't read the Google sign-ins.");
+        s.google = data.logins; s.googleOff = false; s.googleError = null;
+      } catch (error) {
+        // Off is an answer, not a failure: the business simply has no Google sign-ins here.
+        if ((error?.serverCode ?? error?.code) === "treg_not_enabled") { s.google = null; s.googleOff = true; s.googleError = null; }
+        else s.googleError = toolsProblem(error);
       }
-    })();
-    inflight.set(key, job);
-    return job;
+    });
+  };
+  const load = (businessId, { manage = false, force = false } = {}) => {
+    const s = stateOf(businessId), left = pending.get(businessId);
+    if (manage && left && !s.signIn) { s.signIn = { ...left, checking: false, problem: null }; pending.set(businessId, s.signIn); follow(businessId, s.signIn, 0); }
+    return Promise.all([loadConnections(businessId, { force }), manage ? loadGoogle(businessId, { force }) : null]);
   };
 
-  const loadAll = async (businessId, opts = {}) => {
-    await Promise.allSettled([loadBindings(businessId, opts), loadTools(businessId, opts)]);
-    return ensure(businessId);
+  const loadCatalog = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.catalog && !force) return Promise.resolve();
+    return once(`catalog:${businessId}`, force, async () => {
+      s.catalogError = null; emit();
+      try {
+        // The catalog is Black 4's own and belongs to no business, so the call names none.
+        const data = await ask("list_integration_catalog", {});
+        if (!Array.isArray(data?.connectors)) throw new Error("Black 4 couldn't read the list of tools.");
+        s.catalog = data.connectors;
+      } catch (error) { s.catalogError = toolsProblem(error); }
+    });
+  };
+  const loadPeople = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.people && !force) return Promise.resolve();
+    return once(`people:${businessId}`, force, async () => {
+      s.peopleError = null;
+      try { s.people = await ask("list_customer_access", { businessId }); }
+      catch (error) { s.peopleError = toolsProblem(error); }
+    });
+  };
+  const loadResources = (businessId, login, { force = false } = {}) => {
+    const s = stateOf(businessId), held = s.resources.get(login);
+    if (held?.list && !force) return Promise.resolve();
+    return once(`resources:${businessId}:${login}`, force, async () => {
+      s.resources.set(login, { list: null, error: null }); emit();
+      try {
+        const data = await ask("list_treg_resources", { businessId, connectionId: login });
+        if (!Array.isArray(data?.resources?.resources)) throw new Error("Google didn't list anything for this sign-in. Try again.");
+        s.resources.set(login, { list: data.resources.resources, error: null });
+      } catch (error) { s.resources.set(login, { list: null, error: toolsProblem(error) }); }
+    });
   };
 
-  const invalidate = (businessId) => {
-    if (businessId) {
-      const entry = byBusiness.get(businessId);
-      if (entry) { entry.bindingsLoaded = false; entry.toolsLoaded = false; }
-    } else {
-      for (const entry of byBusiness.values()) { entry.bindingsLoaded = false; entry.toolsLoaded = false; }
-    }
+  /** One change at a time per business. `busy` names it, so its button shows progress and the others wait. */
+  const change = async (businessId, key, run) => {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    try { return { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: toolsProblem(error) ?? "Finish the sign-in in your browser first." }; return { ok: false, error }; }
+    finally { s.busy = null; emit(); }
+  };
+
+  const endSignIn = (s, signIn, notice = null) => {
+    if (s.signIn !== signIn) return;
+    signIn.cancel?.(); s.signIn = null;
+    if (pending.get(signIn.businessId) === signIn) pending.delete(signIn.businessId);
+    if (notice) s.notice = notice;
     emit();
   };
+  const follow = (businessId, signIn, ms = TOOLS_POLL_MS) => { signIn.cancel?.(); signIn.cancel = wait(() => { void check(businessId, signIn); }, ms); };
+  /** Asks once whether a sign-in finished. Only "not yet" is asked again by itself: after any other
+   * answer the person sees what happened, because asking again could repeat a change already made. */
+  async function check(businessId, signIn = stateOf(businessId).signIn) {
+    const s = stateOf(businessId);
+    if (stopped || !signIn || s.signIn !== signIn || signIn.checking) return;
+    if (now() >= signIn.until) return endSignIn(s, signIn, { tone: "problem", text: `The sign-in link for ${signIn.label} expired. Connect it again to get a new one.` });
+    signIn.checking = true; emit();
+    try {
+      if (signIn.provider) {
+        const data = await ask("list_treg_resources", { businessId, state: signIn.state });
+        if (s.signIn !== signIn) return;
+        const status = data?.signIn?.status;
+        if (status === "error") return endSignIn(s, signIn, { tone: "problem", text: data.signIn.detail || `Google didn't finish the sign-in for ${signIn.label}. Try again.` });
+        if (status !== "done") return follow(businessId, signIn);
+        if (Array.isArray(data.logins)) s.google = data.logins;
+        endSignIn(s, signIn, { tone: "done", text: `Signed in to ${signIn.label}. Choose what to use below.`, login: data.signIn.connectionId, provider: signIn.provider });
+        void loadGoogle(businessId, { force: true });
+        return;
+      }
+      const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
+        ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}) });
+      if (s.signIn !== signIn) return;
+      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id });
+      await loadConnections(businessId, { force: true });
+    } catch (error) {
+      if (s.signIn !== signIn) return;
+      const code = error?.serverCode ?? error?.code;
+      if (code === "connect_session_pending") return follow(businessId, signIn);
+      if (code === "provider_signin_unavailable" || (signIn.provider && code === "offline")) return follow(businessId, signIn, TOOLS_PROVIDER_DOWN_MS);
+      signIn.problem = code === "offline" ? "Black 4 couldn't confirm the sign-in. Check again when you're back online." : toolsProblem(error);
+      void loadConnections(businessId, { force: true });
+    } finally { signIn.checking = false; emit(); }
+  }
+  const begin = (businessId, signIn) => {
+    const s = stateOf(businessId);
+    s.signIn?.cancel?.(); s.signIn = signIn;
+    signIn.businessId = businessId; pending.set(businessId, signIn);
+    follow(businessId, signIn);
+    emit();
+    return signIn.link;
+  };
+  const until = (at) => { const parsed = Date.parse(at ?? ""); return Number.isFinite(parsed) ? parsed : now() + TOOLS_SIGNIN_MS; };
+  const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
 
   return {
-    loadBindings,
-    loadTools,
-    loadAll,
-    invalidate,
-    stateOf: (businessId) => (businessId ? byBusiness.get(businessId) ?? null : null),
-    subscribe(fn) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
+    stateOf, load, loadCatalog, loadPeople, loadResources, check,
     get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
+    connect: (businessId, { catalogId, connectionId, label }) => change(businessId, `connect:${catalogId}`, async () => {
+      const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
+      const started = await ask("start_connection", { businessId, catalogId, ...exact });
+      return begin(businessId, { label, catalogId, ...exact, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
+    }),
+    connectGoogle: (businessId, { provider, label }) => change(businessId, `google:${provider}`, async () => {
+      const started = await ask("start_treg_connection", { businessId, provider });
+      return begin(businessId, { label, provider, state: started.state, link: secure(started.consentUrl), until: until(started.expiresAt) });
+    }),
+    cancelSignIn(businessId) { const s = stateOf(businessId); if (s.signIn) endSignIn(s, s.signIn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    verify: (businessId, connection) => change(businessId, `verify:${connection.id}`, async (s) => {
+      const result = await ask("verify_connection", { businessId, connectionId: connection.id });
+      await loadConnections(businessId, { force: true });
+      const name = toolsName(connection.displayName), missing = result?.scopeStatus && result.scopeStatus.status !== "complete";
+      s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
+        : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
+    }),
+    setAccess: (businessId, connection, { reads, writes }) => change(businessId, `access:${connection.id}`, async () => {
+      try {
+        await ask("set_connection_access", { businessId, connectionId: connection.id, reads, writes,
+          ...(connection.access?.updatedAt ? { expectedUpdatedAt: connection.access.updatedAt } : {}) });
+      } finally { await loadConnections(businessId, { force: true }); }
+    }),
+    disconnect: (businessId, connection) => change(businessId, `disconnect:${connection.id}`, async (s) => {
+      try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
+      finally { await loadConnections(businessId, { force: true }); }
+      s.notice = { tone: "done", text: `${toolsName(connection.displayName)} is disconnected. Agents can't use it.` };
+    }),
+    chooseGoogle: (businessId, login, resourceIds) => change(businessId, `resources:${login}`, async (s) => {
+      await ask("set_treg_resources", { businessId, connectionId: login, resourceIds });
+      await Promise.all([loadGoogle(businessId, { force: true }), loadConnections(businessId, { force: true })]);
+      s.notice = { tone: "done", text: "Saved. Agents use only what you chose." };
+    }),
+    dispose() { stopped = true; for (const s of businesses.values()) s.signIn?.cancel?.(); listeners.clear(); },
   };
 }
 
-// ---- Black 4 Team & Tools Panel Tab: Buzz UI kit views ----------------------
-// Zero className, zero style, zero raw HTML controls.
+// ---- Black 4 Tools: what is connected, what needs a person, and adding more ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function teamTabScreens(React, store, helpers = {}) {
-  const h = React.createElement;
-  const ui = buzzUi(React);
-  const { resolveProfile, openAgentProfile } = helpers;
+function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false } } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const mark = (id, label, provider) => {
+    const logo = typeof bindingToolLogo === "function" ? bindingToolLogo(id, label, provider) : null;
+    return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: label }) : h(ui.GlyphTile, { glyph: "key", label });
+  };
+  const back = (label, onClick) => h(ui.BackButton, { label, onClick });
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
-  function useStoreTick() {
-    const [, setTick] = React.useState(0);
-    const drawn = store.revision;
-    React.useEffect(() => {
-      const tick = () => setTick((n) => n + 1), off = store.subscribe(tick);
-      if (store.revision !== drawn) tick(); // it changed between the draw and this
-      return off;
-    }, []);
-    return drawn;
+  /** The sign-in the person is finishing in their browser, wherever in Tools they are. */
+  function SignInCard({ businessId, signIn, openExternal }) {
+    return h(ui.Notice, { title: `Finish signing in to ${signIn.label}` },
+      h(ui.Stack, { gap: 2 },
+        signIn.problem ? ui.Line(signIn.problem, { role: "alert", danger: true })
+          : ui.Line("Sign in on the page that opened in your browser, then come back here. This updates by itself."),
+        h(ui.Actions, null,
+          small("Check now", () => store.check(businessId), { loading: !!signIn.checking }),
+          small("Open the page again", () => openExternal(signIn.link)),
+          small("Cancel", () => store.cancelSignIn(businessId), { variant: "ghost" }))));
+  }
+  function Messages({ businessId, state, openExternal, onChoose }) {
+    const notice = state.notice;
+    return h(React.Fragment, null,
+      state.signIn ? h(SignInCard, { businessId, signIn: state.signIn, openExternal }) : null,
+      !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
+        : h(ui.Actions, null, ui.Line(notice.text, { role: "status" }),
+          notice.provider && onChoose ? small(`Choose ${TOOLS_GOOGLE.find((g) => g.provider === notice.provider)?.units ?? "what to use"}`, () => onChoose(notice.provider), { variant: "prominent" }) : null));
   }
 
-  function TeamTabView({ businessId, openExternal }) {
-    useStoreTick();
+  function ToolList({ businessId, state, open, reconnect }) {
     const [query, setQuery] = React.useState("");
-
-    React.useEffect(() => {
-      if (businessId) void store.loadAll(businessId).catch(() => {});
-    }, [businessId]);
-
-    if (!businessId) {
-      return h(ui.PanelBody, null,
-        h(ui.EmptyState, { glyph: "user", title: "Choose a business", description: "Select a business above to view its agents and connections.", frame: "none" }));
+    const google = permissions.manage ? toolsGoogleCards(state.google) : [];
+    const groups = toolsGroups(state.connections, { google: state.google });
+    const wanted = query.trim().toLowerCase();
+    const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
+    const toolRow = (c) => {
+      const label = toolsName(c.displayName), status = toolsStatus(c);
+      return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id, avatar: mark(c.id, label, c.connectorName), title: label,
+        subtitle: status === "attention" ? "Stopped working. Sign in again to fix it." : c.connectedAccountLabel || undefined,
+        meta: status === "active" ? toolsAccessWords(c.access) : undefined, quiet: status === "off",
+        trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
+        onOpen: () => open({ tool: c.id }) }) } : null;
+    };
+    const googleRow = (g) => match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider, avatar: mark(g.provider, g.label, g.provider), title: g.label,
+      subtitle: g.summary || undefined, onOpen: () => open({ google: g.provider }) }) } : null;
+    const list = (tools, cards) => [...tools.map(toolRow), ...cards.map(googleRow)].filter(Boolean).sort((a, b) => a.label.localeCompare(b.label)).map((entry) => entry.row);
+    const attention = list(groups.attention, google.filter((g) => g.status === "attention"));
+    const active = list(groups.active, google.filter((g) => g.status === "active"));
+    const off = list(groups.off, []);
+    const total = groups.attention.length + groups.active.length + groups.off.length + google.filter((g) => g.status !== "none").length;
+    if (!total) {
+      return h(ui.EmptyState, { glyph: "key", title: "No tools connected yet", frame: "none",
+        description: "Connect your store, ads, email or CRM so your agents can work with your real numbers.",
+        action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
     }
-
-    const state = store.stateOf(businessId);
-    const loading = (state?.bindingsLoading && !state.bindingsLoaded) && (state?.toolsLoading && !state.toolsLoaded);
-    if (loading) {
-      return h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" }));
-    }
-
-    const bindings = state?.bindings ?? [];
-    const activeBindings = bindings.filter(b => !b.revokedAt);
-    const matching = activeBindings.filter(b => [resolveProfile?.(b.agentKey)?.name, b.label, b.agentKey]
-      .some(value => value?.toLowerCase().includes(query.trim().toLowerCase())));
-    const discovery = state?.discovery ?? null;
-    const tools = Array.isArray(discovery?.tools) ? discovery.tools : [];
-    const unavailable = Array.isArray(discovery?.unavailableConnectors) ? discovery.unavailableConnectors : [];
-    const wh = teamTabWarehouseSummary(discovery?.warehouse);
-
-    const agentsSection = activeBindings.length
-      ? h(ui.ListGroup, { label: "Agents", count: matching.length },
-          ...matching.map((b) => {
-            const profile = typeof resolveProfile === "function" ? resolveProfile(b.agentKey) : null;
-            const displayName = profile?.name || b.label || teamTabShortKey(b.agentKey);
-            const openRow = () => {
-              if (typeof openAgentProfile === "function" && openAgentProfile(b.agentKey)) return;
-              openExternal?.(teamTabPlatformUrl(businessId, "team"));
-            };
-            return h(ui.SelectRow, {
-              key: `${b.agentKey}:${b.revision}`,
-              avatar: h(ui.Avatar, {
-                name: displayName,
-                picture: profile?.picture ?? undefined,
-                size: "compact",
-                shape: "squircle",
-              }),
-              title: displayName,
-              subtitle: [
-                profile?.name && b.label && profile.name !== b.label ? b.label : null,
-                b.principal?.email,
-              ].filter(Boolean).join(" · ") || undefined,
-              meta: b.lastUsedAt ? reviewsTabFormatAge(b.lastUsedAt) : undefined,
-              onOpen: openRow,
-            });
-          }))
-      : null;
-
-    const connectionsSection = tools.length
-      ? h(ui.ListGroup, { label: "Connections", count: tools.length },
-          ...tools.map((conn) => {
-            const label = conn.connector || conn.catalogId || "Connection";
-            const logo = typeof bindingToolLogo === "function"
-              ? bindingToolLogo(conn.connectionId, label, conn.connector || conn.catalogId)
-              : null;
-            return h(ui.SelectRow, {
-              key: conn.connectionId || `${conn.connector}:${conn.catalogId}`,
-              avatar: logo?.src
-                ? h(ui.LogoTile, { src: logo.src, size: 32, title: label })
-                : h(ui.GlyphTile, { glyph: "key", label }),
-              title: label,
-              subtitle: conn.account || teamTabConnectionAccess(conn),
-              meta: conn.access?.writes ? "Read/Write" : "Read only",
-              onOpen: openExternal ? () => openExternal(teamTabPlatformUrl(businessId, "tools")) : undefined,
-            });
-          }))
-      : null;
-
-    const settingsCard = h(ui.Group, null,
-      state?.bindingsLoaded && !activeBindings.length
-        ? h(ui.Row, {
-            title: "Agents",
-            description: "None bound yet",
-            trailing: openExternal
-              ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "team")) }, "Add")
-              : undefined,
-          })
-        : null,
-      !tools.length
-        ? h(ui.Row, {
-            title: "Connected apps",
-            description: "Connect Shopify, Google, HubSpot, and more",
-            trailing: openExternal
-              ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "tools")) }, "Connect")
-              : undefined,
-          })
-        : null,
-      h(ui.Row, {
-        title: "Data Warehouse",
-        description: wh.detail,
-        trailing: ui.Caption(wh.label),
-      }),
-      openExternal
-        ? h(ui.Row, {
-            title: "Team, roles & billing",
-            description: "Invites, permissions, and plan",
-            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "team")) }, "Manage"),
-          })
-        : null);
-
-    return h(ui.PanelBody, null,
-      h(ui.Stack, { gap: 4 },
-        unavailable.length > 0
-          ? h(ui.Notice, { title: `${unavailable.length} connection${unavailable.length === 1 ? "" : "s"} need attention` },
-              h(ui.Stack, { gap: 2 },
-                ...unavailable.map((u) => ui.Line(`${u.connectorName}${u.detail ? ` — ${u.detail}` : ""}`)),
-                openExternal
-                  ? h(ui.Actions, null,
-                      h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(teamTabPlatformUrl(businessId, "tools")) }, "Reconnect"))
-                  : null))
-          : null,
-        state?.bindingsError ? h(ui.Failure, { message: state.bindingsError, retry: () => store.loadAll(businessId, { force: true }).catch(() => {}) }) : null,
-        state?.toolsError ? h(ui.Failure, { message: state.toolsError, retry: () => store.loadAll(businessId, { force: true }).catch(() => {}) }) : null,
-        activeBindings.length ? h(ui.SearchField, { label: "Find an agent", placeholder: "Find an agent", value: query, onChange: setQuery }) : null,
-        query && !matching.length ? ui.Caption("No matching agents") : null,
-        agentsSection,
-        connectionsSection,
-        settingsCard));
+    return h(ui.Stack, { gap: 4 },
+      total > 8 ? h(ui.SearchField, { label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
+      state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
+      attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
+      active.length ? h(ui.ListGroup, { label: "Connected", count: active.length }, ...active) : null,
+      wanted && !attention.length && !active.length && !off.length ? ui.Caption(`No tool matches “${query.trim()}”.`) : null,
+      off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Disconnected (${off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...off)) : null);
   }
 
-  return { TeamTabView };
+  function AddTool({ businessId, state, open, connect, connectGoogle, openExternal }) {
+    const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null);
+    React.useEffect(() => { void store.loadCatalog(businessId); }, [businessId]);
+    if (state.catalogError) return h(ui.Failure, { message: state.catalogError, retry: () => store.loadCatalog(businessId, { force: true }) });
+    if (!state.catalog || !state.connections) return h(ui.Skeleton, { layout: "list" });
+    const wanted = query.trim().toLowerCase();
+    const google = state.google ? toolsGoogleCards(state.google).filter((g) => g.status === "none").map((g) => ({ ...g, group: "Google", catalogId: g.provider, name: g.provider })) : [];
+    const tools = [...google, ...toolsAddable(state.catalog, state.connections)];
+    const picked = tools.find((tool) => tool.catalogId === chosen);
+    if (picked) {
+      const steps = Array.isArray(picked.setup?.steps) ? picked.setup.steps : [];
+      const start = () => picked.provider ? connectGoogle(picked) : picked.way === "web" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect(picked);
+      return h(ui.Stack, { gap: 4 },
+        h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
+          description: picked.what ?? (picked.way === "web" ? "Finish this one in your browser." : "You'll sign in on their site, then come back here.") })),
+        picked.setup?.whoCanCreate ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who can do this" }), ui.Paragraph(picked.setup.whoCanCreate)) : null,
+        steps.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What to do" }), ...steps.map((step, i) => h(React.Fragment, { key: i }, ui.Paragraph(`${i + 1}. ${step}`)))) : null,
+        h(ui.Actions, null,
+          // While a sign-in is open in the browser, its card above is what to do next.
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: !!state.busy, onClick: start }, picked.way === "web" ? "Continue in browser" : `Connect ${picked.label}`),
+          h(ui.Button, { variant: "ghost", onClick: () => setChosen(null) }, "Choose another")));
+    }
+    const shown = tools.filter((tool) => !wanted || [tool.label, tool.name, tool.group].some((word) => String(word ?? "").toLowerCase().includes(wanted)));
+    const names = [...new Set(shown.map((tool) => tool.group))].sort((a, b) => (a === "More") - (b === "More") || a.localeCompare(b));
+    return h(ui.Stack, { gap: 4 },
+      h(ui.SearchField, { label: "Find a tool to add", placeholder: "Shopify, HubSpot, Google Ads…", value: query, onChange: setQuery }),
+      !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
+      ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
+        h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,
+          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => setChosen(tool.catalogId) })))));
+  }
+
+  function People({ businessId, state, connection, openExternal }) {
+    React.useEffect(() => { if (permissions.people) void store.loadPeople(businessId); }, [businessId]);
+    if (!permissions.people) return null;
+    const people = toolsPeople(state.people, connection.id);
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Who can use it", subtitle: "Each person's agents get the same access they do." }),
+      state.peopleError ? h(ui.Failure, { message: state.peopleError, retry: () => store.loadPeople(businessId, { force: true }) })
+        : !state.people ? h(ui.Skeleton, { layout: "list" })
+        : !people && state.people.memberships?.length ? ui.Line("Black 4 couldn't read who can use it just now.")
+        : !people?.length ? ui.Line("Nobody at the company has a sign-in yet.")
+        : h(ui.Group, null, ...people.map((person) => h(ui.Row, { key: person.id, title: person.name,
+            description: person.name === person.email ? undefined : person.email, trailing: ui.Value(person.words) }))),
+      h(ui.Actions, null, small("Change who can use it", () => openExternal(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/settings?tab=people&view=data-access`))));
+  }
+
+  const ACCESS = [
+    { id: "edit", title: "Read and edit", description: "Agents can look things up and make changes.", reads: true, writes: true },
+    { id: "read", title: "Read only", description: "Agents can look things up, never change anything.", reads: true, writes: false },
+    { id: "off", title: "Paused", description: "Agents can't use it. It stays signed in.", reads: false, writes: false },
+  ];
+  function ToolDetail({ businessId, state, connection, reconnect, openExternal }) {
+    const [leaving, setLeaving] = React.useState(false);
+    const label = toolsName(connection.displayName), status = toolsStatus(connection), busy = !!state.busy;
+    const access = connection.access?.writes ? "edit" : connection.access?.reads ? "read" : "off";
+    const checked = connection.lastVerifiedAt ? `Last checked ${reviewsTabFormatAge(connection.lastVerifiedAt)}` : "Not checked yet";
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null,
+        h(ui.Row, { icon: mark(connection.id, label, connection.connectorName), title: connection.connectedAccountLabel || label,
+          description: status === "off" ? "Disconnected. Agents can't use it."
+            : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. Sign in again to fix it.` : checked,
+          trailing: !permissions.manage ? undefined : status === "active"
+            ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
+            : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }) })),
+      status === "off" ? null : h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "What agents can do" }),
+        permissions.manage
+          ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: ACCESS.map(({ id, title, description }) => ({ id, title, description })),
+              onChange: (id) => { const next = ACCESS.find((choice) => choice.id === id); void store.setAccess(businessId, connection, { reads: next.reads, writes: next.writes }); } })
+          : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`)),
+      status === "off" ? null : h(People, { businessId, state, connection, openExternal }),
+      !permissions.manage || status === "off" ? null : leaving
+        ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
+            ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
+            h(ui.Actions, null,
+              small("Disconnect", () => { setLeaving(false); void store.disconnect(businessId, connection); }, { variant: "destructive", disabled: busy }),
+              small("Keep it", () => setLeaving(false)))))
+        : h(ui.Actions, null,
+            status === "active" ? small("Sign in again", () => reconnect(connection), { disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }) : null,
+            small("Disconnect", () => setLeaving(true), { variant: "ghost", disabled: busy })));
+  }
+
+  function GooglePicker({ businessId, state, card, login }) {
+    const found = state.resources.get(login.connectionId), pins = (login.pinned ?? []).map((pin) => pin.id);
+    const [chosen, setChosen] = React.useState(() => new Set(pins)), [query, setQuery] = React.useState("");
+    React.useEffect(() => { void store.loadResources(businessId, login.connectionId); }, [businessId, login.connectionId]);
+    if (found?.error) return h(ui.Failure, { message: found.error, retry: () => store.loadResources(businessId, login.connectionId, { force: true }) });
+    if (!found?.list) return h(ui.Skeleton, { layout: "list" });
+    if (!found.list.length) return ui.Paragraph(`This Google account can't see any ${card.units}. Sign in with the account that can.`);
+    const gone = (login.pinned ?? []).filter((pin) => chosen.has(pin.id) && !found.list.some((r) => r.id === pin.id));
+    const changed = chosen.size !== pins.length || pins.some((id) => !chosen.has(id));
+    const toggle = (id) => setChosen((held) => { const next = new Set(held); if (!next.delete(id)) next.add(id); return next; });
+    const wanted = query.trim().toLowerCase();
+    const shown = found.list.filter((r) => !wanted || `${r.name} ${r.id}`.toLowerCase().includes(wanted))
+      .sort((a, b) => pins.includes(b.id) - pins.includes(a.id) || String(a.name).localeCompare(String(b.name)));
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: `Which ${card.units} to use`, subtitle: "Agents see only the ones you tick." }),
+      found.list.length > 8 ? h(ui.SearchField, { label: `Find a ${card.unit}`, placeholder: `Find a ${card.unit}`, value: query, onChange: setQuery }) : null,
+      h(ui.ListGroup, null, ...shown.map((r) => h(ui.SelectRow, { key: r.id, title: toolsResourceName(r.name || r.id), picked: chosen.has(r.id), pickLabel: `Use ${toolsResourceName(r.name || r.id)}`,
+        onPick: () => toggle(r.id), onOpen: () => toggle(r.id) }))),
+      ...gone.map((pin) => h(ui.Actions, { key: pin.id }, ui.Line(`${toolsResourceName(pin.name || pin.id)} is chosen, but this sign-in can't reach it any more.`), small("Remove it", () => toggle(pin.id)))),
+      h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "prominent", disabled: !changed || !!state.busy, loading: state.busy === `resources:${login.connectionId}`,
+        onClick: () => store.chooseGoogle(businessId, login.connectionId, [...chosen]) }, "Save")));
+  }
+  function GoogleDetail({ businessId, state, card, connectGoogle }) {
+    const starting = state.busy === `google:${card.provider}`;
+    const signIn = (label, variant = "outline") => small(label, () => connectGoogle(card), { variant, disabled: !!state.busy, loading: starting });
+    const usable = card.logins.filter((login) => toolsLoginWorks(login) && login.canManageResources !== false);
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: mark(card.provider, card.label, card.provider), title: card.label, description: card.summary ?? card.what,
+        trailing: !card.logins.length ? signIn("Sign in", "prominent") : card.logins.some((login) => !toolsLoginWorks(login)) ? signIn("Reconnect", "prominent") : signIn("Sign in again") })),
+      // A saved change remounts the picker, so it starts from what was saved.
+      ...usable.map((login) => h(GooglePicker, { key: `${login.connectionId}:${(login.pinned ?? []).map((p) => p.id).join(",")}`, businessId, state, card, login })),
+      card.logins.length && !usable.length && card.logins.some(toolsLoginWorks)
+        ? ui.Paragraph(`What's chosen keeps working. To change it, sign in with your company's own Google account.`) : null);
+  }
+
+  function ToolsView({ businessId, params = {}, openExternal, registerCommands }) {
+    useStore();
+    const state = store.stateOf(businessId);
+    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const [place, setPlace] = React.useState(start);
+    React.useEffect(() => { if (permissions.view) void store.load(businessId, { manage: permissions.manage }); }, [businessId]);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: false, getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place]);
+    // The sidebar row is the same for everyone, so this says who can help instead of vanishing.
+    if (!permissions.view) {
+      return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "key", title: "Your role doesn't include connected tools", description: "An admin at your company can see and change them.", frame: "none" }));
+    }
+    const open = (next) => { store.dismiss(businessId); setPlace(next); };
+    const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
+    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label }));
+    const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
+    // A lapsed key is replaced on the web page that takes it; everything else signs in again from here.
+    const reconnect = async (c) => {
+      const label = toolsName(c.displayName);
+      if (!state.catalog) await store.loadCatalog(businessId);
+      const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
+      if (!entry || (toolsConnectWay(entry) === "web" && !TOOLS_BY_ACCOUNT.has(c.catalogId))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
+      return connect({ catalogId: c.catalogId, connectionId: c.id, label });
+    };
+    const connection = place.tool ? state.connections?.find((c) => c.id === place.tool) : null;
+    const card = place.google ? toolsGoogleCards(state.google).find((g) => g.provider === place.google) : null;
+    const title = connection ? toolsName(connection.displayName) : card ? card.label : place.view === "add" ? "Add a tool" : "Tools";
+    const inside = !!(place.tool || place.google || place.view);
+    const shared = { businessId, state, open, reconnect, connect, connectGoogle, openExternal };
+    const loading = !state.connections && !state.error;
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
+        : { title, glyph: "key", actions: permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : undefined }),
+      h(ui.PanelBody, { narrow: true },
+        h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
+        state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
+        loading || (place.google && !state.google && !state.googleOff && !state.googleError) ? h(ui.Skeleton, { layout: "list" })
+          : !state.connections ? null
+          : place.view === "add" ? h(AddTool, shared)
+          : connection ? h(ToolDetail, { key: connection.id, ...shared, connection })
+          : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
+          : inside ? h(ui.EmptyState, { title: "This tool isn't here any more", frame: "none", action: small("All tools", () => open({})) })
+          : h(ToolList, shared)));
+  }
+  return { ToolsView };
+}
+
+// ---- Black 4 Data, Numbers: what each number means, in a person's words --------
+// Zero React, zero network. Platform Control defines and counts every number; this
+// groups the reads and says each answer plainly. Unknown is never shown as zero.
+
+const NUMBERS_WINDOWS = Object.freeze([["last_7_days", "7 days"], ["last_30_days", "30 days"], ["last_90_days", "90 days"]]);
+const NUMBERS_PER_READ = 20;
+
+/** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for. */
+export function numbersPermissions(account, businessId) {
+  if (account?.kind === "staff") return { view: true, answer: true, dispute: true };
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const has = (permission) => row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage") };
+}
+
+const numbersTracked = (metric) => !metric?.unbound_objects?.length;
+const numbersGap = (metric) => metric?.unmapped_fields?.[0] ?? null;
+/** ready: the business's data can answer it. waiting: it needs data that isn't loaded yet. */
+export function numbersSplit(metrics) {
+  const split = { ready: [], waiting: [] };
+  for (const metric of Array.isArray(metrics) ? metrics : []) if (metric?.key) split[numbersTracked(metric) && !numbersGap(metric) ? "ready" : "waiting"].push(metric);
+  for (const list of Object.values(split)) list.sort((a, b) => numbersName(a).localeCompare(numbersName(b)));
+  return split;
+}
+export const numbersName = (metric) => String(metric?.label || metric?.key || "").replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+
+/** Numbers counted from one thing are read together. One made of a fixed query can only be read alone. */
+export function numbersReads(metrics) {
+  const together = new Map(), alone = [];
+  for (const metric of numbersSplit(metrics).ready) {
+    const thing = metric.object ?? metric.objects?.[0];
+    if (!thing || ["sql", "external"].includes(metric.type)) alone.push([metric.key]);
+    else together.set(thing, [...(together.get(thing) ?? []), metric.key]);
+  }
+  return [...[...together.values()].flatMap((keys) => Array.from({ length: Math.ceil(keys.length / NUMBERS_PER_READ) }, (_, i) => keys.slice(i * NUMBERS_PER_READ, (i + 1) * NUMBERS_PER_READ))), ...alone];
+}
+
+/** One answer's value for each number it was asked for. Data is only as fresh as its stalest part. */
+export function numbersFrom(keys, answer) {
+  const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
+  const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
+  const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
+    engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
+  const finite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  return keys.map((key, i) => [key, { ...base, value: finite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+}
+
+export function numbersText(value, metric) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "Unknown";
+  const show = (maximumFractionDigits, of = value) => of.toLocaleString("en-US", { maximumFractionDigits });
+  if (metric?.format === "currency" || /^(currency|usd)$/i.test(metric?.unit ?? "")) {
+    const cents = Math.abs(value) < 100 && !Number.isInteger(value);
+    return `${value < 0 ? "-" : ""}$${Math.abs(value).toLocaleString("en-US", cents ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { maximumFractionDigits: 0 })}`;
+  }
+  if (metric?.format === "percent") return `${show(1, value * 100)}%`;
+  if (metric?.format === "ratio" || metric?.unit === "ratio") return show(2);
+  return show(Math.abs(value) < 10 ? 1 : 0);
+}
+
+/** How far a number can be trusted: the business's word on it, or that nobody has given one. */
+export function numbersStanding(metric) {
+  if (metric?.verified_status === "disputed") return { tone: "bad", label: "Disputed" };
+  if (metric?.certification?.certified) return { tone: "good", label: "Checked against your report" };
+  if (["business_confirmed", "verified"].includes(metric?.verified_status)) return { tone: "good", label: "Confirmed" };
+  return { tone: "unknown", label: "Not confirmed yet" };
+}
+
+export const numbersMatch = (metric, query) => { const wanted = String(query ?? "").trim().toLowerCase();
+  return !wanted || [metric.label, metric.key, metric.description, ...(metric.synonyms ?? [])].some((word) => String(word ?? "").toLowerCase().includes(wanted)); };
+
+/** "a", "a and b", "a, b and 3 more". */
+export function numbersList(words, max = 3) {
+  if (words.length <= 1) return words[0] ?? "";
+  return words.length > max ? `${words.slice(0, max - 1).join(", ")} and ${words.length - max + 1} more` : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+}
+export const numbersQuestionId = (question) => `${question.object}:${question.questionId}`;
+/** A sign-in such as "black4-mcp:pat@larkfield.example|client_01|Codex" reads as "pat@larkfield.example with Codex". */
+export function numbersWho(raw) {
+  const parts = String(raw ?? "").split("|").map((part) => part.replace(/^black4-mcp:/, "").trim()).filter((part) => part && !/^(client_|nostr:|service_key)/.test(part));
+  return parts.length > 1 ? `${parts[0]} with ${parts.at(-1)}` : parts[0] ?? "";
+}
+/** "2026-11-15" to "2026-12-14" as "Nov 15 to Dec 14". Calendar days, so no time zone moves them. */
+export function numbersRange(from, to) {
+  const day = (value) => new Date(`${value}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  return /^\d{4}-\d\d-\d\d$/.test(from ?? "") && /^\d{4}-\d\d-\d\d$/.test(to ?? "") ? `${day(from)} to ${day(to)}` : "";
+}
+
+// ---- Black 4 Data, Numbers: definitions, values and the business's answers -----
+// Every read and change is Platform Control's, under the signed-in person.
+
+const NUMBERS_AT_ONCE = 4;
+
+function numbersStore(call) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+
+  /** Reads what the numbers mean and the open questions. Only the newest read counts. */
+  async function load(businessId, { force = false } = {}) {
+    const s = stateOf(businessId);
+    if (!force && (s.model || s.loading)) return s.loading;
+    const read = ++s.reading;
+    s.loading = (async () => {
+      const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
+      if (read !== s.reading) return;
+      const result = model.value?.result;
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.error = null; s.empty = false; }
+      else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
+      else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
+      if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
+      else if (!s.empty) s.questionsError = "Black 4 couldn't check for questions.";
+      s.loading = null; emit();
+    })();
+    emit();
+    return s.loading;
+  }
+
+  /** Values for one period, a few reads at a time so each number shows as soon as it's known.
+   * If a group is refused its numbers are read one by one: one broken definition never hides the rest. */
+  async function loadValues(businessId, { force = false } = {}) {
+    const s = stateOf(businessId), window = s.window;
+    if (!s.model || (s.values.has(window) && !force)) return;
+    const held = new Map(); s.values.set(window, held);
+    const current = () => s.values.get(window) === held;
+    const queue = numbersReads(s.model.metrics);
+    for (const key of queue.flat()) held.set(key, { reading: true });
+    emit();
+    const work = async () => {
+      for (let keys = queue.shift(); keys && current(); keys = queue.shift()) {
+        try {
+          const answer = await ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" });
+          for (const [key, value] of numbersFrom(keys, answer)) held.set(key, value);
+        } catch (error) {
+          if (keys.length > 1) queue.push(...keys.map((key) => [key]));
+          else held.set(keys[0], { value: null, problem: dataProblem(error) });
+        }
+        if (current()) emit();
+      }
+    };
+    // A group refused at the end goes back on the queue, so a worker that found it empty looks again.
+    while (queue.length && current()) await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, work));
+  }
+
+  /** One change at a time. The list is read again afterwards, so the screen shows what is true. */
+  async function change(businessId, key, run) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    try { await run(s); await load(businessId, { force: true }); return { ok: true }; }
+    catch (error) { s.notice = { tone: "problem", text: dataProblem(error) }; return { ok: false, error }; }
+    finally { s.busy = null; emit(); }
+  }
+
+  return {
+    stateOf, load, loadValues,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    setWindow(businessId, window) { stateOf(businessId).window = window; emit(); return loadValues(businessId); },
+    answer: (businessId, question, text) => change(businessId, `answer:${numbersQuestionId(question)}`, async (s) => {
+      await ask("answer_glossary_question", { businessId, object: question.object, questionId: question.questionId, answer: text.trim() });
+      s.notice = { tone: "done", text: "Answer saved. Black 4 will change how it counts to match, or say why nothing needs to change." };
+    }),
+    dispute: (businessId, metric, note) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "disputed", note: note.trim() });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is marked as disputed. Agents that look it up see that, and why.` };
+    }),
+    settle: (businessId, metric) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "needs_review" });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is no longer disputed.` };
+    }),
+  };
+}
+
+// ---- Black 4 Data, Numbers: what is this number, and can I rely on it? ---------
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function numbersScreens(React, store, { permissions = { view: false, answer: false, dispute: false } } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const webUrl = (businessId) => `${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`;
+  const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
+  const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
+  const Windows = ({ businessId, state }) => h(ui.Tabs, { label: "Period", variant: "segmented", value: state.window, items: NUMBERS_WINDOWS.map(([value, label]) => ({ value, label })), onChange: (window) => void store.setWindow(businessId, window) });
+
+  function List({ businessId, state, open, openTab }) {
+    const [query, setQuery] = React.useState("");
+    const { ready, waiting } = numbersSplit(state.model.metrics), questions = state.questions ?? [];
+    const asked = questions.filter((q) => q.state === "open"), answered = questions.filter((q) => q.state !== "open"), found = ready.filter((metric) => numbersMatch(metric, query));
+    const thing = (key) => state.model.objects.find((object) => object.key === key)?.plural?.toLowerCase() ?? String(key).replace(/_/g, " ");
+    const missing = [...new Set(waiting.flatMap((metric) => metric.unbound_objects ?? []))].map(thing);
+    const questionRow = (q) => h(ui.SelectRow, { key: numbersQuestionId(q), title: q.question,
+      subtitle: q.state === "open" ? (q.affects?.length ? `Changes ${numbersList(q.affects)}` : q.objectLabel) : q.state === "waiting" ? "Answered. Black 4 hasn't applied it yet." : "Answered and applied", onOpen: () => open({ question: numbersQuestionId(q) }) });
+    return h(ui.Stack, { gap: 4 },
+      state.questionsError ? h(ui.Failure, { message: state.questionsError, retry: () => store.load(businessId, { force: true }) }) : null,
+      asked.length && !query ? h(ui.ListGroup, { label: "Only you can answer", count: asked.length, tone: "attention" }, ...asked.map(questionRow)) : null,
+      ready.length ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }),
+        ready.length > 8 ? h(ui.SearchField, { label: "Find a number", placeholder: "Find a number", value: query, onChange: setQuery }) : null) : null,
+      found.length ? h(ui.ListGroup, { label: "Your numbers", count: found.length }, ...found.map((metric) => {
+        const standing = numbersStanding(metric);
+        return h(ui.SelectRow, { key: metric.key, title: numbersName(metric), meta: shown(valueOf(state, metric), metric), subtitle: metric.description,
+          chips: standing.tone === "unknown" ? undefined : [{ label: standing.label }], onOpen: () => open({ number: metric.key }) });
+      })) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
+        : h(ui.EmptyState, { glyph: "database", title: "No numbers yet", frame: "none", description: "Black 4 starts counting once a connected tool's data has loaded.",
+            action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
+      waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
+        missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
+        h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,
+      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(questionRow))) : null);
+  }
+
+  function NumberDetail({ businessId, state, metric, openExternal, onDraft }) {
+    const [note, setNote] = React.useState(null), held = valueOf(state, metric), standing = numbersStanding(metric), busy = state.busy === `status:${metric.key}`;
+    const ready = numbersSplit([metric]).ready.length > 0, range = numbersRange(held?.from, held?.to);
+    React.useEffect(() => { onDraft(!!note?.trim()); return () => onDraft(false); }, [!!note?.trim()]);
+    const uses = (metric.objects ?? []).map((key) => state.model.objects.find((object) => object.key === key)?.plural).filter(Boolean);
+    const facts = [
+      ["What it counts", metric.description], ["How your business counts it", metric.counting_note], ["Counted from", numbersList(uses, 6)],
+      ["Also called", numbersList(metric.synonyms ?? [], 6)], ["Why it's disputed", metric.verified_status === "disputed" ? metric.dispute_note : ""],
+    ].filter(([, text]) => text);
+    return h(ui.Stack, { gap: 4 },
+      ready ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }), ui.Question(shown(held, metric)),
+        held && !held.reading ? ui.Line(held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", range ? `${range}.` : "", held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is."].filter(Boolean).join(" ")) : null)
+        : ui.Paragraph("This can't be counted yet. It needs data that isn't loaded."),
+      h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))),
+      h(ui.Group, null, h(ui.Row, { title: standing.label, description: standing.tone === "good" ? "Someone said this is how your business counts it." : standing.tone === "bad" ? "Agents that look it up see this, with the reason." : "Nobody has said yet whether this is how your business counts it.",
+        trailing: !permissions.dispute ? undefined : standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy })
+          : note === null ? small("This looks wrong", () => setNote("")) : undefined })),
+      note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
+        h(ui.TextField, { label: "What looks wrong?", rows: 3, maxLength: 4000, value: note, onChange: setNote, disabled: busy, placeholder: "It should leave out refunded orders" }),
+        h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "prominent", disabled: !note.trim() || !!state.busy, loading: busy }),
+          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))),
+      standing.tone === "good" || note !== null || !permissions.dispute ? null : h(ui.Actions, null, small("Confirm it on the web", () => openExternal(webUrl(businessId)), { variant: "ghost" })));
+  }
+
+  function QuestionDetail({ businessId, state, question, open, onDraft }) {
+    const [text, setText] = React.useState(""), busy = state.busy === `answer:${numbersQuestionId(question)}`;
+    React.useEffect(() => { onDraft(!!text.trim()); return () => onDraft(false); }, [!!text.trim()]);
+    const isOpen = question.state === "open", by = numbersWho(question.answeredBy);
+    const facts = [[isOpen ? "Until you answer" : "Before your answer", question.assumed], ["Numbers this changes", numbersList(question.affects ?? [], 6)],
+      ["Your answer", question.answer], ["Answered by", by && question.answeredAt ? `${by}, ${reviewsTabFormatAge(question.answeredAt)}` : by],
+      ["What Black 4 did", question.state === "followed" ? question.followedNote || "Changed how it counts to match." : question.state === "waiting" ? "Not applied yet. An agent picks this up." : ""]].filter(([, value]) => value);
+    const save = async () => { if ((await store.answer(businessId, question, text)).ok) { onDraft(false); open({ section: "numbers" }, { keep: true }); } };
+    return h(ui.Stack, { gap: 4 }, ui.Question(question.question),
+      h(ui.Group, null, ...facts.map(([title, value]) => h(ui.Row, { key: title, title, description: value }))),
+      !isOpen ? null : permissions.answer ? h(ui.Stack, { gap: 2 },
+        h(ui.TextField, { label: "Your answer", rows: 4, maxLength: 4000, value: text, onChange: setText, disabled: busy, placeholder: "In your own words" }),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !text.trim() || !!state.busy, loading: busy, onClick: save }, "Save answer")))
+        : ui.Line("Your role can't answer this. Ask an admin at your company."));
+  }
+
+  const numberAt = (state, place) => (place.number ? state.model?.metrics.find((metric) => metric.key === place.number) : null);
+  const questionAt = (state, place) => (place.question ? state.questions?.find((q) => numbersQuestionId(q) === place.question) : null);
+  const titleOf = (businessId, place) => { const state = store.stateOf(businessId), metric = numberAt(state, place); return metric ? numbersName(metric) : place.question ? questionAt(state, place)?.objectLabel ?? "Question" : "Number"; };
+
+  function NumbersSection(props) {
+    const { businessId, place, open } = props, state = store.stateOf(businessId);
+    React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+    React.useEffect(() => { void store.load(businessId).then(() => store.loadValues(businessId)); }, [businessId]);
+    const notice = state.notice, inside = !!(place.number || place.question), metric = numberAt(state, place), question = questionAt(state, place);
+    return h(ui.Stack, { gap: 4 },
+      !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+      state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { force: true }).then(() => store.loadValues(businessId)) }) : null,
+      state.empty ? h(ui.EmptyState, { glyph: "database", title: "No numbers yet", description: "Black 4 starts counting once a connected tool's data has loaded.", frame: "none" })
+        : !state.model ? (state.error ? null : h(ui.Skeleton, { layout: "list" }))
+        : metric ? h(NumberDetail, { key: metric.key, ...props, state, metric })
+        : question ? h(QuestionDetail, { key: place.question, ...props, state, question })
+        : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All numbers", () => open({ section: "numbers" })) })
+        : h(List, { ...props, state }));
+  }
+  return { NumbersSection, titleOf };
+}
+
+// ---- Black 4 Data: what is loading, how fresh it is, and where it lives -------
+// Zero React, zero network. Platform Control decides who may read or change it; this
+// chooses a person's words and the one action that moves each source on.
+
+const DATA_SNOWFLAKE_FIELDS = Object.freeze([
+  { key: "account", label: "Account identifier", placeholder: "ORG-ACCOUNT", description: "In Snowflake, open your account menu and copy the account identifier." },
+  { key: "user", label: "Service user", placeholder: "BLACK4_SERVICE", description: "A user made just for Black 4, not a person's login." },
+  { key: "role", label: "Read-only role", placeholder: "BLACK4_READER" },
+  { key: "warehouse", label: "Compute warehouse", placeholder: "REPORTING_WH" },
+  { key: "database", label: "Database", placeholder: "ANALYTICS" },
+  { key: "schema", label: "Schema", placeholder: "REPORTING" },
+]);
+const DATA_ENGINES = Object.freeze({ bigquery: "BigQuery", snowflake: "Snowflake", postgres: "PostgreSQL" });
+
+/** What this person may see and do with the business's data. Loading follows its tools' permission; where it lives, the data one. */
+export function dataPermissions(account, businessId) {
+  if (account?.kind === "staff") return { loading: true, places: true, manage: true, staff: true };
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const held = Array.isArray(row?.permissions) ? row.permissions : [];
+  const has = (permission) => row?.admin === true || held.includes(permission);
+  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: false };
+}
+
+/** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. */
+export function dataSourceGroup(source) {
+  if (source.state === "loaded") return source.nextStep ? "attention" : "fresh";
+  if (["needs_choice", "needs_reconnect", "needs_access", "failed"].includes(source.state)) return "attention";
+  if (source.state === "loading") return "loading";
+  return source.state === "not_started" ? "ready" : "off";
+}
+
+/** One line under a source's name. The server's own sentence stands wherever it says more than its state does. */
+export function dataSourceLine(source) {
+  const updated = source.lastLandedAt ? `Updated ${reviewsTabFormatAge(source.lastLandedAt)}` : "";
+  switch (source.state) {
+    case "loaded": return source.nextStep ? `Running late. ${updated || "Nothing has arrived yet"}.` : updated || "Loaded";
+    case "loading": {
+      const rows = (source.load?.resources ?? []).reduce((sum, r) => sum + (Number.isFinite(r.rowsLanded) ? r.rowsLanded : 0), 0);
+      return rows ? `Loading now. ${rows.toLocaleString("en-US")} rows so far.` : "Loading now";
+    }
+    case "needs_choice": return "Choose which account to load";
+    case "needs_reconnect": return "Stopped working. Sign in again to fix it.";
+    case "needs_access": return "Black 4 isn't allowed to read it yet";
+    case "not_started": return "Ready to load";
+    case "needs_go": return "Black 4 starts this one by hand";
+    case "paused": return updated ? `Paused. ${updated}.` : "Paused";
+    default: return source.message || "Can't be loaded yet";
+  }
+}
+
+/** The one thing a person can do here for a source, or null. `tools` means its connection, in Tools. */
+export function dataSourceAction(source, { manage = false, staff = false } = {}) {
+  if (!manage) return null;
+  switch (source.action) {
+    case "start": return { id: "start", label: "Start loading" };
+    case "try_again": return { id: "try_again", label: "Try again" };
+    case "sync_now": return { id: "sync_now", label: "Update now" };
+    case "choose": return { id: "choose", label: "Choose" };
+    case "resume": return staff ? { id: "resume", label: "Turn back on" } : null;
+    case "reconnect": case "turn_on_reads": return source.connectionId ? { id: "tools", label: source.action === "reconnect" ? "Reconnect" : "Allow reading" } : null;
+    default: return null;
+  }
+}
+
+/** Sources in reading order: what needs a person, what's moving, what's current, what's off. */
+export function dataGroups(sources) {
+  const groups = { attention: [], loading: [], ready: [], fresh: [], off: [] };
+  for (const source of Array.isArray(sources) ? sources : []) if (source?.sourceKey) groups[dataSourceGroup(source)].push(source);
+  for (const list of Object.values(groups)) list.sort((a, b) => String(a.tool).localeCompare(String(b.tool)));
+  return groups;
+}
+
+/** Signed-out tools that load nothing here: they belong to Tools, so Data only counts them. */
+export const dataToolsToFix = (attention) => (Array.isArray(attention) ? attention : []).filter((a) => !a.sourceKey && a.connectionId && ["reconnect", "turn_on_reads"].includes(a.kind));
+
+/** "raw_github_pull_requests" and "x_social_posts__9644" are table names; people know "Pull requests". */
+export function dataSetName(name, sourceKey = "") {
+  const words = String(name ?? "").replace(/__\w+$/, "").replace(/^raw_/, "");
+  const prefixes = [sourceKey.replace(/--.*$/, "").replace(/-/g, "_"), sourceKey.replace(/--.*$/, "").split("-").pop(), sourceKey.split("-")[0]].filter(Boolean);
+  const prefix = prefixes.find((p) => words.startsWith(`${p}_`) && words.length > p.length + 1);
+  const plain = (prefix ? words.slice(prefix.length + 1) : words).replace(/_/g, " ").trim();
+  return plain ? plain[0].toUpperCase() + plain.slice(1) : "Dataset";
+}
+
+export function dataExportTone(link) {
+  if (link.state === "current") return "fresh";
+  return link.needsAttention || ["failed", "stale"].includes(link.state) ? "attention" : "waiting";
+}
+
+export const dataEngineName = (engine) => DATA_ENGINES[engine] ?? String(engine ?? "Warehouse");
+/** "snowflake_reporting" reads as "Snowflake reporting"; plain "snowflake" as the product. */
+export function dataPlaceName(connection) {
+  const engine = dataEngineName(connection.engine), rest = String(connection.name ?? "").replace(new RegExp(`^${connection.engine}_?`), "").replace(/_/g, " ").trim();
+  return rest ? `${engine} ${/^\d+$/.test(rest) ? rest : `(${rest})`}` : engine;
+}
+/** The first free name, so nobody is asked to invent one. */
+export function dataNewPlaceName(connections, engine = "snowflake") {
+  const taken = new Set((connections ?? []).map((c) => c.name));
+  let name = engine;
+  for (let n = 2; taken.has(name); n += 1) name = `${engine}_${n}`;
+  return name;
+}
+/** The setup command, pointed at the user's second key slot when the first is in use. */
+export const dataSetupSql = (sql, second) => (second ? String(sql ?? "").replace(/ SET RSA_PUBLIC_KEY = /, " SET RSA_PUBLIC_KEY_2 = ") : String(sql ?? ""));
+
+export function dataProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (["customer_permission_required", "customer_admin_required", "connection_access_denied"].includes(code)) return "Your role doesn't include this. Ask an admin at your company.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Data: loading, refreshes and warehouse connections ---------------
+// Every read and change is Platform Control's, under the signed-in person. No key is ever typed or
+// shown here: Black 4 makes the pair and only its public half leaves the server.
+
+const DATA_POLL_MS = 15_000;
+
+function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); },
+  key = () => `buzz-load-${globalThis.crypto.randomUUID()}` } = {}) {
+  let revision = 0, stopped = false;
+  const listeners = new Set(), businesses = new Map(), inflight = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { loading: null, loadingError: null, places: null, placesError: null, checks: new Map(), setups: new Map(), busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const places = async (businessId, extra = {}) => {
+    const answer = (await ask("inspect_warehouse", { businessId, operation: "connections", ...extra }))?.result;
+    if (!answer?.home || !Array.isArray(answer.connections)) throw new Error("Black 4 couldn't read where this business's data lives.");
+    return answer;
+  };
+  /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
+  const once = async (id, force, read) => {
+    const running = inflight.get(id);
+    if (running && !force) return running;
+    const job = (async () => { await running?.catch(() => {}); return read(); })();
+    inflight.set(id, job);
+    try { return await job; } finally { if (inflight.get(id) === job) inflight.delete(id); emit(); }
+  };
+  const loadSources = (businessId, { force = false } = {}) => once(`sources:${businessId}`, force, async () => {
+    const s = stateOf(businessId);
+    try {
+      const data = await ask("get_warehouse_loading", { businessId });
+      if (!Array.isArray(data?.sources)) throw new Error("Black 4 couldn't read what's loading.");
+      s.loading = data; s.loadingError = null;
+    } catch (error) { s.loadingError = dataProblem(error); }
+  });
+  const loadPlaces = (businessId, { force = false } = {}) => once(`places:${businessId}`, force, async () => {
+    const s = stateOf(businessId);
+    try { const { home, connections } = await places(businessId); s.places = { home, connections }; s.placesError = null; }
+    catch (error) { s.placesError = dataProblem(error); }
+  });
+
+  /** One change at a time per business. `busy` names it, so its button shows progress and the others wait. */
+  const change = async (businessId, id, run) => {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = id; s.notice = null; emit();
+    try { return { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: dataProblem(error) }; return { ok: false, error }; }
+    finally { s.busy = null; emit(); }
+  };
+  const hold = (s, saved) => {
+    if (!s.places || !saved?.name) return;
+    const { setup, ...connection } = saved;
+    s.places = { ...s.places, connections: [...s.places.connections.filter((c) => c.name !== saved.name), connection].sort((a, b) => a.name.localeCompare(b.name)) };
+    if (setup) s.setups.set(saved.name, setup);
+  };
+
+  return {
+    stateOf,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    load: (businessId, { loading = false, places: where = false, force = false } = {}) =>
+      Promise.all([loading ? loadSources(businessId, { force }) : null, where ? loadPlaces(businessId, { force }) : null]),
+    /** Reads again by itself while something is loading, only for as long as a screen is looking. */
+    watch(businessId) {
+      let cancel = null, ended = false;
+      const next = () => { cancel = wait(async () => {
+        if (ended || stopped) return;
+        if (stateOf(businessId).loading?.sources.some((source) => source.state === "loading")) await loadSources(businessId);
+        if (!ended && !stopped) next();
+      }, DATA_POLL_MS); };
+      next();
+      return () => { ended = true; cancel?.(); };
+    },
+    /** Starts, retries, refreshes or resumes one source. The server leaves a load already running alone. */
+    start: (businessId, source, { resourceId, sync = false, resume = false, label = source.tool } = {}) =>
+      change(businessId, `start:${source.sourceKey}:${resourceId ?? ""}`, async (s) => {
+        const data = await ask("start_warehouse_loading", { businessId, sourceKey: source.sourceKey, idempotencyKey: key(),
+          ...(resourceId ? { resourceId } : {}), ...(sync ? { sync: true } : {}), ...(resume ? { resume: true } : {}) });
+        if (Array.isArray(data?.sources)) { const { receiptId, started, ...loading } = data; s.loading = loading; s.loadingError = null; }
+        s.notice = { tone: "done", text: data?.started?.length ? `${label} is ${sync ? "updating" : "loading"}. This can take a few minutes.` : `${label} is already up to date or loading.` };
+      }),
+    /** Saves a Snowflake connection. A new one gets a key pair; the person installs its public half. */
+    savePlace: (businessId, { name, settings, newKey }) => change(businessId, `save:${name}`, async (s) => {
+      const saved = (await ask("save_warehouse_connection", { businessId, name, engine: "snowflake", settings, ...(newKey ? { newKey: true } : {}) }))?.result;
+      if (!saved?.name) throw new Error("Black 4 couldn't save these settings. Try again.");
+      // New settings make an old check's answer about something else.
+      s.checks.delete(name); hold(s, saved);
+      void loadPlaces(businessId, { force: true });
+      return saved.name;
+    }),
+    showSetup: (businessId, name) => change(businessId, `setup:${name}`, async (s) => {
+      const { setup } = await places(businessId, { connection: name, setup: true });
+      if (!setup) throw new Error("Black 4 has no setup command for this connection.");
+      s.setups.set(name, setup);
+    }),
+    checkPlace: (businessId, name) => change(businessId, `check:${name}`, async (s) => {
+      s.checks.delete(name);
+      const { check } = await places(businessId, { connection: name });
+      if (!check) throw new Error("Black 4 couldn't check this connection. Try again.");
+      s.checks.set(name, { ...check, at: new Date().toISOString() });
+    }),
+    removePlace: (businessId, connection) => change(businessId, `remove:${connection.name}`, async (s) => {
+      try { await ask("save_warehouse_connection", { businessId, name: connection.name, remove: true }); }
+      finally { await loadPlaces(businessId, { force: true }); }
+      s.checks.delete(connection.name); s.setups.delete(connection.name);
+      s.notice = { tone: "done", text: `${dataPlaceName(connection)} is removed. Nothing in it changed.` };
+    }),
+    dispose() { stopped = true; listeners.clear(); },
+  };
+}
+
+// ---- Black 4 Data: can I trust these numbers, and where do they live? ---------
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false }, numbers = null } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const mark = (id, label) => {
+    const logo = typeof bindingToolLogo === "function" ? bindingToolLogo(id, label, id) : null;
+    return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: label }) : h(ui.GlyphTile, { glyph: "database", label });
+  };
+  /** A row's small icon slot holds a logo, but squeezes a round glyph: leave it out there. */
+  const rowMark = (id, label) => (typeof bindingToolLogo === "function" && bindingToolLogo(id, label, id)?.src ? mark(id, label) : undefined);
+  const sourceMark = (source) => mark(source.sourceKey.replace(/--.*$/, ""), source.tool.replace(/\s*\(.*\)$/, ""));
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  const run = (businessId, source, action, { open, openTab }) => {
+    if (action.id === "tools") return openTab?.("tools", { businessId, params: { tool: source.connectionId } });
+    if (action.id === "choose") return open({ source: source.sourceKey });
+    return store.start(businessId, source, { sync: action.id === "sync_now", resume: action.id === "resume" });
+  };
+  const actionButton = (props, source, variant = "outline") => {
+    const action = dataSourceAction(source, permissions);
+    if (!action) return undefined;
+    return small(action.label, () => run(props.businessId, source, action, props), { variant, disabled: !!props.state.busy, loading: props.state.busy === `start:${source.sourceKey}:` });
+  };
+
+  function Loading(props) {
+    const { businessId, state, open, openTab } = props;
+    const [query, setQuery] = React.useState("");
+    if (state.loadingError && !state.loading) return h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) });
+    if (!state.loading) return h(ui.Skeleton, { layout: "list" });
+    const { sources, attention, exportLinks, warehouseReadable } = state.loading;
+    const wanted = query.trim().toLowerCase(), match = (word) => !wanted || String(word ?? "").toLowerCase().includes(wanted);
+    const groups = dataGroups(sources.filter((source) => match(source.tool)));
+    const links = (exportLinks ?? []).filter((link) => match(link.tool)), fix = wanted ? [] : dataToolsToFix(attention);
+    const row = (source, quiet = false) => h(ui.SelectRow, { key: source.sourceKey, avatar: sourceMark(source), title: source.tool, subtitle: dataSourceLine(source), quiet,
+      // An up-to-date source keeps its button inside, so the list stays calm.
+      trailing: dataSourceGroup(source) === "fresh" || quiet ? undefined : actionButton(props, source), onOpen: () => open({ source: source.sourceKey }) });
+    const exportRow = (link) => h(ui.SelectRow, { key: link.linkId, avatar: mark(link.provider, link.tool), title: link.tool, subtitle: link.message, onOpen: () => open({ link: link.linkId }) });
+    const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone).map(exportRow);
+    const needs = [...groups.attention.map((source) => row(source)), ...linksBy("attention")], moving = [...groups.loading.map((source) => row(source)), ...linksBy("waiting")];
+    const current = [...groups.fresh.map((source) => row(source)), ...linksBy("fresh")];
+    if (!sources.length && !(exportLinks ?? []).length) {
+      return h(ui.EmptyState, { glyph: "database", title: "Nothing is loading yet", frame: "none",
+        description: "Connect a tool like your store, ads or CRM, and Black 4 loads its data here every night.",
+        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: { view: "add" } }) }, "Add a tool") : undefined });
+    }
+    return h(ui.Stack, { gap: 4 },
+      state.loadingError ? h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) }) : null,
+      warehouseReadable === false ? ui.Line("Black 4 couldn't read the warehouse just now, so some of this may be out of date.", { role: "status" }) : null,
+      sources.length > 8 ? h(ui.SearchField, { label: "Find a source", placeholder: "Find a source", value: query, onChange: setQuery }) : null,
+      needs.length ? h(ui.ListGroup, { label: "Needs attention", count: needs.length, tone: "attention" }, ...needs) : null,
+      fix.length ? h(ui.Actions, null, ui.Line(`${toolsPlural(fix.length, "tool needs", "tools need")} signing in again: ${fix.map((a) => toolsName(a.tool)).join(", ")}.`),
+        openTab ? small("Open Tools", () => openTab("tools", { businessId, params: {} })) : null) : null,
+      moving.length ? h(ui.ListGroup, { label: "On the way", count: moving.length }, ...moving) : null,
+      groups.ready.length ? h(ui.ListGroup, { label: "Ready to load", count: groups.ready.length }, ...groups.ready.map((source) => row(source))) : null,
+      current.length ? h(ui.ListGroup, { label: "Up to date", count: current.length }, ...current) : null,
+      wanted && !needs.length && !moving.length && !groups.ready.length && !current.length && !groups.off.length ? ui.Caption(`No source matches “${query.trim()}”.`) : null,
+      groups.off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Not loading (${groups.off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...groups.off.map((source) => row(source, true)))) : null);
+  }
+
+  function Places({ businessId, state, open }) {
+    if (state.placesError && !state.places) return h(ui.Failure, { message: state.placesError, retry: () => store.load(businessId, { places: true, force: true }) });
+    if (!state.places) return h(ui.Skeleton, { layout: "list" });
+    const { home, connections } = state.places;
+    return h(ui.ListGroup, { label: "Where your data lives" },
+      h(ui.SelectRow, { key: "home", avatar: mark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
+        subtitle: home.provisioned ? `Your tools load here every night. Runs on ${dataEngineName(home.engine)}.` : "Set up when your first tool loads.", onOpen: () => open({ place: "home" }) }),
+      ...connections.map((c) => { const check = state.checks.get(c.name); return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c),
+        subtitle: check ? check.signed_in ? "Connected. Black 4 reads it and never changes it." : "Couldn't sign in" : [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place",
+        onOpen: () => open({ place: c.name }) }); }),
+      permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null);
+  }
+
+  function SourceDetail(props) {
+    const { businessId, state, source, openTab } = props;
+    const choices = source.choices ?? [], more = source.alsoAvailable ?? [];
+    const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
+      trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(source.sourceKey.replace(/--.*$/, ""), source.tool.replace(/\s*\(.*\)$/, "")), title: source.tool, description: dataSourceLine(source),
+        trailing: source.action === "choose" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline") })),
+      ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
+      source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
+      choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
+      source.landed?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What's in it" }),
+        h(ui.Group, null, ...source.landed.map((set) => h(ui.Row, { key: set.name, title: dataSetName(set.name, source.sourceKey),
+          description: !set.lastLandedAt ? "Nothing has arrived yet" : `Updated ${reviewsTabFormatAge(set.lastLandedAt)}${set.status === "stale" ? ". Running late." : ""}`,
+          trailing: Number.isFinite(set.rows) ? ui.Value(toolsPlural(set.rows, "row", "rows").replace(/^\d+/, (n) => Number(n).toLocaleString("en-US"))) : undefined })))) : null,
+      more.length && permissions.manage ? h(ui.Disclosure, { title: `More you can load (${more.length})` }, h(ui.Group, null, ...more.map(pick))) : null,
+      source.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(source.detail)) : null,
+      source.connectionId && openTab ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
+  }
+
+  function LinkDetail({ link, openExternal }) {
+    const setup = link.setup, fact = (title, value) => h(ui.Row, { key: title, title, trailing: ui.Value(value) });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(link.provider, link.tool), title: link.tool, description: link.message })),
+      link.nextStep ? ui.Paragraph(link.nextStep) : null,
+      setup ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Enter these in Search Console", subtitle: "A verified owner of the site has to do this." }),
+        h(ui.Group, null, fact("Cloud project ID", setup.project), fact("Dataset name", setup.dataset), fact("Dataset location", setup.location)),
+        h(ui.Actions, null, small("Open Search Console", () => openExternal(setup.url), { variant: "prominent" }),
+          setup.connectedLogin === "not_owner" ? small("See who owns the site", () => openExternal(setup.ownersUrl)) : null)) : null,
+      link.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(link.detail)) : null);
+  }
+
+  function SnowflakeForm({ businessId, state, connection, onSaved, onCancel }) {
+    const [values, setValues] = React.useState(() => Object.fromEntries(DATA_SNOWFLAKE_FIELDS.map(({ key }) => [key, connection?.connection?.[key] ?? ""])));
+    const name = connection?.name ?? dataNewPlaceName(state.places?.connections), filled = DATA_SNOWFLAKE_FIELDS.every(({ key }) => values[key].trim());
+    const holdsKey = !!connection?.secrets_held?.includes("private_key"), saving = state.busy === `save:${name}`;
+    const save = async () => {
+      const settings = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()]));
+      const result = await store.savePlace(businessId, { name, settings, newKey: !holdsKey });
+      if (result.ok) onSaved(result.value);
+    };
+    return h(ui.Stack, { gap: 3 },
+      ...DATA_SNOWFLAKE_FIELDS.map(({ key, label, placeholder, description }) => h(ui.TextField, { key, label, placeholder, description: connection ? undefined : description, rows: 1, maxLength: 256,
+        value: values[key], disabled: saving, onChange: (value) => setValues((held) => ({ ...held, [key]: value })) })),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !filled || !!state.busy, loading: saving, onClick: save }, holdsKey ? "Save" : "Save and continue"),
+        h(ui.Button, { variant: "ghost", onClick: onCancel }, "Cancel")));
+  }
+
+  function SnowflakeKey({ setup, copyText }) {
+    const [second, setSecond] = React.useState(false), [copied, setCopied] = React.useState(false), sql = dataSetupSql(setup.sql, second);
+    const copy = async () => { try { await copyText(sql); setCopied(true); } catch { setCopied(false); } };
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Let Black 4 sign in", subtitle: "Run this once in Snowflake, as someone who can change the service user. It holds no secret." }),
+      ui.Pre(sql),
+      h(ui.Group, null, h(ui.SwitchRow, { id: "black4-snowflake-second-key", label: "This user already has a key", description: "Uses its second key slot, so whatever uses the first keeps working.", checked: second,
+        onCheckedChange: (next) => { setSecond(next); setCopied(false); } })),
+      copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy command", copy, { variant: "prominent" })) : null);
+  }
+
+  function PlaceDetail({ businessId, state, connection, open, copyText }) {
+    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false);
+    const { name } = connection, label = dataPlaceName(connection), busy = !!state.busy, check = state.checks.get(name), setup = state.setups.get(name);
+    const snowflake = connection.engine === "snowflake", ready = connection.available && connection.secrets_held.length > 0;
+    const checkButton = (variant) => small(check ? "Check again" : "Check connection", () => store.checkPlace(businessId, name), { variant, disabled: busy || !ready, loading: state.busy === `check:${name}` });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(connection.engine, label), title: label,
+        description: !connection.available ? "Black 4 can't use this kind of warehouse right now." : check?.signed_in ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.` : check ? "Black 4 couldn't sign in." : "Black 4 reads this and never changes it.",
+        trailing: checkButton(setup || check ? "outline" : "prominent") })),
+      check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
+      setup && !check?.signed_in && permissions.manage ? h(SnowflakeKey, { setup, copyText }) : null,
+      check?.signed_in ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Metrics Black 4 can read" }),
+        check.metrics_problem ? ui.Paragraph(`Black 4 signed in but couldn't list the metrics. ${check.metrics_problem}`)
+          : check.metrics?.length ? h(ui.Group, null, ...check.metrics.map((metric) => h(ui.Row, { key: `${metric.object}.${metric.metric}`, title: metric.metric, description: metric.description || metric.object })))
+          : ui.Paragraph("None yet. Black 4 reads metrics defined in semantic views, so this role needs access to at least one.")) : null,
+      editing ? h(SnowflakeForm, { businessId, state, connection, onSaved: () => setEditing(false), onCancel: () => setEditing(false) })
+        : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Settings" }),
+          h(ui.Group, null, ...Object.entries(connection.connection).sort(([a], [b]) => dataFieldOrder(a) - dataFieldOrder(b)).map(([key, value]) =>
+            h(ui.Row, { key, title: DATA_SNOWFLAKE_FIELDS.find((f) => f.key === key)?.label ?? dataSetName(key), trailing: ui.Value(value) })))),
+      !permissions.manage || editing ? null : leaving
+        ? h(ui.Notice, { title: `Remove ${label}?` }, h(ui.Stack, { gap: 2 }, ui.Line("Numbers that come from it stop working. Nothing in the warehouse itself changes."),
+            h(ui.Actions, null,
+              small("Remove", async () => { const gone = await store.removePlace(businessId, connection); if (gone.ok) open({}, { keep: true }); else setLeaving(false); }, { variant: "destructive", disabled: busy, loading: state.busy === `remove:${name}` }),
+              small("Keep it", () => setLeaving(false)))))
+        : h(ui.Actions, null,
+            snowflake ? small("Change settings", () => setEditing(true), { disabled: busy }) : null,
+            snowflake && ready && !setup ? small("Show setup command", () => store.showSetup(businessId, name), { disabled: busy, loading: state.busy === `setup:${name}` }) : null,
+            small("Remove", () => setLeaving(true), { variant: "ghost", disabled: busy })));
+  }
+  const dataFieldOrder = (key) => { const at = DATA_SNOWFLAKE_FIELDS.findIndex((f) => f.key === key); return at < 0 ? 99 : at; };
+
+  function HomeDetail({ home }) {
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
+        description: home.provisioned ? "Ready. Your connected tools load here every night." : "Not set up yet. It's made when your first tool loads." })),
+      ui.Paragraph(`It runs on ${dataEngineName(home.engine)}, in a space kept separate for your business. Your agents answer from it, and say how fresh each number is.`));
+  }
+
+  function DataView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
+    useStore();
+    const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
+    const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
+      : numbers && params.number ? { number: params.number } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
+      : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
+    React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
+    React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: place.view === "snowflake" || draft, getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place, draft]);
+    // The sidebar row is the same for everyone, so this says who can help instead of vanishing.
+    if (!able) return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "database", title: "Your role doesn't include data", description: "An admin at your company can see what's loading and where it lives.", frame: "none" }));
+    const open = (next, { keep = false } = {}) => { if (!keep) store.dismiss(businessId); setPlace(next); };
+    const source = place.source ? state.loading?.sources.find((s) => s.sourceKey === place.source) : null;
+    const link = place.link ? state.loading?.exportLinks?.find((l) => l.linkId === place.link) : null;
+    const connection = place.place && place.place !== "home" ? state.places?.connections.find((c) => c.name === place.place) : null;
+    const home = place.place === "home" ? state.places?.home : null;
+    const counting = !!(place.number || place.question), inside = counting || !!(place.source || place.link || place.place || place.view);
+    const title = counting ? numbers.titleOf(businessId, place) : source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
+    const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
+    const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
+    const problem = inside && !counting && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: counting ? "Numbers" : "Data", onClick: () => open(counting ? { section: "numbers" } : {}) }) } : { title, glyph: "database" }),
+      inside || !numbers ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: [{ value: "sources", label: "Sources" }, { value: "numbers", label: "Numbers" }],
+        onChange: (section) => open(section === "numbers" ? { section } : {}) })),
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
+        counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
+        : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+        waiting ? h(ui.Skeleton, { layout: "list" })
+          : problem ? h(ui.Failure, { message: problem, retry: () => store.load(businessId, { loading: permissions.loading, places: permissions.places, force: true }) })
+          : place.view === "snowflake" ? h(ui.Stack, { gap: 4 }, ui.Paragraph("Black 4 reads your Snowflake metrics where they are and never changes anything. Ask whoever runs Snowflake for a service user with a read-only role."),
+              h(SnowflakeForm, { businessId, state, onSaved: (name) => open({ place: name }), onCancel: () => open({}) }))
+          : source ? h(SourceDetail, { key: source.sourceKey, ...shared, source })
+          : link ? h(LinkDetail, { key: link.linkId, link, openExternal })
+          : connection ? h(PlaceDetail, { key: connection.name, ...shared, connection })
+          : home ? h(HomeDetail, { home })
+          : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
+          : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
+              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" }))))));
+  }
+  return { DataView };
+}
+
+// ---- Black 4 You: the signed-in person, their agents and keys, in plain words ----
+// Zero React, zero network. Everything here is the person's own; Platform Control
+// decides what they may read or change.
+
+/** What has no tool yet opens this person's profile in the browser, at the part it names. */
+const youProfileUrl = (part) => `${BLACK4_PANEL_ORIGIN}/profile${part ? `#${part}` : ""}`;
+const youSame = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+
+/** The person's role at one business, as Black 4 names it. It is read from what they may do, which is all a sign-in says. */
+export function youRole(business) {
+  const held = Array.isArray(business?.permissions) ? business.permissions : [];
+  if (business?.admin) return "Admin";
+  if (held.includes("reviews:approve")) return "Reviewer";
+  return held.includes("reviews:approve-own") ? "Teammate" : "Viewer";
+}
+
+/** The businesses a person works at, the one this screen is on first. Staff have every business, so there is no list. */
+export function youBusinesses(me, businessId) {
+  return (Array.isArray(me?.businesses) ? me.businesses : []).filter((b) => b?.businessId)
+    .map((b) => ({ id: b.businessId, name: b.name || "Business", role: youRole(b), jobTitle: b.jobTitle || null, here: b.businessId === businessId }))
+    .sort((a, b) => Number(b.here) - Number(a.here) || a.name.localeCompare(b.name));
+}
+
+export const youShortKey = (key) => `${String(key ?? "").slice(0, 8)}…${String(key ?? "").slice(-4)}`;
+
+/** Where an agent works. Staff only have this business's name here, so the rest are counted, never left out. */
+function youPlaces(ids, names) {
+  const more = (Array.isArray(ids) ? ids.length : 0) - names.length;
+  if (more <= 0) return names.join(", ") || null;
+  return names.length ? `${names.join(", ")} and ${more} more` : toolsPlural(more, "business", "businesses");
+}
+const youStatusLine = (status) => status.id === "waiting" ? "Until you accept, it keeps working as it did before." : status.more ?? status.detail;
+
+/** The agents that work for this person, with what they say about themselves: asking, working, then stopped. */
+export function youAgents(bindings, { email, businesses = [], nameOf = () => null } = {}) {
+  const places = businesses.map((b) => ({ id: b.businessId ?? b.id, name: b.name }));
+  const groups = { asking: [], working: [], stopped: [] };
+  for (const binding of Array.isArray(bindings) ? bindings : []) {
+    if (!binding?.agentKey || binding.worksFor === "team" || !youSame(binding.principal?.email, email)) continue;
+    const view = bindingView(binding, { businesses: places, viewerEmail: email, people: [] });
+    const asking = binding.worksFor === "person" && binding.delegated && !binding.acceptedAt && !binding.revokedAt;
+    groups[binding.revokedAt ? "stopped" : asking ? "asking" : "working"].push({
+      key: binding.agentKey, binding, asking, name: nameOf(binding.agentKey) || binding.label || `Agent ${youShortKey(binding.agentKey)}`,
+      stopped: !!binding.revokedAt, where: youPlaces(binding.businessIds, view.worksFor.places),
+      setUp: binding.delegated ? `Set up for you by ${binding.builtByName || "an admin"}` : "Set up by you",
+      statusLine: youStatusLine(view.status), state: { waiting: "Waiting for you", later: "Not in effect yet", revoked: "Stopped" }[view.status.id] ?? view.status.label, canUse: view.canUse.line, items: view.canUse.items, personal: binding.worksFor === "person" && !binding.revokedAt ? binding.personalAccess ?? null : null });
+  }
+  for (const list of Object.values(groups)) list.sort((a, b) => a.name.localeCompare(b.name));
+  return groups;
+}
+
+/** The Buzz keys linked to this person, this computer's own first, with the agents that have signed in with each. */
+export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
+  return (Array.isArray(links) ? links : []).filter((link) => link?.linkId && !link.revokedAt).map((link) => ({
+    id: link.linkId, key: link.ownerKey, here: youSame(link.ownerKey, viewer), name: link.label || "Buzz account", linkedAt: link.linkedAt, lastUsedAt: link.lastUsedAt,
+    agents: (Array.isArray(link.agents) ? link.agents : []).map((agent) => ({ key: agent.agentKey, name: nameOf(agent.agentKey) || agent.agentLabel || `Agent ${youShortKey(agent.agentKey)}`,
+      lastUsedAt: agent.lastUsedAt, blocked: !!agent.blocked })).sort((a, b) => Number(a.blocked) - Number(b.blocked) || String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? ""))),
+  })).sort((a, b) => Number(b.here) - Number(a.here) || String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? "")));
+}
+
+const YOU_ACCOUNTS = Object.freeze([
+  { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
+  { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
+]);
+/** The person's own accounts, connected or not. */
+export function youAccounts(connections) {
+  return YOU_ACCOUNTS.map((account) => {
+    const held = (Array.isArray(connections) ? connections : []).find((c) => c?.provider === account.provider);
+    return { ...account, email: held?.email ?? null, status: !held ? "none" : held.needsReconnect ? "attention" : "active",
+      access: held ? held.writesEnabled ? "Read and edit" : "Read only" : null };
+  });
+}
+
+/** A failed call as one sentence a person can act on. */
+export function youProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "agent_binding_changed") return "This agent changed since you opened it. Look at it again.";
+  if (code === "personal_app_approval_required") return "Buzz isn't allowed to use your own accounts. You can allow it under AI apps in your profile.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 You: the person's own records, and the few changes they make here ----
+// These belong to the person, not to a business, so one copy serves every business they open.
+
+/** `email` is who is signed in. `keysChanged` tells the rest of Core that a linked key was removed. */
+function youTabStore(call, { email = null, keysChanged = () => {} } = {}) {
+  let revision = 0;
+  const listeners = new Set(), inflight = new Map();
+  const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
+    // Reading these lets Buzz use them, so nothing asks until the person does.
+    accounts: null, accountsError: null, accountsLoading: false, busy: null, notice: null };
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
+  /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
+  const read = async (kind, force, run) => {
+    const running = inflight.get(kind);
+    if (running && !force) return running;
+    if (state[kind] && !force) return undefined;
+    const job = (async () => {
+      await running?.catch(() => {});
+      try { state[kind] = await run(); state[`${kind}Error`] = null; }
+      catch (error) { state[`${kind}Error`] = youProblem(error); }
+    })();
+    inflight.set(kind, job);
+    try { return await job; } finally { if (inflight.get(kind) === job) inflight.delete(kind); emit(); }
+  };
+  const list = (value, what) => { if (!Array.isArray(value)) throw new Error(`Black 4 couldn't read ${what}.`); return value; };
+
+  const loadMe = (force) => read("me", force, async () => {
+    const me = await ask("whoami");
+    if (!me?.email) throw new Error("Black 4 couldn't read who you are.");
+    return me;
+  });
+  const loadKeys = (force) => read("keys", force, async () => list((await ask("list_agent_owner_keys"))?.links, "your Buzz keys"));
+  const loadAgents = (force) => read("agents", force, async () => list((await ask("list_agent_bindings", { personEmail: email, includeRevoked: true }))?.bindings, "your agents"));
+  const load = ({ force = false } = {}) => Promise.all([loadMe(force), loadKeys(force), loadAgents(force)]);
+
+  /** One change at a time. Whatever happens, the screen then shows what Black 4 has now. */
+  const change = async (key, run, reload) => {
+    if (state.busy) return false;
+    state.busy = key; state.notice = null; emit();
+    try { state.notice = { tone: "done", text: await run() }; return true; }
+    catch (error) { state.notice = { tone: "problem", text: youProblem(error) }; return false; }
+    finally { await reload(true).catch(() => {}); state.busy = null; emit(); }
+  };
+
+  return {
+    state, load,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    async loadAccounts() {
+      state.accountsLoading = true; emit();
+      try { await read("accounts", true, async () => list((await ask("list_personal_connections"))?.connections, "your accounts")); }
+      finally { state.accountsLoading = false; emit(); }
+    },
+    /** Says yes to exactly the setup the person was shown; a newer one is refused and read again. */
+    accept: (agent) => change(`accept:${agent.key}`, async () => {
+      await ask("set_agent_binding", { agentKey: agent.key, worksFor: "person", accept: true, revision: agent.binding.revision });
+      return `${agent.name} now works for you.`;
+    }, loadAgents),
+    stop: (agent) => change(`stop:${agent.key}`, async () => {
+      await ask("revoke_agent_binding", { agentKey: agent.key });
+      return `${agent.name} is stopped.`;
+    }, loadAgents),
+    removeKey: (key) => change(`key:${key.id}`, async () => {
+      await ask("revoke_agent_access", { linkId: key.id });
+      if (key.here) keysChanged();
+      return `${key.name} is no longer linked to you.`;
+    }, loadKeys),
+    blockAgent: (agent) => change(`block:${agent.key}`, async () => {
+      await ask("revoke_agent_access", { agentKey: agent.key });
+      return `${agent.name} is blocked.`;
+    }, loadKeys),
+    dismiss() { state.notice = null; emit(); },
+  };
+}
+
+// ---- Black 4 You: who you are here, the agents that act for you, and your own accounts ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function youTabScreens(React, store, { viewer = () => null, nameOf = () => null, openSettings = () => {} } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const person = (name) => h(ui.Avatar, { name });
+  const bot = (name) => h(ui.Avatar, { name, shape: "squircle" });
+  const used = (at) => at ? `Last used ${reviewsTabFormatAge(at)}` : "Not used yet";
+
+  /** A change that takes access away says what happens, then asks once more. */
+  function Confirm({ title, line, action, keep = "Keep it", trigger, onConfirm }) {
+    const [asking, setAsking] = React.useState(false), busy = !!store.state.busy;
+    if (!asking) return h(ui.Actions, null, small(trigger, () => setAsking(true), { variant: "ghost", disabled: busy }));
+    return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ui.Line(line),
+      h(ui.Actions, null, small(action, () => { setAsking(false); onConfirm(); }, { variant: "destructive", disabled: busy }), small(keep, () => setAsking(false)))));
+  }
+  function Messages() {
+    const { notice } = store.state;
+    return !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: store.dismiss, retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" });
+  }
+  const part = (value, error, draw) => error ? h(ui.Failure, { message: error, retry: () => store.load({ force: true }) }) : !value ? h(ui.Skeleton, { layout: "list" }) : draw();
+
+  function Accounts({ openExternal }) {
+    const { accounts, accountsError, accountsLoading } = store.state;
+    const manage = small("Manage in your profile", () => openExternal(youProfileUrl("personal-accounts")));
+    const logo = (a) => { const found = bindingToolLogo(a.provider, a.label, a.provider); return found?.src ? h(ui.LogoTile, { src: found.src, size: 32, title: a.label }) : h(ui.GlyphTile, { glyph: "key", label: a.label }); };
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Your own accounts", subtitle: "Your own email, calendar and files. Admins at your company never see them." }),
+      accountsError ? h(React.Fragment, null, ui.Line(accountsError, { role: "alert", danger: true }), h(ui.Actions, null, small("Try again", store.loadAccounts, { loading: accountsLoading }), manage))
+        : !accounts ? h(React.Fragment, null, ui.Line("Showing them here also lets Black 4 in Buzz use them. You can turn that off under AI apps in your profile."),
+            h(ui.Actions, null, small("Show my accounts", store.loadAccounts, { loading: accountsLoading }), manage))
+        : h(React.Fragment, null,
+            h(ui.Group, null, ...youAccounts(accounts).map((a) => h(ui.Row, { key: a.provider, icon: logo(a), title: a.label,
+              description: a.status === "none" ? a.what : a.status === "attention" ? `${a.email} stopped working. Sign in again to fix it.` : a.email,
+              trailing: a.status === "active" ? ui.Value(a.access) : small(a.status === "none" ? "Connect" : "Reconnect", () => openExternal(youProfileUrl("personal-accounts"))) }))),
+            h(ui.Actions, null, small("Check again", store.loadAccounts, { loading: accountsLoading }), manage)));
+  }
+
+  function Overview({ businessId, agents, keys, open, openExternal }) {
+    const { me, meError, keysError, agentsError } = store.state;
+    const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
+    const agentRow = (agent) => h(ui.SelectRow, { key: agent.key, avatar: bot(agent.name), title: agent.name, quiet: agent.stopped,
+      subtitle: agent.asking ? `${agent.setUp}. It's waiting for you to accept.` : agent.where || agent.canUse,
+      meta: agent.asking || agent.stopped ? undefined : agent.state, onOpen: () => open({ agent: agent.key }) });
+    return h(ui.Stack, { gap: "section" },
+      part(me, meError, () => h(ui.Stack, { gap: 2 },
+        h(ui.Group, null, h(ui.Row, { icon: person(name), title: name,
+          description: [me.name ? me.email : null, me.jobTitle].filter(Boolean).join(" · ") || undefined,
+          trailing: me.kind === "staff" ? ui.Value("Black 4 staff") : places.length === 1 ? ui.Value(places[0].role) : undefined })),
+        h(ui.Actions, null, small("Edit job title", () => openExternal(youProfileUrl()))))),
+      places.length > 1 ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where you work" }),
+        h(ui.Group, null, ...places.map((b) => h(ui.Row, { key: b.id, title: b.name, description: [b.here ? "Open now" : null, b.jobTitle].filter(Boolean).join(" · ") || undefined, trailing: ui.Value(b.role) })))) : null,
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Agents that work for you", subtitle: "An agent never gets more access than you have." }),
+        part(store.state.agents, agentsError, () => h(ui.Stack, { gap: 4 },
+          agents.asking.length ? h(ui.ListGroup, { label: "Waiting for you", count: agents.asking.length, tone: "attention" }, ...agents.asking.map(agentRow)) : null,
+          agents.working.length ? h(ui.ListGroup, null, ...agents.working.map(agentRow)) : null,
+          !agents.asking.length && !agents.working.length ? ui.Line("None yet. An agent you set up in Buzz, or one an admin sets up for you, shows here.") : null,
+          agents.stopped.length ? h(ui.Disclosure, { title: `Stopped (${agents.stopped.length})` }, h(ui.ListGroup, null, ...agents.stopped.map(agentRow))) : null))),
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Your Buzz keys", subtitle: "Your agents on a linked key act as you in Black 4." }),
+        part(store.state.keys, keysError, () => h(React.Fragment, null,
+          keys.length ? h(ui.ListGroup, null, ...keys.map((key) => h(ui.SelectRow, { key: key.id, avatar: h(ui.GlyphTile, { glyph: "key", label: key.name }), title: key.name,
+            subtitle: [key.here ? "The one you're using now" : null, key.agents.length ? toolsPlural(key.agents.length, "agent", "agents") : "No agents", used(key.lastUsedAt)].filter(Boolean).join(" · "), onOpen: () => open({ key: key.id }) })))
+            : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
+          keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
+      h(Accounts, { openExternal }));
+  }
+
+  function AgentDetail({ agent, openExternal }) {
+    const busy = !!store.state.busy, accounts = { allowed: "It can use them.", pending: "Waiting for you to allow it.", revoked: "You turned this off.", }[agent.personal];
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null,
+        h(ui.Row, { icon: bot(agent.name), title: agent.state, description: agent.statusLine ?? used(agent.binding.lastUsedAt) }),
+        agent.where ? h(ui.Row, { title: "Where it works", description: agent.where }) : null,
+        h(ui.Row, { title: "What it can use", description: agent.canUse }),
+        h(ui.Row, { title: agent.setUp, description: reviewsTabFormatAge(agent.binding.createdAt) || undefined }),
+        accounts ? h(ui.Row, { title: "Your own accounts", description: accounts, trailing: small("Change", () => openExternal(youProfileUrl("personal-apps"))) }) : null),
+      agent.asking ? h(ui.Stack, { gap: 2 },
+        ui.Paragraph("If you accept, it can use the company tools above as soon as it's next asked something. Your own email, calendar and files stay closed to it until you allow them in your profile."),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading: store.state.busy === `accept:${agent.key}`, onClick: () => store.accept(agent) }, "Accept"))) : null,
+      agent.stopped ? null : h(Confirm, { trigger: agent.asking ? "Decline" : "Stop this agent", title: agent.asking ? `Decline ${agent.name}?` : `Stop ${agent.name}?`, action: agent.asking ? "Decline" : "Stop it",
+        keep: agent.asking ? "Not now" : "Keep it", line: "Black 4 refuses it everywhere from its next request. Only Black 4 can turn it back on.", onConfirm: () => store.stop(agent) }));
+  }
+
+  function KeyDetail({ item, back }) {
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { title: youShortKey(item.key),
+        description: [item.here ? "The one you're using now" : null, used(item.lastUsedAt)].filter(Boolean).join(" · ") })),
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Agents that have used it", subtitle: "They act as you, unless they work for someone else." }),
+        item.agents.length ? h(ui.Stack, { gap: 4 }, ...item.agents.map((agent) => h(ui.Stack, { key: agent.key, gap: 2 },
+          h(ui.Group, null, h(ui.Row, { icon: bot(agent.name), title: agent.name, description: agent.blocked ? "Blocked. Black 4 refuses it." : used(agent.lastUsedAt) })),
+          agent.blocked ? null : h(Confirm, { trigger: `Block ${agent.name}`, title: `Block ${agent.name}?`, action: "Block it",
+            line: "Black 4 refuses it everywhere from its next request. This can't be undone: to use Black 4 again it needs a new key.", onConfirm: () => store.blockAgent(agent) })))) : ui.Line("No agent has used this key yet.")),
+      h(Confirm, { trigger: "Remove this key", title: `Remove ${item.name}?`, action: "Remove it",
+        line: `${item.here ? "This is the key you're using now. " : ""}Every agent on it loses Black 4 from its next request. You can link it again in Settings, under Black 4.`, onConfirm: () => void store.removeKey(item).then((removed) => { if (removed) back(); }) }));
+  }
+
+  function YouView({ businessId, business, params = {}, openExternal, registerCommands }) {
+    useStore();
+    const { state } = store;
+    const [place, setPlace] = React.useState(() => params.agent ? { agent: params.agent } : params.key ? { key: params.key } : {});
+    React.useEffect(() => { void store.load(); }, []);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: false, getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place]);
+    const open = (next) => { store.dismiss(); setPlace(next); };
+    const named = (key) => nameOf(key)?.name || null;
+    const businesses = Array.isArray(state.me?.businesses) ? state.me.businesses : business ? [business] : [];
+    const agents = youAgents(state.agents, { email: state.me?.email, businesses, nameOf: named });
+    const keys = youKeys(state.keys, { viewer: viewer(), nameOf: named });
+    const agent = place.agent ? Object.values(agents).flat().find((a) => a.key === place.agent) : null;
+    const item = place.key ? keys.find((k) => k.id === place.key) : null;
+    const inside = !!(place.agent || place.key);
+    const waiting = inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? "You", navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
+      h(ui.PanelBody, { narrow: true }, h(Messages),
+        waiting ? h(ui.Skeleton, { layout: "list" })
+          : agent ? h(AgentDetail, { key: agent.key, agent, openExternal })
+          : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
+          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
+          : h(Overview, { businessId, agents, keys, open, openExternal })));
+  }
+  return { YouView };
+}
+
+// ---- Black 4 Company: who is at the business, in a person's words -----------
+// Zero React, zero network. Platform Control decides who may change people; this
+// only chooses what to show and checks what is typed before anything is sent.
+
+/** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
+
+/** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
+export const COMPANY_ROLES = Object.freeze([
+  { id: "business-admin", name: "Admin", a: "an Admin", summary: "Runs the account: people, tools, billing and every Review.",
+    can: "Invite and remove people, connect tools, manage billing, approve any Review, and do everything the other roles can.", cannot: null },
+  { id: "business-reviewer", name: "Reviewer", a: "a Reviewer", summary: "Works with agents and approves any Review.",
+    can: "Ask agents for work, edit Context, and approve or send back any Review.", cannot: "Manage people, tools or billing." },
+  { id: "business-teammate", name: "Teammate", a: "a Teammate", summary: "Works with agents and decides only their own Reviews.",
+    can: "Ask agents for work, edit Context, and approve or send back Reviews that are theirs.", cannot: "Decide other people's Reviews, or manage people, tools or billing." },
+  { id: "business-viewer", name: "Viewer", a: "a Viewer", summary: "Sees results and Reviews. Changes nothing.",
+    can: "Read Context, data and Reviews.", cannot: "Ask agents for work, decide Reviews or change anything." },
+]);
+const companyRole = (slug) => COMPANY_ROLES.find((role) => role.id === slug) ?? null;
+const companyRoleName = (slug) => companyRole(slug)?.name ?? "No role yet";
+const companyEmail = (value) => String(value ?? "").trim().toLowerCase();
+
+/** Addresses typed or pasted together: commas, semicolons, spaces or new lines. */
+export function companyEmails(text) {
+  const all = [...new Set(String(text ?? "").split(/[\s,;]+/).map(companyEmail).filter(Boolean))];
+  const good = (value) => value.length <= 256 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+  return { valid: all.filter(good), invalid: all.filter((value) => !good(value)) };
+}
+
+const companyDay = (iso) => {
+  const at = new Date(iso ?? "");
+  return Number.isFinite(at.getTime()) ? at.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+};
+const COMPANY_OPEN_INVITATION = new Set(["pending", "verifying", "expired", "accepted"]);
+function companyInvitationWords(invitation) {
+  const until = companyDay(invitation.expiresAt);
+  if (invitation.status === "pending") return until ? `Invited. The link works until ${until}.` : "Invited";
+  if (invitation.status === "accepted") return "Accepted. They join when they first sign in.";
+  if (invitation.status === "expired") return "The invitation expired. Send it again for a new one.";
+  return "Black 4 is still confirming this invitation.";
+}
+
+/** The company's people as the screen lists them. Agents that hold a seat are on Team Agents, not here.
+ * `null` until the list has been read, so nothing unread looks like an empty company. */
+export function companyPeople(access, viewerEmail = null) {
+  if (!Array.isArray(access?.memberships) || !Array.isArray(access?.invitations)) return null;
+  const me = companyEmail(viewerEmail);
+  const members = access.memberships.filter((m) => m?.id && !m.agent && m.status !== "inactive");
+  const admins = members.filter((m) => m.status === "active" && m.roleSlug === "business-admin");
+  const people = members.map((m) => {
+    const you = !!me && companyEmail(m.email) === me;
+    const leaving = m.status === "removal_pending";
+    return { id: m.id, userId: m.workosUserId, email: m.email, name: m.name?.trim() || m.email, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), jobTitle: m.jobTitle?.trim() || null,
+      you, leaving, onlyAdmin: admins.length === 1 && admins[0].id === m.id, editable: m.status === "active" && !you,
+      seen: leaving ? "Being removed" : m.status !== "active" ? "Joining" : m.lastSignInAt ? `Signed in ${reviewsTabFormatAge(m.lastSignInAt)}` : "Hasn't signed in yet" };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  const invited = access.invitations.filter((i) => i?.id && i.status !== "revoked").map((i) => ({ id: i.id, email: i.email, role: i.roleSlug, roleName: companyRoleName(i.roleSlug),
+    status: i.status, words: companyInvitationWords(i), tools: i.tools ?? { all: true, allowed: [] }, jobTitle: i.jobTitle?.trim() || null, canResend: ["pending", "expired"].includes(i.status) }))
+    .sort((a, b) => a.email.localeCompare(b.email));
+  return { people, invited, hasAdmin: admins.length > 0 || invited.some((i) => i.role === "business-admin" && ["pending", "accepted"].includes(i.status)) };
+}
+
+/** The connected tools a person can be given, without Black 4's own warehouse. `null`: they couldn't be read. */
+const companyTools = (access) => Array.isArray(access?.toolAccess?.tools)
+  ? access.toolAccess.tools.filter((tool) => tool?.connectionId && tool.provider !== "mdw-warehouse").map((tool) => ({ id: tool.connectionId, provider: tool.provider, label: toolsName(tool.label) })) : null;
+
+/** Which tools a choice gives, named. An unread list is never shown as none. */
+export function companyToolWords(selection, tools) {
+  if (!selection || selection.all) return "Every connected tool, now and later";
+  const ids = selection.allowed ?? [];
+  if (!ids.length) return "No tools yet";
+  const names = (tools ?? []).filter((tool) => ids.includes(tool.id)).map((tool) => `${tool.label}${(selection.warehouseOnly ?? []).includes(tool.id) ? " (reports only)" : (selection.readOnly ?? []).includes(tool.id) ? " (read only)" : ""}`);
+  return names.length ? names.join(", ") : toolsPlural(ids.length, "tool", "tools");
+}
+/** One member's tools, from their own setting and their groups'. */
+function companyMemberTools(access, userId) {
+  const tools = companyTools(access);
+  if (!tools) return null;
+  const given = tools.map((tool) => ({ ...tool, words: toolsPeople(access, tool.id)?.find((p) => p.id === userId)?.words ?? "No access" })).filter((tool) => tool.words !== "No access");
+  return { total: tools.length, given };
+}
+
+/** Why an invitation can't go to these addresses as typed, or null. `answering`: the address that asked to join. */
+export function companyInviteProblem(list, { valid, invalid }, answering = null) {
+  if (invalid.length) return `Check ${invalid.join(", ")}. Each needs to be a full email address.`;
+  const here = valid.filter((email) => list?.people.some((p) => companyEmail(p.email) === email));
+  if (here.length) return `${here.join(", ")} ${here.length === 1 ? "is" : "are"} already in the company.`;
+  const waiting = valid.filter((email) => email !== companyEmail(answering) && list?.invited.some((i) => companyEmail(i.email) === email && COMPANY_OPEN_INVITATION.has(i.status)));
+  if (waiting.length) return `${waiting.join(", ")} ${waiting.length === 1 ? "has" : "have"} already been invited. You can send an invitation again from the list.`;
+  return null;
+}
+
+const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
+/** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
+export function companyPlace(params = {}, manage = false) {
+  const { section, view, person, invitation, request, brand, item } = params;
+  if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
+  if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
+  if (section === "roles" || !manage) return { section: "roles" };
+  return person ? { person } : invitation ? { invitation } : request ? { request } : view === "invite" ? { view } : {};
+}
+const companyWebUrl = (businessId, query = {}) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/settings?${new URLSearchParams({ tab: "people", ...query })}`;
+
+/** A failed call as one sentence a person can act on. */
+export function companyProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "offline") return "Black 4 couldn't confirm that. Check the list below before you try again.";
+  if (code === "customer_admin_required") return "Your role doesn't include managing people. Ask an admin at your company.";
+  if (code === "customer_invitation_outcome_unknown") return "Black 4 is still confirming an earlier invitation to this address. It won't be sent twice.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Company: the people, who asked to join, and one change at a time ----
+// Every read and change is Platform Control's, under the signed-in person.
+
+/** `onChange(businessId)` runs after people change, for other screens that show who can do what. */
+function companyTabStore(call, { onChange = () => {} } = {}) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, reading: 0, busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+
+  /** Reads everything again. Only the newest read counts: an older one may have been answered before a change. */
+  async function load(businessId) {
+    const s = stateOf(businessId), read = ++s.reading;
+    emit();
+    const [access, asked] = await Promise.allSettled([ask("list_customer_access", { businessId }), ask("list_access_requests", { businessId })]);
+    if (read !== s.reading) return;
+    if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) { s.access = access.value; s.error = null; }
+    else {
+      const offline = (access.reason?.serverCode ?? access.reason?.code) === "offline";
+      s.error = access.reason && !offline ? companyProblem(access.reason) : "Black 4 couldn't read who is at this company. Try again.";
+    }
+    if (asked.status === "fulfilled" && Array.isArray(asked.value?.requests)) { s.requests = asked.value.requests; s.requestsError = null; }
+    else s.requestsError = "Black 4 couldn't check who asked to join.";
+    emit();
+  }
+
+  /** One change at a time. However it ends, the list is read again, so the screen shows what is true. */
+  async function change(businessId, key, run) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    let outcome;
+    try { outcome = { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
+    await load(businessId);
+    s.busy = null; emit();
+    try { onChange(businessId); } catch {}
+    return outcome;
+  }
+
+  return {
+    stateOf, load,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    /** Sends each invitation in turn and reports the ones that didn't go. Losing the connection stops the rest,
+     * and an address that then shows as invited did go: the answer was lost, not the invitation. */
+    async invite(businessId, { emails, role, tools, jobTitle = "", request = null }) {
+      const failed = [], lost = [];
+      const s = stateOf(businessId);
+      const result = await change(businessId, "invite", async () => {
+        for (const [at, email] of emails.entries()) {
+          const answers = request && companyEmail(request.email) === email;
+          // Someone who was invited and then asked to join gets the email again, with the role chosen now.
+          const again = answers && (s.access?.invitations ?? []).some((i) => companyEmail(i.email) === email && ["pending", "expired"].includes(i.status));
+          try {
+            await ask("invite_customer_admin", { businessId, email, role, tools, ...(jobTitle.trim() ? { jobTitle: jobTitle.trim() } : {}),
+              ...(answers ? { accessRequestId: request.id } : {}), ...(again ? { resend: true } : {}) });
+          } catch (error) {
+            if ((error?.serverCode ?? error?.code) === "offline") { lost.push({ email, again }); failed.push(...emails.slice(at + 1).map((left) => ({ email: left, text: "Not sent yet." }))); break; }
+            failed.push({ email, text: companyProblem(error) });
+          }
+        }
+      });
+      if (!result.ok) return { ok: false, failed: [] };
+      for (const { email, again } of lost) {
+        // One that was already on the list proves nothing about this send.
+        if (again || !s.access?.invitations.some((i) => companyEmail(i.email) === email && i.status === "pending")) failed.unshift({ email, text: "Black 4 couldn't confirm this one. Check the list before you send it again." });
+      }
+      const sent = emails.filter((email) => !failed.some((f) => f.email === email));
+      s.notice = failed.length ? { tone: "problem", text: failed.map((f) => `${f.email}: ${f.text}`).join(" ") }
+        : { tone: "done", text: sent.length === 1 ? `Invited ${sent[0]} as ${companyRole(role).a}.` : `Invited ${sent.length} people as ${companyRoleName(role)}s.` };
+      emit();
+      return { ok: !failed.length, failed };
+    },
+    resend: (businessId, invitation) => change(businessId, `resend:${invitation.id}`, async (s) => {
+      await ask("invite_customer_admin", { businessId, email: invitation.email, resend: true });
+      s.notice = { tone: "done", text: `Sent ${invitation.email} their invitation again.` };
+    }),
+    cancelInvitation: (businessId, invitation) => change(businessId, `cancel:${invitation.id}`, async (s) => {
+      await ask("revoke_customer_access", { businessId, invitationId: invitation.id });
+      s.notice = { tone: "done", text: `Cancelled ${invitation.email}'s invitation. Their link no longer works.` };
+    }),
+    decline: (businessId, request) => change(businessId, `decline:${request.id}`, async (s) => {
+      await ask("decline_access_request", { businessId, requestId: request.id });
+      s.notice = { tone: "done", text: `Declined ${request.email}'s request.` };
+    }),
+    setRole: (businessId, person, role) => change(businessId, `role:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, role });
+      s.notice = { tone: "done", text: `${person.name} is now ${companyRole(role).a}.` };
+    }),
+    remove: (businessId, person) => change(businessId, `remove:${person.id}`, async (s) => {
+      const done = await ask("revoke_customer_access", { businessId, membershipId: person.id });
+      const jobs = (done?.offboarding?.jobsTheyOwn ?? []).map((job) => job.name).filter(Boolean);
+      s.notice = { tone: "done", text: `${person.name} no longer has access.${jobs.length ? ` ${jobs.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${jobs.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
+    }),
+    setUp: (businessId) => change(businessId, "setup", async (s) => {
+      await ask("setup_customer_access", { businessId });
+      s.notice = { tone: "done", text: "Company sign-in is ready. Invite its first Admin." };
+    }),
+  };
+}
+
+// ---- Black 4 Company: people, who asked to join, and what each role can do ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+/** What every part of Company asks and says the same way. `state` holds the change under way and its notice. */
+function companyParts(React) {
+  const h = React.createElement, ui = buzzUi(React);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  /** A change that reaches people or their agents, said back before it happens. If it fails, it stays open and says why. */
+  const Confirm = ({ title, lines = [], yes, no = "Cancel", danger = false, state, loading, onYes, onNo }) => {
+    const busy = !!state.busy;
+    return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ...lines.filter(Boolean).map((line, i) => h(React.Fragment, { key: i }, ui.Line(line))),
+      h(Problem, { state }),
+      h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "prominent", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
+  };
+  const Problem = ({ state }) => state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null;
+  return { small, Confirm, Problem };
+}
+
+/** `parts`: the sections that aren't people. Each has `View`, `head(place)` for the places inside it,
+ * `load(businessId, place)` and `dismiss(businessId)`. */
+function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const face = (name) => h(ui.Avatar, { name, size: "compact" });
+
+  function Waiting({ businessId, state, open }) {
+    const requests = companyPending(state.requests);
+    if (state.requestsError) return h(ui.Failure, { message: state.requestsError, retry: () => store.load(businessId) });
+    if (!requests.length) return null;
+    return h(ui.ListGroup, { label: "Asked to join", count: requests.length, tone: "attention" }, ...requests.map((r) => h(ui.SelectRow, { key: r.id, avatar: face(r.email), title: r.email,
+      subtitle: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline", meta: reviewsTabFormatAge(r.askedAt), onOpen: () => open({ request: r.id }) })));
+  }
+
+  function PeopleList({ businessId, state, list, open }) {
+    const [query, setQuery] = React.useState("");
+    const wanted = query.trim().toLowerCase();
+    const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
+    const people = list.people.filter((p) => match(p.name, p.email, p.roleName, p.jobTitle));
+    const invited = list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle));
+    if (!list.people.length && !list.invited.length) {
+      return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
+        h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
+          action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
+    }
+    return h(ui.Stack, { gap: 4 },
+      h(Waiting, { businessId, state, open }),
+      list.people.length + list.invited.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person", value: query, onChange: setQuery }) : null,
+      people.length ? h(ui.ListGroup, { label: "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id, avatar: face(p.name), title: p.you ? `${p.name} (you)` : p.name,
+        subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: p.roleName, quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
+      invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id, avatar: face(i.email), title: i.email, subtitle: i.words, meta: i.roleName,
+        onOpen: () => open({ invitation: i.id }) }))) : null,
+      wanted && !people.length && !invited.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
+      ui.Line("Black 4's own team runs the account with you and always has access. Your agents are in Team Agents."));
+  }
+
+  function ToolChoice({ tools, value, onChange, disabled }) {
+    const way = value.all ? "all" : "some";
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Tools they can use", subtitle: "Their agents get the same access they do." }),
+      h(ui.ChoiceCards, { label: "Tools they can use", value: way, disabled, onChange: (id) => onChange(id === "all" ? { all: true, allowed: [] } : { all: false, allowed: [] }),
+        options: [{ id: "some", title: "Only the tools you pick", description: "Start with none and add the ones they need." }, { id: "all", title: "Every connected tool", description: "Including any connected later." }] }),
+      way === "all" ? null : !tools ? ui.Line("Black 4 couldn't read your tools just now. You can give them tools after they join.")
+        : !tools.length ? ui.Line("No tools are connected yet.")
+        : h(ui.ListGroup, null, ...tools.map((tool) => {
+          const picked = value.allowed.includes(tool.id), logo = bindingToolLogo(tool.id, tool.label, tool.provider);
+          const toggle = () => { if (!disabled) onChange({ all: false, allowed: picked ? value.allowed.filter((id) => id !== tool.id) : [...value.allowed, tool.id] }); };
+          return h(ui.SelectRow, { key: tool.id, avatar: logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: tool.label }) : h(ui.GlyphTile, { glyph: "key", label: tool.label }),
+            title: tool.label, picked, pickLabel: `Give them ${tool.label}`, onPick: toggle, onOpen: toggle });
+        })));
+  }
+
+  function Invite({ businessId, state, list, request, open, onDraft }) {
+    const [text, setText] = React.useState(request?.email ?? ""), [jobTitle, setJobTitle] = React.useState("");
+    const [role, setRole] = React.useState(list.hasAdmin ? null : "business-admin"), [tools, setTools] = React.useState({ all: false, allowed: [] });
+    const [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy, known = companyTools(state.access);
+    const emails = request ? { valid: [companyEmail(request.email)], invalid: [] } : companyEmails(text);
+    const problem = companyInviteProblem(list, emails, request?.email);
+    const draft = request ? !!role || !!jobTitle.trim() : !!text.trim() || !!jobTitle.trim();
+    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const change = (set) => (value) => { setAsking(null); set(value); };
+    const decline = async () => { if ((await store.decline(businessId, request)).ok) open({}, { keepNotice: true }); };
+    const send = async () => {
+      const result = await store.invite(businessId, { emails: emails.valid, role, tools, jobTitle, request });
+      if (result.ok) return open({}, { keepNotice: true });
+      setAsking(null);
+      // Only the ones that didn't go stay in the form, so sending again never repeats one that did.
+      if (!request && result.failed.length) setText(result.failed.map((f) => f.email).join("\n"));
+    };
+    const who = emails.valid.join(", "), chosen = companyRole(role);
+    return h(ui.Stack, { gap: 4 },
+      request ? h(ui.Group, null, h(ui.Row, { icon: face(request.email), title: request.email, description: request.note?.trim() ? `“${request.note.trim()}”` : `Asked to join ${reviewsTabFormatAge(request.askedAt)}` }))
+        : h(ui.TextField, { label: "Email", rows: 2, value: text, disabled: busy, placeholder: "name@company.com", autoFocus: true, onChange: change(setText),
+            description: "Add several by putting a comma between them.", error: asking || !/[\s,;]$|\.[a-z]{2,}$/i.test(text) ? undefined : problem ?? undefined }),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role", subtitle: list.hasAdmin ? undefined : "The first person at a company should be an Admin." }),
+        h(ui.ChoiceCards, { label: "Role", value: role, disabled: busy, onChange: change(setRole), options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })) })),
+      h(ToolChoice, { tools: known, value: tools, onChange: change(setTools), disabled: busy }),
+      h(ui.TextField, { label: "Job title", optional: true, rows: 1, maxLength: 120, value: jobTitle, disabled: busy, placeholder: "Store manager", onChange: change(setJobTitle), description: "Helps agents pitch their answers. It never changes what they can do." }),
+      asking === "decline"
+        ? h(Confirm, { title: `Decline ${request.email}?`, lines: ["They won't be told. They can ask again."], yes: "Decline", no: "Go back", state, loading: state.busy === `decline:${request.id}`, onYes: decline, onNo: () => ask(null) })
+        : asking && chosen && !problem
+        ? h(Confirm, { title: emails.valid.length === 1 ? `Invite ${who} as ${chosen.a}?` : `Invite ${emails.valid.length} people as ${chosen.name}s?`,
+            lines: [emails.valid.length === 1 ? null : `${who}.`, chosen.summary, `Tools: ${companyToolWords(tools, known)}.`, `Black 4 emails ${emails.valid.length === 1 ? "them" : "each of them"} an invitation to ${businessName}. It works for 7 days.`],
+            yes: emails.valid.length === 1 ? "Send invitation" : "Send invitations", no: "Go back", state, loading: state.busy === "invite", onYes: send, onNo: () => ask(null) })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !chosen || !emails.valid.length || !!problem, onClick: () => ask("invite") }, "Continue"),
+            request ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("decline") }, "Decline") : null,
+            !chosen && emails.valid.length ? ui.Caption("Choose a role first.") : null)));
+  }
+
+  function Person({ businessId, state, person, open, openExternal }) {
+    const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
+    const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
+    const tools = companyMemberTools(state.access, person.userId);
+    const remove = async () => { const result = await store.remove(businessId, person); if (result.ok) open({}, { keepNotice: true }); };
+    const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: face(person.name), title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
+        description: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · ") })),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
+        !person.editable || person.onlyAdmin
+          ? ui.Paragraph(`${person.roleName}. ${companyRole(person.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : person.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
+          : h(ui.ChoiceCards, { label: `${person.name}'s role`, value: role ?? person.role, disabled: busy, options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })),
+              onChange: (id) => fresh(id, false) }),
+        next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [`They're ${companyRole(person.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
+          yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
+      person.leaving ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+        !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
+          : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
+        h(ui.Actions, null, small(person.you ? "Change your tools" : "Change their tools", () => openExternal(companyWebUrl(businessId, { view: "data-access", subject: person.userId }))))),
+      !person.editable || person.onlyAdmin ? null : removing
+        ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${person.name === person.email ? "They" : `${person.email}`} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
+            loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: () => fresh(null, false) })
+        : h(ui.Actions, null, small("Remove from company", () => fresh(null, true), { variant: "ghost", disabled: busy })));
+  }
+
+  function Invitation({ businessId, state, invitation, open }) {
+    const [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy;
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const finish = async (work) => { const result = await work; if (result.ok) open({}, { keepNotice: true }); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: face(invitation.email), title: invitation.email, description: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · ") })),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "When they join" }),
+        h(ui.Group, null, h(ui.Row, { title: "Role", description: companyRole(invitation.role)?.summary, trailing: ui.Value(invitation.roleName) }),
+          h(ui.Row, { title: "Tools", description: companyToolWords(invitation.tools, companyTools(state.access)) }))),
+      asking === "resend" ? h(Confirm, { title: `Send ${invitation.email} their invitation again?`, lines: [`They'll join as ${companyRole(invitation.role)?.a ?? "a member"}.`], yes: "Send again", state, loading: state.busy === `resend:${invitation.id}`,
+          onYes: () => finish(store.resend(businessId, invitation)), onNo: () => ask(null) })
+        : asking === "cancel" ? h(Confirm, { title: `Cancel ${invitation.email}'s invitation?`, lines: ["The link in their email stops working. You can invite them again."], yes: "Cancel invitation", no: "Keep it", danger: true, state, loading: state.busy === `cancel:${invitation.id}`,
+          onYes: () => finish(store.cancelInvitation(businessId, invitation)), onNo: () => ask(null) })
+        : h(ui.Actions, null, invitation.canResend ? small("Send again", () => ask("resend"), { disabled: busy }) : null, small("Cancel invitation", () => ask("cancel"), { variant: "ghost", disabled: busy })));
+  }
+
+  function Roles({ list }) {
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Everyone at the company has one role. Their agents can never do more than they can."),
+      ...COMPANY_ROLES.map((role) => {
+        const count = list?.people.filter((p) => p.role === role.id).length;
+        return h(ui.InfoCard, { key: role.id, title: role.name, lead: role.summary, badge: count ? ui.Caption(toolsPlural(count, "person", "people")) : undefined },
+          ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
+      }),
+      ui.Line("Which tools someone can use is set for each person, whatever their role."));
+  }
+
+  function People({ businessId, state, place, open, openExternal, onDraft }) {
+    const list = companyPeople(state.access, viewerEmail);
+    if (!list) return state.error ? null : h(ui.Skeleton, { layout: "list" });
+    if (!state.access.binding) {
+      return h(ui.EmptyState, { glyph: "people", title: "Company sign-in isn't set up yet", frame: "none",
+        description: staff ? `Set it up, then invite ${businessName}'s first Admin. Nobody is emailed yet.` : "Ask Black 4 to turn it on, then you can invite people.",
+        action: staff ? h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "setup", onClick: () => store.setUp(businessId) }, "Set up company sign-in") : undefined });
+    }
+    const shared = { businessId, state, list, open, openExternal };
+    const gone = (title) => h(ui.EmptyState, { title, frame: "none", action: small("All people", () => open({})) });
+    if (place.view === "invite") return h(Invite, { ...shared, request: null, onDraft });
+    if (place.request) {
+      const request = companyPending(state.requests).find((r) => r.id === place.request);
+      return request ? h(Invite, { key: request.id, ...shared, request, onDraft }) : !state.requests && !state.requestsError ? h(ui.Skeleton, { layout: "list" }) : gone("This request has been answered");
+    }
+    if (place.person) {
+      const person = list.people.find((p) => p.id === place.person);
+      return person ? h(Person, { key: person.id, ...shared, person }) : gone("This person isn't in the company any more");
+    }
+    if (place.invitation) {
+      const invitation = list.invited.find((i) => i.id === place.invitation);
+      return invitation ? h(Invitation, { key: invitation.id, ...shared, invitation }) : gone("This invitation isn't open any more");
+    }
+    return h(PeopleList, shared);
+  }
+
+  function CompanyView({ businessId, params = {}, openExternal, openTab, registerCommands }) {
+    useStore();
+    const state = store.stateOf(businessId);
+    const [place, setPlace] = React.useState(() => companyPlace(params, manage));
+    const [draft, setDraft] = React.useState(false);
+    const section = place.section ?? "people", part = parts[section];
+    React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
+    React.useEffect(() => { void part?.load(businessId, place); }, [businessId, section, place.brand]);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: draft, getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place, draft]);
+    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
+    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation
+      ? { title: place.person ? "Person" : place.invitation ? "Invitation" : "Invite", back: "People", to: {} } : null;
+    const ready = !!state.access?.binding, notice = state.notice;
+    // Someone who can't manage people gets no empty People tab.
+    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title: inside.title, hideTrailing: draft, navigation: h(ui.BackButton, { label: inside.back, onClick: () => open(inside.to) }) }
+        : { title: "Company", glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
+      inside || tabs.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: tabs.map((s) => ({ value: s.id, label: s.label })),
+        onChange: (id) => open(id === "people" ? {} : { section: id }) })),
+      // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
+        !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+        section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
+        manage ? null : ui.Line("Admins at your company invite people and change their roles."),
+        section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
+  }
+  return { CompanyView };
+}
+
+// ---- Black 4 Company, Brand: the kit agents work from, in a person's words ---
+// Zero React, zero network. Platform Control keeps the kit and decides who may change it.
+
+/** What this person may do in Company beside people. Every role can read the Brand Kit. */
+export function companyPermissions(account, businessId) {
+  const staff = account?.kind === "staff";
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  return { staff, brand: has("business:manage"), billing: has("billing:view") || has("billing:manage"), billingManage: has("billing:manage") };
+}
+
+const BRAND_RULES = Object.freeze([["identity", "Who you are"], ["voice", "Voice"], ["application", "Using the brand"], ["imagery", "Picture style"], ["layout", "Layout"], ["motion", "Motion"]]);
+const BRAND_STATUS = { approved: "Approved", suggested: "Suggested", observed: "From a source" };
+const BRAND_STATUS_MEANS = { approved: "A person approved it. It wins over everything else.", suggested: "Agents use it. Nobody has approved it yet.", observed: "Black 4 found it on your website or in a file. Nobody has approved it yet." };
+/** Each kind of entry a person can write, and what Black 4 asks for. */
+const BRAND_KINDS = Object.freeze({
+  color: { add: "Add a color", title: "Color", list: "colors", fields: [
+    { id: "name", label: "Name", max: 200, placeholder: "Moss" }, { id: "value", label: "Color", max: 200, placeholder: "#2d7a58" },
+    { id: "role", label: "What it's for", max: 200, placeholder: "Buttons and links" }, { id: "usage", label: "How to use it", max: 2000, rows: 3, optional: true }] },
+  font: { add: "Add a font", title: "Font", list: "typography", fields: [
+    { id: "family", label: "Font", max: 300, placeholder: "Inter" }, { id: "role", label: "What it's for", max: 200, placeholder: "Headlines" },
+    { id: "size", label: "Size", max: 100, optional: true, placeholder: "32px" }, { id: "weight", label: "Weight", max: 100, optional: true, placeholder: "600" }] },
+  rule: { add: "Add guidance", title: "Guidance", list: "rules", fields: [
+    { id: "title", label: "Title", max: 200, placeholder: "Sound like a neighbor" }, { id: "guidance", label: "What agents should do", max: 6000, rows: 6 },
+    { id: "appliesWhen", label: "Only when", max: 500, optional: true, placeholder: "An order is late", description: "Leave it empty if it always applies." }] },
+  file: { title: "Picture", list: "assets", fields: [
+    { id: "role", label: "What it's for", max: 200, placeholder: "Logo for dark backgrounds" }, { id: "usage", label: "How to use it", max: 2000, rows: 3, optional: true }] },
+});
+
+const BRAND_COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl)a?\([\d.,%\s/a-z-]+\))$/i;
+export const brandColorOk = (value) => BRAND_COLOR.test(String(value ?? "").trim());
+/** A color as a small picture, since a screen never sets its own styles. Null for anything that isn't a color. */
+export function brandSwatch(value) {
+  if (!brandColorOk(value)) return null;
+  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x=".5" y=".5" width="23" height="23" rx="5" fill="${String(value).trim()}" stroke="#808080" stroke-opacity=".4"/></svg>`)}`;
+}
+const brandOnDark = (asset) => /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`);
+/** A logo on the background it was made for, whatever theme Buzz is in. Other pictures fill their own frame. */
+function brandPicture(src, asset) {
+  if (!src || asset?.kind !== "logo") return src;
+  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240"><rect width="480" height="240" rx="16" fill="${brandOnDark(asset) ? "#18181b" : "#fff"}"/><image href="${src}" x="40" y="40" width="400" height="160"/></svg>`)}`;
+}
+
+const brandFamily = (type) => String(type?.family ?? "").split(",")[0].replace(/["']/g, "").trim() || "Font";
+const brandFontLine = (type) => [type.role, type.size, type.weight && `weight ${type.weight}`].filter(Boolean).join(" · ");
+const brandAssetName = (asset) => {
+  const role = String(asset?.role ?? "").trim();
+  return !role || /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? String(asset?.name ?? "").trim() || "Picture" : role;
+};
+
+/** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
+export function brandParts(kit) {
+  if (kit?.state !== "recorded") return null;
+  const list = (name) => (Array.isArray(kit[name]) ? kit[name].filter((row) => row?.id) : []);
+  const rules = list("rules"), assets = list("assets"), fonts = list("typography");
+  // What a website read measured is evidence for agents, not something a person wrote or chose.
+  const seen = (row) => row.status === "observed";
+  return {
+    colors: list("colors").filter((color) => color.palette !== false),
+    logos: assets.filter((asset) => asset.kind === "logo"),
+    pictures: assets.filter((asset) => ["image", "example"].includes(asset.kind) && asset.preview),
+    files: assets.filter((asset) => ["guide", "template"].includes(asset.kind)),
+    fonts: fonts.filter((font) => !seen(font)), seenFonts: fonts.filter(seen),
+    rules: BRAND_RULES.map(([id, label]) => ({ id, label, rows: rules.filter((rule) => rule.category === id && !seen(rule)) })).filter((group) => group.rows.length),
+    seenRules: rules.filter(seen),
+  };
+}
+/** What the kit still lacks, in words. */
+export function brandMissing(kit) {
+  const parts = brandParts(kit);
+  if (!parts) return [];
+  return [!parts.logos.length && "a logo", !parts.colors.length && "colors", !parts.fonts.length && !parts.seenFonts.length && "fonts",
+    !parts.rules.some((group) => group.id === "voice") && "how you sound"].filter(Boolean);
+}
+const brandList = (words) => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`);
+
+function brandFind(kit, id) {
+  for (const [kind, { list }] of Object.entries(BRAND_KINDS)) {
+    const entry = (Array.isArray(kit?.[list]) ? kit[list] : []).find((row) => row?.id === id);
+    if (entry) return { kind, entry };
+  }
+  return null;
+}
+const brandEntryName = (kind, entry) => (kind === "font" ? brandFamily(entry) : kind === "file" ? brandAssetName(entry) : String((kind === "rule" ? entry.title : entry.name) ?? "").trim() || BRAND_KINDS[kind].title);
+
+/** Why this entry can't be changed here, or null. Black 4 refuses a change to what a person approved,
+ * and sends long website readings cut short, so saving one would lose the rest. */
+export function brandLocked(kind, entry) {
+  if (entry?.status === "approved") return "approved";
+  return kind === "rule" && entry?.status === "observed" ? "seen" : null;
+}
+
+const brandDraft = (kind, entry) => ({ ...Object.fromEntries(BRAND_KINDS[kind].fields.map(({ id }) => [id, String(entry?.[id] ?? "")])), ...(kind === "rule" ? { category: entry?.category ?? "voice" } : {}) });
+/** What's wrong with what was typed, or null. `entry`: the one being changed. */
+export function brandDraftProblem(kind, draft, kit, entry = null) {
+  const empty = BRAND_KINDS[kind].fields.find((field) => !field.optional && !draft[field.id]?.trim());
+  if (empty) return { field: null, text: `Fill in “${empty.label}” first.` };
+  if (kind === "color" && !brandColorOk(draft.value)) return { field: "value", text: "Use a color code like #2d7a58." };
+  if (entry) return null;
+  // Black 4 would change the one it has instead of adding a second.
+  const same = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+  const taken = kind === "rule" ? kit?.rules?.some((r) => r.category === draft.category && same(r.title, draft.title))
+    : kind === "color" ? kit?.colors?.some((c) => c.palette !== false && same(c.value, draft.value))
+    : kind === "font" ? kit?.typography?.some((t) => same(t.role, draft.role) && same(t.family, draft.family)) : false;
+  return taken ? { field: null, text: "The kit already has this one. Open it to change it." } : null;
+}
+/** What one saved entry sends. Only the fields on the form: Black 4 keeps the rest. */
+export function brandEdit(kind, draft, entry = null) {
+  const fields = Object.fromEntries(BRAND_KINDS[kind].fields.map(({ id }) => [id, draft[id].trim()]));
+  return { [BRAND_KINDS[kind].list]: [{ ...(entry ? { id: entry.id } : {}), ...(kind === "rule" ? { category: draft.category } : {}), ...fields }] };
+}
+
+/** "larkfield.example" as an address Black 4 can read, or null. */
+export function brandWebsite(text) {
+  const typed = String(text ?? "").trim();
+  if (!typed) return null;
+  try {
+    const url = new URL(/^[a-z][a-z\d+.-]*:/i.test(typed) ? typed : `https://${typed}`);
+    return /^https?:$/.test(url.protocol) && url.hostname.includes(".") && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+const brandHost = (url) => String(url ?? "").replace(/^https?:\/\//, "").replace(/\/$/, "");
+const brandSlug = (name) => String(name ?? "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "");
+
+/** What a finished website read found, in words. */
+export function brandFound(found) {
+  if (!found) return "";
+  const parts = [[found.logos, "logo", "logos"], [found.palette, "color", "colors"], [found.fonts, "font", "fonts"], [found.images, "picture", "pictures"]]
+    .filter(([count]) => count > 0).map(([count, one, many]) => toolsPlural(count, one, many));
+  return parts.length ? `Found ${brandList(parts)} on ${toolsPlural(found.pages, "page", "pages")}.` : `Read ${toolsPlural(found.pages, "page", "pages")} and found no logo, colors or fonts.`;
+}
+/** Where a website read stands: "none", "running", "ready" to add, "added", or "failed". */
+const brandReadState = (run) => (!run ? "none" : run.status === "running" ? "running" : run.status !== "succeeded" ? "failed" : run.appliedAt ? "added" : "ready");
+
+const brandWebUrl = (businessId, brand) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context/brand${brand ? `?brand=${encodeURIComponent(brand)}` : ""}`;
+
+export function brandProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "offline") return "Black 4 couldn't confirm that. Check what's here before you try again.";
+  if (["brand_kit_changed", "brand_changed_here", "brand_revision_conflict"].includes(code)) return "Someone changed this while you had it open. Go back and check it, then make your change again.";
+  if (code === "customer_admin_required") return "Your role doesn't include changing the brand. Ask an admin at your company.";
+  if (code === "brand_revision_required") return "You already have a brand with this name.";
+  if (code === "workspace_branding_changed" || code === "workspace_logo_changed") return "Someone changed this while you had it open. It shows the latest now. Try again.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Company, Brand: the kit, its website read, and one change at a time ----
+// Every read and change is Platform Control's, under the signed-in person.
+
+const BRAND_POLL_MS = 4000;
+// Three bytes make four base64 letters, so pieces cut on a multiple of three can be put back together.
+const BRAND_PIECE_BYTES = 3 * 128 * 1024, BRAND_PICTURE_PIECES = 11;
+
+function brandStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { brands: null, brandsError: null, kits: new Map(), signIn: null, signInError: null, pictures: new Map(), reading: { brands: 0, signIn: 0 }, busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  /** One kit: the company's own, or one of its brands'. `run` is undefined until its website read is known. */
+  const kitOf = (businessId, brand) => {
+    const { kits } = stateOf(businessId), key = brand || "";
+    if (!kits.has(key)) kits.set(key, { kit: null, error: null, partial: false, run: undefined, runError: null, reading: 0, runReading: 0 });
+    return kits.get(key);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const scope = (businessId, brand) => ({ businessId, ...(brand ? { brand } : {}) });
+
+  async function loadBrands(businessId) {
+    const s = stateOf(businessId), read = ++s.reading.brands;
+    try {
+      const data = await ask("list_business_brands", { businessId, includeArchived: true });
+      if (!Array.isArray(data?.brands)) throw new Error("Black 4 couldn't read your brands.");
+      if (read !== s.reading.brands) return;
+      s.brands = data.brands; s.brandsError = null;
+    } catch (error) { if (read === s.reading.brands) s.brandsError = readProblem(error, "Black 4 couldn't read your brands. Try again."); }
+    emit();
+  }
+  const readProblem = (error, offline) => ((error?.serverCode ?? error?.code) === "offline" ? offline : brandProblem(error));
+
+  /** The whole kit. Black 4 sends a long one in parts and lists what it left out, so this asks for the rest. */
+  async function loadKit(businessId, brand) {
+    const k = kitOf(businessId, brand), read = ++k.reading;
+    try {
+      const kit = await ask("get_brand_context", scope(businessId, brand));
+      if (!["recorded", "not_recorded"].includes(kit?.state)) throw new Error("Black 4 couldn't read the Brand Kit.");
+      let left = kit.state !== "recorded" ? [] : [...(kit.situations ?? []), ...(kit.omitted?.entries ?? [])].map((row) => row.id);
+      for (let turn = 0; left.length && turn < 6; turn += 1) {
+        const asked = left.slice(0, 100);
+        const more = await ask("get_brand_context", { ...scope(businessId, brand), kitRevision: kit.kitRevision, entryIds: asked }).catch(() => null);
+        if (read !== k.reading) return;
+        const got = new Set();
+        for (const list of ["colors", "typography", "rules", "assets"]) {
+          const rows = (more?.[list] ?? []).filter((row) => asked.includes(row.id));
+          for (const row of rows) got.add(row.id);
+          kit[list] = [...(kit[list] ?? []).filter((row) => !got.has(row.id)), ...rows];
+        }
+        if (!got.size) break;
+        left = left.filter((id) => !got.has(id));
+      }
+      if (read !== k.reading) return;
+      k.kit = kit; k.partial = left.length > 0; k.error = null;
+    } catch (error) { if (read === k.reading) k.error = readProblem(error, "Black 4 couldn't read the Brand Kit. Try again."); }
+    emit();
+  }
+
+  async function loadRun(businessId, brand) {
+    const k = kitOf(businessId, brand), read = ++k.runReading;
+    try {
+      const data = await ask("check_brand_import", scope(businessId, brand));
+      if (read !== k.runReading) return;
+      k.run = data?.import ?? null; k.runError = null;
+    } catch (error) { if (read === k.runReading) k.runError = readProblem(error, "Black 4 couldn't check the website read. It's still trying."); }
+    emit();
+  }
+  /** Asks until the website read is done. Returns the way to stop. */
+  function follow(businessId, brand) {
+    let stopped = false, cancel = () => {};
+    const next = () => { cancel = wait(async () => { if (stopped) return; await loadRun(businessId, brand); if (!stopped && kitOf(businessId, brand).run?.status === "running") next(); }, BRAND_POLL_MS); };
+    next();
+    return () => { stopped = true; cancel(); };
+  }
+
+  async function loadSignIn(businessId) {
+    const s = stateOf(businessId), read = ++s.reading.signIn;
+    try {
+      const data = await ask("get_workspace_branding", { businessId, includeLogo: true });
+      if (read !== s.reading.signIn) return;
+      s.signIn = data; s.signInError = null;
+    } catch (error) { if (read === s.reading.signIn) s.signInError = readProblem(error, "Black 4 couldn't read your sign-in page. Try again."); }
+    emit();
+  }
+
+  /** Everything the Brand screen shows. Only someone who can change the brand may read the website read. */
+  const load = (businessId, brand, { manage = false } = {}) => Promise.all([loadBrands(businessId), loadKit(businessId, brand), loadSignIn(businessId), manage ? loadRun(businessId, brand) : null]);
+
+  // Pictures come one at a time, after everything else on the screen.
+  let line = Promise.resolve();
+  const pictureKey = (brand, asset) => `${brand || ""}|${asset.id}|${asset.preview?.sha256 ?? ""}`;
+  /** A picture from the kit: `undefined` until asked for or while it loads, `null` when there is none to show. */
+  const pictureOf = (businessId, brand, asset) => stateOf(businessId).pictures.get(pictureKey(brand, asset))?.src;
+  function loadPicture(businessId, brand, asset) {
+    const { pictures } = stateOf(businessId), key = pictureKey(brand, asset);
+    if (pictures.has(key)) return;
+    pictures.set(key, { src: asset.preview ? undefined : null });
+    if (!asset.preview) return;
+    line = line.then(async () => {
+      let letters = "", offset = 0, src = null;
+      try {
+        for (let piece = 0; piece < BRAND_PICTURE_PIECES && offset !== null; piece += 1) {
+          const file = await ask("get_brand_asset", { ...scope(businessId, brand), assetId: asset.id, variant: "preview", delivery: "chunk", offset, length: BRAND_PIECE_BYTES });
+          if (!/^image\/(?:png|jpeg|webp|gif)$/.test(file?.contentType ?? "") || !/^[a-z\d+/=]+$/i.test(file.contentBase64 ?? "") || file.sha256 !== asset.preview.sha256) throw new Error("not this picture");
+          letters += file.contentBase64; offset = file.nextOffset ?? null;
+          if (offset === null) src = `data:${file.contentType};base64,${letters}`;
+        }
+      } catch {}
+      pictures.set(key, { src }); emit();
+    });
+  }
+
+  /** One change at a time. However it ends, what it touched is read again, so the screen shows what is true. */
+  async function change(businessId, key, run, reread) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    let outcome;
+    try { outcome = { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: brandProblem(error) }; outcome = { ok: false, error }; }
+    await reread();
+    s.busy = null; emit();
+    return outcome;
+  }
+  const kitArgs = (businessId, brand) => { const { kit } = kitOf(businessId, brand); return { ...scope(businessId, brand), ...(kit?.state === "recorded" ? { kitRevision: kit.kitRevision } : {}) }; };
+  /** Refuses to write over an entry someone else changed after this person opened it. */
+  const stillThere = (businessId, brand, entry) => {
+    if (entry && JSON.stringify(brandFind(kitOf(businessId, brand).kit, entry.id)?.entry) !== JSON.stringify(entry)) throw Object.assign(new Error("changed"), { code: "brand_changed_here" });
+  };
+
+  return {
+    stateOf, kitOf, load, loadBrands, loadKit, loadRun, loadSignIn, follow, pictureOf, loadPicture,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    /** Adds an entry, or changes `entry` as the person opened it. */
+    saveEntry: (businessId, brand, kind, draft, entry = null) => change(businessId, "entry", async (s) => {
+      stillThere(businessId, brand, entry);
+      const name = brandEntryName(kind, { ...entry, ...draft });
+      await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `${entry ? "Changed" : "Added"} “${name}” in Buzz.`, ...brandEdit(kind, draft, entry) });
+      s.notice = { tone: "done", text: `${entry ? "Saved" : "Added"} ${name}. Agents use it from now on.` };
+    }, () => loadKit(businessId, brand)),
+    removeEntry: (businessId, brand, kind, entry) => change(businessId, "remove", async (s) => {
+      stillThere(businessId, brand, entry);
+      const name = brandEntryName(kind, entry);
+      await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Removed “${name}” in Buzz.`, retire: [entry.id] });
+      s.notice = { tone: "done", text: `Removed ${name}. Agents no longer use it.` };
+    }, () => loadKit(businessId, brand)),
+    /** Starts reading a website. The kit doesn't change until what it found is added. */
+    readWebsite: (businessId, brand, website) => change(businessId, "read", async () => {
+      await ask("import_brand_from_website", { ...scope(businessId, brand), website });
+    }, () => loadRun(businessId, brand)),
+    addFound: (businessId, brand, run) => change(businessId, "add", async (s) => {
+      const done = await ask("apply_brand_import", { ...kitArgs(businessId, brand), importId: run.id });
+      const kept = Array.isArray(done?.conflicts) ? done.conflicts.length : 0;
+      s.notice = { tone: "done", text: `Added to the Brand Kit.${kept ? ` The website now differs from ${toolsPlural(kept, "thing", "things")} people chose or changed, so Black 4 kept ${kept === 1 ? "yours" : "those"}.` : ""}` };
+    }, () => Promise.all([loadKit(businessId, brand), loadRun(businessId, brand)])),
+    /** `brand`: the one being changed, or null for a new one. */
+    saveBrand: (businessId, brand, { name, website, description, status }) => change(businessId, "brand", async (s) => {
+      const typed = name.trim();
+      await ask("save_business_brand", { businessId, brandId: brand?.brandId ?? brandSlug(typed), name: typed, website: website || null, description: description.trim() || null,
+        ...(status ? { status } : {}), ...(brand ? { expectedRevision: brand.revision } : {}) });
+      s.notice = { tone: "done", text: status === "archived" ? `Archived ${typed}.` : status === "active" ? `${typed} is back.` : brand ? `Saved ${typed}.` : `Added ${typed}. Its Brand Kit starts empty.` };
+    }, () => loadBrands(businessId)),
+    /** `name` null goes back to Black 4's own sign-in page. `logo`: "keep", "kit" or "black4". */
+    saveSignIn: (businessId, opened, { name, logo }) => change(businessId, "signin", async (s) => {
+      await ask("save_workspace_branding", { businessId, displayName: name === null ? null : name.trim(), expectedRevision: opened.revision,
+        ...(logo === "kit" ? { logoKitRevision: opened.primaryLogo.kitRevision } : logo === "black4" ? { logoKitRevision: null } : {}) });
+      s.notice = { tone: "done", text: name === null ? "Your sign-in page is Black 4's own again." : "Saved. People see it the next time they sign in." };
+    }, () => loadSignIn(businessId)),
+  };
+}
+
+// ---- Black 4 Company, Brand: what every agent works from, and changing it ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function brandScreens(React, store, { manage = false, staff = false, businessName = "your company" } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const at = (brand, rest = {}) => ({ section: "brand", ...(brand ? { brand } : {}), ...rest });
+  const statusWord = (entry) => BRAND_STATUS[entry.status] ?? "";
+  const swatch = (color) => { const src = brandSwatch(color.value); return src ? h(ui.LogoTile, { src, size: 32, title: color.value }) : h(ui.GlyphTile, { glyph: "sparkles", label: color.name }); };
+
+  /** A picture from the kit, asked for when it is first drawn. */
+  const usePicture = (businessId, brand, asset) => {
+    React.useEffect(() => { if (asset) store.loadPicture(businessId, brand, asset); }, [businessId, brand, asset?.id, asset?.preview?.sha256]);
+    const src = asset ? store.pictureOf(businessId, brand, asset) : null;
+    return src ? brandPicture(src, asset) : src;
+  };
+  const Thumb = ({ businessId, brand, asset }) => {
+    const src = usePicture(businessId, brand, asset);
+    return src ? h(ui.LogoTile, { src, size: 32, title: brandAssetName(asset) }) : h(ui.GlyphTile, { glyph: "file", label: brandAssetName(asset) });
+  };
+
+  const entryRow = (props, kind, entry, { meta = statusWord(entry), avatar, subtitle } = {}) => h(ui.SelectRow, { key: entry.id, avatar, title: brandEntryName(kind, entry), subtitle, meta, onOpen: () => props.open(at(props.brand, { item: entry.id })) });
+
+  function Kit(props) {
+    const { businessId, brand, open, openTab } = props;
+    const { kit, partial, run } = store.kitOf(businessId, brand), parts = brandParts(kit), missing = brandMissing(kit), waiting = brandReadState(run);
+    const website = () => open(at(brand, { view: "website" }));
+    if (!parts) {
+      return h(ui.EmptyState, { glyph: "sparkles", title: "No Brand Kit yet", frame: "none",
+        description: manage ? "Black 4 can read your logo, colors and fonts from your website. Every agent then uses them." : "Ask an admin at your company to set it up. Every agent then uses your logo, colors and voice.",
+        action: manage ? h(ui.Button, { variant: "prominent", onClick: website }, waiting === "running" ? "See how it's going" : waiting === "ready" ? "See what it found" : "Read your website") : undefined });
+    }
+    const updated = kit.updatedAt ? `Updated ${reviewsTabFormatAge(kit.updatedAt)}` : null;
+    const ruleRow = (rule) => entryRow(props, "rule", rule, { subtitle: rule.appliesWhen ? `Only when: ${rule.appliesWhen}` : rule.guidance });
+    const fontRow = (font) => entryRow(props, "font", font, { subtitle: brandFontLine(font) });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { title: kit.name || businessName, description: [brandHost(kit.website), updated].filter(Boolean).join(" · "),
+        trailing: manage ? small(waiting === "running" ? "Reading…" : waiting === "ready" ? "See what it found" : "Read website", website, { variant: waiting === "ready" ? "prominent" : "outline" }) : undefined })),
+      ui.Line("Every agent uses this for the work it makes you."),
+      missing.length ? ui.Line(`Still missing: ${brandList(missing)}.`) : null,
+      manage ? h(ui.Actions, null, ...["rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
+      parts.logos.length ? h(ui.ListGroup, { label: "Logos", count: parts.logos.length }, ...parts.logos.map((asset) => entryRow(props, "file", asset, { avatar: h(Thumb, { businessId, brand, asset }), subtitle: asset.usage || undefined }))) : null,
+      parts.colors.length ? h(ui.ListGroup, { label: "Colors", count: parts.colors.length }, ...parts.colors.map((color) => entryRow(props, "color", color, { avatar: swatch(color), subtitle: color.role, meta: color.value }))) : null,
+      parts.fonts.length ? h(ui.ListGroup, { label: "Fonts", count: parts.fonts.length }, ...parts.fonts.map(fontRow)) : null,
+      ...parts.rules.map((group) => h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length }, ...group.rows.map(ruleRow))),
+      parts.files.length ? h(ui.ListGroup, { label: "Files", count: parts.files.length }, ...parts.files.map((asset) => entryRow(props, "file", asset, { subtitle: asset.usage || undefined }))) : null,
+      kit.narrative ? h(ui.Actions, null, ui.Line("Agents also read your brand guide in Context."), openTab ? small("Open it", () => openTab("context", { params: { path: kit.narrative.path } })) : null) : null,
+      parts.pictures.length ? h(ui.Disclosure, { title: `Pictures (${parts.pictures.length})` }, h(ui.ListGroup, null, ...parts.pictures.map((asset) => entryRow(props, "file", asset, { avatar: h(Thumb, { businessId, brand, asset }) })))) : null,
+      parts.seenFonts.length + parts.seenRules.length ? h(ui.Disclosure, { title: `Measured on your website (${parts.seenFonts.length + parts.seenRules.length})` }, h(ui.Stack, { gap: 4 },
+        ui.Line("Agents use these as reference. What's above comes first."),
+        parts.seenFonts.length ? h(ui.ListGroup, { label: "Fonts" }, ...parts.seenFonts.map(fontRow)) : null,
+        parts.seenRules.length ? h(ui.ListGroup, { label: "Words, layout and motion" }, ...parts.seenRules.map(ruleRow)) : null)) : null,
+      partial ? ui.Line("This kit is too long to show all of it here. Agents still get the rest.", { role: "status" }) : null);
+  }
+
+  function Overview(props) {
+    const { businessId, brand, state, open } = props, { kit, error } = store.kitOf(businessId, brand);
+    const brands = (state.brands ?? []).filter((row) => row.status === "active"), signIn = state.signIn;
+    return h(ui.Stack, { gap: 4 },
+      brands.length ? h(ui.Actions, null,
+        h(ui.Pill, { label: "Brand", value: brand ?? "", onChange: (id) => open(at(id || null)), options: [{ id: "", label: businessName }, ...brands.map((row) => ({ id: row.brandId, label: row.name }))] }),
+        manage ? small("Manage brands", () => open(at(brand, { view: "brands" })), { variant: "ghost" }) : null) : null,
+      state.brandsError ? h(ui.Failure, { message: state.brandsError, retry: () => store.loadBrands(businessId) }) : null,
+      error ? h(ui.Failure, { message: error, retry: () => store.loadKit(businessId, brand) }) : null,
+      kit ? h(Kit, props) : error ? null : h(ui.Skeleton, { layout: "list" }),
+      // The sign-in page belongs to the company, not to one of its brands.
+      brand ? null : state.signInError ? h(ui.Failure, { message: state.signInError, retry: () => store.loadSignIn(businessId) })
+        : signIn ? h(ui.ListGroup, { label: "Your sign-in page" }, h(ui.SelectRow, { avatar: signIn.branding?.logoUrl ? h(ui.LogoTile, { src: new URL(signIn.branding.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : h(ui.GlyphTile, { glyph: "key", label: "Sign-in" }),
+            title: signIn.branding?.displayName ?? "Black 4's own page", subtitle: !signIn.signInPath ? "Available once company sign-in is set up." : signIn.branding ? "The name and logo people see when they sign in." : "Put your company's name and logo on it.",
+            onOpen: () => open(at(null, { view: "signin" })) })) : null,
+      !manage || !kit ? null : h(ui.Actions, null, kit.state === "recorded" ? null : small("Write the Brand Kit yourself", () => open(at(brand, { add: "rule" }))),
+        state.brands && !brands.length ? small("Add another brand", () => open(at(null, { view: state.brands.length ? "brands" : "brand" }))) : null));
+  }
+
+  function EntryForm({ businessId, brand, state, kind, entry, kit, onDone, onCancel, onDraft }) {
+    // The entry as it was when this opened: saving checks nobody changed it since.
+    const [opened] = React.useState(entry), [draft, setDraft] = React.useState(() => brandDraft(kind, entry)), [asking, setAsking] = React.useState(false);
+    const busy = !!state.busy, dirty = JSON.stringify(draft) !== JSON.stringify(brandDraft(kind, opened)), problem = brandDraftProblem(kind, draft, kit, opened);
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+    const set = (id) => (value) => { store.dismiss(businessId); setAsking(false); setDraft({ ...draft, [id]: value }); };
+    const save = async () => { if ((await store.saveEntry(businessId, brand, kind, draft, opened)).ok) onDone(); };
+    return h(ui.Stack, { gap: 4 },
+      kind === "rule" ? h(ui.Pill, { label: "About", value: draft.category, disabled: busy, onChange: set("category"), options: BRAND_RULES.map(([id, label]) => ({ id, label })) }) : null,
+      ...BRAND_KINDS[kind].fields.map((field, i) => h(ui.TextField, { key: field.id, label: field.label, optional: field.optional, rows: field.rows ?? 1, maxLength: field.max, placeholder: field.placeholder, description: field.description,
+        value: draft[field.id], disabled: busy, autoFocus: i === 0, onChange: set(field.id), error: problem?.field === field.id ? problem.text : undefined })),
+      kind === "color" && brandColorOk(draft.value) ? h(ui.Group, null, h(ui.Row, { icon: h(ui.LogoTile, { src: brandSwatch(draft.value), size: 32 }), title: draft.name.trim() || "This color", description: draft.value.trim() })) : null,
+      asking && !problem ? h(Confirm, { title: opened ? `Save ${brandEntryName(kind, { ...opened, ...draft })}?` : `Add ${brandEntryName(kind, draft)} to the Brand Kit?`, lines: ["Every agent starts using it right away."],
+          yes: opened ? "Save" : "Add", no: "Go back", state, loading: state.busy === "entry", onYes: save, onNo: () => { store.dismiss(businessId); setAsking(false); } })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !dirty || !!problem, onClick: () => { store.dismiss(businessId); setAsking(true); } }, "Continue"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: onCancel }, "Cancel"),
+            dirty && problem && !problem.field ? ui.Caption(problem.text) : null)));
+  }
+
+  function Entry(props) {
+    const { businessId, brand, state, open, openExternal, onDraft, place } = props, { kit } = store.kitOf(businessId, brand), found = brandFind(kit, place.item);
+    const [step, setStep] = React.useState(null);
+    const asset = found?.kind === "file" ? found.entry : null, src = usePicture(businessId, brand, asset), back = () => open(at(brand), { keepNotice: true });
+    if (!found) return h(ui.EmptyState, { title: "This isn't in the Brand Kit any more", frame: "none", action: small("Back to Brand", () => open(at(brand))) });
+    const { kind, entry } = found, locked = brandLocked(kind, entry), name = brandEntryName(kind, entry);
+    if (step === "edit") return h(EntryForm, { businessId, brand, state, kind, entry, kit, onDraft, onDone: back, onCancel: () => { store.dismiss(businessId); setStep(null); } });
+    const sources = (entry.evidence ?? []).map((e) => (kit.sources ?? []).find((s) => s.id === e.sourceId)).filter(Boolean).map((s) => brandHost(s.url) || s.title);
+    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && entry.role === name ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
+      ["Size", entry.size], ["Weight", entry.weight], ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null], ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
+      ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null]].filter(([, value]) => value);
+    return h(ui.Stack, { gap: 4 },
+      asset ? (src ? h(ui.Frame, { label: name }, h(ui.CanvasImage, { src, alt: entry.alt || name })) : asset.preview && src === undefined ? h(ui.Skeleton, { layout: "item" }) : ui.Line("There's no picture to show for this one.")) : null,
+      h(ui.Group, null, h(ui.Row, { icon: kind === "color" ? swatch(entry) : undefined, title: name, description: kind === "color" || kind === "file" ? entry.usage || undefined : kind === "font" ? entry.family : undefined })),
+      kind === "rule" ? ui.Permits(entry.guidance) : null,
+      h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
+      entry.note ? ui.Line(entry.note) : null,
+      locked === "approved" ? h(ui.Stack, { gap: 2 }, ui.Line(staff ? "A person approved this, so it can only be changed in the web app." : "A person approved this, so only your Black 4 team can change it."), staff ? h(ui.Actions, null, small("Change it on the web", () => openExternal(brandWebUrl(businessId, brand)))) : null)
+        : !manage ? null
+        : step === "remove" ? h(Confirm, { title: `Remove ${name}?`, lines: ["Agents stop using it right away. Black 4 keeps it in the kit's history."], yes: "Remove", no: "Keep it", danger: true, state, loading: state.busy === "remove",
+            onYes: async () => { if ((await store.removeEntry(businessId, brand, kind, entry)).ok) back(); }, onNo: () => { store.dismiss(businessId); setStep(null); } })
+        : h(ui.Actions, null, locked ? null : small("Edit", () => setStep("edit"), { disabled: !!state.busy }), small("Remove", () => { store.dismiss(businessId); setStep("remove"); }, { variant: "ghost", disabled: !!state.busy })));
+  }
+
+  function Website({ businessId, brand, state, open, onDraft }) {
+    const { kit, run, runError } = store.kitOf(businessId, brand), where = brandReadState(run);
+    const known = state.brands?.find((row) => row.brandId === brand)?.website || kit?.website || run?.website || "";
+    const [typed, setTyped] = React.useState(null), [asking, setAsking] = React.useState(false), [again, setAgain] = React.useState(false);
+    const text = typed ?? brandHost(known), address = brandWebsite(text), busy = !!state.busy;
+    React.useEffect(() => { onDraft(typed !== null && where !== "running"); return () => onDraft(false); }, [typed !== null, where]);
+    React.useEffect(() => (where === "running" ? store.follow(businessId, brand) : undefined), [businessId, brand, where === "running"]);
+    if (run === undefined) return runError ? h(ui.Failure, { message: runError, retry: () => store.loadRun(businessId, brand) }) : h(ui.Skeleton, { layout: "item" });
+    if (where === "running") {
+      return h(ui.Stack, { gap: 4 }, h(ui.Group, null, h(ui.Row, { title: `Reading ${brandHost(run.website)}`, description: run.step, trailing: ui.Value(`${Math.round(run.progress)}%`) })),
+        ui.Line("This takes a minute or two. You can leave; it carries on, and nothing in your kit changes yet.", { role: "status" }), runError ? ui.Line(runError) : null);
+    }
+    if (where === "ready" && !again) {
+      return h(ui.Stack, { gap: 4 },
+        h(ui.Group, null, h(ui.Row, { title: brandFound(run.found), description: `${brandHost(run.website)} · read ${reviewsTabFormatAge(run.finishedAt)}` })),
+        run.found?.warnings?.length ? h(ui.Disclosure, { title: `It had trouble with ${toolsPlural(run.found.warnings.length, "thing", "things")}` }, h(ui.Stack, { gap: 2 }, ...run.found.warnings.map((w, i) => h(React.Fragment, { key: i }, ui.Line(w))))) : null,
+        asking ? h(Confirm, { title: "Add this to the Brand Kit?", lines: ["Anything a person approved, changed or removed stays as it is.", "Every agent starts using the kit right away."], yes: "Add to Brand Kit", no: "Not now", state, loading: state.busy === "add",
+            onYes: async () => { if ((await store.addFound(businessId, brand, run)).ok) open(at(brand), { keepNotice: true }); }, onNo: () => { store.dismiss(businessId); setAsking(false); } })
+          : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, onClick: () => setAsking(true) }, "Add to Brand Kit"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => setAgain(true) }, "Read it again")));
+    }
+    return h(ui.Stack, { gap: 4 },
+      where === "failed" ? h(ui.Notice, { title: "The last read didn't finish" }, ui.Line(run.error || "Try it again.")) : null,
+      where === "added" ? ui.Line(`Last added from ${brandHost(run.website)} ${reviewsTabFormatAge(run.appliedAt)}.`) : null,
+      ui.Paragraph("Black 4 reads your logo, colors, fonts and pictures from your website. You see what it found before anything goes in the kit."),
+      h(ui.TextField, { label: "Website", rows: 1, maxLength: 2048, value: text, placeholder: "larkfield.example", disabled: busy, onChange: (value) => { store.dismiss(businessId); setTyped(value); }, error: text.trim() && !address ? "Enter a website address, such as larkfield.example." : undefined }),
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !address, loading: state.busy === "read", onClick: async () => { if ((await store.readWebsite(businessId, brand, address)).ok) { setTyped(null); setAgain(false); } } }, "Read website")));
+  }
+
+  function Brands({ businessId, state, open }) {
+    if (!state.brands) return state.brandsError ? h(ui.Failure, { message: state.brandsError, retry: () => store.loadBrands(businessId) }) : h(ui.Skeleton, { layout: "list" });
+    const row = (brand) => h(ui.SelectRow, { key: brand.brandId, title: brand.name, subtitle: [brandHost(brand.website), brand.description].filter(Boolean).join(" · ") || "No website yet", quiet: brand.status === "archived", onOpen: () => open(at(null, { view: "brand", edit: brand.brandId })) });
+    const active = state.brands.filter((b) => b.status === "active"), old = state.brands.filter((b) => b.status !== "active");
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Add a brand for each name you sell under. Each gets its own Brand Kit, and Black 4 finds its accounts from its website."),
+      active.length ? h(ui.ListGroup, { label: "Brands", count: active.length }, ...active.map(row)) : null,
+      h(ui.Actions, null, small("Add a brand", () => open(at(null, { view: "brand" })))),
+      old.length ? h(ui.Disclosure, { title: `Archived (${old.length})` }, h(ui.ListGroup, null, ...old.map(row))) : null);
+  }
+
+  function BrandForm({ businessId, state, place, open, onDraft }) {
+    const brand = place.edit ? state.brands?.find((b) => b.brandId === place.edit) : null;
+    const [opened] = React.useState(brand), first = { name: opened?.name ?? "", website: brandHost(opened?.website), description: opened?.description ?? "" };
+    const [draft, setDraft] = React.useState(first), [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy, dirty = JSON.stringify(draft) !== JSON.stringify(first);
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+    if (place.edit && !opened) return h(ui.EmptyState, { title: "This brand isn't here any more", frame: "none", action: small("All brands", () => open(at(null, { view: "brands" }))) });
+    const set = (id) => (value) => { store.dismiss(businessId); setAsking(null); setDraft({ ...draft, [id]: value }); };
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const website = brandWebsite(draft.website), id = brandSlug(draft.name), name = draft.name.trim(), archived = opened?.status === "archived";
+    const badSite = draft.website.trim() && !/^https:/.test(website ?? "") ? "Use an address that starts with https://, or just the name, such as wren.example." : undefined;
+    const taken = !opened && id && state.brands?.some((b) => b.brandId === id) ? "You already have a brand with this name." : name && !id ? "Use letters or numbers in the name." : undefined;
+    const save = async (status) => { const fields = status ? { name: opened.name, website: opened.website, description: opened.description ?? "", status } : { ...draft, website };
+      if ((await store.saveBrand(businessId, opened, fields)).ok) open(at(null, { view: "brands" }), { keepNotice: true }); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.TextField, { label: "Name", rows: 1, maxLength: 120, value: draft.name, placeholder: "Wren Goods", disabled: busy || archived, autoFocus: !opened, onChange: set("name"), error: taken }),
+      h(ui.TextField, { label: "Website", optional: true, rows: 1, maxLength: 2048, value: draft.website, placeholder: "wren.example", disabled: busy || archived, onChange: set("website"), error: badSite, description: "Black 4 uses it to find which of your accounts belong to this brand." }),
+      h(ui.TextField, { label: "What it sells", optional: true, rows: 2, maxLength: 1000, value: draft.description, disabled: busy || archived, onChange: set("description") }),
+      opened?.resources?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Accounts found for it" }), h(ui.Group, null, ...opened.resources.map((r) => h(ui.Row, { key: `${r.kind}:${r.id}`, title: r.label || r.id })))) : null,
+      asking === "save" && name && !taken && !badSite ? h(Confirm, { title: opened ? `Save ${name}?` : `Add ${name} as a brand?`, lines: [website ? `Website: ${brandHost(website)}.` : "No website yet.", opened ? null : "It starts with an empty Brand Kit of its own."], yes: opened ? "Save" : "Add brand", no: "Go back", state, loading: state.busy === "brand", onYes: () => save(), onNo: () => ask(null) })
+        : asking === "archive" ? h(Confirm, { title: `Archive ${opened.name}?`, lines: ["Agents stop working under this brand. Its Brand Kit is kept, and you can bring it back."], yes: "Archive", no: "Keep it", danger: true, state, loading: state.busy === "brand", onYes: () => save("archived"), onNo: () => ask(null) })
+        : asking === "restore" ? h(Confirm, { title: `Bring ${opened.name} back?`, lines: ["Agents can work under this brand again."], yes: "Bring it back", no: "Cancel", state, loading: state.busy === "brand", onYes: () => save("active"), onNo: () => ask(null) })
+        : h(ui.Actions, null, archived ? small("Bring it back", () => ask("restore"), { disabled: busy }) : h(ui.Button, { variant: "prominent", disabled: busy || !dirty || !name || !!taken || !!badSite, onClick: () => ask("save") }, "Continue"),
+            opened && !archived ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("archive") }, "Archive") : null));
+  }
+
+  function SignInForm({ businessId, state, openExternal, onDraft }) {
+    const now = state.signIn, published = now.branding;
+    const [draft, setDraft] = React.useState(null), [asking, setAsking] = React.useState(null);
+    // What this person is changing, as it was when they started.
+    const opened = draft?.opened ?? now, kitLogo = opened.primaryLogo, busy = !!state.busy;
+    const logo = draft?.logo ?? (published?.logoUrl ? "keep" : !published && kitLogo ? "kit" : "black4"), name = draft?.name ?? published?.displayName ?? businessName;
+    React.useEffect(() => { onDraft(!!draft); return () => onDraft(false); }, [!!draft]);
+    const set = (next) => { store.dismiss(businessId); setAsking(null); setDraft({ opened, name, logo, ...next }); };
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const save = async (input) => { const result = await store.saveSignIn(businessId, opened, input); setAsking(null); if (result.ok || ["workspace_branding_changed", "workspace_logo_changed"].includes(result.error?.serverCode)) setDraft(null); };
+    const logos = [published?.logoUrl ? { id: "keep", title: "The logo it has now" } : null, kitLogo ? { id: "kit", title: "Your Brand Kit's main logo" } : null, { id: "black4", title: "Black 4's logo" }].filter(Boolean);
+    const link = new URL(now.signInPath, BLACK4_PANEL_ORIGIN).href;
+    return h(ui.Stack, { gap: 4 },
+      published ? h(ui.Group, null, h(ui.Row, { icon: published.logoUrl ? h(ui.LogoTile, { src: new URL(published.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : undefined, title: published.displayName, description: brandHost(link), trailing: small("Open it", () => openExternal(link)) }))
+        : ui.Paragraph("People sign in on Black 4's own page today. You can put your company's name and logo on it."),
+      manage ? h(ui.TextField, { label: "Name", rows: 1, maxLength: 80, value: name, disabled: busy, onChange: (value) => set({ name: value }) }) : ui.Line("Admins at your company can change the name and logo."),
+      !manage ? null : logos.length > 1 ? h(ui.ChoiceCards, { label: "Logo", value: logo, disabled: busy, onChange: (id) => set({ logo: id }), options: logos })
+        : ui.Line("It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),
+      !manage ? null : asking === "save" ? h(Confirm, { title: "Change your sign-in page?", lines: [`Everyone at ${businessName} sees “${name.trim()}” with ${{ keep: "the logo it has now", kit: "your Brand Kit's main logo", black4: "Black 4's logo" }[logo]}.`, "Anyone with the link can see this page."], yes: "Save", no: "Go back", state, loading: state.busy === "signin",
+            onYes: () => save({ name, logo }), onNo: () => ask(null) })
+        : asking === "reset" ? h(Confirm, { title: "Go back to Black 4's sign-in page?", lines: ["Your name and logo come off it."], yes: "Go back to Black 4's", no: "Keep yours", state, loading: state.busy === "signin", onYes: () => save({ name: null, logo: "keep" }), onNo: () => ask(null) })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !name.trim() || (!draft && !!published), onClick: () => ask("save") }, "Continue"),
+            published ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("reset") }, "Use Black 4's page") : null)));
+  }
+  function SignIn(props) {
+    const { state, businessId } = props;
+    if (!state.signIn) return state.signInError ? h(ui.Failure, { message: state.signInError, retry: () => store.loadSignIn(businessId) }) : h(ui.Skeleton, { layout: "item" });
+    if (!state.signIn.signInPath) return h(ui.EmptyState, { glyph: "key", title: "Company sign-in isn't set up yet", frame: "none", description: staff ? "Set it up in People first. Then this page can carry the company's name and logo." : "Ask Black 4 to turn it on. Then this page can carry your name and logo." });
+    return h(SignInForm, props);
+  }
+
+  function View(props) {
+    useStore();
+    const { businessId, place, open } = props, brand = place.brand ?? null, state = store.stateOf(businessId), { kit } = store.kitOf(businessId, brand);
+    const shared = { ...props, brand, state }, ready = !!kit;
+    const done = state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null;
+    const body = place.view === "website" && manage ? h(Website, shared) : place.view === "brands" && manage ? h(Brands, shared)
+      // The form keeps what it opened with, so it waits for the list it edits.
+      : place.view === "brand" && manage ? (state.brands ? h(BrandForm, shared) : h(Brands, shared))
+      : place.view === "signin" ? h(SignIn, shared)
+      : place.item ? (ready ? h(Entry, shared) : h(ui.Skeleton, { layout: "item" }))
+      : place.add && manage && BRAND_KINDS[place.add]?.add ? (ready ? h(EntryForm, { ...shared, kind: place.add, entry: null, kit, onDone: () => open(at(brand), { keepNotice: true }), onCancel: () => open(at(brand)) }) : h(ui.Skeleton, { layout: "item" }))
+      : h(Overview, shared);
+    return h(ui.Stack, { gap: 4 }, done, body, manage || place.view || place.item ? null : ui.Line("Admins at your company can change the Brand Kit."));
+  }
+
+  /** The header of a place inside Brand, and where Back goes. Null on the overview. */
+  const head = (place) => {
+    const brand = place.brand ?? null;
+    if (place.view === "brand") return { title: place.edit ? "Brand" : "Add a brand", back: "Brands", to: at(null, { view: "brands" }) };
+    const title = place.item ? "Brand Kit" : place.add ? BRAND_KINDS[place.add]?.add : { website: "Read your website", brands: "Brands", signin: "Your sign-in page" }[place.view];
+    return title ? { title, back: "Brand", to: at(brand) } : null;
+  };
+  return { View, head, dismiss: store.dismiss, load: (businessId, place) => store.load(businessId, place.brand ?? null, { manage }) };
+}
+
+// ---- Black 4 Company, Billing: what you pay Black 4, in a person's words -----
+// Zero React, zero network. Stripe holds the money; Black 4 reads it live. What can't be read is said, never shown as zero.
+
+const billingUnknown = (value) => !!value && !Array.isArray(value) && value.state === "unknown";
+
+/** An amount in the currency's smallest unit, as Stripe states it. */
+export function billingMoney(minor, currency) {
+  try {
+    // Quoted so the kit's "no styles of its own" test doesn't take this number format for CSS.
+    const format = new Intl.NumberFormat("en-US", { ["style"]: "currency", currency: String(currency).toUpperCase() });
+    return format.format(minor / 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2));
+  } catch { return `${minor} ${currency ?? ""}`.trim(); }
+}
+const billingDate = (iso, timeZone) => {
+  const at = new Date(iso ?? "");
+  return Number.isFinite(at.getTime()) ? at.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone }) : null;
+};
+/** Plan dates are whole days in UTC. Stripe issues Black 4's invoices on Pacific time. */
+const billingDay = (iso) => billingDate(iso, "UTC"), billingInvoiceDay = (iso) => billingDate(iso, "America/Los_Angeles");
+const billingEvery = (interval, count = 1) => (count === 1 ? `a ${interval}` : `every ${count} ${interval}s`);
+const billingName = (name) => String(name ?? "").replace(/\bBlack4\b/g, "Black 4").trim() || "Plan";
+const billingMethod = (type) => ({ us_bank_account: "Bank account", card: "Card", link: "Link", customer_balance: "Bank transfer" }[type] ?? (type ? String(type).replace(/_/g, " ") : "No saved payment method"));
+const BILLING_PLAN_STATUS = { trialing: "Trial", past_due: "Payment is late", unpaid: "Unpaid", incomplete: "Waiting for the first payment", incomplete_expired: "Expired", paused: "Paused", canceled: "Ended" };
+
+/** What the business pays, one line each: from Stripe's subscriptions, or the agreement when Black 4 bills by invoice.
+ * `null` when it isn't known. */
+export function billingPlan(billing, agreement) {
+  if (!Array.isArray(billing?.subscriptions)) return null;
+  if (billing.subscriptions.length) {
+    return billing.subscriptions.flatMap((plan) => (plan.items ?? []).map((item, at) => ({ id: `${plan.id}:${at}`, name: billingName(item.description),
+      price: item.amount === null ? "By usage" : `${billingMoney(item.amount, item.currency)} ${billingEvery(item.interval, item.intervalCount)}`,
+      detail: at ? null : [BILLING_PLAN_STATUS[plan.status], plan.term?.endsAt ? `Ends ${billingDay(plan.term.endsAt)}` : plan.status === "active" || plan.status === "trialing" ? `Next bill ${billingDay(item.currentPeriodEnd)}` : null,
+        plan.collection === "send_invoice" ? "Emailed as an invoice" : "Charged automatically"].filter(Boolean).join(" · "),
+      late: ["past_due", "unpaid"].includes(plan.status) })));
+  }
+  const terms = agreement?.terms;
+  return (Array.isArray(terms?.lines) ? terms.lines : []).filter((line) => line.kind === "retainer").map((line) => ({ id: line.id, name: billingName(line.label),
+    price: `${billingMoney(line.amountCents, terms.currency)} ${billingEvery(line.interval)}`, detail: `Emailed as an invoice ${line.timing === "arrears" ? "after" : "at the start of"} each ${line.interval}`, late: false }));
+}
+
+/** Invoices to pay, then the rest. `null` when they couldn't be read. */
+export function billingInvoices(billing) {
+  if (!Array.isArray(billing?.invoices?.open) || !Array.isArray(billing.invoices.recent)) return null;
+  const asOf = new Date(billing.asOf).getTime();
+  const view = (invoice) => {
+    const net = invoice.netTotal ?? invoice.total, credited = (invoice.creditedAmount ?? 0) > 0 && net <= 0;
+    const late = invoice.status === "open" && !credited && !!invoice.dueAt && new Date(invoice.dueAt).getTime() < asOf;
+    const due = invoice.dueAt ? billingInvoiceDay(invoice.dueAt) : null;
+    return { id: invoice.id, title: invoice.number ? `Invoice ${invoice.number}` : "Invoice", late, owed: invoice.status === "open" && !credited, url: /^https:\/\//.test(invoice.hostedInvoiceUrl ?? "") ? invoice.hostedInvoiceUrl : null,
+      amount: billingMoney(invoice.status === "open" && !credited ? invoice.amountRemaining : net, invoice.currency), issued: billingInvoiceDay(invoice.issuedAt ?? invoice.createdAt),
+      words: credited ? "Credited" : late ? `Was due ${due}` : invoice.status === "open" ? (due ? `Due ${due}` : "Open") : { paid: invoice.paidAt ? `Paid ${billingInvoiceDay(invoice.paidAt)}` : "Paid", void: "Cancelled", uncollectible: "Not collected" }[invoice.status] ?? invoice.status };
+  };
+  const owed = billing.invoices.open.map(view).filter((invoice) => invoice.owed), shown = new Set(owed.map((invoice) => invoice.id));
+  return { owed, past: billing.invoices.recent.map(view).filter((invoice) => !shown.has(invoice.id)) };
+}
+
+const BILLING_ADDRESS = Object.freeze([["line1", "Street"], ["line2", "Suite or floor"], ["city", "City"], ["state", "State"], ["postalCode", "Postal code"], ["country", "Country"]]);
+const billingAddress = (address) => (address ? [address.line1, address.line2, [address.city, address.state, address.postalCode].filter(Boolean).join(", "), address.country].filter(Boolean).join(", ") : "");
+const billingTerms = (days) => (days === null || days === undefined ? "As your agreement says" : days === 0 ? "Due right away" : `${toolsPlural(days, "day", "days")} to pay`);
+
+const billingDraft = (contact) => ({ billingEmail: contact?.billingEmail ?? "", ccEmails: (contact?.ccEmails ?? []).join(", "), legalName: contact?.legalName ?? "", poNumber: contact?.poNumber ?? "",
+  address: Object.fromEntries(BILLING_ADDRESS.map(([id]) => [id, contact?.address?.[id] ?? ""])) });
+/** Only what changed, so something another person changed in Stripe meanwhile is kept. */
+export function billingContactChange(contact, draft) {
+  const change = {}, email = companyEmail(draft.billingEmail), copies = companyEmails(draft.ccEmails).valid, name = draft.legalName.trim(), po = draft.poNumber.trim() || null;
+  if (email && email !== companyEmail(contact.billingEmail)) change.billingEmail = email;
+  if (copies.join() !== (contact.ccEmails ?? []).map(companyEmail).join()) change.ccEmails = copies;
+  if (name && name !== (contact.legalName ?? "")) change.legalName = name;
+  if (po !== (contact.poNumber ?? null)) change.poNumber = po;
+  const address = Object.fromEntries(BILLING_ADDRESS.map(([id]) => [id, draft.address[id].trim() || null]));
+  if (address.country) address.country = address.country.toUpperCase();
+  if (BILLING_ADDRESS.some(([id]) => address[id] !== (contact.address?.[id] || null))) change.address = Object.values(address).some(Boolean) ? address : null;
+  return change;
+}
+export function billingContactProblem(contact, draft) {
+  const bad = [...companyEmails(draft.billingEmail).invalid, ...companyEmails(draft.ccEmails).invalid];
+  if (bad.length) return `Check ${bad.join(", ")}. Each needs to be a full email address.`;
+  if (companyEmails(draft.billingEmail).valid.length > 1) return "Invoices go to one address. Put the others in the copy field.";
+  if (companyEmails(draft.ccEmails).valid.length > 10) return "Black 4 can copy up to 10 people.";
+  // Stripe keeps both once set: they can be changed, never emptied.
+  if (contact.billingEmail && !draft.billingEmail.trim()) return "Invoices need somewhere to go. Enter an email.";
+  if (contact.legalName && !draft.legalName.trim()) return "Invoices need a company name.";
+  if (draft.address.country.trim() && !/^[a-z]{2}$/i.test(draft.address.country.trim())) return "Use the two-letter country code, such as US.";
+  return null;
+}
+/** The change said back, one line for each part. */
+export function billingChangeWords(change) {
+  return [change.billingEmail && `Invoices go to ${change.billingEmail}.`,
+    change.ccEmails && (change.ccEmails.length ? `Copies: ${change.ccEmails.join(", ")}.` : "Nobody is copied."),
+    change.legalName && `Billed to ${change.legalName}.`,
+    change.address !== undefined && (change.address ? `Address: ${billingAddress(change.address)}.` : "No address."),
+    change.poNumber !== undefined && (change.poNumber ? `PO number: ${change.poNumber}.` : "No PO number.")].filter(Boolean);
+}
+
+const billingWebUrl = (businessId) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/billing`;
+export function billingProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "offline") return "Black 4 couldn't confirm that. Check what's here before you try again.";
+  if (code === "customer_admin_required") return "Your role doesn't include changing billing. Ask an admin at your company.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Company, Billing: read live, and the one thing that changes here ----
+
+function billingStore(call) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { billing: null, error: null, agreement: undefined, contact: null, notes: [], contactError: null, reading: 0, contactReading: 0, busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const readProblem = (error, offline) => ((error?.serverCode ?? error?.code) === "offline" ? offline : billingProblem(error));
+
+  async function loadBilling(businessId) {
+    const s = stateOf(businessId), read = ++s.reading;
+    try {
+      const billing = await ask("get_billing", { businessId });
+      if (!billing?.asOf) throw new Error("Black 4 couldn't read your billing.");
+      // Without a Stripe plan the fixed fees are in the agreement. `undefined`: it couldn't be read, which isn't "no plan".
+      const agreement = Array.isArray(billing.subscriptions) && !billing.subscriptions.length ? await ask("get_billing_agreement", { businessId }).then((data) => data?.agreement ?? null, () => undefined) : null;
+      if (read !== s.reading) return;
+      Object.assign(s, { billing, agreement, error: null });
+    } catch (error) { if (read === s.reading) s.error = readProblem(error, "Black 4 couldn't read your billing. Try again."); }
+    emit();
+  }
+  async function loadContact(businessId) {
+    const s = stateOf(businessId), read = ++s.contactReading;
+    try {
+      const data = await ask("get_billing_contact", { businessId });
+      if (!data?.contact) throw new Error("Black 4 couldn't read who gets your invoices.");
+      if (read !== s.contactReading) return;
+      Object.assign(s, { contact: data.contact, notes: data.notes ?? [], contactError: null });
+    } catch (error) { if (read === s.contactReading) s.contactError = readProblem(error, "Black 4 couldn't read who gets your invoices. Try again."); }
+    emit();
+  }
+
+  return {
+    stateOf, loadBilling, loadContact,
+    load: (businessId) => Promise.all([loadBilling(businessId), loadContact(businessId)]),
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    /** One change at a time. However it ends the contact is read again, so the screen shows what is true. */
+    async saveContact(businessId, changed) {
+      const s = stateOf(businessId);
+      if (s.busy) return { ok: false };
+      s.busy = "contact"; s.notice = null; emit();
+      let ok = false;
+      try { await ask("set_billing_contact", { businessId, ...changed }); ok = true; s.notice = { tone: "done", text: "Saved who gets your invoices." }; }
+      catch (error) { s.notice = { tone: "problem", text: billingProblem(error) }; }
+      await loadContact(businessId);
+      s.busy = null; emit();
+      return { ok };
+    },
+  };
+}
+
+// ---- Black 4 Company, Billing: what you owe, what you pay for, and who gets the invoices ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function billingScreens(React, store, { view = false, manage = false, staff = false } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const unknown = (what, reason) => h(ui.Row, { title: `Black 4 can't see ${what} right now`, description: reason });
+
+  function Contact({ businessId, state, open }) {
+    const { contact, contactError } = state;
+    if (!contact) return contactError ? h(ui.Failure, { message: contactError, retry: () => store.loadContact(businessId) }) : h(ui.Skeleton, { layout: "item" });
+    return h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who gets the invoices" }),
+      billingUnknown(contact) ? h(ui.Group, null, unknown("this", contact.reason)) : h(React.Fragment, null,
+        contact.poRequired && !contact.poNumber ? h(ui.Notice, { title: "Black 4 is waiting for a PO number" }, ui.Line("Your invoices are held until you add one.")) : null,
+        h(ui.Group, null, ...[["Email", contact.billingEmail || "Not set"], ["Copies", contact.ccEmails?.join(", ") || "Nobody"], ["Billed to", contact.legalName || "Not set"], ["Address", billingAddress(contact.address) || "Not set"],
+          ["PO number", contact.poNumber || "None"], ["Time to pay", billingTerms(contact.paymentTermsDays)]].map(([label, value]) => h(ui.Row, { key: label, title: label, description: value }))),
+        contact.ccEmails?.length ? ui.Line("Stripe can't copy people by itself. Your Black 4 team adds them there by hand.") : null,
+        manage ? h(ui.Actions, null, small("Change", () => open({ section: "billing", view: "contact" }))) : null));
+  }
+
+  function Overview(props) {
+    const { businessId, state, openExternal } = props, { billing, agreement, error } = state;
+    if (!billing) return error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : h(ui.Skeleton, { layout: "list" });
+    const web = small(manage ? "Manage payment" : "Open billing", () => openExternal(billingWebUrl(businessId)));
+    if (!billing.account) {
+      return h(ui.EmptyState, { glyph: "file", title: "Billing isn't set up yet", frame: "none", description: staff ? "Link this business to its Stripe customer on the web. Its plan and invoices then show here." : "Your Black 4 team sets this up. Your plan and invoices then show here.", action: staff ? web : undefined });
+    }
+    const plan = billingPlan(billing, agreement), invoices = billingInvoices(billing), payment = billing.payment;
+    const row = (invoice) => h(ui.SelectRow, { key: invoice.id, title: invoice.owed ? `${invoice.amount} to pay` : invoice.amount, subtitle: [invoice.title, invoice.words].join(" · "), meta: invoice.issued,
+      trailing: invoice.owed && invoice.url ? small("Pay", () => openExternal(invoice.url), { variant: invoice.late ? "prominent" : "outline" }) : undefined, onOpen: () => openExternal(invoice.url ?? billingWebUrl(businessId)) });
+    return h(ui.Stack, { gap: 4 },
+      error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : null,
+      billing.stripe?.mode === "test" ? ui.Line("This is test billing. Nothing is charged.", { role: "status" }) : null,
+      invoices?.owed.length ? h(ui.ListGroup, { label: "To pay", count: invoices.owed.length, tone: invoices.owed.some((i) => i.late) ? "attention" : undefined }, ...invoices.owed.map(row)) : null,
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Your plan" }), h(ui.Group, null,
+        ...(!plan ? [unknown("your plan", billing.subscriptions?.reason)] : plan.length ? plan.map((line) => h(ui.Row, { key: line.id, title: line.name, description: line.detail || undefined, trailing: ui.Value(line.price) }))
+          : agreement === undefined ? [unknown("your plan", "Black 4 couldn't read your agreement. Open Billing again to retry.")] : [h(ui.Row, { title: "No fixed monthly fee", description: "Black 4 bills you by invoice, as your agreement says." })])),
+        ui.Line("To change or end your plan, ask your Black 4 team.")),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "How you pay" }), h(ui.Group, null, billingUnknown(payment) ? unknown("how you pay", payment.reason)
+        : h(ui.Row, { title: billingMethod(payment?.defaultMethodType), description: payment?.defaultMethodType ? "Kept by Stripe. Black 4 never sees the details." : "Add one to pay invoices automatically." })),
+        h(ui.Actions, null, web, ui.Caption("Opens in your browser."))),
+      !invoices ? h(ui.Group, null, unknown("your invoices", billing.invoices?.reason))
+        : invoices.past.length ? h(ui.ListGroup, { label: "Invoices", count: invoices.past.length }, ...invoices.past.map(row)) : invoices.owed.length ? null : ui.Line("No invoices yet."),
+      h(Contact, props),
+      staff ? ui.Line("Held invoices, outside payments and payment terms are on the web.") : null,
+      ui.Caption(`Read from Stripe ${reviewsTabFormatAge(billing.asOf)}`));
+  }
+
+  function ContactForm({ businessId, state, open, onDraft }) {
+    const [opened] = React.useState(state.contact), [draft, setDraft] = React.useState(() => billingDraft(state.contact)), [asking, setAsking] = React.useState(false);
+    const busy = !!state.busy, problem = billingContactProblem(opened, draft), change = billingContactChange(opened, draft), dirty = Object.keys(change).length > 0;
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+    const set = (next) => { store.dismiss(businessId); setAsking(false); setDraft({ ...draft, ...next }); };
+    const field = (id, label, extra = {}) => h(ui.TextField, { key: id, label, rows: 1, maxLength: 300, value: draft[id], disabled: busy, onChange: (value) => set({ [id]: value }), ...extra });
+    const back = (options) => open({ section: "billing" }, options);
+    return h(ui.Stack, { gap: 4 },
+      field("billingEmail", "Email", { placeholder: "accounts@larkfield.example", description: "Where Stripe sends invoices and receipts." }),
+      field("ccEmails", "Copies", { optional: true, maxLength: 500, description: "Put a comma between addresses. Your Black 4 team then adds them in Stripe by hand." }),
+      field("legalName", "Billed to", { maxLength: 256, description: "Your company's legal name." }), field("poNumber", "PO number", { optional: true, maxLength: 140, description: "Printed on every invoice." }),
+      ...BILLING_ADDRESS.map(([id, label]) => h(ui.TextField, { key: id, label, optional: true, rows: 1, maxLength: id === "country" ? 2 : id === "postalCode" ? 40 : 200, value: draft.address[id], disabled: busy, placeholder: id === "country" ? "US" : undefined, onChange: (value) => set({ address: { ...draft.address, [id]: value } }) })),
+      asking && dirty && !problem ? h(Confirm, { title: "Change who gets your invoices?", lines: billingChangeWords(change), yes: "Save", no: "Go back", state, loading: state.busy === "contact",
+          onYes: async () => { if ((await store.saveContact(businessId, change)).ok) back({ keepNotice: true }); }, onNo: () => { store.dismiss(businessId); setAsking(false); } })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), problem ? ui.Line(problem, { danger: true, role: "alert" }) : null, h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !dirty || !!problem, onClick: () => { store.dismiss(businessId); setAsking(true); } }, "Continue"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => back() }, "Cancel"))));
+  }
+
+  function View(props) {
+    useStore();
+    const { businessId, place } = props, state = store.stateOf(businessId), editing = place.view === "contact" && manage;
+    if (!view) return h(ui.EmptyState, { glyph: "file", title: "Admins at your company see billing", frame: "none", description: "Ask one of them about your plan or an invoice." });
+    if (editing && !state.contact && !state.contactError) return h(ui.Skeleton, { layout: "item" });
+    return h(ui.Stack, { gap: 4 }, state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,
+      editing && state.contact && !billingUnknown(state.contact) ? h(ContactForm, { ...props, state }) : editing ? h(Contact, { ...props, state }) : h(Overview, { ...props, state }));
+  }
+  const head = (place) => (place.view === "contact" && manage ? { title: "Who gets the invoices", back: "Billing", to: { section: "billing" } } : null);
+  return { View, head, dismiss: store.dismiss, load: (businessId) => (view ? store.load(businessId) : undefined) };
 }
 
 // One business workspace in Core. The URL selects a view, never grants business access.
@@ -27788,7 +30244,7 @@ const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["roadmap", "Roadmap", "route"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -27921,18 +30377,15 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-/** Navigation policy for a selected business. Membership opens all seven
- * destinations. Future per-view rules can read the membership's permissions.
- * The separate access-management screen needs an admin. The API authorizes
- * each read and write independently. */
-export function workspaceCanSee(account, businessId, view) {
+/** Navigation policy for a selected business. Membership opens every
+ * destination; a screen says who can help with what a role leaves out.
+ * The API authorizes each read and write independently. */
+export function workspaceCanSee(account, businessId) {
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
   const membership = account.businesses.find(row => row?.businessId === businessId);
-  if (!membership || membership.status === "retired") return false;
-  if (view === "team") return !!bindingViewerOf(account, businessId)?.admin;
-  return true;
+  return !!membership && membership.status !== "retired";
 }
 
 /** A retired or unauthorized match must never turn into another company's workspace.
@@ -28019,14 +30472,58 @@ export function workspaceSession({ ctx, account, listen, list }) {
   };
 }
 
-const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills"]);
+const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
+  "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
+  "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
+  "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
+  "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
+// What the You screen asks for belongs to the person, not to a business.
+const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
+  // Black 4 lets an Admin or staff change other people's keys and agents too. This
+  // screen is only ever about the person signed in, so a change must name something
+  // Black 4 just listed as theirs.
+  const email = String(current.account?.email ?? "").trim().toLowerCase();
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set() };
+  const personal = async (name, args) => {
+    const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
+    const ok = !!email && ({
+      list_agent_bindings: () => only("personEmail", "includeRevoked") && String(args.personEmail ?? "").trim().toLowerCase() === email,
+      revoke_agent_access: () => fields.length === 1 && (own.links.has(args.linkId) || own.linkAgents.has(args.agentKey)),
+      revoke_agent_binding: () => only("agentKey") && own.agents.has(args.agentKey),
+      set_agent_binding: () => only("agentKey", "worksFor", "accept", "revision") && own.agents.has(args.agentKey)
+        && args.worksFor === "person" && args.accept === true && Number.isInteger(args.revision),
+    }[name] ?? (() => !fields.length))();
+    if (!ok) throw new Error("That isn't yours to change here.");
+    const result = await invoke(name, name === "set_agent_binding" ? { ...args, agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: current.account.name || "Signed-in Buzz user" } : args);
+    if (!scope.valid(current)) throw stale();
+    const data = contextUnwrap(result);
+    if (name === "list_agent_owner_keys") {
+      const links = (Array.isArray(data?.links) ? data.links : []).filter((link) => String(link?.email ?? "").trim().toLowerCase() === email);
+      own.links = new Set(links.map((link) => link.linkId));
+      own.linkAgents = new Set(links.flatMap((link) => (link.agents ?? []).map((agent) => agent.agentKey)));
+      return { ...data, links };
+    }
+    if (name === "list_agent_bindings") {
+      const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
+      own.agents = new Set(bindings.map((binding) => binding.agentKey));
+      return { ...data, bindings };
+    }
+    return result;
+  };
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
+    if (WORKSPACE_PERSONAL.has(name) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
+    // Black 4's own list of connectors: it belongs to no business and takes no input.
+    if (name === "list_integration_catalog") {
+      const catalog = await invoke(name, {});
+      if (!scope.valid(current)) throw stale();
+      return catalog;
+    }
     if (name === "update_standing_work" || name === "record_job_activity") {
       if (!jobs.has(args.standingWorkId)) throw stale();
     } else if (name === "create_standing_work") {
@@ -28036,6 +30533,8 @@ export function workspaceCall(scope, current, invoke) {
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
+    // The warehouse and brand tools record who is signed in by themselves and take no name.
+    if (/warehouse|brand/.test(name)) delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -28135,7 +30634,16 @@ export function installWorkspace(ctx, options) {
   };
   const agents = workAgentDirectory(ctx);
   const nameOf = key => session()?.profiles?.snapshot?.().get(key);
-  const stores = new WeakMap();
+  const stores = new WeakMap(), signIns = new WeakMap(), signInsByPerson = new Map();
+  // A sign-in under way in the browser belongs to the person, not to one visit: it carries on when their session refreshes.
+  const pendingSignIns = s => {
+    if (!signIns.has(s)) {
+      const person = JSON.stringify([s.account?.kind, s.account?.email, s.origin]);
+      if (!signInsByPerson.has(person)) signInsByPerson.set(person, new Map());
+      signIns.set(s, signInsByPerson.get(person));
+    }
+    return signIns.get(s);
+  };
   function resources(s) {
     if (!stores.has(s)) {
       const invoke = workspaceCall(scope, s, call);
@@ -28166,10 +30674,14 @@ export function installWorkspace(ctx, options) {
         },
       };
       const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
+      const tools = toolsTabStore(invoke, { pending: pendingSignIns(s) });
+      // Tools lists who can use each one, so it reads people again once they change here.
+      const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); } });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, team: teamTabStore(invoke),
+        context, tools, company, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
+        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -28315,7 +30827,7 @@ export function installWorkspace(ctx, options) {
         // business's list. Opening another business's link still asks first.
         const next = scope.snapshot();
         if (visit?.kind === "conversation" && linked && linked.business === s.current?.businessId &&
-            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id, linked.tab)) {
+            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id)) {
           void launch(next, linked.tab, visit);
         }
       } });
@@ -28338,7 +30850,7 @@ export function installWorkspace(ctx, options) {
       reports: reports.unreadCount(businessId) };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
-      ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+      ...WORKSPACE_ROWS.map(([id, label, glyph]) => {
         const count = id === "reviews" ? waiting : counts[id];
         const trailing = count ? String(count) : undefined;
         const title = id === "reports" && reportState?.truncated
@@ -28371,7 +30883,7 @@ export function installWorkspace(ctx, options) {
     const s = useScope();
     const rosterReady = () => {
       if (!s.account || (!s.current && !limited(s))) return false;
-      if (s.current && !workspaceCanSee(s.account, s.current.businessId, "agents")) return false;
+      if (s.current && !workspaceCanSee(s.account, s.current.businessId)) return false;
       // Customer hosts are bound to the relay. Never offer the old community's
       // directory while Buzz is switching between relay sessions.
       if (!s.staff && (!s.origin ||
@@ -28396,7 +30908,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, sidebar } = resources(s);
+    const { work, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -28404,7 +30916,7 @@ export function installWorkspace(ctx, options) {
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
     const views = React.useMemo(() => {
-      const hostUi = ctx.conversation?.ui ?? {};
+      const hostUi = ctx.conversation?.ui ?? {}, may = companyPermissions(s.account, businessId);
       const threads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown });
       const openReportChannel = ({ channelId, messageId }, request = {}) => {
         if (request.businessId !== businessId) return { ok: false };
@@ -28425,7 +30937,14 @@ export function installWorkspace(ctx, options) {
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
-        team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
+        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
+          numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null }).DataView,
+        you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
+          openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
+        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
+          billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
@@ -28472,7 +30991,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
@@ -28499,15 +31018,12 @@ export function installWorkspace(ctx, options) {
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
-      return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
+      return choice && workspaceCanSee(s.account, choice.businessId)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => scope.choose(s, choice) }, "Switch to " + choice.name) })
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab ?? "jobs")) {
-        return h(ui.EmptyState, { title: "Only a business admin can manage access", frame: "none" });
-      }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
@@ -28522,7 +31038,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["tools","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.
@@ -28584,7 +31100,7 @@ export function installWorkspace(ctx, options) {
         const valid = () => {
           const relay = ctx.relay?.snapshot?.();
           return scope.valid(s) && viewer === relay?.viewer && workspaceHost(relay.origin) === workspaceHost(s.origin)
-            && s.choices.includes(choice) && workspaceCanSee(s.account, ref.business, ref.tab);
+            && s.choices.includes(choice) && workspaceCanSee(s.account, ref.business);
         };
         let active = true, observer;
         async function load() {
@@ -28639,12 +31155,12 @@ export function installWorkspace(ctx, options) {
       const s = useScope(), ref = workspaceChatTarget(url);
       if (!ref) return null;
       const visit = () => openCard(url, open);
-      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business, ref.tab)) {
+      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab });
       }
       const choice = s.choices.find(b => b.businessId === ref.business);
       const viewer = ctx.relay?.snapshot?.()?.viewer;
-      const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business, ref.tab);
+      const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title: allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab], loading: s.loading,
         subtitle: choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open"),
@@ -28676,7 +31192,7 @@ export function installWorkspace(ctx, options) {
         && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
       component: function SaveToContextAction({ message, session: msgSession, close }) {
         const s = useScope();
-        if (!s.current || !scope.valid(s) || !workspaceCanSee(s.account, s.current.businessId, "context")) {
+        if (!s.current || !scope.valid(s) || !workspaceCanSee(s.account, s.current.businessId)) {
           return h(ui.Stack, { gap: 4 },
             ui.Paragraph(s.account
               ? "Switch to a business community where you have Context access to save messages."
@@ -28748,7 +31264,7 @@ export function installWorkspace(ctx, options) {
    * conversation on screen when there is one, so a reader never loses the chat; otherwise its page. */
   function jobOpener(businessId, jobId) {
     const s = scope.snapshot();
-    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId, "jobs")) return null;
+    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId)) return null;
     return async () => {
       if (!scope.valid(s) || editing(s)) return;
       const dest = target("jobs", { job: jobId, business: businessId });

@@ -355,6 +355,16 @@ if [ -f "$CONNECTOR/black4-agent-mcp.mjs" ]; then
     rm -rf "$MCP_DIR.old"
     trap - EXIT
   fi
+  cp "$CONNECTOR/private-turn.mjs" "$MCP_DIR/private-turn.mjs.tmp"
+  mv "$MCP_DIR/private-turn.mjs.tmp" "$MCP_DIR/private-turn.mjs"
+  # Keep the adapter basename so buzz-acp uses its Claude transport.
+  cat > "$MCP_DIR/claude-agent-acp.tmp" <<'SH'
+#!/bin/sh
+DIR=$(cd "$(dirname "$0")" && pwd)
+exec "$DIR/../../bin/node" "$DIR/private-turn.mjs" "$@"
+SH
+  chmod 755 "$MCP_DIR/claude-agent-acp.tmp"
+  mv "$MCP_DIR/claude-agent-acp.tmp" "$MCP_DIR/claude-agent-acp"
   cp "$CONNECTOR/black4-agent-mcp.mjs" "$MCP_DIR/black4-agent-mcp.mjs.tmp"
   mv "$MCP_DIR/black4-agent-mcp.mjs.tmp" "$MCP_DIR/black4-agent-mcp.mjs"
   # The sign-in gate (agentctl, "the sign-in gate"): how an agent the owner

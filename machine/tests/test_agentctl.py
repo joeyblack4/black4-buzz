@@ -4048,6 +4048,38 @@ class Audience(Base):
         self.started(d)
         self.assertEqual(len(self.calls()), 1, "a start right after an answer does not ask again")
 
+    def test_private_turn_needs_explicit_machine_policy_matching_the_business_and_audience(self):
+        d = self.make_agent()
+        s = dict(self.a.read_settings(d), respondTo="business", businessId="biz_a")
+        policy = {"person": CUSTOMER_A, "channel": "ca438191-1910-4672-af27-a246a463b973",
+                  "relay": "e" * 64, "businessId": "biz_a", "community": s["community"]}
+        wrapper = self.a.VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+        wrapper.parent.mkdir(parents=True)
+        write_exe(wrapper, "#!/bin/sh\nexit 0\n")
+        gate = {"respondTo": "allowlist", "keys": [CUSTOMER_A]}
+        base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "claude-agent-acp"}
+        def launch(settings=s, audience=gate):
+            env = dict(base)
+            self.a.private_turn_env(d, settings, audience, env)
+            return env
+        self.assertEqual(launch(), base)
+        file = self.a.ROOT / "private-turns" / (d.name + ".json")
+        file.parent.mkdir()
+        for bad in [None, {}, dict(policy, channel="bad"), dict(policy, person=CUSTOMER_B),
+                    dict(policy, businessId="biz_b"), dict(policy, community="wss://other.example.com")]:
+            file.write_text(json.dumps(bad))
+            self.assertEqual(launch(), base)
+        file.write_text(json.dumps(policy))
+        self.assertEqual(launch(dict(s, harness="codex")), base)
+        self.assertEqual(launch(dict(s, respondTo="staff")), base)
+        self.assertEqual(launch(audience={"respondTo": "owner-only", "keys": []}), base)
+        env = launch()
+        self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], str(wrapper))
+        self.assertEqual(env["BUZZ_ACP_SESSION_POLICY"], "thread")
+        self.assertEqual(env["BUZZ_ACP_MULTIPLE_EVENT_HANDLING"], "queue")
+        self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["agent"], d.name)
+        self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env)
+
     def test_business_agent_answers_staff_and_its_own_business_only(self):
         self.answer(platform_answer((CUSTOMER_A, "biz_a"), (CUSTOMER_B, "biz_b")))
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "platform"}))

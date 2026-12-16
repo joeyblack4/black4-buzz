@@ -21,7 +21,7 @@ function workStoreFor(call) {
   return store;
 }
 
-function workStore(call, { now = () => Date.now(), sync = null } = {}) {
+function workStore(call, { now = () => Date.now(), sync = null, changes = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -361,6 +361,7 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
       return () => listeners.delete(listener);
     },
     get revision() { return revision; },
+    changed: (businessId) => changes?.(businessId, "work") ?? null,
   };
 }
 
@@ -393,6 +394,38 @@ function workAgentDirectory(ctx) {
 }
 
 const WORK_REFRESH_MS = 20 * 1000;
+/** How often an open screen asks whether anything changed. That answer is tiny; its whole list is not. */
+const WORK_ASK_MS = 5 * 1000;
+/** A list on screen is never read again sooner than this, however busy its business is. */
+const WORK_SOONEST_MS = 10 * 1000;
+/** With that answer to go by, the whole list is still read this often, for what no change marks: a job becoming late. */
+const WORK_FULL_MS = 60 * 1000;
+/** Screens open together share one answer. */
+const WORK_MARK_SHARE_MS = 3 * 1000;
+/** After no answer, screens go back to reading every 20 s for this long before it's asked for again. */
+const WORK_MARK_PAUSE_MS = 60 * 1000;
+
+/** "Has anything changed?" per business, from Black 4: one mark for `reviews`, one for `work` (goals and jobs), one
+ * for `context`. The same mark means nothing was written since. Null when Black 4 can't say, such as an older server
+ * or no connection; the screen then just reads on its own clock. */
+export function changeMarks(sync, { now = () => Date.now() } = {}) {
+  if (typeof sync !== "function") return null;
+  const asked = new Map();
+  let pausedUntil = 0;
+  return async (businessId, area) => {
+    if (!businessId || now() < pausedUntil) return null;
+    let last = asked.get(businessId);
+    if (!last || now() - last.at >= WORK_MARK_SHARE_MS) {
+      last = { at: now(), answer: Promise.resolve().then(() => sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/changes`, { optional: true, timeoutMs: 10_000 }))
+        .then((res) => res?.data ?? null, () => null) };
+      asked.set(businessId, last);
+    }
+    const mark = (await last.answer)?.[area];
+    if (typeof mark === "string" && mark) return mark;
+    pausedUntil = now() + WORK_MARK_PAUSE_MS;
+    return null;
+  };
+}
 
 /** What a screen read counts as current for a minute: opening it later reads it again, with the last answer on screen
  * meanwhile. Agents and other people change these while Buzz stays open for days. `seen(key)` after each good read. */
@@ -410,38 +443,56 @@ const WORK_TOUCHES = ["pointerdown", "pointermove", "keydown", "wheel"];
 
 /** Keep an open screen current: agents add goals and move jobs while a person is
  * looking. Reads at once, then every 20 s, and on coming back to the window, only while visible.
+ * With `changed` (a mark that moves when something was written), it asks for the mark every 5 s instead and
+ * reads when it moved, so news shows in seconds and an unchanged list is read once a minute.
  * A window left open on a desk stays "visible" all night, so once nobody has touched Buzz for a while
  * it reads every few minutes instead, and again at the first touch. */
-export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval } = {}) {
+export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval, changed = null } = {}) {
   let touchedAt = now(), readAt = -Infinity;
-  const read = () => {
+  // The mark what's on screen was read under; null while Black 4 can't say.
+  let mark = null, asking = false, closed = false;
+  const ask = (then) => {
+    if (typeof changed !== "function" || asking) return;
+    asking = true;
+    void Promise.resolve().then(changed).catch(() => null).then((next) => { asking = false; if (!closed) then(next ?? null); });
+  };
+  const read = (known) => {
     if (doc?.visibilityState === "hidden") return;
     readAt = now();
+    // Asked for before the list, so a write in between moves the next mark and is never missed.
+    if (known) mark = known; else ask((next) => { mark = next; });
     try { void Promise.resolve(refresh()).catch(() => {}); } catch { /* The next read tries again. */ }
   };
   const tick = () => {
-    if (now() - touchedAt >= WORK_AWAY_MS && now() - readAt < WORK_AWAY_REFRESH_MS) return;
-    read();
+    const since = now() - readAt;
+    if (now() - touchedAt >= WORK_AWAY_MS && since < WORK_AWAY_REFRESH_MS) return;
+    // A timer runs a little early or late; half a tick of slack keeps the beat.
+    if (since >= (mark ? WORK_FULL_MS : WORK_REFRESH_MS) - WORK_ASK_MS / 2) { read(); return; }
+    if (!mark || doc?.visibilityState === "hidden" || since < WORK_SOONEST_MS - WORK_ASK_MS / 2) return;
+    ask((next) => { if (next && next !== mark) read(next); else mark = next; });
   };
   const touched = () => {
+    const away = now() - touchedAt >= WORK_AWAY_MS;
     touchedAt = now();
-    if (now() - readAt > WORK_REFRESH_MS * 1.5) read();
+    if (away && now() - readAt > WORK_REFRESH_MS * 1.5) read();
   };
   const shown = () => { touchedAt = now(); read(); };
   read();
-  const timer = every(tick, WORK_REFRESH_MS);
+  const timer = every(tick, WORK_ASK_MS);
   timer?.unref?.();
   doc?.addEventListener?.("visibilitychange", shown);
   for (const touch of WORK_TOUCHES) doc?.addEventListener?.(touch, touched, { passive: true, capture: true });
   return () => {
+    closed = true;
     stop(timer);
     doc?.removeEventListener?.("visibilitychange", shown);
     for (const touch of WORK_TOUCHES) doc?.removeEventListener?.(touch, touched, { capture: true });
   };
 }
 
-function useWorkRefresh(React, refresh, deps) {
-  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document }), deps);
+/** `changed`: the store's own "has anything changed?" for what this screen shows, when it has one. */
+function useWorkRefresh(React, refresh, deps, changed = null) {
+  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document, changed }), deps);
 }
 
 /** Tells the workspace this screen holds text nobody has saved, so moving on can't lose it. */

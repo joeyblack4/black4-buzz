@@ -21,7 +21,7 @@ function contextErrorText(error) {
 }
 
 /** Reactive store for Black 4 Context across businesses. */
-function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
+function contextStore(call, { now = () => Date.now(), sync = null, changes = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -125,16 +125,21 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     return businessesInflight;
   }
 
-  async function loadBusiness(businessId, { force = false } = {}) {
+  /** `quiet`: a refresh nobody asked for. What's on screen stays, and a passing failure says nothing. */
+  async function loadBusiness(businessId, { force = false, quiet = false } = {}) {
     if (!businessId) return null;
     const entry = ensureBiz(businessId);
     if (!force && entry.loadedAt && (now() - entry.loadedAt) < CONTEXT_INDEX_TTL_MS && !entry.error) {
       return entry;
     }
+    const silent = quiet && Boolean(entry.loadedAt);
     return dedup(`biz:${businessId}`, async () => {
-      entry.loading = true;
-      entry.error = null;
-      emit();
+      let unchanged = false;
+      if (!silent) {
+        entry.loading = true;
+        entry.error = null;
+        emit();
+      }
       try {
         const synced = typeof sync === "function"
           ? await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/context`).catch((err) => {
@@ -142,6 +147,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
             return null;
           })
           : null;
+        if (synced?.notModified && silent) {
+          unchanged = true;
+          entry.loadedAt = now();
+          return entry;
+        }
         if (synced?.data) {
           const data = synced.data;
           entry.business = data.business ?? entry.business;
@@ -172,11 +182,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
         entry.error = null;
         return entry;
       } catch (error) {
-        entry.error = contextErrorText(error);
+        if (!silent) entry.error = contextErrorText(error); else unchanged = true;
         throw error;
       } finally {
-        entry.loading = false;
-        emit();
+        if (!silent) entry.loading = false;
+        if (!unchanged) emit();
       }
     });
   }
@@ -525,6 +535,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     docState(businessId, path) { return businessId && path ? docsCache.get(docKey(businessId, path)) ?? null : null; },
     historyState(businessId, path) { return businessId && path ? historyCache.get(docKey(businessId, path)) ?? null : null; },
     bundleState(businessId, idOrPath) { return businessId && idOrPath ? bundleCache.get(`${businessId}|${idOrPath}`) ?? null : null; },
+    changed: (businessId) => changes?.(businessId, "context") ?? null,
     loadBusinesses,
     loadBusiness,
     loadDocument,

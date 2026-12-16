@@ -1,5 +1,5 @@
 // Job history only. All decisions and live queue counts belong to Core Reviews.
-function reviewsTabStore(call, { sync } = {}) {
+function reviewsTabStore(call, { sync, changes = null } = {}) {
   const listeners = new Set();
   const emit = () => {
     for (const fn of [...listeners]) {
@@ -118,5 +118,5 @@ function reviewsTabStore(call, { sync } = {}) {
   };
 
 
-  return { load, stateOf, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+  return { load, stateOf, changed: (businessId) => changes?.(businessId, "reviews") ?? null, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
 }

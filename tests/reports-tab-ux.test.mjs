@@ -11,6 +11,7 @@ const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8"
 function loadReportsModules() {
   const source = [
     read("kit/buzz-ui.js"),
+    read("src/workspace/home-data.js").replace(/^export /gm, ""),
     read("src/workspace/reports-tab-model.js"),
     read("src/workspace/reports-tab-data.js"),
     read("src/workspace/reports-tab-ui.js"),

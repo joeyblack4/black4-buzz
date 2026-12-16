@@ -1090,3 +1090,126 @@ test("a message's reviews open together in the side panel: just those, all of th
   assert.equal(a.button(view, "Approve 2"), null, "what was picked belonged to the other list");
   assert.doesNotMatch(a.label(view), /From this message/);
 });
+
+test("inline chat report cards show Mark read / Done instead of Approve / Reject, clear on Done, and never wake chat", async (t) => {
+  const reportMarks = [];
+  const relayPosts = [];
+  const reportState = { read: false, done: false };
+  const a = await app(t, {
+    stateful: true,
+    relay: {
+      subscribe: () => () => {},
+      snapshot: () => ({}),
+      sendMessage: async (event) => { relayPosts.push(event); return { ok: true }; },
+      publish: async (event) => { relayPosts.push(event); return { ok: true }; },
+    },
+    tool: (message) => {
+      const name = message.params?.name;
+      const args = message.params?.arguments ?? {};
+      if (name === "mark_report") {
+        reportMarks.push(args);
+        if (args.as === "new") { reportState.read = false; reportState.done = false; }
+        else { reportState.read = true; if (args.as === "done") reportState.done = true; }
+        return { result: { structuredContent: { data: { ok: true, businessId: args.businessId, reviewId: args.reviewId, ...reportState } },
+          content: [{ type: "text", text: JSON.stringify({ ok: true, ...reportState }) }] } };
+      }
+      return { result: {} };
+    },
+  });
+  // Configure the fake review as a read-only report (matching live open_review with reviewKind: "report").
+  a.reviews.review = {
+    ...a.reviews.review,
+    assetId: "rv_report1",
+    title: "Weekly Sales Summary",
+    reviewKind: "report",
+    report: { read: false, done: false },
+    focusItemKey: "document-feedback",
+    items: [{
+      ...a.reviews.review.items[0],
+      key: "document-feedback",
+      title: "Weekly Sales Summary",
+      workType: "document_feedback",
+      reviewType: "report",
+      action: "Accept this document as feedback only.",
+      brief: { reviewType: "report", why: "Weekly recap", expectedResult: "Read only", before: "Prior week", after: "Revenue up 12%." },
+      card: null,
+      decidable: true, // even when open_review still sets decidable: true for legacy callers
+      reviewUrl: "https://app.black4.ai/r/rv_report1?v=1&item=document-feedback",
+    }],
+  };
+  const reportUrl = "https://app.black4.ai/r/rv_report1?v=1";
+  const renderCard = () => a.expand({
+    type: a.registered.accessory.component,
+    props: { message: { id: "m_rep", content: `Here is the weekly report:\n${reportUrl}`, authorId: "agent_pub", channelId: "ch1" }, open: () => true },
+    children: [],
+  });
+  renderCard();
+  for (let n = 0; n < 5; n++) await settle();
+  let view = renderCard();
+  const text = a.label(view);
+  assert.match(text, /Weekly Sales Summary/);
+  assert.match(text, /A report: nothing to approve/);
+  assert.equal(a.button(view, "Approve"), null, "reports must never render Approve");
+  assert.equal(a.button(view, "Ask for changes"), null, "reports must never render Ask for changes");
+  assert.equal(a.button(view, "Reject"), null, "reports must never render Reject");
+  assert.doesNotMatch(text, /If you approve/, "reports must never show BeforeDeciding approval copy");
+  assert.ok(a.button(view, "Mark read"), "unread report offers Mark read");
+  assert.ok(a.button(view, "Done"), "unread report offers Done");
+
+  // Mark read updates badge to Read without clearing the card or waking chat.
+  a.button(view, "Mark read").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  assert.deepEqual(reportMarks, [{ businessId: "business-crumb", reviewId: "rv_report1", as: "read" }]);
+  view = renderCard();
+  assert.equal(a.button(view, "Mark read"), null, "already-read report hides Mark read");
+  assert.match(a.label(view), /Read · A report: nothing to approve/);
+  assert.ok(a.button(view, "Done"));
+
+  // Side panel (ReviewItem) on the same report link also shows Done, never Approve.
+  const panelView = () => a.expand({ type: a.registered.panel.component, props: { target: reportUrl }, children: [] });
+  panelView();
+  for (let n = 0; n < 4; n++) await settle();
+  const side = panelView();
+  assert.equal(a.button(side, "Approve"), null, "side panel for a report must never render Approve");
+  assert.ok(a.button(side, "Done"), "side panel for a report renders Done");
+
+  // Clicking Done on the inline card calls mark_report("done"), clears the inline card from chat, and triggers zero decisions or wakes.
+  a.button(view, "Done").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  assert.deepEqual(reportMarks.at(-1), { businessId: "business-crumb", reviewId: "rv_report1", as: "done" });
+  assert.equal(renderCard(), null, "a report marked Done clears from chat");
+  assert.equal(decided(a).length, 0, "marking a report Read/Done must never call decide_review_item");
+  assert.equal(relayPosts.length, 0, "marking a report Read/Done must never trigger an approval wake ping in chat");
+});
+
+test("inline chat report cards still detect reports on older servers without reviewKind", async (t) => {
+  const a = await app(t, { stateful: true });
+  a.reviews.review = {
+    ...a.reviews.review,
+    assetId: "rv_legacy_rep",
+    title: "Legacy Report",
+    focusItemKey: "document-feedback",
+    items: [{
+      ...a.reviews.review.items[0],
+      key: "document-feedback",
+      title: "Legacy Report",
+      workType: "document_feedback",
+      action: "Accept this document as feedback only.",
+      brief: { why: "Summary", expectedResult: "Read only", before: "", after: "Details" },
+      card: null,
+      decidable: true,
+      reviewUrl: "https://app.black4.ai/r/rv_legacy_rep?v=1&item=document-feedback",
+    }],
+  };
+  const url = "https://app.black4.ai/r/rv_legacy_rep?v=1";
+  const renderCard = () => a.expand({
+    type: a.registered.accessory.component,
+    props: { message: { id: "m_leg", content: url }, open: () => true },
+    children: [],
+  });
+  renderCard();
+  for (let n = 0; n < 5; n++) await settle();
+  const view = renderCard();
+  assert.equal(a.button(view, "Approve"), null, "legacy report without reviewKind still never shows Approve");
+  assert.ok(a.button(view, "Done"), "legacy report without reviewKind still shows Done");
+});

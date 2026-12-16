@@ -803,6 +803,21 @@ export function jobWhyFacts({ why = "", asked = null, words = "", place = "", as
   return [{ label: "Why", value: write ? "Say why this job exists" : "Nobody wrote down why", note: madeAgo ? `Set up ${madeAgo}` : undefined, onOpen: write }];
 }
 
+/** The newest thing a job made, to open in one click: its latest report, a review it sent, or a code change it linked.
+ * Other links may be what the job reads, not what it made, so they count only once marked shipped. Null: none yet. */
+export function jobLatestWork({ report = null, reviews = [], links = [] } = {}) {
+  const at = (iso) => Date.parse(iso ?? "") || 0;
+  const of = (review) => (Number(review.pendingDecisions ?? 0) > 0 ? "Review, waiting for a decision" : Number(review.pendingExecution ?? 0) > 0 ? "Review, approved and not finished" : "Review");
+  const code = (link) => ["pr", "mr"].includes(link.kind) && link.status !== "closed";
+  const made = [
+    report ? { kind: "report", item: report, title: report.title || "Untitled report", what: "Report", at: at(report.updatedAt) } : null,
+    ...reviews.filter((review) => review?.id && review.kind !== "report").map((review) => ({ kind: "review", item: review, title: review.title || "Untitled review", what: of(review), at: at(review.updatedAt) })),
+    ...links.filter((link) => /^https?:/.test(link?.url ?? "") && link.label && (code(link) || link.status === "shipped"))
+      .map((link) => ({ kind: "link", item: link, title: link.label, what: code(link) ? "Code change" : "Shipped", at: at(link.updatedAt) })),
+  ].filter(Boolean);
+  return made.sort((a, b) => b.at - a.at)[0] ?? null;
+}
+
 /** The person who answers for a job: its reviewer, else whoever set it up. */
 export function jobOwnerName(job, reviewer, viewerEmail = null) {
   const email = String(reviewer?.email ?? (reviewer ? "" : job?.owner) ?? "").trim();

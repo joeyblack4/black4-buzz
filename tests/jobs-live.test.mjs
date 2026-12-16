@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
+const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
 const later = () => { let done; const wait = new Promise((resolve) => { done = resolve; }); return { wait, done }; };
 const goals = (...titles) => ({ businessId: "biz", goals: titles.map((title) => ({ id: title, path: `goals/${title}.md`, title, description: "A number", revision: 1, jobs: [] })), unlinkedJobs: [] });
 
@@ -333,6 +333,20 @@ test("a written reason leads; without one the opening message is the reason; wit
   assert.equal(jobWhyFacts({ write })[0].onOpen, write);
   assert.equal(jobWhyFacts({})[0].onOpen, undefined);
   assert.equal(jobWhyFacts({})[0].value, "Nobody wrote down why");
+});
+
+test("a job's latest work is the newest thing it made, never something it only reads", () => {
+  const report = { id: "r", title: "Weekly sales", updatedAt: "2026-12-14T10:00:00Z" };
+  const review = (over) => ({ id: "v", title: "Publish the menu page", updatedAt: "2026-12-15T10:00:00Z", ...over });
+  const link = (over) => ({ id: "l", kind: "pr", label: "Menu page", url: "https://example.com/pull/4", status: "open", updatedAt: "2026-12-16T10:00:00Z", ...over });
+  assert.equal(jobLatestWork({}), null);
+  assert.deepEqual([jobLatestWork({ report, reviews: [review()] })].map(({ kind, title, what, item }) => [kind, title, what, item.id]), [["review", "Publish the menu page", "Review", "v"]]);
+  assert.equal(jobLatestWork({ report: { ...report, updatedAt: "2026-12-16T10:00:00Z" }, reviews: [review()] }).kind, "report");
+  assert.equal(jobLatestWork({ reviews: [review({ pendingDecisions: 2 })] }).what, "Review, waiting for a decision");
+  assert.equal(jobLatestWork({ reviews: [review({ pendingExecution: 1 })] }).what, "Review, approved and not finished");
+  assert.equal(jobLatestWork({ reviews: [review()], links: [link()] }).what, "Code change");
+  for (const over of [{ kind: "doc" }, { kind: "link" }, { status: "closed" }, { url: "javascript:alert(1)" }]) assert.equal(jobLatestWork({ reviews: [review()], links: [link(over)] }).kind, "review", JSON.stringify(over));
+  assert.equal(jobLatestWork({ links: [link({ kind: "doc", status: "shipped" })] }).what, "Shipped");
 });
 
 test("who did the last work, and who answers for it, are never mixed up", () => {

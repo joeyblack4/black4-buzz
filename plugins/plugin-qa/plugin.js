@@ -4038,8 +4038,10 @@ export function createQaTools(policy, host) {
 
   function viewerScope() {
     try {
+      // Buzz's relay snapshot gives `scope` as its "origin:viewer" storage key, not a
+      // navigation scope; navigation wants exactly { viewer, communityOrigin }.
       const snap = relay?.snapshot?.();
-      return snap?.scope ?? (snap?.viewer && snap?.origin ? { viewer: snap.viewer, communityOrigin: snap.origin } : undefined);
+      return snap?.viewer && snap?.origin ? { viewer: snap.viewer, communityOrigin: snap.origin } : undefined;
     } catch { return undefined; }
   }
 

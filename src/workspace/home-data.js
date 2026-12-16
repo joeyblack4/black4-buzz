@@ -477,8 +477,9 @@ export function workLiveReplies(events, session) {
   return latest;
 }
 
-/** Follows the newest message in each of these conversations while the screen is open. */
-function useWorkLiveReplies(React, session, threads) {
+/** Follows the newest message in each of these conversations while the screen is open. `opening`: a conversation
+ * nobody has replied to yet gives the message that started it. */
+function useWorkLiveReplies(React, session, threads, { opening = false } = {}) {
   const wanted = threads.filter((thread) => thread.channelId && thread.messageId).slice(0, WORK_LIVE_THREADS);
   const key = wanted.map((thread) => `${thread.channelId}:${thread.messageId}`).sort().join(",");
   const [replies, setReplies] = React.useState(null);
@@ -488,6 +489,7 @@ function useWorkLiveReplies(React, session, threads) {
       const at = entry.lastIndexOf(":");
       return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: 1 };
     });
+    if (opening) filters.push({ kinds: [9], ids: key.split(",").map((entry) => entry.slice(entry.lastIndexOf(":") + 1)), limit: filters.length });
     const views = [], offs = [];
     let asked = "", open = true;
     const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session);

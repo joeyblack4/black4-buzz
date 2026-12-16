@@ -1108,9 +1108,14 @@ export function installWorkspace(ctx, options) {
    * conversation on screen when there is one, so a reader never loses the chat; otherwise its page. */
   function jobOpener(businessId, jobId) {
     const s = scope.snapshot();
-    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId)) return null;
+    if (!jobId || !nav || !scope.valid(s) || !workspaceCanSee(s.account, businessId)) return null;
+    const here = s.current?.businessId === businessId;
+    // Reviews list every business; the job is in its own. Offered only where this community can show that business.
+    const other = here ? null : s.choices?.find((b) => b.businessId === businessId);
+    if (!here && !other) return null;
     return async () => {
       if (!scope.valid(s) || editing(s)) return;
+      if (other) { scope.choose(s, other); void navigate(target("jobs", { job: jobId, business: businessId })); return; }
       const dest = target("jobs", { job: jobId, business: businessId });
       const screen = nav.snapshot?.()?.entry?.target;
       if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);

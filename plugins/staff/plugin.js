@@ -921,8 +921,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * date's). `picked`/`onPick`: an explicit selection; `quiet`: muted;
    * `status`: where it stands, as `{ tone, label }` in the signal tones; `chips`:
    * optional quiet metadata chips beside it, both beneath the subtitle;
-   * `trailing`: one quick action beside the row, outside its button. */
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
+   * `trailing`: one quick action beside the row, outside its button.
+   * `thumbnailComing`: its picture is being read, so the row keeps the room. */
+  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? "1px solid var(--border-prominent)" : "1px solid transparent",
@@ -941,7 +942,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                 status || chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
                   status ? h(SignalPill, { key: "status", tone: status.tone }, status.label) : null,
                   ...(chips ?? []).map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
-                thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
+                // One height whether it is here or on its way, so a picture that lands never moves the rows under it.
+                thumbnail || thumbnailComing ? h(thumbnail ? "img" : "span", { ...(thumbnail ? { src: thumbnail, alt: "" } : { "aria-hidden": true }), style: { display: "block", boxSizing: "border-box", width: "100%", height: "5rem", objectFit: "cover", objectPosition: "top", background: "var(--surface-inset)", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null,
           trailing ? h("span", { style: { flex: "none", display: "grid", placeItems: "center", paddingInlineEnd: "var(--space-control-inset)" } }, trailing) : null)));
@@ -978,9 +980,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Activity's workspace: the list pane beside the preview (Inbox.module.css
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
-   * bottom of the queue rail (e.g. keyboard shortcuts). */
-  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
+   * bottom of the queue rail (e.g. keyboard shortcuts). `place`: an object the
+   * caller keeps, where the list's scroll is remembered while the list is away. */
+  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false, place }) => {
     const box = React.useRef(null);
+    const rail = React.useRef(null);
+    const hold = (node) => {
+      if (!node || (rail.current?.node === node && rail.current.place === place)) return;
+      rail.current = { node, place };
+      if (place) node.scrollTop = place.top ?? 0;
+    };
     const narrow = useNarrow(box, 720);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
@@ -988,7 +997,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
-        h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
+        h("div", { ref: hold, onScroll: place ? (event) => { place.top = event.currentTarget.scrollTop; } : undefined, style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
         listFooter ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listFooter) : null),
       narrow && !showing ? null : h("div", { style: { ...pane, flex: 1, background: "var(--surface-panel)" } }, typeof detail === "function" ? detail(narrow) : detail));
   };

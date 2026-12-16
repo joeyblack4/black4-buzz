@@ -2559,7 +2559,7 @@ export function apply(ctx) {
         // A key removed on the You screen may be this Buzz's own: Settings says so at once.
         keysChanged: () => { void checkLink(); },
         assignee: reviewsAssignee,
-        sections, lookup: reflected, account, call,
+        sections, lookup: reflected, account, call, reconnect: () => reconnect(),
         bridgeStatus: () => state.status,
         SignInPrompt,
         NoAccess,
@@ -37406,7 +37406,7 @@ function billingScreens(React, store, { view = false, manage = false, staff = fa
 }
 
 // ---- Black 4 Company, Details: what the business is called and where it lives online ----
-// Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
+// An agency's admin also adds the businesses of its clients here. Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
 
 const COMPANY_DETAILS = Object.freeze([["name", "Business name", 200], ["legalName", "Legal name", 320], ["website", "Website", 320]]);
 const companyDetailsDraft = (details) => Object.fromEntries(COMPANY_DETAILS.map(([key]) => [key, details?.[key] ?? ""]));
@@ -37428,7 +37428,7 @@ function companyDetailsStore(call) {
   let revision = 0;
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
-  const stateOf = (businessId) => { if (!businesses.has(businessId)) businesses.set(businessId, { details: null, error: null, reading: 0, busy: null, notice: null }); return businesses.get(businessId); };
+  const stateOf = (businessId) => { if (!businesses.has(businessId)) businesses.set(businessId, { details: null, error: null, reading: 0, busy: null, notice: null, added: null }); return businesses.get(businessId); };
   const ask = async (name, args) => { const value = panelUnwrap(await call(name, args)); if (!value?.updatedAt || !value.name) throw new Error("Black 4 couldn't read your business's details."); return value; };
   async function load(businessId) {
     const s = stateOf(businessId), read = ++s.reading;
@@ -37440,6 +37440,7 @@ function companyDetailsStore(call) {
     stateOf, load,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    note(businessId, text) { stateOf(businessId).notice = { for: "client", tone: "problem", text }; emit(); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     async save(businessId, draft) {
       const s = stateOf(businessId);
@@ -37459,11 +37460,51 @@ function companyDetailsStore(call) {
       s.busy = null; emit();
       return { ok };
     },
+    /** A client's own business. Asking again with the same name finishes one that stopped halfway, so nothing here makes two. */
+    async addClient(businessId, { name, website }) {
+      const s = stateOf(businessId), site = companyWebsite(website);
+      if (s.busy) return { ok: false };
+      s.busy = "client"; s.notice = null; s.added = null; emit();
+      try {
+        const id = panelUnwrap(await call("add_agency_client", { businessId, name: name.trim(), ...(site ? { website: site } : {}) }))?.clientBusinessId;
+        if (!id) throw new Error("Black 4 couldn't add that client. Try again.");
+        s.added = { businessId: id, name: name.trim() };
+      } catch (error) {
+        s.notice = { for: "client", tone: "problem", text: (error?.serverCode ?? error?.code) === "offline" ? "Black 4 couldn't confirm that. Add it again with the same name: it won't be added twice." : companyProblem(error) };
+      }
+      s.busy = null; emit();
+      return { ok: !!s.added };
+    },
   };
 }
 
-function companyDetailsScreens(React, store, { manage = false } = {}) {
+function companyDetailsScreens(React, store, { manage = false, openBusiness = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
+
+  function Clients({ businessId, state, onDraft }) {
+    const [typed, setTyped] = React.useState(null), busy = state.busy === "client", { added } = state;
+    const problem = typed?.name.trim() ? companyDetailsProblem(typed) : "", draft = !!typed && !!(typed.name.trim() || typed.website.trim());
+    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
+    const start = () => { store.dismiss(businessId); setTyped({ name: "", website: "" }); };
+    const field = (key, label, rest) => h(ui.TextField, { label, rows: 1, value: typed[key], disabled: !!state.busy, onChange: (text) => setTyped((now) => ({ ...now, [key]: text })), ...rest });
+    const [opening, setOpening] = React.useState(false), alive = React.useRef(true);
+    React.useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+    // It opens by itself, which takes this screen with it. Still here means it hasn't shown up yet.
+    const openAdded = async () => { store.dismiss(businessId); setOpening(true); const there = await openBusiness(added.businessId);
+      if (!there && alive.current) { setOpening(false); store.note(businessId, `${added.name} isn't ready to open yet. Try again in a minute.`); } };
+    return h(ui.Stack, { gap: 4 }, h(ui.SectionTitle, { title: "Clients", subtitle: "Each client gets a business of its own, with its own people, tools and data." }),
+      added ? h(ui.Callout, { tone: "good", eyebrow: "Client added", title: added.name, detail: opening ? "Opening it. A new business can take a minute to show up here." : "You're its Admin. Open it to connect its tools and invite its people." }) : null,
+      state.notice?.for === "client" ? h(ui.Failure, { message: state.notice.text }) : null,
+      typed ? h(React.Fragment, null,
+        field("name", "Client name", { maxLength: 200, autoFocus: true }),
+        field("website", "Client website", { maxLength: 320, optional: true, placeholder: "larkfield.example", error: problem || undefined })) : null,
+      h(ui.Actions, null,
+        typed ? h(ui.Button, { variant: "prominent", disabled: !!state.busy || !typed.name.trim() || !!problem, loading: busy,
+          onClick: async () => { if ((await store.addClient(businessId, typed)).ok) setTyped(null); } }, "Add client")
+          : added && openBusiness ? h(ui.Button, { variant: "prominent", loading: opening, disabled: opening, onClick: () => void openAdded() }, `Open ${added.name}`) : null,
+        typed ? h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { store.dismiss(businessId); setTyped(null); } }, "Cancel")
+          : h(ui.Button, { variant: "outline", onClick: start }, added ? "Add another" : "Add a client")));
+  }
 
   /** Holds only what this person typed, and what was saved when they started. Anything they leave alone follows what's saved. */
   function Form({ businessId, state, onDraft }) {
@@ -37472,25 +37513,28 @@ function companyDetailsScreens(React, store, { manage = false } = {}) {
     React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
     const save = async () => { if ((await store.save(businessId, draft)).ok) setEdits({}); };
     return h(ui.Stack, { gap: 4 },
-      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
+      state.notice?.tone === "problem" && !state.notice.for ? h(ui.Failure, { message: state.notice.text }) : null,
       ...COMPANY_DETAILS.map(([key, label, maxLength]) => { const replaces = edits[key] && edits[key].was !== saved[key] && saved[key] !== draft[key];
         return h(ui.TextField, { key, label, maxLength, rows: 1, optional: key !== "name", value: draft[key], disabled: busy, placeholder: key === "website" ? "larkfield.example" : undefined,
           description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name. Who invoices are made out to is under Billing." : undefined,
           onChange: (text) => setEdits({ ...edits, [key]: { text, was: edits[key]?.was ?? saved[key] } }) }); }),
       dirty && problem ? ui.Line(problem, { danger: true, role: "alert" }) : null,
-      h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: busy }, "Save"),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: state.busy === "details" }, "Save"),
         dirty ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => { store.dismiss(businessId); setEdits({}); } }, "Undo changes") : null));
   }
 
   function View({ businessId, onDraft }) {
+    // Two forms share the page: leaving either half typed is leaving a draft.
+    const drafts = React.useRef({}), drafting = (key) => (value) => { drafts.current[key] = value; onDraft(Object.values(drafts.current).some(Boolean)); };
     React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
     const state = store.stateOf(businessId), { details, error, notice } = state;
     if (!details) return error ? h(ui.Failure, { message: error, retry: () => void store.load(businessId) }) : h(ui.Skeleton, { layout: "item" });
     return h(ui.Stack, { gap: 4 },
       notice?.tone === "done" ? ui.Line(notice.text, { role: "status" }) : null,
-      manage ? h(Form, { key: businessId, businessId, state, onDraft })
+      manage ? h(Form, { key: businessId, businessId, state, onDraft: drafting("details") })
         : h(ui.Group, null, ...COMPANY_DETAILS.map(([key, label]) => h(ui.Row, { key, title: label, trailing: ui.Value(details[key] || "Not set") }))),
-      ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
+      ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."),
+      details.agency ? h(Clients, { key: `clients:${businessId}`, businessId, state, onDraft: drafting("client") }) : null);
   }
   return { View, head: () => null, dismiss: store.dismiss, load: store.load };
 }
@@ -37673,7 +37717,11 @@ export function workspaceBusinesses(rows, account, origin) {
   return { current: null, choices };
 }
 
-export function workspaceSession({ ctx, account, listen, list }) {
+/** How long a business made a moment ago may take to reach this person's sign-in, and how often to look. */
+const WORKSPACE_NEW_FOR_MS = 120_000, WORKSPACE_NEW_EVERY_MS = 5_000;
+
+/** `renew` reads the person's sign-in again, with every business they can open now. `busy` says they are typing something. */
+export function workspaceSession({ ctx, account, listen, list, renew = () => {}, busy = () => false }) {
   let reader;
   try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
   // Buzz stores a membership key (sometimes an alias), but focus and
@@ -37688,9 +37736,21 @@ export function workspaceSession({ ctx, account, listen, list }) {
     } catch { /* No retained session for this membership. */ }
     return selected;
   };
-  let state = {}, epoch = 0, stopped = false;
+  let state = {}, epoch = 0, stopped = false, opening = null;
   const subscribers = new Set();
   const emit = () => { for (const fn of subscribers) fn(); };
+  const settle = found => { const ending = opening; opening = null; clearTimeout(ending?.timer); ending?.done(found); };
+  const later = () => { if (!opening) return; clearTimeout(opening.timer); opening.timer = setTimeout(look, WORKSPACE_NEW_EVERY_MS); };
+  /** Black 4's servers learn of a new business one by one, so this asks quietly and renews the sign-in only once it's there. */
+  async function look() {
+    const mine = opening;
+    if (!mine) return;
+    if (Date.now() > mine.until) return settle(false);
+    const rows = await Promise.resolve().then(list).catch(() => null);
+    if (stopped || mine !== opening) return;
+    if (mine.origin !== origin() || busy()) return settle(false);
+    if (Array.isArray(rows) && rows.some(b => b?.businessId === mine.id)) renew(); else later();
+  }
   function sync(force = false) {
     const person = account(), selected = origin();
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
@@ -37704,8 +37764,12 @@ export function workspaceSession({ ctx, account, listen, list }) {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
       const selection = workspaceBusinesses(rows, person, selected);
+      if (opening && opening.origin !== selected) settle(false);
+      const made = opening && [selection.current, ...selection.choices].find(b => b?.businessId === opening.id);
+      if (made) selection.current = made;
       state = { ...state, ...selection, loading: false };
       emit();
+      if (made) settle(true); else later();
     }).catch(() => {
       if (id !== epoch || stopped) return;
       state = { ...state, loading: false, error: true };
@@ -37721,11 +37785,21 @@ export function workspaceSession({ ctx, account, listen, list }) {
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
     choose(s, business) {
       if (stopped || s !== state || account() !== s.account || origin() !== s.origin || s.current === business || !s.choices.includes(business)) return;
+      settle(false);
       state = { ...state, current: business, id: ++epoch };
       emit();
     },
+    /** Opens a business this person just made, as soon as their sign-in includes it. False when it didn't show up in time. */
+    openNew(s, businessId) {
+      if (stopped || s !== state) return Promise.resolve(false);
+      settle(false);
+      return new Promise(done => {
+        opening = { id: businessId, origin: s.origin, until: Date.now() + WORKSPACE_NEW_FOR_MS, done };
+        void look();
+      });
+    },
     reload: () => sync(true),
-    dispose() { stopped = true; ++epoch; offs.forEach(off => off?.()); subscribers.clear(); },
+    dispose() { stopped = true; ++epoch; settle(false); offs.forEach(off => off?.()); subscribers.clear(); },
   };
 }
 
@@ -37881,7 +37955,8 @@ export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localS
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
-  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses });
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect,
+    busy: () => { const s = scope.snapshot(); return !!s.current && resources(s).sidebar.drafting(); } });
   const workspaceTitle = "Black 4";
   // Signed out, connecting or in an unrelated community: the same rows, so the
   // card never empties or reshuffles. They open pages that say what to do, and
@@ -37953,6 +38028,7 @@ export function installWorkspace(ctx, options) {
           if (editing) editors.add(owner);
           else if (editors.delete(owner) && blocked) { blocked = false; emit(); }
         },
+        drafting: () => editors.size > 0,
         warn: owner => blocked && editors.has(owner),
         protectDraft() {
           if (!editors.size) return false;
@@ -38266,7 +38342,7 @@ export function installWorkspace(ctx, options) {
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
-          details: companyDetailsScreens(React, details, { manage: may.brand }),
+          details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };

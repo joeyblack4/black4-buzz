@@ -77,6 +77,7 @@
     "export_business_record": { "tabs": ["company"], "sends": ["businessId", "from", "to"] },
     "get_business_details": { "tabs": ["company"], "sends": ["businessId"] },
     "save_business_details": { "tabs": ["company"], "sends": ["businessId", "name", "legalName", "website", "expectedUpdatedAt"] },
+    "add_agency_client": { "tabs": ["company"], "sends": ["businessId", "name", "website"] },
     "revoke_customer_access": { "tabs": ["company"], "sends": ["businessId", "invitationId", "membershipId", "agent", "model", "requestedBy"] },
     "decline_access_request": { "tabs": ["company"], "sends": ["businessId", "requestId", "agent", "model", "requestedBy"] },
     "setup_customer_access": { "tabs": ["company"], "sends": ["businessId", "agent", "model", "requestedBy"] },

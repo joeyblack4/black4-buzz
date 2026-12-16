@@ -292,6 +292,8 @@ test("a saved setting shows what Black 4 answered; a refused one shows what is t
   assert.match(refused.problem, /Someone changed this/);
   assert.equal(state.settings.get("meta").value.social.version, "read-2");
   assert.equal(state.notice, null);
+  refusal = refuse("stale_tracked_sites", "Someone else changed these websites just now.");
+  assert.match((await store.saveSettings("larkfield", connection, { websites: [{ url: "https://a.example" }], websitesSeen: [] }, "add")).problem, /Someone changed this/);
   refusal = {};
   assert.equal((await store.saveSettings("larkfield", connection, change, "publish")).ok, false, "an answer that isn't the settings is not a save");
 });

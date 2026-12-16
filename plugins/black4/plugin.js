@@ -2486,7 +2486,7 @@ export function apply(ctx) {
         if (name !== "open_review") return callBlack4(name, args, {
           unavailable: "This feature isn't available for your account. Try refreshing Black 4.",
           // These wait on the provider (Google, Shopify), which can take longer than Black 4 itself.
-          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
+          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
         });
         // Reports need the preview URLs, never the private decision metadata.
         const result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
@@ -5071,6 +5071,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
     minus: "M5 12l14 0",
     // clock (a scheduled job), message (asked in a conversation), sparkles (on its own)
+    database: ["M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0", "M4 6v6a8 3 0 0 0 16 0v-6", "M4 12v6a8 3 0 0 0 16 0v-6"],
     clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0", "M12 7v5l3 3"],
     message: ["M8 9h8", "M8 13h6", "M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z"],
     sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"],
@@ -28353,13 +28354,453 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   return { ToolsView };
 }
 
+// ---- Black 4 Data: what is loading, how fresh it is, and where it lives -------
+// Zero React, zero network. Platform Control decides who may read or change it; this
+// chooses a person's words and the one action that moves each source on.
+
+const DATA_SNOWFLAKE_FIELDS = Object.freeze([
+  { key: "account", label: "Account identifier", placeholder: "ORG-ACCOUNT", description: "In Snowflake, open your account menu and copy the account identifier." },
+  { key: "user", label: "Service user", placeholder: "BLACK4_SERVICE", description: "A user made just for Black 4, not a person's login." },
+  { key: "role", label: "Read-only role", placeholder: "BLACK4_READER" },
+  { key: "warehouse", label: "Compute warehouse", placeholder: "REPORTING_WH" },
+  { key: "database", label: "Database", placeholder: "ANALYTICS" },
+  { key: "schema", label: "Schema", placeholder: "REPORTING" },
+]);
+const DATA_ENGINES = Object.freeze({ bigquery: "BigQuery", snowflake: "Snowflake", postgres: "PostgreSQL" });
+
+/** What this person may see and do with the business's data. Loading follows its tools' permission; where it lives, the data one. */
+export function dataPermissions(account, businessId) {
+  if (account?.kind === "staff") return { loading: true, places: true, manage: true, staff: true };
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const held = Array.isArray(row?.permissions) ? row.permissions : [];
+  const has = (permission) => row?.admin === true || held.includes(permission);
+  return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: false };
+}
+
+/** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. */
+export function dataSourceGroup(source) {
+  if (source.state === "loaded") return source.nextStep ? "attention" : "fresh";
+  if (["needs_choice", "needs_reconnect", "needs_access", "failed"].includes(source.state)) return "attention";
+  if (source.state === "loading") return "loading";
+  return source.state === "not_started" ? "ready" : "off";
+}
+
+/** One line under a source's name. The server's own sentence stands wherever it says more than its state does. */
+export function dataSourceLine(source) {
+  const updated = source.lastLandedAt ? `Updated ${reviewsTabFormatAge(source.lastLandedAt)}` : "";
+  switch (source.state) {
+    case "loaded": return source.nextStep ? `Running late. ${updated || "Nothing has arrived yet"}.` : updated || "Loaded";
+    case "loading": {
+      const rows = (source.load?.resources ?? []).reduce((sum, r) => sum + (Number.isFinite(r.rowsLanded) ? r.rowsLanded : 0), 0);
+      return rows ? `Loading now. ${rows.toLocaleString("en-US")} rows so far.` : "Loading now";
+    }
+    case "needs_choice": return "Choose which account to load";
+    case "needs_reconnect": return "Stopped working. Sign in again to fix it.";
+    case "needs_access": return "Black 4 isn't allowed to read it yet";
+    case "not_started": return "Ready to load";
+    case "needs_go": return "Black 4 starts this one by hand";
+    case "paused": return updated ? `Paused. ${updated}.` : "Paused";
+    default: return source.message || "Can't be loaded yet";
+  }
+}
+
+/** The one thing a person can do here for a source, or null. `tools` means its connection, in Tools. */
+export function dataSourceAction(source, { manage = false, staff = false } = {}) {
+  if (!manage) return null;
+  switch (source.action) {
+    case "start": return { id: "start", label: "Start loading" };
+    case "try_again": return { id: "try_again", label: "Try again" };
+    case "sync_now": return { id: "sync_now", label: "Update now" };
+    case "choose": return { id: "choose", label: "Choose" };
+    case "resume": return staff ? { id: "resume", label: "Turn back on" } : null;
+    case "reconnect": case "turn_on_reads": return source.connectionId ? { id: "tools", label: source.action === "reconnect" ? "Reconnect" : "Allow reading" } : null;
+    default: return null;
+  }
+}
+
+/** Sources in reading order: what needs a person, what's moving, what's current, what's off. */
+export function dataGroups(sources) {
+  const groups = { attention: [], loading: [], ready: [], fresh: [], off: [] };
+  for (const source of Array.isArray(sources) ? sources : []) if (source?.sourceKey) groups[dataSourceGroup(source)].push(source);
+  for (const list of Object.values(groups)) list.sort((a, b) => String(a.tool).localeCompare(String(b.tool)));
+  return groups;
+}
+
+/** Signed-out tools that load nothing here: they belong to Tools, so Data only counts them. */
+export const dataToolsToFix = (attention) => (Array.isArray(attention) ? attention : []).filter((a) => !a.sourceKey && a.connectionId && ["reconnect", "turn_on_reads"].includes(a.kind));
+
+/** "raw_github_pull_requests" and "x_social_posts__9644" are table names; people know "Pull requests". */
+export function dataSetName(name, sourceKey = "") {
+  const words = String(name ?? "").replace(/__\w+$/, "").replace(/^raw_/, "");
+  const prefixes = [sourceKey.replace(/--.*$/, "").replace(/-/g, "_"), sourceKey.replace(/--.*$/, "").split("-").pop(), sourceKey.split("-")[0]].filter(Boolean);
+  const prefix = prefixes.find((p) => words.startsWith(`${p}_`) && words.length > p.length + 1);
+  const plain = (prefix ? words.slice(prefix.length + 1) : words).replace(/_/g, " ").trim();
+  return plain ? plain[0].toUpperCase() + plain.slice(1) : "Dataset";
+}
+
+export function dataExportTone(link) {
+  if (link.state === "current") return "fresh";
+  return link.needsAttention || ["failed", "stale"].includes(link.state) ? "attention" : "waiting";
+}
+
+export const dataEngineName = (engine) => DATA_ENGINES[engine] ?? String(engine ?? "Warehouse");
+/** "snowflake_reporting" reads as "Snowflake reporting"; plain "snowflake" as the product. */
+export function dataPlaceName(connection) {
+  const engine = dataEngineName(connection.engine), rest = String(connection.name ?? "").replace(new RegExp(`^${connection.engine}_?`), "").replace(/_/g, " ").trim();
+  return rest ? `${engine} ${/^\d+$/.test(rest) ? rest : `(${rest})`}` : engine;
+}
+/** The first free name, so nobody is asked to invent one. */
+export function dataNewPlaceName(connections, engine = "snowflake") {
+  const taken = new Set((connections ?? []).map((c) => c.name));
+  let name = engine;
+  for (let n = 2; taken.has(name); n += 1) name = `${engine}_${n}`;
+  return name;
+}
+/** The setup command, pointed at the user's second key slot when the first is in use. */
+export const dataSetupSql = (sql, second) => (second ? String(sql ?? "").replace(/ SET RSA_PUBLIC_KEY = /, " SET RSA_PUBLIC_KEY_2 = ") : String(sql ?? ""));
+
+export function dataProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (["customer_permission_required", "customer_admin_required", "connection_access_denied"].includes(code)) return "Your role doesn't include this. Ask an admin at your company.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Data: loading, refreshes and warehouse connections ---------------
+// Every read and change is Platform Control's, under the signed-in person. No key is ever typed or
+// shown here: Black 4 makes the pair and only its public half leaves the server.
+
+const DATA_POLL_MS = 15_000;
+
+function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); },
+  key = () => `buzz-load-${globalThis.crypto.randomUUID()}` } = {}) {
+  let revision = 0, stopped = false;
+  const listeners = new Set(), businesses = new Map(), inflight = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { loading: null, loadingError: null, places: null, placesError: null, checks: new Map(), setups: new Map(), busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const places = async (businessId, extra = {}) => {
+    const answer = (await ask("inspect_warehouse", { businessId, operation: "connections", ...extra }))?.result;
+    if (!answer?.home || !Array.isArray(answer.connections)) throw new Error("Black 4 couldn't read where this business's data lives.");
+    return answer;
+  };
+  /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
+  const once = async (id, force, read) => {
+    const running = inflight.get(id);
+    if (running && !force) return running;
+    const job = (async () => { await running?.catch(() => {}); return read(); })();
+    inflight.set(id, job);
+    try { return await job; } finally { if (inflight.get(id) === job) inflight.delete(id); emit(); }
+  };
+  const loadSources = (businessId, { force = false } = {}) => once(`sources:${businessId}`, force, async () => {
+    const s = stateOf(businessId);
+    try {
+      const data = await ask("get_warehouse_loading", { businessId });
+      if (!Array.isArray(data?.sources)) throw new Error("Black 4 couldn't read what's loading.");
+      s.loading = data; s.loadingError = null;
+    } catch (error) { s.loadingError = dataProblem(error); }
+  });
+  const loadPlaces = (businessId, { force = false } = {}) => once(`places:${businessId}`, force, async () => {
+    const s = stateOf(businessId);
+    try { const { home, connections } = await places(businessId); s.places = { home, connections }; s.placesError = null; }
+    catch (error) { s.placesError = dataProblem(error); }
+  });
+
+  /** One change at a time per business. `busy` names it, so its button shows progress and the others wait. */
+  const change = async (businessId, id, run) => {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = id; s.notice = null; emit();
+    try { return { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: dataProblem(error) }; return { ok: false, error }; }
+    finally { s.busy = null; emit(); }
+  };
+  const hold = (s, saved) => {
+    if (!s.places || !saved?.name) return;
+    const { setup, ...connection } = saved;
+    s.places = { ...s.places, connections: [...s.places.connections.filter((c) => c.name !== saved.name), connection].sort((a, b) => a.name.localeCompare(b.name)) };
+    if (setup) s.setups.set(saved.name, setup);
+  };
+
+  return {
+    stateOf,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    load: (businessId, { loading = false, places: where = false, force = false } = {}) =>
+      Promise.all([loading ? loadSources(businessId, { force }) : null, where ? loadPlaces(businessId, { force }) : null]),
+    /** Reads again by itself while something is loading, only for as long as a screen is looking. */
+    watch(businessId) {
+      let cancel = null, ended = false;
+      const next = () => { cancel = wait(async () => {
+        if (ended || stopped) return;
+        if (stateOf(businessId).loading?.sources.some((source) => source.state === "loading")) await loadSources(businessId);
+        if (!ended && !stopped) next();
+      }, DATA_POLL_MS); };
+      next();
+      return () => { ended = true; cancel?.(); };
+    },
+    /** Starts, retries, refreshes or resumes one source. The server leaves a load already running alone. */
+    start: (businessId, source, { resourceId, sync = false, resume = false, label = source.tool } = {}) =>
+      change(businessId, `start:${source.sourceKey}:${resourceId ?? ""}`, async (s) => {
+        const data = await ask("start_warehouse_loading", { businessId, sourceKey: source.sourceKey, idempotencyKey: key(),
+          ...(resourceId ? { resourceId } : {}), ...(sync ? { sync: true } : {}), ...(resume ? { resume: true } : {}) });
+        if (Array.isArray(data?.sources)) { const { receiptId, started, ...loading } = data; s.loading = loading; s.loadingError = null; }
+        s.notice = { tone: "done", text: data?.started?.length ? `${label} is ${sync ? "updating" : "loading"}. This can take a few minutes.` : `${label} is already up to date or loading.` };
+      }),
+    /** Saves a Snowflake connection. A new one gets a key pair; the person installs its public half. */
+    savePlace: (businessId, { name, settings, newKey }) => change(businessId, `save:${name}`, async (s) => {
+      const saved = (await ask("save_warehouse_connection", { businessId, name, engine: "snowflake", settings, ...(newKey ? { newKey: true } : {}) }))?.result;
+      if (!saved?.name) throw new Error("Black 4 couldn't save these settings. Try again.");
+      // New settings make an old check's answer about something else.
+      s.checks.delete(name); hold(s, saved);
+      void loadPlaces(businessId, { force: true });
+      return saved.name;
+    }),
+    showSetup: (businessId, name) => change(businessId, `setup:${name}`, async (s) => {
+      const { setup } = await places(businessId, { connection: name, setup: true });
+      if (!setup) throw new Error("Black 4 has no setup command for this connection.");
+      s.setups.set(name, setup);
+    }),
+    checkPlace: (businessId, name) => change(businessId, `check:${name}`, async (s) => {
+      s.checks.delete(name);
+      const { check } = await places(businessId, { connection: name });
+      if (!check) throw new Error("Black 4 couldn't check this connection. Try again.");
+      s.checks.set(name, { ...check, at: new Date().toISOString() });
+    }),
+    removePlace: (businessId, connection) => change(businessId, `remove:${connection.name}`, async (s) => {
+      try { await ask("save_warehouse_connection", { businessId, name: connection.name, remove: true }); }
+      finally { await loadPlaces(businessId, { force: true }); }
+      s.checks.delete(connection.name); s.setups.delete(connection.name);
+      s.notice = { tone: "done", text: `${dataPlaceName(connection)} is removed. Nothing in it changed.` };
+    }),
+    dispose() { stopped = true; listeners.clear(); },
+  };
+}
+
+// ---- Black 4 Data: can I trust these numbers, and where do they live? ---------
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false } } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const mark = (id, label) => {
+    const logo = typeof bindingToolLogo === "function" ? bindingToolLogo(id, label, id) : null;
+    return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: label }) : h(ui.GlyphTile, { glyph: "database", label });
+  };
+  /** A row's small icon slot holds a logo, but squeezes a round glyph: leave it out there. */
+  const rowMark = (id, label) => (typeof bindingToolLogo === "function" && bindingToolLogo(id, label, id)?.src ? mark(id, label) : undefined);
+  const sourceMark = (source) => mark(source.sourceKey.replace(/--.*$/, ""), source.tool.replace(/\s*\(.*\)$/, ""));
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  const run = (businessId, source, action, { open, openTab }) => {
+    if (action.id === "tools") return openTab?.("tools", { businessId, params: { tool: source.connectionId } });
+    if (action.id === "choose") return open({ source: source.sourceKey });
+    return store.start(businessId, source, { sync: action.id === "sync_now", resume: action.id === "resume" });
+  };
+  const actionButton = (props, source, variant = "outline") => {
+    const action = dataSourceAction(source, permissions);
+    if (!action) return undefined;
+    return small(action.label, () => run(props.businessId, source, action, props), { variant, disabled: !!props.state.busy, loading: props.state.busy === `start:${source.sourceKey}:` });
+  };
+
+  function Loading(props) {
+    const { businessId, state, open, openTab } = props;
+    const [query, setQuery] = React.useState("");
+    if (state.loadingError && !state.loading) return h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) });
+    if (!state.loading) return h(ui.Skeleton, { layout: "list" });
+    const { sources, attention, exportLinks, warehouseReadable } = state.loading;
+    const wanted = query.trim().toLowerCase(), match = (word) => !wanted || String(word ?? "").toLowerCase().includes(wanted);
+    const groups = dataGroups(sources.filter((source) => match(source.tool)));
+    const links = (exportLinks ?? []).filter((link) => match(link.tool)), fix = wanted ? [] : dataToolsToFix(attention);
+    const row = (source, quiet = false) => h(ui.SelectRow, { key: source.sourceKey, avatar: sourceMark(source), title: source.tool, subtitle: dataSourceLine(source), quiet,
+      // An up-to-date source keeps its button inside, so the list stays calm.
+      trailing: dataSourceGroup(source) === "fresh" || quiet ? undefined : actionButton(props, source), onOpen: () => open({ source: source.sourceKey }) });
+    const exportRow = (link) => h(ui.SelectRow, { key: link.linkId, avatar: mark(link.provider, link.tool), title: link.tool, subtitle: link.message, onOpen: () => open({ link: link.linkId }) });
+    const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone).map(exportRow);
+    const needs = [...groups.attention.map((source) => row(source)), ...linksBy("attention")], moving = [...groups.loading.map((source) => row(source)), ...linksBy("waiting")];
+    const current = [...groups.fresh.map((source) => row(source)), ...linksBy("fresh")];
+    if (!sources.length && !(exportLinks ?? []).length) {
+      return h(ui.EmptyState, { glyph: "database", title: "Nothing is loading yet", frame: "none",
+        description: "Connect a tool like your store, ads or CRM, and Black 4 loads its data here every night.",
+        action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: { view: "add" } }) }, "Add a tool") : undefined });
+    }
+    return h(ui.Stack, { gap: 4 },
+      state.loadingError ? h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) }) : null,
+      warehouseReadable === false ? ui.Line("Black 4 couldn't read the warehouse just now, so some of this may be out of date.", { role: "status" }) : null,
+      sources.length > 8 ? h(ui.SearchField, { label: "Find a source", placeholder: "Find a source", value: query, onChange: setQuery }) : null,
+      needs.length ? h(ui.ListGroup, { label: "Needs attention", count: needs.length, tone: "attention" }, ...needs) : null,
+      fix.length ? h(ui.Actions, null, ui.Line(`${toolsPlural(fix.length, "tool needs", "tools need")} signing in again: ${fix.map((a) => toolsName(a.tool)).join(", ")}.`),
+        openTab ? small("Open Tools", () => openTab("tools", { businessId, params: {} })) : null) : null,
+      moving.length ? h(ui.ListGroup, { label: "On the way", count: moving.length }, ...moving) : null,
+      groups.ready.length ? h(ui.ListGroup, { label: "Ready to load", count: groups.ready.length }, ...groups.ready.map((source) => row(source))) : null,
+      current.length ? h(ui.ListGroup, { label: "Up to date", count: current.length }, ...current) : null,
+      wanted && !needs.length && !moving.length && !groups.ready.length && !current.length && !groups.off.length ? ui.Caption(`No source matches “${query.trim()}”.`) : null,
+      groups.off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Not loading (${groups.off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...groups.off.map((source) => row(source, true)))) : null);
+  }
+
+  function Places({ businessId, state, open }) {
+    if (state.placesError && !state.places) return h(ui.Failure, { message: state.placesError, retry: () => store.load(businessId, { places: true, force: true }) });
+    if (!state.places) return h(ui.Skeleton, { layout: "list" });
+    const { home, connections } = state.places;
+    return h(ui.ListGroup, { label: "Where your data lives" },
+      h(ui.SelectRow, { key: "home", avatar: mark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
+        subtitle: home.provisioned ? `Your tools load here every night. Runs on ${dataEngineName(home.engine)}.` : "Set up when your first tool loads.", onOpen: () => open({ place: "home" }) }),
+      ...connections.map((c) => { const check = state.checks.get(c.name); return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c),
+        subtitle: check ? check.signed_in ? "Connected. Black 4 reads it and never changes it." : "Couldn't sign in" : [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place",
+        onOpen: () => open({ place: c.name }) }); }),
+      permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null);
+  }
+
+  function SourceDetail(props) {
+    const { businessId, state, source, openTab } = props;
+    const choices = source.choices ?? [], more = source.alsoAvailable ?? [];
+    const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
+      trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(source.sourceKey.replace(/--.*$/, ""), source.tool.replace(/\s*\(.*\)$/, "")), title: source.tool, description: dataSourceLine(source),
+        trailing: source.action === "choose" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline") })),
+      ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
+      source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
+      choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
+      source.landed?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What's in it" }),
+        h(ui.Group, null, ...source.landed.map((set) => h(ui.Row, { key: set.name, title: dataSetName(set.name, source.sourceKey),
+          description: !set.lastLandedAt ? "Nothing has arrived yet" : `Updated ${reviewsTabFormatAge(set.lastLandedAt)}${set.status === "stale" ? ". Running late." : ""}`,
+          trailing: Number.isFinite(set.rows) ? ui.Value(toolsPlural(set.rows, "row", "rows").replace(/^\d+/, (n) => Number(n).toLocaleString("en-US"))) : undefined })))) : null,
+      more.length && permissions.manage ? h(ui.Disclosure, { title: `More you can load (${more.length})` }, h(ui.Group, null, ...more.map(pick))) : null,
+      source.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(source.detail)) : null,
+      source.connectionId && openTab ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
+  }
+
+  function LinkDetail({ link, openExternal }) {
+    const setup = link.setup, fact = (title, value) => h(ui.Row, { key: title, title, trailing: ui.Value(value) });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(link.provider, link.tool), title: link.tool, description: link.message })),
+      link.nextStep ? ui.Paragraph(link.nextStep) : null,
+      setup ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Enter these in Search Console", subtitle: "A verified owner of the site has to do this." }),
+        h(ui.Group, null, fact("Cloud project ID", setup.project), fact("Dataset name", setup.dataset), fact("Dataset location", setup.location)),
+        h(ui.Actions, null, small("Open Search Console", () => openExternal(setup.url), { variant: "prominent" }),
+          setup.connectedLogin === "not_owner" ? small("See who owns the site", () => openExternal(setup.ownersUrl)) : null)) : null,
+      link.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(link.detail)) : null);
+  }
+
+  function SnowflakeForm({ businessId, state, connection, onSaved, onCancel }) {
+    const [values, setValues] = React.useState(() => Object.fromEntries(DATA_SNOWFLAKE_FIELDS.map(({ key }) => [key, connection?.connection?.[key] ?? ""])));
+    const name = connection?.name ?? dataNewPlaceName(state.places?.connections), filled = DATA_SNOWFLAKE_FIELDS.every(({ key }) => values[key].trim());
+    const holdsKey = !!connection?.secrets_held?.includes("private_key"), saving = state.busy === `save:${name}`;
+    const save = async () => {
+      const settings = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()]));
+      const result = await store.savePlace(businessId, { name, settings, newKey: !holdsKey });
+      if (result.ok) onSaved(result.value);
+    };
+    return h(ui.Stack, { gap: 3 },
+      ...DATA_SNOWFLAKE_FIELDS.map(({ key, label, placeholder, description }) => h(ui.TextField, { key, label, placeholder, description: connection ? undefined : description, rows: 1, maxLength: 256,
+        value: values[key], disabled: saving, onChange: (value) => setValues((held) => ({ ...held, [key]: value })) })),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !filled || !!state.busy, loading: saving, onClick: save }, holdsKey ? "Save" : "Save and continue"),
+        h(ui.Button, { variant: "ghost", onClick: onCancel }, "Cancel")));
+  }
+
+  function SnowflakeKey({ setup, copyText }) {
+    const [second, setSecond] = React.useState(false), [copied, setCopied] = React.useState(false), sql = dataSetupSql(setup.sql, second);
+    const copy = async () => { try { await copyText(sql); setCopied(true); } catch { setCopied(false); } };
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Let Black 4 sign in", subtitle: "Run this once in Snowflake, as someone who can change the service user. It holds no secret." }),
+      ui.Pre(sql),
+      h(ui.Group, null, h(ui.SwitchRow, { id: "black4-snowflake-second-key", label: "This user already has a key", description: "Uses its second key slot, so whatever uses the first keeps working.", checked: second,
+        onCheckedChange: (next) => { setSecond(next); setCopied(false); } })),
+      copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy command", copy, { variant: "prominent" })) : null);
+  }
+
+  function PlaceDetail({ businessId, state, connection, open, copyText }) {
+    const [editing, setEditing] = React.useState(false), [leaving, setLeaving] = React.useState(false);
+    const { name } = connection, label = dataPlaceName(connection), busy = !!state.busy, check = state.checks.get(name), setup = state.setups.get(name);
+    const snowflake = connection.engine === "snowflake", ready = connection.available && connection.secrets_held.length > 0;
+    const checkButton = (variant) => small(check ? "Check again" : "Check connection", () => store.checkPlace(businessId, name), { variant, disabled: busy || !ready, loading: state.busy === `check:${name}` });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(connection.engine, label), title: label,
+        description: !connection.available ? "Black 4 can't use this kind of warehouse right now." : check?.signed_in ? `Connected. Checked ${reviewsTabFormatAge(check.at)}.` : check ? "Black 4 couldn't sign in." : "Black 4 reads this and never changes it.",
+        trailing: checkButton(setup || check ? "outline" : "prominent") })),
+      check && !check.signed_in ? h(ui.Notice, { title: "Black 4 couldn't sign in" }, ui.Line(check.problem || "Check the settings, and that the command was run in Snowflake.")) : null,
+      setup && !check?.signed_in && permissions.manage ? h(SnowflakeKey, { setup, copyText }) : null,
+      check?.signed_in ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Metrics Black 4 can read" }),
+        check.metrics_problem ? ui.Paragraph(`Black 4 signed in but couldn't list the metrics. ${check.metrics_problem}`)
+          : check.metrics?.length ? h(ui.Group, null, ...check.metrics.map((metric) => h(ui.Row, { key: `${metric.object}.${metric.metric}`, title: metric.metric, description: metric.description || metric.object })))
+          : ui.Paragraph("None yet. Black 4 reads metrics defined in semantic views, so this role needs access to at least one.")) : null,
+      editing ? h(SnowflakeForm, { businessId, state, connection, onSaved: () => setEditing(false), onCancel: () => setEditing(false) })
+        : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Settings" }),
+          h(ui.Group, null, ...Object.entries(connection.connection).sort(([a], [b]) => dataFieldOrder(a) - dataFieldOrder(b)).map(([key, value]) =>
+            h(ui.Row, { key, title: DATA_SNOWFLAKE_FIELDS.find((f) => f.key === key)?.label ?? dataSetName(key), trailing: ui.Value(value) })))),
+      !permissions.manage || editing ? null : leaving
+        ? h(ui.Notice, { title: `Remove ${label}?` }, h(ui.Stack, { gap: 2 }, ui.Line("Numbers that come from it stop working. Nothing in the warehouse itself changes."),
+            h(ui.Actions, null,
+              small("Remove", async () => { const gone = await store.removePlace(businessId, connection); if (gone.ok) open({}, { keep: true }); else setLeaving(false); }, { variant: "destructive", disabled: busy, loading: state.busy === `remove:${name}` }),
+              small("Keep it", () => setLeaving(false)))))
+        : h(ui.Actions, null,
+            snowflake ? small("Change settings", () => setEditing(true), { disabled: busy }) : null,
+            snowflake && ready && !setup ? small("Show setup command", () => store.showSetup(businessId, name), { disabled: busy, loading: state.busy === `setup:${name}` }) : null,
+            small("Remove", () => setLeaving(true), { variant: "ghost", disabled: busy })));
+  }
+  const dataFieldOrder = (key) => { const at = DATA_SNOWFLAKE_FIELDS.findIndex((f) => f.key === key); return at < 0 ? 99 : at; };
+
+  function HomeDetail({ home }) {
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: rowMark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
+        description: home.provisioned ? "Ready. Your connected tools load here every night." : "Not set up yet. It's made when your first tool loads." })),
+      ui.Paragraph(`It runs on ${dataEngineName(home.engine)}, in a space kept separate for your business. Your agents answer from it, and say how fresh each number is.`));
+  }
+
+  function DataView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
+    useStore();
+    const state = store.stateOf(businessId), able = permissions.loading || permissions.places;
+    const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
+      : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
+    React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
+    React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: place.view === "snowflake", getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place]);
+    // The sidebar row is the same for everyone, so this says who can help instead of vanishing.
+    if (!able) return h(ui.PanelBody, null, h(ui.EmptyState, { glyph: "database", title: "Your role doesn't include data", description: "An admin at your company can see what's loading and where it lives.", frame: "none" }));
+    const open = (next, { keep = false } = {}) => { if (!keep) store.dismiss(businessId); setPlace(next); };
+    const source = place.source ? state.loading?.sources.find((s) => s.sourceKey === place.source) : null;
+    const link = place.link ? state.loading?.exportLinks?.find((l) => l.linkId === place.link) : null;
+    const connection = place.place && place.place !== "home" ? state.places?.connections.find((c) => c.name === place.place) : null;
+    const home = place.place === "home" ? state.places?.home : null;
+    const inside = !!(place.source || place.link || place.place || place.view);
+    const title = source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
+    const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
+    const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
+    const problem = inside && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: "Data", onClick: () => open({}) }) } : { title, glyph: "database" }),
+      h(ui.PanelBody, { narrow: true },
+        !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+        waiting ? h(ui.Skeleton, { layout: "list" })
+          : problem ? h(ui.Failure, { message: problem, retry: () => store.load(businessId, { loading: permissions.loading, places: permissions.places, force: true }) })
+          : place.view === "snowflake" ? h(ui.Stack, { gap: 4 }, ui.Paragraph("Black 4 reads your Snowflake metrics where they are and never changes anything. Ask whoever runs Snowflake for a service user with a read-only role."),
+              h(SnowflakeForm, { businessId, state, onSaved: (name) => open({ place: name }), onCancel: () => open({}) }))
+          : source ? h(SourceDetail, { key: source.sourceKey, ...shared, source })
+          : link ? h(LinkDetail, { key: link.linkId, link, openExternal })
+          : connection ? h(PlaceDetail, { key: connection.name, ...shared, connection })
+          : home ? h(HomeDetail, { home })
+          : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
+          : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
+              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" })))));
+  }
+  return { DataView };
+}
+
 // One business workspace in Core. The URL selects a view, never grants business access.
 const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
 const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["roadmap", "Roadmap", "route"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["roadmap", "Roadmap", "route"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -28591,7 +29032,8 @@ export function workspaceSession({ ctx, account, listen, list }) {
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources"]);
+  "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
+  "start_warehouse_loading", "save_warehouse_connection"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
@@ -28614,6 +29056,8 @@ export function workspaceCall(scope, current, invoke) {
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
+    // The warehouse tools record who is signed in by themselves and take no name.
+    if (/warehouse/.test(name)) delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -28756,7 +29200,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }),
+        context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }), data: dataTabStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -28983,7 +29427,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, tools, sidebar } = resources(s);
+    const { work, context, reviews, reports, team, tools, data, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -29013,6 +29457,7 @@ export function installWorkspace(ctx, options) {
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId) }).DataView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
     }, [s]);
@@ -29060,7 +29505,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap", "tools", "data"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
@@ -29110,7 +29555,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","data","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

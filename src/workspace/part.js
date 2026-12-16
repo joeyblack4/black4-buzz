@@ -4,7 +4,7 @@ const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["roadmap", "Roadmap", "route"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["roadmap", "Roadmap", "route"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -236,7 +236,8 @@ export function workspaceSession({ ctx, account, listen, list }) {
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources"]);
+  "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
+  "start_warehouse_loading", "save_warehouse_connection"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
@@ -259,6 +260,8 @@ export function workspaceCall(scope, current, invoke) {
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
+    // The warehouse tools record who is signed in by themselves and take no name.
+    if (/warehouse/.test(name)) delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -401,7 +404,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }),
+        context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }), data: dataTabStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -628,7 +631,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, tools, sidebar } = resources(s);
+    const { work, context, reviews, reports, team, tools, data, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -658,6 +661,7 @@ export function installWorkspace(ctx, options) {
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId) }).DataView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
     }, [s]);
@@ -705,7 +709,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap", "tools", "data"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
@@ -755,7 +759,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","data","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

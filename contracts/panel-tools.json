@@ -38,6 +38,10 @@
     "disable_connection": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "agent", "model", "requestedBy"] },
     "list_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "state", "connectionId"] },
     "start_treg_connection": { "tabs": ["tools"], "sends": ["businessId", "provider", "agent", "model", "requestedBy"] },
-    "set_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "resourceIds", "agent", "model", "requestedBy"] }
+    "set_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "resourceIds", "agent", "model", "requestedBy"] },
+    "get_warehouse_loading": { "tabs": ["data"], "sends": ["businessId"] },
+    "start_warehouse_loading": { "tabs": ["data"], "sends": ["businessId", "sourceKey", "resourceId", "sync", "resume", "idempotencyKey", "agent", "model"] },
+    "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "connection", "setup"] },
+    "save_warehouse_connection": { "tabs": ["data"], "sends": ["businessId", "name", "engine", "settings", "newKey", "remove", "agent", "model"] }
   }
 }

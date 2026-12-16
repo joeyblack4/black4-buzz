@@ -2501,6 +2501,8 @@ export function apply(ctx) {
         } } };
       };
       businessWorkspace = installWorkspace(ctx, {
+        // A key removed on the You screen may be this Buzz's own: Settings says so at once.
+        keysChanged: () => { void checkLink(); },
         assignee: reviewsAssignee,
         sections, lookup: reflected, account, call,
         sync: (path, opts) => (state.status === "connected" ? clientSync.get(path, opts) : Promise.resolve(null)),
@@ -28239,13 +28241,302 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   return { ToolsView };
 }
 
+// ---- Black 4 You: the signed-in person, their agents and keys, in plain words ----
+// Zero React, zero network. Everything here is the person's own; Platform Control
+// decides what they may read or change.
+
+/** What has no tool yet opens this person's profile in the browser, at the part it names. */
+const youProfileUrl = (part) => `${BLACK4_PANEL_ORIGIN}/profile${part ? `#${part}` : ""}`;
+const youSame = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+
+/** The person's role at one business, as Black 4 names it. It is read from what they may do, which is all a sign-in says. */
+export function youRole(business) {
+  const held = Array.isArray(business?.permissions) ? business.permissions : [];
+  if (business?.admin) return "Admin";
+  if (held.includes("reviews:approve")) return "Reviewer";
+  return held.includes("reviews:approve-own") ? "Teammate" : "Viewer";
+}
+
+/** The businesses a person works at, the one this screen is on first. Staff have every business, so there is no list. */
+export function youBusinesses(me, businessId) {
+  return (Array.isArray(me?.businesses) ? me.businesses : []).filter((b) => b?.businessId)
+    .map((b) => ({ id: b.businessId, name: b.name || "Business", role: youRole(b), jobTitle: b.jobTitle || null, here: b.businessId === businessId }))
+    .sort((a, b) => Number(b.here) - Number(a.here) || a.name.localeCompare(b.name));
+}
+
+export const youShortKey = (key) => `${String(key ?? "").slice(0, 8)}…${String(key ?? "").slice(-4)}`;
+
+/** Where an agent works. Staff only have this business's name here, so the rest are counted, never left out. */
+function youPlaces(ids, names) {
+  const more = (Array.isArray(ids) ? ids.length : 0) - names.length;
+  if (more <= 0) return names.join(", ") || null;
+  return names.length ? `${names.join(", ")} and ${more} more` : toolsPlural(more, "business", "businesses");
+}
+const youStatusLine = (status) => status.id === "waiting" ? "Until you accept, it keeps working as it did before." : status.more ?? status.detail;
+
+/** The agents that work for this person, with what they say about themselves: asking, working, then stopped. */
+export function youAgents(bindings, { email, businesses = [], nameOf = () => null } = {}) {
+  const places = businesses.map((b) => ({ id: b.businessId ?? b.id, name: b.name }));
+  const groups = { asking: [], working: [], stopped: [] };
+  for (const binding of Array.isArray(bindings) ? bindings : []) {
+    if (!binding?.agentKey || binding.worksFor === "team" || !youSame(binding.principal?.email, email)) continue;
+    const view = bindingView(binding, { businesses: places, viewerEmail: email, people: [] });
+    const asking = binding.worksFor === "person" && binding.delegated && !binding.acceptedAt && !binding.revokedAt;
+    groups[binding.revokedAt ? "stopped" : asking ? "asking" : "working"].push({
+      key: binding.agentKey, binding, asking, name: nameOf(binding.agentKey) || binding.label || `Agent ${youShortKey(binding.agentKey)}`,
+      stopped: !!binding.revokedAt, where: youPlaces(binding.businessIds, view.worksFor.places),
+      setUp: binding.delegated ? `Set up for you by ${binding.builtByName || "an admin"}` : "Set up by you",
+      statusLine: youStatusLine(view.status), state: { waiting: "Waiting for you", later: "Not in effect yet", revoked: "Stopped" }[view.status.id] ?? view.status.label, canUse: view.canUse.line, items: view.canUse.items, personal: binding.worksFor === "person" && !binding.revokedAt ? binding.personalAccess ?? null : null });
+  }
+  for (const list of Object.values(groups)) list.sort((a, b) => a.name.localeCompare(b.name));
+  return groups;
+}
+
+/** The Buzz keys linked to this person, this computer's own first, with the agents that have signed in with each. */
+export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
+  return (Array.isArray(links) ? links : []).filter((link) => link?.linkId && !link.revokedAt).map((link) => ({
+    id: link.linkId, key: link.ownerKey, here: youSame(link.ownerKey, viewer), name: link.label || "Buzz account", linkedAt: link.linkedAt, lastUsedAt: link.lastUsedAt,
+    agents: (Array.isArray(link.agents) ? link.agents : []).map((agent) => ({ key: agent.agentKey, name: nameOf(agent.agentKey) || agent.agentLabel || `Agent ${youShortKey(agent.agentKey)}`,
+      lastUsedAt: agent.lastUsedAt, blocked: !!agent.blocked })).sort((a, b) => Number(a.blocked) - Number(b.blocked) || String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? ""))),
+  })).sort((a, b) => Number(b.here) - Number(a.here) || String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? "")));
+}
+
+const YOU_ACCOUNTS = Object.freeze([
+  { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
+  { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
+]);
+/** The person's own accounts, connected or not. */
+export function youAccounts(connections) {
+  return YOU_ACCOUNTS.map((account) => {
+    const held = (Array.isArray(connections) ? connections : []).find((c) => c?.provider === account.provider);
+    return { ...account, email: held?.email ?? null, status: !held ? "none" : held.needsReconnect ? "attention" : "active",
+      access: held ? held.writesEnabled ? "Read and edit" : "Read only" : null };
+  });
+}
+
+/** A failed call as one sentence a person can act on. */
+export function youProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "agent_binding_changed") return "This agent changed since you opened it. Look at it again.";
+  if (code === "personal_app_approval_required") return "Buzz isn't allowed to use your own accounts. You can allow it under AI apps in your profile.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 You: the person's own records, and the few changes they make here ----
+// These belong to the person, not to a business, so one copy serves every business they open.
+
+/** `email` is who is signed in. `keysChanged` tells the rest of Core that a linked key was removed. */
+function youTabStore(call, { email = null, keysChanged = () => {} } = {}) {
+  let revision = 0;
+  const listeners = new Set(), inflight = new Map();
+  const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
+    // Reading these lets Buzz use them, so nothing asks until the person does.
+    accounts: null, accountsError: null, accountsLoading: false, busy: null, notice: null };
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const ask = async (name, args = {}) => panelUnwrap(await call(name, args));
+  /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
+  const read = async (kind, force, run) => {
+    const running = inflight.get(kind);
+    if (running && !force) return running;
+    if (state[kind] && !force) return undefined;
+    const job = (async () => {
+      await running?.catch(() => {});
+      try { state[kind] = await run(); state[`${kind}Error`] = null; }
+      catch (error) { state[`${kind}Error`] = youProblem(error); }
+    })();
+    inflight.set(kind, job);
+    try { return await job; } finally { if (inflight.get(kind) === job) inflight.delete(kind); emit(); }
+  };
+  const list = (value, what) => { if (!Array.isArray(value)) throw new Error(`Black 4 couldn't read ${what}.`); return value; };
+
+  const loadMe = (force) => read("me", force, async () => {
+    const me = await ask("whoami");
+    if (!me?.email) throw new Error("Black 4 couldn't read who you are.");
+    return me;
+  });
+  const loadKeys = (force) => read("keys", force, async () => list((await ask("list_agent_owner_keys"))?.links, "your Buzz keys"));
+  const loadAgents = (force) => read("agents", force, async () => list((await ask("list_agent_bindings", { personEmail: email, includeRevoked: true }))?.bindings, "your agents"));
+  const load = ({ force = false } = {}) => Promise.all([loadMe(force), loadKeys(force), loadAgents(force)]);
+
+  /** One change at a time. Whatever happens, the screen then shows what Black 4 has now. */
+  const change = async (key, run, reload) => {
+    if (state.busy) return false;
+    state.busy = key; state.notice = null; emit();
+    try { state.notice = { tone: "done", text: await run() }; return true; }
+    catch (error) { state.notice = { tone: "problem", text: youProblem(error) }; return false; }
+    finally { await reload(true).catch(() => {}); state.busy = null; emit(); }
+  };
+
+  return {
+    state, load,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    async loadAccounts() {
+      state.accountsLoading = true; emit();
+      try { await read("accounts", true, async () => list((await ask("list_personal_connections"))?.connections, "your accounts")); }
+      finally { state.accountsLoading = false; emit(); }
+    },
+    /** Says yes to exactly the setup the person was shown; a newer one is refused and read again. */
+    accept: (agent) => change(`accept:${agent.key}`, async () => {
+      await ask("set_agent_binding", { agentKey: agent.key, worksFor: "person", accept: true, revision: agent.binding.revision });
+      return `${agent.name} now works for you.`;
+    }, loadAgents),
+    stop: (agent) => change(`stop:${agent.key}`, async () => {
+      await ask("revoke_agent_binding", { agentKey: agent.key });
+      return `${agent.name} is stopped.`;
+    }, loadAgents),
+    removeKey: (key) => change(`key:${key.id}`, async () => {
+      await ask("revoke_agent_access", { linkId: key.id });
+      if (key.here) keysChanged();
+      return `${key.name} is no longer linked to you.`;
+    }, loadKeys),
+    blockAgent: (agent) => change(`block:${agent.key}`, async () => {
+      await ask("revoke_agent_access", { agentKey: agent.key });
+      return `${agent.name} is blocked.`;
+    }, loadKeys),
+    dismiss() { state.notice = null; emit(); },
+  };
+}
+
+// ---- Black 4 You: who you are here, the agents that act for you, and your own accounts ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function youTabScreens(React, store, { viewer = () => null, nameOf = () => null, openSettings = () => {} } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const person = (name) => h(ui.Avatar, { name });
+  const bot = (name) => h(ui.Avatar, { name, shape: "squircle" });
+  const used = (at) => at ? `Last used ${reviewsTabFormatAge(at)}` : "Not used yet";
+
+  /** A change that takes access away says what happens, then asks once more. */
+  function Confirm({ title, line, action, keep = "Keep it", trigger, onConfirm }) {
+    const [asking, setAsking] = React.useState(false), busy = !!store.state.busy;
+    if (!asking) return h(ui.Actions, null, small(trigger, () => setAsking(true), { variant: "ghost", disabled: busy }));
+    return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ui.Line(line),
+      h(ui.Actions, null, small(action, () => { setAsking(false); onConfirm(); }, { variant: "destructive", disabled: busy }), small(keep, () => setAsking(false)))));
+  }
+  function Messages() {
+    const { notice } = store.state;
+    return !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: store.dismiss, retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" });
+  }
+  const part = (value, error, draw) => error ? h(ui.Failure, { message: error, retry: () => store.load({ force: true }) }) : !value ? h(ui.Skeleton, { layout: "list" }) : draw();
+
+  function Accounts({ openExternal }) {
+    const { accounts, accountsError, accountsLoading } = store.state;
+    const manage = small("Manage in your profile", () => openExternal(youProfileUrl("personal-accounts")));
+    const logo = (a) => { const found = bindingToolLogo(a.provider, a.label, a.provider); return found?.src ? h(ui.LogoTile, { src: found.src, size: 32, title: a.label }) : h(ui.GlyphTile, { glyph: "key", label: a.label }); };
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Your own accounts", subtitle: "Your own email, calendar and files. Admins at your company never see them." }),
+      accountsError ? h(React.Fragment, null, ui.Line(accountsError, { role: "alert", danger: true }), h(ui.Actions, null, small("Try again", store.loadAccounts, { loading: accountsLoading }), manage))
+        : !accounts ? h(React.Fragment, null, ui.Line("Showing them here also lets Black 4 in Buzz use them. You can turn that off under AI apps in your profile."),
+            h(ui.Actions, null, small("Show my accounts", store.loadAccounts, { loading: accountsLoading }), manage))
+        : h(React.Fragment, null,
+            h(ui.Group, null, ...youAccounts(accounts).map((a) => h(ui.Row, { key: a.provider, icon: logo(a), title: a.label,
+              description: a.status === "none" ? a.what : a.status === "attention" ? `${a.email} stopped working. Sign in again to fix it.` : a.email,
+              trailing: a.status === "active" ? ui.Value(a.access) : small(a.status === "none" ? "Connect" : "Reconnect", () => openExternal(youProfileUrl("personal-accounts"))) }))),
+            h(ui.Actions, null, small("Check again", store.loadAccounts, { loading: accountsLoading }), manage)));
+  }
+
+  function Overview({ businessId, agents, keys, open, openExternal }) {
+    const { me, meError, keysError, agentsError } = store.state;
+    const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
+    const agentRow = (agent) => h(ui.SelectRow, { key: agent.key, avatar: bot(agent.name), title: agent.name, quiet: agent.stopped,
+      subtitle: agent.asking ? `${agent.setUp}. It's waiting for you to accept.` : agent.where || agent.canUse,
+      meta: agent.asking || agent.stopped ? undefined : agent.state, onOpen: () => open({ agent: agent.key }) });
+    return h(ui.Stack, { gap: "section" },
+      part(me, meError, () => h(ui.Stack, { gap: 2 },
+        h(ui.Group, null, h(ui.Row, { icon: person(name), title: name,
+          description: [me.name ? me.email : null, me.jobTitle].filter(Boolean).join(" · ") || undefined,
+          trailing: me.kind === "staff" ? ui.Value("Black 4 staff") : places.length === 1 ? ui.Value(places[0].role) : undefined })),
+        h(ui.Actions, null, small("Edit job title", () => openExternal(youProfileUrl()))))),
+      places.length > 1 ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where you work" }),
+        h(ui.Group, null, ...places.map((b) => h(ui.Row, { key: b.id, title: b.name, description: [b.here ? "Open now" : null, b.jobTitle].filter(Boolean).join(" · ") || undefined, trailing: ui.Value(b.role) })))) : null,
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Agents that work for you", subtitle: "An agent never gets more access than you have." }),
+        part(store.state.agents, agentsError, () => h(ui.Stack, { gap: 4 },
+          agents.asking.length ? h(ui.ListGroup, { label: "Waiting for you", count: agents.asking.length, tone: "attention" }, ...agents.asking.map(agentRow)) : null,
+          agents.working.length ? h(ui.ListGroup, null, ...agents.working.map(agentRow)) : null,
+          !agents.asking.length && !agents.working.length ? ui.Line("None yet. An agent you set up in Buzz, or one an admin sets up for you, shows here.") : null,
+          agents.stopped.length ? h(ui.Disclosure, { title: `Stopped (${agents.stopped.length})` }, h(ui.ListGroup, null, ...agents.stopped.map(agentRow))) : null))),
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Your Buzz keys", subtitle: "Your agents on a linked key act as you in Black 4." }),
+        part(store.state.keys, keysError, () => h(React.Fragment, null,
+          keys.length ? h(ui.ListGroup, null, ...keys.map((key) => h(ui.SelectRow, { key: key.id, avatar: h(ui.GlyphTile, { glyph: "key", label: key.name }), title: key.name,
+            subtitle: [key.here ? "The one you're using now" : null, key.agents.length ? toolsPlural(key.agents.length, "agent", "agents") : "No agents", used(key.lastUsedAt)].filter(Boolean).join(" · "), onOpen: () => open({ key: key.id }) })))
+            : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
+          keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
+      h(Accounts, { openExternal }));
+  }
+
+  function AgentDetail({ agent, openExternal }) {
+    const busy = !!store.state.busy, accounts = { allowed: "It can use them.", pending: "Waiting for you to allow it.", revoked: "You turned this off.", }[agent.personal];
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null,
+        h(ui.Row, { icon: bot(agent.name), title: agent.state, description: agent.statusLine ?? used(agent.binding.lastUsedAt) }),
+        agent.where ? h(ui.Row, { title: "Where it works", description: agent.where }) : null,
+        h(ui.Row, { title: "What it can use", description: agent.canUse }),
+        h(ui.Row, { title: agent.setUp, description: reviewsTabFormatAge(agent.binding.createdAt) || undefined }),
+        accounts ? h(ui.Row, { title: "Your own accounts", description: accounts, trailing: small("Change", () => openExternal(youProfileUrl("personal-apps"))) }) : null),
+      agent.asking ? h(ui.Stack, { gap: 2 },
+        ui.Paragraph("If you accept, it can use the company tools above as soon as it's next asked something. Your own email, calendar and files stay closed to it until you allow them in your profile."),
+        h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading: store.state.busy === `accept:${agent.key}`, onClick: () => store.accept(agent) }, "Accept"))) : null,
+      agent.stopped ? null : h(Confirm, { trigger: agent.asking ? "Decline" : "Stop this agent", title: agent.asking ? `Decline ${agent.name}?` : `Stop ${agent.name}?`, action: agent.asking ? "Decline" : "Stop it",
+        keep: agent.asking ? "Not now" : "Keep it", line: "Black 4 refuses it everywhere from its next request. Only Black 4 can turn it back on.", onConfirm: () => store.stop(agent) }));
+  }
+
+  function KeyDetail({ item, back }) {
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { title: youShortKey(item.key),
+        description: [item.here ? "The one you're using now" : null, used(item.lastUsedAt)].filter(Boolean).join(" · ") })),
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Agents that have used it", subtitle: "They act as you, unless they work for someone else." }),
+        item.agents.length ? h(ui.Stack, { gap: 4 }, ...item.agents.map((agent) => h(ui.Stack, { key: agent.key, gap: 2 },
+          h(ui.Group, null, h(ui.Row, { icon: bot(agent.name), title: agent.name, description: agent.blocked ? "Blocked. Black 4 refuses it." : used(agent.lastUsedAt) })),
+          agent.blocked ? null : h(Confirm, { trigger: `Block ${agent.name}`, title: `Block ${agent.name}?`, action: "Block it",
+            line: "Black 4 refuses it everywhere from its next request. This can't be undone: to use Black 4 again it needs a new key.", onConfirm: () => store.blockAgent(agent) })))) : ui.Line("No agent has used this key yet.")),
+      h(Confirm, { trigger: "Remove this key", title: `Remove ${item.name}?`, action: "Remove it",
+        line: `${item.here ? "This is the key you're using now. " : ""}Every agent on it loses Black 4 from its next request. You can link it again in Settings, under Black 4.`, onConfirm: () => void store.removeKey(item).then((removed) => { if (removed) back(); }) }));
+  }
+
+  function YouView({ businessId, business, params = {}, openExternal, registerCommands }) {
+    useStore();
+    const { state } = store;
+    const [place, setPlace] = React.useState(() => params.agent ? { agent: params.agent } : params.key ? { key: params.key } : {});
+    React.useEffect(() => { void store.load(); }, []);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: false, getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place]);
+    const open = (next) => { store.dismiss(); setPlace(next); };
+    const named = (key) => nameOf(key)?.name || null;
+    const businesses = Array.isArray(state.me?.businesses) ? state.me.businesses : business ? [business] : [];
+    const agents = youAgents(state.agents, { email: state.me?.email, businesses, nameOf: named });
+    const keys = youKeys(state.keys, { viewer: viewer(), nameOf: named });
+    const agent = place.agent ? Object.values(agents).flat().find((a) => a.key === place.agent) : null;
+    const item = place.key ? keys.find((k) => k.id === place.key) : null;
+    const inside = !!(place.agent || place.key);
+    const waiting = inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? "You", navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
+      h(ui.PanelBody, { narrow: true }, h(Messages),
+        waiting ? h(ui.Skeleton, { layout: "list" })
+          : agent ? h(AgentDetail, { key: agent.key, agent, openExternal })
+          : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
+          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
+          : h(Overview, { businessId, agents, keys, open, openExternal })));
+  }
+  return { YouView };
+}
+
 // One business workspace in Core. The URL selects a view, never grants business access.
 const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
 const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["roadmap", "Roadmap", "route"],
+  ["tools", "Tools", "key"], ["you", "You", "user"], ["roadmap", "Roadmap", "route"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -28478,12 +28769,46 @@ export function workspaceSession({ ctx, account, listen, list }) {
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources"]);
+// What the You screen asks for belongs to the person, not to a business.
+const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
+  // Black 4 lets an Admin or staff change other people's keys and agents too. This
+  // screen is only ever about the person signed in, so a change must name something
+  // Black 4 just listed as theirs.
+  const email = String(current.account?.email ?? "").trim().toLowerCase();
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set() };
+  const personal = async (name, args) => {
+    const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
+    const ok = !!email && ({
+      list_agent_bindings: () => only("personEmail", "includeRevoked") && String(args.personEmail ?? "").trim().toLowerCase() === email,
+      revoke_agent_access: () => fields.length === 1 && (own.links.has(args.linkId) || own.linkAgents.has(args.agentKey)),
+      revoke_agent_binding: () => only("agentKey") && own.agents.has(args.agentKey),
+      set_agent_binding: () => only("agentKey", "worksFor", "accept", "revision") && own.agents.has(args.agentKey)
+        && args.worksFor === "person" && args.accept === true && Number.isInteger(args.revision),
+    }[name] ?? (() => !fields.length))();
+    if (!ok) throw new Error("That isn't yours to change here.");
+    const result = await invoke(name, name === "set_agent_binding" ? { ...args, agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: current.account.name || "Signed-in Buzz user" } : args);
+    if (!scope.valid(current)) throw stale();
+    const data = contextUnwrap(result);
+    if (name === "list_agent_owner_keys") {
+      const links = (Array.isArray(data?.links) ? data.links : []).filter((link) => String(link?.email ?? "").trim().toLowerCase() === email);
+      own.links = new Set(links.map((link) => link.linkId));
+      own.linkAgents = new Set(links.flatMap((link) => (link.agents ?? []).map((agent) => agent.agentKey)));
+      return { ...data, links };
+    }
+    if (name === "list_agent_bindings") {
+      const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
+      own.agents = new Set(bindings.map((binding) => binding.agentKey));
+      return { ...data, bindings };
+    }
+    return result;
+  };
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
+    if (WORKSPACE_PERSONAL.has(name) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
     // Black 4's own list of connectors: it belongs to no business and takes no input.
     if (name === "list_integration_catalog") {
@@ -28643,6 +28968,7 @@ export function installWorkspace(ctx, options) {
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
         context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }),
+        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -28869,7 +29195,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, tools, sidebar } = resources(s);
+    const { work, context, reviews, reports, team, tools, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -28899,6 +29225,8 @@ export function installWorkspace(ctx, options) {
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
+          openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
     }, [s]);
@@ -28946,7 +29274,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap", "tools", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
@@ -28996,7 +29324,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

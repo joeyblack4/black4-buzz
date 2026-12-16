@@ -32249,12 +32249,13 @@ export function numbersDates(from, to, today = new Date().toLocaleDateString("en
 }
 const NUMBERS_PER_READ = 20;
 
-/** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for. */
+/** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for.
+ * Single orders and customers are for the people who run the business, as in the web app. */
 export function numbersPermissions(account, businessId) {
-  if (account?.kind === "staff") return { view: true, answer: true, dispute: true };
+  if (account?.kind === "staff") return { view: true, answer: true, dispute: true, records: true };
   const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
   const has = (permission) => row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
-  return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage") };
+  return { view: has("data:view"), answer: has("data:view") && has("work:request"), dispute: has("data:view") && has("connections:manage"), records: has("data:view") && has("business:manage") };
 }
 
 const numbersTracked = (metric) => !metric?.unbound_objects?.length;
@@ -32672,7 +32673,7 @@ function recordsScreens(React, store) {
 // ---- Black 4 Data, Numbers: what is this number, and can I rely on it? ---------
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function numbersScreens(React, store, { permissions = { view: false, answer: false, dispute: false } } = {}) {
+function numbersScreens(React, store, { permissions = { view: false, answer: false, dispute: false, records: false } } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
   const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
@@ -32756,7 +32757,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     React.useEffect(() => { onDraft(!!note?.trim()); return () => onDraft(false); }, [!!note?.trim()]);
     const uses = (metric.objects ?? []).map((key) => state.model.objects.find((object) => object.key === key)?.plural).filter(Boolean);
     const facts = [
-      ["What it counts", metric.description], ["How your business counts it", metric.counting_note], ["Counted from", numbersThings(metric, state.model.objects).length ? "" : numbersList(uses, 6)],
+      ["What it counts", metric.description], ["How your business counts it", metric.counting_note], ["Counted from", permissions.records && numbersThings(metric, state.model.objects).length ? "" : numbersList(uses, 6)],
       ["Also called", numbersList(metric.synonyms ?? [], 6)],
     ].filter(([, text]) => text);
     const read = held && !held.reading, known = read && typeof held.value === "number", change = numbersChange(held, metric);
@@ -32769,7 +32770,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
           caption: !read ? null : held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
         known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
-        h(rows.Things, { state, metric, open }))
+        permissions.records ? h(rows.Things, { state, metric, open }) : null)
         : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
       h(ui.Callout, { tone: standing.tone === "good" ? "good" : standing.tone === "bad" ? "bad" : "attention", title: standing.label, detail: say,
         action: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
@@ -32804,7 +32805,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
 
   const numberAt = (state, place) => (place.number ? state.model?.metrics.find((metric) => metric.key === place.number) : null);
   const questionAt = (state, place) => (place.question ? state.questions?.find((q) => numbersQuestionId(q) === place.question) : null);
-  const titleOf = (businessId, place) => { const state = store.stateOf(businessId), metric = numberAt(state, place); return metric ? (place.records && rows.titleOf(businessId, state, place)) || numbersName(metric) : place.question ? questionAt(state, place)?.objectLabel ?? "Question" : "Number"; };
+  const titleOf = (businessId, place) => { const state = store.stateOf(businessId), metric = numberAt(state, place); return metric ? (place.records && permissions.records && rows.titleOf(businessId, state, place)) || numbersName(metric) : place.question ? questionAt(state, place)?.objectLabel ?? "Question" : "Number"; };
 
   function NumbersSection(props) {
     const { businessId, place, open } = props, state = store.stateOf(businessId);
@@ -32816,7 +32817,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { force: true }).then(() => store.loadValues(businessId)) }) : null,
       state.empty ? h(ui.EmptyState, { glyph: "database", title: "No numbers yet", description: "Black 4 starts counting once a connected tool's data has loaded.", frame: "none" })
         : !state.model ? (state.error ? null : h(ui.Skeleton, { layout: "list" }))
-        : metric && place.records ? h(rows.RecordsView, { businessId, state, metric, place, open })
+        : metric && place.records && permissions.records ? h(rows.RecordsView, { businessId, state, metric, place, open })
         : metric ? h(NumberDetail, { key: metric.key, ...props, state, metric })
         : question ? h(QuestionDetail, { key: place.question, ...props, state, question })
         : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All numbers", () => open({ section: "numbers" })) })
@@ -32825,7 +32826,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   /** One step back: a record to what it was opened from, a list to its number, a number to all of them. */
   function backOf(businessId, place) {
     const state = store.stateOf(businessId), metric = numberAt(state, place);
-    if (!metric || !place.records) return { label: "Numbers", to: { section: "numbers" } };
+    if (!metric || !place.records || !permissions.records) return { label: "Numbers", to: { section: "numbers" } };
     if (!place.record) return { label: numbersName(metric), to: { number: place.number } };
     const via = place.via ?? [], to = via.length ? { number: place.number, ...via.at(-1), via: via.slice(0, -1) } : { number: place.number, records: place.records };
     return { label: rows.titleOf(businessId, state, to) ?? "Back", to };

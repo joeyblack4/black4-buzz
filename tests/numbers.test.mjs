@@ -24,11 +24,13 @@ function rig(answers) {
 
 test("reading, answering and disputing each follow their own permission", () => {
   const may = (permissions) => numbersPermissions({ kind: "customer", businesses: [{ businessId: "larkfield", permissions }] }, "larkfield");
-  assert.deepEqual(may(["data:view"]), { view: true, answer: false, dispute: false });
-  assert.deepEqual(may(["data:view", "work:request"]), { view: true, answer: true, dispute: false });
-  assert.deepEqual(may(["work:request", "connections:manage"]), { view: false, answer: false, dispute: false });
-  assert.deepEqual(numbersPermissions({ kind: "customer", businesses: [{ businessId: "other", admin: true }] }, "larkfield"), { view: false, answer: false, dispute: false });
-  assert.deepEqual(numbersPermissions({ kind: "staff" }, "larkfield"), { view: true, answer: true, dispute: true });
+  assert.deepEqual(may(["data:view"]), { view: true, answer: false, dispute: false, records: false });
+  assert.deepEqual(may(["data:view", "work:request"]), { view: true, answer: true, dispute: false, records: false });
+  assert.deepEqual(may(["work:request", "connections:manage"]), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(numbersPermissions({ kind: "customer", businesses: [{ businessId: "other", admin: true }] }, "larkfield"), { view: false, answer: false, dispute: false, records: false });
+  assert.deepEqual(numbersPermissions({ kind: "staff" }, "larkfield"), { view: true, answer: true, dispute: true, records: true });
+  assert.equal(may(["data:view", "business:manage"]).records, true);
+  assert.equal(may(["business:manage"]).records, false);
 });
 
 test("only numbers the data can answer are asked for, together when they share a thing", () => {
@@ -157,7 +159,7 @@ test("a person confirms a number in Buzz, with the comparison that proves it whe
   const off = detail({ certification: { certified: false, latestCheck: check({ ours: 1, matched: false }) } });
   await off.click("Yes, we count it this way");
   assert.equal("checkId" in off.named("confirm_warehouse_definition")[0], false, "a figure that doesn't match proves nothing");
-  for (const [over, permissions] of [[{ verified_status: "business_confirmed" }], [{ verified_status: "disputed" }], [{}, { view: true, answer: true, dispute: false }]]) assert.doesNotMatch(await detail(over, permissions).text(), /Yes, we count it this way/);
+  for (const [over, permissions] of [[{ verified_status: "business_confirmed" }], [{ verified_status: "disputed" }], [{}, { view: true, answer: true, dispute: false, records: false }]]) assert.doesNotMatch(await detail(over, permissions).text(), /Yes, we count it this way/);
 });
 
 test("comparing with a report sends the month and the figure, and confirms nothing", async () => {
@@ -317,10 +319,10 @@ test("a number opens only things whose table is known, and counts rows only when
   assert.equal(numbersCounts(metric("rate", "order", { type: "ratio" }), "order"), false);
 });
 
-function opened(over = {}) {
+function opened(over = {}, records = true) {
   const model = semantics(metric("orders"), metric("rate", "order", { type: "ratio" })); model.result.objects = [order, { key: "customer", label: "Customer", plural: "Customers", key_field: "customer_id", time_field: "first_order_date", ...bound("customer_id"), fields: [{ name: "name", type: "STRING" }] }];
   const own = rig({ get_glossary_questions: { questions: [] }, query_metric: counted, inspect_warehouse: (args) => args.operation === "semantics" ? model : (over[args.operation] ?? (() => ({ result: { rows: [] } })))(args) });
-  const went = [], screen = numbersScreens, at = (place) => drawn((react) => screen(react, own.store, {}).NumbersSection, { businessId: "larkfield", place: { section: "numbers", ...place }, open: (next) => went.push(next), onDraft() {} });
+  const went = [], screen = numbersScreens, at = (place) => drawn((react) => screen(react, own.store, { permissions: { view: true, records } }).NumbersSection, { businessId: "larkfield", place: { section: "numbers", ...place }, open: (next) => went.push(next), onDraft() {} });
   return { ...own, went, at, asked: (operation) => own.named("inspect_warehouse").filter((args) => args.operation === operation), ready: async () => { await own.store.load("larkfield"); await own.store.loadValues("larkfield"); } };
 }
 
@@ -363,7 +365,7 @@ test("a record opens with what it belongs to, and each step back is one step", a
   const gone = b4.at({ number: "orders", records: "order", record: "gone" });
   await gone.text(); await settle();
   assert.match(await gone.text(), /isn't here any more/);
-  const { backOf, titleOf } = numbersScreens({ createElement() {}, createContext: () => null }, b4.store, {});
+  const { backOf, titleOf } = numbersScreens({ createElement() {}, createContext: () => null }, b4.store, { permissions: { view: true, records: true } });
   assert.deepEqual(backOf("larkfield", { number: "orders", records: "order", record: "1042" }), { label: "Orders", to: { number: "orders", records: "order" } });
   assert.deepEqual(backOf("larkfield", { number: "orders", records: "order" }), { label: "Orders", to: { number: "orders" } });
   assert.deepEqual(backOf("larkfield", { number: "orders" }), { label: "Numbers", to: { section: "numbers" } });
@@ -371,4 +373,14 @@ test("a record opens with what it belongs to, and each step back is one step", a
   assert.deepEqual(backOf("larkfield", customer), { label: "Order 1042", to: { number: "orders", records: "order", record: "1042", via: [] } }, "a customer opened from an order goes back to that order");
   assert.equal(titleOf("larkfield", { number: "orders", records: "order", record: "1042" }), "Order 1042");
   assert.equal(titleOf("larkfield", { number: "orders", records: "order", record: "unread" }), "Order");
+});
+
+test("someone who can't see single records reads the number and never asks for its rows", async () => {
+  const b4 = opened({}, false);
+  await b4.ready();
+  assert.match(await b4.at({ number: "orders" }).text(), /Counted from \| Orders/, "it still says what it counts");
+  assert.ok(!(await b4.at({ number: "orders" }).text()).includes("See the orders"));
+  const list = b4.at({ number: "orders", records: "order" });
+  assert.match(await list.text(), /290/, "a link to the rows opens the number instead");
+  assert.equal(b4.asked("object_rows").length, 0);
 });

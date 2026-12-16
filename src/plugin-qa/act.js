@@ -190,7 +190,7 @@ function qaActTools(k) {
       name: "b4qa_screenshot",
       description: "Black 4 Plugin QA: a PNG of the verified surface in your run, drawn in-process. Only what b4qa_snapshot may read appears; secrets are scrubbed and images, video, frames and CSS backgrounds become grey placeholders. Costs one action. Where this Buzz cannot export the picture, it says so.",
       inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
-        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxWidth: { type: "integer", minimum: 200, maximum: 1920 },
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel", "panel", "dialog"] }, maxWidth: { type: "integer", minimum: 200, maximum: 1920 },
       } },
       async call(client, _context, args = {}) {
         const sessionId = args.sessionId;

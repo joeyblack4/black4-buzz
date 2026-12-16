@@ -39,6 +39,8 @@ class El {
       const owner = /^\[data-plugin-id="([^"]+)"\]$/.exec(simple);
       if (owner) return this.attrs["data-plugin-id"] === owner[1];
       if (simple === "[data-plugin-id]") return "data-plugin-id" in this.attrs;
+      const present = /^\[([a-z-]+)\]$/.exec(simple);
+      if (present) return present[1] in this.attrs;
       const role = /^\[role=([a-z]+)\]$/.exec(simple);
       if (role) return this.attrs.role === role[1];
       if (simple === "a[href]") return this.tagName === "A" && "href" in this.attrs;
@@ -637,4 +639,41 @@ test("opening the QA channel sends Buzz a { viewer, communityOrigin } scope, not
   const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin", mode: "full", channelId: QA_CHANNEL });
   assert.equal((await call("b4qa_open", { sessionId, kind: "channel", channelId: QA_CHANNEL })).ok, true);
   assert.deepEqual(nav.opened.at(-1), { version: 1, kind: "conversation", scope: { viewer: VIEWER, communityOrigin: "wss://relay.example" }, channelId: QA_CHANNEL });
+});
+
+test("an elevated \"*\" run reads a side panel or the top dialog on request; a standard run cannot", async () => {
+  const { policy, call } = setup();
+  const standard = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal((await call("b4qa_snapshot", { sessionId: standard.sessionId, scope: "panel" })).denied, "scope_unavailable");
+  await call("b4qa_session_end", { sessionId: standard.sessionId });
+  policy.elevate();
+  const run = await call("b4qa_session_start", { targetPluginIds: "*" });
+  const panel = await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "panel" });
+  assert.equal(panel.ok, true);
+  assert.equal(panel.scope, "panel");
+  assert.equal(panel.panelsShown, 2, "every open side panel is counted, so stacked panels show up");
+  assert.equal(JSON.stringify(panel.nodes).includes("SIDE PANEL FIXTURE"), true);
+  assert.equal((await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "dialog" })).denied, "no_dialog");
+});
+
+test("a thread drawer or pop-up is readable as scope dialog, and covers a side panel", async () => {
+  const { policy, call } = setup({ dialog: true });
+  policy.elevate();
+  const run = await call("b4qa_session_start", { targetPluginIds: "*" });
+  const shot = await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "dialog" });
+  assert.equal(shot.ok, true);
+  assert.equal(JSON.stringify(shot.nodes).includes("DIALOG FIXTURE"), true);
+  assert.equal((await call("b4qa_snapshot", { sessionId: run.sessionId, scope: "panel" })).denied, "covered");
+});
+
+test("text inside a chat message (an li) is read, and a 1x1 hidden label is not reported as cut off", () => {
+  const card = new El("div", {}, [new El("span", {}, [], { text: "Open problem on this job", childNodes: [{ nodeType: 3, data: "Open problem on this job" }] })]);
+  const label = new El("span", {}, [], { scrollWidth: 80, clientWidth: 1, text: "Customer" });
+  const message = new El("li", {}, [card, label], { text: "Agent message" });
+  const root = new El("div", {}, [message]);
+  const doc = { defaultView: { getComputedStyle: () => ({ overflowX: "visible", display: "block", visibility: "visible" }) } };
+  for (const el of [root, ...root.all()]) el.ownerDocument = doc;
+  const shot = qaSnapshotDom(root, { doc, exclude: () => false });
+  assert.equal(shot.nodes.some((node) => node.name === "Open problem on this job"), true);
+  assert.equal(shot.diagnostics.overflow.length, 0);
 });

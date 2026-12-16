@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { dataPermissions, dataSourceGroup, dataSourceLine, dataSourceNote, dataSignal, dataSourceAction, dataGroups, dataToolsToFix, dataSetName, dataExportTone, dataPlaceName, dataNewPlaceName, dataSetupSql, dataProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { dataPermissions, dataSourceGroup, dataSourceLine, dataSourceNote, dataSignal, dataSourceAction, dataSourceStep, dataToolsPlace, dataGroups, dataToolsToFix, dataSetName, dataExportTone, dataPlaceName, dataNewPlaceName, dataSetupSql, dataProblem, workspaceCall } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "data-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { dataTabStore, dataTabScreens };`);
@@ -163,4 +163,49 @@ test("every source says its state once, and the top of the page counts them", as
   assert.match(words, /Running late \| ahrefs.*Needs you \| crm.*Loading \| ga4.*Up to date \| zoho/, "what needs a person comes first");
   assert.equal((words.match(/Update now/g) ?? []).length, 1, "an up-to-date source keeps its button inside");
   await view.click("Reconnect"); assert.deepEqual(opened, [["tools", { businessId: "larkfield", params: { tool: "connection-crm" } }]]);
+});
+
+test("a tool nobody has signed in to waits for a person, not among the ones that are off", async () => {
+  const step = (url) => ({ kind: "sign_in", label: "Sign in", url, businessId: "larkfield", connectionId: "c", catalogId: null });
+  const ads = source("google-ads", "unavailable", { tool: "Google Ads", nextStep: "On Connections, under Google, sign in to Google Ads; loading starts by itself.", personStep: step("https://app.example/integrations?businessId=larkfield&connect=google-ads&tab=connection&step=sign_in") });
+  const held = source("bing", "unavailable", { nextStep: "Black 4 has been told and will set it up." });
+  assert.deepEqual([dataSourceGroup(ads), dataSourceGroup(held)], ["attention", "off"]);
+  assert.equal(dataSourceLine(ads), "Nobody has signed in to it yet.");
+  assert.equal(dataSourceAction(held, { manage: true }), null);
+  assert.deepEqual(dataToolsPlace(source("crm", "needs_reconnect", { personStep: step("not a link") })), { tool: "connection-crm" });
+  assert.deepEqual(dataToolsPlace(source("crm", "needs_reconnect", { personStep: step("https://app.example/integrations?businessId=larkfield&connect=catalog-hubspot&connection=connection-crm") })), { tool: "connection-crm" }, "an ordinary tool opens its own connection");
+  const { store } = rig({ get_warehouse_loading: loading(ads, held) });
+  const opened = [], view = drawn((react) => dataTabScreens(react, store, { permissions: { loading: true, places: false, manage: true, staff: false } }).DataView, { businessId: "larkfield", openTab: (...args) => opened.push(args) });
+  await view.click("Sign in");
+  assert.deepEqual(opened, [["tools", { businessId: "larkfield", params: { google: "google-ads" } }]]);
+});
+
+test("a source that isn't right says what happens next, in this app's words", async () => {
+  const failed = source("hubspot", "failed", { message: "HubSpot's loading stopped.", nextStep: "Try again. If it stops again, Black 4 has been told and is looking at it.", action: "try_again" });
+  assert.equal(dataSourceStep(source("x", "loaded", { nextStep: "Sync it now; its row on Data, Sources says what the last load did." })), "Update it now.");
+  assert.equal(dataSourceStep(source("x", "unavailable", { nextStep: "Check the connection's accounts on Connections, or its loading on Data, Sources." })), "Check the connection's accounts in Tools.");
+  assert.equal(dataSourceStep(source("x", "needs_reconnect", { nextStep: "Reconnect HubSpot in Connections; loading picks up by itself." })), "Reconnect HubSpot in Tools; loading picks up by itself.");
+  assert.equal(dataSourceStep(source("x", "loading", { nextStep: "x" })), "");
+  const { store } = rig({ get_warehouse_loading: loading(failed) });
+  const view = drawn((react) => dataTabScreens(react, store, { permissions: { loading: true, places: false, manage: true, staff: false } }).DataView, { businessId: "larkfield", params: { source: "hubspot" } });
+  assert.match(await view.text(), /HubSpot's loading stopped\..*Black 4 has been told and is looking at it\./);
+});
+
+test("a source's page doesn't say in words, or in a second button, what its button already does", async () => {
+  const late = source("shop", "loaded", { nextStep: "Sync it now; its row on Data, Sources says what the last load did.", lastLandedAt: new Date().toISOString(), action: "sync_now" });
+  const page = (from, manage) => drawn((react) => dataTabScreens(react, rig({ get_warehouse_loading: loading(from) }).store, { permissions: { loading: true, places: false, manage, staff: false } }).DataView, { businessId: "larkfield", params: { source: from.sourceKey }, openTab: () => {} }).text();
+  const mine = await page(late, true), theirs = await page(late, false);
+  assert.match(mine, /Update now.*Open its connection/); assert.doesNotMatch(mine, /Update it now\./);
+  assert.match(theirs, /Update it now\./, "someone who can't press it still reads what it needs");
+  const out = await page(source("crm", "needs_reconnect", { action: "reconnect" }), true);
+  assert.match(out, /Reconnect/); assert.doesNotMatch(out, /Open its connection/);
+});
+
+test("a source last updated long ago gives a date as people say it", () => {
+  const said = (at) => dataSourceNote(source("shop", "loaded", { message: "", lastLandedAt: at.toISOString() }));
+  const day = (at, over) => at.toLocaleDateString("en-US", { month: "short", day: "numeric", ...over });
+  const older = new Date(Date.now() - 400 * 864e5), recent = new Date(Date.now() - 40 * 864e5);
+  assert.ok(said(older).includes(day(older, { year: "numeric" })), said(older));
+  assert.ok(said(recent).includes(day(recent)), said(recent));
+  assert.doesNotMatch(said(older) + said(recent), /\d{4}-\d\d-\d\d/);
 });

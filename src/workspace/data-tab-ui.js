@@ -14,7 +14,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
   const run = (businessId, source, action, { open, openTab }) => {
-    if (action.id === "tools") return openTab?.("tools", { businessId, params: { tool: source.connectionId } });
+    if (action.id === "tools") return openTab?.("tools", { businessId, params: dataToolsPlace(source) });
     if (action.id === "choose") return open({ source: source.sourceKey });
     return store.start(businessId, source, { sync: action.id === "sync_now", resume: action.id === "resume" });
   };
@@ -74,13 +74,16 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
 
   function SourceDetail(props) {
     const { businessId, state, source, openTab } = props;
-    const choices = source.choices ?? [], more = source.alsoAvailable ?? [], group = dataSourceGroup(source);
+    const choices = source.choices ?? [], more = source.alsoAvailable ?? [], group = dataSourceGroup(source), act = dataSourceAction(source, permissions);
+    // "Update it now." under an Update now button says nothing; without the button it is the advice.
+    const said = dataSourceStep(source), step = act?.id === "sync_now" && said === "Update it now." ? "" : said;
     const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
       trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, { mark: sourceMark(source), detail: dataSourceNote(source), status: h(ui.SignalPill, { tone: dataSignal(group).tone, busy: group === "loading" }, dataSignal(group, source).label),
         action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "prominent" : "outline") }),
       ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
+      step ? ui.Paragraph(step) : null,
       source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
       choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
       source.landed?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What's in it" }),
@@ -89,7 +92,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           trailing: Number.isFinite(set.rows) ? ui.Value(toolsPlural(set.rows, "row", "rows").replace(/^\d+/, (n) => Number(n).toLocaleString("en-US"))) : undefined })))) : null,
       more.length && permissions.manage ? h(ui.Disclosure, { title: `More you can load (${more.length})` }, h(ui.Group, null, ...more.map(pick))) : null,
       source.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(source.detail)) : null,
-      source.connectionId && openTab ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
+      source.connectionId && openTab && act?.id !== "tools" ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
   }
 
   function LinkDetail({ link, openExternal }) {

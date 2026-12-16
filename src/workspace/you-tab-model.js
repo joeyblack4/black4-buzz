@@ -73,6 +73,15 @@ export function youAccounts(profile) {
 }
 
 const YOU_APP_STATE = Object.freeze({ pending: "Waiting for you", allowed: "Allowed", revoked: "Turned off" });
+/** The AI apps Black 4 says how to set up, or null from a server that doesn't yet. A link that isn't a web page is never offered. */
+export function youSetups(profile) {
+  const given = profile?.aiApps, text = (value) => typeof value === "string" && !!value.trim();
+  if (!text(given?.address) || !text(given?.firstMessage) || !Array.isArray(given.apps)) return null;
+  const apps = given.apps.filter((app) => text(app?.id) && text(app.name) && Array.isArray(app.steps) && app.steps.length && app.steps.every((step) => text(step?.text)))
+    .map((app) => ({ ...app, open: /^https:\/\//.test(app.open?.href ?? "") && text(app.open.label) ? app.open : null, notes: Array.isArray(app.notes) ? app.notes.filter(text) : [] }));
+  return apps.length ? { address: given.address, firstMessage: given.firstMessage, apps } : null;
+}
+
 /** The AI apps and agents that have asked for the person's own accounts, the ones waiting first. */
 export function youApps(profile, nameOf = () => null) {
   const order = ["pending", "allowed", "revoked"];

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { youRole, youBusinesses, youAgents, youKeys, youAccounts, youApps, youTitles, youEmailOk, youProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { youRole, youBusinesses, youAgents, youKeys, youAccounts, youApps, youTitles, youEmailOk, youProblem, youSetups, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store is the workspace's own, so a copy of the plugin hands it over.
 const copy = join(mkdtempSync(join(tmpdir(), "you-")), "plugin.mjs");
@@ -81,11 +81,11 @@ test("one title for one company; at several, each can have its own", () => {
 
 /** The You screen over a fake Black 4, with sign-in checks run by hand. */
 function screen(over = {}, params = {}, options = {}) {
-  const timers = [], went = [];
+  const timers = [], went = [], copied = [];
   const { store, calls, named } = rig({ ...answers, get_my_profile: profile(), change_my_profile: { ok: true }, ...over }, { wait: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return () => { timer.live = false; }; }, ...options });
   const tick = async () => { for (const timer of timers.splice(0)) if (timer.live) timer.fn(); await new Promise((done) => setImmediate(done)); await new Promise((done) => setImmediate(done)); };
-  const shown = drawn((react) => youTabScreens(react, store).YouView, { businessId: "larkfield", params, openExternal: (url) => went.push(url), copyText: async () => {} });
-  return { store, calls, timers, tick, went, changes: () => named("change_my_profile"), ...shown, async click(label) { await shown.click(label); await shown.settle(); }, async pick(title) { await shown.pick(title); await shown.settle(); } };
+  const shown = drawn((react) => youTabScreens(react, store).YouView, { businessId: "larkfield", params, openExternal: (url) => went.push(url), copyText: async (text) => { copied.push(text); } });
+  return { store, calls, timers, tick, went, copied, changes: () => named("change_my_profile"), ...shown, async click(label) { await shown.click(label); await shown.settle(); }, async pick(title) { await shown.pick(title); await shown.settle(); } };
 }
 const started = (over = {}) => ({ ok: true, connect: { id: "try-1", provider: "google", email, requestWrites: false, connectLink: "https://connect.example/one", ...over } });
 
@@ -273,4 +273,27 @@ test("an answer that arrives after the person changed is dropped", async () => {
   const late = held.call("whoami", {});
   held.state.valid = false;
   await assert.rejects(late, /Business changed/);
+});
+
+const aiApps = (over = {}) => ({ address: "https://black4.example/mcp", firstMessage: "Who am I?", apps: [
+  { id: "claude", name: "Claude", developer: false, open: { label: "Add to Claude", href: "https://claude.example/add", note: "Choose Continue, then Add." }, steps: [{ text: "Open Plugins." }, { text: "Paste this.", command: "https://black4.example/mcp" }], notes: ["One connector on Free."] },
+  { id: "chatgpt", name: "ChatGPT", developer: false, open: { label: "Open ChatGPT", href: "https://chat.example/plugins" }, steps: [{ text: "Add a server.", command: "https://black4.example/mcp" }], notes: [] },
+  { id: "cli", name: "A command line", developer: true, open: { label: "Run it", href: "javascript:alert(1)" }, steps: [{ text: "Run this.", command: "cli add 'https://black4.example/mcp'" }], notes: [] }], ...over });
+
+test("setting up an AI app: one click where it fills Black 4 in, the address ready to paste where it doesn't", async () => {
+  const s = screen({ get_my_profile: profile({ aiApps: aiApps() }) });
+  assert.match(await s.text(), /Use Black 4 in other AI apps/);
+  const claude = screen({ get_my_profile: profile({ aiApps: aiApps() }) }, { setup: "claude" });
+  assert.match(await claude.text(), /Choose Continue, then Add\..*Who am I\?/s);
+  await claude.click("Add to Claude");
+  assert.deepEqual(claude.went, ["https://claude.example/add"]);
+  const chat = screen({ get_my_profile: profile({ aiApps: aiApps() }) }, { setup: "chatgpt" });
+  await chat.click("Copy address and open ChatGPT");
+  assert.deepEqual([chat.copied, chat.went], [["https://black4.example/mcp"], ["https://chat.example/plugins"]]);
+});
+
+test("an app's own link scheme is never opened, and a server without the steps shows no section", async () => {
+  assert.deepEqual(youSetups({ aiApps: aiApps() }).apps.map((a) => [a.id, a.open?.label ?? null]), [["claude", "Add to Claude"], ["chatgpt", "Open ChatGPT"], ["cli", null]]);
+  for (const given of [undefined, { aiApps: { apps: [] } }, { aiApps: aiApps({ apps: [{ id: "x", name: "X", steps: [] }] }) }]) assert.equal(youSetups(given), null);
+  assert.doesNotMatch(await screen().text(), /other AI apps/);
 });

@@ -112,7 +112,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
     getElementById: () => null,
     querySelector: (selector) => (selector === "[data-main-workspace]" ? workspace : null),
     querySelectorAll: (selector) => (selector === "[role=dialog],[role=alertdialog]" ? dialogs : html.querySelectorAll(selector)),
-    defaultView: { getComputedStyle: () => ({ overflowX: "visible", display: "block", visibility: "visible" }), HTMLInputElement: { prototype: proto }, HTMLTextAreaElement: { prototype: proto }, HTMLSelectElement: { prototype: proto } },
+    defaultView: { getComputedStyle: (el) => ({ overflowX: "visible", overflowY: el?.attrs?.overflowY ?? "visible", display: "block", visibility: "visible" }), HTMLInputElement: { prototype: proto }, HTMLTextAreaElement: { prototype: proto }, HTMLSelectElement: { prototype: proto } },
   };
   for (const el of [html, ...html.all()]) el.ownerDocument = doc;
   // Elements read their value through the recording prototype setter.
@@ -131,7 +131,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const relayEvents = [];
   const host = {
     navigation: { snapshot: () => ({ entry: { target: state.route }, status: state.status }), open: async (target) => { state.route = target; return { status: "opened" }; } },
-    relay: { snapshot: () => ({ viewer: state.viewer, scope: `wss://relay.example:${state.viewer}`, origin: "wss://relay.example", session: { channels: { list: () => ({ channels: state.channels }) } } }) },
+    relay: { snapshot: () => ({ viewer: state.viewer, scope: `wss://relay.example:${state.viewer}`, origin: state.origin ?? "wss://relay.example", session: { channels: { list: () => ({ channels: state.channels }) } } }) },
     pages: { snapshot: () => [] }, panels: { snapshot: () => [] }, settingsCards: { snapshot: () => [] }, sidebarSections: { snapshot: () => [] },
     agents: { tools: () => [] }, pluginStatus: { isActive: () => true },
     resolveExecution, doc, setTimer, clearTimer, win: { addEventListener() {}, removeEventListener() {} }, con: { error() {}, warn() {} },
@@ -288,6 +288,7 @@ test("the Buzz composer posts as the signed-in person, so QA never submits it", 
   w.els.composer.value = "hello test agents";
   assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "use_b4qa_chat_send");
   assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Send"), action: "click" })).denied, "use_b4qa_chat_send");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Meta+Enter" })).denied, "use_b4qa_chat_send", "a chord that sends is still a send");
   assert.deepEqual(w.policy.budgets(), before, "a refused send spends nothing");
   assert.equal(w.els.composer.events.length + w.els.sendButton.events.length, 0);
   assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "type", value: "draft only" })).ok, true, "typing a draft is fine");
@@ -698,3 +699,53 @@ for (const [heading, action] of [
     assert.deepEqual(w.policy.budgets(), budgetsBefore);
   });
 }
+
+test("scroll moves the nearest scrolling container and reports how far; key sends modifier chords", async () => {
+  const w = world({ resolveExecution: null });
+  w.policy.elevate();
+  w.policy.allowUnclassifiedActions(true);
+  const { sessionId, shot } = await uiRun(w, { targetPluginIds: "*" });
+  // Make the plugin surface the scroller; the "Tasks list" row inside it does not scroll itself.
+  Object.assign(w.els.surface, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0, scrollBy({ top }) { this.scrollTop += top; } });
+  w.els.surface.attrs.overflowY = "auto";
+  const moved = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Tasks list"), action: "scroll", value: "300" });
+  assert.equal(moved.ok, true);
+  assert.deepEqual(moved.effect, { scrolled: true, before: 0, after: 300 });
+  // A scroll that moves nothing is reported as no scroll.
+  Object.assign(w.els.surface, { scrollBy() {} });
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Tasks list"), action: "scroll", value: "300" })).effect.scrolled, false);
+  const seen = [];
+  w.els.input.on = (event) => seen.push(event);
+  const keyed = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Task name"), action: "key", value: "Meta+[" });
+  assert.equal(keyed.effect.key, "[");
+  assert.equal(keyed.effect.metaKey, true);
+  assert.equal(seen.every((event) => event.key === "[" && event.metaKey === true), true);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Task name"), action: "key", value: "Shift++" })).effect.key, "+");
+});
+
+test("chat send and read stop with community_changed when Buzz switches communities mid-run", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  w.state.origin = "wss://other.example";
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "community_changed");
+  assert.equal((await w.call("b4qa_chat_read", { sessionId })).denied, "community_changed");
+  assert.equal(w.published.length, 0);
+  w.state.origin = undefined;
+  assert.equal((await w.call("b4qa_chat_read", { sessionId })).ok, true);
+});
+
+test("screenshot: a Buzz live page (data-browser-session) is a grey placeholder and gets the embedded-view note", async () => {
+  const drawn = [];
+  const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
+  const w2 = world();
+  const live = new El("div", { "data-browser-session": "s1" }, [], { box: { x: 0, y: 0, width: 200, height: 100 } });
+  live.parent = w2.els.surface;
+  live.ownerDocument = w2.els.surface.ownerDocument;
+  w2.els.surface.children.push(live);
+  const tools = make(w2.policy, { ...w2.hostRef(), rasterize: async (clone) => { drawn.push(clone); return "iVBORw0KGgo="; } });
+  const run = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
+  const { sessionId } = await run("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const meta = JSON.parse((await run("b4qa_screenshot", { sessionId })).text);
+  assert.equal(meta.removed.embeddedViews, 1);
+  assert.match(meta.note, /grey/);
+});

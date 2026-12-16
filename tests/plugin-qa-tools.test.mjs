@@ -722,3 +722,14 @@ test("a panel under a hidden ancestor is not counted or picked", async () => {
   assert.equal(shot.panelsShown, 2);
   assert.equal(JSON.stringify(shot.nodes).includes("RETAINED PANEL"), false);
 });
+
+test("a run is pinned to its community: switching communities stops reads and opens with a clear reason", async () => {
+  const { call, host } = setup();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const original = host.relay.snapshot;
+  host.relay.snapshot = () => ({ ...original(), origin: "wss://other.example" });
+  assert.equal((await call("b4qa_snapshot", { sessionId })).denied, "community_changed");
+  assert.equal((await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin" })).denied, "community_changed");
+  host.relay.snapshot = original;
+  assert.equal((await call("b4qa_snapshot", { sessionId })).ok, true);
+});

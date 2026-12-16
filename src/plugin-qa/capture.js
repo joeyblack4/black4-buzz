@@ -72,13 +72,13 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       if (style.css) copy.setAttribute("style", style.css);
     }
     // A text box built from contenteditable or role=textbox is scrubbed like an input.
-    if (isTextField(orig) && isSecretField(orig, doc)) {
+    if (isTextField(orig) && isSecretField(orig, fieldLabels(orig, doc, root, exclude))) {
       report.secrets += 1;
       copy.appendChild(doc.createTextNode("[REDACTED]"));
       return copy;
     }
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      const secret = isSecretField(orig, doc);
+      const secret = isSecretField(orig, fieldLabels(orig, doc, root, exclude));
       const raw = String(orig.value ?? "");
       const scrubbed = qaScrub(raw);
       if (secret || scrubbed !== raw) report.secrets += 1;

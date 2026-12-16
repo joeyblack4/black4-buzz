@@ -173,11 +173,13 @@ function qaActTools(k) {
         const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
         await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
         if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
-        const secret = isSecretField(el, doc);
+        const after = snapshotRoot(sessionId, taken.scope);
+        const visible = !after.denied && inside(after.root, el) && !after.exclude(el);
+        const secret = visible && isSecretField(el, fieldLabels(el, doc, after.root, after.exclude));
         return json({
           ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution,
-          after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
-            checked: el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) },
+          after: { connected: el.isConnected !== false, value: visible && "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
+            checked: visible ? el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) : undefined },
           newErrors: consoleLog.read({ sinceSeq: since, owned: ownedBy(sessionId) }),
           newUnattributed: unattributed(sessionId) - before,
           budgets: policy.budgets(),

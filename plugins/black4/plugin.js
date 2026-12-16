@@ -9878,7 +9878,7 @@ function reviewScreens(React, store, bridge) {
     const [problem] = problems, where = problem?.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;
     const openProblem = (where && open(where)) || job?.open || undefined;
     if (line) {
-      const short = (text) => (text.length > 110 ? `${text.slice(0, 109).trimEnd()}…` : text);
+      const short = (text) => (text.length > 76 ? `${text.slice(0, 75).trimEnd()}…` : text);
       const words = short(problem ? problem.text : `${talk[0].hasCustomTitle ? talk[0].title : talk[0].label}: ${jobsNoteLine(talk[0].live.text).line}`);
       const go = problem ? openProblem : open(talk[0]);
       return h(Actions, null,

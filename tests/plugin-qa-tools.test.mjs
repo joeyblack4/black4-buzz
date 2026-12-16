@@ -251,6 +251,29 @@ test("snapshots redact secrets, skip hidden things, report theme and usability p
   assert.equal(shot.diagnostics.overflow[0].by, 40);
 });
 
+test("snapshot names use permitted label text and mask values when a label cannot be fully read", () => {
+  const outside = new El("label", {}, [], { text: "West hall" });
+  const hidden = new El("span", {}, [], { text: "closed shelf" });
+  const local = new El("span", {}, [], { text: "North" });
+  const aisle = new El("label", {}, [hidden], { text: "Aisle" });
+  const field = (attrs, labels = []) => new El("input", attrs, [], { value: "example value", labels });
+  const ordinary = field({ "aria-labelledby": "north" });
+  const mixed = field({ "aria-labelledby": "north aisle" });
+  const missing = field({ "aria-labelledby": "unavailable", placeholder: "Lookup" });
+  const tied = field({}, [local, outside]);
+  const alert = new El("div", { role: "alert", "aria-labelledby": "west north" });
+  const root = new El("div", {}, [local, aisle, ordinary, mixed, missing, tied, alert]);
+  const labels = { north: local, aisle, west: outside };
+  const doc = { getElementById: (id) => labels[id] };
+  const shot = qaSnapshotDom(root, { doc, exclude: (el) => el === hidden });
+  const fields = shot.nodes.filter((node) => node.role === "input").map(({ name, value }) => [name, value]);
+  assert.deepEqual(fields, [
+    ["North", "example value"], ["North Aisle", "[REDACTED]"],
+    ["Lookup", "[REDACTED]"], ["North", "[REDACTED]"],
+  ]);
+  assert.deepEqual(shot.diagnostics.alerts, ["North"]);
+});
+
 test("snapshot tool returns the theme and logs alerts; another driver can't read the run", async () => {
   const { policy, call } = setup({ settings: { ...open, allowedDriverAgentPubkeys: [DRIVER, OTHER] } });
   const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });

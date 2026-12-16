@@ -99,52 +99,76 @@ function ownText(el, root) {
   return text.replace(/\s+/g, " ").trim();
 }
 
-/** Visible text of `el`, leaving out any descendant `exclude` skips, so a parent never carries a skipped surface's text. */
-function textOf(el, exclude) {
-  if (!el) return "";
+function contains(outer, inner) {
+  for (let up = inner; up; up = up.parentElement ?? up.parent ?? null) if (up === outer) return true;
+  return false;
+}
+
+const isTextField = (el) => ["", "true", "plaintext-only"].includes(el?.getAttribute?.("contenteditable")?.toLowerCase()) || el?.getAttribute?.("role") === "textbox";
+const holdsFieldText = (el) => el.tagName === "TEXTAREA" || el.tagName === "SELECT" || isTextField(el);
+function withinFieldText(el) {
+  for (let up = el; up; up = up.parentElement ?? up.parent ?? null) if (holdsFieldText(up)) return true;
+  return false;
+}
+
+/** Read label text a node at a time. A field's contents are its value, even inside a label. */
+function textOf(el, skip, separator = "") {
+  if (holdsFieldText(el)) return "";
   if (el.childNodes) {
     let out = "";
     for (const child of el.childNodes) {
       if (child.nodeType === 3) out += child.data ?? child.textContent ?? "";
-      else if (child.nodeType === 1 && !exclude(child)) out += ` ${textOf(child, exclude)}`;
+      else if (child.nodeType === 1 && !skip(child)) out += separator + textOf(child, skip, separator);
     }
     return out;
   }
-  return [el.text ?? "", ...(el.children ?? []).filter((child) => !exclude(child)).map((child) => textOf(child, exclude))].join(" ");
+  return [el.text ?? "", ...(el.children ?? []).filter((child) => !skip(child)).map((child) => textOf(child, skip, separator))].join(separator);
 }
 
-/** An element's accessible name, as a person using a screen reader would hear it. */
-function nameOf(el, doc, exclude = () => false) {
-  const label = el.getAttribute?.("aria-label");
-  if (label) return label.trim();
-  const by = el.getAttribute?.("aria-labelledby");
-  if (by) {
-    const text = by.split(/\s+/).map((id) => doc.getElementById?.(id)?.textContent ?? "").join(" ").trim();
-    if (text) return text;
-  }
-  if (el.id && doc.querySelector) {
-    try { const tied = doc.querySelector(`label[for="${CSS?.escape ? CSS.escape(el.id) : el.id}"]`); if (tied?.textContent?.trim()) return tied.textContent.trim(); } catch { /* Bad id. */ }
-  }
-  const title = el.getAttribute?.("title") ?? el.getAttribute?.("alt") ?? el.getAttribute?.("placeholder");
-  if (title) return title.trim();
-  return textOf(el, exclude).replace(/\s+/g, " ").trim();
-}
-
-/** A field holding a secret: a password, or anything its name, id, labels or hints call a key, token or secret. Text boxes built from contenteditable count too. */
-const isSecretField = (el, doc = el?.ownerDocument) => {
-  const type = (el.getAttribute?.("type") ?? "").toLowerCase();
-  if (type === "password") return true;
-  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
-  const by = el.getAttribute?.("aria-labelledby");
-  if (by) for (const id of by.split(/\s+/)) hints.push(doc?.getElementById?.(id)?.textContent ?? "");
-  if (el.id && doc?.querySelector) {
-    try { hints.push(doc.querySelector(`label[for="${globalThis.CSS?.escape ? CSS.escape(el.id) : el.id}"]`)?.textContent ?? ""); } catch { /* Bad id. */ }
+function fieldLabels(el, doc, root, exclude) {
+  let incomplete = false;
+  const skip = (node) => {
+    if (!exclude(node)) return false;
+    incomplete = true;
+    return true;
+  };
+  const read = (node) => {
+    if (!node || !contains(root, node) || skip(node) || withinFieldText(node)) {
+      incomplete = true;
+      return "";
+    }
+    return textOf(node, skip).replace(/\s+/g, " ").trim();
+  };
+  const ids = el.getAttribute?.("aria-labelledby")?.trim();
+  const referenced = ids ? ids.split(/\s+/).map((id) => read(doc?.getElementById?.(id))).filter(Boolean).join(" ") : "";
+  const associated = new Set(el.labels ?? []);
+  // Custom text boxes lack the native labels collection.
+  if (el.labels == null && el.id) {
+    const escaped = globalThis.CSS?.escape?.(el.id);
+    if (escaped && doc?.querySelectorAll) {
+      for (const label of doc.querySelectorAll(`label[for="${escaped}"]`)) associated.add(label);
+    } else {
+      incomplete = true;
+    }
   }
   const wrapping = el.closest?.("label");
-  if (wrapping && wrapping !== el) hints.push(wrapping.getAttribute?.("aria-label") ?? "", String(wrapping.textContent ?? "").slice(0, 80));
-  return QA_SECRET_FIELD.test(hints.join(" "));
-};
-const isTextField = (el) => el?.getAttribute?.("contenteditable") === "true" || el?.getAttribute?.("role") === "textbox";
+  if (wrapping && wrapping !== el) associated.add(wrapping);
+  const tied = [...associated].map(read).filter(Boolean).join(" ");
+  const wrappingHint = wrapping && contains(root, wrapping) && !exclude(wrapping) ? wrapping.getAttribute?.("aria-label") : "";
+  return { referenced, tied, wrappingHint, incomplete };
+}
+
+function nameOf(el, labels, exclude) {
+  const name = el.getAttribute?.("aria-label") || labels.referenced || labels.tied
+    || el.getAttribute?.("title") || el.getAttribute?.("alt") || el.getAttribute?.("placeholder");
+  return name?.trim() || textOf(el, exclude, " ").replace(/\s+/g, " ").trim();
+}
+
+function isSecretField(el, labels) {
+  if (labels.incomplete || el.getAttribute?.("type")?.toLowerCase() === "password") return true;
+  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
+  return QA_SECRET_FIELD.test([...hints, labels.referenced, labels.tied, labels.wrappingHint].join(" "));
+}
 
 /**
  * A compact view of `root`: interactive elements and headings, each with a
@@ -163,16 +187,17 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
     if (seen.has(el)) continue;
     seen.add(el);
     if (el.closest?.("[aria-hidden=true],[hidden]")) continue;
-    if (exclude(el)) continue;
+    if (exclude(el) || withinFieldText(el.parentElement ?? el.parent)) continue;
     const interactive = el.matches?.(INTERACTIVE) ?? false;
     const plain = !interactive && !(el.matches?.(LANDMARK) ?? false);
     let leafText = "";
     // A closed <details> hides its body without marking it hidden.
-    if (plain && el.closest?.("details:not([open])")) continue;
+    if (plain && (holdsFieldText(el) || el.closest?.("details:not([open])"))) continue;
     if (plain) { leafText = ownText(el, root); if (leafText.length < 2) continue; }
     const role = plain ? "text" : el.getAttribute?.("role") ?? el.tagName.toLowerCase();
     const box = el.getBoundingClientRect?.() ?? { x: 0, y: 0, width: 0, height: 0 };
-    const name = qaScrub(plain ? leafText : nameOf(el, doc, exclude)).slice(0, plain ? 240 : 120);
+    const labels = plain ? null : fieldLabels(el, doc, root, exclude);
+    const name = qaScrub(plain ? leafText : nameOf(el, labels, exclude)).slice(0, plain ? 240 : 120);
     if (role === "alert" || el.matches?.("[role=alert]")) diagnostics.alerts.push(name || "(alert)");
     if (!interactive && !name) continue;
     if (nodes.length >= limit) { truncated = true; break; }
@@ -182,7 +207,7 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
       if (el.disabled || el.getAttribute?.("aria-disabled") === "true") node.disabled = true;
       const checked = el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" && /checkbox|radio/.test(el.type ?? "") ? String(el.checked) : null);
       if (checked !== null) node.checked = checked === "true";
-      if ("value" in el && typeof el.value === "string" && el.tagName !== "BUTTON") node.value = isSecretField(el) ? "[REDACTED]" : qaScrub(el.value).slice(0, 120);
+      if ("value" in el && typeof el.value === "string" && el.tagName !== "BUTTON") node.value = isSecretField(el, labels) ? "[REDACTED]" : qaScrub(el.value).slice(0, 120);
       if (box.width <= 0 || box.height <= 0) diagnostics.zeroArea.push(ref);
       if (!name) diagnostics.unnamed.push(ref);
     }
@@ -191,6 +216,7 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
     elements.push(el);
   }
   for (const el of [root, ...root.querySelectorAll("*")].slice(0, 2000)) {
+    if (exclude(el)) continue;
     if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
       const style = doc.defaultView?.getComputedStyle?.(el);
       if (!style || style.overflowX === "hidden" || style.overflowX === "visible" || el === root) {
@@ -348,10 +374,6 @@ export function createQaTools(policy, host) {
     };
     return { root, route, owner: null, exclude };
   };
-  function contains(outer, inner) {
-    for (let up = inner; up; up = up.parentElement ?? up.parent ?? null) if (up === outer) return true;
-    return false;
-  }
   function concealedUp(el) {
     for (let up = el; up; up = up.parentElement ?? up.parent ?? null) {
       if (up.hasAttribute?.("hidden") || up.hasAttribute?.("inert") || up.getAttribute?.("aria-hidden") === "true") return true;

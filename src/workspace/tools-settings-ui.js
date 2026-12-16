@@ -88,7 +88,7 @@ function toolsSettingsParts(React, ui, store) {
   return function ToolSettings({ businessId, state, connection }) {
     const kind = toolsSettingsKind(connection), held = state.settings.get(connection.id), read = !!held;
     const [problem, setProblem] = React.useState(null);
-    React.useEffect(() => { if (kind && !read) void store.loadSettings(businessId, connection.id); }, [businessId, connection.id, kind, read]);
+    React.useEffect(() => { if (kind) void store.loadSettings(businessId, connection.id); }, [businessId, connection.id, kind, read]);
     if (!kind) return null;
     const retry = () => store.loadSettings(businessId, connection.id, { force: true });
     if (held?.error) return h(ui.Failure, { message: held.error, retry });

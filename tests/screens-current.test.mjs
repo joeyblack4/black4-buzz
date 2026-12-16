@@ -19,6 +19,8 @@ const screens = {
     answers: (turn) => ({ get_business_connections: { connections: [{ id: "c", status: ["active", "reauth_required"][turn] }] } }), want: ["active", "reauth_required"] },
   "Tools, its Google sign-ins": { make: (call, o) => plugin.toolsTabStore(call, o), open: (s) => s.load(id, { manage: true }), shown: (s) => s.stateOf(id).google?.[0].id,
     answers: (turn) => ({ get_business_connections: { connections: [] }, list_treg_resources: { logins: [{ id: `g${turn}` }] } }), want: ["g0", "g1"] },
+  "A tool's own settings": { make: (call, o) => plugin.toolsTabStore(call, o), open: (s) => s.loadSettings(id, "c"), shown: (s) => s.stateOf(id).settings.get("c")?.value?.websites.list.length,
+    answers: (turn) => ({ get_tool_settings: { canChange: true, websites: { max: 5, list: Array(turn + 1).fill({ url: "example.com" }) } } }), want: [1, 2] },
   "You, your agents": { make: (call, o) => plugin.youTabStore(call, { email: "pat@example.com", ...o }), open: (s) => s.load(), shown: (s) => s.state.agents?.length,
     answers: (turn) => ({ whoami: { email: "pat@example.com" }, list_agent_owner_keys: { links: [] }, get_my_profile: { connections: [], apps: [] }, list_agent_bindings: { bindings: Array(turn + 1).fill({}) } }), want: [1, 2] },
   "Agent activity": { make: (call, o) => plugin.activityStore(call, o), open: (s) => s.load(id), shown: (s) => s.stateOf(id).events[0]?.id,
@@ -49,4 +51,15 @@ for (const [name, screen] of Object.entries(screens)) test(`${name}: opened agai
   assert.ok(calls > first); assert.equal(screen.shown(store), screen.want[0], "the last answer stays until the new one is here");
   release(); await again;
   assert.equal(screen.shown(store), screen.want[1]);
+});
+
+test("a tool setting saved while it was being read again isn't undone by the older answer", async () => {
+  let at = 1_000_000, release; const websites = (...urls) => ({ canChange: true, websites: { max: 5, list: urls.map((url) => ({ url })) } });
+  let slow = null;
+  const store = plugin.toolsTabStore(async (tool) => { if (tool === "save_tool_settings") return websites("a.example", "b.example"); if (tool === "get_tool_settings") { await slow; return websites("a.example"); } return { connections: [] }; }, { now: () => at });
+  await store.loadSettings(id, "c"); at += 61_000; slow = new Promise((done) => { release = done; });
+  const reading = store.loadSettings(id, "c");
+  assert.equal((await store.saveSettings(id, { id: "c" }, { websites: [{ url: "a.example" }, { url: "b.example" }] })).ok, true);
+  release(); await reading;
+  assert.equal(store.stateOf(id).settings.get("c").value.websites.list.length, 2);
 });

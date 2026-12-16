@@ -4,7 +4,7 @@ const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["data", "Data", "database"], ["roadmap", "Roadmap", "route"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -238,12 +238,46 @@ export function workspaceSession({ ctx, account, listen, list }) {
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection"]);
+// What the You screen asks for belongs to the person, not to a business.
+const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
+  // Black 4 lets an Admin or staff change other people's keys and agents too. This
+  // screen is only ever about the person signed in, so a change must name something
+  // Black 4 just listed as theirs.
+  const email = String(current.account?.email ?? "").trim().toLowerCase();
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set() };
+  const personal = async (name, args) => {
+    const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
+    const ok = !!email && ({
+      list_agent_bindings: () => only("personEmail", "includeRevoked") && String(args.personEmail ?? "").trim().toLowerCase() === email,
+      revoke_agent_access: () => fields.length === 1 && (own.links.has(args.linkId) || own.linkAgents.has(args.agentKey)),
+      revoke_agent_binding: () => only("agentKey") && own.agents.has(args.agentKey),
+      set_agent_binding: () => only("agentKey", "worksFor", "accept", "revision") && own.agents.has(args.agentKey)
+        && args.worksFor === "person" && args.accept === true && Number.isInteger(args.revision),
+    }[name] ?? (() => !fields.length))();
+    if (!ok) throw new Error("That isn't yours to change here.");
+    const result = await invoke(name, name === "set_agent_binding" ? { ...args, agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: current.account.name || "Signed-in Buzz user" } : args);
+    if (!scope.valid(current)) throw stale();
+    const data = contextUnwrap(result);
+    if (name === "list_agent_owner_keys") {
+      const links = (Array.isArray(data?.links) ? data.links : []).filter((link) => String(link?.email ?? "").trim().toLowerCase() === email);
+      own.links = new Set(links.map((link) => link.linkId));
+      own.linkAgents = new Set(links.flatMap((link) => (link.agents ?? []).map((agent) => agent.agentKey)));
+      return { ...data, links };
+    }
+    if (name === "list_agent_bindings") {
+      const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
+      own.agents = new Set(bindings.map((binding) => binding.agentKey));
+      return { ...data, bindings };
+    }
+    return result;
+  };
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
+    if (WORKSPACE_PERSONAL.has(name) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
     // Black 4's own list of connectors: it belongs to no business and takes no input.
     if (name === "list_integration_catalog") {
@@ -405,6 +439,7 @@ export function installWorkspace(ctx, options) {
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
         context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }), data: dataTabStore(invoke),
+        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -631,7 +666,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, tools, data, sidebar } = resources(s);
+    const { work, context, reviews, reports, team, tools, data, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -662,6 +697,8 @@ export function installWorkspace(ctx, options) {
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId) }).DataView,
+        you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
+          openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
     }, [s]);
@@ -709,7 +746,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools", "data"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap", "tools", "data", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
@@ -759,7 +796,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","data","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","data","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

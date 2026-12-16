@@ -26,7 +26,7 @@
     "review_feedback": { "tabs": ["reviews"], "sends": ["businessId", "limit"] },
     "list_roadmap_items": { "tabs": ["roadmap"], "sends": ["businessId", "includeDone", "limit"] },
     "save_roadmap_item": { "tabs": ["roadmap"], "sends": ["businessId", "id", "title", "details", "stage", "kind", "waitingOn", "visibility", "workstream", "decisionOutcome", "archived"] },
-    "list_agent_bindings": { "tabs": ["team"], "sends": ["businessId"] },
+    "list_agent_bindings": { "tabs": ["team", "you"], "sends": ["businessId", "personEmail", "includeRevoked"] },
     "discover_business_tools": { "tabs": ["team"], "sends": ["businessId"] },
     "get_business_connections": { "tabs": ["tools"], "sends": ["businessId"] },
     "list_integration_catalog": { "tabs": ["tools"], "sends": [] },
@@ -42,6 +42,12 @@
     "get_warehouse_loading": { "tabs": ["data"], "sends": ["businessId"] },
     "start_warehouse_loading": { "tabs": ["data"], "sends": ["businessId", "sourceKey", "resourceId", "sync", "resume", "idempotencyKey", "agent", "model"] },
     "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "connection", "setup"] },
-    "save_warehouse_connection": { "tabs": ["data"], "sends": ["businessId", "name", "engine", "settings", "newKey", "remove", "agent", "model"] }
+    "save_warehouse_connection": { "tabs": ["data"], "sends": ["businessId", "name", "engine", "settings", "newKey", "remove", "agent", "model"] },
+    "whoami": { "tabs": ["you"], "sends": [] },
+    "list_agent_owner_keys": { "tabs": ["you"], "sends": [] },
+    "list_personal_connections": { "tabs": ["you"], "sends": [] },
+    "set_agent_binding": { "tabs": ["you"], "sends": ["agentKey", "worksFor", "accept", "revision", "agent", "model", "requestedBy"] },
+    "revoke_agent_binding": { "tabs": ["you"], "sends": ["agentKey"] },
+    "revoke_agent_access": { "tabs": ["you"], "sends": ["linkId", "agentKey"] }
   }
 }

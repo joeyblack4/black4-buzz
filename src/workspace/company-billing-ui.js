@@ -11,7 +11,13 @@ function billingScreens(React, store, { view = false, manage = false, staff = fa
     if (!contact) return contactError ? h(ui.Failure, { message: contactError, retry: () => store.loadContact(businessId) }) : h(ui.Skeleton, { layout: "item" });
     return h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who gets the invoices" }),
       billingUnknown(contact) ? h(ui.Group, null, unknown("this", contact.reason)) : h(React.Fragment, null,
-        contact.poRequired && !contact.poNumber ? h(ui.Notice, { title: "Black 4 is waiting for a PO number" }, ui.Line("Your invoices are held until you add one.")) : null,
+        contact.poRequired && !contact.poNumber ? h(ui.Callout, {
+          tone: "attention",
+          eyebrow: "Action needed",
+          title: "Black 4 is waiting for a PO number",
+          detail: "Your invoices are held until you add one.",
+          action: manage ? small("Add PO number", () => open({ section: "billing", view: "contact" }), { variant: "prominent" }) : undefined,
+        }) : null,
         h(ui.Group, null, ...[["Email", contact.billingEmail || "Not set"], ["Copies", contact.ccEmails?.join(", ") || "Nobody"], ["Billed to", contact.legalName || "Not set"], ["Address", billingAddress(contact.address) || "Not set"],
           ["PO number", contact.poNumber || "None"], ["Time to pay", billingTerms(contact.paymentTermsDays)]].map(([label, value]) => h(ui.Row, { key: label, title: label, description: value }))),
         contact.ccEmails?.length ? ui.Line("Stripe can't copy people by itself. Your Black 4 team adds them there by hand.") : null,
@@ -26,12 +32,45 @@ function billingScreens(React, store, { view = false, manage = false, staff = fa
       return h(ui.EmptyState, { glyph: "file", title: "Billing isn't set up yet", frame: "none", description: staff ? "Link this business to its Stripe customer on the web. Its plan and invoices then show here." : "Your Black 4 team sets this up. Your plan and invoices then show here.", action: staff ? web : undefined });
     }
     const plan = billingPlan(billing, agreement), invoices = billingInvoices(billing), payment = billing.payment;
-    const row = (invoice) => h(ui.SelectRow, { key: invoice.id, title: invoice.owed ? `${invoice.amount} to pay` : invoice.amount, subtitle: [invoice.title, invoice.words].join(" · "), meta: invoice.issued,
+    const lateCount = invoices ? invoices.owed.filter((i) => i.late).length : 0;
+    const summaryTiles = [
+      invoices ? h(ui.StatTile, {
+        key: "owed",
+        label: "Open invoices",
+        value: invoices.owed.length ? String(invoices.owed.length) : "All paid",
+        words: !invoices.owed.length,
+        status: { tone: lateCount ? "attention" : invoices.owed.length ? "moving" : "good", label: lateCount ? "Past due" : invoices.owed.length ? "Open" : "Paid" },
+        note: lateCount ? `${lateCount} past due` : invoices.owed.length ? "Ready to pay in Stripe" : "Nothing owed right now",
+      }) : null,
+      plan && plan.length ? h(ui.StatTile, {
+        key: "plan",
+        label: "Current plan",
+        value: plan[0].price,
+        words: true,
+        note: plan[0].name,
+      }) : null,
+      !billingUnknown(payment) ? h(ui.StatTile, {
+        key: "payment",
+        label: "Payment method",
+        value: billingMethod(payment?.defaultMethodType),
+        words: true,
+        status: { tone: payment?.defaultMethodType ? "good" : "attention", label: payment?.defaultMethodType ? "On file" : "Not set" },
+      }) : null,
+    ].filter(Boolean);
+    const row = (invoice) => h(ui.SelectRow, { key: invoice.id, title: invoice.owed ? `${invoice.amount} to pay` : invoice.amount, subtitle: [invoice.title, invoice.words].join(" · "),
+      meta: invoice.owed ? h(ui.SignalPill, { tone: invoice.late ? "attention" : "moving" }, invoice.late ? "Past due" : "Open") : invoice.issued,
       trailing: invoice.owed && invoice.url ? small("Pay", () => openExternal(invoice.url), { variant: invoice.late ? "prominent" : "outline" }) : undefined, onOpen: () => openExternal(invoice.url ?? billingWebUrl(businessId)) });
     return h(ui.Stack, { gap: 4 },
       error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : null,
-      billing.stripe?.mode === "test" ? ui.Line("This is test billing. Nothing is charged.", { role: "status" }) : null,
-      invoices?.owed.length ? h(ui.ListGroup, { label: "To pay", count: invoices.owed.length, tone: invoices.owed.some((i) => i.late) ? "attention" : undefined }, ...invoices.owed.map(row)) : null,
+      billing.stripe?.mode === "test" ? h(ui.Callout, { tone: "moving", title: "This is test billing", detail: "Nothing is charged." }) : null,
+      lateCount > 0 ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: "Past due",
+        title: lateCount === 1 ? "1 invoice is past due" : `${lateCount} invoices are past due`,
+        detail: "Use Pay below to settle it in Stripe.",
+      }) : null,
+      summaryTiles.length ? h(ui.CardGrid, { label: "Billing overview", fit: true, min: "10rem" }, ...summaryTiles) : null,
+      invoices?.owed.length ? h(ui.ListGroup, { label: "To pay", count: invoices.owed.length, tone: lateCount ? "attention" : undefined }, ...invoices.owed.map(row)) : null,
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Your plan" }), h(ui.Group, null,
         ...(!plan ? [unknown("your plan", billing.subscriptions?.reason)] : plan.length ? plan.map((line) => h(ui.Row, { key: line.id, title: line.name, description: line.detail || undefined, trailing: ui.Value(line.price) }))
           : agreement === undefined ? [unknown("your plan", "Black 4 couldn't read your agreement. Open Billing again to retry.")] : [h(ui.Row, { title: "No fixed monthly fee", description: "Black 4 bills you by invoice, as your agreement says." })])),

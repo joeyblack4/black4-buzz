@@ -9,6 +9,11 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
   const { QueryView } = explorerQueryScreens(React, store.query);
   const QUERY = Symbol("query");
 
+  const layerSignal = (l) => {
+    const tone = explorerLayerTone(l);
+    return tone === "green" ? "good" : tone === "blue" ? "moving" : "off";
+  };
+
   function TableDetail({ businessId, summary, detail, onBack, onQuery }) {
     React.useEffect(() => {
       if (summary?.name) void store.loadDetail(businessId, summary.name);
@@ -16,6 +21,7 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
 
     const dataset = detail?.dataset ?? summary;
     const columns = explorerColumnsList(detail?.dataset?.columns);
+    const columnCount = columns.length || dataset.column_count;
 
     return h(ui.Subview, {
       header: h(ui.PanelHeader, {
@@ -26,16 +32,17 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
     },
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
-          h(ui.Group, null,
-            h(ui.Row, {
-              title: dataset.table || dataset.name,
-              description: detail?.dataset?.description || undefined,
-              trailing: dataset.layer ? h(ui.Chip, { label: dataset.layer, tone: explorerLayerTone(dataset.layer) }) : undefined,
-            }),
-            dataset.connector ? h(ui.Row, { title: "Source", trailing: ui.Value(dataset.connector) }) : null,
-            h(ui.Row, { title: "Rows", trailing: ui.Value(explorerRowCount(dataset.row_count)) }),
-            h(ui.Row, { title: "Last refreshed", trailing: ui.Value(activityWhen(dataset.last_refresh_at) || "Unknown") })),
-          onQuery ? h(ui.Actions, null, small("Query this table", () => onQuery(dataset.name || dataset.table))) : null,
+          h(ui.StatusHeader, {
+            mark: h(ui.GlyphTile, { glyph: "database", label: dataset.table || dataset.name }),
+            title: dataset.table || dataset.name,
+            detail: [detail?.dataset?.description, dataset.connector ? `Source: ${dataset.connector}` : null].filter(Boolean).join(" · ") || undefined,
+            status: dataset.layer ? h(ui.SignalPill, { tone: layerSignal(dataset.layer) }, dataset.layer) : undefined,
+            action: onQuery ? small("Query this table", () => onQuery(dataset.name || dataset.table), { variant: "prominent" }) : undefined,
+          }),
+          h(ui.CardGrid, { label: "Table stats", fit: true, min: "8rem" },
+            h(ui.StatTile, { key: "rows", label: "Rows", value: explorerRowCount(dataset.row_count), words: true }),
+            columnCount != null ? h(ui.StatTile, { key: "cols", label: "Columns", value: String(columnCount) }) : null,
+            h(ui.StatTile, { key: "refreshed", label: "Last refreshed", value: activityWhen(dataset.last_refresh_at) || "Unknown", words: true })),
           detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadDetail(businessId, summary.name, { force: true }) }) : null,
           detail?.loading && !columns.length
             ? h(ui.Skeleton, { layout: "list" })
@@ -80,11 +87,20 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
       return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null), onQuery: ask });
     }
 
-    const controls = h(ui.Stack, { gap: 2 },
+    const layerCounts = layers.filter((l) => l !== "all").map((l) => ({
+      tone: layerSignal(l),
+      label: l,
+      count: datasets.filter((d) => d.layer === l).length,
+    }));
+
+    const controls = h(ui.Stack, { gap: 3 },
+      !query.trim() && layer === "all" && layerCounts.length > 0
+        ? h(ui.SignalSummary, { label: "Tables by layer", items: layerCounts })
+        : null,
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search tables, layers, or connectors…", value: query, onChange: setQuery }),
         small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
-        mayQuery ? small("Write a query", () => setSelectedName(QUERY)) : null),
+        mayQuery ? small("Write a query", () => setSelectedName(QUERY), { variant: "prominent" }) : null),
       layers.length > 2
         ? h(ui.FilterPills, {
             label: "Layer",

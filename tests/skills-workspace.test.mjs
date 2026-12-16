@@ -253,7 +253,7 @@ test("SkillsWorkspaceView and SkillDetail render folders, library skills, notes,
   const { SkillsWorkspaceView, SkillDetail } = skillsScreens(react, work, detail);
   react.reset();
   const listText = textOf(renderTree(SkillsWorkspaceView({ businessId: "alpine", businessName: "Alpine Bakery", jobs: [] })));
-  assert.match(listText, /3 on/);
+  assert.match(listText, /3\s+On/);
   assert.match(listText, /New skill/);
   assert.match(listText, /Marketing/);
   assert.match(listText, /alpine-daily-bread/);

@@ -147,3 +147,65 @@ test("new workspace screens use only Buzz UI kit (zero className, zero style, ze
     assert.equal(/h\(["'](?:input|button|select|textarea)["']/.test(src), false, `${file} must not use raw controls`);
   }
 });
+
+test("activity, explorer, and apps views render cleanly with shared visual kit components", async () => {
+  const { drawn } = await import("./drawn.mjs");
+
+  const actStore = W.activityStore(async () => ({
+    byAgent: [
+      { agent: "Ops Bot", published: 4, decided: 3, approved: 3, rejected: 0, changesRequested: 0, approvalRate: 1, executed: 2, wentLive: 2, contextEdits: 5, agentWrites: 1 },
+      { agent: "Scout", published: 2, decided: 2, approved: 1, rejected: 1, changesRequested: 0, approvalRate: 0.5, executed: 1, wentLive: 1, contextEdits: 0, agentWrites: 0 },
+    ],
+    byModel: [{ model: "gemini", published: 6, decided: 5, approved: 4, rejected: 1, changesRequested: 0, approvalRate: 0.8, executed: 3, wentLive: 3, contextEdits: 5, agentWrites: 1 }],
+    events: [{ id: "e1", kind: "change_published", kindLabel: "Went live", at: "2026-12-15T00:00:00Z", subject: "Updated homepage copy", agent: "Ops Bot", model: "gemini" }],
+    nextBefore: null,
+  }));
+  const actScreen = drawn((react) => W.activityScreens(react, actStore).ActivityView, { businessId: "biz-1", compact: true });
+  const actText = await actScreen.text();
+  assert.match(actText, /Last 28 days/);
+  assert.match(actText, /Published/);
+  assert.match(actText, /Went live/);
+  assert.match(actText, /Direct edits/);
+  assert.match(actText, /Updated homepage copy/);
+
+  const expStore = W.explorerStore(async (name, args) => {
+    if (args.compact) {
+      return {
+        result: {
+          datasets: [
+            { name: "orders", table: "raw.orders", layer: "raw", connector: "shopify", row_count: 15200, column_count: 12, last_refresh_at: "2026-12-15T12:00:00Z" },
+            { name: "daily_revenue", table: "semantic.daily_revenue", layer: "semantic", connector: null, row_count: 365, column_count: 5, last_refresh_at: "2026-12-15T12:00:00Z" },
+          ],
+        },
+      };
+    }
+    return { result: { datasets: [{ name: "orders", table: "raw.orders", layer: "raw", connector: "shopify", description: "Store orders", row_count: 15200, columns: { order_id: "STRING" } }] } };
+  });
+  const expScreen = drawn((react) => W.explorerScreens(react, expStore, { query: true }).ExplorerSection, { businessId: "biz-1", compact: true });
+  const expText = await expScreen.text();
+  assert.match(expText, /Write a query/);
+  assert.match(expText, /orders/);
+  assert.match(expText, /daily_revenue/);
+
+  const appStore = W.appsStore(async (name, args) => {
+    if (!args.pluginId) return { apps: [{ pluginId: "plug_install", name: "Install Tracker" }] };
+    return {
+      pluginId: "plug_install",
+      name: "Install Tracker",
+      version: "1.2.0",
+      health: { state: "failed", errorCode: "timeout", message: "Timed out" },
+      rollbackTo: "1.1.0",
+      canRecover: true,
+      actions: { confirm: { label: "Confirm install", mode: "update" } },
+      page: { records: [], next: null },
+    };
+  });
+  const appScreen = drawn((react) => W.appsScreens(react, appStore, { canManage: true }).AppsSection, { businessId: "biz-1", compact: true });
+  assert.match(await appScreen.text(), /Install Tracker/);
+  await appScreen.click("Install Trackerplug_install");
+  await appScreen.settle();
+  const appDetailText = await appScreen.text();
+  assert.match(appDetailText, /Needs attention/);
+  assert.match(appDetailText, /Timed out/);
+  assert.match(appDetailText, /Roll back/);
+});

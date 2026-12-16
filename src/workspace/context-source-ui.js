@@ -18,17 +18,17 @@ function contextSourceScreens(React, store, helpers = {}) {
     return small(copied ? "Copied" : label, copy, { variant: "ghost" });
   }
 
-  function stepTone(state) {
-    if (state === "done") return "green";
-    if (state === "failed") return "amber";
-    if (state === "ready" || state === "waiting") return "blue";
-    return undefined;
+  function stepSignalTone(state) {
+    if (state === "done") return "good";
+    if (state === "failed") return "attention";
+    if (state === "ready" || state === "waiting") return "moving";
+    return "off";
   }
 
-  function standingTone(tone) {
-    if (tone === "ok") return "green";
-    if (tone === "bad") return "amber";
-    return undefined;
+  function standingSignalTone(tone) {
+    if (tone === "ok") return "good";
+    if (tone === "bad") return "attention";
+    return "off";
   }
 
   function SwitchNotice({ review, folder, businessId, onOpenReview, openExternal }) {
@@ -74,9 +74,9 @@ function contextSourceScreens(React, store, helpers = {}) {
     const m = source?.microsoft;
     return h(ui.Disclosure, { title: "Setup status", defaultOpen: Boolean(m?.lastError) },
       h(ui.Group, null,
-        h(ui.Row, { title: "1. Approve Black 4 in Microsoft", description: detail("consent") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent, tone: stepTone(states.consent) }) }),
-        h(ui.Row, { title: "2. Grant Black 4 the one site", description: detail("grant") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant, tone: stepTone(states.grant) }) }),
-        h(ui.Row, { title: "3. Pick the folder", description: detail("folder") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder, tone: stepTone(states.folder) }) }),
+        h(ui.Row, { title: "1. Approve Black 4 in Microsoft", description: detail("consent") || undefined, trailing: h(ui.SignalPill, { tone: stepSignalTone(states.consent) }, CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent) }),
+        h(ui.Row, { title: "2. Grant Black 4 the one site", description: detail("grant") || undefined, trailing: h(ui.SignalPill, { tone: stepSignalTone(states.grant) }, CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant) }),
+        h(ui.Row, { title: "3. Pick the folder", description: detail("folder") || undefined, trailing: h(ui.SignalPill, { tone: stepSignalTone(states.folder) }, CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder) }),
         h(ui.Row, {
           title: "4. Connect & check",
           description: states.sync === "failed"
@@ -84,7 +84,7 @@ function contextSourceScreens(React, store, helpers = {}) {
             : m?.lastSyncedAt
               ? `Last synced ${contextSourceWhen(m.lastSyncedAt)}. ${contextSourceSubscriptionWords(m.subscription)}.`
               : detail("sync") || detail("notifications") || undefined,
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync, tone: stepTone(states.sync) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.sync) }, CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync),
         })));
   }
 
@@ -189,7 +189,7 @@ function contextSourceScreens(React, store, helpers = {}) {
         h(ui.Row, {
           title: "1. Approve Black 4 in Microsoft",
           description: "A Global Administrator accepts Black 4 Context (Sites.Selected — opens no site on its own).",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent, tone: stepTone(states.consent) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.consent) }, CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent),
         }),
         h(ui.Row, {
           title: "Microsoft 365 domain (optional)",
@@ -216,7 +216,7 @@ function contextSourceScreens(React, store, helpers = {}) {
         h(ui.Row, {
           title: "2. Enter your SharePoint site URL",
           description: "The site that holds your context folder. Black 4 checks whether it can read it.",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant, tone: stepTone(states.grant) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.grant) }, CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant),
         }),
         h(ui.Row, {
           title: "Site URL",
@@ -252,7 +252,7 @@ function contextSourceScreens(React, store, helpers = {}) {
           description: current?.step === "folder"
             ? (folders.length ? "Choose an existing folder or type a folder path." : "No folders found yet — create one in SharePoint (for example Context) or name a path below.")
             : "Folders appear once step 2 passes.",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder, tone: stepTone(states.folder) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.folder) }, CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder),
         }),
         h(ui.Row, {
           title: "Folder",
@@ -277,7 +277,7 @@ function contextSourceScreens(React, store, helpers = {}) {
         h(ui.Row, {
           title: "4. Connect & check",
           description: "Makes this folder the business's context and reads it in. If Black 4 already holds documents, this sends a Review for approval first.",
-          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync, tone: stepTone(states.sync) }),
+          trailing: h(ui.SignalPill, { tone: stepSignalTone(states.sync) }, CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync),
         }),
         h(ui.Row, {
           title: review && review.state !== "blocked" ? "Check approval status" : "Connect folder",
@@ -338,12 +338,13 @@ function contextSourceScreens(React, store, helpers = {}) {
     const m = source?.microsoft ?? null;
     const countsLine = m ? contextSourceCountsWords(m.lastCounts) : "";
 
+    const standingToneVal = standingSignalTone(standing.tone);
     const header = h(ui.PanelHeader, {
       navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : null,
       title: "Where Context lives",
       glyph: "link",
       actions: h(ui.Actions, null,
-        h(ui.Chip, { label: standing.word, tone: standingTone(standing.tone) }),
+        h(ui.SignalPill, { tone: standingToneVal }, standing.word),
         h(ui.IconButton, { label: "Refresh source status", glyph: "refresh", onClick: refresh })),
     });
 
@@ -354,15 +355,18 @@ function contextSourceScreens(React, store, helpers = {}) {
       body = h(ui.Failure, { message: sourceError, retry: refresh });
     } else {
       body = h(ui.Stack, { gap: 4 },
-        standing.failure ? h(ui.Notice, { title: "Needs attention" }, ui.ErrorLine(standing.failure)) : null,
+        h(ui.StatusHeader, {
+          mark: h(ui.GlyphTile, { glyph: standing.where === "sharepoint" ? "link" : "bulb", label: standing.title }),
+          title: standing.title,
+          detail: standing.where === "black4"
+            ? "Black 4 keeps your context by default. Connect SharePoint to keep editing Word, Excel, PowerPoint and PDF files where you already work."
+            : standing.detail || undefined,
+          status: h(ui.SignalPill, { tone: standingToneVal }, standing.word),
+          action: m && permissions.sync ? small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }) : undefined,
+        }),
+        standing.failure ? h(ui.Callout, { tone: "attention", eyebrow: "Sync issue", title: "Needs attention", detail: standing.failure }) : null,
 
         h(ui.Stack, { gap: 2 },
-          h(ui.SectionTitle, {
-            title: standing.title,
-            subtitle: standing.where === "black4"
-              ? "Black 4 keeps your context by default. Connect SharePoint to keep editing Word, Excel, PowerPoint and PDF files where you already work."
-              : undefined,
-          }),
           m ? h(ui.Group, null,
             h(ui.Row, {
               title: "Site",
@@ -375,12 +379,7 @@ function contextSourceScreens(React, store, helpers = {}) {
               trailing: ui.Value(m.lastSyncedAt ? `${contextSourceWhen(m.lastSyncedAt)} (${contextSourceAgo(m.lastSyncedAt)})` : "Never"),
             }),
             countsLine ? h(ui.Row, { title: "Last sync", description: countsLine }) : null,
-            h(ui.Row, { title: "Changes", description: contextSourceSubscriptionWords(m.subscription) }),
-            permissions.sync ? h(ui.Row, {
-              title: "Pull latest changes",
-              description: "Reads changes from SharePoint into Black 4 now.",
-              trailing: small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }),
-            }) : null)
+            h(ui.Row, { title: "Changes", description: contextSourceSubscriptionWords(m.subscription) }))
             : h(ui.Group, null,
               h(ui.Row, { title: "Kept in", trailing: ui.Value("Black 4 (the default)") })),
           syncResult ? ui.Line(contextSourceSyncWords(syncResult), { role: "status" }) : null,
@@ -389,11 +388,15 @@ function contextSourceScreens(React, store, helpers = {}) {
 
         m?.lateWrites?.length ? h(LateWritesNotice, { lateWrites: m.lateWrites }) : null,
 
-        justConnected?.connected ? h(ui.Notice, { title: "Connected" },
-          h(ui.Stack, { gap: 2 },
-            ui.Line(justConnected.next || "SharePoint is connected."),
-            justConnected.connected.sync ? ui.Line(contextSourceSyncWords(justConnected.connected.sync)) : null,
-            ui.Line(`Changes: ${contextSourceSubscriptionWords(justConnected.connected.subscription)}${justConnected.connected.subscription?.error ? ` (${justConnected.connected.subscription.error})` : ""}.`))) : null,
+        justConnected?.connected ? h(ui.Callout, {
+          tone: "good",
+          title: "Connected",
+          detail: [
+            justConnected.next || "SharePoint is connected.",
+            justConnected.connected.sync ? contextSourceSyncWords(justConnected.connected.sync) : null,
+            `Changes: ${contextSourceSubscriptionWords(justConnected.connected.subscription)}${justConnected.connected.subscription?.error ? ` (${justConnected.connected.subscription.error})` : ""}.`,
+          ].filter(Boolean).join(" "),
+        }) : null,
 
         standing.where === "sharepoint"
           ? h(ConnectedSteps, { source })

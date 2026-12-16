@@ -561,8 +561,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
   /** Tabs.tsx, variant "panel" size "sm": pick one of a few items. The
-   * indicator is measured from the selected tab, as Base UI does. */
-  const Tabs = ({ label, value, items, onChange, variant = "panel" }) => {
+   * indicator is measured from the selected tab, as Base UI does. `fit`: each
+   * tab is as wide as its words and never wraps, for four in a narrow list. */
+  const Tabs = ({ label, value, items, onChange, variant = "panel", fit = false }) => {
     const list = React.useRef(null);
     const bar = React.useRef(null);
     React.useLayoutEffect(() => {
@@ -593,7 +594,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         ...items.map((item) => {
           const selected = item.value === value;
           return h("span", { key: item.value, className: "buzz-tabs-item" },
-            h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
+            h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", style: fit ? { flex: "1 1 auto", paddingInline: "var(--space-1h)", whiteSpace: "nowrap" } : undefined, title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
                 "data-selected": selected ? "" : undefined, "data-orientation": "horizontal", "data-tab-value": item.value, onClick: () => onChange(item.value) },
               item.tone ? h("span", { "aria-hidden": true, style: { width: "7px", height: "7px", borderRadius: "var(--radius-pill)", flex: "none", ...tintDot(item.tone) } }) : null,
               h("span", null, item.label),
@@ -913,9 +914,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * NavigationCard, so a Checkbox can sit beside it without nesting controls:
    * `title` (the sender's place), `subtitle` (the preview's), `meta` (the
    * date's). `picked`/`onPick`: an explicit selection; `quiet`: muted;
-   * `chips`: optional quiet metadata chips rendered beneath the subtitle;
+   * `status`: where it stands, as `{ tone, label }` in the signal tones; `chips`:
+   * optional quiet metadata chips beside it, both beneath the subtitle;
    * `trailing`: one quick action beside the row, outside its button. */
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
+  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? "1px solid var(--border-prominent)" : "1px solid transparent",
@@ -931,8 +933,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   h("strong", { className: `text-label-sm ${quiet ? "text-subtle" : "text-standard"}`, style: { minWidth: 0, overflowWrap: "anywhere" } }, title),
                   meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "0 0 auto" } }, meta) : null),
                 subtitle ? h("span", { className: "text-body-sm text-subtle", style: { maxInlineSize: "64ch", overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, subtitle) : null,
-                chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
-                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
+                status || chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
+                  status ? h(SignalPill, { key: "status", tone: status.tone }, status.label) : null,
+                  ...(chips ?? []).map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
                 thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null,

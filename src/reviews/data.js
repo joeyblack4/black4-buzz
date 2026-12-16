@@ -901,6 +901,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
   const reportStates = new Map(); // asset key -> { state, as, message }
+  const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
   const captures = new Map(); // item id -> { capture?, beforeCapture? }: the platform's pictures of the page (desktop size)
@@ -1259,6 +1260,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         for (const known of scoped.values()) known.queue = withoutReview(known.queue);
       }
       shelfStates.delete(key);
+      for (const listener of [...shelfListeners]) { try { listener({ businessId: review.businessId, assetId: review.assetId, shelved: !unshelve }); } catch {} }
       changed();
       open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});
       return { ok: true, shelved: !unshelve, next: data?.next ?? "" };
@@ -1604,6 +1606,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     receipts: () => [...receipts.values()],
     canShelve, shelfStatus, shelve,
+    onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
     onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,

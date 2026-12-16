@@ -897,6 +897,9 @@ test("an approved item that couldn't finish explains itself in a sentence; the a
   assert.match(words, /Approved by Sam Rivera · couldn't finish/);
   assert.match(words, /The agent couldn't make this change, so it isn't live\. Your team's approval is saved, so there's nothing to decide here\. Waiting on Menu agent\./);
   assert.equal(a.button(view, "Approve"), null);
+  // Nothing is left to decide: the reasons stay, closed, without the answers nobody gave.
+  assert.doesNotMatch(words, /Before you decide|If you reject|If you ask for changes/);
+  assert.equal(a.find(view, (node) => node.type === "button" && a.label(node) === "Why this came up").props["aria-expanded"], false);
   const report = a.find(view, (node) => node.type === "button" && a.label(node) === "What the agent reported");
   assert.ok(report);
   assert.equal(report.props["aria-expanded"], false, "closed until asked for");
@@ -1212,4 +1215,72 @@ test("inline chat report cards still detect reports on older servers without rev
   const view = renderCard();
   assert.equal(a.button(view, "Approve"), null, "legacy report without reviewKind still never shows Approve");
   assert.ok(a.button(view, "Done"), "legacy report without reviewKind still shows Done");
+});
+
+// ---- Decided and Shelved: what was decided, and what was set aside -------------
+const pastTool = (answers, seen = []) => (message) => {
+  const { name, arguments: args } = message.params ?? {};
+  if (name !== "review_decision_history" && name !== "shelved_reviews") return undefined;
+  seen.push({ name, args });
+  const value = answers[name](args);
+  return { result: { structuredContent: { data: value }, content: [{ type: "text", text: JSON.stringify({ data: value }) }] } };
+};
+const madeDecision = (extra = {}) => ({ id: "dec_1", assetId: "rv_bakery", itemKey: "hero", version: 1, title: "Change the hero", reviewTitle: "Winter menu", workType: "storefront_content", verdict: "approved",
+  feedback: null, reviewer: "Sam Rivera", decidedAt: new Date().toISOString(), status: "blocked", outcome: null, note: null, evidence: [], completedAt: null, waitingOn: "Menu agent", withdrawn: false, superseded: false, test: false, ...extra });
+
+test("one business's Reviews lists what was decided and what was shelved, narrows it, and opens the work", async (t) => {
+  const seen = [];
+  const a = await app(t, { stateful: true, tool: pastTool({
+    review_decision_history: () => ({ businessId: "business-crumb", decisions: [madeDecision()], next: null }),
+    shelved_reviews: () => ({ businessId: "business-crumb", reviews: [{ assetId: "rv_bakery", title: "Summer idea", version: 1, takeaway: null, items: 1, job: null, shelved: { at: new Date().toISOString(), by: "Sam Rivera", note: "Wait for the budget" } }], next: null }),
+  }, seen) });
+  let commands;
+  const props = { workspaceBusiness: { businessId: "business-crumb" }, registerCommands: (next) => { commands = next; } };
+  const page = () => a.expand({ type: a.registered.page.component, props, children: [] });
+  await settle(); page(); await settle(); page(); await settle();
+  assert.deepEqual(lanes(a, page()), ["To decide · 2", "Decided", "Shelved"], "no Not finished while nothing is");
+  assert.equal(seen.length, 0, "neither is read until it is opened");
+
+  lane(a, page(), "Decided").props.onClick();
+  page(); await settle();
+  let view = page();
+  assert.deepEqual(seen[0], { name: "review_decision_history", args: { businessId: "business-crumb", period: "30" } });
+  assert.match(a.label(view), /Today/); assert.match(a.label(view), /Change the hero/); assert.match(a.label(view), /Couldn't finish/); assert.match(a.label(view), /Waiting on Menu agent/);
+  const row = a.find(view, (node) => node.type === "button" && a.label(node).includes("Couldn't finish"));
+  row.props.onClick();
+  page(); await settle(); page();
+  assert.deepEqual(commands.getParams(), { lane: "decided", asset: "rv_bakery", item: "hero" }, "the panel and the page open on the same decision");
+  assert.equal(decided(a).length, 0);
+
+  lane(a, page(), "Shelved").props.onClick();
+  page(); await settle();
+  view = page();
+  assert.equal(seen.at(-1).name, "shelved_reviews");
+  assert.match(a.label(view), /Summer idea/); assert.match(a.label(view), /“Wait for the budget”/);
+  // Beside a conversation it opens on the same list.
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { ...props, params: { lane: "shelved" }, target: "https://app.black4.ai/reviews?business=business-crumb" }, children: [] });
+  panel(); await settle(); panel(); await settle();
+  assert.match(a.label(panel()), /Summer idea/);
+});
+
+test("with every customer's decisions on screen there is no past list to open: both are one business's", async (t) => {
+  const a = await app(t, { stateful: true });
+  await settle(); a.page(); await settle(); a.page(); await settle();
+  assert.deepEqual(lanes(a, a.page()), []);
+});
+
+test("a decision made here reaches an open Decided list", async (t) => {
+  const seen = [];
+  const a = await app(t, { stateful: true, tool: pastTool({ review_decision_history: () => ({ businessId: "business-crumb", decisions: [], next: null }) }, seen) });
+  const page = () => a.expand({ type: a.registered.page.component, props: { workspaceBusiness: { businessId: "business-crumb" } }, children: [] });
+  await settle(); page(); await settle(); page(); await settle(); page(); await settle();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(page(), "Approve").props.onClick();
+  lane(a, page(), "Decided").props.onClick();
+  page(); await settle(); page();
+  const before = seen.length;
+  t.mock.timers.tick(8100); await settle(); await settle();
+  assert.equal(decided(a).length, 1);
+  page(); await settle();
+  assert.equal(seen.length, before + 1, "read again once it is saved");
 });

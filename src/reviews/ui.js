@@ -206,12 +206,15 @@ function reviewScreens(React, store, bridge) {
       h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
       open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
   }
-  /** Why now, the stake, and what each answer does: the same on every Review. `open`: shown without a click. */
+  /** Why now, the stake, and what each answer does: the same on every Review. `open`: shown without a click.
+   * Once decided it is the reason it came up, closed, without the answers nobody gave. */
   function BeforeDeciding({ review, item, open = false }) {
     const newer = item.decidable ? reviewNewerWork(review, workAgo) : null;
     const rows = [...(newer ? [["Since this was written", [newer.text, newer.latest ? `“${newer.latest}”` : ""].filter(Boolean).join(" ")]] : []), ...reviewBeforeDeciding(item)];
-    return h(Disclosure, { title: "Before you decide", glyph: "decisions", defaultOpen: open },
-      h(Group, null, ...rows.map(([title, description]) => h(Row, { key: title, title, description }))));
+    const past = item.decision && !item.decision.withdrawn ? item.decision : null;
+    const said = past ? rows.flatMap(([title, text]) => (title === "If you approve" ? (past.verdict === "approved" ? [["What was approved", text]] : []) : /^If you /.test(title) ? [] : [[title, text]])) : rows;
+    return h(Disclosure, { key: past ? "decided" : "deciding", title: past ? "Why this came up" : "Before you decide", glyph: "decisions", defaultOpen: open && !past },
+      h(Group, null, ...said.map(([title, description]) => h(Row, { key: title, title, description }))));
   }
 
   /** Evidence, provenance and the pinned request: one closed disclosure. */
@@ -763,12 +766,16 @@ function reviewScreens(React, store, bridge) {
     return { filterName, chosenNames, menus: rows.length ? h(Stack, { key: "menus", gap: 2 }, ...rows.map((row, at) => h(Actions, { key: at }, ...row))) : null };
   }
 
-  /** To decide, or Follow-up: shown once there is approved work to follow up,
-   * so finished decisions never sit among the ones still waiting. */
-  function QueueLanes({ lane, onLane, waiting, follow, counting = false }) {
-    if (!follow && lane !== "follow") return null;
-    return h(Tabs, { variant: "segmented", label: "Show", value: lane, onChange: onLane,
-      items: [{ value: "decide", label: counting ? "To decide" : `To decide · ${waiting}` }, { value: "follow", label: counting ? "Not finished" : `Not finished · ${follow}` }] });
+  /** To decide, Not finished once there is approved work to follow up, and for
+   * one business (`past`) what was decided and what was set aside. */
+  function QueueLanes({ lane, onLane, waiting, follow, counting = false, past = false }) {
+    const following = follow || lane === "follow";
+    if (!following && !past) return null;
+    return h(Tabs, { variant: "segmented", fit: true, label: "Show", value: lane, onChange: onLane, items: [
+      { value: "decide", label: counting ? "To decide" : `To decide · ${waiting}` },
+      ...(following ? [{ value: "follow", label: counting ? "Not finished" : `Not finished · ${follow}` }] : []),
+      ...(past ? [{ value: REVIEW_DECIDED, label: "Decided" }, { value: REVIEW_SHELVED, label: "Shelved" }] : []),
+    ] });
   }
 
   /** Approved work that isn't finished. One short line each; opening an item
@@ -859,5 +866,5 @@ function reviewScreens(React, store, bridge) {
     return { proposed, refused };
   };
 
-  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords, rowMark };
+  return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, rowTile, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords, rowMark };
 }

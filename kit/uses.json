@@ -374,6 +374,7 @@
     "--anchor-width",
     "--available-height",
     "--available-width",
+    "--border-danger",
     "--border-focus",
     "--border-prominent",
     "--border-standard",

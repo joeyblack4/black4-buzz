@@ -1806,7 +1806,7 @@ function jobsScreens(React, store, helpers = {}) {
     const isListVisit = params?.view === "list" && !params?.job;
     const remembered = isListVisit ? null : jobsReadRemembered(businessId);
     const hasParamFilter = Boolean(params?.type || params?.whose);
-    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : "jobs");
+    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : params?.view === "activity" && helpers.ActivityView ? "activity" : "jobs");
     const [jobId, setJobId] = React.useState(isListVisit ? null : (compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null)));
     const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered ?? { whose: jobsReadRemembered(businessId)?.whose })); // { type: all|projects|recurring }
     // The goal this job was opened from, so Back returns there.
@@ -1882,7 +1882,10 @@ function jobsScreens(React, store, helpers = {}) {
         if (!hasParamFilter) setFilter(jobsFilterFrom({ whose: jobsReadRemembered(businessId)?.whose }));
       }
     }, [params?.job, params?.from, params?.view, params?.goal, hasParamFilter, selectJob]);
-    React.useEffect(() => { if (params?.view === "skills") { setView("skills"); setCreating(null); } }, [params?.view]);
+    React.useEffect(() => {
+      if (params?.view === "skills") { setView("skills"); setCreating(null); }
+      else if (params?.view === "activity" && helpers.ActivityView) { setView("activity"); setCreating(null); }
+    }, [params?.view]);
     React.useEffect(() => {
       if (businessId) void store.loadSkills(businessId).catch(() => {});
     }, [businessId]);
@@ -1891,7 +1894,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({
         editing,
-        getParams: () => view === "skills" ? { view } : routeParamsFor(visibleJob.current),
+        getParams: () => (view === "skills" || view === "activity") ? { view } : routeParamsFor(visibleJob.current),
         create: () => { setCreating({ goalPath: null }); setView("jobs"); },
         openSkills: () => { setCreating(null); setView("skills"); },
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
@@ -1984,6 +1987,18 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.Button, { size: "sm", variant: "outline", onClick: () => setGoalFilter(null) }, "Show all jobs")))
       : null;
 
+    const sectionTabs = h(ui.Toolbar, { flush: true },
+      h(ui.Tabs, {
+        label: "Work views",
+        value: view,
+        items: [
+          { value: "jobs", label: "Jobs" },
+          { value: "skills", label: "Skills" },
+          ...(helpers.ActivityView ? [{ value: "activity", label: "Activity" }] : []),
+        ],
+        onChange: (next) => { setCreating(null); setView(next); },
+      }));
+
     // Compact side-panel mode: clean single-column drill-in (also used when pinned beside a Buzz channel).
     if (compact) {
       if (creating) {
@@ -2016,8 +2031,14 @@ function jobsScreens(React, store, helpers = {}) {
         });
       }
       if (view === "skills") {
-        const header = h(ui.PanelHeader, { title: "Skills", navigation: back(() => setView("jobs")) });
-        return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
+          sectionTabs,
+          h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+      }
+      if (view === "activity" && helpers.ActivityView) {
+        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
+          sectionTabs,
+          h(helpers.ActivityView, { businessId, compact: true, openTab, openExternal }));
       }
       const cq = search.trim().toLowerCase();
       let groups = (data ? workJobListGroups(data, filter.type) : [])
@@ -2062,7 +2083,7 @@ function jobsScreens(React, store, helpers = {}) {
                 }, false, businessReviews,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
                   ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)));
-      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, body);
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
 
     // Full-screen workspace mode: Ongoing & Recurring cleanly separated, Goal labels on rows,
@@ -2172,6 +2193,16 @@ function jobsScreens(React, store, helpers = {}) {
         }));
     };
 
+    if (view === "skills") {
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
+        sectionTabs,
+        h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+    }
+    if (view === "activity" && helpers.ActivityView) {
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
+        sectionTabs,
+        h(ui.PanelFrame, null, h(helpers.ActivityView, { businessId, compact: false, openTab, openExternal })));
+    }
     const split = h(ui.Split, {
       label: "Black 4 jobs",
       listHeader: counts.all > 0 || goalFilterBanner || linkDraft?.url ? listHeader : undefined,
@@ -2179,11 +2210,12 @@ function jobsScreens(React, store, helpers = {}) {
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
         listNode),
       detail: detailNode,
-      showing: Boolean(creating || view === "skills" || effectiveJobId),
+      showing: Boolean(creating || effectiveJobId),
       collapsed: effectiveListCollapsed,
     });
     // Each side of the split keeps its own bar, under the page's.
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
+      sectionTabs,
       h(ui.PanelFrame, null, split));
   }
 

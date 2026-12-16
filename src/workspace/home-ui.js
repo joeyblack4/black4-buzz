@@ -180,13 +180,37 @@ function homeScreens(React, store, helpers = {}) {
                 onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
               });
             }))
-        : h(ui.EmptyState, {
-            glyph: "radar",
-            title: "What are you working toward?",
-            description: "Write it down once. Every agent reads your goals before it starts work.",
-            frame: "none",
-            action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
-          }),
+        : h(ui.Stack, { gap: 4 },
+            h(ui.EmptyState, {
+              glyph: "radar",
+              title: "What are you working toward?",
+              description: "Write it down once. Every agent reads your goals before it starts work.",
+              frame: "none",
+              action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
+            }),
+            openTab
+              ? h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Get set up in Buzz", subtitle: "Everything your team and agents need lives right here." }),
+                  h(ui.ListGroup, null,
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "key", tone: "blue" }),
+                      title: "Connect your tools",
+                      subtitle: "Link your store, ads, email, or CRM so agents work with real data.",
+                      onOpen: () => openTab("tools", { params: { view: "add" } }),
+                    }),
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "bulb" }),
+                      title: "Add business context",
+                      subtitle: "Upload company docs or connect SharePoint so agents know how you operate.",
+                      onOpen: () => openTab("context"),
+                    }),
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "user" }),
+                      title: "Set up your profile and agents",
+                      subtitle: "Connect personal accounts, link Buzz keys, and check your local or cloud agents.",
+                      onOpen: () => openTab("you"),
+                    })))
+              : null),
 );
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Goals", glyph: "radar", actions: goals.length ? newGoal : null }) }, body);
   }

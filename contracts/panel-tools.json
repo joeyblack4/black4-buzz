@@ -84,6 +84,10 @@
     "get_billing": { "tabs": ["company"], "sends": ["businessId"] },
     "get_billing_agreement": { "tabs": ["company"], "sends": ["businessId"] },
     "get_billing_contact": { "tabs": ["company"], "sends": ["businessId"] },
-    "set_billing_contact": { "tabs": ["company"], "sends": ["businessId", "billingEmail", "ccEmails", "legalName", "address", "poNumber", "agent", "model", "requestedBy"] }
+    "set_billing_contact": { "tabs": ["company"], "sends": ["businessId", "billingEmail", "ccEmails", "legalName", "address", "poNumber", "agent", "model", "requestedBy"] },
+    "get_agent_activity": { "tabs": ["jobs"], "sends": ["businessId", "before"] },
+    "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "compact", "keys"] },
+    "inspect_managed_app": { "tabs": ["tools"], "sends": ["businessId", "pluginId", "recordId", "after"] },
+    "recover_managed_app": { "tabs": ["tools"], "sends": ["businessId", "pluginId", "action", "expectedVersion", "agent", "model"] }
   }
 }

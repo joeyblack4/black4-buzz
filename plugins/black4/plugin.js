@@ -21522,13 +21522,37 @@ function homeScreens(React, store, helpers = {}) {
                 onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
               });
             }))
-        : h(ui.EmptyState, {
-            glyph: "radar",
-            title: "What are you working toward?",
-            description: "Write it down once. Every agent reads your goals before it starts work.",
-            frame: "none",
-            action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
-          }),
+        : h(ui.Stack, { gap: 4 },
+            h(ui.EmptyState, {
+              glyph: "radar",
+              title: "What are you working toward?",
+              description: "Write it down once. Every agent reads your goals before it starts work.",
+              frame: "none",
+              action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
+            }),
+            openTab
+              ? h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Get set up in Buzz", subtitle: "Everything your team and agents need lives right here." }),
+                  h(ui.ListGroup, null,
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "key", tone: "blue" }),
+                      title: "Connect your tools",
+                      subtitle: "Link your store, ads, email, or CRM so agents work with real data.",
+                      onOpen: () => openTab("tools", { params: { view: "add" } }),
+                    }),
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "bulb" }),
+                      title: "Add business context",
+                      subtitle: "Upload company docs or connect SharePoint so agents know how you operate.",
+                      onOpen: () => openTab("context"),
+                    }),
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "user" }),
+                      title: "Set up your profile and agents",
+                      subtitle: "Connect personal accounts, link Buzz keys, and check your local or cloud agents.",
+                      onOpen: () => openTab("you"),
+                    })))
+              : null),
 );
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Goals", glyph: "radar", actions: goals.length ? newGoal : null }) }, body);
   }
@@ -22363,6 +22387,310 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
   }
 
   return { SkillsWorkspaceView, SkillDetail, SkillEditor };
+}
+
+// ---- Agent Activity: pure model (zero React, zero network) ------------------
+
+const ACTIVITY_FILTER_GROUPS = Object.freeze([
+  { value: "all", label: "All" },
+  { value: "reviews", label: "Reviews" },
+  { value: "published", label: "Went live" },
+  { value: "context", label: "Context" },
+  { value: "writes", label: "Writes" },
+]);
+
+function activityMatchesFilter(kind, filter = "all") {
+  if (!filter || filter === "all") return true;
+  if (filter === "reviews") return kind === "review_published" || kind === "review_decided";
+  if (filter === "published") return kind === "change_published" || kind === "channel_action";
+  if (filter === "context") return kind === "context_edited";
+  if (filter === "writes") return kind === "agent_write";
+  return true;
+}
+
+function activityFilterEvents(events, { filter = "all", query = "" } = {}) {
+  const q = String(query ?? "").trim().toLowerCase();
+  return (Array.isArray(events) ? events : []).filter((item) => {
+    if (!item || !activityMatchesFilter(item.kind, filter)) return false;
+    if (!q) return true;
+    const hay = [item.subject, item.kindLabel, item.agent, item.model, item.harness, item.person, item.requestedBy, item.outcome]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function activityTotals(data) {
+  const rows = Array.isArray(data?.byAgent) ? data.byAgent : [];
+  const totals = { published: 0, decided: 0, approved: 0, rejected: 0, changesRequested: 0, executed: 0, wentLive: 0, contextEdits: 0, agentWrites: 0 };
+  for (const row of rows) {
+    for (const key of Object.keys(totals)) totals[key] += Number(row?.[key] ?? 0) || 0;
+  }
+  const approvalRate = totals.decided > 0 ? Math.round((totals.approved / totals.decided) * 100) : null;
+  return { ...totals, approvalRate };
+}
+
+function activityKindTone(kind) {
+  if (kind === "change_published" || kind === "channel_action") return "green";
+  if (kind === "review_published" || kind === "review_decided") return "blue";
+  if (kind === "agent_write") return "amber";
+  return undefined;
+}
+
+function activityWhen(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffMin = Math.round((Date.now() - ms) / 60_000);
+  if (diffMin < 1) return "Just now";
+  if (diffMin < 60) return `${diffMin} min ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} ${diffHr === 1 ? "hour" : "hours"} ago`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay < 14) return `${diffDay} ${diffDay === 1 ? "day" : "days"} ago`;
+  try {
+    return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  } catch {
+    return String(iso).slice(0, 10);
+  }
+}
+
+function activityActorLine(item) {
+  if (!item) return "";
+  const parts = [];
+  if (item.agent) parts.push(item.agent);
+  else if (item.person) parts.push(item.person);
+  if (item.model && item.model !== item.agent) parts.push(item.model);
+  if (item.outcome) parts.push(item.outcome);
+  return parts.join(" · ");
+}
+
+// ---- Agent Activity: reactive store -----------------------------------------
+// Reads live business agent activity via `get_agent_activity` with cursor pagination.
+
+function activityStore(call) {
+  const listeners = new Set();
+  const byBusiness = new Map();
+  let revision = 0;
+  const emit = () => {
+    revision++;
+    for (const fn of [...listeners]) { try { fn(); } catch {} }
+  };
+  const empty = () => ({ data: null, events: [], nextBefore: null, loading: false, loadingMore: false, error: null });
+  const stateOf = (businessId) => byBusiness.get(businessId) ?? empty();
+  const patch = (businessId, next) => {
+    byBusiness.set(businessId, { ...stateOf(businessId), ...next });
+    emit();
+  };
+
+  async function load(businessId, { force = false } = {}) {
+    if (!businessId) return;
+    const current = stateOf(businessId);
+    if (current.loading) return;
+    if (!force && current.data && !current.error) return;
+    patch(businessId, { loading: true, error: null });
+    try {
+      const data = panelUnwrap(await call("get_agent_activity", { businessId }));
+      patch(businessId, {
+        data,
+        events: Array.isArray(data?.events) ? data.events : [],
+        nextBefore: data?.nextBefore ?? null,
+        loading: false,
+        error: null,
+      });
+    } catch (error) {
+      patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not load agent activity.") });
+    }
+  }
+
+  async function loadMore(businessId) {
+    if (!businessId) return;
+    const current = stateOf(businessId);
+    if (current.loading || current.loadingMore || !current.nextBefore) return;
+    patch(businessId, { loadingMore: true, error: null });
+    try {
+      const data = panelUnwrap(await call("get_agent_activity", { businessId, before: current.nextBefore }));
+      const more = Array.isArray(data?.events) ? data.events : [];
+      const seen = new Set(current.events.map((e) => e.id));
+      const merged = [...current.events, ...more.filter((e) => e && !seen.has(e.id))];
+      patch(businessId, {
+        events: merged,
+        nextBefore: data?.nextBefore ?? null,
+        loadingMore: false,
+      });
+    } catch (error) {
+      patch(businessId, { loadingMore: false, error: String(error?.message ?? error ?? "Could not load older activity.") });
+    }
+  }
+
+  return {
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    stateOf,
+    load,
+    loadMore,
+  };
+}
+
+// ---- Agent Activity: Buzz UI kit screen inside Jobs -------------------------
+// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
+
+function activityScreens(React, store, { openCoreReview } = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  function EventDetail({ event, businessId, onBack, openTab, openExternal }) {
+    const link = event.link;
+    const openLink = () => {
+      if (!link) return;
+      const target = typeof workspaceChatTarget === "function" ? workspaceChatTarget(link) : null;
+      if (target && openTab && target.business === businessId) {
+        openTab(target.tab, { params: target.doc ? { path: target.doc } : target.job ? { job: target.job } : target.goal ? { goal: target.goal } : {} });
+        return;
+      }
+      if (typeof reviewLocator === "function" && reviewLocator(link) && openCoreReview) {
+        openCoreReview(link, null, businessId);
+        return;
+      }
+      if (openExternal) openExternal(link);
+    };
+
+    return h(ui.Subview, {
+      header: h(ui.PanelHeader, {
+        title: event.kindLabel || "Activity",
+        navigation: onBack ? h(ui.BackButton, { label: "Activity", onClick: onBack }) : undefined,
+        actions: link ? small("Open", openLink, { variant: "prominent" }) : undefined,
+      }),
+    },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 4 },
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: event.subject || event.kindLabel || "Event",
+              description: event.outcome || undefined,
+              trailing: h(ui.Chip, { label: event.kindLabel || event.kind, tone: activityKindTone(event.kind) }),
+            }),
+            h(ui.Row, { title: "When", trailing: ui.Value(activityWhen(event.at) || event.at || "—") }),
+            event.agent ? h(ui.Row, { title: "Agent", trailing: ui.Value(event.agent) }) : null,
+            event.model ? h(ui.Row, { title: "Model", trailing: ui.Value(event.model) }) : null,
+            event.harness ? h(ui.Row, { title: "Harness", trailing: ui.Value(event.harness) }) : null,
+            event.person ? h(ui.Row, { title: "Person", trailing: ui.Value(event.person) }) : null,
+            event.requestedBy ? h(ui.Row, { title: "Requested by", trailing: ui.Value(event.requestedBy) }) : null,
+            event.verifiedPublisher?.person
+              ? h(ui.Row, { title: "Verified publisher", trailing: ui.Value(event.verifiedPublisher.person) })
+              : null))));
+  }
+
+  function ActivityView({ businessId, compact = false, openTab, openExternal }) {
+    useStore();
+    const state = store.stateOf(businessId);
+    const [filter, setFilter] = React.useState("all");
+    const [query, setQuery] = React.useState("");
+    const [selectedId, setSelectedId] = React.useState(null);
+
+    React.useEffect(() => {
+      setSelectedId(null);
+      void store.load(businessId);
+    }, [businessId]);
+
+    const totals = activityTotals(state.data);
+    const filtered = activityFilterEvents(state.events, { filter, query });
+    const selected = selectedId ? filtered.find((e) => e.id === selectedId) ?? state.events.find((e) => e.id === selectedId) ?? null : null;
+    const byAgent = Array.isArray(state.data?.byAgent) ? state.data.byAgent : [];
+    const byModel = Array.isArray(state.data?.byModel) ? state.data.byModel : [];
+
+    if (compact && selected) {
+      return h(EventDetail, { event: selected, businessId, onBack: () => setSelectedId(null), openTab, openExternal });
+    }
+
+    const summary = state.data
+      ? h(ui.Stack, { gap: 2 },
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: "Last 28 days",
+              description: `${totals.published} published · ${totals.decided} decided${totals.approvalRate !== null ? ` (${totals.approvalRate}% approved)` : ""} · ${totals.wentLive} went live`,
+              trailing: small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
+            }),
+            (totals.contextEdits || totals.agentWrites)
+              ? h(ui.Row, {
+                  title: "Direct agent edits",
+                  description: `${totals.contextEdits} context edits · ${totals.agentWrites} provider writes`,
+                })
+              : null),
+          byAgent.length
+            ? h(ui.Disclosure, { title: `By agent (${byAgent.length})`, glyph: "sparkles" },
+                h(ui.Group, null, ...byAgent.map((row, idx) => h(ui.Row, {
+                  key: row.agent || idx,
+                  title: row.agent || "Unknown agent",
+                  description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                  trailing: row.approvalRate != null ? ui.Value(`${Math.round(row.approvalRate * 100)}%`) : undefined,
+                }))))
+            : null,
+          byModel.length
+            ? h(ui.Disclosure, { title: `By model (${byModel.length})`, glyph: "bulb" },
+                h(ui.Group, null, ...byModel.map((row, idx) => h(ui.Row, {
+                  key: row.model || idx,
+                  title: row.model || "Unspecified",
+                  description: `${row.published} reviews · ${row.wentLive} live · ${row.contextEdits} context · ${row.agentWrites} writes`,
+                  trailing: row.approvalRate != null ? ui.Value(`${Math.round(row.approvalRate * 100)}%`) : undefined,
+                }))))
+            : null)
+      : null;
+
+    const controls = h(ui.Stack, { gap: 2 },
+      h(ui.SearchField, { width: "100%", label: "Filter activity", placeholder: "Search agent, model, subject, or person…", value: query, onChange: setQuery }),
+      h(ui.Tabs, { variant: "segmented", label: "Activity kind", value: filter, items: ACTIVITY_FILTER_GROUPS, onChange: setFilter }));
+
+    const listBody = state.loading && !state.data
+      ? h(ui.Skeleton, { layout: "list" })
+      : state.error && !state.data
+        ? h(ui.Failure, { message: state.error, retry: () => void store.load(businessId, { force: true }) })
+        : !filtered.length
+          ? h(ui.EmptyState, {
+              glyph: "clock",
+              title: state.events.length ? "No matching activity" : "No agent activity yet",
+              description: state.events.length ? "Try clearing the filter or search." : "Reviews, context edits, and live actions will appear here as agents work.",
+              frame: "none",
+            })
+          : h(ui.Stack, { gap: 3 },
+              h(ui.ListGroup, null, ...filtered.map((item) => h(ui.SelectRow, {
+                key: item.id,
+                title: item.subject || item.kindLabel || "Activity",
+                subtitle: activityActorLine(item) || undefined,
+                meta: activityWhen(item.at),
+                chips: [{ label: item.kindLabel || item.kind, tone: activityKindTone(item.kind) }],
+                selected: selectedId === item.id,
+                onOpen: () => setSelectedId(item.id),
+              }))),
+              state.nextBefore
+                ? h(ui.Actions, null, small("Load older", () => void store.loadMore(businessId), { loading: state.loadingMore }))
+                : null);
+
+    if (compact) {
+      return h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, summary, controls, listBody));
+    }
+
+    return h(ui.Split, {
+      label: "Agent activity",
+      listHeader: controls,
+      list: h(ui.Stack, { gap: 4 }, summary, listBody),
+      showing: Boolean(selected),
+      detail: (narrow) => selected
+        ? h(EventDetail, { event: selected, businessId, onBack: narrow ? () => setSelectedId(null) : undefined, openTab, openExternal })
+        : h(ui.PanelBody, { narrow: true },
+            h(ui.EmptyState, {
+              glyph: "clock",
+              title: "Select an event",
+              description: "Inspect who ran it, which model was used, and jump straight to the underlying Review or Context doc.",
+              frame: "none",
+            })),
+    });
+  }
+
+  return { ActivityView };
 }
 
 // ---- Black 4 Jobs & Skills: Buzz UI kit screens ------------------------------
@@ -24173,7 +24501,7 @@ function jobsScreens(React, store, helpers = {}) {
     const isListVisit = params?.view === "list" && !params?.job;
     const remembered = isListVisit ? null : jobsReadRemembered(businessId);
     const hasParamFilter = Boolean(params?.type || params?.whose);
-    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : "jobs");
+    const [view, setView] = React.useState(params?.view === "skills" ? "skills" : params?.view === "activity" && helpers.ActivityView ? "activity" : "jobs");
     const [jobId, setJobId] = React.useState(isListVisit ? null : (compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null)));
     const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered ?? { whose: jobsReadRemembered(businessId)?.whose })); // { type: all|projects|recurring }
     // The goal this job was opened from, so Back returns there.
@@ -24249,7 +24577,10 @@ function jobsScreens(React, store, helpers = {}) {
         if (!hasParamFilter) setFilter(jobsFilterFrom({ whose: jobsReadRemembered(businessId)?.whose }));
       }
     }, [params?.job, params?.from, params?.view, params?.goal, hasParamFilter, selectJob]);
-    React.useEffect(() => { if (params?.view === "skills") { setView("skills"); setCreating(null); } }, [params?.view]);
+    React.useEffect(() => {
+      if (params?.view === "skills") { setView("skills"); setCreating(null); }
+      else if (params?.view === "activity" && helpers.ActivityView) { setView("activity"); setCreating(null); }
+    }, [params?.view]);
     React.useEffect(() => {
       if (businessId) void store.loadSkills(businessId).catch(() => {});
     }, [businessId]);
@@ -24258,7 +24589,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (typeof registerCommands !== "function") return undefined;
       registerCommands({
         editing,
-        getParams: () => view === "skills" ? { view } : routeParamsFor(visibleJob.current),
+        getParams: () => (view === "skills" || view === "activity") ? { view } : routeParamsFor(visibleJob.current),
         create: () => { setCreating({ goalPath: null }); setView("jobs"); },
         openSkills: () => { setCreating(null); setView("skills"); },
         showJobs: () => { setCreating(null); setView("jobs"); setForceShowList(true); },
@@ -24351,6 +24682,18 @@ function jobsScreens(React, store, helpers = {}) {
             h(ui.Button, { size: "sm", variant: "outline", onClick: () => setGoalFilter(null) }, "Show all jobs")))
       : null;
 
+    const sectionTabs = h(ui.Toolbar, { flush: true },
+      h(ui.Tabs, {
+        label: "Work views",
+        value: view,
+        items: [
+          { value: "jobs", label: "Jobs" },
+          { value: "skills", label: "Skills" },
+          ...(helpers.ActivityView ? [{ value: "activity", label: "Activity" }] : []),
+        ],
+        onChange: (next) => { setCreating(null); setView(next); },
+      }));
+
     // Compact side-panel mode: clean single-column drill-in (also used when pinned beside a Buzz channel).
     if (compact) {
       if (creating) {
@@ -24383,8 +24726,14 @@ function jobsScreens(React, store, helpers = {}) {
         });
       }
       if (view === "skills") {
-        const header = h(ui.PanelHeader, { title: "Skills", navigation: back(() => setView("jobs")) });
-        return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
+          sectionTabs,
+          h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+      }
+      if (view === "activity" && helpers.ActivityView) {
+        return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock" }) },
+          sectionTabs,
+          h(helpers.ActivityView, { businessId, compact: true, openTab, openExternal }));
       }
       const cq = search.trim().toLowerCase();
       let groups = (data ? workJobListGroups(data, filter.type) : [])
@@ -24429,7 +24778,7 @@ function jobsScreens(React, store, helpers = {}) {
                 }, false, businessReviews,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
                   ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)));
-      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, body);
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) }, sectionTabs, body);
     }
 
     // Full-screen workspace mode: Ongoing & Recurring cleanly separated, Goal labels on rows,
@@ -24539,6 +24888,16 @@ function jobsScreens(React, store, helpers = {}) {
         }));
     };
 
+    if (view === "skills") {
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
+        sectionTabs,
+        h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
+    }
+    if (view === "activity" && helpers.ActivityView) {
+      return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
+        sectionTabs,
+        h(ui.PanelFrame, null, h(helpers.ActivityView, { businessId, compact: false, openTab, openExternal })));
+    }
     const split = h(ui.Split, {
       label: "Black 4 jobs",
       listHeader: counts.all > 0 || goalFilterBanner || linkDraft?.url ? listHeader : undefined,
@@ -24546,11 +24905,12 @@ function jobsScreens(React, store, helpers = {}) {
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
         listNode),
       detail: detailNode,
-      showing: Boolean(creating || view === "skills" || effectiveJobId),
+      showing: Boolean(creating || effectiveJobId),
       collapsed: effectiveListCollapsed,
     });
     // Each side of the split keeps its own bar, under the page's.
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Jobs", glyph: "clock", actions: counts.all ? newJob : null }) },
+      sectionTabs,
       h(ui.PanelFrame, null, split));
   }
 
@@ -29434,7 +29794,7 @@ function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait
 // ---- Black 4 Tools: what is connected, what needs a person, and adding more ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false } } = {}) {
+function toolsTabScreens(React, store, { permissions = { view: true, manage: false, people: false }, apps = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label, provider) => {
@@ -29464,7 +29824,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           notice.provider && onChoose ? small(`Choose ${TOOLS_GOOGLE.find((g) => g.provider === notice.provider)?.units ?? "what to use"}`, () => onChoose(notice.provider), { variant: "prominent" }) : null));
   }
 
-  function ToolList({ businessId, state, open, reconnect }) {
+  function ToolList({ businessId, state, open, reconnect, selectedTool = null, selectedGoogle = null }) {
     const [query, setQuery] = React.useState("");
     const google = permissions.manage ? toolsGoogleCards(state.google) : [];
     const groups = toolsGroups(state.connections, { google: state.google });
@@ -29474,12 +29834,12 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       const label = toolsName(c.displayName), status = toolsStatus(c);
       return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id, avatar: mark(c.id, label, c.connectorName), title: label,
         subtitle: status === "attention" ? "Stopped working. Sign in again to fix it." : c.connectedAccountLabel || undefined,
-        meta: status === "active" ? toolsAccessWords(c.access) : undefined, quiet: status === "off",
+        meta: status === "active" ? toolsAccessWords(c.access) : undefined, quiet: status === "off", selected: selectedTool === c.id,
         trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
         onOpen: () => open({ tool: c.id }) }) } : null;
     };
     const googleRow = (g) => match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider, avatar: mark(g.provider, g.label, g.provider), title: g.label,
-      subtitle: g.summary || undefined, onOpen: () => open({ google: g.provider }) }) } : null;
+      subtitle: g.summary || undefined, selected: selectedGoogle === g.provider, onOpen: () => open({ google: g.provider }) }) } : null;
     const list = (tools, cards) => [...tools.map(toolRow), ...cards.map(googleRow)].filter(Boolean).sort((a, b) => a.label.localeCompare(b.label)).map((entry) => entry.row);
     const attention = list(groups.attention, google.filter((g) => g.status === "attention"));
     const active = list(groups.active, google.filter((g) => g.status === "active"));
@@ -29491,7 +29851,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
     }
     return h(ui.Stack, { gap: 4 },
-      total > 8 ? h(ui.SearchField, { label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
+      total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
       state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
       attention.length ? h(ui.ListGroup, { label: "Needs attention", count: attention.length, tone: "attention" }, ...attention) : null,
       active.length ? h(ui.ListGroup, { label: "Connected", count: active.length }, ...active) : null,
@@ -29617,10 +29977,10 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ? ui.Paragraph(`What's chosen keeps working. To change it, sign in with your company's own Google account.`) : null);
   }
 
-  function ToolsView({ businessId, params = {}, openExternal, registerCommands }) {
+  function ToolsView({ businessId, params = {}, compact = false, openExternal, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
+    const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : apps && params.section === "apps" ? { section: "apps" } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
     React.useEffect(() => { if (permissions.view) void store.load(businessId, { manage: permissions.manage }); }, [businessId]);
     React.useEffect(() => {
@@ -29646,13 +30006,61 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     };
     const connection = place.tool ? state.connections?.find((c) => c.id === place.tool) : null;
     const card = place.google ? toolsGoogleCards(state.google).find((g) => g.provider === place.google) : null;
+    const inApps = Boolean(apps && place.section === "apps");
     const title = connection ? toolsName(connection.displayName) : card ? card.label : place.view === "add" ? "Add a tool" : "Tools";
     const inside = !!(place.tool || place.google || place.view);
     const shared = { businessId, state, open, reconnect, connect, connectGoogle, openExternal };
     const loading = !state.connections && !state.error;
+    const sectionBar = !apps || (compact && inside) ? null : h(ui.Toolbar, { flush: true },
+      h(ui.Tabs, {
+        label: "Tools sections",
+        value: inApps ? "apps" : "connections",
+        items: [{ value: "connections", label: "Connections" }, { value: "apps", label: "Business apps" }],
+        onChange: (section) => open(section === "apps" ? { section } : {}),
+      }));
+    const addAction = !inApps && permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : undefined;
+
+    if (inApps) {
+      return h(React.Fragment, null,
+        h(ui.PanelHeader, { title: "Tools", glyph: "key" }),
+        sectionBar,
+        compact
+          ? h(ui.PanelBody, null, h(apps.AppsSection, { businessId, compact: true }))
+          : h(ui.PanelFrame, null, h(apps.AppsSection, { businessId, compact: false })));
+    }
+
+    if (!compact && state.connections && place.view !== "add") {
+      return h(React.Fragment, null,
+        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: addAction }),
+        sectionBar,
+        h(ui.PanelFrame, null,
+          h(ui.Split, {
+            label: "Connected tools",
+            showing: Boolean(connection || card),
+            list: h(ui.Stack, { gap: 4 },
+              h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
+              state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
+              h(ToolList, { ...shared, selectedTool: place.tool ?? null, selectedGoogle: place.google ?? null })),
+            detail: (narrow) => {
+              const detailBody = (place.google && !state.google && !state.googleOff && !state.googleError)
+                ? h(ui.Skeleton, { layout: "list" })
+                : connection ? h(ToolDetail, { key: connection.id, ...shared, connection })
+                : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
+                : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "Inspect access, reconnect sign-ins, or add another tool.", frame: "none",
+                    action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
+              return h(ui.Subview, {
+                header: (connection || card)
+                  ? h(ui.PanelHeader, { title, navigation: narrow ? back("Tools", () => open({})) : undefined })
+                  : undefined,
+              }, h(ui.PanelBody, { narrow: true }, detailBody));
+            },
+          })));
+    }
+
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : undefined }),
+        : { title, glyph: "key", actions: addAction }),
+      sectionBar,
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }) }),
         state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
@@ -29665,6 +30073,319 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           : h(ToolList, shared)));
   }
   return { ToolsView };
+}
+
+// ---- Business Apps (Managed Apps): pure model (zero React, zero network) ----
+
+function appsListNormalized(raw) {
+  const list = Array.isArray(raw?.apps) ? raw.apps : [];
+  return list
+    .filter((app) => app && app.pluginId)
+    .sort((a, b) => String(a.name || a.pluginId).localeCompare(String(b.name || b.pluginId)));
+}
+
+function appsHealthChip(app) {
+  if (app?.health?.state === "failed") return { label: "Needs attention", tone: "amber" };
+  return { label: "Active", tone: "green" };
+}
+
+function appsRecordEntries(values) {
+  if (!values || typeof values !== "object") return [];
+  return Object.entries(values).map(([key, value]) => ({
+    key,
+    value: typeof value === "boolean" ? (value ? "Yes" : "No") : value == null ? "—" : String(value),
+  }));
+}
+
+function appsActionsList(actions) {
+  if (!actions || typeof actions !== "object") return [];
+  return Object.entries(actions).map(([id, spec]) => ({
+    id,
+    label: spec?.label || id,
+    description: spec?.description || "",
+    mode: spec?.mode || "update",
+    input: spec?.input ?? {},
+  }));
+}
+
+// ---- Business Apps (Managed Apps): reactive store ---------------------------
+// Reads and operates business managed apps via `inspect_managed_app` and `recover_managed_app`.
+
+function appsStore(call) {
+  const listeners = new Set();
+  const byBusiness = new Map();
+  let revision = 0;
+  const emit = () => {
+    revision++;
+    for (const fn of [...listeners]) { try { fn(); } catch {} }
+  };
+  const empty = () => ({ apps: null, loading: false, error: null, details: new Map(), records: new Map(), busy: null, notice: null });
+  const stateOf = (businessId) => byBusiness.get(businessId) ?? empty();
+  const patch = (businessId, next) => {
+    byBusiness.set(businessId, { ...stateOf(businessId), ...next });
+    emit();
+  };
+
+  async function load(businessId, { force = false } = {}) {
+    if (!businessId) return;
+    const current = stateOf(businessId);
+    if (current.loading) return;
+    if (!force && current.apps && !current.error) return;
+    patch(businessId, { loading: true, error: null });
+    try {
+      const res = panelUnwrap(await call("inspect_managed_app", { businessId }));
+      patch(businessId, { apps: appsListNormalized(res), loading: false, error: null });
+    } catch (error) {
+      patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not load business apps.") });
+    }
+  }
+
+  async function loadApp(businessId, pluginId, { force = false, after } = {}) {
+    if (!businessId || !pluginId) return;
+    const current = stateOf(businessId);
+    const existing = current.details.get(pluginId);
+    if (existing?.loading) return;
+    if (!force && !after && existing?.data && !existing.error) return;
+    const nextDetails = new Map(current.details);
+    nextDetails.set(pluginId, { data: existing?.data ?? null, loading: true, error: null });
+    patch(businessId, { details: nextDetails });
+    try {
+      const data = panelUnwrap(await call("inspect_managed_app", { businessId, pluginId, ...(after ? { after } : {}) }));
+      const updated = new Map(stateOf(businessId).details);
+      updated.set(pluginId, { data, loading: false, error: null });
+      patch(businessId, { details: updated });
+    } catch (error) {
+      const updated = new Map(stateOf(businessId).details);
+      updated.set(pluginId, { data: existing?.data ?? null, loading: false, error: String(error?.message ?? error ?? "Could not inspect app.") });
+      patch(businessId, { details: updated });
+    }
+  }
+
+  async function loadRecord(businessId, pluginId, recordId) {
+    if (!businessId || !pluginId || !recordId) return;
+    const key = `${pluginId}:${recordId}`;
+    const current = stateOf(businessId);
+    const nextRecords = new Map(current.records);
+    nextRecords.set(key, { data: current.records.get(key)?.data ?? null, loading: true, error: null });
+    patch(businessId, { records: nextRecords });
+    try {
+      const data = panelUnwrap(await call("inspect_managed_app", { businessId, pluginId, recordId }));
+      const updated = new Map(stateOf(businessId).records);
+      updated.set(key, { data: data?.record ?? null, loading: false, error: null });
+      patch(businessId, { records: updated });
+    } catch (error) {
+      const updated = new Map(stateOf(businessId).records);
+      updated.set(key, { data: null, loading: false, error: String(error?.message ?? error ?? "Could not load record.") });
+      patch(businessId, { records: updated });
+    }
+  }
+
+  async function recover(businessId, pluginId, { action, expectedVersion }) {
+    if (!businessId || !pluginId || !expectedVersion) return { ok: false };
+    patch(businessId, { busy: `${pluginId}:${action}`, notice: null });
+    try {
+      const res = panelUnwrap(await call("recover_managed_app", {
+        businessId, pluginId, action, expectedVersion,
+        agent: "Black 4 in Buzz", model: "Manual edit (no AI)",
+      }));
+      await loadApp(businessId, pluginId, { force: true });
+      patch(businessId, {
+        busy: null,
+        notice: { tone: "done", text: action === "rollback" ? `Rolled back to ${res?.activeVersion ?? "previous release"}.` : "Retried active release." },
+      });
+      return { ok: true };
+    } catch (error) {
+      patch(businessId, { busy: null, notice: { tone: "problem", text: String(error?.message ?? error ?? "Could not recover app.") } });
+      return { ok: false };
+    }
+  }
+
+  function dismiss(businessId) {
+    const current = stateOf(businessId);
+    if (!current.notice) return;
+    patch(businessId, { notice: null });
+  }
+
+  return {
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    stateOf,
+    load,
+    loadApp,
+    loadRecord,
+    recover,
+    dismiss,
+  };
+}
+
+// ---- Business Apps (Managed Apps): Buzz UI kit screen inside Tools ----------
+// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
+
+function appsScreens(React, store, { canManage = false } = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  function AppDetail({ businessId, app, detail, state, onBack }) {
+    const [recordId, setRecordId] = React.useState(null);
+    React.useEffect(() => {
+      setRecordId(null);
+      if (app?.pluginId) void store.loadApp(businessId, app.pluginId);
+    }, [businessId, app?.pluginId]);
+
+    const data = detail?.data;
+    const records = Array.isArray(data?.page?.records) ? data.page.records : [];
+    const actions = appsActionsList(data?.actions);
+    const activeRecord = recordId ? state.records.get(`${app.pluginId}:${recordId}`) : null;
+
+    const pickRecord = (id) => {
+      setRecordId(id);
+      void store.loadRecord(businessId, app.pluginId, id);
+    };
+
+    return h(ui.Subview, {
+      header: h(ui.PanelHeader, {
+        title: app.name || app.pluginId,
+        navigation: onBack ? h(ui.BackButton, { label: "Apps", onClick: onBack }) : undefined,
+        actions: small("Refresh", () => void store.loadApp(businessId, app.pluginId, { force: true }), { loading: Boolean(detail?.loading) }),
+      }),
+    },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 4 },
+          state.notice
+            ? (state.notice.tone === "problem"
+                ? h(ui.Failure, { message: state.notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
+                : ui.Line(state.notice.text, { role: "status" }))
+            : null,
+          detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadApp(businessId, app.pluginId, { force: true }) }) : null,
+          detail?.loading && !data
+            ? h(ui.Skeleton, { layout: "list" })
+            : data
+              ? h(ui.Stack, { gap: 4 },
+                  h(ui.Group, null,
+                    h(ui.Row, {
+                      title: data.name || app.name,
+                      description: data.version ? `Release ${data.version}` : app.pluginId,
+                      trailing: h(ui.Chip, appsHealthChip(data)),
+                    }),
+                    data.health?.state === "failed"
+                      ? h(ui.Row, {
+                          title: "Latest failure",
+                          description: data.health.message || data.health.errorCode,
+                          trailing: canManage && data.canRecover
+                            ? h(ui.Actions, null,
+                                small("Retry", () => void store.recover(businessId, app.pluginId, { action: "retry", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:retry` }),
+                                data.rollbackTo
+                                  ? small("Roll back", () => void store.recover(businessId, app.pluginId, { action: "rollback", expectedVersion: data.version }), { loading: state.busy === `${app.pluginId}:rollback` })
+                                  : null)
+                            : undefined,
+                        })
+                      : null),
+                  actions.length
+                    ? h(ui.Stack, { gap: 2 },
+                        h(ui.SectionTitle, { title: "Available actions", subtitle: "Actions agents and people can run through this app." }),
+                        h(ui.Group, null, ...actions.map((act) => h(ui.Row, {
+                          key: act.id,
+                          title: act.label,
+                          description: act.description || undefined,
+                          trailing: h(ui.Chip, { label: act.mode }),
+                        }))))
+                    : null,
+                  h(ui.Stack, { gap: 2 },
+                    h(ui.SectionTitle, { title: `Records (${records.length})` }),
+                    records.length
+                      ? h(ui.ListGroup, null, ...records.map((rec) => h(ui.SelectRow, {
+                          key: rec.recordId,
+                          title: rec.label || rec.recordId,
+                          subtitle: `Rev ${rec.revision}`,
+                          meta: activityWhen(rec.updatedAt),
+                          selected: recordId === rec.recordId,
+                          onOpen: () => pickRecord(rec.recordId),
+                        })))
+                      : ui.Line("No records saved in this app yet."),
+                    data.page?.next
+                      ? h(ui.Actions, null, small("Next page", () => void store.loadApp(businessId, app.pluginId, { after: data.page.next }), { loading: Boolean(detail?.loading) }))
+                      : null),
+                  recordId
+                    ? h(ui.Stack, { gap: 2 },
+                        h(ui.SectionTitle, { title: "Selected record" }),
+                        activeRecord?.loading
+                          ? h(ui.Skeleton, { layout: "list" })
+                          : activeRecord?.error
+                            ? h(ui.Failure, { message: activeRecord.error })
+                            : activeRecord?.data
+                              ? h(ui.Group, null, ...appsRecordEntries(activeRecord.data.values).map((entry) => h(ui.Row, {
+                                  key: entry.key,
+                                  title: entry.key,
+                                  trailing: ui.Value(entry.value),
+                                })))
+                              : null)
+                    : null)
+              : null)));
+  }
+
+  function AppsSection({ businessId, compact = false }) {
+    useStore();
+    const state = store.stateOf(businessId);
+    const [selectedId, setSelectedId] = React.useState(null);
+
+    React.useEffect(() => {
+      setSelectedId(null);
+      void store.load(businessId);
+    }, [businessId]);
+
+    const apps = state.apps ?? [];
+    const selected = selectedId ? apps.find((a) => a.pluginId === selectedId) ?? null : null;
+    const detail = selected ? state.details.get(selected.pluginId) : null;
+
+    if (compact && selected) {
+      return h(AppDetail, { businessId, app: selected, detail, state, onBack: () => setSelectedId(null) });
+    }
+
+    const listBody = state.loading && !state.apps
+      ? h(ui.Skeleton, { layout: "list" })
+      : state.error && !state.apps
+        ? h(ui.Failure, { message: state.error, retry: () => void store.load(businessId, { force: true }) })
+        : !apps.length
+          ? h(ui.EmptyState, {
+              glyph: "sparkles",
+              title: "No business apps yet",
+              description: "Custom apps built for this business appear here once approved in Reviews.",
+              frame: "none",
+            })
+          : h(ui.ListGroup, null, ...apps.map((app) => h(ui.SelectRow, {
+              key: app.pluginId,
+              title: app.name || app.pluginId,
+              subtitle: app.presentation?.summary || app.pluginId,
+              selected: selectedId === app.pluginId,
+              onOpen: () => setSelectedId(app.pluginId),
+            })));
+
+    if (compact) {
+      return h(ui.Stack, { gap: 4 },
+        h(ui.Actions, null, small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading })),
+        listBody);
+    }
+
+    return h(ui.Split, {
+      label: "Business apps",
+      listHeader: h(ui.Actions, null, small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading })),
+      list: listBody,
+      showing: Boolean(selected),
+      detail: (narrow) => selected
+        ? h(AppDetail, { businessId, app: selected, detail, state, onBack: narrow ? () => setSelectedId(null) : undefined })
+        : h(ui.PanelBody, { narrow: true },
+            h(ui.EmptyState, {
+              glyph: "sparkles",
+              title: "Choose an app",
+              description: "Inspect records, available actions, and live health for your business's apps.",
+              frame: "none",
+            })),
+    });
+  }
+
+  return { AppsSection };
 }
 
 // ---- Black 4 Data, Numbers: what each number means, in a person's words --------
@@ -29945,6 +30666,246 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   return { NumbersSection, titleOf };
 }
 
+// ---- Data Explorer: pure model (zero React, zero network) -------------------
+
+function explorerLayers(datasets) {
+  const seen = new Set();
+  for (const d of Array.isArray(datasets) ? datasets : []) {
+    if (d?.layer) seen.add(String(d.layer));
+  }
+  return ["all", ...[...seen].sort((a, b) => a.localeCompare(b))];
+}
+
+function explorerFilterDatasets(datasets, { layer = "all", query = "" } = {}) {
+  const q = String(query ?? "").trim().toLowerCase();
+  return (Array.isArray(datasets) ? datasets : [])
+    .filter((d) => d && (d.name || d.table))
+    .filter((d) => layer === "all" || d.layer === layer)
+    .filter((d) => !q || [d.name, d.table, d.layer, d.connector].filter(Boolean).join(" ").toLowerCase().includes(q))
+    .sort((a, b) => String(a.layer || "").localeCompare(String(b.layer || "")) || String(a.name || a.table).localeCompare(String(b.name || b.table)));
+}
+
+function explorerRowCount(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "—";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M rows`;
+  if (n >= 10_000) return `${Math.round(n / 1000)}K rows`;
+  return `${n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}`;
+}
+
+function explorerColumnsList(columns) {
+  if (!columns || typeof columns !== "object") return [];
+  return Object.entries(columns).map(([name, info]) => ({
+    name,
+    type: typeof info === "string" ? info : String(info?.type ?? info?.data_type ?? ""),
+    description: typeof info === "object" && info?.description ? String(info.description) : "",
+  }));
+}
+
+function explorerLayerTone(layer) {
+  const l = String(layer ?? "").toLowerCase();
+  if (l === "semantic" || l === "gold" || l === "marts") return "green";
+  if (l === "staging" || l === "silver") return "blue";
+  return undefined;
+}
+
+// ---- Data Explorer: reactive store ------------------------------------------
+// Reads live warehouse datasets and table schemas via `inspect_warehouse`.
+
+function explorerStore(call) {
+  const listeners = new Set();
+  const byBusiness = new Map();
+  let revision = 0;
+  const emit = () => {
+    revision++;
+    for (const fn of [...listeners]) { try { fn(); } catch {} }
+  };
+  const empty = () => ({ datasets: null, dataAccess: null, loading: false, error: null, details: new Map() });
+  const stateOf = (businessId) => byBusiness.get(businessId) ?? empty();
+  const patch = (businessId, next) => {
+    byBusiness.set(businessId, { ...stateOf(businessId), ...next });
+    emit();
+  };
+
+  async function load(businessId, { force = false } = {}) {
+    if (!businessId) return;
+    const current = stateOf(businessId);
+    if (current.loading) return;
+    if (!force && current.datasets && !current.error) return;
+    patch(businessId, { loading: true, error: null });
+    try {
+      const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", compact: true }));
+      const payload = res?.result ?? res?.answer ?? res;
+      const datasets = Array.isArray(payload?.datasets) ? payload.datasets : [];
+      patch(businessId, { datasets, dataAccess: payload?.dataAccess ?? null, loading: false, error: null });
+    } catch (error) {
+      patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
+    }
+  }
+
+  async function loadDetail(businessId, datasetName, { force = false } = {}) {
+    if (!businessId || !datasetName) return;
+    const current = stateOf(businessId);
+    const existing = current.details.get(datasetName);
+    if (existing?.loading) return;
+    if (!force && existing?.dataset && !existing.error) return;
+    const nextMap = new Map(current.details);
+    nextMap.set(datasetName, { dataset: existing?.dataset ?? null, loading: true, error: null });
+    patch(businessId, { details: nextMap });
+    try {
+      const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", keys: [datasetName] }));
+      const payload = res?.result ?? res?.answer ?? res;
+      const found = Array.isArray(payload?.datasets) ? payload.datasets.find((d) => d?.name === datasetName) ?? payload.datasets[0] ?? null : null;
+      const updated = new Map(stateOf(businessId).details);
+      updated.set(datasetName, { dataset: found, loading: false, error: found ? null : "Table details unavailable." });
+      patch(businessId, { details: updated });
+    } catch (error) {
+      const updated = new Map(stateOf(businessId).details);
+      updated.set(datasetName, { dataset: null, loading: false, error: String(error?.message ?? error ?? "Could not load table columns.") });
+      patch(businessId, { details: updated });
+    }
+  }
+
+  return {
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    stateOf,
+    load,
+    loadDetail,
+  };
+}
+
+// ---- Data Explorer: Buzz UI kit screen inside Data --------------------------
+// Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
+
+function explorerScreens(React, store) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  function TableDetail({ businessId, summary, detail, onBack }) {
+    React.useEffect(() => {
+      if (summary?.name) void store.loadDetail(businessId, summary.name);
+    }, [businessId, summary?.name]);
+
+    const dataset = detail?.dataset ?? summary;
+    const columns = explorerColumnsList(detail?.dataset?.columns);
+
+    return h(ui.Subview, {
+      header: h(ui.PanelHeader, {
+        title: dataset.name || dataset.table,
+        navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined,
+        actions: small("Refresh", () => void store.loadDetail(businessId, summary.name, { force: true }), { loading: Boolean(detail?.loading) }),
+      }),
+    },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { gap: 4 },
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: dataset.table || dataset.name,
+              description: detail?.dataset?.description || undefined,
+              trailing: dataset.layer ? h(ui.Chip, { label: dataset.layer, tone: explorerLayerTone(dataset.layer) }) : undefined,
+            }),
+            dataset.connector ? h(ui.Row, { title: "Source", trailing: ui.Value(dataset.connector) }) : null,
+            h(ui.Row, { title: "Rows", trailing: ui.Value(explorerRowCount(dataset.row_count)) }),
+            h(ui.Row, { title: "Last refreshed", trailing: ui.Value(activityWhen(dataset.last_refresh_at) || "Unknown") })),
+          detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadDetail(businessId, summary.name, { force: true }) }) : null,
+          detail?.loading && !columns.length
+            ? h(ui.Skeleton, { layout: "list" })
+            : columns.length
+              ? h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: `Columns (${columns.length})` }),
+                  h(ui.Group, null, ...columns.map((col) => h(ui.Row, {
+                    key: col.name,
+                    title: col.name,
+                    description: col.description || undefined,
+                    trailing: col.type ? ui.Value(col.type) : undefined,
+                  }))))
+              : detail && !detail.loading
+                ? ui.Line("No column definitions returned for this table.")
+                : null)));
+  }
+
+  function ExplorerSection({ businessId, compact = false }) {
+    useStore();
+    const state = store.stateOf(businessId);
+    const [layer, setLayer] = React.useState("all");
+    const [query, setQuery] = React.useState("");
+    const [selectedName, setSelectedName] = React.useState(null);
+
+    React.useEffect(() => {
+      setSelectedName(null);
+      void store.load(businessId);
+    }, [businessId]);
+
+    const datasets = state.datasets ?? [];
+    const layers = explorerLayers(datasets);
+    const filtered = explorerFilterDatasets(datasets, { layer, query });
+    const selected = selectedName ? datasets.find((d) => d.name === selectedName) ?? null : null;
+    const detail = selected ? state.details.get(selected.name) : null;
+
+    if (compact && selected) {
+      return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null) });
+    }
+
+    const controls = h(ui.Stack, { gap: 2 },
+      h(ui.Actions, null,
+        h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search tables, layers, or connectors…", value: query, onChange: setQuery }),
+        small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading })),
+      layers.length > 2
+        ? h(ui.FilterPills, {
+            label: "Layer",
+            value: layer,
+            items: layers.map((l) => ({ value: l, label: l === "all" ? `All (${datasets.length})` : l })),
+            onChange: setLayer,
+          })
+        : null);
+
+    const listBody = state.loading && !state.datasets
+      ? h(ui.Skeleton, { layout: "list" })
+      : state.error && !state.datasets
+        ? h(ui.Failure, { message: state.error, retry: () => void store.load(businessId, { force: true }) })
+        : !filtered.length
+          ? h(ui.EmptyState, {
+              glyph: "database",
+              title: datasets.length ? "No matching tables" : "No warehouse tables yet",
+              description: datasets.length ? "Try clearing the search or layer filter." : "Load a source under Sources to see its tables and columns here.",
+              frame: "none",
+            })
+          : h(ui.ListGroup, null, ...filtered.map((d) => h(ui.SelectRow, {
+              key: d.name || d.table,
+              title: d.name || d.table,
+              subtitle: [d.connector, explorerRowCount(d.row_count), d.column_count != null ? `${d.column_count} cols` : null].filter(Boolean).join(" · "),
+              meta: activityWhen(d.last_refresh_at),
+              chips: d.layer ? [{ label: d.layer, tone: explorerLayerTone(d.layer) }] : undefined,
+              selected: selectedName === d.name,
+              onOpen: () => setSelectedName(d.name),
+            })));
+
+    if (compact) {
+      return h(ui.Stack, { gap: 4 }, controls, listBody);
+    }
+
+    return h(ui.Split, {
+      label: "Warehouse tables",
+      listHeader: controls,
+      list: listBody,
+      showing: Boolean(selected),
+      detail: (narrow) => selected
+        ? h(TableDetail, { businessId, summary: selected, detail, onBack: narrow ? () => setSelectedName(null) : undefined })
+        : h(ui.PanelBody, { narrow: true },
+            h(ui.EmptyState, {
+              glyph: "database",
+              title: "Choose a table",
+              description: "Inspect columns, row counts, and freshness for every dataset in your warehouse.",
+              frame: "none",
+            })),
+    });
+  }
+
+  return { ExplorerSection };
+}
+
 // ---- Black 4 Data: what is loading, how fresh it is, and where it lives -------
 // Zero React, zero network. Platform Control decides who may read or change it; this
 // chooses a person's words and the one action that moves each source on.
@@ -30174,7 +31135,7 @@ function dataTabStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, 
 // ---- Black 4 Data: can I trust these numbers, and where do they live? ---------
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false }, numbers = null } = {}) {
+function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false }, numbers = null, explorer = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label) => {
@@ -30342,11 +31303,12 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       ui.Paragraph(`It runs on ${dataEngineName(home.engine)}, in a space kept separate for your business. Your agents answer from it, and say how fresh each number is.`));
   }
 
-  function DataView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
+  function DataView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
       : numbers && params.number ? { number: params.number } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
+      : explorer && params.section === "explorer" ? { section: "explorer" }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
     React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
@@ -30367,11 +31329,20 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
     const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
     const problem = inside && !counting && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
+    const tabItems = [
+      { value: "sources", label: "Sources" },
+      ...(numbers ? [{ value: "numbers", label: "Numbers" }] : []),
+      ...(explorer ? [{ value: "explorer", label: "Explorer" }] : []),
+    ];
+    const exploring = Boolean(explorer && place.section === "explorer");
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: counting ? "Numbers" : "Data", onClick: () => open(counting ? { section: "numbers" } : {}) }) } : { title, glyph: "database" }),
-      inside || !numbers ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: [{ value: "sources", label: "Sources" }, { value: "numbers", label: "Numbers" }],
-        onChange: (section) => open(section === "numbers" ? { section } : {}) })),
-      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
+      inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
+        onChange: (section) => open(section === "sources" ? {} : { section }) })),
+      exploring
+        ? (compact ? h(ui.PanelBody, null, h(explorer.ExplorerSection, { businessId, compact: true }))
+            : h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, compact: false })))
+        : h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
         counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
         : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
         waiting ? h(ui.Skeleton, { layout: "list" })
@@ -30384,7 +31355,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           : home ? h(HomeDetail, { home })
           : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
           : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
-              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" }))))));
+              explorer ? h(ui.Actions, null, small("Explore tables & columns", () => open({ section: "explorer" }), { variant: "outline" })) : null))));
   }
   return { DataView };
 }
@@ -33291,8 +34262,8 @@ export function installWorkspace(ctx, options) {
       const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); } });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, company, companyAccess: companyAccessStore(invoke, { companyStore: company }), brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
+        context, tools, apps: appsStore(invoke), company, companyAccess: companyAccessStore(invoke, { companyStore: company }), brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -33445,10 +34416,10 @@ export function installWorkspace(ctx, options) {
       } });
   }
   function BusinessRows({ s, Row, conversation, open }) {
-    const { businessId } = s.current, { work, reports } = resources(s);
+    const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-      const offs = [work.subscribe(tick), reports.subscribe(tick), jobsWhoseSubscribe(tick)];
+      const offs = [work.subscribe(tick), reports.subscribe(tick), tools.subscribe(tick), dataStore.subscribe(tick), jobsWhoseSubscribe(tick)];
       tick(); // a read another screen made may have landed between the draw and this
       void work.loadGoals(businessId).catch(() => {});
       void reports.load(businessId).catch(() => {});
@@ -33458,8 +34429,18 @@ export function installWorkspace(ctx, options) {
       () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
+    const toolsState = tools.stateOf(businessId);
+    const toolsAttention = toolsState?.connections
+      ? toolsGroups(toolsState.connections, { google: toolsState.google }).attention.length
+      : 0;
+    const dataState = dataStore.stateOf(businessId);
+    const dataAttention = Array.isArray(dataState?.loading?.sources)
+      ? dataState.loading.sources.filter((src) => src?.state === "attention" || src?.state === "error" || src?.needsHuman).length
+      : 0;
     const counts = { jobs: data && jobsAttention(businessId, data),
-      reports: reports.unreadCount(businessId) };
+      reports: reports.unreadCount(businessId),
+      tools: toolsAttention || undefined,
+      data: dataAttention || undefined };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
       ...WORKSPACE_ROWS.map(([id, label, glyph]) => {
@@ -33520,7 +34501,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, context, reviews, reports, tools, data, numbers, company, companyAccess, brand, billing, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -33546,7 +34527,7 @@ export function installWorkspace(ctx, options) {
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,
@@ -33556,9 +34537,11 @@ export function installWorkspace(ctx, options) {
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
-        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
+        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
+          apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
-          numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null }).DataView,
+          numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
+          explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {

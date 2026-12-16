@@ -1,7 +1,7 @@
 // ---- Black 4 Data: can I trust these numbers, and where do they live? ---------
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false }, numbers = null } = {}) {
+function dataTabScreens(React, store, { permissions = { loading: true, places: true, manage: false, staff: false }, numbers = null, explorer = null } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const mark = (id, label) => {
@@ -169,11 +169,12 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       ui.Paragraph(`It runs on ${dataEngineName(home.engine)}, in a space kept separate for your business. Your agents answer from it, and say how fresh each number is.`));
   }
 
-  function DataView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
+  function DataView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
       : numbers && params.number ? { number: params.number } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
+      : explorer && params.section === "explorer" ? { section: "explorer" }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
     React.useEffect(() => (permissions.loading ? store.watch(businessId) : undefined), [businessId]);
@@ -194,11 +195,20 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
     const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
     const problem = inside && !counting && (place.source || place.link ? !state.loading && state.loadingError : !state.places && state.placesError);
+    const tabItems = [
+      { value: "sources", label: "Sources" },
+      ...(numbers ? [{ value: "numbers", label: "Numbers" }] : []),
+      ...(explorer ? [{ value: "explorer", label: "Explorer" }] : []),
+    ];
+    const exploring = Boolean(explorer && place.section === "explorer");
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: counting ? "Numbers" : "Data", onClick: () => open(counting ? { section: "numbers" } : {}) }) } : { title, glyph: "database" }),
-      inside || !numbers ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: [{ value: "sources", label: "Sources" }, { value: "numbers", label: "Numbers" }],
-        onChange: (section) => open(section === "numbers" ? { section } : {}) })),
-      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
+      inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
+        onChange: (section) => open(section === "sources" ? {} : { section }) })),
+      exploring
+        ? (compact ? h(ui.PanelBody, null, h(explorer.ExplorerSection, { businessId, compact: true }))
+            : h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, compact: false })))
+        : h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
         counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
         : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
         waiting ? h(ui.Skeleton, { layout: "list" })
@@ -211,7 +221,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           : home ? h(HomeDetail, { home })
           : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
           : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
-              h(ui.Actions, null, small("Open definitions and SQL on the web", () => openExternal(`${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`), { variant: "ghost" }))))));
+              explorer ? h(ui.Actions, null, small("Explore tables & columns", () => open({ section: "explorer" }), { variant: "outline" })) : null))));
   }
   return { DataView };
 }

@@ -92,7 +92,7 @@ export function mintsPass(name, args, depth = 0) {
  * `_meta.ui.visibility: ["app"]`); these names are refused even if a server
  * ever forgot the mark. People decide; agents never do. */
 export const APP_ONLY_TOOLS = Object.freeze([
-  "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review",
+  "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review", "assign_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
   "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings",
   "review_decision_history", "shelved_reviews",
@@ -8705,6 +8705,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
+  const assignStates = new Map(); // asset key -> { state, message }
+  const reviewers = new Map(); // business id -> the people a review there can be given to
   const reportStates = new Map(); // asset key -> { state, as, message }
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
@@ -8879,6 +8881,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (data.decideIn === "card" && !data.voided && typeof mintedVoid?.token === "string") {
       voidTokens.set(key, { token: mintedVoid.token, expiresAt: Date.parse(mintedVoid.expiresAt) || now() + 15 * 60 * 1000 });
     } else voidTokens.delete(key);
+    if (Array.isArray(meta?.assignableReviewers)) reviewers.set(data.businessId, meta.assignableReviewers.filter((person) => typeof person?.userId === "string" && person.userId));
     for (const item of data.items ?? []) {
       const id = reviewItemId(data.businessId, data.assetId, item.key);
       const minted = meta?.decisionTokens?.[item.key];
@@ -9008,6 +9011,57 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       });
       changed();
       return { ok: false, error };
+    }
+  };
+
+  /** Who reviews it can be changed while something waits for a decision, by someone Black 4 lets. */
+  const canAssign = (review) => !!review && review.decideIn === "card" && review.canAssign === true && !review.voided
+    && (review.items ?? []).some((item) => item.decidable && !reviewItemGone(review, item));
+  const assignStatus = (review) => (review ? assignStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null);
+  /** The menu: nobody, then the business's people, then Black 4's. Whoever has it now is always in it. */
+  const assignableReviewers = (review) => {
+    const options = [{ id: "", label: "Unassigned" }];
+    for (const person of reviewers.get(review?.businessId) ?? []) {
+      if (options.some((option) => option.id === person.userId)) continue;
+      const label = String(person.name ?? "").trim() || String(person.email ?? "").trim() || "Someone without a name";
+      const detail = person.isStaff ? "Black 4" : String(person.detail ?? "").trim();
+      options.push({ id: person.userId, label, ...(detail && detail !== label ? { detail } : {}) });
+    }
+    const now = reviewAssigneeOf(review, null);
+    if (now.userId && !options.some((option) => option.id === now.userId)) options.push({ id: now.userId, label: now.name || "Someone no longer on the list" });
+    return options;
+  };
+  /** Gives a review to someone, or to nobody: a person's own choice, never an agent's. What is held changes at once,
+   * then the queue is read again for its counts and order. */
+  const assign = async (review, userId) => {
+    if (disposed || !review?.businessId || !review?.assetId) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (assignStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    assignStates.set(key, { state: "saving", message: "" });
+    changed();
+    try {
+      const { data } = answer(await call("assign_review", { businessId: review.businessId, assetId: review.assetId, assigneeUserId: userId || null }, { timeoutMs }));
+      if (stale()) return null;
+      const saved = data?.review;
+      if (!saved || saved.assetId !== review.assetId || (saved.assigneeUserId ?? null) !== (userId || null)) throw new Error("Black 4 didn't confirm who reviews this. Check again before relying on it.");
+      const whose = { assigneeUserId: saved.assigneeUserId ?? null, assigneeName: saved.assigneeName ?? null, assigneeEmail: saved.assigneeEmail ?? null, assignedToMe: saved.assignedToMe === true };
+      const cached = reviews.get(key);
+      if (cached) cached.data = { ...cached.data, ...whose };
+      const given = (value) => (value?.reviews ? { ...value, reviews: value.reviews.map((entry) => (entry.assetId === review.assetId && entry.businessId === review.businessId ? { ...entry, ...whose } : entry)) } : value);
+      queue = given(queue);
+      for (const known of scoped.values()) known.queue = given(known.queue);
+      assignStates.delete(key);
+      changed();
+      // One already on its way may have left before this was saved.
+      Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+      return { ok: true };
+    } catch (error) {
+      if (stale()) return null;
+      assignStates.set(key, { state: "failed", message: plain(error?.message ?? error, 200) || "Couldn't change who reviews this." });
+      changed();
+      return { ok: false };
     }
   };
 
@@ -9402,7 +9456,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -9410,7 +9464,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       changed();
     },
     receipts: () => [...receipts.values()],
-    canShelve, shelfStatus, shelve,
+    canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
     onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
@@ -9423,6 +9477,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       tokens.clear();
       voidTokens.clear();
       shelfStates.clear();
+      assignStates.clear();
+      reviewers.clear();
       reportStates.clear();
       listeners.clear();
       decisionListeners.clear();
@@ -9815,6 +9871,24 @@ function reviewScreens(React, store, bridge) {
       shelfButton);
   }
 
+  // ---- whose it is -----------------------------------------------------------------
+  /** Who reviews it: a menu while it waits and this person may change it, else the name alone. */
+  function Reviewer({ review, item }) {
+    useStore();
+    const whose = reviewAssigneeOf(review, item);
+    if (!store.canAssign?.(review)) {
+      const label = reviewAssigneeLabel({ assignedToMe: whose.assignedToMe, assigneeName: whose.name });
+      return label ? h(Chip, { glyph: "people", label, tone: whose.assignedToMe ? "blue" : undefined }) : null;
+    }
+    const options = store.assignableReviewers(review).map((option) => (whose.assignedToMe && option.id === whose.userId ? { ...option, label: "You", detail: option.label } : option));
+    return h(ui.Pill, { label: "Reviewer", title: "Who reviews this", value: whose.userId ?? "", options, disabled: store.assignStatus(review)?.state === "saving", onChange: (next) => void store.assign(review, next || null) });
+  }
+  /** Why the last change of reviewer didn't save. */
+  const reviewerProblem = (review) => {
+    const status = store.assignStatus?.(review);
+    return status?.state === "failed" ? Line(status.message, { danger: true, role: "alert" }) : null;
+  };
+
   // ---- one item --------------------------------------------------------------------
   /** Footer for read-only reports: Mark read / Done (never Approve / Reject). */
   function ReportBar({ review }) {
@@ -9908,13 +9982,11 @@ function reviewScreens(React, store, bridge) {
 
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
-    const itemAssignee = item ? reviewAssigneeOf(review, item) : null;
-    const assigneeLabel = itemAssignee ? reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name }) : "";
     // Inside a business there is nothing to name. A queue across businesses says whose this is.
     const header = (title) => h(PanelHeader, { title: embedded ? undefined : title,
       navigation: onBack ? h(ui.BackButton, { label: "All reviews", onClick: onBack }) : null,
       actions: [
-        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel, tone: itemAssignee?.assignedToMe ? "blue" : undefined }) : null,
+        item ? h(Reviewer, { key: "reviewer", review, item }) : null,
         destination && destination.state !== "known" ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         step && step.position ? h(Badge, { key: "pos", tone: "neutral" }, `${step.position} of ${step.total}`) : null,
         step ? h(IconButton, { key: "prev", label: "Previous decision (K)", glyph: "up", large: true, disabled: !step.previous, onClick: () => step.previous?.() }) : null,
@@ -9952,13 +10024,15 @@ function reviewScreens(React, store, bridge) {
     // Keyed by version too: a new version is a new card, with nothing carried over.
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
+        reviewerProblem(review),
         h(Byline, { review, item }),
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
         !isReport && item.decidable ? h(NewerWork, { review }) : null,
         contextChips.length ? h(ChipRow, null, ...contextChips) : null),
-      details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null, h(Details, { review, item })) },
+      details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
+        !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
     return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) })), fit);
   }
@@ -10131,9 +10205,9 @@ function reviewScreens(React, store, bridge) {
         h(Actions, null,
           Strong(review.businessName),
           ...goals.map((goal) => h(Chip, { key: goal.path, label: `Goal: ${goal.title}` }))),
-        h(Byline, { review, item, size: "tiny" })),
+        h(Byline, { review, item, size: "tiny" }), reviewerProblem(review)),
       h(Actions, { key: "controls" },
-        assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
+        h(Reviewer, { key: "reviewer", review, item }),
         destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
         h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
@@ -11354,6 +11428,119 @@ function reviewPastScreens(React, past, { ui, rowTile }) {
   return { usePast, PastFilters, PastList };
 }
 
+// Who carries out approved work, and handing it to another agent. The approval stays as it was given: only whose list
+// the work is on changes. Black 4 decides who may hand it on and to whom.
+
+/** Whether an approval still has work to do: the only time who does it matters. */
+const reviewStillRuns = (decision) => decision?.verdict === "approved" && !decision.withdrawn && ["pending", "in_progress", "blocked"].includes(decision.executionStatus ?? "pending");
+
+/** How the agent that has it stands, in words a person would use. */
+function reviewCarrierState(data, now = Date.now()) {
+  const agent = data.executor ?? {}, job = data.standingJob ?? null;
+  const seen = Date.parse(agent.lastCheckAt ?? "");
+  const minutes = Math.max(0, Math.floor((now - seen) / 60_000));
+  const ago = (count, word) => `${count} ${word}${count === 1 ? "" : "s"} ago`;
+  const when = minutes < 1 ? "just now" : minutes < 60 ? ago(minutes, "minute") : minutes < 1440 ? ago(Math.floor(minutes / 60), "hour") : ago(Math.floor(minutes / 1440), "day");
+  const last = Number.isFinite(seen) ? `Last checked Black 4 ${when}` : "";
+  if (agent.state === "checking") return { tone: "good", label: "Picking up work", detail: last };
+  if (agent.state === "unavailable") return { tone: "bad", label: "Not available", detail: last };
+  if (job?.scheduled) return { tone: "moving", label: "Runs on a schedule", detail: `${job.jobName}${job.scheduleSummary ? `, ${job.scheduleSummary}` : ""}` };
+  return { tone: "attention", label: "Hasn't checked lately", detail: last || "Black 4 has no record of it checking for work" };
+}
+
+/** Reads and changes who carries each review out. Kept for this sign-in only. */
+function reviewCarry(call) {
+  let held = new Map(); // `${businessId}/${assetId}` -> { data, loading, error, saving, problem, handed }
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const EMPTY = Object.freeze({ data: null, loading: false, error: null, saving: false, problem: "", handed: "" });
+  const keyOf = (review) => `${review.businessId}/${review.assetId}`;
+  const state = (review) => held.get(keyOf(review)) ?? EMPTY;
+  const read = async (review) => {
+    const mine = held, key = keyOf(review);
+    if (state(review).loading) return;
+    const set = (patch) => { if (mine === held) { held.set(key, { ...state(review), ...patch }); emit(); } };
+    set({ loading: true, error: null });
+    try {
+      const answer = readAnswer(await call("get_review_follow_through", { businessId: review.businessId, assetId: review.assetId }));
+      const data = answer?.data ?? answer;
+      if (data?.assetId !== review.assetId || !data.executor || !Array.isArray(data.targets) || !Number.isInteger(data.revision)) throw new Error("Black 4 sent an answer Reviews can't read.");
+      set({ data, loading: false });
+    } catch (error) { set({ loading: false, error }); }
+  };
+  /** `target`: one of the answer's own, or `{ name }` typed by the person. */
+  const hand = async (review, target, reason = "") => {
+    const mine = held, key = keyOf(review), before = state(review), name = String(target?.name ?? "").trim();
+    if (before.saving || !before.data || !name) return false;
+    const set = (patch) => { if (mine === held) { held.set(key, { ...state(review), ...patch }); emit(); } };
+    set({ saving: true, problem: "", handed: "" });
+    try {
+      const answer = readAnswer(await call("hand_off_review", { businessId: review.businessId, assetId: review.assetId, executor: name, expectedRevision: before.data.revision,
+        ...(target.deploymentId ? { executorDeploymentId: target.deploymentId } : target.actorId ? { executorActorId: target.actorId } : { notChecking: true }),
+        reason: reason.trim() || "Handed off by a person in Buzz" }));
+      const saved = answer?.data ?? answer;
+      if (saved?.assetId !== review.assetId || saved.executor !== name) throw new Error("Black 4 didn't confirm who has this now. Check again before relying on it.");
+      set({ saving: false, handed: name });
+      await read(review);
+      return true;
+    } catch (error) {
+      set({ saving: false, problem: String(error?.message ?? error).slice(0, 300) });
+      // Someone else may have moved it: what is on screen must be what is true.
+      await read(review);
+      return false;
+    }
+  };
+  return { state, read, hand, reset() { held = new Map(); emit(); }, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+}
+
+/** "Who does this next", under an approval with work still to do. */
+function reviewCarryScreens(React, carry, { ui, onHanded }) {
+  const h = React.createElement;
+  const OTHER = "other";
+
+  function Body({ review }) {
+    const [, setTick] = React.useState(0);
+    const [changing, setChanging] = React.useState(false);
+    const [target, setTarget] = React.useState("");
+    const [name, setName] = React.useState("");
+    const [why, setWhy] = React.useState("");
+    React.useEffect(() => carry.subscribe(() => setTick((n) => n + 1)), []);
+    React.useEffect(() => { void carry.read(review); }, [review.businessId, review.assetId]);
+    const { data, error, saving, problem, handed } = carry.state(review);
+    if (!data) return error ? h(ui.Failure, { message: "Could not load who does this next.", retry: () => void carry.read(review), retryLabel: "Try again" }) : h(ui.Skeleton, { layout: "list" });
+    const stands = reviewCarrierState(data);
+    const targets = data.targets.filter((one) => !(one.name === data.executor.agent && one.actorId === data.executor.actorId));
+    const chosen = targets.find((one) => one.id === target) ?? null;
+    const typing = !targets.length || target === OTHER;
+    const pick = chosen ?? (typing && name.trim() ? { name } : null);
+    const close = () => { setChanging(false); setTarget(""); setName(""); setWhy(""); };
+    const send = () => { if (pick && !saving) void carry.hand(review, pick, why).then((ok) => { if (ok) { close(); onHanded?.(); } }); };
+    return h(ui.Stack, { gap: 3 },
+      h(ui.Stack, { gap: 1 },
+        h(ui.Actions, null, ui.Strong(data.executor.agent || "The agent that prepared it"), h(ui.SignalPill, { tone: stands.tone }, stands.label)),
+        stands.detail ? ui.Caption(stands.detail) : null),
+      handed && !changing ? h(ui.QuietLine, { glyph: "circleCheck" }, `Handed to ${handed}. It starts the next time it checks Black 4.`) : null,
+      data.canClaim && !changing ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => setChanging(true) }, "Hand to another agent")) : null,
+      problem ? ui.ErrorLine(problem) : null,
+      changing ? h(ui.Stack, { gap: 3 },
+        targets.length ? h(ui.Pill, { label: "Agent", placeholder: "Choose an agent", value: target, disabled: saving, onChange: setTarget,
+          options: [...targets.map((one) => ({ id: one.id, label: one.name, detail: "Checking for work now" })), { id: OTHER, label: "Another agent…" }] }) : null,
+        typing ? h(ui.TextField, { label: "Agent's name", rows: 1, maxLength: 200, value: name, disabled: saving, onChange: setName, description: "Exactly as it signs in to Black 4. It starts the next time it checks." }) : null,
+        h(ui.TextField, { label: "Why", optional: true, rows: 2, maxLength: 1000, value: why, disabled: saving, onChange: setWhy }),
+        ui.Caption("The approval stays as it is. The agent checks what was already done before it carries on."),
+        h(ui.Actions, null,
+          h(ui.Button, { key: "send", variant: "prominent", disabled: !pick, loading: saving, onClick: send }, pick ? `Hand to ${pick.name.trim()}` : "Hand it over"),
+          h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: close }, "Cancel"))) : null);
+  }
+
+  /** `stuck`: nobody is doing it, so it opens by itself. */
+  function Carrier({ review, decision, stuck = false }) {
+    if (!reviewStillRuns(decision)) return null;
+    return h(ui.Disclosure, { key: "carrier", title: "Who does this next", glyph: "people", defaultOpen: stuck }, h(Body, { key: `${review.businessId}/${review.assetId}`, review }));
+  }
+  return { Carrier };
+}
+
 // ---- Reviews: what it gives Buzz -----------------------------------------------
 // The dock page (Activity's list and preview), the side panel, the message
 // card, key commands and OS notifications. Started in its own scope
@@ -11455,7 +11642,9 @@ function reviewsPart(ctx, bridge, services = {}) {
   // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
   const businessNames = new Map();
   const jobs = reviewJobs(bridge.call);
-  const screens = reviewScreens(React, store, { jobs, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const carry = reviewCarry(bridge.call);
+  const { Carrier } = reviewCarryScreens(React, carry, { ui, onHanded: () => bridge.queue.refresh() });
+  const screens = reviewScreens(React, store, { jobs, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
@@ -12116,6 +12305,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (status !== "connected" && lastStatus === "connected") {
       store.reset();
       past.reset();
+      carry.reset();
       jobs.reset();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });
@@ -12189,7 +12379,7 @@ function reviewsSlot(ctx, bridge) {
   };
 }
 // ---- end reviews ----
-export { reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
+export { reviewCarry, reviewCarrierState, reviewCarryScreens, reviewStillRuns, reviewPast, reviewPastState, reviewPastDay, reviewPastEntry, reviewPastScreens, pageView, reviewScreens, reviewJobs, reviewJobOf, reviewReplaces, reviewStalledWhy, reviewByline, reviewQueueOf, reviewCommunityBusiness, communityHost, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, reviewData, wordDiff, reviewsPart, reviewsSlot, REVIEW_UNDO_MS, reviewAssigneeOf, reviewAssigneeLabel, reviewHasAssignees, reviewMatchesAssignee, reviewNotifyRelevant, reviewAssigneeChoice, reviewWaitingCount, reviewFollowUps, REVIEW_ASSIGNEE_ALL, REVIEW_ASSIGNEE_MINE, reviewNews, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_PLACE_META, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY };
 
 // ---- guide: stamped from src/guide/ by `npm run build`; edit it there ----
 // ---- How Black 4 Works: bundled system explainer guide & setup summary -------

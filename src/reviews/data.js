@@ -900,6 +900,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
+  const assignStates = new Map(); // asset key -> { state, message }
+  const reviewers = new Map(); // business id -> the people a review there can be given to
   const reportStates = new Map(); // asset key -> { state, as, message }
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
@@ -1074,6 +1076,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (data.decideIn === "card" && !data.voided && typeof mintedVoid?.token === "string") {
       voidTokens.set(key, { token: mintedVoid.token, expiresAt: Date.parse(mintedVoid.expiresAt) || now() + 15 * 60 * 1000 });
     } else voidTokens.delete(key);
+    if (Array.isArray(meta?.assignableReviewers)) reviewers.set(data.businessId, meta.assignableReviewers.filter((person) => typeof person?.userId === "string" && person.userId));
     for (const item of data.items ?? []) {
       const id = reviewItemId(data.businessId, data.assetId, item.key);
       const minted = meta?.decisionTokens?.[item.key];
@@ -1203,6 +1206,57 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       });
       changed();
       return { ok: false, error };
+    }
+  };
+
+  /** Who reviews it can be changed while something waits for a decision, by someone Black 4 lets. */
+  const canAssign = (review) => !!review && review.decideIn === "card" && review.canAssign === true && !review.voided
+    && (review.items ?? []).some((item) => item.decidable && !reviewItemGone(review, item));
+  const assignStatus = (review) => (review ? assignStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null);
+  /** The menu: nobody, then the business's people, then Black 4's. Whoever has it now is always in it. */
+  const assignableReviewers = (review) => {
+    const options = [{ id: "", label: "Unassigned" }];
+    for (const person of reviewers.get(review?.businessId) ?? []) {
+      if (options.some((option) => option.id === person.userId)) continue;
+      const label = String(person.name ?? "").trim() || String(person.email ?? "").trim() || "Someone without a name";
+      const detail = person.isStaff ? "Black 4" : String(person.detail ?? "").trim();
+      options.push({ id: person.userId, label, ...(detail && detail !== label ? { detail } : {}) });
+    }
+    const now = reviewAssigneeOf(review, null);
+    if (now.userId && !options.some((option) => option.id === now.userId)) options.push({ id: now.userId, label: now.name || "Someone no longer on the list" });
+    return options;
+  };
+  /** Gives a review to someone, or to nobody: a person's own choice, never an agent's. What is held changes at once,
+   * then the queue is read again for its counts and order. */
+  const assign = async (review, userId) => {
+    if (disposed || !review?.businessId || !review?.assetId) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (assignStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    assignStates.set(key, { state: "saving", message: "" });
+    changed();
+    try {
+      const { data } = answer(await call("assign_review", { businessId: review.businessId, assetId: review.assetId, assigneeUserId: userId || null }, { timeoutMs }));
+      if (stale()) return null;
+      const saved = data?.review;
+      if (!saved || saved.assetId !== review.assetId || (saved.assigneeUserId ?? null) !== (userId || null)) throw new Error("Black 4 didn't confirm who reviews this. Check again before relying on it.");
+      const whose = { assigneeUserId: saved.assigneeUserId ?? null, assigneeName: saved.assigneeName ?? null, assigneeEmail: saved.assigneeEmail ?? null, assignedToMe: saved.assignedToMe === true };
+      const cached = reviews.get(key);
+      if (cached) cached.data = { ...cached.data, ...whose };
+      const given = (value) => (value?.reviews ? { ...value, reviews: value.reviews.map((entry) => (entry.assetId === review.assetId && entry.businessId === review.businessId ? { ...entry, ...whose } : entry)) } : value);
+      queue = given(queue);
+      for (const known of scoped.values()) known.queue = given(known.queue);
+      assignStates.delete(key);
+      changed();
+      // One already on its way may have left before this was saved.
+      Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+      return { ok: true };
+    } catch (error) {
+      if (stale()) return null;
+      assignStates.set(key, { state: "failed", message: plain(error?.message ?? error, 200) || "Couldn't change who reviews this." });
+      changed();
+      return { ok: false };
     }
   };
 
@@ -1597,7 +1651,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -1605,7 +1659,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       changed();
     },
     receipts: () => [...receipts.values()],
-    canShelve, shelfStatus, shelve,
+    canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
     onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
     reportStatus, markReport,
     onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
@@ -1618,6 +1672,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       tokens.clear();
       voidTokens.clear();
       shelfStates.clear();
+      assignStates.clear();
+      reviewers.clear();
       reportStates.clear();
       listeners.clear();
       decisionListeners.clear();

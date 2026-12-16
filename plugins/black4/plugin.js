@@ -554,7 +554,17 @@ export function createSession({ request, store = signInStore, now = () => Date.n
  * The plugin keeps `_meta` from every agent (agentText), as MCP Apps hosts must. */
 export const CLIENT_CAPABILITIES = Object.freeze({ extensions: Object.freeze({ "io.modelcontextprotocol/ui": Object.freeze({ mimeTypes: Object.freeze(["text/html;profile=mcp-app"]) }) }) });
 
-export function createMcp({ request, session, url = MCP_URL, clientInfo = { name: "black4-buzz", version: "2.0.0" } } = {}) {
+/** Which Core is asking, on every request: what it expects of Black 4, then its build.
+ * Raise the number when Core starts to need something an older Black 4 doesn't have, or stops needing something
+ * Black 4 can then drop. Black 4 answers the oldest number it still works with (bootstrap `plugin.oldest`). */
+export const CORE_CONTRACT = 1;
+export const pluginHeader = (revision) => ({ "black4-plugin": `core/${CORE_CONTRACT} ${String(revision ?? "unknown").replace(/[^\w.-]/g, "").slice(0, 12) || "unknown"}` });
+/** Whether Black 4 has moved past this Core. A server that doesn't say hasn't. */
+export const coreOutdated = (plugin) => Number(plugin?.oldest) > CORE_CONTRACT;
+/** When Black 4 doesn't have what a screen asked for: what to do about it, and only blame the account when Core is current. */
+export const featureMissing = (outdated) => (outdated ? "This needs a newer Black 4. Update it in Buzz under Settings, Plugins." : "This feature isn't available for your account. Try refreshing Black 4.");
+
+export function createMcp({ request, session, url = MCP_URL, clientInfo = { name: "black4-buzz", version: "2.0.0" }, identify = {} } = {}) {
   let sessionId = null;
   let opening = null;
   let opened = null; // the initialize result
@@ -571,6 +581,7 @@ export function createMcp({ request, session, url = MCP_URL, clientInfo = { name
       accept: "application/json, text/event-stream",
       authorization: `Bearer ${token}`,
       "mcp-protocol-version": MCP_PROTOCOL,
+      ...identify,
     };
     if (sessionId && message.method !== "initialize") headers["mcp-session-id"] = sessionId;
     let response;
@@ -668,7 +679,7 @@ export function readAnswer(result) {
  * composite endpoints using the same WorkOS AuthKit Bearer token as `/mcp`.
  * Returns `null` on 404 (older servers without `/api/v1/client/*`) so callers
  * fall back transparently to MCP `tools/call`. */
-export function createClientSync({ request, session, origin = new URL(MCP_URL).origin, now = () => Date.now() } = {}) {
+export function createClientSync({ request, session, origin = new URL(MCP_URL).origin, now = () => Date.now(), identify = {} } = {}) {
   const CACHE_MAX = 64;
   const BACKOFF_MS = 5 * 60 * 1000;
   const cache = new Map(); // path -> { etag, data }
@@ -684,6 +695,7 @@ export function createClientSync({ request, session, origin = new URL(MCP_URL).o
     const headers = {
       Accept: "application/json",
       Authorization: `Bearer ${token}`,
+      ...identify,
       ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
     };
     let response;
@@ -1123,8 +1135,9 @@ export function apply(ctx) {
   };
   const session = createSession({ request: hostRequest });
   // The running revision, so Black 4 can tell which plugin build called it.
-  const mcp = createMcp({ request: hostRequest, session, clientInfo: { name: "black4-buzz", version: `2.0.0+${String(ctx.pluginOwner?.revision ?? "unknown").slice(0, 12)}` } });
-  const clientSync = createClientSync({ request: hostRequest, session });
+  const identify = pluginHeader(ctx.pluginOwner?.revision);
+  const mcp = createMcp({ request: hostRequest, session, identify, clientInfo: { name: "black4-buzz", version: `2.0.0+${String(ctx.pluginOwner?.revision ?? "unknown").slice(0, 12)}` } });
+  const clientSync = createClientSync({ request: hostRequest, session, identify });
 
   // ---- updates nobody can miss (src/updates/watch.js) ----------------------
   // Buzz's own update check finds the new release; the watch keeps serving it
@@ -1490,6 +1503,8 @@ export function apply(ctx) {
   };
   /** Reviews hears every queue the badge reads (no polling of its own). */
   let onQueue = () => {};
+  /** Every poll that found the queue as it was: what else rides on the poll still has to run. */
+  let onQuietQueue = () => {};
   const noteQueue = (queue) => {
     const total = Number(queue?.total);
     update({ waiting: Number.isFinite(total) ? Math.max(0, Math.trunc(total)) : null });
@@ -1524,7 +1539,7 @@ export function apply(ctx) {
     try { await flight; } catch {}
     if (queueFlight === flight) queueFlight = null;
     if (attempt !== generation || stopped || state.status !== "connected") return;
-    if (!unchanged) noteQueue(queue);
+    if (unchanged) onQuietQueue(); else noteQueue(queue);
     clearTimeout(queueTimer);
     queueTimer = setTimeout(pollQueue, QUEUE_POLL_MS);
   };
@@ -2019,6 +2034,7 @@ export function apply(ctx) {
       let bootBusinesses = null;
       let bootQueue = null;
       let bootstrapped = false;
+      let outdated = false;
       try {
         const boot = await clientSync.get("/api/v1/client/bootstrap", { timeoutMs: LINK_TIMEOUT_MS });
         if (boot?.data && typeof boot.data === "object") {
@@ -2038,6 +2054,7 @@ export function apply(ctx) {
             const rows = (boot.data.businesses?.data ?? boot.data.businesses)?.businesses;
             if (Array.isArray(rows)) bootBusinesses = rows;
             if (boot.data.reviewQueue?.kind === "black4_review_queue") bootQueue = boot.data.reviewQueue;
+            outdated = coreOutdated(boot.data.plugin);
             bootstrapped = true;
           }
         }
@@ -2064,7 +2081,7 @@ export function apply(ctx) {
       retry = 0;
       signInPrompt.connected = true; // from here, signed out means a sign-in ended
       update({
-        status: "connected", detail: "", account, instructions: init?.instructions ?? "",
+        status: "connected", detail: "", account, outdated, instructions: init?.instructions ?? "",
         ...(bootBusinesses ? { businesses: bootBusinesses } : {}),
       });
       if (!bootBusinesses && listedNames.has("list_businesses")) {
@@ -2476,6 +2493,8 @@ export function apply(ctx) {
   // poll already reads, and the shared Sign in. Agents never reach `call`.
   const queueListeners = new Set();
   onQueue = (queue) => { for (const listener of [...queueListeners]) { try { listener(queue); } catch {} } };
+  const quietListeners = new Set();
+  onQuietQueue = () => { for (const listener of [...quietListeners]) { try { listener(); } catch {} } };
   let reviews;
   // Whose decisions Reviews shows, one choice for every place that counts or lists them.
   const reviewsAssignee = reviewAssigneeChoice(() => globalThis.localStorage);
@@ -2486,7 +2505,7 @@ export function apply(ctx) {
       const account = () => !stopped && !signingOut && state.status === "connected" ? state.account : null;
       const call = async (name, args) => {
         if (name !== "open_review") return callBlack4(name, args, {
-          unavailable: "This feature isn't available for your account. Try refreshing Black 4.",
+          unavailable: featureMissing(state.outdated),
           // These wait on someone else (Google, Shopify, Stripe, a website), which can take longer than Black 4 itself.
           ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|brand|billing|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
         });
@@ -2535,7 +2554,8 @@ export function apply(ctx) {
       }
       return result;
     },
-    queue: { subscribe: (listener) => { queueListeners.add(listener); return () => queueListeners.delete(listener); }, refresh: () => { clearTimeout(queueTimer); void pollQueue(); } },
+    queue: { subscribe: (listener) => { queueListeners.add(listener); return () => queueListeners.delete(listener); },
+      unchanged: (listener) => { quietListeners.add(listener); return () => quietListeners.delete(listener); }, refresh: () => { clearTimeout(queueTimer); void pollQueue(); } },
     // The community open in Buzz (its relay's host), and word when it changes.
     community: {
       host: () => { try { return communityHost(ctx.relay?.snapshot?.()?.origin); } catch { return ""; } },
@@ -11822,6 +11842,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     blockedNotes = notifications?.register?.({ id: "decisions-blocked", label: "Black 4 approved work that couldn't finish" }) ?? null;
   } catch (error) { bridge.report?.(error); }
   own(bridge.queue.subscribe((queue) => { store.noteQueue(queue); notify(queue); void feed.poll(); }));
+  // Someone else's decision can leave this person's queue as it was: an agent may still be waiting to hear it.
+  own(bridge.queue.unchanged?.(() => { void feed.poll(); }) ?? (() => {}));
   // ---- the open community: its one business is what Reviews shows first ------
   // The plugin adapts to the community it is used in (Joey, 2026-11-27): in a
   // community recorded for exactly one business, Reviews opens on that

@@ -666,3 +666,35 @@ test("a side panel's controls are unclassified: clicking needs the staff toggle 
   assert.equal(done.executionAttribution, "staff_viewer_session_unclassified");
   assert.equal(w.panelWrites.count, 1);
 });
+
+for (const [heading, action] of [
+  ["Leave Moon Harbor?", "Leave community"],
+  ["Couldn’t leave Moon Harbor", "Remove from this device"],
+]) {
+  test(`the community confirmation “${heading}” blocks dialog reads, captures and retained refs`, async () => {
+    const w = world({ resolveExecution: null });
+    w.policy.elevate();
+    w.policy.allowUnclassifiedActions(true);
+    const { sessionId } = await uiRun(w, { targetPluginIds: "*" });
+    const title = new El("h2", { id: "fixture-title" }, [], { text: "Leave a note?" });
+    const label = new El("span", {}, [], { text: "Continue" });
+    const button = new El("button", {}, [label]);
+    w.dialogs.push(new El("div", { role: "alertdialog", "aria-labelledby": title.id }, [title, button]));
+    const scope = { sessionId, scope: "dialog" };
+    const shot = await w.call("b4qa_snapshot", scope);
+    assert.equal(shot.ok, true);
+    const ref = w.refOf(shot, "Continue");
+    assert.ok(ref);
+    assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).ok, true);
+
+    title.textContent = heading;
+    label.textContent = action;
+    const eventsBefore = [...button.events];
+    const budgetsBefore = w.policy.budgets();
+    assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).denied, "hard_denied");
+    assert.deepEqual(button.events, eventsBefore);
+    assert.equal((await w.call("b4qa_screenshot", scope)).denied, "hard_denied");
+    assert.deepEqual(await w.call("b4qa_snapshot", scope), { ok: false, denied: "hard_denied" });
+    assert.deepEqual(w.policy.budgets(), budgetsBefore);
+  });
+}

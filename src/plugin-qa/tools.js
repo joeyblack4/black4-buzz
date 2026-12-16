@@ -338,6 +338,13 @@ export function createQaTools(policy, host) {
         const names = [root.getAttribute?.("aria-label"), labelledBy ? doc?.getElementById?.(labelledBy)?.textContent : null, heading?.textContent]
           .filter((value) => typeof value === "string" && value.trim()).map((value) => value.replace(/\s+/g, " ").trim());
         if (names.some((name) => qaIsHardDenied({ label: name }) || /\bsettings\b/i.test(name))) return { denied: "hard_denied" };
+        // Buzz gives community confirmations a variable title but keeps their action text even while pending.
+        if (root.getAttribute?.("role") === "alertdialog") {
+          const buttons = root.querySelectorAll("button");
+          if (Array.from(buttons).some((button) => /^(?:Leave community|Remove from this device)$/i.test(button.textContent.trim()))) {
+            return { denied: "hard_denied" };
+          }
+        }
         if ((root.querySelectorAll?.(`[data-plugin-id="${QA_SELF_ID}"]`) ?? []).length) return { denied: "hard_denied" };
       }
       const exclude = (el) => {

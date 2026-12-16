@@ -168,7 +168,7 @@ test("tool changes stay on this business and say a person made them", async () =
 test("Jira, Prismic and Salesforce ask their one question before the sign-in opens", () => {
   assert.equal(toolsConnectWay({ catalogId: "catalog-jira", authType: "oauth2" }), "signin");
   assert.equal(toolsConnectWay({ catalogId: "catalog-prismic-mcp", authType: "oauth2", credentialEntry: true }), "signin");
-  assert.equal(toolsConnectWay({ catalogId: "catalog-x-social", authType: "oauth2" }), "web");
+  assert.equal(toolsConnectWay({ catalogId: "catalog-x-social", authType: "oauth2" }), "signin");
   assert.equal(toolsQuestion("catalog-hubspot"), null);
   const jira = (text) => toolsAnswer("catalog-jira", text).value;
   for (const typed of ["larkfield", " Larkfield.atlassian.net ", "https://larkfield.atlassian.net/jira/projects?x=1"]) assert.equal(jira(typed), "https://larkfield.atlassian.net", typed);
@@ -301,4 +301,21 @@ test("checking a connection reads its settings again, since a check finds accoun
   const { store } = rig({ get_tool_settings: () => { reads += 1; return meta(); }, verify_connection: { status: "active" }, get_business_connections: { connections: [conn("meta")] } });
   await store.verify("larkfield", conn("meta")); assert.equal(reads, 0, "not for a tool nobody opened");
   await store.loadSettings("larkfield", "meta"); await store.verify("larkfield", conn("meta")); assert.equal(reads, 2);
+});
+
+test("a new social account says agents can already use it; a reconnect or a read-only one doesn't", async () => {
+  const added = (access, connectorName = "x-social") => ({ connection: conn("x1", { connectorName, access }) });
+  const finish = async (answer, connectionId) => {
+    const { store, run, named } = rig({ start_connection: started, finalize_connection: answer, get_business_connections: { connections: [] } });
+    await store.connect("larkfield", { catalogId: "catalog-x-social", connectionId, label: "X" }); await run();
+    return { choose: store.stateOf("larkfield").notice.choose, started: named("start_connection")[0] };
+  };
+  const writes = { reads: true, writes: true };
+  const fresh = await finish(added(writes));
+  assert.equal(fresh.choose, true);
+  assert.deepEqual(fresh.started, { businessId: "larkfield", catalogId: "catalog-x-social" }, "a new account names no connection");
+  const again = await finish(added(writes), "x1");
+  assert.equal(again.choose, false); assert.equal(again.started.connectionId, "x1");
+  assert.equal((await finish(added({ reads: true, writes: false }))).choose, false);
+  assert.equal((await finish(added(writes, "shopify"))).choose, false);
 });

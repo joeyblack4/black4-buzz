@@ -12,8 +12,6 @@ const TOOLS_GOOGLE = Object.freeze([
 const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
 // One key for each website, so a business can add another.
 const TOOLS_BY_SITE = new Set(["catalog-wordpress", "catalog-woocommerce"]);
-// X adds each account through its own page.
-const TOOLS_ON_WEB = new Set(["catalog-x-social"]);
 // These take a key or a sign-in, and the sign-in is the easier one.
 const TOOLS_SIGNIN_TOO = new Set(["catalog-prismic-mcp"]);
 // One thing to know before the sign-in opens. `at` is the call that carries the answer.
@@ -129,12 +127,12 @@ export function toolsGoogleCards(logins) {
 }
 
 /** Whether a tool can be connected with a key someone types. */
-export const toolsTakesKey = (connector) => !!connector && !TOOLS_ON_WEB.has(connector.catalogId) && (connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? ""));
+export const toolsTakesKey = (connector) => !!connector && (connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? ""));
 /** How a tool is connected: signed in from Buzz, with a key typed here, or on the web page. */
 export function toolsConnectWay(connector) {
   if (TOOLS_SIGNIN_TOO.has(connector.catalogId)) return "signin";
   if (toolsTakesKey(connector)) return "key";
-  return /^oauth/.test(connector.authType ?? "") && !TOOLS_ON_WEB.has(connector.catalogId) ? "signin" : "web";
+  return /^oauth/.test(connector.authType ?? "") ? "signin" : "web";
 }
 
 /** Where the key is made, once the address it needs has been typed. Null when that isn't known. */

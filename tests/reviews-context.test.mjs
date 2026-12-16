@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 
 const source = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
-const { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, buzzUi, useWorkLiveReplies } =
+const { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, reviewState, buzzUi, useWorkLiveReplies } =
   await import(`data:text/javascript;base64,${Buffer.from(`${source}\nexport { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, useWorkLiveReplies };`).toString("base64")}`);
 const answer = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const root = (c) => c.repeat(64);
@@ -71,4 +71,9 @@ test("a row keeps the room for a picture on its way, so the list never moves whe
   assert.equal(height({ thumbnailComing: true }), "5rem");
   assert.equal(height({ thumbnail: "data:image/png;base64,x" }), "5rem");
   assert.equal(height({}), undefined);
+});
+
+test("a decision its agent took back says so instead of View only", () => {
+  assert.equal(reviewState({ status: "view_only", decidable: false, withdrawn: { reason: "Replaced by the 50 loaves rule.", at: "2026-12-16T00:00:00Z" } }).text, "Taken back by its agent");
+  assert.equal(reviewState({ status: "view_only", decidable: false }).text, "View only");
 });

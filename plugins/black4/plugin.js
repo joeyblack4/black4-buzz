@@ -8678,7 +8678,7 @@ function reviewState(item, receipt) {
     if (!item || item.status === "awaiting_decision" || item.decidable) return { tone: "waiting", text: "Waiting for you" };
     const not = { decided: "Decided", newer_version: "A newer version is coming", customer_approver: "The customer's approver decides",
       another_approver: "Another approver decides", administrator_only: "An administrator decides", view_only: "View only" };
-    return { tone: "quiet", text: not[item.status] ?? "Not yours to decide" };
+    return { tone: "quiet", text: item.withdrawn ? "Taken back by its agent" : not[item.status] ?? "Not yours to decide" };
   }
   const by = decision.reviewer ? ` by ${plain(decision.reviewer, 80)}` : "";
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
@@ -10227,6 +10227,8 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
+        // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
+        plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null,
         !isReport && item.decidable ? h(OtherVersion, { review, item, onItem }) : null,
         !isReport && item.decidable ? h(NewerWork, { review }) : null,
         !isReport && item.decidable ? h(JobContext, { key: `context-${id}`, review, item, line: fit }) : null,

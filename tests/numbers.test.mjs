@@ -16,9 +16,9 @@ const { numbersStore, numbersScreens } = await import(pathToFileURL(copy));
 const metric = (key, object = "order", over = {}) => ({ key, label: key, object, objects: [object], description: `${key} counted`, type: "simple", unit: "", format: "number", unbound_objects: [], unmapped_fields: [], verified_status: "needs_review", ...over });
 const semantics = (...metrics) => ({ result: { objects: [{ key: "order", plural: "Orders" }], metrics } });
 const answer = (values, over = {}) => ({ result: { value: Object.values(values)[0], values: [values], window: { start: "2026-11-15", end: "2026-12-14" }, datasets: [], ...over } });
-function rig(answers) {
+function rig(answers, options) {
   const calls = [];
-  const store = numbersStore(async (name, args) => { calls.push([name, args]); const held = answers[name]; return typeof held === "function" ? held(args) : held; });
+  const store = numbersStore(async (name, args) => { calls.push([name, args]); const held = answers[name]; return typeof held === "function" ? held(args) : held; }, options);
   return { store, named: (name) => calls.filter(([called]) => called === name).map(([, args]) => args) };
 }
 
@@ -383,4 +383,50 @@ test("someone who can't see single records reads the number and never asks for i
   const list = b4.at({ number: "orders", records: "order" });
   assert.match(await list.text(), /290/, "a link to the rows opens the number instead");
   assert.equal(b4.asked("object_rows").length, 0);
+});
+
+const kept = (result, refreshing) => ({ ...result, stored: { computedAt: "2026-12-14T09:00:00Z", refreshing } });
+test("an answer Black 4 is still counting again shows at once, then gives way to the newer one", async () => {
+  let turn = 0; const seen = [];
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("a")), get_glossary_questions: { questions: [] },
+    query_metric: (args) => kept(args.window === "last_30_days" ? answer({ a: turn ? 31 : 12 }) : counted(args), !turn) },
+  { wait: async () => { const a = store.stateOf("larkfield").values.get("last_30_days").get("a"); seen.push([a.value, a.again]); turn += 1; } });
+  await store.open("larkfield");
+  const a = store.stateOf("larkfield").values.get("last_30_days").get("a");
+  assert.deepEqual(seen, [[12, true]], "the last answer is on screen while the newer one is counted");
+  assert.deepEqual([a.value, a.again, a.before], [31, false, 240]);
+  assert.equal(named("query_metric").length, 6, "asked once more, for the figure and its days");
+});
+
+test("Black 4 is asked again only a few times, and a failed try keeps the figure", async () => {
+  let waits = 0;
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("a")), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { if (waits === 1) throw new Error("gone"); return kept(args.window === "last_30_days" ? answer({ a: 12 }) : counted(args), true); } }, { wait: async () => { waits += 1; } });
+  await store.open("larkfield");
+  const a = store.stateOf("larkfield").values.get("last_30_days").get("a");
+  assert.deepEqual([a.value, a.problem, a.again], [12, undefined, false]);
+  assert.equal(waits, 5); assert.ok(named("query_metric").length <= 18);
+  const split = rig({ query_metric: () => kept({ result: { values: [{ channel: "Walk-in", value: 4 }], truncated: false } }, true) }, { wait: async () => { waits += 1; } });
+  waits = 0; await split.store.split("larkfield", metric("a"), "channel");
+  assert.deepEqual([split.store.splitOf("larkfield", metric("a"), "channel").rows[0].value, split.named("query_metric").length], [4, 6]);
+});
+
+test("numbers left open are read again once they're old, and the old figure stays until then", async () => {
+  let at = 0, value = 12, offline = false, hold = null;
+  const { store, named } = rig({ inspect_warehouse: () => { if (offline) throw new Error("offline"); return semantics(metric("a")); }, get_glossary_questions: { questions: [] },
+    query_metric: async (args) => { await hold; return args.window === "last_30_days" ? answer({ a: value }) : counted(args); } }, { now: () => at });
+  const shown = () => store.stateOf("larkfield").values.get("last_30_days").get("a"), asked = () => named("query_metric").length;
+  await store.open("larkfield"); const first = asked();
+  at += 29 * 60_000; await store.open("larkfield");
+  assert.equal(asked(), first, "looking again soon after asks for nothing");
+  value = 31; at += 2 * 60_000; let release; hold = new Promise((done) => { release = done; });
+  const again = store.open("larkfield"); await settle();
+  assert.deepEqual([shown().value, shown().reading], [12, undefined]);
+  release(); await again;
+  assert.equal(shown().value, 31);
+  offline = true; at += 31 * 60_000; await store.open("larkfield");
+  assert.deepEqual([shown().value, !!store.stateOf("larkfield").error], [31, true], "a failed read says so and keeps what was known");
+  offline = false; await store.open("larkfield"); assert.ok(store.stateOf("larkfield").error, "not asked again straight away");
+  at += 61_000; value = 40; await store.open("larkfield");
+  assert.deepEqual([shown().value, store.stateOf("larkfield").error], [40, null]);
 });

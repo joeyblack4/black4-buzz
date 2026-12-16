@@ -59,7 +59,7 @@ function recordsScreens(React, store) {
 
   function Records({ businessId, state, metric, object, open }) {
     const range = state.values.get(state.window)?.get(metric.key), window = range?.from && range?.to ? `${range.from}..${range.to}` : state.window, only = numbersCounts(metric, object.key) ? metric.key : undefined;
-    React.useEffect(() => { void store.records(businessId, object.key, window, only); }, [businessId, object.key, window, only]);
+    React.useEffect(() => { void store.records(businessId, object.key, window, only); }, [businessId, object.key, window, only, state.model]);
     const held = store.recordsOf(businessId, object.key, window, only), things = object.plural.toLowerCase();
     if (!held || held.reading) return h(ui.Skeleton, { layout: "list" });
     if (held.problem) return h(ui.Failure, { message: held.problem, retry: () => void store.records(businessId, object.key, window, only, { force: true }) });
@@ -73,7 +73,7 @@ function recordsScreens(React, store) {
   }
 
   function Record({ businessId, state, metric, object, recordKey, via, open }) {
-    React.useEffect(() => { void store.record(businessId, object.key, recordKey); }, [businessId, object.key, recordKey]);
+    React.useEffect(() => { void store.record(businessId, object.key, recordKey); }, [businessId, object.key, recordKey, state.model]);
     const held = store.recordOf(businessId, object.key, recordKey);
     if (!held || held.reading) return h(ui.Skeleton, { layout: "list" });
     if (held.problem) return h(ui.Failure, { message: held.problem, retry: () => void store.record(businessId, object.key, recordKey, { force: true }) });

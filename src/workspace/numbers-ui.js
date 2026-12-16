@@ -90,6 +90,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     ].filter(([, text]) => text);
     const read = held && !held.reading, known = read && typeof held.value === "number", change = numbersChange(held, metric);
     const quiet = [range ? `${range}.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
+      read && held.again ? "Checking for a newer count." : "",
       known && held.shaped && !change ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
     const say = standing.tone === "good" ? "Someone at your business said this is how you count it." : standing.tone === "bad" ? metric.dispute_note || "Agents that look it up see this." : "Is this how your business counts it?";
     return h(ui.Stack, { gap: 4 },
@@ -138,7 +139,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   function NumbersSection(props) {
     const { businessId, place, open } = props, state = store.stateOf(businessId);
     React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
-    React.useEffect(() => { void store.load(businessId).then(() => store.loadValues(businessId)); }, [businessId]);
+    useWorkRefresh(React, () => store.open(businessId), [businessId]);
     const notice = state.notice, inside = !!(place.number || place.question), metric = numberAt(state, place), question = questionAt(state, place);
     return h(ui.Stack, { gap: 4 },
       !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),

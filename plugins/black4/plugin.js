@@ -30564,7 +30564,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
 // only chooses what to show and checks what is typed before anything is sent.
 
 /** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -30654,7 +30654,8 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
 /** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, brand, item } = params;
+  const { section, view, person, invitation, request, brand, item, group } = params;
+  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone"].includes(view) ? { view } : {}) } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
   if (section === "roles" || !manage) return { section: "roles" };
@@ -31000,6 +31001,727 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
   }
   return { CompanyView };
+}
+
+// ---- Black 4 Company Access: groups, data areas, audit log & timezone -------
+// Zero React, zero network. Platform Control enforces exact admin permissions
+// on every call; this model formats groups, data area policies and log entries.
+
+const ACCESS_COMMON_TIMEZONES = Object.freeze([
+  { id: "America/Los_Angeles", label: "Pacific (America/Los_Angeles)" },
+  { id: "America/Denver", label: "Mountain (America/Denver)" },
+  { id: "America/Chicago", label: "Central (America/Chicago)" },
+  { id: "America/New_York", label: "Eastern (America/New_York)" },
+  { id: "America/Phoenix", label: "Arizona (America/Phoenix)" },
+  { id: "Pacific/Honolulu", label: "Hawaii (Pacific/Honolulu)" },
+  { id: "Europe/London", label: "London (Europe/London)" },
+  { id: "Europe/Berlin", label: "Central Europe (Europe/Berlin)" },
+  { id: "UTC", label: "UTC" },
+]);
+
+/** Groups from list_customer_access, sorted by name. */
+function accessGroupsList(access) {
+  const groups = Array.isArray(access?.toolAccess?.groups) ? access.toolAccess.groups : [];
+  return [...groups]
+    .filter((g) => g?.groupId)
+    .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
+}
+
+/** Active non-agent company members eligible for group membership & log lookup. */
+function accessMembers(access) {
+  const rows = Array.isArray(access?.memberships) ? access.memberships : [];
+  return rows
+    .filter((m) => m?.workosUserId && !m.agent && m.status !== "inactive")
+    .map((m) => ({
+      userId: m.workosUserId,
+      name: m.name?.trim() || m.email || m.workosUserId,
+      email: m.email || "",
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Group data areas by sourceLabel for readable checklists. */
+function accessAreasBySource(areas) {
+  const bySource = new Map();
+  for (const area of Array.isArray(areas) ? areas : []) {
+    if (!area?.id) continue;
+    const key = area.source || "other";
+    if (!bySource.has(key)) bySource.set(key, { source: key, label: area.sourceLabel || key, areas: [] });
+    bySource.get(key).areas.push(area);
+  }
+  return [...bySource.values()];
+}
+
+/** Find the company default policy (or null when unconfigured). */
+function accessCompanyPolicy(dataAccess) {
+  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
+  return policies.find((p) => p?.subject?.kind === "company")?.selection ?? null;
+}
+
+/** Find a group's explicit data-access policy (or null when inheriting company default). */
+function accessGroupPolicy(dataAccess, groupId) {
+  if (!groupId) return null;
+  const policies = Array.isArray(dataAccess?.policies) ? dataAccess.policies : [];
+  return policies.find((p) => p?.subject?.kind === "group" && p.subject.groupId === groupId)?.selection ?? null;
+}
+
+/** Plain-language summary of a data-access selection. */
+function accessDataSelectionWords(selection, areas) {
+  if (!selection) return "Inherits company default";
+  if (selection.all) return "All data areas";
+  const ids = Array.isArray(selection.areas) ? selection.areas : [];
+  if (!ids.length) return "No data areas";
+  const labels = new Map((Array.isArray(areas) ? areas : []).map((a) => [a.id, a.label]));
+  const names = ids.map((id) => labels.get(id) || id);
+  if (names.length <= 3) return names.join(", ");
+  return `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
+}
+
+/** Whether the signed-in admin can grant a given data area based on ownAccess. */
+function accessCanGrantArea(ownAccess, areaId) {
+  if (!ownAccess || ownAccess.all) return true;
+  return Array.isArray(ownAccess.areas) && ownAccess.areas.includes(areaId);
+}
+
+/** Format one access-log row into readable title, subtitle and meta. */
+function accessLogRow(entry, memberMap) {
+  const who = entry?.workosUserId
+    ? (memberMap.get(entry.workosUserId)?.name || entry.workosUserId)
+    : entry?.kind === "staff"
+      ? "Black 4 staff"
+      : "Unknown caller";
+  const actor = entry?.agentKey ? `${who} (via agent)` : who;
+  const ms = Number.isFinite(entry?.ms) ? `${entry.ms} ms` : null;
+  const status = entry?.outcome === "error" ? (entry.code ? `Error (${entry.code})` : "Error") : "OK";
+  const subtitle = [actor, entry?.effect, status, ms].filter(Boolean).join(" · ");
+  return {
+    id: entry?.id || `${entry?.at}:${entry?.operation}`,
+    title: entry?.operation || "Tool call",
+    subtitle,
+    meta: entry?.at ? reviewsTabFormatAge(entry.at) : "",
+    failed: entry?.outcome === "error",
+  };
+}
+
+/** Validate a group draft before saving. Returns error string or "". */
+function accessGroupProblem({ name } = {}) {
+  const trimmed = String(name ?? "").trim();
+  if (!trimmed) return "Give the group a name, like Sales or Finance.";
+  if (trimmed.length > 80) return "Keep the group name under 80 characters.";
+  return "";
+}
+
+/** Validate an IANA timezone string. Returns error string or "". */
+function accessTimezoneProblem(tz) {
+  const trimmed = String(tz ?? "").trim();
+  if (!trimmed) return "Choose or enter a timezone like America/Los_Angeles.";
+  if (trimmed.length > 128 || !/^[A-Za-z0-9_+\-/]+$/.test(trimmed)) return "Use an IANA timezone name like America/Los_Angeles or UTC.";
+  return "";
+}
+
+// ---- Black 4 Company Access: reactive store for groups, data areas & log ----
+// Uses Core's scoped workspaceCall (`call(name, args)`).
+
+function companyAccessStore(call, { companyStore = null } = {}) {
+  const listeners = new Set();
+  const businesses = new Map();
+  let revision = 0;
+  const emit = () => {
+    revision++;
+    for (const fn of [...listeners]) {
+      try { fn(); } catch {}
+    }
+  };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) {
+      businesses.set(businessId, {
+        access: null,
+        accessError: null,
+        dataAccess: null,
+        dataAccessError: null,
+        log: [],
+        logNextBefore: null,
+        logPerson: "",
+        logLoaded: false,
+        logError: null,
+        timezone: null,
+        busy: null,
+        notice: null,
+        reading: 0,
+      });
+    }
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => contextUnwrap(await call(name, args));
+  const errText = (err) => companyProblem(err);
+
+  async function load(businessId, { force = false } = {}) {
+    if (!businessId) return;
+    const s = stateOf(businessId);
+    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError) return;
+    const read = ++s.reading;
+    s.accessError = null;
+    s.dataAccessError = null;
+    emit();
+    const [accRes, dataRes] = await Promise.allSettled([
+      ask("list_customer_access", { businessId }),
+      ask("get_data_access", { businessId }),
+    ]);
+    if (read !== s.reading) return;
+    if (accRes.status === "fulfilled") { s.access = accRes.value; s.accessError = null; }
+    else s.accessError = errText(accRes.reason);
+    if (dataRes.status === "fulfilled") { s.dataAccess = dataRes.value; s.dataAccessError = null; }
+    else s.dataAccessError = errText(dataRes.reason);
+    emit();
+  }
+
+  async function loadLog(businessId, { person = "", append = false } = {}) {
+    if (!businessId) return;
+    const s = stateOf(businessId);
+    s.busy = append ? "log:more" : "log";
+    s.logError = null;
+    if (!append) s.logPerson = person;
+    emit();
+    try {
+      const args = { businessId, limit: 30 };
+      const targetPerson = append ? s.logPerson : person;
+      if (targetPerson) args.person = targetPerson;
+      if (append && s.logNextBefore) args.before = s.logNextBefore;
+      const res = await ask("get_access_log", args);
+      const rows = Array.isArray(res?.entries) ? res.entries : [];
+      s.log = append ? [...s.log, ...rows] : rows;
+      s.logNextBefore = res?.nextBefore ?? null;
+      s.logLoaded = true;
+      s.logError = null;
+    } catch (err) {
+      s.logError = errText(err);
+    } finally {
+      s.busy = null;
+      emit();
+    }
+  }
+
+  async function saveGroup(businessId, input) {
+    const s = stateOf(businessId);
+    s.busy = input.remove ? `remove:${input.groupId}` : `group:${input.groupId ?? "new"}`;
+    s.notice = null;
+    emit();
+    try {
+      const args = { businessId };
+      if (input.groupId) args.groupId = input.groupId;
+      if (input.remove) {
+        args.remove = true;
+      } else {
+        if (input.name != null) args.name = String(input.name).trim();
+        if (typeof input.all === "boolean") args.all = input.all;
+        if (Array.isArray(input.allowed)) args.allowed = input.allowed;
+        if (Array.isArray(input.members)) args.members = input.members;
+        if (Array.isArray(input.labels)) args.labels = input.labels;
+        if (input.dataAccess) args.dataAccess = input.dataAccess;
+      }
+      await ask("set_access_group", args);
+      await load(businessId, { force: true });
+      if (companyStore?.load) void companyStore.load(businessId, { force: true }).catch(() => {});
+      s.notice = { tone: "done", text: input.remove ? "Group removed." : input.groupId ? "Group updated." : "Group created." };
+      return { ok: true };
+    } catch (err) {
+      s.notice = { tone: "problem", text: errText(err) };
+      return { ok: false };
+    } finally {
+      s.busy = null;
+      emit();
+    }
+  }
+
+  async function saveDefaultDataAccess(businessId, dataAccess) {
+    const s = stateOf(businessId);
+    s.busy = "data-default";
+    s.notice = null;
+    emit();
+    try {
+      await ask("set_data_access_default", { businessId, dataAccess });
+      await load(businessId, { force: true });
+      s.notice = { tone: "done", text: "Saved default data access." };
+      return { ok: true };
+    } catch (err) {
+      s.notice = { tone: "problem", text: errText(err) };
+      return { ok: false };
+    } finally {
+      s.busy = null;
+      emit();
+    }
+  }
+
+  async function saveTimezone(businessId, timezone) {
+    const s = stateOf(businessId);
+    s.busy = "timezone";
+    s.notice = null;
+    emit();
+    try {
+      const res = await ask("set_reporting_timezone", { businessId, timezone: String(timezone).trim() });
+      s.timezone = res?.timezone ?? String(timezone).trim();
+      s.notice = { tone: "done", text: `Reporting timezone set to ${s.timezone}.` };
+      return { ok: true };
+    } catch (err) {
+      s.notice = { tone: "problem", text: errText(err) };
+      return { ok: false };
+    } finally {
+      s.busy = null;
+      emit();
+    }
+  }
+
+  function dismiss(businessId) {
+    const s = businesses.get(businessId);
+    if (!s?.notice) return;
+    s.notice = null;
+    emit();
+  }
+
+  return {
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    stateOf,
+    load,
+    loadLog,
+    saveGroup,
+    saveDefaultDataAccess,
+    saveTimezone,
+    dismiss,
+  };
+}
+
+// ---- Black 4 Company Access: groups, data areas, audit log & timezone UI ----
+// Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function companyAccessScreens(React, store, { manage = false, canTimezone = false } = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  function GroupForm({ businessId, state, group, open, onDraft }) {
+    const isNew = !group;
+    const tools = companyTools(state.access) ?? [];
+    const members = accessMembers(state.access);
+    const labels = Array.isArray(state.access?.toolAccess?.labels) ? state.access.toolAccess.labels : [];
+    const dataAccess = state.dataAccess;
+    const initialPolicy = group ? accessGroupPolicy(dataAccess, group.groupId) : null;
+
+    const [name, setName] = React.useState(group?.name ?? "");
+    const [allTools, setAllTools] = React.useState(group ? group.all === true : false);
+    const [allowed, setAllowed] = React.useState(Array.isArray(group?.allowed) ? group.allowed : []);
+    const [pickedMembers, setPickedMembers] = React.useState(Array.isArray(group?.members) ? group.members : []);
+    const [pickedLabels, setPickedLabels] = React.useState(Array.isArray(group?.labels) ? group.labels : []);
+    const [dataMode, setDataMode] = React.useState(initialPolicy ? (initialPolicy.all ? "all" : "areas") : "inherit");
+    const [pickedAreas, setPickedAreas] = React.useState(Array.isArray(initialPolicy?.areas) ? initialPolicy.areas : []);
+    const [confirmDelete, setConfirmDelete] = React.useState(false);
+
+    const busy = !!state.busy;
+    const problem = accessGroupProblem({ name });
+    const dirty = isNew
+      ? Boolean(name.trim() || allowed.length || pickedMembers.length || pickedLabels.length)
+      : true;
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+
+    const toggleId = (list, setList, id) => {
+      if (busy) return;
+      setList(list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
+    };
+
+    const save = async () => {
+      if (problem) return;
+      const dataChange = dataAccess?.enabled
+        ? (dataMode === "inherit" ? { inherit: true } : dataMode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas })
+        : undefined;
+      const res = await store.saveGroup(businessId, {
+        ...(group ? { groupId: group.groupId } : {}),
+        name: name.trim(),
+        all: allTools,
+        allowed: allTools ? [] : allowed,
+        members: pickedMembers,
+        ...(labels.length ? { labels: pickedLabels } : {}),
+        ...(dataChange ? { dataAccess: dataChange } : {}),
+      });
+      if (res.ok) open({ section: "access" }, { keepNotice: true });
+    };
+
+    const remove = async () => {
+      if (!group) return;
+      const res = await store.saveGroup(businessId, { groupId: group.groupId, remove: true });
+      if (res.ok) open({ section: "access" }, { keepNotice: true });
+    };
+
+    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
+    const areaGroups = accessAreasBySource(dataAccess?.areas);
+
+    return h(ui.Stack, { gap: 4 },
+      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "Group name",
+          description: "For example Sales, Marketing, or Operations.",
+          trailing: h(ui.Input, { value: name, placeholder: "Sales", maxLength: 80, disabled: busy, onChange: (e) => setName(e.target.value) }),
+        })),
+
+      // Members
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Members", subtitle: "People in this group inherit its tool and data access." }),
+        members.length
+          ? h(ui.ListGroup, null, ...members.map((m) => h(ui.SelectRow, {
+              key: m.userId,
+              title: m.name,
+              subtitle: m.email !== m.name ? m.email : undefined,
+              picked: pickedMembers.includes(m.userId),
+              pickLabel: `Include ${m.name}`,
+              onPick: () => toggleId(pickedMembers, setPickedMembers, m.userId),
+              onOpen: () => toggleId(pickedMembers, setPickedMembers, m.userId),
+            })))
+          : ui.Line("No active company members yet.")),
+
+      // Connected tools
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Tools this group can use" }),
+        h(ui.ChoiceCards, {
+          label: "Tools for group",
+          value: allTools ? "all" : "some",
+          disabled: busy,
+          onChange: (val) => setAllTools(val === "all"),
+          options: [
+            { id: "some", title: "Only chosen tools", description: "Pick the exact connections this team needs." },
+            { id: "all", title: "Every connected tool", description: "Includes tools connected later." },
+          ],
+        }),
+        !allTools
+          ? (tools.length
+              ? h(ui.ListGroup, null, ...tools.map((tool) => h(ui.SelectRow, {
+                  key: tool.id,
+                  title: tool.label,
+                  picked: allowed.includes(tool.id),
+                  pickLabel: `Allow ${tool.label}`,
+                  onPick: () => toggleId(allowed, setAllowed, tool.id),
+                  onOpen: () => toggleId(allowed, setAllowed, tool.id),
+                })))
+              : ui.Line("No connected tools yet."))
+          : null),
+
+      // Job labels (when present)
+      labels.length
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Job labels", subtitle: "Reviews from jobs with these labels route to this group." }),
+            h(ui.ListGroup, null, ...labels.map((label) => h(ui.SelectRow, {
+              key: label.labelId,
+              title: label.name,
+              picked: pickedLabels.includes(label.labelId),
+              pickLabel: `Include ${label.name}`,
+              onPick: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
+              onOpen: () => toggleId(pickedLabels, setPickedLabels, label.labelId),
+            }))))
+        : null,
+
+      // Group data access (when enabled)
+      dataAccess?.enabled
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Data areas", subtitle: "Narrow which data areas this group's members and agents can read." }),
+            h(ui.ChoiceCards, {
+              label: "Group data areas",
+              value: dataMode,
+              disabled: busy,
+              onChange: setDataMode,
+              options: [
+                { id: "inherit", title: "Company default", description: "Follow the company's default data areas." },
+                ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Read every classified and unclassified area." }] : []),
+                { id: "areas", title: "Selected areas only", description: "Pick the specific areas this group can read." },
+              ],
+            }),
+            dataMode === "areas"
+              ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
+                  ...src.areas.map((area) => {
+                    const allowedArea = accessCanGrantArea(ownAccess, area.id);
+                    return h(ui.SelectRow, {
+                      key: area.id,
+                      title: area.label,
+                      subtitle: allowedArea ? undefined : "Not in your own data access",
+                      quiet: !allowedArea,
+                      picked: pickedAreas.includes(area.id),
+                      pickLabel: `Allow ${area.label}`,
+                      onPick: () => { if (allowedArea) toggleId(pickedAreas, setPickedAreas, area.id); },
+                      onOpen: () => { if (allowedArea) toggleId(pickedAreas, setPickedAreas, area.id); },
+                    });
+                  }))))
+              : null)
+        : null,
+
+      problem ? ui.ErrorLine(problem) : null,
+
+      confirmDelete && group
+        ? h(ui.Notice, { title: `Remove ${group.name}?` },
+            h(ui.Stack, { gap: 2 },
+              ui.Line("Members keep their own role and direct tool grants, but lose access that came only from this group."),
+              h(ui.Actions, null,
+                small("Remove group", remove, { variant: "destructive", loading: state.busy === `remove:${group.groupId}`, disabled: busy }),
+                small("Keep it", () => setConfirmDelete(false), { variant: "ghost", disabled: busy }))))
+        : h(ui.Actions, null,
+            small(isNew ? "Create group" : "Save group", save, { variant: "prominent", loading: state.busy === `group:${group?.groupId ?? "new"}`, disabled: busy || Boolean(problem) }),
+            small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy }),
+            !isNew ? small("Remove group", () => setConfirmDelete(true), { variant: "destructive", disabled: busy }) : null));
+  }
+
+  function DataDefaultForm({ businessId, state, open, onDraft }) {
+    const dataAccess = state.dataAccess;
+    const current = accessCompanyPolicy(dataAccess);
+    const ownAccess = dataAccess?.ownAccess ?? { all: true, areas: [] };
+    const [mode, setMode] = React.useState(!current || current.all ? "all" : "areas");
+    const [pickedAreas, setPickedAreas] = React.useState(Array.isArray(current?.areas) ? current.areas : []);
+    const busy = !!state.busy;
+
+    React.useEffect(() => { onDraft(true); return () => onDraft(false); }, []);
+
+    const toggleArea = (id) => {
+      if (busy || !accessCanGrantArea(ownAccess, id)) return;
+      setPickedAreas(pickedAreas.includes(id) ? pickedAreas.filter((a) => a !== id) : [...pickedAreas, id]);
+    };
+
+    const save = async () => {
+      const selection = mode === "all" ? { all: true, areas: [] } : { all: false, areas: pickedAreas };
+      const res = await store.saveDefaultDataAccess(businessId, selection);
+      if (res.ok) open({ section: "access" }, { keepNotice: true });
+    };
+
+    const areaGroups = accessAreasBySource(dataAccess?.areas);
+    return h(ui.Stack, { gap: 4 },
+      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
+      h(ui.SectionTitle, {
+        title: "Company default data access",
+        subtitle: "Applies to people who have no explicit group or person data policy.",
+      }),
+      h(ui.ChoiceCards, {
+        label: "Default data access",
+        value: mode,
+        disabled: busy,
+        onChange: setMode,
+        options: [
+          ...(ownAccess.all ? [{ id: "all", title: "All data areas", description: "Everyone with tool access reads all areas by default." }] : []),
+          { id: "areas", title: "Selected areas only", description: "Restrict default reads to specific areas." },
+        ],
+      }),
+      mode === "areas"
+        ? h(ui.Stack, { gap: 2 }, ...areaGroups.map((src) => h(ui.ListGroup, { key: src.source, label: src.label },
+            ...src.areas.map((area) => {
+              const allowed = accessCanGrantArea(ownAccess, area.id);
+              return h(ui.SelectRow, {
+                key: area.id,
+                title: area.label,
+                subtitle: allowed ? undefined : "Not in your own data access",
+                quiet: !allowed,
+                picked: pickedAreas.includes(area.id),
+                pickLabel: `Allow ${area.label}`,
+                onPick: () => toggleArea(area.id),
+                onOpen: () => toggleArea(area.id),
+              });
+            }))))
+        : null,
+      h(ui.Actions, null,
+        small("Save default", save, { variant: "prominent", loading: state.busy === "data-default", disabled: busy }),
+        small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
+  }
+
+  function AccessLogView({ businessId, state }) {
+    const members = accessMembers(state.access);
+    const memberMap = new Map(members.map((m) => [m.userId, m]));
+    const personOptions = [{ id: "", label: "Everyone" }, ...members.map((m) => ({ id: m.userId, label: m.name }))];
+    const busy = state.busy === "log" || state.busy === "log:more";
+
+    React.useEffect(() => {
+      if (!state.logLoaded && !busy && !state.logError) {
+        void store.loadLog(businessId, { person: "" });
+      }
+    }, [businessId, state.logLoaded]);
+
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Actions, null,
+        h(ui.Pill, {
+          label: "Filter by person",
+          value: state.logPerson,
+          options: personOptions,
+          onChange: (next) => void store.loadLog(businessId, { person: next }),
+        }),
+        small("Refresh", () => void store.loadLog(businessId, { person: state.logPerson }), { loading: state.busy === "log", disabled: busy })),
+      state.logError ? h(ui.Failure, { message: state.logError, retry: () => void store.loadLog(businessId, { person: state.logPerson }) }) : null,
+      !state.logLoaded && busy ? h(ui.Skeleton, { layout: "list" }) : null,
+      state.logLoaded && !state.log.length
+        ? h(ui.EmptyState, { glyph: "list", title: "No activity recorded", description: "Tool calls made by people and agents appear here.", frame: "none" })
+        : null,
+      state.log.length
+        ? h(ui.Group, null, ...state.log.map((entry) => {
+            const row = accessLogRow(entry, memberMap);
+            return h(ui.Row, {
+              key: row.id,
+              title: row.title,
+              description: row.subtitle,
+              trailing: h(ui.Actions, null,
+                row.failed ? h(ui.Chip, { label: "Error", tone: "amber" }) : null,
+                row.meta ? ui.Caption(row.meta) : null),
+            });
+          }))
+        : null,
+      state.logNextBefore
+        ? h(ui.Actions, null, small("Load older", () => void store.loadLog(businessId, { append: true }), { loading: state.busy === "log:more", disabled: busy }))
+        : null);
+  }
+
+  function TimezoneView({ businessId, state, open }) {
+    const [zone, setZone] = React.useState(state.timezone || "America/Los_Angeles");
+    const busy = state.busy === "timezone";
+    const problem = accessTimezoneProblem(zone);
+    const presetIds = new Set(ACCESS_COMMON_TIMEZONES.map((z) => z.id));
+
+    const save = async () => {
+      if (problem) return;
+      const res = await store.saveTimezone(businessId, zone);
+      if (res.ok) open({ section: "access" }, { keepNotice: true });
+    };
+
+    return h(ui.Stack, { gap: 4 },
+      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
+      h(ui.SectionTitle, {
+        title: "Reporting timezone",
+        subtitle: "Used to count complete days in warehouse reports and schedule nightly updates.",
+      }),
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "Common timezones",
+          trailing: h(ui.Pill, {
+            label: "Common timezone",
+            value: presetIds.has(zone) ? zone : "",
+            placeholder: "Custom",
+            options: ACCESS_COMMON_TIMEZONES,
+            onChange: setZone,
+          }),
+        }),
+        h(ui.Row, {
+          title: "IANA timezone name",
+          description: "Exact zone such as America/Los_Angeles or Europe/London.",
+          trailing: h(ui.Input, { value: zone, placeholder: "America/Los_Angeles", maxLength: 128, disabled: busy, onChange: (e) => setZone(e.target.value) }),
+        })),
+      problem ? ui.ErrorLine(problem) : null,
+      h(ui.Actions, null,
+        small("Save timezone", save, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        small("Cancel", () => open({ section: "access" }), { variant: "ghost", disabled: busy })));
+  }
+
+  function Overview({ businessId, state, open }) {
+    const groups = accessGroupsList(state.access);
+    const tools = companyTools(state.access);
+    const dataAccess = state.dataAccess;
+    const defaultPolicy = accessCompanyPolicy(dataAccess);
+    const resources = Array.isArray(dataAccess?.resources) ? dataAccess.resources : [];
+
+    return h(ui.Stack, { gap: 4 },
+      state.accessError ? h(ui.Failure, { message: state.accessError, retry: () => void store.load(businessId, { force: true }) }) : null,
+
+      // Access groups
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Access groups", subtitle: "Share tool access, job labels and data areas across a team." }),
+        groups.length
+          ? h(ui.ListGroup, null, ...groups.map((g) => h(ui.SelectRow, {
+              key: g.groupId,
+              title: g.name,
+              subtitle: `${toolsPlural((g.members ?? []).length, "person", "people")} · ${companyToolWords(g, tools)}`,
+              meta: dataAccess?.enabled ? accessDataSelectionWords(accessGroupPolicy(dataAccess, g.groupId), dataAccess.areas) : undefined,
+              onOpen: () => open({ section: "access", group: g.groupId }),
+            })))
+          : ui.Line("No access groups yet."),
+        h(ui.Actions, null, small("New group", () => open({ section: "access", view: "new-group" }), { variant: "prominent" }))),
+
+      // Data access
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Data access", subtitle: "Control which warehouse and ERP areas people and agents can read." }),
+        state.dataAccessError
+          ? h(ui.Failure, { message: state.dataAccessError, retry: () => void store.load(businessId, { force: true }) })
+          : !dataAccess
+            ? h(ui.Skeleton, { layout: "item" })
+            : h(ui.Stack, { gap: 2 },
+                h(ui.Group, null,
+                  h(ui.Row, {
+                    title: "Area restrictions",
+                    description: dataAccess.enabled ? "People read only the data areas granted to them." : "Not restricted — people with tool access can read all areas.",
+                    trailing: h(ui.Chip, { label: dataAccess.enabled ? "Active" : "All areas", tone: dataAccess.enabled ? "green" : undefined }),
+                  }),
+                  h(ui.Row, {
+                    title: "Company default",
+                    description: accessDataSelectionWords(defaultPolicy ?? { all: true, areas: [] }, dataAccess.areas),
+                    trailing: small("Edit default", () => open({ section: "access", view: "data-default" })),
+                  })),
+                resources.length
+                  ? h(ui.Disclosure, { title: `Classified data resources (${resources.length})` },
+                      h(ui.Group, null, ...resources.map((r, idx) => h(ui.Row, {
+                        key: `${r.kind}:${r.connector}:${r.resource}:${idx}`,
+                        title: `${r.connector} · ${r.resource}`,
+                        description: r.areas.join(", "),
+                        trailing: ui.Caption(r.kind),
+                      }))))
+                  : null)),
+
+      // Audit log & reporting timezone
+      h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Audit & reporting" }),
+        h(ui.ListGroup, null,
+          h(ui.SelectRow, {
+            title: "Access log",
+            subtitle: "See every tool call made by people and agents in this company.",
+            onOpen: () => open({ section: "access", view: "log" }),
+          }),
+          canTimezone
+            ? h(ui.SelectRow, {
+                title: "Reporting timezone",
+                subtitle: state.timezone ? `Current: ${state.timezone}` : "Set the timezone used for daily warehouse rollups.",
+                onOpen: () => open({ section: "access", view: "timezone" }),
+              })
+            : null)));
+  }
+
+  function View(props) {
+    useStore();
+    const { businessId, place, open, onDraft } = props;
+    const state = store.stateOf(businessId);
+    if (!manage) {
+      return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
+    }
+    if (!state.access && !state.accessError) return h(ui.Skeleton, { layout: "list" });
+
+    if (place.view === "new-group") return h(GroupForm, { businessId, state, group: null, open, onDraft });
+    if (place.group) {
+      const group = accessGroupsList(state.access).find((g) => g.groupId === place.group);
+      return group
+        ? h(GroupForm, { key: group.groupId, businessId, state, group, open, onDraft })
+        : h(ui.EmptyState, { title: "This group no longer exists", frame: "none", action: small("Back to Access", () => open({ section: "access" })) });
+    }
+    if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
+    if (place.view === "log") return h(AccessLogView, { businessId, state });
+    if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
+
+    return h(ui.Stack, { gap: 4 },
+      state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,
+      h(Overview, { businessId, state, open }));
+  }
+
+  const head = (place) => {
+    if (!manage) return null;
+    if (place.view === "new-group") return { title: "New group", back: "Access", to: { section: "access" } };
+    if (place.group) return { title: "Edit group", back: "Access", to: { section: "access" } };
+    if (place.view === "data-default") return { title: "Default data access", back: "Access", to: { section: "access" } };
+    if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
+    if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };
+    return null;
+  };
+
+  return {
+    View,
+    head,
+    dismiss: store.dismiss,
+    load: (businessId) => (manage ? store.load(businessId) : undefined),
+  };
 }
 
 // ---- Black 4 Company, Brand: the kit agents work from, in a person's words ---
@@ -32039,6 +32761,7 @@ const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "arc
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
+  "set_access_group", "set_data_access_default", "set_reporting_timezone",
   "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
@@ -32104,8 +32827,8 @@ export function workspaceCall(scope, current, invoke) {
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
-    // The warehouse, brand and skill-read tools record who is signed in by themselves and take no name.
-    if (/warehouse|brand/.test(name) || name === "get_skill" || name === "get_skill_file") delete input.requestedBy;
+    // The warehouse, brand, timezone and skill-read tools record who is signed in by themselves and take no name.
+    if (/warehouse|brand/.test(name) || name === "get_skill" || name === "get_skill_file" || name === "set_reporting_timezone") delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -32258,7 +32981,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, company, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
+        context, tools, company, companyAccess: companyAccessStore(invoke, { companyStore: company }), brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -32486,7 +33209,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
+    const { work, skills, context, reviews, reports, tools, data, numbers, company, companyAccess, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -32528,6 +33251,7 @@ export function installWorkspace(ctx, options) {
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
+          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage }) } : {}),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };

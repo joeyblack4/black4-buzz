@@ -142,12 +142,13 @@ test("start_review from an agent running here tells the server where the review 
   await app.registered.get("black4_start_review").call({ key: "agent" }, {}, { businessId: "b" });
   await app.registered.get("black4_get_review").call({ key: "agent" }, { channel: "chan-1", root: ROOT }, { assetId: "rv_1" });
   const calls = seen.filter((entry) => ["start_review", "call_tool", "get_review"].includes(entry.name));
-  assert.deepEqual(calls[0], { name: "start_review", meta: { "ai.black4/buzz-place": place } }, "its channel, thread and key");
-  assert.deepEqual(calls[1], { name: "call_tool", meta: { "ai.black4/buzz-place": place } }, "through call_tool too");
-  assert.deepEqual(calls[2].meta, { "ai.black4/buzz-place": { ...place, root: null } }, "outside a thread: the channel and key alone");
-  assert.deepEqual(calls[3].meta, { "ai.black4/buzz-place": { channel: "chan-1", root: ROOT } }, "a caller Buzz is not running here: only the passive place every write carries, no key");
-  assert.equal(calls[4].meta, null, "outside a conversation: nothing");
-  assert.equal(calls[5].meta, null, "only start_review carries it");
+  assert.deepEqual(calls[0], { name: "start_review", meta: { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": place } }, "its channel, thread and key");
+  assert.deepEqual(calls[1], { name: "call_tool", meta: { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": place } }, "through call_tool too");
+  assert.deepEqual(calls[2].meta, { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": { ...place, root: null } }, "outside a thread: the channel and key alone");
+  assert.deepEqual(calls[3].meta, { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": { channel: "chan-1", root: ROOT } }, "a caller Buzz is not running here: only the passive place every write carries, no key");
+  const noPlace = { "ai.black4/buzz-action": "agent" };
+  assert.deepEqual(calls[4].meta, noPlace, "outside a conversation: no place");
+  assert.deepEqual(calls[5].meta, noPlace, "only start_review carries it");
   assert.deepEqual(app.mcp.calls.filter((call) => call.method === "tools/call" && call.params?.name === "start_review").map((call) => call.params.arguments.threadId), [ROOT, "chan-1", ROOT, undefined], "the thread routing is as before");
 });
 

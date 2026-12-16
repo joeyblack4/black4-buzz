@@ -118,6 +118,11 @@ test("Buzz manual edits show the person even when MCP classifies them as agent a
   assert.equal(agent.badge, "Agent");
   assert.equal(agent.actor, "Research");
   assert.match(agent.detail, /asked by Alex Gray/);
+  // A save Black 4 recorded as the person's own carries no agent: their name, or the address they sign in with.
+  const own = { ...manual, changeSource: "staff", agent: null, model: null, requestedBy: null };
+  assert.deepEqual(contextRevisionByline({ ...own, changedBy: "alex@example.test" }), { actor: "alex@example.test", badge: "Staff", detail: "" });
+  assert.deepEqual(contextRevisionByline({ ...own, changedBy: "Alex Gray", changeSource: "customer" }), { actor: "Alex Gray", badge: "Customer", detail: "" });
+  assert.equal(contextRevisionByline(own).actor, "Black 4 staff", "a raw sign-in reference is never shown");
   assert.equal(contextRevisionByline({ changeSource: "sync" }).badge, "Synced");
   assert.equal(contextRevisionByline({ changeSource: "import", changedBy: manual.changedBy }).actor, "Import");
 });

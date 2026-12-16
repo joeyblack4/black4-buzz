@@ -26334,7 +26334,8 @@ function jobsScreens(React, store, helpers = {}) {
     const onlyMine = jobsOnlyMine(goalJobs, filter.whose, { goal: !!goalFilter });
     const matchesWhose = (job) => !onlyMine || job.mine === true;
     const counts = jobsFilterCounts(goalJobs);
-    const mineCount = goalJobs.filter((job) => job.mine === true).length;
+    // Counts what the tiles count: paused and finished jobs are folded away below.
+    const mineCount = goalJobs.filter((job) => job.mine === true && !["paused", "done"].includes(job.status)).length;
     const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
     const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing) }) : null;
     const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
@@ -31170,7 +31171,7 @@ function reportsScreens(React, store, helpers = {}) {
                 })))
             : null,
           report.latestNote
-            ? h(ui.ContextBox, { label: "Version note" }, ui.Paragraph(report.latestNote))
+            ? h(ui.Disclosure, { title: "What the agent noted about this version" }, ui.Paragraph(report.latestNote))
             : null,
           byline ? h(ui.QuietLine, { glyph: "robot" }, byline) : null)));
   }

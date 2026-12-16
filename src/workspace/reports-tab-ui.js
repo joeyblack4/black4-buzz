@@ -179,7 +179,7 @@ function reportsScreens(React, store, helpers = {}) {
                 })))
             : null,
           report.latestNote
-            ? h(ui.ContextBox, { label: "Version note" }, ui.Paragraph(report.latestNote))
+            ? h(ui.Disclosure, { title: "What the agent noted about this version" }, ui.Paragraph(report.latestNote))
             : null,
           byline ? h(ui.QuietLine, { glyph: "robot" }, byline) : null)));
   }

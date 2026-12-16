@@ -120,6 +120,11 @@ for (const compact of [true, false]) {
     assert.doesNotMatch(words(next.draw()), /Job b|Job c/);
   });
 
+  test(`${place}: My jobs counts the open ones, like the tiles above the list`, () => {
+    const jobs = [job("a", "recurring", { mine: true }), job("over", "project", { mine: true, status: "done", health: "done" }), job("rest", "recurring", { mine: true, status: "paused", health: "paused" })];
+    assert.match(words(screen(jobs, { compact, businessId: `biz-open-${compact}` }).draw()), /My jobs · 1 Everyone's/);
+  });
+
   test(`${place}: with no open job of your own, or under a goal, Jobs opens on everyone's`, () => {
     const none = [job("a", "recurring", { mine: false }), job("b", "recurring", { mine: true, status: "done", health: "done" })];
     assert.match(words(screen(none, { compact, businessId: `biz-none-${compact}` }).draw()), /Job a/);

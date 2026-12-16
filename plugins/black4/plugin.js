@@ -30903,8 +30903,31 @@ const TOOLS_GOOGLE = Object.freeze([
 ]);
 // Reconnecting one of these names the exact account; any other tool has one per business.
 const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
-// These ask for more than a sign-in (a site, a repository, another account), which the web page collects.
-const TOOLS_ON_WEB = new Set(["catalog-x-social", "catalog-jira", "catalog-prismic-mcp"]);
+// X adds each account through its own page.
+const TOOLS_ON_WEB = new Set(["catalog-x-social"]);
+// These take a key or a sign-in; the sign-in is the one Buzz can start.
+const TOOLS_SIGNIN_TOO = new Set(["catalog-prismic-mcp"]);
+// One thing to know before the sign-in opens. `at` is the call that carries the answer.
+const TOOLS_QUESTIONS = Object.freeze({
+  "catalog-jira": { key: "jiraSiteUrl", at: "finish", label: "Your Jira address", placeholder: "yourcompany.atlassian.net", why: "Agents can read only this site.",
+    wrong: "Enter your Jira Cloud address, such as yourcompany.atlassian.net.",
+    read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9-]+)(?:\.atlassian\.net(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? `https://${name.toLowerCase()}.atlassian.net` : null; } },
+  "catalog-prismic-mcp": { key: "prismicRepository", at: "finish", label: "Your Prismic repository", placeholder: "your-repository", why: "Agents can use only this repository.",
+    wrong: "Enter the repository's name, the first part of its prismic.io address.",
+    read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9][a-z0-9-]{0,62})(?:(?:\.cdn)?\.prismic\.io(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? name.toLowerCase() : null; } },
+  "catalog-salesforce": { key: "salesforceEnvironment", at: "start", label: "Which Salesforce is it?", choices: [
+    { id: "production", title: "Live", description: "The org your company works in." },
+    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }] },
+});
+/** What a new sign-in to this tool has to know first, or null. */
+export const toolsQuestion = (catalogId) => TOOLS_QUESTIONS[catalogId] ?? null;
+/** A typed or pasted answer as the server takes it: { value } or { problem }. */
+export function toolsAnswer(catalogId, text) {
+  const question = toolsQuestion(catalogId), given = String(text ?? "").trim();
+  if (!question) return { value: null, problem: null };
+  const value = question.choices ? (question.choices.some((choice) => choice.id === given) ? given : null) : given ? question.read(given) : null;
+  return { value, problem: value || !given ? null : question.wrong ?? "Choose one to continue." };
+}
 const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing", social: "Social", ecommerce: "Online store", crm: "Customers and sales", cms: "Website",
   productivity: "Work", workspace: "Work", "knowledge-base": "Work", engineering: "Engineering", creative: "Creative", erp: "Operations", finance: "Operations",
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
@@ -30971,6 +30994,7 @@ export function toolsGoogleCards(logins) {
 
 /** How a tool is connected: signed in from Buzz, or on the web page that takes its key. */
 export function toolsConnectWay(connector) {
+  if (TOOLS_SIGNIN_TOO.has(connector.catalogId)) return "signin";
   if (connector.credentialEntry || !/^oauth/.test(connector.authType ?? "") || TOOLS_ON_WEB.has(connector.catalogId)) return "web";
   return "signin";
 }
@@ -31157,7 +31181,7 @@ function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait
         return;
       }
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
-        ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}) });
+        ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
       if (s.signIn !== signIn) return;
       endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id });
       await loadConnections(businessId, { force: true });
@@ -31186,10 +31210,12 @@ function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    connect: (businessId, { catalogId, connectionId, label }) => change(businessId, `connect:${catalogId}`, async () => {
+    connect: (businessId, { catalogId, connectionId, label, answer = null }) => change(businessId, `connect:${catalogId}`, async () => {
       const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
-      const started = await ask("start_connection", { businessId, catalogId, ...exact });
-      return begin(businessId, { label, catalogId, ...exact, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
+      // A reconnect keeps the site, repository or org it already has, so it carries no answer.
+      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer } : {};
+      const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
+      return begin(businessId, { label, catalogId, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),
     connectGoogle: (businessId, { provider, label }) => change(businessId, `google:${provider}`, async () => {
       const started = await ask("start_treg_connection", { businessId, provider });
@@ -31293,7 +31319,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   }
 
   function AddTool({ businessId, state, open, connect, connectGoogle, openExternal }) {
-    const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null);
+    const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null), [given, setGiven] = React.useState("");
     React.useEffect(() => { void store.loadCatalog(businessId); }, [businessId]);
     if (state.catalogError) return h(ui.Failure, { message: state.catalogError, retry: () => store.loadCatalog(businessId, { force: true }) });
     if (!state.catalog || !state.connections) return h(ui.Skeleton, { layout: "list" });
@@ -31303,16 +31329,22 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const picked = tools.find((tool) => tool.catalogId === chosen);
     if (picked) {
       const steps = Array.isArray(picked.setup?.steps) ? picked.setup.steps : [];
-      const start = () => picked.provider ? connectGoogle(picked) : picked.way === "web" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect(picked);
+      const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given);
+      const start = () => picked.provider ? connectGoogle(picked) : picked.way === "web" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value });
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
           description: picked.what ?? (picked.way === "web" ? "Finish this one in your browser." : "You'll sign in on their site, then come back here.") })),
         picked.setup?.whoCanCreate ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who can do this" }), ui.Paragraph(picked.setup.whoCanCreate)) : null,
         steps.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What to do" }), ...steps.map((step, i) => h(React.Fragment, { key: i }, ui.Paragraph(`${i + 1}. ${step}`)))) : null,
+        !question || state.signIn ? null : question.choices
+          ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: question.label }),
+              h(ui.ChoiceCards, { label: question.label, value: given, options: question.choices, disabled: !!state.busy, onChange: setGiven }))
+          : h(ui.TextField, { label: question.label, rows: 1, maxLength: 200, value: given, placeholder: question.placeholder, description: question.why,
+              error: answer.problem ?? undefined, disabled: !!state.busy, onChange: setGiven }),
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: !!state.busy, onClick: start }, picked.way === "web" ? "Continue in browser" : `Connect ${picked.label}`),
-          h(ui.Button, { variant: "ghost", onClick: () => setChosen(null) }, "Choose another")));
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || (!!question && !answer.value), loading: !!state.busy, onClick: start }, picked.way === "web" ? "Continue in browser" : `Connect ${picked.label}`),
+          h(ui.Button, { variant: "ghost", onClick: () => { setChosen(null); setGiven(""); } }, "Choose another")));
     }
     const shown = tools.filter((tool) => !wanted || [tool.label, tool.name, tool.group].some((word) => String(word ?? "").toLowerCase().includes(wanted)));
     const names = [...new Set(shown.map((tool) => tool.group))].sort((a, b) => (a === "More") - (b === "More") || a.localeCompare(b));
@@ -31321,7 +31353,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
       ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
         h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,
-          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => setChosen(tool.catalogId) })))));
+          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setChosen(tool.catalogId); } })))));
   }
 
   function People({ businessId, state, connection, openTab }) {
@@ -31427,14 +31459,14 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
-    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label }));
+    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer }));
     const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
-    // A lapsed key is replaced on the web page that takes it; everything else signs in again from here.
+    // A key is replaced on the web page that takes it, also where a sign-in would do; everything else signs in again from here.
     const reconnect = async (c) => {
       const label = toolsName(c.displayName);
       if (!state.catalog) await store.loadCatalog(businessId);
       const entry = state.catalog?.find((item) => item.catalogId === c.catalogId);
-      if (!entry || (toolsConnectWay(entry) === "web" && !TOOLS_BY_ACCOUNT.has(c.catalogId))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
+      if (!entry || entry.credentialEntry || (toolsConnectWay(entry) === "web" && !TOOLS_BY_ACCOUNT.has(c.catalogId))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
       return connect({ catalogId: c.catalogId, connectionId: c.id, label });
     };
     const connection = place.tool ? state.connections?.find((c) => c.id === place.tool) : null;

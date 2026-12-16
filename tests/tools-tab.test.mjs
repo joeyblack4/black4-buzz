@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { toolsPermissions, toolsName, toolsAccessWords, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsWebUrl, toolsPeople, toolsProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsWebUrl, toolsPeople, toolsProblem, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
@@ -163,4 +163,44 @@ test("tool changes stay on this business and say a person made them", async () =
   await call("list_integration_catalog", { anything: 1 });
   assert.deepEqual(calls[1], ["list_integration_catalog", {}]);
   assert.match(toolsProblem(refuse("connection_access_denied")), /Ask an admin/);
+});
+
+test("Jira, Prismic and Salesforce ask their one question before the sign-in opens", () => {
+  assert.equal(toolsConnectWay({ catalogId: "catalog-jira", authType: "oauth2" }), "signin");
+  assert.equal(toolsConnectWay({ catalogId: "catalog-prismic-mcp", authType: "oauth2", credentialEntry: true }), "signin");
+  assert.equal(toolsConnectWay({ catalogId: "catalog-x-social", authType: "oauth2" }), "web");
+  assert.equal(toolsQuestion("catalog-hubspot"), null);
+  const jira = (text) => toolsAnswer("catalog-jira", text).value;
+  for (const typed of ["larkfield", " Larkfield.atlassian.net ", "https://larkfield.atlassian.net/jira/projects?x=1"]) assert.equal(jira(typed), "https://larkfield.atlassian.net", typed);
+  for (const wrong of ["larkfield.example", "https://larkfield.atlassian.net.example", "http://larkfield.atlassian.net", "two words"]) assert.equal(jira(wrong), null, wrong);
+  const prismic = (text) => toolsAnswer("catalog-prismic-mcp", text).value;
+  for (const typed of ["larkfield-store", "https://larkfield-store.prismic.io/builder", "larkfield-store.cdn.prismic.io"]) assert.equal(prismic(typed), "larkfield-store", typed);
+  assert.equal(prismic("larkfield.example"), null);
+  assert.equal(toolsAnswer("catalog-salesforce", "sandbox").value, "sandbox");
+  assert.equal(toolsAnswer("catalog-salesforce", "staging").value, null);
+  assert.deepEqual(toolsAnswer("catalog-jira", "  "), { value: null, problem: null }, "nothing typed yet is not a mistake");
+  assert.match(toolsAnswer("catalog-jira", "larkfield.example").problem, /atlassian\.net/);
+});
+
+test("the answer goes with the call that takes it, and is still there after Buzz makes a new store", async () => {
+  const pending = new Map();
+  const answers = { start_connection: started, finalize_connection: refuse("connect_session_pending"), get_business_connections: { connections: [] }, list_treg_resources: { logins: [] } };
+  const first = rig(answers, { pending });
+  await first.store.connect("larkfield", { catalogId: "catalog-jira", label: "Jira", answer: "https://larkfield.atlassian.net" });
+  assert.deepEqual(first.named("start_connection"), [{ businessId: "larkfield", catalogId: "catalog-jira" }]);
+  first.store.dispose();
+  const second = rig({ ...answers, finalize_connection: { connection: { id: "c1" } } }, { pending });
+  await second.store.load("larkfield", { manage: true });
+  await second.run();
+  assert.deepEqual(second.named("finalize_connection"), [{ businessId: "larkfield", catalogId: "catalog-jira", externalConnectionId: "ext-1", jiraSiteUrl: "https://larkfield.atlassian.net" }]);
+
+  const force = rig({ ...answers, finalize_connection: { connection: { id: "c2" } } });
+  await force.store.connect("larkfield", { catalogId: "catalog-salesforce", label: "Salesforce", answer: "sandbox" });
+  await force.run();
+  assert.equal(force.named("start_connection")[0].salesforceEnvironment, "sandbox");
+  assert.equal("salesforceEnvironment" in force.named("finalize_connection")[0], false);
+  const again = rig(answers);
+  await again.store.connect("larkfield", { catalogId: "catalog-jira", connectionId: "c1", label: "Jira" });
+  await again.run();
+  assert.equal("jiraSiteUrl" in again.named("finalize_connection")[0], false, "a reconnect keeps its own site");
 });

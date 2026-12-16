@@ -495,6 +495,7 @@ function jobsScreens(React, store, helpers = {}) {
       reports: reports?.reports ?? [],
       reportsLoaded: Boolean(reports?.loaded),
       error: reviews?.error || reports?.error,
+      loading: Boolean((reviewsStore && !reviews?.loaded && !reviews?.error) || (reportsStore && !reports?.loaded && !reports?.error)),
       refresh,
     };
   }
@@ -1219,6 +1220,20 @@ function jobsScreens(React, store, helpers = {}) {
     const workedBy = jobWorkedBy(job, full, updates), worker = agents.find(workedBy?.name);
     const ownerName = jobOwnerName(full ?? job, reviewer, helpers.access?.email);
     const talk = resolvedThreads.find((item) => item.messageId) ?? null;
+    const openReferenceLink = (item) => {
+      const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
+      if (ctxParsed && openTab) {
+        openTab("context", {
+          businessId: ctxParsed.businessId || businessId,
+          params: ctxParsed.doc ? { doc: ctxParsed.doc } : {},
+        });
+        return;
+      }
+      openExternal?.(item.url);
+    };
+    const newest = outputs.loading ? null : jobLatestWork({ report: latest, reviews: jobRev.items, links });
+    const openNewest = !newest ? undefined : newest.kind === "report" ? () => openReportItem(newest.item) : newest.kind === "review" ? () => openReview(newest.item)
+      : openExternal ? () => openReferenceLink(newest.item) : undefined;
     const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
       ...jobWhyFacts({ why: jobsWithoutIds(full.why ?? "").trim(), asked, words: askedWords, place: started?.label, askedAgo: workAgo(asked?.at, now()), madeAgo: workAgo(full.createdAt, now()),
@@ -1231,6 +1246,9 @@ function jobsScreens(React, store, helpers = {}) {
       workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
         note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
         : { label: "Done by", value: "No agent has worked on it yet" },
+      // What it made last, in one click (Rocha, 2026-12-16). Always a line, so nothing below moves when the answer comes.
+      { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
+        note: newest ? [newest.what, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
       // One click from the top: finding the latest conversation is what most people open a job for.
       talk ? { label: "Last talk", value: talk.title || talk.label, note: [threadSubtitle(talk), threadWhen(talk)].filter(Boolean).join(" · ") || undefined,
         onOpen: openChannel || openChannelBesidePanel ? () => openThreadOrEmbed(talk) : openExternal && talk.url ? () => openExternal(talk.url) : undefined } : null,
@@ -1516,17 +1534,6 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       links.length > 0
         ? (() => {
-            const openReferenceLink = (item) => {
-              const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
-              if (ctxParsed && openTab) {
-                openTab("context", {
-                  businessId: ctxParsed.businessId || businessId,
-                  params: ctxParsed.doc ? { doc: ctxParsed.doc } : {},
-                });
-                return;
-              }
-              openExternal?.(item.url);
-            };
             const renderRefRow = (item) => {
               const ctxParsed = typeof contextUrlParse === "function" ? contextUrlParse(item.url) : null;
               return h(ui.SelectRow, {

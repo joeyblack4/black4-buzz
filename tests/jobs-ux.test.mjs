@@ -144,7 +144,8 @@ test("a job's long notes are one line each until opened, and its reviews are nam
   assert.doesNotMatch(now, /run_id|##|\*\*/, "no raw note on the page");
   // One closed line on the job: Reviews is where they are decided.
   assert.match(now, /Reviews 1 to decide · 1 not finished/);
-  assert.doesNotMatch(now, /Publish the menu/);
+  assert.match(now, /Latest work Publish the menu Review, waiting for a decision/);
+  assert.equal(now.match(/Publish the menu|Restore the redirect|Old titles/g).length, 1, "only the newest is named before Reviews is opened");
   press(view.draw(), "Reviews");
   now = words(view.draw());
   // Split as the Reviews page splits them, each one a click away from its job.

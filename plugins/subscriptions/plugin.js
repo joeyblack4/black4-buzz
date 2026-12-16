@@ -639,14 +639,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, variant "form", one item: a section that opens. */
-  const Disclosure = ({ title, glyph, summary, children, defaultOpen = false }) => {
+  const Disclosure = ({ title, glyph, summary, children, defaultOpen = false, onToggle }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(defaultOpen);
     return h("div", { "data-buzz-ui": "", className: "buzz-accordion", "data-variant": "form" },
       h("div", { className: "buzz-accordion-item" },
         h("h3", { className: "buzz-accordion-heading" },
           h("button", { type: "button", id: `${id}-trigger`, className: "buzz-accordion-trigger text-body", "aria-expanded": open, "aria-controls": `${id}-panel`,
-              onClick: () => setOpen(!open) },
+              // `onToggle` hears it, for a screen that keeps it open after coming back.
+              onClick: () => { setOpen(!open); onToggle?.(!open); } },
             // `glyph`: an ICON name drawn before the title (a gear before Technical details).
             h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", { style: summary ? { flex: "none" } : undefined }, title),
               // `summary`: the start of what is inside, on the same line, while it is closed.

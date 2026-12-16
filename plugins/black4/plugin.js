@@ -5854,14 +5854,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, variant "form", one item: a section that opens. */
-  const Disclosure = ({ title, glyph, summary, children, defaultOpen = false }) => {
+  const Disclosure = ({ title, glyph, summary, children, defaultOpen = false, onToggle }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(defaultOpen);
     return h("div", { "data-buzz-ui": "", className: "buzz-accordion", "data-variant": "form" },
       h("div", { className: "buzz-accordion-item" },
         h("h3", { className: "buzz-accordion-heading" },
           h("button", { type: "button", id: `${id}-trigger`, className: "buzz-accordion-trigger text-body", "aria-expanded": open, "aria-controls": `${id}-panel`,
-              onClick: () => setOpen(!open) },
+              // `onToggle` hears it, for a screen that keeps it open after coming back.
+              onClick: () => { setOpen(!open); onToggle?.(!open); } },
             // `glyph`: an ICON name drawn before the title (a gear before Technical details).
             h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", { style: summary ? { flex: "none" } : undefined }, title),
               // `summary`: the start of what is inside, on the same line, while it is closed.
@@ -33645,32 +33646,83 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
 }
 
 // ---- Data Explorer: pure model (zero React, zero network) -------------------
+// The warehouse's own names are for queries. People get what a table holds and the tool it came from.
 
-function explorerLayers(datasets) {
-  const seen = new Set();
-  for (const d of Array.isArray(datasets) ? datasets : []) {
-    if (d?.layer) seen.add(String(d.layer));
-  }
-  return ["all", ...[...seen].sort((a, b) => a.localeCompare(b))];
+const EXPLORER_READY = new Set(["semantic", "gold", "marts"]);
+/** Names the warehouse shortens, or gives two ways for one tool. */
+const EXPLORER_SOURCES = Object.freeze({ ga4: "Google Analytics", "google-ga4": "Google Analytics", "google-gsc": "Google Search Console", "search-console": "Google Search Console",
+  "gcp-billing": "Google Cloud billing", "black4-work": "Black 4", "facebook-social": "Facebook", "instagram-social": "Instagram", "x-social": "X", "linkedin-social": "LinkedIn", "meta-ads": "Meta Ads", "google-ads": "Google Ads" });
+const EXPLORER_WORDS = Object.freeze({ ga4: "GA4", gsc: "Search Console", seo: "SEO", crm: "CRM", prs: "pull requests", url: "URL", id: "ID", gtm: "GTM", gcp: "Google Cloud", utm: "UTM", sms: "SMS", black4: "Black 4", x: "X" });
+
+/** The name a query uses. A table's other name isn't always one the warehouse knows. */
+function explorerTableName(d) { return String(d?.table || d?.name || ""); }
+/** Cleaned up and meant to be read, rather than as a tool sent it. */
+function explorerIsReady(d) { return EXPLORER_READY.has(String(d?.layer ?? "").toLowerCase()); }
+
+/** The tool a table came from: `id` finds its logo, and one tool the warehouse names two ways is one `label`. */
+function explorerSource(d, sources = []) {
+  const id = String(d?.connector ?? "").replace(/--.*$/, "").replace(/_/g, "-").toLowerCase();
+  if (!id) return { id: "", label: "Other tables" };
+  const tool = (sources ?? []).find((s) => s?.sourceKey === d.connector || s?.sourceKey === id)?.tool;
+  const known = typeof reviewTargetFromSlug === "function" ? reviewTargetFromSlug(id)?.name : null;
+  return { id, label: EXPLORER_SOURCES[id] ?? ((tool && String(tool).replace(/\s*\(.*\)$/, "")) || known || explorerWords(id.replace(/-/g, "_"))) };
 }
 
-function explorerFilterDatasets(datasets, { layer = "all", query = "" } = {}) {
-  const q = String(query ?? "").trim().toLowerCase();
+function explorerWords(slug) {
+  const text = String(slug).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/_+/).filter(Boolean).map((word) => EXPLORER_WORDS[word] ?? word).join(" ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** What a table holds, from its name: raw_ga4_daily_traffic is "Traffic by day". */
+function explorerTitle(d) {
+  const bare = explorerTableName(d).replace(/^.*\./, "").replace(/^(?:raw|semantic)_/i, "").replace(/__.*$/, "");
+  const id = explorerIsReady(d) ? "" : explorerSource(d).id.replace(/-/g, "_");
+  const starts = id ? [id, id.replace(/^google_/, ""), id.replace(/_social$/, ""), ...(/gsc|search_console/.test(id) ? ["gsc", "search_console"] : [])].sort((a, b) => b.length - a.length) : [];
+  const start = starts.find((s) => bare.toLowerCase().startsWith(`${s}_`));
+  const rest = start ? bare.slice(start.length + 1) : bare;
+  const daily = /^daily_(.+)$/i.exec(rest) ?? /^(.+)_daily$/i.exec(rest);
+  return explorerWords(daily ? `${daily[1]}_by_day` : rest) || explorerTableName(d);
+}
+
+/** The first sentence of a description: the rest is for whoever writes queries. */
+function explorerGist(text) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  return /^.*?\.(?=\s|$)/.exec(clean)?.[0].slice(0, -1) ?? clean;
+}
+
+function explorerFilterDatasets(datasets, { query = "", sources = [] } = {}) {
+  const words = String(query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
   return (Array.isArray(datasets) ? datasets : [])
-    .filter((d) => d && (d.name || d.table))
-    .filter((d) => layer === "all" || d.layer === layer)
-    .filter((d) => !q || [d.name, d.table, d.layer, d.connector].filter(Boolean).join(" ").toLowerCase().includes(q))
-    .sort((a, b) => String(a.layer || "").localeCompare(String(b.layer || "")) || String(a.name || a.table).localeCompare(String(b.name || b.table)));
+    .filter((d) => d && explorerTableName(d))
+    .filter((d) => { const text = [d.name, d.table, explorerTitle(d), explorerSource(d, sources).label, d.description].filter(Boolean).join(" ").toLowerCase(); return words.every((word) => text.includes(word)); });
 }
 
+/** `ready`: the tables to start from, by name. `tools`: the rest, under the tool each came from, empty ones last. */
+function explorerGroups(datasets, sources = []) {
+  const byTitle = (a, b) => Number(a.row_count === 0) - Number(b.row_count === 0) || explorerTitle(a).localeCompare(explorerTitle(b)) || explorerTableName(a).localeCompare(explorerTableName(b));
+  const ready = datasets.filter(explorerIsReady).sort(byTitle), tools = new Map();
+  for (const d of datasets) {
+    if (explorerIsReady(d)) continue;
+    const source = explorerSource(d, sources);
+    if (!tools.has(source.label)) tools.set(source.label, { ...source, tables: [] });
+    tools.get(source.label).tables.push(d);
+  }
+  const groups = [...tools.values()].sort((a, b) => Number(!a.id) - Number(!b.id) || a.label.localeCompare(b.label));
+  for (const group of groups) group.tables.sort(byTitle);
+  return { ready, tools: groups };
+}
+
+/** null when the warehouse doesn't say: a ready-made table is worked out when it's read, so it has no count. */
 function explorerRowCount(n) {
-  if (typeof n !== "number" || !Number.isFinite(n)) return "—";
+  if (typeof n !== "number" || !Number.isFinite(n)) return null;
+  if (n === 0) return "Empty";
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M rows`;
   if (n >= 10_000) return `${Math.round(n / 1000)}K rows`;
   return `${n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}`;
 }
 
 function explorerColumnsList(columns) {
+  if (Array.isArray(columns)) return columns.filter((c) => c?.name).map((c) => ({ name: String(c.name), type: String(c.type ?? ""), description: String(c.description ?? "") }));
   if (!columns || typeof columns !== "object") return [];
   return Object.entries(columns).map(([name, info]) => ({
     name,
@@ -33679,11 +33731,23 @@ function explorerColumnsList(columns) {
   }));
 }
 
-function explorerLayerTone(layer) {
-  const l = String(layer ?? "").toLowerCase();
-  if (l === "semantic" || l === "gold" || l === "marts") return "green";
-  if (l === "staging" || l === "silver") return "blue";
-  return undefined;
+/** A column's kind in a word a person uses. */
+function explorerKind(type) {
+  const t = String(type ?? "").toLowerCase();
+  if (/^(?:list|struct|array|json|record|repeated|map)/.test(t)) return "List";
+  if (/timestamp|datetime/.test(t)) return "Date and time";
+  if (/date/.test(t)) return "Date";
+  if (/bool/.test(t)) return "Yes or no";
+  if (/int|float|double|numeric|decimal|number/.test(t)) return "Number";
+  if (/string|text|char|uuid/.test(t)) return "Text";
+  return t && t !== "null" ? String(type) : "";
+}
+
+/** The first rows, without the warehouse's own bookkeeping columns. */
+function explorerSample(sample) {
+  if (!Array.isArray(sample?.columns) || !Array.isArray(sample.rows) || !sample.rows.length) return null;
+  const columns = sample.columns.filter((name) => !/^_(?:loaded_at|as_of|load_id|dlt_.*)$/.test(name));
+  return { columns, rows: sample.rows.map((row) => (Array.isArray(row) ? Object.fromEntries(sample.columns.map((name, i) => [name, row[i]])) : row)) };
 }
 
 // ---- Data Explorer: ask the warehouse a question of your own ----------------
@@ -33746,18 +33810,21 @@ function explorerQueryScreens(React, store) {
   const h = React.createElement, ui = buzzUi(React);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
+  const oneRow = (columns, row, at, onBack) => h(ui.Stack, { gap: 2 },
+    h(ui.Actions, null, h(ui.BackButton, { label: "All rows", onClick: onBack })),
+    h(ui.SectionTitle, { title: `Row ${at + 1}` }),
+    h(ui.Group, null, ...columns.map((column) => h(ui.Row, { key: column, title: column, description: explorerCell(row[column]) || "No value" }))));
+  const rowsTable = (label, columns, rows, onOpen) => h(ui.DataTable, { label, columns: columns.map((key) => ({ key, label: key, width: "10rem", render: (item) => explorerCell(item.row[key]) || "—" })),
+    rows: rows.map((item, at) => ({ id: at, row: item })), onSelect: (item) => onOpen(item.id) });
+
   function Answer({ result, copyText }) {
     const [open, setOpen] = React.useState(null), [copied, setCopied] = React.useState(false), row = open === null ? null : result.rows[open];
     React.useEffect(() => { setOpen(null); setCopied(false); }, [result]);
-    if (row) return h(ui.Stack, { gap: 2 },
-      h(ui.Actions, null, h(ui.BackButton, { label: "All rows", onClick: () => setOpen(null) })),
-      h(ui.SectionTitle, { title: `Row ${open + 1}` }),
-      h(ui.Group, null, ...result.columns.map((column) => h(ui.Row, { key: column, title: column, description: explorerCell(row[column]) || "No value" }))));
+    if (row) return oneRow(result.columns, row, open, () => setOpen(null));
     return h(ui.Stack, { gap: 3 },
       ui.Caption(explorerSummary(result)),
       ...(result.freshness_warnings ?? []).map((warning) => h(ui.Callout, { key: warning, tone: "attention", title: "Some of this may be out of date", detail: warning })),
-      result.rows.length ? h(ui.DataTable, { label: "What the query found", columns: result.columns.map((key) => ({ key, label: key, width: "10rem", render: (item) => explorerCell(item.row[key]) || "—" })),
-        rows: result.rows.map((item, at) => ({ id: at, row: item })), onSelect: (item) => setOpen(item.id) })
+      result.rows.length ? rowsTable("What the query found", result.columns, result.rows, setOpen)
         : h(ui.EmptyState, { title: "No rows match", description: "The query ran and found nothing.", frame: "none" }),
       result.rows.length && copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy for a spreadsheet", () => { copyText(explorerSheet(result)); setCopied(true); })) : null);
   }
@@ -33773,7 +33840,7 @@ function explorerQueryScreens(React, store) {
       stale ? ui.Line("These rows are from the query before your change.") : null,
       state.result ? h(Answer, { result: state.result, copyText }) : null);
   }
-  return { QueryView };
+  return { QueryView, oneRow, rowsTable };
 }
 
 // ---- Data Explorer: reactive store ------------------------------------------
@@ -33806,13 +33873,43 @@ function explorerStore(call, { now } = {}) {
       const payload = res?.result ?? res?.answer ?? res;
       const datasets = Array.isArray(payload?.datasets) ? payload.datasets : [];
       age.seen(businessId);
-      patch(businessId, { datasets, dataAccess: payload?.dataAccess ?? null, loading: false, error: null });
+      const said = new Map((current.datasets ?? []).filter((d) => d.description).map((d) => [explorerTableName(d), d.description]));
+      patch(businessId, { datasets: datasets.map((d) => ({ ...d, description: d.description || said.get(explorerTableName(d)) || "" })), dataAccess: payload?.dataAccess ?? null, loading: false, error: null });
+      void describeReady(businessId, datasets);
     } catch (error) {
       patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
     }
   }
 
-  async function loadDetail(businessId, datasetName, { force = false } = {}) {
+  /** What each ready-made table holds, in its own words. The list is useful without it, so it arrives after and may fail quietly. */
+  async function describeReady(businessId, datasets) {
+    for (const layer of new Set(datasets.filter(explorerIsReady).map((d) => d.layer))) {
+      try {
+        const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", layer }));
+        const rows = (res?.result ?? res?.answer ?? res)?.datasets;
+        const said = new Map((Array.isArray(rows) ? rows : []).filter((d) => d?.description).map((d) => [explorerTableName(d), String(d.description)]));
+        if (said.size) patch(businessId, { datasets: (stateOf(businessId).datasets ?? []).map((d) => (said.has(explorerTableName(d)) ? { ...d, description: said.get(explorerTableName(d)) } : d)) });
+      } catch {}
+    }
+  }
+
+  /** `rows`: this person may read rows, so the table comes with its first few, and with its columns as a query names them. */
+  async function readTable(businessId, summary, rows) {
+    const table = explorerTableName(summary);
+    if (rows && /^[A-Za-z0-9_]{1,200}$/.test(table)) {
+      try {
+        const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "describe", table, ...(/^[a-z_]{1,32}$/.test(summary.layer ?? "") ? { layer: summary.layer } : {}) }));
+        const found = res?.result ?? res?.answer ?? res;
+        if (Array.isArray(found?.schema)) return { ...summary, description: found.description || summary.description, row_count: found.row_count ?? summary.row_count, last_refresh_at: found.last_refresh_at ?? summary.last_refresh_at, columns: found.schema, sample: found.sample ?? null };
+      } catch {}
+    }
+    const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", keys: [summary.name || table] }));
+    const listed = (res?.result ?? res?.answer ?? res)?.datasets;
+    return Array.isArray(listed) ? listed.find((d) => explorerTableName(d) === table) ?? listed[0] ?? null : null;
+  }
+
+  async function loadDetail(businessId, summary, { force = false, rows = false } = {}) {
+    const datasetName = explorerTableName(summary);
     if (!businessId || !datasetName) return;
     const current = stateOf(businessId);
     const existing = current.details.get(datasetName);
@@ -33822,9 +33919,7 @@ function explorerStore(call, { now } = {}) {
     nextMap.set(datasetName, { dataset: existing?.dataset ?? null, loading: true, error: null });
     patch(businessId, { details: nextMap });
     try {
-      const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", keys: [datasetName] }));
-      const payload = res?.result ?? res?.answer ?? res;
-      const found = Array.isArray(payload?.datasets) ? payload.datasets.find((d) => d?.name === datasetName) ?? payload.datasets[0] ?? null : null;
+      const found = await readTable(businessId, summary, rows);
       const updated = new Map(stateOf(businessId).details);
       if (found) age.seen(`${businessId}:${datasetName}`);
       updated.set(datasetName, { dataset: found, loading: false, error: found ? null : "Table details unavailable." });
@@ -33854,149 +33949,135 @@ function explorerScreens(React, store, { query: mayQuery = false } = {}) {
   const ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-  const { QueryView } = explorerQueryScreens(React, store.query);
+  const { QueryView, oneRow, rowsTable } = explorerQueryScreens(React, store.query);
   const QUERY = Symbol("query");
-
-  const layerSignal = (l) => {
-    const tone = explorerLayerTone(l);
-    return tone === "green" ? "good" : tone === "blue" ? "moving" : "off";
+  const mark = (source) => {
+    const logo = source.id && typeof bindingToolLogo === "function" ? bindingToolLogo(source.id, source.label, source.id) : null;
+    return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: source.label }) : h(ui.GlyphTile, { glyph: "database", label: source.label });
   };
 
-  function TableDetail({ businessId, summary, detail, onBack, onQuery }) {
-    React.useEffect(() => {
-      if (summary?.name) void store.loadDetail(businessId, summary.name);
-    }, [businessId, summary?.name]);
+  function TableDetail({ businessId, summary, sources, detail, onBack, onQuery }) {
+    const name = explorerTableName(summary), [open, setOpen] = React.useState(null);
+    const read = (force) => void store.loadDetail(businessId, summary, { force, rows: mayQuery });
+    React.useEffect(() => { setOpen(null); read(false); }, [businessId, name]);
 
-    const dataset = detail?.dataset ?? summary;
-    const columns = explorerColumnsList(detail?.dataset?.columns);
-    const columnCount = columns.length || dataset.column_count;
+    const dataset = detail?.dataset ?? summary, ready = explorerIsReady(summary), source = explorerSource(summary, sources);
+    const columns = explorerColumnsList(detail?.dataset?.columns), sample = mayQuery ? explorerSample(detail?.dataset?.sample) : null;
+    const rows = explorerRowCount(dataset.row_count), row = open === null ? null : sample?.rows[open];
+    const columnRows = () => h(ui.Group, null, ...columns.map((col) => h(ui.Row, { key: col.name, title: col.name, description: col.description || undefined, trailing: col.type ? ui.Value(explorerKind(col.type)) : undefined })));
 
     return h(ui.Subview, {
       header: h(ui.PanelHeader, {
-        title: dataset.name || dataset.table,
+        // Beside the list there's no way back to draw, so the name leads the page itself.
+        title: onBack ? explorerTitle(summary) : undefined,
         navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined,
-        actions: small("Refresh", () => void store.loadDetail(businessId, summary.name, { force: true }), { loading: Boolean(detail?.loading) }),
+        actions: h(ui.IconButton, { label: "Refresh", glyph: "refresh", onClick: () => read(true), disabled: Boolean(detail?.loading) }),
       }),
     },
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { gap: 4 },
           h(ui.StatusHeader, {
-            mark: h(ui.GlyphTile, { glyph: "database", label: dataset.table || dataset.name }),
-            title: dataset.table || dataset.name,
-            detail: [detail?.dataset?.description, dataset.connector ? `Source: ${dataset.connector}` : null].filter(Boolean).join(" · ") || undefined,
-            status: dataset.layer ? h(ui.SignalPill, { tone: layerSignal(dataset.layer) }, dataset.layer) : undefined,
-            action: onQuery ? small("Query this table", () => onQuery(dataset.name || dataset.table), { variant: "prominent" }) : undefined,
+            mark: ready ? h(ui.GlyphTile, { glyph: "database", label: "Ready to use" }) : mark(source),
+            title: onBack ? undefined : explorerTitle(summary),
+            status: ready ? h(ui.SignalPill, { tone: "good" }, "Ready to use") : h(ui.SignalPill, { tone: "off" }, `As ${source.id ? source.label : "its tool"} sent it`),
+            detail: [rows, activityWhen(dataset.last_refresh_at) ? `Updated ${activityWhen(dataset.last_refresh_at)}` : "Never updated"].filter(Boolean).join(" · "),
+            action: onQuery ? small("Query this table", () => onQuery(name)) : undefined,
           }),
-          h(ui.CardGrid, { label: "Table stats", fit: true, min: "8rem" },
-            h(ui.StatTile, { key: "rows", label: "Rows", value: explorerRowCount(dataset.row_count), words: true }),
-            columnCount != null ? h(ui.StatTile, { key: "cols", label: "Columns", value: String(columnCount) }) : null,
-            h(ui.StatTile, { key: "refreshed", label: "Last refreshed", value: activityWhen(dataset.last_refresh_at) || "Unknown", words: true })),
-          detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadDetail(businessId, summary.name, { force: true }) }) : null,
-          detail?.loading && !columns.length
-            ? h(ui.Skeleton, { layout: "list" })
-            : columns.length
-              ? h(ui.Stack, { gap: 2 },
-                  h(ui.SectionTitle, { title: `Columns (${columns.length})` }),
-                  h(ui.Group, null, ...columns.map((col) => h(ui.Row, {
-                    key: col.name,
-                    title: col.name,
-                    description: col.description || undefined,
-                    trailing: col.type ? ui.Value(col.type) : undefined,
-                  }))))
-              : detail && !detail.loading
-                ? ui.Line("No column definitions returned for this table.")
-                : null)));
+          dataset.description ? ui.Paragraph(dataset.description) : null,
+          detail?.error ? h(ui.Failure, { message: detail.error, retry: () => read(true) }) : null,
+          detail?.loading && !columns.length ? h(ui.Skeleton, { layout: "list" })
+            : row ? oneRow(sample.columns, row, open, () => setOpen(null))
+            : h(React.Fragment, null,
+              sample ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Some of its rows" }), rowsTable("Some of its rows", sample.columns, sample.rows, setOpen)) : null,
+              columns.length ? sample ? h(ui.Disclosure, { title: `Columns (${columns.length})` }, columnRows()) : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: `Columns (${columns.length})` }), columnRows())
+                : detail && !detail.loading && !detail.error ? ui.Line("Black 4 can't list this table's columns.") : null),
+          mayQuery ? ui.Caption(`In a query, call it ${name}.`) : null)));
   }
 
-  function ExplorerSection({ businessId, compact = false, copyText }) {
+  function ExplorerSection({ businessId, sources, compact = false, copyText }) {
     useStore();
     const state = store.stateOf(businessId);
-    const [layer, setLayer] = React.useState("all");
+    const [view, setView] = React.useState("ready");
     const [query, setQuery] = React.useState("");
     const [selectedName, setSelectedName] = React.useState(null);
+    // Back from a table finds the list as it was left: the tools opened, and how far down.
+    const kept = React.useRef({ open: {}, places: {} }).current;
 
     React.useEffect(() => {
       setSelectedName(null);
       void store.load(businessId);
     }, [businessId]);
 
-    const datasets = state.datasets ?? [];
-    const layers = explorerLayers(datasets);
-    const filtered = explorerFilterDatasets(datasets, { layer, query });
-    const selected = typeof selectedName === "string" ? datasets.find((d) => d.name === selectedName) ?? null : null;
-    const detail = selected ? state.details.get(selected.name) : null;
+    const datasets = state.datasets ?? [], wanted = query.trim();
+    const all = explorerGroups(datasets, sources), fromTools = datasets.length - all.ready.length;
+    // A search looks everywhere, so nobody has to guess which side a table is on.
+    const found = wanted ? explorerGroups(explorerFilterDatasets(datasets, { query: wanted, sources }), sources) : all;
+    const both = all.ready.length > 0 && fromTools > 0, side = both ? view : all.ready.length ? "ready" : "tools";
+    const selected = typeof selectedName === "string" ? datasets.find((d) => explorerTableName(d) === selectedName) ?? null : null;
+    const detail = selected ? state.details.get(selectedName) : null;
 
     const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); setSelectedName(QUERY); } : undefined;
     const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
       h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
+    const table = (onBack) => h(TableDetail, { key: selectedName, businessId, summary: selected, sources, detail, onBack, onQuery: ask });
 
     if (compact && mayQuery && selectedName === QUERY) return queryPage(() => setSelectedName(null));
-    if (compact && selected) {
-      return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null), onQuery: ask });
-    }
-
-    const layerCounts = layers.filter((l) => l !== "all").map((l) => ({
-      tone: layerSignal(l),
-      label: l,
-      count: datasets.filter((d) => d.layer === l).length,
-    }));
+    if (compact && selected) return table(() => setSelectedName(null));
 
     const controls = h(ui.Stack, { gap: 3 },
-      !query.trim() && layer === "all" && layerCounts.length > 0
-        ? h(ui.SignalSummary, { label: "Tables by layer", items: layerCounts })
-        : null,
       h(ui.Actions, null,
-        h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search tables, layers, or connectors…", value: query, onChange: setQuery }),
-        small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
-        mayQuery ? small("Write a query", () => setSelectedName(QUERY), { variant: "prominent" }) : null),
-      layers.length > 2
-        ? h(ui.FilterPills, {
-            label: "Layer",
-            value: layer,
-            items: layers.map((l) => ({ value: l, label: l === "all" ? `All (${datasets.length})` : l })),
-            onChange: setLayer,
-          })
-        : null);
+        h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search your data, like orders or visits", value: query, onChange: setQuery }),
+        mayQuery ? small("Write a query", () => setSelectedName(QUERY)) : null,
+        h(ui.IconButton, { label: "Refresh", glyph: "refresh", onClick: () => void store.load(businessId, { force: true }), disabled: state.loading })),
+      both && !wanted ? h(ui.FilterPills, { label: "Which tables", value: side, onChange: setView,
+        items: [{ value: "ready", label: `Ready to use (${all.ready.length})` }, { value: "tools", label: `Straight from your tools (${fromTools})` }] }) : null);
+
+    const rowOf = (d, source) => h(ui.SelectRow, {
+      key: explorerTableName(d),
+      title: explorerTitle(d),
+      subtitle: explorerIsReady(d) ? explorerGist(d.description) || explorerTableName(d) : [explorerRowCount(d.row_count), explorerTableName(d)].filter(Boolean).join(" · "),
+      meta: activityWhen(d.last_refresh_at),
+      quiet: d.row_count === 0,
+      avatar: source && wanted ? mark(source) : undefined,
+      selected: selectedName === explorerTableName(d),
+      onOpen: () => setSelectedName(explorerTableName(d)),
+    });
+    const few = fromTools <= 12;
+    const toolGroups = found.tools.map((group) => wanted || few
+      ? h(ui.ListGroup, { key: group.label, label: group.label, count: group.tables.length }, ...group.tables.map((d) => rowOf(d, group)))
+      : h(ui.Disclosure, { key: group.label, title: group.label, summary: toolsPlural(group.tables.length, "table", "tables"), defaultOpen: !!kept.open[group.label], onToggle: (open) => { kept.open[group.label] = open; } }, h(ui.ListGroup, null, ...group.tables.map((d) => rowOf(d)))));
+    const readyList = found.ready.length ? h(ui.ListGroup, wanted && found.tools.length ? { label: "Ready to use", count: found.ready.length } : null, ...found.ready.map((d) => rowOf(d))) : null;
 
     const listBody = state.loading && !state.datasets
       ? h(ui.Skeleton, { layout: "list" })
       : state.error && !state.datasets
         ? h(ui.Failure, { message: state.error, retry: () => void store.load(businessId, { force: true }) })
-        : !filtered.length
+        : !found.ready.length && !found.tools.length
           ? h(ui.EmptyState, {
               glyph: "database",
-              title: datasets.length ? "No matching tables" : "No warehouse tables yet",
-              description: datasets.length ? "Try clearing the search or layer filter." : "Load a source under Sources to see its tables and columns here.",
+              title: datasets.length ? `Nothing matches “${wanted}”` : "No data here yet",
+              description: datasets.length ? "Try another word, or the name of the tool it came from." : "Once a tool loads under Sources, its tables show up here.",
               frame: "none",
             })
-          : h(ui.ListGroup, null, ...filtered.map((d) => h(ui.SelectRow, {
-              key: d.name || d.table,
-              title: d.name || d.table,
-              subtitle: [d.connector, explorerRowCount(d.row_count), d.column_count != null ? `${d.column_count} cols` : null].filter(Boolean).join(" · "),
-              meta: activityWhen(d.last_refresh_at),
-              chips: d.layer ? [{ label: d.layer, tone: explorerLayerTone(d.layer) }] : undefined,
-              selected: selectedName === d.name,
-              onOpen: () => setSelectedName(d.name),
-            })));
+          : h(ui.Stack, { gap: 3 }, wanted ? [readyList, ...toolGroups] : side === "ready" ? readyList : toolGroups);
 
-    if (compact) {
-      return h(ui.Stack, { gap: 4 }, controls, listBody);
-    }
+    const place = (kept.places[`${businessId}/${side}/${wanted}`] ??= { top: 0 });
+    if (compact) return h(ui.PanelBody, { place }, h(ui.Stack, { gap: 4 }, controls, listBody));
 
     return h(ui.Split, {
-      label: "Warehouse tables",
+      label: "Tables",
+      place,
       listHeader: controls,
       list: listBody,
       showing: Boolean(selected) || (mayQuery && selectedName === QUERY),
-      detail: (narrow) => mayQuery && selectedName === QUERY ? queryPage(narrow ? () => setSelectedName(null) : undefined) : selected
-        ? h(TableDetail, { businessId, summary: selected, detail, onBack: narrow ? () => setSelectedName(null) : undefined, onQuery: ask })
+      detail: (narrow) => { const back = narrow ? () => setSelectedName(null) : undefined; return mayQuery && selectedName === QUERY ? queryPage(back) : selected ? table(back)
         : h(ui.PanelBody, { narrow: true },
             h(ui.EmptyState, {
               glyph: "database",
               title: "Choose a table",
-              description: "Inspect columns, row counts, and freshness for every dataset in your warehouse.",
+              description: mayQuery ? "See some of its rows, what each column holds and how fresh it is." : "See what each column holds and how fresh it is.",
               frame: "none",
-            })),
+            })); },
     });
   }
 
@@ -34451,8 +34532,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
-        ? (compact ? h(ui.PanelBody, null, h(explorer.ExplorerSection, { businessId, copyText, compact: true }))
-            : h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, copyText, compact: false })))
+        ? h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, copyText, sources: state.loading?.sources, compact }))
         : h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
         counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
         : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),

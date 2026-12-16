@@ -10,8 +10,8 @@ import { settle } from "./fakes.mjs";
 import { explorerTableSql, explorerCell, explorerSheet, explorerSummary } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "query-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { explorerStore, explorerScreens };`);
-const { explorerStore, explorerScreens } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { explorerStore, explorerScreens, explorerTitle, explorerGroups, explorerFilterDatasets, explorerGist, explorerKind };`);
+const { explorerStore, explorerScreens, explorerTitle, explorerGroups, explorerFilterDatasets, explorerGist, explorerKind } = await import(pathToFileURL(copy));
 const ago = (hours) => new Date(Date.now() - hours * 36e5).toISOString();
 const answer = (over = {}) => ({ result: { sql: "", columns: ["channel", "orders"], rows: [{ channel: "Walk-in", orders: 12 }, { channel: null, orders: 0 }], row_count: 2, truncated: false, datasets: [{ view: "raw_orders", freshness_as_of: ago(3) }], freshness_warnings: [], bytes_billed: 1024, ...over } });
 
@@ -85,4 +85,86 @@ test("a table opens as a query, and someone who can't query isn't offered one", 
   assert.equal(b4.store.query.stateOf("larkfield").sql, "SELECT * FROM raw_orders LIMIT 50");
   assert.equal(b4.queries().length, 0, "nothing runs until Run");
   assert.ok(!(await opened(() => answer(), {}).page.text()).includes("Write a query"));
+});
+
+// Tables as the warehouse lists them: one a tool loaded, under two names, and one worked out from it.
+const TRAFFIC = { name: "ga4_daily_traffic", table: "raw_ga4_daily_traffic", layer: "raw", connector: "google-ga4", row_count: 63, last_refresh_at: ago(5) };
+const VISITS = { name: "semantic_web_traffic_daily", table: "semantic_web_traffic_daily", layer: "semantic", connector: null, row_count: null, last_refresh_at: ago(5) };
+const TABLES = [TRAFFIC, { ...TRAFFIC, name: "ga4_transactions", table: "raw_ga4_transactions", row_count: 0 }, { name: "raw_ga4_events", table: "raw_ga4_events", layer: "raw", connector: "ga4", row_count: 1364 }, { name: "shopify_orders", table: "raw_shopify_orders", layer: "raw", connector: "shopify", row_count: 48210 }, VISITS];
+const SAID = "One row per day per channel: sessions, users and revenue.";
+function warehouse(options = { query: true }, describe = null) {
+  const asked = [];
+  const store = explorerStore(async (name, args) => {
+    asked.push({ name, ...args });
+    if (name === "query_warehouse") return answer();
+    if (args.operation === "describe") return describe ? describe(args) : { result: { table: args.table, description: "", row_count: 63, schema: [{ name: "day", type: "DATE" }, { name: "new_users", type: "INT64" }, { name: "_loaded_at", type: "TIMESTAMP" }], sample: { columns: ["day", "new_users", "_loaded_at"], rows: [["2026-12-15", 41, "2026-12-16T00:00:00Z"], ["2026-12-14", null, "2026-12-16T00:00:00Z"]] } } };
+    if (args.layer) return { result: { datasets: [{ ...VISITS, description: SAID }] } };
+    if (args.keys) return { result: { datasets: [{ ...TRAFFIC, columns: { newUsers: "int64" } }] } };
+    return { result: { datasets: TABLES } };
+  });
+  return { asked, store, page: drawn((react) => explorerScreens(react, store, options).ExplorerSection, { businessId: "larkfield", compact: true }) };
+}
+const openRow = async (page, title) => { const row = (await page.settle()).find((node) => node.type === "button" && node.props["data-variant"] === "row" && JSON.stringify(node.props).includes(`"${title}"`)); assert.ok(row, `a ${title} row`); row.props.onClick(); await settle(); };
+
+test("tables are named for what they hold, under the tool they came from", () => {
+  assert.equal(explorerTitle(TRAFFIC), "Traffic by day");
+  assert.equal(explorerTitle(VISITS), "Web traffic by day");
+  assert.equal(explorerTitle({ table: "raw_x_social_posts__964", layer: "raw", connector: "x-social--964" }), "Posts");
+  assert.equal(explorerTitle({ table: "raw_search_console_ExportLog", layer: "raw", connector: "search_console" }), "Export log");
+  const { ready, tools } = explorerGroups(TABLES);
+  assert.deepEqual(ready, [VISITS]);
+  assert.deepEqual(tools.map((group) => [group.label, group.tables.map(explorerTitle)]), [["Google Analytics", ["Events", "Traffic by day", "Transactions"]], ["Shopify", ["Orders"]]], "one tool the warehouse names two ways is one group, and empty tables come last");
+  assert.equal(explorerGroups([{ table: "raw_acme_leads", layer: "raw", connector: "acme" }], [{ sourceKey: "acme", tool: "Acme CRM (REST)" }]).tools[0].label, "Acme CRM");
+  assert.deepEqual(explorerFilterDatasets(TABLES, { query: "analytics traffic" }), [TRAFFIC]);
+  assert.deepEqual(explorerFilterDatasets(TABLES, { query: "raw_shopify" }).length, 1, "the warehouse's own name still finds it");
+  assert.equal(explorerGist(`${SAID} Joined nightly.`), SAID.slice(0, -1));
+  assert.equal(explorerGist("Sales at v1.2 prices"), "Sales at v1.2 prices");
+  assert.deepEqual(["INT64", "string", "TIMESTAMP", "DATE", "list<item: string>", "BOOL", "null"].map(explorerKind), ["Number", "Text", "Date and time", "Date", "List", "Yes or no", ""]);
+});
+
+test("the list opens on what's ready to use, says what each holds, and a search looks everywhere", async () => {
+  const { page } = warehouse();
+  let seen = await page.text();
+  assert.match(seen, /Ready to use \(1\)/); assert.match(seen, /Web traffic by day/); assert.match(seen, /One row per day per channel/);
+  assert.ok(!seen.includes("Traffic by day |"), "tables straight from a tool wait behind their own choice"); assert.ok(!/\bsemantic\b(?!_)/.test(seen) && !seen.includes("—"), "no warehouse words, and no dash where there's no count");
+  await page.click("Straight from your tools (4)");
+  seen = await page.text();
+  assert.match(seen, /Google Analytics/); assert.match(seen, /63 rows · raw_ga4_daily_traffic/); assert.match(seen, /Empty · raw_ga4_transactions/);
+  const box = (await page.settle()).find((node) => node.type === "input"); box.props.onChange({ target: { value: "traffic" }, currentTarget: { value: "traffic" } });
+  seen = await page.text();
+  assert.match(seen, /Web traffic by day/); assert.match(seen, /raw_ga4_daily_traffic/); assert.ok(!seen.includes("raw_shopify_orders"));
+});
+
+test("a table opens on some of its rows, and its query uses the names the warehouse knows", async () => {
+  const { page, asked, store } = warehouse();
+  await page.click("Straight from your tools (4)"); await openRow(page, "Traffic by day");
+  const seen = await page.text();
+  assert.deepEqual(asked.filter((call) => call.operation === "describe").map(({ table, layer }) => [table, layer]), [["raw_ga4_daily_traffic", "raw"]]);
+  assert.match(seen, /As Google Analytics sent it/); assert.match(seen, /Some of its rows/); assert.match(seen, /2026-12-15 \| 41/); assert.match(seen, /new_users/);
+  assert.ok(!/_loaded_at \|.*2026-12-15/.test(seen), "the warehouse's own columns aren't among the rows");
+  await page.click("Query this table");
+  assert.equal(store.query.stateOf("larkfield").sql, "SELECT * FROM raw_ga4_daily_traffic LIMIT 50", "its other name isn't a table the warehouse has");
+});
+
+test("someone who can't read rows sees columns only, and a table that can't be described still shows them", async () => {
+  const closed = warehouse({});
+  await closed.page.click("Straight from your tools (4)"); await openRow(closed.page, "Traffic by day");
+  let seen = await closed.page.text();
+  assert.ok(!closed.asked.some((call) => call.operation === "describe"), "rows are never asked for"); assert.match(seen, /newUsers/); assert.ok(!seen.includes("Some of its rows") && !seen.includes("Query this table") && !seen.includes("In a query"));
+  const odd = warehouse({ query: true }, () => { throw new Error("no"); });
+  await odd.page.click("Straight from your tools (4)"); await openRow(odd.page, "Traffic by day");
+  seen = await odd.page.text();
+  assert.match(seen, /Columns \(1\)/); assert.ok(!seen.includes("Try again"));
+});
+
+test("with many tables each tool is one line, and coming back finds it still open", async () => {
+  const b4 = warehouse(), more = Array.from({ length: 12 }, (_, i) => ({ name: `shopify_t${i}`, table: `raw_shopify_t${i}`, layer: "raw", connector: "shopify", row_count: 5 }));
+  TABLES.push(...more);
+  try {
+    await b4.page.click("Straight from your tools (16)");
+    assert.match(await b4.page.text(), /Google Analytics \| 3 tables \| Shopify \| 13 tables/);
+    const trigger = (await b4.page.settle()).find((node) => node.type === "button" && node.props["aria-expanded"] === false && JSON.stringify(node.props).includes("Google Analytics")); trigger.props.onClick();
+    await openRow(b4.page, "Traffic by day"); await b4.page.click("Explorer");
+    assert.match(await b4.page.text(), /raw_ga4_daily_traffic/);
+  } finally { TABLES.splice(-more.length); }
 });

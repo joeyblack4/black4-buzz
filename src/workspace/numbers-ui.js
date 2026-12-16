@@ -4,7 +4,6 @@
 function numbersScreens(React, store, { permissions = { view: false, answer: false, dispute: false } } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-  const webUrl = (businessId) => `${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`;
   const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
   const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
   const Windows = ({ businessId, state }) => h(ui.Tabs, { label: "Period", variant: "segmented", value: state.window, items: NUMBERS_WINDOWS.map(([value, label]) => ({ value, label })), onChange: (window) => void store.setWindow(businessId, window) });
@@ -35,8 +34,22 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(questionRow))) : null);
   }
 
-  function NumberDetail({ businessId, state, metric, openExternal, onDraft }) {
-    const [note, setNote] = React.useState(null), held = valueOf(state, metric), standing = numbersStanding(metric), busy = state.busy === `status:${metric.key}`;
+  /** One figure from the business's own report, for a month that's over, against Black 4's count of the same month. */
+  function Compare({ businessId, state, metric, onDone, onDraft }) {
+    const months = numbersMonths(), [report, setReport] = React.useState(""), [period, setPeriod] = React.useState(months[0].id), [figure, setFigure] = React.useState("");
+    const busy = state.busy === `compare:${metric.key}`, theirs = numbersTyped(figure, metric), draft = !!report.trim() || !!figure.trim();
+    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
+    return h(ui.Stack, { gap: 2 },
+      h(ui.TextField, { label: "Which report?", rows: 1, maxLength: 200, value: report, onChange: setReport, disabled: busy, placeholder: "Monthly finance report" }),
+      h(ui.Group, null, h(ui.Row, { title: "Month", description: "A month that's already over.", trailing: h(ui.Pill, { label: "Month", value: period, options: months, onChange: setPeriod, disabled: busy }) })),
+      h(ui.TextField, { label: "What does it say?", rows: 1, maxLength: 40, value: figure, onChange: setFigure, disabled: busy, placeholder: metric.format === "percent" ? "12.5%" : metric.format === "currency" ? "$81,250" : "412",
+        error: figure.trim() && theirs === null ? "Type just the number." : undefined }),
+      h(ui.Actions, null, small("Compare", async () => { if ((await store.compare(businessId, metric, { report, period, theirs })).ok) onDone(); }, { variant: "prominent", disabled: !report.trim() || theirs === null || !!state.busy, loading: busy }),
+        small("Cancel", onDone, { variant: "ghost", disabled: busy })));
+  }
+
+  function NumberDetail({ businessId, state, metric, onDraft }) {
+    const [note, setNote] = React.useState(null), [comparing, setComparing] = React.useState(false), proof = numbersProof(metric), held = valueOf(state, metric), standing = numbersStanding(metric), busy = state.busy === `status:${metric.key}`;
     const ready = numbersSplit([metric]).ready.length > 0, range = numbersRange(held?.from, held?.to);
     React.useEffect(() => { onDraft(!!note?.trim()); return () => onDraft(false); }, [!!note?.trim()]);
     const uses = (metric.objects ?? []).map((key) => state.model.objects.find((object) => object.key === key)?.plural).filter(Boolean);
@@ -50,13 +63,17 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
         : ui.Paragraph("This can't be counted yet. It needs data that isn't loaded."),
       h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))),
       h(ui.Group, null, h(ui.Row, { title: standing.label, description: standing.tone === "good" ? "Someone said this is how your business counts it." : standing.tone === "bad" ? "Agents that look it up see this, with the reason." : "Nobody has said yet whether this is how your business counts it.",
-        trailing: !permissions.dispute ? undefined : standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy })
-          : note === null ? small("This looks wrong", () => setNote("")) : undefined })),
+        trailing: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
+        proof ? h(ui.Row, { title: proof.title, description: proof.text }) : null),
+      note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
+        permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
+        permissions.answer && ready ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
+        permissions.dispute ? small("This looks wrong", () => setNote(""), { variant: "ghost", disabled: !!state.busy }) : null),
+      comparing ? h(Compare, { businessId, state, metric, onDraft, onDone: () => setComparing(false) }) : null,
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
         h(ui.TextField, { label: "What looks wrong?", rows: 3, maxLength: 4000, value: note, onChange: setNote, disabled: busy, placeholder: "It should leave out refunded orders" }),
         h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "prominent", disabled: !note.trim() || !!state.busy, loading: busy }),
-          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))),
-      standing.tone === "good" || note !== null || !permissions.dispute ? null : h(ui.Actions, null, small("Confirm it on the web", () => openExternal(webUrl(businessId)), { variant: "ghost" })));
+          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))));
   }
 
   function QuestionDetail({ businessId, state, question, open, onDraft }) {

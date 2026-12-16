@@ -83,6 +83,15 @@ function numbersStore(call) {
       await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "disputed", note: note.trim() });
       s.notice = { tone: "done", text: `${numbersName(metric)} is marked as disputed. Agents that look it up see that, and why.` };
     }),
+    /** The person's own word that this is how their business counts it. `checkId`: the comparison that proves it. */
+    confirm: (businessId, metric, checkId = null) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("confirm_warehouse_definition", { businessId, kind: "metric", key: metric.key, ...(checkId ? { checkId } : {}) });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is confirmed. Agents that look it up see that your business counts it this way.` };
+    }),
+    /** Black 4 counts the same month and compares. Nothing is confirmed by it. */
+    compare: (businessId, metric, { report, period, theirs }) => change(businessId, `compare:${metric.key}`, async () => {
+      await ask("record_metric_check", { businessId, name: metric.key, period, theirs, report: report.trim() });
+    }),
     settle: (businessId, metric) => change(businessId, `status:${metric.key}`, async (s) => {
       await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "needs_review" });
       s.notice = { tone: "done", text: `${numbersName(metric)} is no longer disputed.` };

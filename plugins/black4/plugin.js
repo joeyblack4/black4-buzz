@@ -94,7 +94,7 @@ export function mintsPass(name, args, depth = 0) {
 export const APP_ONLY_TOOLS = Object.freeze([
   "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
-  "save_staff_subscription_account",
+  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile",
 ]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
@@ -30455,6 +30455,33 @@ export function numbersStanding(metric) {
   return { tone: "unknown", label: "Not confirmed yet" };
 }
 
+/** The latest comparison with the business's own report, as it's said: both figures, and whether it still proves anything. */
+export function numbersProof(metric) {
+  const check = metric?.certification?.latestCheck;
+  if (!check) return null;
+  const when = numbersPeriod(check.period), both = `${check.report || "Your report"} says ${numbersText(check.theirs, metric)}. Black 4 counts ${numbersText(check.ours, metric)}${when ? ` for ${when}` : ""}.`;
+  if (!check.current) return { tone: "unknown", title: "Compared before this changed", text: `${both} How it's counted has changed since, so compare it again.`, checkId: null };
+  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: check.id ?? null } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
+}
+/** "2026-10-01..2026-10-31" as "October 2026", other spans as their days. */
+export function numbersPeriod(period) {
+  const [from, to] = String(period ?? "").split(".."), month = /^(\d{4})-(\d\d)/.exec(from ?? "");
+  if (!month) return "";
+  const last = new Date(Date.UTC(+month[1], +month[2], 0)).toISOString().slice(0, 10);
+  return !to || (from.endsWith("-01") && to === last) ? new Date(`${month[0]}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" }) : numbersRange(from, to);
+}
+/** The months that are over, newest first: a report figure only compares with a closed period. */
+export function numbersMonths(now = new Date(), count = 12) {
+  return Array.from({ length: count }, (_, i) => new Date(Date.UTC(now.getFullYear(), now.getMonth() - 1 - i, 1)).toISOString().slice(0, 7)).map((id) => ({ id, label: numbersPeriod(id) }));
+}
+/** A figure typed the way a report prints it: "$81,250.40", "12.5%", "(300)". A percentage is kept as its fraction, as Black 4 counts it. Null when it isn't a number. */
+export function numbersTyped(text, metric) {
+  const raw = String(text ?? "").trim(), body = raw.replace(/^\((.*)\)$/, "-$1").replace(/[$,\s]/g, ""), percent = body.endsWith("%"), figure = percent ? body.slice(0, -1) : body;
+  if (!/^-?(\d+\.?\d*|\.\d+)$/.test(figure)) return null;
+  const value = Number(figure);
+  return percent || metric?.format === "percent" ? Number((value / 100).toPrecision(12)) : value;
+}
+
 export const numbersMatch = (metric, query) => { const wanted = String(query ?? "").trim().toLowerCase();
   return !wanted || [metric.label, metric.key, metric.description, ...(metric.synonyms ?? [])].some((word) => String(word ?? "").toLowerCase().includes(wanted)); };
 
@@ -30560,6 +30587,15 @@ function numbersStore(call) {
       await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "disputed", note: note.trim() });
       s.notice = { tone: "done", text: `${numbersName(metric)} is marked as disputed. Agents that look it up see that, and why.` };
     }),
+    /** The person's own word that this is how their business counts it. `checkId`: the comparison that proves it. */
+    confirm: (businessId, metric, checkId = null) => change(businessId, `status:${metric.key}`, async (s) => {
+      await ask("confirm_warehouse_definition", { businessId, kind: "metric", key: metric.key, ...(checkId ? { checkId } : {}) });
+      s.notice = { tone: "done", text: `${numbersName(metric)} is confirmed. Agents that look it up see that your business counts it this way.` };
+    }),
+    /** Black 4 counts the same month and compares. Nothing is confirmed by it. */
+    compare: (businessId, metric, { report, period, theirs }) => change(businessId, `compare:${metric.key}`, async () => {
+      await ask("record_metric_check", { businessId, name: metric.key, period, theirs, report: report.trim() });
+    }),
     settle: (businessId, metric) => change(businessId, `status:${metric.key}`, async (s) => {
       await ask("set_warehouse_definition_status", { businessId, kind: "metric", key: metric.key, status: "needs_review" });
       s.notice = { tone: "done", text: `${numbersName(metric)} is no longer disputed.` };
@@ -30573,7 +30609,6 @@ function numbersStore(call) {
 function numbersScreens(React, store, { permissions = { view: false, answer: false, dispute: false } } = {}) {
   const h = React.createElement, ui = buzzUi(React);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-  const webUrl = (businessId) => `${BLACK4_PANEL_ORIGIN}/data/glossary?businessId=${encodeURIComponent(businessId)}`;
   const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
   const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
   const Windows = ({ businessId, state }) => h(ui.Tabs, { label: "Period", variant: "segmented", value: state.window, items: NUMBERS_WINDOWS.map(([value, label]) => ({ value, label })), onChange: (window) => void store.setWindow(businessId, window) });
@@ -30604,8 +30639,22 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(questionRow))) : null);
   }
 
-  function NumberDetail({ businessId, state, metric, openExternal, onDraft }) {
-    const [note, setNote] = React.useState(null), held = valueOf(state, metric), standing = numbersStanding(metric), busy = state.busy === `status:${metric.key}`;
+  /** One figure from the business's own report, for a month that's over, against Black 4's count of the same month. */
+  function Compare({ businessId, state, metric, onDone, onDraft }) {
+    const months = numbersMonths(), [report, setReport] = React.useState(""), [period, setPeriod] = React.useState(months[0].id), [figure, setFigure] = React.useState("");
+    const busy = state.busy === `compare:${metric.key}`, theirs = numbersTyped(figure, metric), draft = !!report.trim() || !!figure.trim();
+    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
+    return h(ui.Stack, { gap: 2 },
+      h(ui.TextField, { label: "Which report?", rows: 1, maxLength: 200, value: report, onChange: setReport, disabled: busy, placeholder: "Monthly finance report" }),
+      h(ui.Group, null, h(ui.Row, { title: "Month", description: "A month that's already over.", trailing: h(ui.Pill, { label: "Month", value: period, options: months, onChange: setPeriod, disabled: busy }) })),
+      h(ui.TextField, { label: "What does it say?", rows: 1, maxLength: 40, value: figure, onChange: setFigure, disabled: busy, placeholder: metric.format === "percent" ? "12.5%" : metric.format === "currency" ? "$81,250" : "412",
+        error: figure.trim() && theirs === null ? "Type just the number." : undefined }),
+      h(ui.Actions, null, small("Compare", async () => { if ((await store.compare(businessId, metric, { report, period, theirs })).ok) onDone(); }, { variant: "prominent", disabled: !report.trim() || theirs === null || !!state.busy, loading: busy }),
+        small("Cancel", onDone, { variant: "ghost", disabled: busy })));
+  }
+
+  function NumberDetail({ businessId, state, metric, onDraft }) {
+    const [note, setNote] = React.useState(null), [comparing, setComparing] = React.useState(false), proof = numbersProof(metric), held = valueOf(state, metric), standing = numbersStanding(metric), busy = state.busy === `status:${metric.key}`;
     const ready = numbersSplit([metric]).ready.length > 0, range = numbersRange(held?.from, held?.to);
     React.useEffect(() => { onDraft(!!note?.trim()); return () => onDraft(false); }, [!!note?.trim()]);
     const uses = (metric.objects ?? []).map((key) => state.model.objects.find((object) => object.key === key)?.plural).filter(Boolean);
@@ -30619,13 +30668,17 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
         : ui.Paragraph("This can't be counted yet. It needs data that isn't loaded."),
       h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))),
       h(ui.Group, null, h(ui.Row, { title: standing.label, description: standing.tone === "good" ? "Someone said this is how your business counts it." : standing.tone === "bad" ? "Agents that look it up see this, with the reason." : "Nobody has said yet whether this is how your business counts it.",
-        trailing: !permissions.dispute ? undefined : standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy })
-          : note === null ? small("This looks wrong", () => setNote("")) : undefined })),
+        trailing: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
+        proof ? h(ui.Row, { title: proof.title, description: proof.text }) : null),
+      note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
+        permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
+        permissions.answer && ready ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
+        permissions.dispute ? small("This looks wrong", () => setNote(""), { variant: "ghost", disabled: !!state.busy }) : null),
+      comparing ? h(Compare, { businessId, state, metric, onDraft, onDone: () => setComparing(false) }) : null,
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
         h(ui.TextField, { label: "What looks wrong?", rows: 3, maxLength: 4000, value: note, onChange: setNote, disabled: busy, placeholder: "It should leave out refunded orders" }),
         h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "prominent", disabled: !note.trim() || !!state.busy, loading: busy }),
-          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))),
-      standing.tone === "good" || note !== null || !permissions.dispute ? null : h(ui.Actions, null, small("Confirm it on the web", () => openExternal(webUrl(businessId)), { variant: "ghost" })));
+          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))));
   }
 
   function QuestionDetail({ businessId, state, question, open, onDraft }) {

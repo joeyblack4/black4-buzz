@@ -480,7 +480,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -718,7 +718,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -763,6 +763,7 @@ export function installWorkspace(ctx, options) {
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
+          details: companyDetailsScreens(React, details, { manage: may.brand }),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };

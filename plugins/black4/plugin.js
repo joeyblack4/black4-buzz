@@ -96,7 +96,7 @@ export const APP_ONLY_TOOLS = Object.freeze([
   "list_staff_fleet_devices", "report_staff_fleet_device",
   "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings",
   "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
-  "send_context_file_part", "get_context_file_link",
+  "send_context_file_part", "get_context_file_link", "get_business_details", "save_business_details",
 ]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
@@ -34111,7 +34111,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
 // only chooses what to show and checks what is typed before anything is sent.
 
 /** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "details", label: "Details" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -34245,6 +34245,7 @@ export function companyPlace(params = {}, manage = false) {
   if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
+  if (section === "details") return { section };
   if (section === "roles" || !manage) return { section: "roles" };
   return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
 }
@@ -36587,6 +36588,96 @@ function billingScreens(React, store, { view = false, manage = false, staff = fa
   return { View, head, dismiss: store.dismiss, load: (businessId) => (view ? store.load(businessId) : undefined) };
 }
 
+// ---- Black 4 Company, Details: what the business is called and where it lives online ----
+// Drawn only with the Buzz UI kit. A save goes through only while the details are as the person last saw them.
+
+const COMPANY_DETAILS = Object.freeze([["name", "Business name", 200], ["legalName", "Legal name", 320], ["website", "Website", 320]]);
+const companyDetailsDraft = (details) => Object.fromEntries(COMPANY_DETAILS.map(([key]) => [key, details?.[key] ?? ""]));
+
+/** What the form shows: the person's own edits over whatever is saved now. */
+export const companyDetailsEdited = (saved, edits) => Object.fromEntries(COMPANY_DETAILS.map(([key]) => [key, edits[key]?.text ?? saved[key]]));
+
+/** A website as Black 4 keeps it. Most people leave off the https://. */
+export const companyWebsite = (text) => { const typed = String(text ?? "").trim(); return !typed || /^[a-z][a-z0-9+.-]*:/i.test(typed) ? typed : `https://${typed}`; };
+export function companyDetailsProblem(draft) {
+  if (!draft.name.trim()) return "Your business needs a name.";
+  const site = companyWebsite(draft.website);
+  if (!site) return "";
+  try { const url = new URL(site); if (/^https?:$/.test(url.protocol) && url.hostname.includes(".")) return ""; } catch {}
+  return "That website doesn't look right. Try something like larkfield.example.";
+}
+
+function companyDetailsStore(call) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => { if (!businesses.has(businessId)) businesses.set(businessId, { details: null, error: null, reading: 0, busy: null, notice: null }); return businesses.get(businessId); };
+  const ask = async (name, args) => { const value = panelUnwrap(await call(name, args)); if (!value?.updatedAt || !value.name) throw new Error("Black 4 couldn't read your business's details."); return value; };
+  async function load(businessId) {
+    const s = stateOf(businessId), read = ++s.reading;
+    try { const details = await ask("get_business_details", { businessId }); if (read !== s.reading) return; s.details = details; s.error = null; }
+    catch (error) { if (read === s.reading) s.error = (error?.serverCode ?? error?.code) === "offline" ? "Black 4 couldn't read your business's details. Try again." : companyProblem(error); }
+    emit();
+  }
+  return {
+    stateOf, load,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    async save(businessId, draft) {
+      const s = stateOf(businessId);
+      if (s.busy || !s.details) return { ok: false };
+      const before = s.details;
+      s.busy = "details"; s.notice = null; s.reading += 1; emit();
+      let ok = false;
+      try {
+        s.details = await ask("save_business_details", { businessId, name: draft.name.trim(), legalName: draft.legalName.trim(), website: companyWebsite(draft.website), expectedUpdatedAt: before.updatedAt });
+        ok = true; s.notice = { tone: "done", text: s.details.name === before.name ? "Saved." : "Saved. Buzz shows the new name everywhere after it restarts." };
+      } catch (error) {
+        const code = error?.serverCode ?? error?.code;
+        s.notice = { tone: "problem", text: code === "stale_business" ? "Someone else changed these while you were typing. What they saved is shown below. Save again to use yours."
+          : code === "offline" ? "Black 4 couldn't confirm that. What's saved now is shown below." : companyProblem(error) };
+        await load(businessId);
+      }
+      s.busy = null; emit();
+      return { ok };
+    },
+  };
+}
+
+function companyDetailsScreens(React, store, { manage = false } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+
+  /** Holds only what this person typed, and what was saved when they started. Anything they leave alone follows what's saved. */
+  function Form({ businessId, state, onDraft }) {
+    const saved = companyDetailsDraft(state.details), [edits, setEdits] = React.useState({}), busy = !!state.busy;
+    const draft = companyDetailsEdited(saved, edits), dirty = COMPANY_DETAILS.some(([key]) => draft[key].trim() !== saved[key]), problem = companyDetailsProblem(draft);
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+    const save = async () => { if ((await store.save(businessId, draft)).ok) setEdits({}); };
+    return h(ui.Stack, { gap: 4 },
+      state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null,
+      ...COMPANY_DETAILS.map(([key, label, maxLength]) => { const replaces = edits[key] && edits[key].was !== saved[key] && saved[key] !== draft[key];
+        return h(ui.TextField, { key, label, maxLength, rows: 1, optional: key !== "name", value: draft[key], disabled: busy, placeholder: key === "website" ? "larkfield.example" : undefined,
+          description: replaces ? `Now saved as ${saved[key] ? `“${saved[key]}”` : "nothing"}.` : key === "legalName" ? "Its registered name. Who invoices are made out to is under Billing." : undefined,
+          onChange: (text) => setEdits({ ...edits, [key]: { text, was: edits[key]?.was ?? saved[key] } }) }); }),
+      dirty && problem ? ui.Line(problem, { danger: true, role: "alert" }) : null,
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", onClick: () => void save(), disabled: busy || !dirty || !!problem, loading: busy }, "Save"),
+        dirty ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => { store.dismiss(businessId); setEdits({}); } }, "Undo changes") : null));
+  }
+
+  function View({ businessId, onDraft }) {
+    React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+    const state = store.stateOf(businessId), { details, error, notice } = state;
+    if (!details) return error ? h(ui.Failure, { message: error, retry: () => void store.load(businessId) }) : h(ui.Skeleton, { layout: "item" });
+    return h(ui.Stack, { gap: 4 },
+      notice?.tone === "done" ? ui.Line(notice.text, { role: "status" }) : null,
+      manage ? h(Form, { key: businessId, businessId, state, onDraft })
+        : h(ui.Group, null, ...COMPANY_DETAILS.map(([key, label]) => h(ui.Row, { key, title: label, trailing: ui.Value(details[key] || "Not set") }))),
+      ui.Caption(manage ? "What the business does, its goals and its brand are in Context." : "Admins at your company can change these."));
+  }
+  return { View, head: () => null, dismiss: store.dismiss, load: store.load };
+}
+
 // One business workspace in Core. The URL selects a view, never grants business access.
 const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
 const panelUnwrap = contextUnwrap;
@@ -37069,7 +37160,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -37307,7 +37398,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, you, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -37352,6 +37443,7 @@ export function installWorkspace(ctx, options) {
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
+          details: companyDetailsScreens(React, details, { manage: may.brand }),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };

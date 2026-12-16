@@ -816,11 +816,27 @@ function reviewState(item, receipt) {
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
+/** Whether a review opened from `open_review` is a read-only report (marked
+ * Read / Done via `mark_report`) rather than a decision waiting for approval. */
+function reviewIsReport(review, item = null) {
+  if (!review) return false;
+  if (review.reviewKind === "report") return true;
+  if (review.reviewKind === "review") return false;
+  const isReportItem = (entry) => Boolean(entry) && (entry.reviewType === "report"
+    || (entry.workType === "document_feedback"
+      && (entry.brief?.reviewType === "report" || (!entry.brief?.reviewType && !String(entry.card?.question ?? "").trim()))));
+  const live = Array.isArray(review.items) ? review.items.filter((entry) => entry && entry.withdrawn !== true) : [];
+  if (live.length) return live.every(isReportItem);
+  return isReportItem(item);
+}
+
 /** Whether a review item has no pending decision left (already approved,
- * rejected, asked for changes, shelved, or superseded by a newer version).
+ * rejected, asked for changes, shelved, or superseded by a newer version), or
+ * a report already marked Done by this reader.
  * Settled items do not draw inline cards on the chat surface. */
 function reviewItemGone(review, item) {
   if (!review || !item) return false;
+  if (reviewIsReport(review, item) && review.report?.done === true) return true;
   return Boolean(item.decision || review.shelved || item.status === "decided" || item.status === "newer_version");
 }
 
@@ -884,6 +900,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
+  const reportStates = new Map(); // asset key -> { state, as, message }
+  const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
   const captures = new Map(); // item id -> { capture?, beforeCapture? }: the platform's pictures of the page (desktop size)
   const reviews = new Map(); // asset key -> { data, readAt }
@@ -1139,11 +1157,53 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const cachedReview = (businessId, assetId) => reviews.get(reviewAssetKey(businessId, assetId))?.data ?? null;
   /** A review already read for this locator, its business found from what is known. */
   const peek = (locator) => { const businessId = locator?.assetId ? businessOf(locator) : null; return businessId ? cachedReview(businessId, locator.assetId) : null; };
-  const canDecide = (review, item) => !!review && !!item && review.decideIn === "card" && item.decidable === true
+  const canDecide = (review, item) => !!review && !!item && !reviewIsReport(review, item) && review.decideIn === "card" && item.decidable === true
     && tokens.has(reviewItemId(review.businessId, review.assetId, item.key));
   const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+
+  /** Marks a read-only report as "read", "done", or "new" via `mark_report`.
+   * Never records a decision and never triggers an approval wake in chat. */
+  const markReport = async (review, as) => {
+    if (disposed || !review?.businessId || !review?.assetId || !["read", "done", "new"].includes(as)) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (reportStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    const cached = reviews.get(key);
+    const prevReport = cached?.data?.report ? { ...cached.data.report } : (review.report ? { ...review.report } : { read: false, done: false });
+    const nextReport = as === "new" ? { read: false, done: false } : { read: true, done: as === "done" ? true : Boolean(prevReport.done) };
+    if (cached) cached.data = { ...cached.data, report: nextReport };
+    reportStates.set(key, { state: "saving", as, message: "" });
+    changed();
+    try {
+      const { data } = answer(await call("mark_report", { businessId: review.businessId, reviewId: review.assetId, as }, { timeoutMs }));
+      if (stale()) return null;
+      const confirmed = {
+        read: typeof data?.read === "boolean" ? data.read : nextReport.read,
+        done: typeof data?.done === "boolean" ? data.done : nextReport.done,
+      };
+      const current = reviews.get(key);
+      if (current) current.data = { ...current.data, report: confirmed };
+      reportStates.delete(key);
+      changed();
+      for (const listener of [...reportListeners]) { try { listener({ businessId: review.businessId, assetId: review.assetId, as, report: confirmed }); } catch {} }
+      return { ok: true, report: confirmed };
+    } catch (error) {
+      if (stale()) return null;
+      const current = reviews.get(key);
+      if (current) current.data = { ...current.data, report: prevReport };
+      reportStates.set(key, {
+        state: "failed",
+        as,
+        message: plain(error?.message ?? error, 200) || "Couldn't save that. Try again.",
+      });
+      changed();
+      return { ok: false, error };
+    }
+  };
 
   /** Shelves or unshelves a review through the app-only tool using its
    * single-use voidToken. A shelved review leaves the queue with no verdict. */
@@ -1535,7 +1595,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -1544,6 +1604,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     receipts: () => [...receipts.values()],
     canShelve, shelfStatus, shelve,
+    reportStatus, markReport,
+    onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,
     dispose() {
       disposed = true;
@@ -1553,8 +1615,10 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       tokens.clear();
       voidTokens.clear();
       shelfStates.clear();
+      reportStates.clear();
       listeners.clear();
       decisionListeners.clear();
+      reportListeners.clear();
     },
   };
 }

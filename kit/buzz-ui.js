@@ -293,14 +293,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** Field.tsx around Textarea.tsx (AgentInstructions), or around Input.tsx
    * when `rows` is 1: label, the text, a muted description or the error. */
-  const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown }) => {
+  const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown, secret = false }) => {
     const id = React.useId();
     return h("div", { "data-buzz-ui": "", className: "buzz-field" },
       h("label", { className: "buzz-field-label", htmlFor: id }, label,
         optional ? h(Fragment, null, " ", h("span", { className: "buzz-field-optional" }, "Optional")) : null),
       rows === 1
         // One line: Field around Input.tsx (ComposerLinkDialog's Text and URL).
-        ? h("input", { id, type: "text", maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+        // `secret` hides what is typed, and asks the browser not to keep or correct it.
+        ? h("input", { id, type: secret ? "password" : "text", ...(secret ? { autoComplete: "off", spellCheck: false } : {}), maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
           "data-buzz-ui": "", className: "buzz-input",
           "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
           onChange: (event) => onChange(event.target.value) })

@@ -10,9 +10,11 @@ const TOOLS_GOOGLE = Object.freeze([
 ]);
 // Reconnecting one of these names the exact account; any other tool has one per business.
 const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
+// One key for each website, so a business can add another.
+const TOOLS_BY_SITE = new Set(["catalog-wordpress", "catalog-woocommerce"]);
 // X adds each account through its own page.
 const TOOLS_ON_WEB = new Set(["catalog-x-social"]);
-// These take a key or a sign-in; the sign-in is the one Buzz can start.
+// These take a key or a sign-in, and the sign-in is the easier one.
 const TOOLS_SIGNIN_TOO = new Set(["catalog-prismic-mcp"]);
 // One thing to know before the sign-in opens. `at` is the call that carries the answer.
 const TOOLS_QUESTIONS = Object.freeze({
@@ -99,20 +101,39 @@ export function toolsGoogleCards(logins) {
   });
 }
 
-/** How a tool is connected: signed in from Buzz, or on the web page that takes its key. */
+/** Whether a tool can be connected with a key someone types. */
+export const toolsTakesKey = (connector) => !!connector && !TOOLS_ON_WEB.has(connector.catalogId) && (connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? ""));
+/** How a tool is connected: signed in from Buzz, with a key typed here, or on the web page. */
 export function toolsConnectWay(connector) {
   if (TOOLS_SIGNIN_TOO.has(connector.catalogId)) return "signin";
-  if (connector.credentialEntry || !/^oauth/.test(connector.authType ?? "") || TOOLS_ON_WEB.has(connector.catalogId)) return "web";
-  return "signin";
+  if (toolsTakesKey(connector)) return "key";
+  return /^oauth/.test(connector.authType ?? "") && !TOOLS_ON_WEB.has(connector.catalogId) ? "signin" : "web";
+}
+
+/** Where the key is made, once the address it needs has been typed. Null when that isn't known. */
+export function toolsKeyPage(setup, values = {}) {
+  let known = true;
+  const url = String(setup?.createUrl ?? "").replace(/\{(\w+)\}/g, (_, name) => {
+    const value = String(values[name] ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    if (!/^[a-z0-9][a-z0-9.-]*$/i.test(value)) known = false;
+    return value;
+  });
+  return known && /^https:\/\/[a-z0-9.-]+(?:[/?#]|$)/i.test(url) ? url : null;
+}
+/** A failed key in the person's words, with the fix for that answer when the tool's setup names one. */
+export function toolsKeyProblem(setup, text) {
+  const said = String(text ?? "").trim(), hint = (Array.isArray(setup?.errorHints) ? setup.errorHints : []).find((h) => h?.match && said.includes(h.match));
+  return hint?.fix ? `${said} ${hint.fix}` : said;
 }
 
 /** The tools this business can add. Ones Black 4 can't connect yet are left out, not shown broken. */
 export function toolsAddable(catalog, connections = []) {
   const active = new Set((connections ?? []).filter((c) => ["active", "warning"].includes(c.status)).map((c) => c.catalogId));
   return (Array.isArray(catalog) ? catalog : [])
-    .filter((c) => c?.catalogId && c.status !== "planned" && c.providerConfigured && !c.connectUnavailableReason
+    // A tool that takes a key can be ready before anyone has connected it, so Black 4 answers for those when asked.
+    .filter((c) => c?.catalogId && c.status !== "planned" && (c.credentialEntry || (c.providerConfigured && !c.connectUnavailableReason))
       && c.catalogId !== "catalog-google-marketing" && /^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? ""))
-    .filter((c) => !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId))
+    .filter((c) => !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId))
     .map((c) => ({ ...c, label: toolsName(c.displayName), group: TOOLS_CATEGORIES[c.category] ?? "More", way: toolsConnectWay(c), another: active.has(c.catalogId) }))
     .sort((a, b) => a.label.localeCompare(b.label));
 }

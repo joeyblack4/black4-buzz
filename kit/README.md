@@ -93,6 +93,7 @@ is.
 | `SignalPill`, `SignalSummary`, `SplitBar`, `Callout` | Buzz's categorical pairs | A state in a word; a list's states as big counts over one split bar, or the bar alone in a card; the thing that needs this person. Tones: `good`, `attention`, `moving`, `ready`, `bad`, `off`. |
 | `CardGrid`, `StatusCard`, `StatusHeader` | Buzz's container radius and panel surface | Cards side by side (two beside a conversation); one thing with its logo, state and action; the same across the top of its page. |
 | `Marked`, `RunStrip` | Buzz's avatar status; Buzz has no charts | A picture with its state in the corner; a repeating job's runs as bars to pick from, what didn't happen drawn short. |
+| `BarList` | None: Buzz has no charts | One figure split by what it's made of, biggest first, one colour, each with its value in words. |
 | `StatTile`, `Figure`, `TrendChart` | None: Buzz has no charts | A number as a card; the one number a page is about; that number by day, with a pointer, arrow keys and a table. A missing day is a gap, never a zero. |
 
 A part takes only variants Buzz styles (`VARIANTS` in the kit). Anything else

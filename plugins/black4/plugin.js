@@ -7712,6 +7712,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       change ? h("div", { className: "flex flex-wrap items-center gap-2" }, h(Change, { change }), h("span", { className: "text-body-sm text-subtle" }, change.than)) : null,
       caption ? h("p", { className: "m-0 text-body-sm text-subtle" }, caption) : null);
 
+  /** One figure split by what it's made of, biggest first: a bar each, all one colour because the names tell them apart.
+   * `items`: { id, label, value|null, text }. Past `show` the rest wait behind a button. */
+  const BarList = ({ label, items = [], show = 8, more = (count) => `Show all ${count}` }) => {
+    const [all, setAll] = React.useState(false), top = Math.max(0, ...items.map((item) => item.value ?? 0)), rows = all ? items : items.slice(0, show);
+    if (!items.length) return null;
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("ul", { "aria-label": label, className: "m-0 p-0", style: { listStyle: "none", display: "grid", gap: "var(--space-3)" } }, ...rows.map((item) => h("li", { key: item.id, style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
+        h("span", { className: "text-body-sm", style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "var(--space-3)" } },
+          h("span", { className: item.quiet ? "text-subtle" : "text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, item.label),
+          h("span", { className: `tabular-nums whitespace-nowrap ${item.value === null ? "text-subtle" : "text-standard"}`, style: { fontWeight: item.value === null ? undefined : 500 } }, item.text)),
+        h("span", { "aria-hidden": true, style: { display: "block", height: "6px", borderRadius: "var(--radius-pill)", background: "var(--surface-inset)", overflow: "hidden" } },
+          item.value > 0 && top ? h("span", { style: { display: "block", height: "100%", width: `max(${((item.value / top) * 100).toFixed(2)}%, 4px)`, borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)" } }) : null)))),
+      items.length > show ? h("div", null, h(Button, { size: "sm", variant: "ghost", "aria-expanded": all, onClick: () => setAll(!all) }, all ? "Show fewer" : more(items.length))) : null);
+  };
+
   /** Round numbers for an axis that reaches `low` and `high`. */
   const axisTicks = (low, high) => {
     const span = high - low || 1, rough = span / 3, size = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map((n) => n * size).find((n) => n >= rough);
@@ -7749,7 +7764,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -31810,7 +31825,15 @@ function appsScreens(React, store, { canManage = false } = {}) {
 // Zero React, zero network. Platform Control defines and counts every number; this
 // groups the reads and says each answer plainly. Unknown is never shown as zero.
 
-const NUMBERS_WINDOWS = Object.freeze([["last_7_days", "7 days"], ["last_30_days", "30 days"], ["last_90_days", "90 days"]]);
+const NUMBERS_WINDOWS = Object.freeze([["last_7_days", "Last 7 days"], ["last_30_days", "Last 30 days"], ["last_90_days", "Last 90 days"], ["month_to_date", "This month so far"], ["previous_month", "Last month"], ["quarter_to_date", "This quarter so far"], ["year_to_date", "This year so far"]]);
+/** Two days a person picked, as Black 4 reads them, or what's wrong with them. Today isn't counted yet, and a year is
+ * the longest that can be drawn beside the year before it. */
+export function numbersDates(from, to, today = new Date().toLocaleDateString("en-CA")) {
+  const day = (value) => /^\d{4}-\d\d-\d\d$/.test(value ?? "") && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+  if (!day(from) || !day(to)) return { window: null, problem: "" };
+  const problem = from > to ? "The first day comes after the last." : to >= today ? "Pick days that are over. Today is still being counted." : numbersDays(from, to) > 366 ? "Pick a year or less." : "";
+  return { window: problem ? null : `${from}..${to}`, problem };
+}
 const NUMBERS_PER_READ = 20;
 
 /** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for. */
@@ -31850,6 +31873,23 @@ export function numbersFrom(keys, answer) {
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
     engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+}
+/** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.
+ * An id gives way to its name, and a sort order to what it orders. */
+export function numbersSplits(metric, objects = []) {
+  const parts = (metric?.objects ?? []).map((key) => objects.find((object) => object.key === key)?.binding?.fields);
+  if (!parts.length || parts.some((fields) => !fields)) return [];
+  const asked = (metric.dimensions ?? []).filter((name) => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name) && parts.every((fields) => name in fields));
+  return asked.filter((name) => !(name.endsWith("_id") && asked.includes(`${name.slice(0, -3)}_name`)) && !(name.endsWith("_order") && asked.includes(name.slice(0, -6))))
+    .map((name) => ({ id: name, label: numbersName({ label: name.replace(/_(name|id)$/, "") }) }));
+}
+/** A split's rows, biggest first. One the data didn't name says so; one without a value is last and never zero. */
+export function numbersParts(name, answer, metric) {
+  const rows = answer?.result?.values;
+  if (!Array.isArray(rows)) return null;
+  return rows.map((row, at) => { const value = numbersFinite(row.value ?? row[metric?.key]), said = row[name] === true ? "Yes" : row[name] === false ? "No" : String(row[name] ?? "").trim();
+    return { id: `${at}`, label: said || "Not set", quiet: !said, value, text: numbersText(value, metric) }; })
+    .sort((a, b) => (b.value ?? -Infinity) - (a.value ?? -Infinity) || a.label.localeCompare(b.label));
 }
 const numbersFinite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
@@ -31977,7 +32017,7 @@ function numbersStore(call) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), splits: new Map(), busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -31991,7 +32031,7 @@ function numbersStore(call) {
       const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
       if (read !== s.reading) return;
       const result = model.value?.result;
-      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.error = null; s.empty = false; }
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.error = null; s.empty = false; }
       else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
       else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
       if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
@@ -32032,6 +32072,20 @@ function numbersStore(call) {
     await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, draw));
   }
 
+  /** One number for the period on screen, split by one thing. Kept until what the numbers mean is read again. */
+  const splitKey = (s, metric, by) => `${s.window} ${metric.key} ${by}`;
+  async function split(businessId, metric, by, { force = false } = {}) {
+    const s = stateOf(businessId), key = splitKey(s, metric, by), splits = s.splits, window = s.window;
+    if (splits.has(key) && !force) return;
+    const held = { reading: true };
+    splits.set(key, held); emit();
+    const done = (value) => { if (splits.get(key) === held) { splits.set(key, value); emit(); } };
+    try {
+      const answer = await ask("query_metric", { businessId, name: metric.key, window, grain: "total", by: [by] }), rows = numbersParts(by, answer, metric);
+      done(rows ? { rows, cut: answer.result.truncated === true } : { problem: "Black 4 sent an answer this screen can't read." });
+    } catch (error) { done({ problem: dataProblem(error) }); }
+  }
+
   /** The period before, and each day of both, for numbers already read. Extra to the value: if it's refused the value stands alone. */
   async function shape(businessId, keys, held) {
     const { from, to } = held.get(keys[0]), before = numbersBefore(from, to);
@@ -32052,7 +32106,8 @@ function numbersStore(call) {
   }
 
   return {
-    stateOf, load, loadValues,
+    stateOf, load, loadValues, split,
+    splitOf: (businessId, metric, by) => { const s = stateOf(businessId); return s.splits.get(splitKey(s, metric, by)) ?? null; },
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
@@ -32089,7 +32144,34 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
   const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
   const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
-  const Windows = ({ businessId, state }) => h(ui.Tabs, { label: "Period", variant: "segmented", value: state.window, items: NUMBERS_WINDOWS.map(([value, label]) => ({ value, label })), onChange: (window) => void store.setWindow(businessId, window) });
+  const DATES = "dates";
+  /** The period every number here covers: the ones people ask for most, or any two days that are over. */
+  function Windows({ businessId, state }) {
+    const own = state.window.includes("..") ? state.window.split("..") : null, [dates, setDates] = React.useState(null);
+    const picking = dates ?? (own ? { from: own[0], to: own[1] } : null), problem = picking ? numbersDates(picking.from, picking.to).problem : "";
+    const pick = (value) => { if (value === DATES) { const known = [...(state.values.get(state.window)?.values() ?? [])].find((held) => held.from); setDates({ from: known?.from ?? "", to: known?.to ?? "" }); } else { setDates(null); void store.setWindow(businessId, value); } };
+    const set = (patch) => { const next = { ...picking, ...patch }, { window } = numbersDates(next.from, next.to); setDates(next); if (window) void store.setWindow(businessId, window); };
+    const day = (key, label, limits) => h(ui.Input, { type: "date", controlSize: "sm", width: "9.5rem", value: picking[key], "aria-label": label, ...limits, onChange: (event) => set({ [key]: event.target.value }) });
+    return h(ui.Stack, { gap: 2 }, h(ui.Actions, null,
+      h(ui.Pill, { label: "Period", value: picking ? DATES : state.window, options: [...NUMBERS_WINDOWS.map(([id, label]) => ({ id, label })), { id: DATES, label: "Pick the days" }], onChange: pick }),
+      picking ? day("from", "First day", { max: picking.to || undefined }) : null, picking ? ui.Caption("to") : null, picking ? day("to", "Last day", { min: picking.from || undefined }) : null),
+      problem ? ui.Line(problem, { danger: true, role: "alert" }) : null);
+  }
+
+  /** What the number is made of, by whichever of its parts the person picks. */
+  function Parts({ businessId, state, metric }) {
+    const choices = numbersSplits(metric, state.model.objects), [by, setBy] = React.useState(choices[0]?.id ?? null);
+    React.useEffect(() => { if (by) void store.split(businessId, metric, by); }, [by, metric.key, state.window, state.splits.size]);
+    if (!by) return null;
+    const held = store.splitOf(businessId, metric, by), name = choices.find((choice) => choice.id === by)?.label ?? "";
+    return h(ui.Stack, { gap: 3 },
+      h(ui.Actions, null, ui.Strong("Split by"), choices.length > 1 ? h(ui.Pill, { label: "Split by", value: by, options: choices, onChange: setBy }) : ui.Strong(name.toLowerCase())),
+      !held || held.reading ? h(ui.Skeleton, { layout: "list" })
+        : held.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.split(businessId, metric, by, { force: true }) })
+        : !held.rows.length ? ui.Caption("Nothing was counted in this period.")
+        : h(ui.BarList, { key: `${by} ${state.window}`, label: `${numbersName(metric)} by ${name.toLowerCase()}`, items: held.rows }),
+      held?.cut ? ui.Caption("There are more than Black 4 can list here, so some are missing.") : null);
+  }
 
   /** The value's card. Its words are the number's own name and what changed: what it counts is inside. */
   const tile = (state, metric, open) => {
@@ -32152,7 +32234,8 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read ? null : held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
-        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null)
+        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
+        known ? h(Parts, { businessId, state, metric }) : null)
         : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
       h(ui.Callout, { tone: standing.tone === "good" ? "good" : standing.tone === "bad" ? "bad" : "attention", title: standing.label, detail: say,
         action: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),

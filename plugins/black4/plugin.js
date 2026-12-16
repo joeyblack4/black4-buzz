@@ -7531,7 +7531,164 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
   };
 
-  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
+  // Colour carries meaning only: green is good or current, amber needs a person, blue is moving, red is wrong.
+  // Words always stand beside it, so nothing is told by colour alone.
+  const SIGNAL = {
+    good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
+    moving: { tone: "blue", glyph: "refresh" }, ready: { tone: "purple", glyph: "right" },
+    bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", glyph: "alert" },
+    off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
+  };
+  const signal = (tone) => { const held = SIGNAL[tone] ?? SIGNAL.off; return held.tone ? { ...CATEGORICAL[held.tone], glyph: held.glyph } : held; };
+
+  /** A state in one tinted word or two, with its mark. `busy` spins it. */
+  const SignalPill = ({ tone = "off", busy = false, children }) => {
+    const look = signal(tone);
+    return h("span", { "data-buzz-ui": "", className: "text-caption whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", width: "fit-content",
+        padding: "var(--space-half) var(--space-2)", borderRadius: "var(--radius-pill)", fontWeight: 500, background: look.background, color: look.color } },
+      h("span", { "aria-hidden": true, style: { display: "grid", color: look.mark } }, busy ? icon(ICON.loader, 12, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph], 12)), children);
+  };
+
+  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out. */
+  const SignalSummary = ({ label, items = [] }) => {
+    const shown = items.filter((item) => item.count > 0);
+    if (!shown.length) return null;
+    return h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("div", { style: { display: "flex", flexWrap: "wrap", gap: "var(--space-2) var(--space-6)" } }, ...shown.map((item) =>
+        h("span", { key: item.label, style: { display: "inline-flex", alignItems: "baseline", gap: "var(--space-2)" } },
+          h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
+          h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
+            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
+      h("div", { "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
+        ...shown.map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).mark } }))));
+  };
+
+  /** Something that needs this person, tinted so it's seen first. */
+  const Callout = ({ tone = "attention", eyebrow, title, detail, action, onOpen }) => {
+    const look = signal(tone);
+    const body = [
+      h("span", { key: "mark", "aria-hidden": true, style: { flex: "none", display: "grid", marginTop: "2px", color: look.mark } }, icon(ICON[look.glyph], 18)),
+      h("span", { key: "words", style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+        eyebrow ? h("span", { className: "text-caption", style: { fontWeight: 500, color: look.color } }, eyebrow) : null,
+        h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
+        detail ? h("span", { className: "text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, detail) : null,
+        !onOpen && action ? h("span", { style: { paddingTop: "var(--space-1)" } }, action) : null),
+      onOpen ? h("span", { key: "go", "aria-hidden": true, style: { flex: "none", display: "grid", alignSelf: "center", color: look.mark } }, icon(ICON.right, 16)) : null];
+    const style = { display: "flex", alignItems: "flex-start", gap: "var(--space-3)", width: "100%", minWidth: 0, padding: "var(--space-3) var(--space-4)", border: 0, borderRadius: "var(--radius-container)", background: look.background, color: "inherit", textAlign: "start", font: "inherit" };
+    return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
+  };
+
+  /** Cards side by side: two beside a conversation, more when the page is wide. `min`: the narrowest a card reads well at. */
+  const CardGrid = ({ label, min = "13rem", children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(auto-fill, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
+      ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0, display: "grid" } }, child)));
+
+  const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
+  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `action` is the one thing to do from here. */
+  const StatusCard = ({ mark, title, detail, status, action, onOpen }) =>
+    h("div", { "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column" } },
+      h("button", { type: "button", onClick: onOpen, style: { flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-3)", minWidth: 0, padding: "var(--space-4)", paddingBottom: action ? "var(--space-2)" : "var(--space-4)", border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "start", cursor: "pointer" } },
+        h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark, status),
+        h("span", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0 } },
+          h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
+          detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null)),
+      action ? h("div", { style: { padding: "0 var(--space-4) var(--space-4)" } }, action) : null);
+
+  /** A page about one thing: its mark, state and line across the top, with the one thing to do. `title` only when the page's bar doesn't already name it. */
+  const StatusHeader = ({ mark, title, detail, status, action }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-3) var(--space-4)", minWidth: 0 } },
+      mark ? h("span", { style: { flex: "none", display: "grid" } }, mark) : null,
+      h("div", { style: { display: "grid", gap: "var(--space-1)", flex: "1 1 12rem", minWidth: 0 } },
+        h("div", { className: "flex flex-wrap items-center gap-2" }, title ? h("h2", { className: "m-0 text-heading text-standard", style: { overflowWrap: "anywhere" } }, title) : null, status),
+        detail ? h("p", { className: "m-0 text-body-sm text-subtle" }, detail) : null),
+      action ?? null);
+
+  /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
+  const Change = ({ change }) => {
+    const color = change.tone === "good" ? "var(--icon-categorical-green)" : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
+    return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
+      h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);
+  };
+
+  /** A series' shape in a 100 × 100 box. A missing point breaks the line: it is never joined over or drawn as zero. */
+  const plotted = (points, low, high) => {
+    const x = (i) => (points.length > 1 ? (i / (points.length - 1)) * 100 : 50), y = (value) => 100 - ((value - low) / (high - low || 1)) * 100;
+    const runs = []; let run = null;
+    points.forEach((point, i) => { if (point.value === null) { run = null; return; } if (!run) runs.push(run = []); run.push([x(i), y(point.value)]); });
+    const path = (at) => at.map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(2)} ${py.toFixed(2)}`).join("");
+    return { x, y, line: runs.map((at) => (at.length > 1 ? path(at) : `${path(at)}h0.01`)).join(""),
+      area: runs.filter((at) => at.length > 1).map((at) => `${path(at)}L${at.at(-1)[0].toFixed(2)} ${y(Math.max(low, 0)).toFixed(2)}L${at[0][0].toFixed(2)} ${y(Math.max(low, 0)).toFixed(2)}Z`).join("") };
+  };
+  const plotBox = (points) => { const held = points.map((point) => point.value).filter((value) => value !== null); return [Math.min(0, ...held), Math.max(0, ...held)]; };
+  const plotDrawing = (plot, color, width = 2) => h("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": true, style: { position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible" } },
+    h("path", { d: plot.area, fill: color, opacity: 0.12 }),
+    h("path", { d: plot.line, fill: "none", stroke: color, strokeWidth: width, strokeLinecap: "round", strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" }));
+  const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)", boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
+
+  /** One figure as a card: its name, the value, how it moved, and its shape over the period.
+   * `status`: { tone, label } draws a mark beside the name; `note` replaces the change when there's something to say instead. */
+  const StatTile = ({ label, value, change, note, trend, status, quiet = false, onOpen }) => {
+    const points = trend?.filter((point) => point.value !== null).length > 1 ? trend : null, plot = points ? plotted(points, ...plotBox(points)) : null;
+    const last = points ? points.findLastIndex((point) => point.value !== null) : -1, look = status ? signal(status.tone) : null;
+    return h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...cardFrame, display: "flex", flexDirection: "column", width: "100%", padding: 0, font: "inherit", textAlign: "start", cursor: "pointer" } },
+      h("span", { style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-4) var(--space-4) var(--space-3)", minWidth: 0 } },
+        h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } },
+          h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, label),
+          status ? h("span", { role: "img", "aria-label": status.label, title: status.label, style: { flex: "none", display: "grid", color: look.mark } }, icon(ICON[look.glyph], 16)) : null),
+        h("span", { className: quiet ? "text-body text-subtle" : "text-title text-standard", style: { fontWeight: quiet ? undefined : 600, lineHeight: 1.15, overflowWrap: "anywhere" } }, value),
+        h("span", { className: "text-caption text-subtle", style: { minHeight: "1.25rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 var(--space-1h)" } }, note ?? (change ? [h(Change, { key: "change", change }), h("span", { key: "than" }, change.than)] : null))),
+      plot ? h("span", { style: { display: "block", marginTop: "auto", padding: "0 var(--space-4) var(--space-4)" } },
+        h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, "var(--icon-categorical-blue)"), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
+  };
+
+  /** The one number a page is about, with how it moved and one quiet line under it. */
+  const Figure = ({ value, unknown = false, change, caption, badge }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      badge ? h("div", { className: "flex flex-wrap items-center gap-2" }, badge) : null,
+      h("p", { className: unknown ? "m-0 text-title text-subtle" : "m-0 text-standard", style: unknown ? undefined : { fontSize: "3.25rem", lineHeight: 1, fontWeight: 600, letterSpacing: "-0.03em", overflowWrap: "anywhere" } }, value),
+      change ? h("div", { className: "flex flex-wrap items-center gap-2" }, h(Change, { change }), h("span", { className: "text-body-sm text-subtle" }, change.than)) : null,
+      caption ? h("p", { className: "m-0 text-body-sm text-subtle" }, caption) : null);
+
+  /** Round numbers for an axis that reaches `low` and `high`. */
+  const axisTicks = (low, high) => {
+    const span = high - low || 1, rough = span / 3, size = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map((n) => n * size).find((n) => n >= rough);
+    const from = Math.floor(low / step + 1e-9), to = Math.ceil(high / step - 1e-9);
+    return Array.from({ length: Math.max(to - from, 1) + 1 }, (_, i) => Number(((from + i) * step).toPrecision(12)));
+  };
+  /** One number over time. Point at it, or use the arrow keys, to read a day; the same days are in a table below.
+   * `points`: { label, value|null }; `text` prints a value in full, `axis` briefly. */
+  const TrendChart = ({ label, points = [], text = String, axis = text, missing = "No data", table = "See it as a table", valueLabel = "Value" }) => {
+    const [at, setAt] = React.useState(null);
+    const held = points.filter((point) => point.value !== null);
+    if (held.length < 2) return null;
+    const ticks = axisTicks(...plotBox(points)), plot = plotted(points, ticks[0], ticks.at(-1)), last = points.findLastIndex((point) => point.value !== null);
+    const seen = at === null ? null : points[at], clamp = (i) => Math.max(0, Math.min(points.length - 1, i));
+    const point = (event) => { const box = event.currentTarget.getBoundingClientRect(); setAt(clamp(Math.round(((event.clientX - box.left) / (box.width || 1)) * (points.length - 1)))); };
+    const keys = (event) => { const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key]; if (event.key === "Escape") return setAt(null); if (!step) return undefined; event.preventDefault(); return setAt((now) => clamp((now ?? last) + (now === null ? 0 : step))); };
+    const middle = Math.floor((points.length - 1) / 2), tick = { position: "absolute", transform: "translateY(-50%)", insetInlineEnd: 0 };
+    return h("figure", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("div", { style: { display: "flex", gap: "var(--space-3)", paddingTop: "var(--space-3)" } },
+        h("div", { style: { flex: 1, minWidth: 0, display: "grid", gap: "var(--space-2)" } }, h("div", { tabIndex: 0, role: "group", "aria-label": `${label}. Use the left and right arrow keys to read each day.`, onPointerMove: point, onPointerDown: point, onPointerLeave: () => setAt(null), onKeyDown: keys, onBlur: () => setAt(null),
+            style: { position: "relative", height: "11rem", cursor: "crosshair", touchAction: "pan-y" } },
+          ...ticks.map((value) => h("span", { key: value, "aria-hidden": true, style: { position: "absolute", insetInline: 0, top: `${plot.y(value)}%`, borderTop: "1px solid var(--border-standard)" } })),
+          plotDrawing(plot, "var(--icon-categorical-blue)"),
+          seen ? h("span", { "aria-hidden": true, style: { position: "absolute", top: 0, bottom: 0, left: `${plot.x(at)}%`, borderInlineStart: "1px solid var(--text-secondary)", pointerEvents: "none" } }) : null,
+          seen ? (seen.value === null ? null : plotDot(plot.x(at), plot.y(seen.value), 10)) : plotDot(plot.x(last), plot.y(points[last].value), 10),
+          h("span", { role: "status", style: { position: "absolute", top: 0, left: `${at === null ? 0 : plot.x(at)}%`, transform: `translate(${at === null ? 0 : -plot.x(at)}%, -40%)`, pointerEvents: "none", zIndex: 1 } },
+            seen ? h("span", { style: { display: "grid", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-sm)" } },
+              h("strong", { className: "text-label-sm text-standard whitespace-nowrap" }, seen.value === null ? missing : text(seen.value)), h("span", { className: "text-caption text-subtle whitespace-nowrap" }, seen.label)) : null)),
+          h("div", { "aria-hidden": true, className: "text-caption text-subtle", style: { display: "flex", justifyContent: "space-between" } }, h("span", null, points[0].label), points.length > 4 ? h("span", null, points[middle].label) : null, h("span", null, points.at(-1).label))),
+        h("div", { "aria-hidden": true, className: "text-caption text-subtle tabular-nums", style: { position: "relative", flex: "none", height: "11rem" } },
+          // Holds the column as wide as its longest label; the labels themselves sit on their lines.
+          h("span", { style: { visibility: "hidden" } }, ticks.map((value) => axis(value)).reduce((a, b) => (b.length > a.length ? b : a), "")),
+          ...ticks.map((value) => h("span", { key: value, style: { ...tick, top: `${plot.y(value)}%` } }, axis(value))))),
+      h(Disclosure, { title: table }, h(RosterTable, { label, columns: [{ key: "day", label: "Day" }, { key: "value", label: valueLabel, align: "end" }],
+        rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
+  };
+
+  return { SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -31162,10 +31319,57 @@ export function numbersReads(metrics) {
 export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
-  const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
+  const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
     engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
-  const finite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
-  return keys.map((key, i) => [key, { ...base, value: finite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+  return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+}
+const numbersFinite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+const numbersDay = (day, by) => new Date(Date.parse(`${day}T00:00:00Z`) + by * 864e5).toISOString().slice(0, 10);
+const numbersDays = (from, to) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 864e5) + 1;
+/** The same number of days, right before these. Null when the period isn't known. */
+export function numbersBefore(from, to) {
+  const days = numbersDays(from, to);
+  return days > 0 ? { from: numbersDay(from, -days), to: numbersDay(from, -1), days } : null;
+}
+/** Every day of the period with its value, for each number. A day the data says nothing about is null, never zero.
+ * `since`: the first day anything was counted, so a period from before the data began isn't compared with. */
+export function numbersDaily(keys, answer, from, to) {
+  const rows = Array.isArray(answer?.result?.values) ? answer.result.values : [], days = numbersDays(from, to);
+  return keys.map((key, i) => {
+    const held = new Map(rows.map((row) => [String(row.period ?? "").slice(0, 10), numbersFinite(key in row ? row[key] : i === 0 ? row.value : null)]).filter(([, value]) => value !== null));
+    return [key, { since: [...held.keys()].sort()[0] ?? null, points: days > 0 ? Array.from({ length: days }, (_, n) => { const day = numbersDay(from, n); return { day, label: numbersDayLabel(day), value: held.get(day) ?? null }; }) : [] }];
+  });
+}
+const numbersDayLabel = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
+/** Whether the data reaches past the period's last day, on the business's own calendar. Unknown freshness is not a yes. */
+export function numbersComplete(held) {
+  if (!held?.asOf || !held.to || Number.isNaN(Date.parse(held.asOf))) return false;
+  let day; try { day = new Date(held.asOf).toLocaleDateString("en-CA", { timeZone: held.zone || "UTC" }); } catch { day = held.asOf.slice(0, 10); }
+  return day > held.to;
+}
+/** How the period moved against the one before, or why that can't be said fairly: part of either period may be missing. */
+export function numbersChange(held, metric) {
+  if (!held || held.reading || typeof held.value !== "number" || typeof held.before !== "number") return null;
+  const before = numbersBefore(held.from, held.to);
+  if (!before || !numbersComplete(held)) return null;
+  // Data that begins part way through the earlier period would make growth out of nothing.
+  if (!held.since || numbersDays(before.from, held.since) > Math.max(2, before.days * 0.2)) return null;
+  const by = held.value - held.before, share = metric?.format === "percent";
+  if (!share && !held.before) return null;
+  const size = share ? by * 100 : (by / Math.abs(held.before)) * 100, shown = Math.abs(size) < 10 ? Math.round(size * 10) / 10 : Math.round(size);
+  const direction = shown > 0 ? "up" : shown < 0 ? "down" : "flat", good = metric?.direction === "up" ? "up" : metric?.direction === "down" ? "down" : null;
+  const figure = Math.abs(shown).toLocaleString("en-US");
+  return { direction, tone: direction === "flat" || !good ? "even" : direction === good ? "good" : "bad", text: direction === "flat" ? "No change" : `${figure}${share ? " pts" : "%"}`, than: `vs the ${before.days} days before`, before: held.before };
+}
+/** Why a known value has no change beside it, in a person's words. */
+export const numbersNoChange = (held) => (numbersComplete(held) ? "There isn't enough data before this to compare with." : held?.asOf ? "The last days may still be arriving, so it isn't compared yet." : "");
+/** A figure short enough for a card or an axis: "$1.2M". Below a million it is printed in full. */
+export function numbersShort(value, metric, from = 1e6) {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) < from || metric?.format === "percent") return numbersText(value, metric);
+  const money = metric?.format === "currency" || /^(currency|usd)$/i.test(metric?.unit ?? "");
+  return `${value < 0 ? "-" : ""}${money ? "$" : ""}${Math.abs(value).toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 })}`;
 }
 
 export function numbersText(value, metric) {
@@ -31277,7 +31481,7 @@ function numbersStore(call) {
     if (!s.model || (s.values.has(window) && !force)) return;
     const held = new Map(); s.values.set(window, held);
     const current = () => s.values.get(window) === held;
-    const queue = numbersReads(s.model.metrics);
+    const queue = numbersReads(s.model.metrics), shapes = [];
     for (const key of queue.flat()) held.set(key, { reading: true });
     emit();
     const work = async () => {
@@ -31285,6 +31489,7 @@ function numbersStore(call) {
         try {
           const answer = await ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" });
           for (const [key, value] of numbersFrom(keys, answer)) held.set(key, value);
+          shapes.push(keys);
         } catch (error) {
           if (keys.length > 1) queue.push(...keys.map((key) => [key]));
           else held.set(keys[0], { value: null, problem: dataProblem(error) });
@@ -31294,6 +31499,18 @@ function numbersStore(call) {
     };
     // A group refused at the end goes back on the queue, so a worker that found it empty looks again.
     while (queue.length && current()) await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, work));
+    // Every value is on screen before any of them gets its change and its shape.
+    const draw = async () => { for (let keys = shapes.shift(); keys && current(); keys = shapes.shift()) { await shape(businessId, keys, held); if (current()) emit(); } };
+    await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, draw));
+  }
+
+  /** The period before, and each day of both, for numbers already read. Extra to the value: if it's refused the value stands alone. */
+  async function shape(businessId, keys, held) {
+    const { from, to } = held.get(keys[0]), before = numbersBefore(from, to);
+    const read = (window, grain) => ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain });
+    const [earlier, daily] = before ? await Promise.allSettled([read(`${before.from}..${before.to}`, "total"), read(`${before.from}..${to}`, "day")]) : [];
+    const was = new Map(earlier?.value ? numbersFrom(keys, earlier.value) : []), days = new Map(daily?.value ? numbersDaily(keys, daily.value, from, to) : []);
+    for (const key of keys) held.set(key, { ...held.get(key), before: was.get(key)?.value ?? null, since: days.get(key)?.since ?? null, points: days.get(key)?.points ?? [], shaped: true });
   }
 
   /** One change at a time. The list is read again afterwards, so the screen shows what is true. */
@@ -31346,30 +31563,34 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
   const Windows = ({ businessId, state }) => h(ui.Tabs, { label: "Period", variant: "segmented", value: state.window, items: NUMBERS_WINDOWS.map(([value, label]) => ({ value, label })), onChange: (window) => void store.setWindow(businessId, window) });
 
+  /** The value's card. Its words are the number's own name and what changed: what it counts is inside. */
+  const tile = (state, metric, open) => {
+    const held = valueOf(state, metric), standing = numbersStanding(metric), read = held && !held.reading && typeof held.value === "number";
+    return h(ui.StatTile, { key: metric.key, label: numbersName(metric), value: read ? numbersShort(held.value, metric) : shown(held, metric), quiet: !read, trend: held?.points,
+      change: numbersChange(held, metric), status: standing.tone === "unknown" ? undefined : { tone: standing.tone, label: standing.label }, onOpen: () => open({ number: metric.key }) });
+  };
+
   function List({ businessId, state, open, openTab }) {
     const [query, setQuery] = React.useState("");
     const { ready, waiting } = numbersSplit(state.model.metrics), questions = state.questions ?? [];
     const asked = questions.filter((q) => q.state === "open"), answered = questions.filter((q) => q.state !== "open"), found = ready.filter((metric) => numbersMatch(metric, query));
+    // The numbers this business stands behind come first; the rest keep their order.
+    found.sort((a, b) => (numbersStanding(b).tone === "good") - (numbersStanding(a).tone === "good"));
     const thing = (key) => state.model.objects.find((object) => object.key === key)?.plural?.toLowerCase() ?? String(key).replace(/_/g, " ");
     const missing = [...new Set(waiting.flatMap((metric) => metric.unbound_objects ?? []))].map(thing);
-    const questionRow = (q) => h(ui.SelectRow, { key: numbersQuestionId(q), title: q.question,
-      subtitle: q.state === "open" ? (q.affects?.length ? `Changes ${numbersList(q.affects)}` : q.objectLabel) : q.state === "waiting" ? "Answered. Black 4 hasn't applied it yet." : "Answered and applied", onOpen: () => open({ question: numbersQuestionId(q) }) });
+    const answeredRow = (q) => h(ui.SelectRow, { key: numbersQuestionId(q), title: q.question, subtitle: q.state === "waiting" ? "Answered. Black 4 hasn't applied it yet." : "Answered and applied", onOpen: () => open({ question: numbersQuestionId(q) }) });
     return h(ui.Stack, { gap: 4 },
       state.questionsError ? h(ui.Failure, { message: state.questionsError, retry: () => store.load(businessId, { force: true }) }) : null,
-      asked.length && !query ? h(ui.ListGroup, { label: "Only you can answer", count: asked.length, tone: "attention" }, ...asked.map(questionRow)) : null,
+      ...(query ? [] : asked).map((q) => h(ui.Callout, { key: numbersQuestionId(q), eyebrow: "Only you can answer", title: q.question, detail: q.affects?.length ? `Changes ${numbersList(q.affects)}` : q.objectLabel, onOpen: () => open({ question: numbersQuestionId(q) }) })),
       ready.length ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }),
         ready.length > 8 ? h(ui.SearchField, { label: "Find a number", placeholder: "Find a number", value: query, onChange: setQuery }) : null) : null,
-      found.length ? h(ui.ListGroup, { label: "Your numbers", count: found.length }, ...found.map((metric) => {
-        const standing = numbersStanding(metric);
-        return h(ui.SelectRow, { key: metric.key, title: numbersName(metric), meta: shown(valueOf(state, metric), metric), subtitle: metric.description,
-          chips: standing.tone === "unknown" ? undefined : [{ label: standing.label }], onOpen: () => open({ number: metric.key }) });
-      })) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
+      found.length ? h(ui.CardGrid, { label: "Your numbers" }, ...found.map((metric) => tile(state, metric, open))) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
         : h(ui.EmptyState, { glyph: "database", title: "No numbers yet", frame: "none", description: "Black 4 starts counting once a connected tool's data has loaded.",
             action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
       waiting.length && !query ? h(ui.Disclosure, { title: `Waiting for data (${waiting.length})` }, h(ui.Stack, { gap: 2 },
         missing.length ? ui.Paragraph(`These need data that isn't loaded yet: ${numbersList(missing, 8)}.`) : null,
         h(ui.ListGroup, null, ...waiting.map((metric) => h(ui.SelectRow, { key: metric.key, quiet: true, title: numbersName(metric), subtitle: metric.description, onOpen: () => open({ number: metric.key }) }))))) : null,
-      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(questionRow))) : null);
+      answered.length && !query ? h(ui.Disclosure, { title: `Your answers (${answered.length})` }, h(ui.ListGroup, null, ...answered.map(answeredRow))) : null);
   }
 
   /** One figure from the business's own report, for a month that's over, against Black 4's count of the same month. */
@@ -31393,16 +31614,21 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     const uses = (metric.objects ?? []).map((key) => state.model.objects.find((object) => object.key === key)?.plural).filter(Boolean);
     const facts = [
       ["What it counts", metric.description], ["How your business counts it", metric.counting_note], ["Counted from", numbersList(uses, 6)],
-      ["Also called", numbersList(metric.synonyms ?? [], 6)], ["Why it's disputed", metric.verified_status === "disputed" ? metric.dispute_note : ""],
+      ["Also called", numbersList(metric.synonyms ?? [], 6)],
     ].filter(([, text]) => text);
+    const read = held && !held.reading, known = read && typeof held.value === "number", change = numbersChange(held, metric);
+    const quiet = [range ? `${range}.` : "", !read || held.problem ? "" : held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is.",
+      known && held.shaped && !change ? numbersNoChange(held) : ""].filter(Boolean).join(" ");
+    const say = standing.tone === "good" ? "Someone at your business said this is how you count it." : standing.tone === "bad" ? metric.dispute_note || "Agents that look it up see this." : "Is this how your business counts it?";
     return h(ui.Stack, { gap: 4 },
-      ready ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }), ui.Question(shown(held, metric)),
-        held && !held.reading ? ui.Line(held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", range ? `${range}.` : "", held.asOf ? `Data updated ${reviewsTabFormatAge(held.asOf)}.` : "Black 4 doesn't know how fresh this data is."].filter(Boolean).join(" ")) : null)
-        : ui.Paragraph("This can't be counted yet. It needs data that isn't loaded."),
-      h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))),
-      h(ui.Group, null, h(ui.Row, { title: standing.label, description: standing.tone === "good" ? "Someone said this is how your business counts it." : standing.tone === "bad" ? "Agents that look it up see this, with the reason." : "Nobody has said yet whether this is how your business counts it.",
-        trailing: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
-        proof ? h(ui.Row, { title: proof.title, description: proof.text }) : null),
+      ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
+        h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
+          caption: !read ? null : held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
+        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null)
+        : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
+      h(ui.Callout, { tone: standing.tone === "good" ? "good" : standing.tone === "bad" ? "bad" : "attention", title: standing.label, detail: say,
+        action: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
+      proof ? h(ui.Callout, { tone: proof.tone === "unknown" ? "off" : proof.tone, title: proof.title, detail: proof.text }) : null,
       note !== null || comparing || standing.tone === "bad" ? null : h(ui.Actions, null,
         permissions.dispute && (standing.tone !== "good" || (proof?.checkId && !metric.certification?.certified)) ? small("Yes, we count it this way", () => store.confirm(businessId, metric, proof?.checkId), { variant: "prominent", disabled: !!state.busy, loading: busy }) : null,
         permissions.answer && ready ? small("Compare with our report", () => setComparing(true), { disabled: !!state.busy }) : null,
@@ -31411,7 +31637,8 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       note === null || standing.tone === "bad" ? null : h(ui.Stack, { gap: 2 },
         h(ui.TextField, { label: "What looks wrong?", rows: 3, maxLength: 4000, value: note, onChange: setNote, disabled: busy, placeholder: "It should leave out refunded orders" }),
         h(ui.Actions, null, small("Mark as disputed", async () => { if ((await store.dispute(businessId, metric, note)).ok) setNote(null); }, { variant: "prominent", disabled: !note.trim() || !!state.busy, loading: busy }),
-          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))));
+          small("Cancel", () => setNote(null), { variant: "ghost", disabled: busy }))),
+      facts.length ? h(ui.Group, null, ...facts.map(([title, text]) => h(ui.Row, { key: title, title, description: text }))) : null);
   }
 
   function QuestionDetail({ businessId, state, question, open, onDraft }) {
@@ -31723,6 +31950,13 @@ export function dataSourceGroup(source) {
   return source.state === "not_started" ? "ready" : "off";
 }
 
+/** The state in a word or two, for its pill. The line under the name says the rest. */
+const DATA_SIGNALS = Object.freeze({ attention: ["attention", "Needs you"], loading: ["moving", "Loading"], ready: ["ready", "Ready to load"], fresh: ["good", "Up to date"], off: ["off", "Not loading"] });
+export function dataSignal(group, source = null) {
+  const [tone, label] = DATA_SIGNALS[group] ?? DATA_SIGNALS.off;
+  return { tone, label: source?.state === "loaded" && source.nextStep ? "Running late" : label };
+}
+
 /** One line under a source's name. The server's own sentence stands wherever it says more than its state does. */
 export function dataSourceLine(source) {
   const updated = source.lastLandedAt ? `Updated ${reviewsTabFormatAge(source.lastLandedAt)}` : "";
@@ -31740,6 +31974,12 @@ export function dataSourceLine(source) {
     case "paused": return updated ? `Paused. ${updated}.` : "Paused";
     default: return source.message || "Can't be loaded yet";
   }
+}
+
+/** The same line where a pill already says the state: only what it adds. */
+export function dataSourceNote(source) {
+  const line = dataSourceLine(source).replace(/^(Loading now|Running late)\. /, "");
+  return ["Loading now", "Ready to load", "Loaded"].includes(line) ? "" : line;
 }
 
 /** The one thing a person can do here for a source, or null. `tools` means its connection, in Tools. */
@@ -31953,13 +32193,16 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const wanted = query.trim().toLowerCase(), match = (word) => !wanted || String(word ?? "").toLowerCase().includes(wanted);
     const groups = dataGroups(sources.filter((source) => match(source.tool)));
     const links = (exportLinks ?? []).filter((link) => match(link.tool)), fix = wanted ? [] : dataToolsToFix(attention);
-    const row = (source, quiet = false) => h(ui.SelectRow, { key: source.sourceKey, avatar: sourceMark(source), title: source.tool, subtitle: dataSourceLine(source), quiet,
-      // An up-to-date source keeps its button inside, so the list stays calm.
-      trailing: dataSourceGroup(source) === "fresh" || quiet ? undefined : actionButton(props, source), onOpen: () => open({ source: source.sourceKey }) });
-    const exportRow = (link) => h(ui.SelectRow, { key: link.linkId, avatar: mark(link.provider, link.tool), title: link.tool, subtitle: link.message, onOpen: () => open({ link: link.linkId }) });
-    const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone).map(exportRow);
-    const needs = [...groups.attention.map((source) => row(source)), ...linksBy("attention")], moving = [...groups.loading.map((source) => row(source)), ...linksBy("waiting")];
-    const current = [...groups.fresh.map((source) => row(source)), ...linksBy("fresh")];
+    const pill = ({ tone, label }) => h(ui.SignalPill, { tone, busy: tone === "moving" }, label);
+    const card = (source) => h(ui.StatusCard, { key: source.sourceKey, mark: sourceMark(source), title: source.tool, detail: dataSourceNote(source), status: pill(dataSignal(dataSourceGroup(source), source)),
+      // An up-to-date source keeps its button inside, so the page stays calm.
+      action: dataSourceGroup(source) === "fresh" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline"), onOpen: () => open({ source: source.sourceKey }) });
+    const exportCard = (link, group) => h(ui.StatusCard, { key: link.linkId, mark: mark(link.provider, link.tool), title: link.tool, detail: link.message, status: pill(dataSignal(group)), onOpen: () => open({ link: link.linkId }) });
+    const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone);
+    // What needs a person comes first, then what's moving: one grid, in the order it matters.
+    const held = [["attention", "attention"], ["loading", "waiting"], ["ready", null], ["fresh", "fresh"]].map(([group, tone]) => ({ group, sources: groups[group], links: tone ? linksBy(tone) : [] }));
+    const cards = held.flatMap(({ group, sources: rows, links: more }) => [...rows.map(card), ...more.map((link) => exportCard(link, group))]);
+    const summary = [...held.map(({ group, sources: rows, links: more }) => ({ ...dataSignal(group), count: rows.length + more.length })), { ...dataSignal("off"), count: groups.off.length }];
     if (!sources.length && !(exportLinks ?? []).length) {
       return h(ui.EmptyState, { glyph: "database", title: "Nothing is loading yet", frame: "none",
         description: "Connect a tool like your store, ads or CRM, and Black 4 loads its data here every night.",
@@ -31968,38 +32211,35 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     return h(ui.Stack, { gap: 4 },
       state.loadingError ? h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) }) : null,
       warehouseReadable === false ? ui.Line("Black 4 couldn't read the warehouse just now, so some of this may be out of date.", { role: "status" }) : null,
+      wanted ? null : h(ui.SignalSummary, { label: "How your data stands", items: summary }),
+      fix.length ? h(ui.Callout, { title: `${toolsPlural(fix.length, "tool needs", "tools need")} signing in again`, detail: fix.map((a) => toolsName(a.tool)).join(", "), onOpen: openTab ? () => openTab("tools", { businessId, params: {} }) : undefined }) : null,
       sources.length > 8 ? h(ui.SearchField, { label: "Find a source", placeholder: "Find a source", value: query, onChange: setQuery }) : null,
-      needs.length ? h(ui.ListGroup, { label: "Needs attention", count: needs.length, tone: "attention" }, ...needs) : null,
-      fix.length ? h(ui.Actions, null, ui.Line(`${toolsPlural(fix.length, "tool needs", "tools need")} signing in again: ${fix.map((a) => toolsName(a.tool)).join(", ")}.`),
-        openTab ? small("Open Tools", () => openTab("tools", { businessId, params: {} })) : null) : null,
-      moving.length ? h(ui.ListGroup, { label: "On the way", count: moving.length }, ...moving) : null,
-      groups.ready.length ? h(ui.ListGroup, { label: "Ready to load", count: groups.ready.length }, ...groups.ready.map((source) => row(source))) : null,
-      current.length ? h(ui.ListGroup, { label: "Up to date", count: current.length }, ...current) : null,
-      wanted && !needs.length && !moving.length && !groups.ready.length && !current.length && !groups.off.length ? ui.Caption(`No source matches “${query.trim()}”.`) : null,
-      groups.off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Not loading (${groups.off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...groups.off.map((source) => row(source, true)))) : null);
+      cards.length ? h(ui.CardGrid, { label: "Your sources" }, ...cards) : null,
+      wanted && !cards.length && !groups.off.length ? ui.Caption(`No source matches “${query.trim()}”.`) : null,
+      groups.off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Not loading (${groups.off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...groups.off.map((source) => h(ui.SelectRow, { key: source.sourceKey, avatar: sourceMark(source), title: source.tool, subtitle: dataSourceLine(source), quiet: true, onOpen: () => open({ source: source.sourceKey }) })))) : null);
   }
 
   function Places({ businessId, state, open }) {
     if (state.placesError && !state.places) return h(ui.Failure, { message: state.placesError, retry: () => store.load(businessId, { places: true, force: true }) });
     if (!state.places) return h(ui.Skeleton, { layout: "list" });
     const { home, connections } = state.places;
-    return h(ui.ListGroup, { label: "Where your data lives" },
+    return h(ui.Section, { title: "Where your data lives", glyph: "server" }, h(ui.ListGroup, null,
       h(ui.SelectRow, { key: "home", avatar: mark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
         subtitle: home.provisioned ? `Your tools load here every night. Runs on ${dataEngineName(home.engine)}.` : "Set up when your first tool loads.", onOpen: () => open({ place: "home" }) }),
       ...connections.map((c) => { const check = state.checks.get(c.name); return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c),
         subtitle: check ? check.signed_in ? "Connected. Black 4 reads it and never changes it." : "Couldn't sign in" : [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place",
         onOpen: () => open({ place: c.name }) }); }),
-      permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null);
+      permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null));
   }
 
   function SourceDetail(props) {
     const { businessId, state, source, openTab } = props;
-    const choices = source.choices ?? [], more = source.alsoAvailable ?? [];
+    const choices = source.choices ?? [], more = source.alsoAvailable ?? [], group = dataSourceGroup(source);
     const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
       trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: rowMark(source.sourceKey.replace(/--.*$/, ""), source.tool.replace(/\s*\(.*\)$/, "")), title: source.tool, description: dataSourceLine(source),
-        trailing: source.action === "choose" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline") })),
+      h(ui.StatusHeader, { mark: sourceMark(source), detail: dataSourceNote(source), status: h(ui.SignalPill, { tone: dataSignal(group).tone, busy: group === "loading" }, dataSignal(group, source).label),
+        action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "prominent" : "outline") }),
       ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
       source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
       choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
@@ -32140,8 +32380,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           : connection ? h(PlaceDetail, { key: connection.name, ...shared, connection })
           : home ? h(HomeDetail, { home })
           : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
-          : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
-              explorer ? h(ui.Actions, null, small("Explore tables & columns", () => open({ section: "explorer" }), { variant: "outline" })) : null))));
+          : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null))));
   }
   return { DataView };
 }

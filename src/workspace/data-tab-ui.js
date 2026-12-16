@@ -33,13 +33,16 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const wanted = query.trim().toLowerCase(), match = (word) => !wanted || String(word ?? "").toLowerCase().includes(wanted);
     const groups = dataGroups(sources.filter((source) => match(source.tool)));
     const links = (exportLinks ?? []).filter((link) => match(link.tool)), fix = wanted ? [] : dataToolsToFix(attention);
-    const row = (source, quiet = false) => h(ui.SelectRow, { key: source.sourceKey, avatar: sourceMark(source), title: source.tool, subtitle: dataSourceLine(source), quiet,
-      // An up-to-date source keeps its button inside, so the list stays calm.
-      trailing: dataSourceGroup(source) === "fresh" || quiet ? undefined : actionButton(props, source), onOpen: () => open({ source: source.sourceKey }) });
-    const exportRow = (link) => h(ui.SelectRow, { key: link.linkId, avatar: mark(link.provider, link.tool), title: link.tool, subtitle: link.message, onOpen: () => open({ link: link.linkId }) });
-    const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone).map(exportRow);
-    const needs = [...groups.attention.map((source) => row(source)), ...linksBy("attention")], moving = [...groups.loading.map((source) => row(source)), ...linksBy("waiting")];
-    const current = [...groups.fresh.map((source) => row(source)), ...linksBy("fresh")];
+    const pill = ({ tone, label }) => h(ui.SignalPill, { tone, busy: tone === "moving" }, label);
+    const card = (source) => h(ui.StatusCard, { key: source.sourceKey, mark: sourceMark(source), title: source.tool, detail: dataSourceNote(source), status: pill(dataSignal(dataSourceGroup(source), source)),
+      // An up-to-date source keeps its button inside, so the page stays calm.
+      action: dataSourceGroup(source) === "fresh" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline"), onOpen: () => open({ source: source.sourceKey }) });
+    const exportCard = (link, group) => h(ui.StatusCard, { key: link.linkId, mark: mark(link.provider, link.tool), title: link.tool, detail: link.message, status: pill(dataSignal(group)), onOpen: () => open({ link: link.linkId }) });
+    const linksBy = (tone) => links.filter((link) => dataExportTone(link) === tone);
+    // What needs a person comes first, then what's moving: one grid, in the order it matters.
+    const held = [["attention", "attention"], ["loading", "waiting"], ["ready", null], ["fresh", "fresh"]].map(([group, tone]) => ({ group, sources: groups[group], links: tone ? linksBy(tone) : [] }));
+    const cards = held.flatMap(({ group, sources: rows, links: more }) => [...rows.map(card), ...more.map((link) => exportCard(link, group))]);
+    const summary = [...held.map(({ group, sources: rows, links: more }) => ({ ...dataSignal(group), count: rows.length + more.length })), { ...dataSignal("off"), count: groups.off.length }];
     if (!sources.length && !(exportLinks ?? []).length) {
       return h(ui.EmptyState, { glyph: "database", title: "Nothing is loading yet", frame: "none",
         description: "Connect a tool like your store, ads or CRM, and Black 4 loads its data here every night.",
@@ -48,38 +51,35 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     return h(ui.Stack, { gap: 4 },
       state.loadingError ? h(ui.Failure, { message: state.loadingError, retry: () => store.load(businessId, { loading: true, force: true }) }) : null,
       warehouseReadable === false ? ui.Line("Black 4 couldn't read the warehouse just now, so some of this may be out of date.", { role: "status" }) : null,
+      wanted ? null : h(ui.SignalSummary, { label: "How your data stands", items: summary }),
+      fix.length ? h(ui.Callout, { title: `${toolsPlural(fix.length, "tool needs", "tools need")} signing in again`, detail: fix.map((a) => toolsName(a.tool)).join(", "), onOpen: openTab ? () => openTab("tools", { businessId, params: {} }) : undefined }) : null,
       sources.length > 8 ? h(ui.SearchField, { label: "Find a source", placeholder: "Find a source", value: query, onChange: setQuery }) : null,
-      needs.length ? h(ui.ListGroup, { label: "Needs attention", count: needs.length, tone: "attention" }, ...needs) : null,
-      fix.length ? h(ui.Actions, null, ui.Line(`${toolsPlural(fix.length, "tool needs", "tools need")} signing in again: ${fix.map((a) => toolsName(a.tool)).join(", ")}.`),
-        openTab ? small("Open Tools", () => openTab("tools", { businessId, params: {} })) : null) : null,
-      moving.length ? h(ui.ListGroup, { label: "On the way", count: moving.length }, ...moving) : null,
-      groups.ready.length ? h(ui.ListGroup, { label: "Ready to load", count: groups.ready.length }, ...groups.ready.map((source) => row(source))) : null,
-      current.length ? h(ui.ListGroup, { label: "Up to date", count: current.length }, ...current) : null,
-      wanted && !needs.length && !moving.length && !groups.ready.length && !current.length && !groups.off.length ? ui.Caption(`No source matches “${query.trim()}”.`) : null,
-      groups.off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Not loading (${groups.off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...groups.off.map((source) => row(source, true)))) : null);
+      cards.length ? h(ui.CardGrid, { label: "Your sources" }, ...cards) : null,
+      wanted && !cards.length && !groups.off.length ? ui.Caption(`No source matches “${query.trim()}”.`) : null,
+      groups.off.length ? h(ui.Disclosure, { key: wanted ? "found" : "off", title: `Not loading (${groups.off.length})`, defaultOpen: !!wanted }, h(ui.ListGroup, null, ...groups.off.map((source) => h(ui.SelectRow, { key: source.sourceKey, avatar: sourceMark(source), title: source.tool, subtitle: dataSourceLine(source), quiet: true, onOpen: () => open({ source: source.sourceKey }) })))) : null);
   }
 
   function Places({ businessId, state, open }) {
     if (state.placesError && !state.places) return h(ui.Failure, { message: state.placesError, retry: () => store.load(businessId, { places: true, force: true }) });
     if (!state.places) return h(ui.Skeleton, { layout: "list" });
     const { home, connections } = state.places;
-    return h(ui.ListGroup, { label: "Where your data lives" },
+    return h(ui.Section, { title: "Where your data lives", glyph: "server" }, h(ui.ListGroup, null,
       h(ui.SelectRow, { key: "home", avatar: mark(home.engine, dataEngineName(home.engine)), title: "Black 4's warehouse",
         subtitle: home.provisioned ? `Your tools load here every night. Runs on ${dataEngineName(home.engine)}.` : "Set up when your first tool loads.", onOpen: () => open({ place: "home" }) }),
       ...connections.map((c) => { const check = state.checks.get(c.name); return h(ui.SelectRow, { key: c.name, avatar: mark(c.engine, dataEngineName(c.engine)), title: dataPlaceName(c),
         subtitle: check ? check.signed_in ? "Connected. Black 4 reads it and never changes it." : "Couldn't sign in" : [c.connection.database, c.connection.schema].filter(Boolean).join(" · ") || "Read in place",
         onOpen: () => open({ place: c.name }) }); }),
-      permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null);
+      permissions.manage ? h(ui.SelectRow, { key: "new", avatar: mark("snowflake", "Snowflake"), title: "Connect Snowflake", subtitle: "Keep your numbers where they are. Black 4 only reads them.", onOpen: () => open({ view: "snowflake" }) }) : null));
   }
 
   function SourceDetail(props) {
     const { businessId, state, source, openTab } = props;
-    const choices = source.choices ?? [], more = source.alsoAvailable ?? [];
+    const choices = source.choices ?? [], more = source.alsoAvailable ?? [], group = dataSourceGroup(source);
     const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
       trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
     return h(ui.Stack, { gap: 4 },
-      h(ui.Group, null, h(ui.Row, { icon: rowMark(source.sourceKey.replace(/--.*$/, ""), source.tool.replace(/\s*\(.*\)$/, "")), title: source.tool, description: dataSourceLine(source),
-        trailing: source.action === "choose" ? undefined : actionButton(props, source, dataSourceGroup(source) === "attention" ? "prominent" : "outline") })),
+      h(ui.StatusHeader, { mark: sourceMark(source), detail: dataSourceNote(source), status: h(ui.SignalPill, { tone: dataSignal(group).tone, busy: group === "loading" }, dataSignal(group, source).label),
+        action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "prominent" : "outline") }),
       ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
       source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
       choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
@@ -220,8 +220,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           : connection ? h(PlaceDetail, { key: connection.name, ...shared, connection })
           : home ? h(HomeDetail, { home })
           : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All data", () => open({})) })
-          : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null,
-              explorer ? h(ui.Actions, null, small("Explore tables & columns", () => open({ section: "explorer" }), { variant: "outline" })) : null))));
+          : h(ui.Stack, { gap: 4 }, permissions.loading ? h(Loading, shared) : null, permissions.places ? h(Places, shared) : null))));
   }
   return { DataView };
 }

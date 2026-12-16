@@ -90,6 +90,9 @@ is.
 | `Accordion` | `Accordion` (form) items in a `SettingsGroup` | Several questions in one card, any open. |
 | `RosterTable` | Diffs' card, as `ChangeTable` | Column heads in the caption role, a row per entry, each cell a kit part (an agent with its portrait, chips, an action). |
 | `InfoCard` (`number`, `lead`, `tone`), `Chip` (`tone`) | Diffs' card; `ValueChip` on Buzz's categorical pairs (`--surface-categorical-*`, `--text-categorical-*`) | A numbered step with a tinted glyph tile; a tinted chip where colour carries meaning. |
+| `SignalPill`, `SignalSummary`, `Callout` | Buzz's categorical pairs | A state in a word; a list's states as big counts over one split bar; the thing that needs this person. Tones: `good`, `attention`, `moving`, `ready`, `bad`, `off`. |
+| `CardGrid`, `StatusCard`, `StatusHeader` | Buzz's container radius and panel surface | Cards side by side (two beside a conversation); one thing with its logo, state and action; the same across the top of its page. |
+| `StatTile`, `Figure`, `TrendChart` | None: Buzz has no charts | A number as a card; the one number a page is about; that number by day, with a pointer, arrow keys and a table. A missing day is a gap, never a zero. |
 
 A part takes only variants Buzz styles (`VARIANTS` in the kit). Anything else
 draws the default, never an unstyled control.

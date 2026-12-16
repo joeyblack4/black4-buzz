@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped } from "../plugins/black4/plugin.js";
+import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersDaily, numbersChange, numbersComplete, numbersShort } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "numbers-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { numbersStore, numbersScreens };`);
@@ -69,12 +69,13 @@ test("one broken number doesn't hide the others it was read with", async () => {
   const { store, named } = rig({ inspect_warehouse: semantics(metric("a"), metric("b"), metric("c")), get_glossary_questions: { questions: [] },
     query_metric: (args) => { if ([args.name, ...(args.also ?? [])].includes("b")) throw new Error("b is broken"); return answer({ [args.name]: 7 }); } });
   await store.load("larkfield"); await store.loadValues("larkfield");
-  const values = store.stateOf("larkfield").values.get("last_30_days");
+  const values = store.stateOf("larkfield").values.get("last_30_days"), totals = () => named("query_metric").filter((args) => args.window === "last_30_days").length;
   assert.equal(values.get("a").value, 7); assert.equal(values.get("c").value, 7);
   assert.equal(values.get("b").problem, "b is broken");
-  assert.equal(named("query_metric").length, 4, "once together, then once each");
+  assert.equal(totals(), 4, "once together, then once each");
+  assert.equal(named("query_metric").filter((args) => args.name === "b" && args.window !== "last_30_days").length, 0, "a number that couldn't be read isn't asked for its days");
   await store.loadValues("larkfield");
-  assert.equal(named("query_metric").length, 4, "a period already read isn't asked for again");
+  assert.equal(totals(), 4, "a period already read isn't asked for again");
 });
 
 test("switching the period keeps each period's answers apart", async () => {
@@ -171,4 +172,67 @@ test("comparing with a report sends the month and the figure, and confirms nothi
   assert.deepEqual(view.named("record_metric_check"), [{ businessId: "larkfield", name: "leads", period: second.id, theirs: 0.125, report: "Finance report" }]);
   assert.equal(view.named("confirm_warehouse_definition").length, 0);
   assert.doesNotMatch(await detail({}, { view: true, answer: false, dispute: true }).text(), /Compare with our report/);
+});
+
+const held = (over = {}) => ({ value: 110, before: 100, from: "2026-11-15", to: "2026-12-14", zone: "America/Los_Angeles", asOf: "2026-12-15T11:00:00Z", since: "2026-10-16", ...over });
+test("a period is compared with the same number of days right before it", () => {
+  assert.deepEqual(numbersBefore("2026-11-15", "2026-12-14"), { from: "2026-10-16", to: "2026-11-14", days: 30 });
+  assert.equal(numbersBefore(null, null), null);
+  const up = { direction: "up" }, down = { direction: "down" };
+  assert.deepEqual(numbersChange(held(), up), { direction: "up", tone: "good", text: "10%", than: "vs the 30 days before", before: 100 });
+  assert.equal(numbersChange(held(), down).tone, "bad", "a cost that rose isn't good news");
+  assert.equal(numbersChange(held({ value: 90 }), down).tone, "good");
+  assert.equal(numbersChange(held(), { direction: "neutral" }).tone, "even");
+  assert.deepEqual([numbersChange(held({ value: 100.01 }), up).text, numbersChange(held({ value: 100.01 }), up).tone], ["No change", "even"]);
+  assert.equal(numbersChange(held({ value: 0.35, before: 0.33 }), { ...up, format: "percent" }).text, "2 pts");
+});
+
+test("no change is claimed when either period may be missing days", () => {
+  const up = { direction: "up" };
+  assert.equal(numbersChange(held({ asOf: "2026-12-14T20:00:00Z" }), up), null, "the last day hasn't finished arriving");
+  assert.equal(numbersComplete(held({ asOf: "2026-12-15T05:00:00Z" })), false, "still the 14th where the business is");
+  assert.equal(numbersChange(held({ asOf: null }), up), null, "unknown freshness");
+  assert.equal(numbersChange(held({ since: "2026-11-05" }), up), null, "the data began part way through the earlier period");
+  assert.equal(numbersChange(held({ since: null }), up), null);
+  assert.equal(numbersChange(held({ before: 0 }), up), null); assert.equal(numbersChange(held({ before: null }), up), null); assert.equal(numbersChange(held({ value: null }), up), null);
+});
+
+test("a day the data says nothing about is a gap, not a zero", () => {
+  const rows = { result: { values: [{ period: "2026-12-10", value: 5, a: 5, b: 0 }, { period: "2026-12-13T00:00:00", value: 7, a: 7, b: null }, { period: "2026-11-01", value: 1, a: 1, b: 2 }] } };
+  const days = Object.fromEntries(numbersDaily(["a", "b"], rows, "2026-12-10", "2026-12-13"));
+  assert.deepEqual(days.a.points.map((p) => p.value), [5, null, null, 7]);
+  assert.deepEqual(days.b.points.map((p) => p.value), [0, null, null, null], "a real zero stays a zero");
+  assert.equal(days.a.since, "2026-11-01"); assert.equal(days.a.points[0].label, "Dec 10");
+});
+
+test("long figures are shortened only where they wouldn't fit", () => {
+  assert.equal(numbersShort(184230, { format: "currency" }), "$184,230"); assert.equal(numbersShort(1240000, { format: "currency" }), "$1.2M");
+  assert.equal(numbersShort(-1240000, { unit: "usd" }), "-$1.2M"); assert.equal(numbersShort(20000, {}, 1e4), "20K"); assert.equal(numbersShort(null, {}), "Unknown");
+});
+
+/** Answers as Black 4 does: 10 a day, 8 a day before that, nothing on Dec 10. */
+const counted = ({ name, also = [], window, grain }) => {
+  const [from, to] = window === "last_30_days" ? ["2026-11-15", "2026-12-14"] : window.split(".."), keys = [name, ...also], each = (value) => Object.fromEntries(keys.map((key) => [key, value]));
+  const days = []; for (let at = Date.parse(from); at <= Date.parse(to); at += 864e5) days.push(new Date(at).toISOString().slice(0, 10));
+  return { result: { window: { start: from, end: to, timezone: "UTC" }, datasets: [{ freshness_as_of: "2026-12-15T09:00:00Z" }],
+    values: grain === "day" ? days.filter((day) => day !== "2026-12-10").map((period) => ({ period, ...each(period < "2026-11-15" ? 8 : 10) })) : [each(window === "last_30_days" ? 290 : 240)] } };
+};
+test("the list shows each number's figure and change, and its page every day", async () => {
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("leads", "order", { direction: "up" }), metric("orders", "order", { verified_status: "business_confirmed" })), get_glossary_questions: { questions: [{ object: "order", questionId: "gift", question: "Do gift cards count?", state: "open", affects: ["Leads"] }] }, query_metric: counted });
+  const opened = [], at = (place) => drawn((react) => numbersScreens(react, store, { permissions: { view: true, answer: true, dispute: true } }).NumbersSection, { businessId: "larkfield", place, open: (next) => opened.push(next), onDraft() {} });
+  await store.load("larkfield"); await store.loadValues("larkfield");
+  const list = await at({ section: "numbers" }).text();
+  assert.match(list, /Only you can answer \| Do gift cards count\?/); assert.match(list, /Orders \| 290.*Leads \| 290 \| 21% \| vs the 30 days before/, "confirmed numbers come first");
+  assert.deepEqual(named("query_metric").map((args) => [args.window, args.grain]), [["last_30_days", "total"], ["2026-10-16..2026-11-14", "total"], ["2026-10-16..2026-12-14", "day"]], "one read for the values, one for the period before, one for the days");
+  const page = at({ section: "numbers", number: "leads" });
+  assert.match(await page.text(), /290 \| 21% \| vs the 30 days before \(240\)/);
+  await page.click("See every day");
+  assert.match(await page.text(), /Dec 10 \| No data \| Dec 9 \| 10/);
+});
+
+test("a number whose days can't be read still shows its value", async () => {
+  const { store } = rig({ inspect_warehouse: semantics(metric("a")), get_glossary_questions: { questions: [] }, query_metric: (args) => { if (args.window !== "last_30_days") throw new Error("no days"); return counted(args); } });
+  await store.load("larkfield"); await store.loadValues("larkfield");
+  const a = store.stateOf("larkfield").values.get("last_30_days").get("a");
+  assert.deepEqual([a.value, a.before, a.points, a.problem], [290, null, [], undefined]);
 });

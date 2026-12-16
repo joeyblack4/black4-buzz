@@ -5,11 +5,12 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { dataPermissions, dataSourceGroup, dataSourceLine, dataSourceAction, dataGroups, dataToolsToFix, dataSetName, dataExportTone, dataPlaceName, dataNewPlaceName, dataSetupSql, dataProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { drawn } from "./drawn.mjs";
+import { dataPermissions, dataSourceGroup, dataSourceLine, dataSourceNote, dataSignal, dataSourceAction, dataGroups, dataToolsToFix, dataSetName, dataExportTone, dataPlaceName, dataNewPlaceName, dataSetupSql, dataProblem, workspaceCall } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "data-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { dataTabStore };`);
-const { dataTabStore } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { dataTabStore, dataTabScreens };`);
+const { dataTabStore, dataTabScreens } = await import(pathToFileURL(copy));
 
 const source = (sourceKey, state, over = {}) => ({ sourceKey, connectionId: `connection-${sourceKey}`, tool: sourceKey, state, message: `${sourceKey} says so.`, nextStep: null, action: null,
   choices: [], alsoAvailable: [], load: null, lastLandedAt: null, landed: [], detail: null, ...over });
@@ -149,4 +150,17 @@ test("data changes name Buzz as the tool used, and take no person's name as inpu
   for (const [, args] of sent) { assert.equal(args.agent, "Black 4 in Buzz"); assert.equal("requestedBy" in args, false); }
   await assert.rejects(call("start_warehouse_loading", { businessId: "other", sourceKey: "hubspot" }));
   assert.equal(sent.length, 2);
+});
+
+test("every source says its state once, and the top of the page counts them", async () => {
+  const late = source("ahrefs", "loaded", { nextStep: "Sync it now", lastLandedAt: new Date(Date.now() - 36e5).toISOString(), action: "sync_now" });
+  assert.deepEqual([dataSignal("attention", late).label, dataSourceNote(late)], ["Running late", "Updated 1 hour ago."]);
+  assert.deepEqual([dataSourceNote(source("a", "loading")), dataSourceNote(source("a", "not_started"))], ["", ""]);
+  const { store } = rig({ get_warehouse_loading: loading(late, source("crm", "needs_reconnect", { action: "reconnect" }), source("ga4", "loading"), source("old", "paused"), source("zoho", "loaded", { action: "sync_now" })) });
+  const opened = [], view = drawn((react) => dataTabScreens(react, store, { permissions: { loading: true, places: false, manage: true, staff: false } }).DataView, { businessId: "larkfield", openTab: (...args) => opened.push(args) });
+  const words = await view.text();
+  assert.match(words, /2 \| Needs you \| 1 \| Loading \| 1 \| Up to date \| 1 \| Not loading/);
+  assert.match(words, /Running late \| ahrefs.*Needs you \| crm.*Loading \| ga4.*Up to date \| zoho/, "what needs a person comes first");
+  assert.equal((words.match(/Update now/g) ?? []).length, 1, "an up-to-date source keeps its button inside");
+  await view.click("Reconnect"); assert.deepEqual(opened, [["tools", { businessId: "larkfield", params: { tool: "connection-crm" } }]]);
 });

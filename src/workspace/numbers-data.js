@@ -40,7 +40,7 @@ function numbersStore(call) {
     if (!s.model || (s.values.has(window) && !force)) return;
     const held = new Map(); s.values.set(window, held);
     const current = () => s.values.get(window) === held;
-    const queue = numbersReads(s.model.metrics);
+    const queue = numbersReads(s.model.metrics), shapes = [];
     for (const key of queue.flat()) held.set(key, { reading: true });
     emit();
     const work = async () => {
@@ -48,6 +48,7 @@ function numbersStore(call) {
         try {
           const answer = await ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" });
           for (const [key, value] of numbersFrom(keys, answer)) held.set(key, value);
+          shapes.push(keys);
         } catch (error) {
           if (keys.length > 1) queue.push(...keys.map((key) => [key]));
           else held.set(keys[0], { value: null, problem: dataProblem(error) });
@@ -57,6 +58,18 @@ function numbersStore(call) {
     };
     // A group refused at the end goes back on the queue, so a worker that found it empty looks again.
     while (queue.length && current()) await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, work));
+    // Every value is on screen before any of them gets its change and its shape.
+    const draw = async () => { for (let keys = shapes.shift(); keys && current(); keys = shapes.shift()) { await shape(businessId, keys, held); if (current()) emit(); } };
+    await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, draw));
+  }
+
+  /** The period before, and each day of both, for numbers already read. Extra to the value: if it's refused the value stands alone. */
+  async function shape(businessId, keys, held) {
+    const { from, to } = held.get(keys[0]), before = numbersBefore(from, to);
+    const read = (window, grain) => ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain });
+    const [earlier, daily] = before ? await Promise.allSettled([read(`${before.from}..${before.to}`, "total"), read(`${before.from}..${to}`, "day")]) : [];
+    const was = new Map(earlier?.value ? numbersFrom(keys, earlier.value) : []), days = new Map(daily?.value ? numbersDaily(keys, daily.value, from, to) : []);
+    for (const key of keys) held.set(key, { ...held.get(key), before: was.get(key)?.value ?? null, since: days.get(key)?.since ?? null, points: days.get(key)?.points ?? [], shaped: true });
   }
 
   /** One change at a time. The list is read again afterwards, so the screen shows what is true. */

@@ -2593,7 +2593,164 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
   };
 
-  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
+  // Colour carries meaning only: green is good or current, amber needs a person, blue is moving, red is wrong.
+  // Words always stand beside it, so nothing is told by colour alone.
+  const SIGNAL = {
+    good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
+    moving: { tone: "blue", glyph: "refresh" }, ready: { tone: "purple", glyph: "right" },
+    bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", glyph: "alert" },
+    off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
+  };
+  const signal = (tone) => { const held = SIGNAL[tone] ?? SIGNAL.off; return held.tone ? { ...CATEGORICAL[held.tone], glyph: held.glyph } : held; };
+
+  /** A state in one tinted word or two, with its mark. `busy` spins it. */
+  const SignalPill = ({ tone = "off", busy = false, children }) => {
+    const look = signal(tone);
+    return h("span", { "data-buzz-ui": "", className: "text-caption whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", width: "fit-content",
+        padding: "var(--space-half) var(--space-2)", borderRadius: "var(--radius-pill)", fontWeight: 500, background: look.background, color: look.color } },
+      h("span", { "aria-hidden": true, style: { display: "grid", color: look.mark } }, busy ? icon(ICON.loader, 12, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph], 12)), children);
+  };
+
+  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out. */
+  const SignalSummary = ({ label, items = [] }) => {
+    const shown = items.filter((item) => item.count > 0);
+    if (!shown.length) return null;
+    return h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("div", { style: { display: "flex", flexWrap: "wrap", gap: "var(--space-2) var(--space-6)" } }, ...shown.map((item) =>
+        h("span", { key: item.label, style: { display: "inline-flex", alignItems: "baseline", gap: "var(--space-2)" } },
+          h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
+          h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
+            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
+      h("div", { "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
+        ...shown.map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).mark } }))));
+  };
+
+  /** Something that needs this person, tinted so it's seen first. */
+  const Callout = ({ tone = "attention", eyebrow, title, detail, action, onOpen }) => {
+    const look = signal(tone);
+    const body = [
+      h("span", { key: "mark", "aria-hidden": true, style: { flex: "none", display: "grid", marginTop: "2px", color: look.mark } }, icon(ICON[look.glyph], 18)),
+      h("span", { key: "words", style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+        eyebrow ? h("span", { className: "text-caption", style: { fontWeight: 500, color: look.color } }, eyebrow) : null,
+        h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
+        detail ? h("span", { className: "text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, detail) : null,
+        !onOpen && action ? h("span", { style: { paddingTop: "var(--space-1)" } }, action) : null),
+      onOpen ? h("span", { key: "go", "aria-hidden": true, style: { flex: "none", display: "grid", alignSelf: "center", color: look.mark } }, icon(ICON.right, 16)) : null];
+    const style = { display: "flex", alignItems: "flex-start", gap: "var(--space-3)", width: "100%", minWidth: 0, padding: "var(--space-3) var(--space-4)", border: 0, borderRadius: "var(--radius-container)", background: look.background, color: "inherit", textAlign: "start", font: "inherit" };
+    return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
+  };
+
+  /** Cards side by side: two beside a conversation, more when the page is wide. `min`: the narrowest a card reads well at. */
+  const CardGrid = ({ label, min = "13rem", children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(auto-fill, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
+      ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0, display: "grid" } }, child)));
+
+  const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
+  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `action` is the one thing to do from here. */
+  const StatusCard = ({ mark, title, detail, status, action, onOpen }) =>
+    h("div", { "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column" } },
+      h("button", { type: "button", onClick: onOpen, style: { flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-3)", minWidth: 0, padding: "var(--space-4)", paddingBottom: action ? "var(--space-2)" : "var(--space-4)", border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "start", cursor: "pointer" } },
+        h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark, status),
+        h("span", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0 } },
+          h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
+          detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null)),
+      action ? h("div", { style: { padding: "0 var(--space-4) var(--space-4)" } }, action) : null);
+
+  /** A page about one thing: its mark, state and line across the top, with the one thing to do. `title` only when the page's bar doesn't already name it. */
+  const StatusHeader = ({ mark, title, detail, status, action }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-3) var(--space-4)", minWidth: 0 } },
+      mark ? h("span", { style: { flex: "none", display: "grid" } }, mark) : null,
+      h("div", { style: { display: "grid", gap: "var(--space-1)", flex: "1 1 12rem", minWidth: 0 } },
+        h("div", { className: "flex flex-wrap items-center gap-2" }, title ? h("h2", { className: "m-0 text-heading text-standard", style: { overflowWrap: "anywhere" } }, title) : null, status),
+        detail ? h("p", { className: "m-0 text-body-sm text-subtle" }, detail) : null),
+      action ?? null);
+
+  /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
+  const Change = ({ change }) => {
+    const color = change.tone === "good" ? "var(--icon-categorical-green)" : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
+    return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
+      h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);
+  };
+
+  /** A series' shape in a 100 × 100 box. A missing point breaks the line: it is never joined over or drawn as zero. */
+  const plotted = (points, low, high) => {
+    const x = (i) => (points.length > 1 ? (i / (points.length - 1)) * 100 : 50), y = (value) => 100 - ((value - low) / (high - low || 1)) * 100;
+    const runs = []; let run = null;
+    points.forEach((point, i) => { if (point.value === null) { run = null; return; } if (!run) runs.push(run = []); run.push([x(i), y(point.value)]); });
+    const path = (at) => at.map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(2)} ${py.toFixed(2)}`).join("");
+    return { x, y, line: runs.map((at) => (at.length > 1 ? path(at) : `${path(at)}h0.01`)).join(""),
+      area: runs.filter((at) => at.length > 1).map((at) => `${path(at)}L${at.at(-1)[0].toFixed(2)} ${y(Math.max(low, 0)).toFixed(2)}L${at[0][0].toFixed(2)} ${y(Math.max(low, 0)).toFixed(2)}Z`).join("") };
+  };
+  const plotBox = (points) => { const held = points.map((point) => point.value).filter((value) => value !== null); return [Math.min(0, ...held), Math.max(0, ...held)]; };
+  const plotDrawing = (plot, color, width = 2) => h("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": true, style: { position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible" } },
+    h("path", { d: plot.area, fill: color, opacity: 0.12 }),
+    h("path", { d: plot.line, fill: "none", stroke: color, strokeWidth: width, strokeLinecap: "round", strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" }));
+  const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)", boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
+
+  /** One figure as a card: its name, the value, how it moved, and its shape over the period.
+   * `status`: { tone, label } draws a mark beside the name; `note` replaces the change when there's something to say instead. */
+  const StatTile = ({ label, value, change, note, trend, status, quiet = false, onOpen }) => {
+    const points = trend?.filter((point) => point.value !== null).length > 1 ? trend : null, plot = points ? plotted(points, ...plotBox(points)) : null;
+    const last = points ? points.findLastIndex((point) => point.value !== null) : -1, look = status ? signal(status.tone) : null;
+    return h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...cardFrame, display: "flex", flexDirection: "column", width: "100%", padding: 0, font: "inherit", textAlign: "start", cursor: "pointer" } },
+      h("span", { style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-4) var(--space-4) var(--space-3)", minWidth: 0 } },
+        h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } },
+          h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, label),
+          status ? h("span", { role: "img", "aria-label": status.label, title: status.label, style: { flex: "none", display: "grid", color: look.mark } }, icon(ICON[look.glyph], 16)) : null),
+        h("span", { className: quiet ? "text-body text-subtle" : "text-title text-standard", style: { fontWeight: quiet ? undefined : 600, lineHeight: 1.15, overflowWrap: "anywhere" } }, value),
+        h("span", { className: "text-caption text-subtle", style: { minHeight: "1.25rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 var(--space-1h)" } }, note ?? (change ? [h(Change, { key: "change", change }), h("span", { key: "than" }, change.than)] : null))),
+      plot ? h("span", { style: { display: "block", marginTop: "auto", padding: "0 var(--space-4) var(--space-4)" } },
+        h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, "var(--icon-categorical-blue)"), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
+  };
+
+  /** The one number a page is about, with how it moved and one quiet line under it. */
+  const Figure = ({ value, unknown = false, change, caption, badge }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      badge ? h("div", { className: "flex flex-wrap items-center gap-2" }, badge) : null,
+      h("p", { className: unknown ? "m-0 text-title text-subtle" : "m-0 text-standard", style: unknown ? undefined : { fontSize: "3.25rem", lineHeight: 1, fontWeight: 600, letterSpacing: "-0.03em", overflowWrap: "anywhere" } }, value),
+      change ? h("div", { className: "flex flex-wrap items-center gap-2" }, h(Change, { change }), h("span", { className: "text-body-sm text-subtle" }, change.than)) : null,
+      caption ? h("p", { className: "m-0 text-body-sm text-subtle" }, caption) : null);
+
+  /** Round numbers for an axis that reaches `low` and `high`. */
+  const axisTicks = (low, high) => {
+    const span = high - low || 1, rough = span / 3, size = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map((n) => n * size).find((n) => n >= rough);
+    const from = Math.floor(low / step + 1e-9), to = Math.ceil(high / step - 1e-9);
+    return Array.from({ length: Math.max(to - from, 1) + 1 }, (_, i) => Number(((from + i) * step).toPrecision(12)));
+  };
+  /** One number over time. Point at it, or use the arrow keys, to read a day; the same days are in a table below.
+   * `points`: { label, value|null }; `text` prints a value in full, `axis` briefly. */
+  const TrendChart = ({ label, points = [], text = String, axis = text, missing = "No data", table = "See it as a table", valueLabel = "Value" }) => {
+    const [at, setAt] = React.useState(null);
+    const held = points.filter((point) => point.value !== null);
+    if (held.length < 2) return null;
+    const ticks = axisTicks(...plotBox(points)), plot = plotted(points, ticks[0], ticks.at(-1)), last = points.findLastIndex((point) => point.value !== null);
+    const seen = at === null ? null : points[at], clamp = (i) => Math.max(0, Math.min(points.length - 1, i));
+    const point = (event) => { const box = event.currentTarget.getBoundingClientRect(); setAt(clamp(Math.round(((event.clientX - box.left) / (box.width || 1)) * (points.length - 1)))); };
+    const keys = (event) => { const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key]; if (event.key === "Escape") return setAt(null); if (!step) return undefined; event.preventDefault(); return setAt((now) => clamp((now ?? last) + (now === null ? 0 : step))); };
+    const middle = Math.floor((points.length - 1) / 2), tick = { position: "absolute", transform: "translateY(-50%)", insetInlineEnd: 0 };
+    return h("figure", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("div", { style: { display: "flex", gap: "var(--space-3)", paddingTop: "var(--space-3)" } },
+        h("div", { style: { flex: 1, minWidth: 0, display: "grid", gap: "var(--space-2)" } }, h("div", { tabIndex: 0, role: "group", "aria-label": `${label}. Use the left and right arrow keys to read each day.`, onPointerMove: point, onPointerDown: point, onPointerLeave: () => setAt(null), onKeyDown: keys, onBlur: () => setAt(null),
+            style: { position: "relative", height: "11rem", cursor: "crosshair", touchAction: "pan-y" } },
+          ...ticks.map((value) => h("span", { key: value, "aria-hidden": true, style: { position: "absolute", insetInline: 0, top: `${plot.y(value)}%`, borderTop: "1px solid var(--border-standard)" } })),
+          plotDrawing(plot, "var(--icon-categorical-blue)"),
+          seen ? h("span", { "aria-hidden": true, style: { position: "absolute", top: 0, bottom: 0, left: `${plot.x(at)}%`, borderInlineStart: "1px solid var(--text-secondary)", pointerEvents: "none" } }) : null,
+          seen ? (seen.value === null ? null : plotDot(plot.x(at), plot.y(seen.value), 10)) : plotDot(plot.x(last), plot.y(points[last].value), 10),
+          h("span", { role: "status", style: { position: "absolute", top: 0, left: `${at === null ? 0 : plot.x(at)}%`, transform: `translate(${at === null ? 0 : -plot.x(at)}%, -40%)`, pointerEvents: "none", zIndex: 1 } },
+            seen ? h("span", { style: { display: "grid", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-sm)" } },
+              h("strong", { className: "text-label-sm text-standard whitespace-nowrap" }, seen.value === null ? missing : text(seen.value)), h("span", { className: "text-caption text-subtle whitespace-nowrap" }, seen.label)) : null)),
+          h("div", { "aria-hidden": true, className: "text-caption text-subtle", style: { display: "flex", justifyContent: "space-between" } }, h("span", null, points[0].label), points.length > 4 ? h("span", null, points[middle].label) : null, h("span", null, points.at(-1).label))),
+        h("div", { "aria-hidden": true, className: "text-caption text-subtle tabular-nums", style: { position: "relative", flex: "none", height: "11rem" } },
+          // Holds the column as wide as its longest label; the labels themselves sit on their lines.
+          h("span", { style: { visibility: "hidden" } }, ticks.map((value) => axis(value)).reduce((a, b) => (b.length > a.length ? b : a), "")),
+          ...ticks.map((value) => h("span", { key: value, style: { ...tick, top: `${plot.y(value)}%` } }, axis(value))))),
+      h(Disclosure, { title: table }, h(RosterTable, { label, columns: [{ key: "day", label: "Day" }, { key: "value", label: valueLabel, align: "end" }],
+        rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
+  };
+
+  return { SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,

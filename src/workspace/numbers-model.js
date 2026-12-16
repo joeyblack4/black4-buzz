@@ -39,10 +39,57 @@ export function numbersReads(metrics) {
 export function numbersFrom(keys, answer) {
   const result = answer?.result ?? {}, row = result.values?.[0] ?? {}, sets = result.datasets ?? [];
   const fresh = sets.map((set) => set.freshness_as_of).filter(Boolean).sort();
-  const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
+  const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
     engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
-  const finite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
-  return keys.map((key, i) => [key, { ...base, value: finite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+  return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+}
+const numbersFinite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+const numbersDay = (day, by) => new Date(Date.parse(`${day}T00:00:00Z`) + by * 864e5).toISOString().slice(0, 10);
+const numbersDays = (from, to) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 864e5) + 1;
+/** The same number of days, right before these. Null when the period isn't known. */
+export function numbersBefore(from, to) {
+  const days = numbersDays(from, to);
+  return days > 0 ? { from: numbersDay(from, -days), to: numbersDay(from, -1), days } : null;
+}
+/** Every day of the period with its value, for each number. A day the data says nothing about is null, never zero.
+ * `since`: the first day anything was counted, so a period from before the data began isn't compared with. */
+export function numbersDaily(keys, answer, from, to) {
+  const rows = Array.isArray(answer?.result?.values) ? answer.result.values : [], days = numbersDays(from, to);
+  return keys.map((key, i) => {
+    const held = new Map(rows.map((row) => [String(row.period ?? "").slice(0, 10), numbersFinite(key in row ? row[key] : i === 0 ? row.value : null)]).filter(([, value]) => value !== null));
+    return [key, { since: [...held.keys()].sort()[0] ?? null, points: days > 0 ? Array.from({ length: days }, (_, n) => { const day = numbersDay(from, n); return { day, label: numbersDayLabel(day), value: held.get(day) ?? null }; }) : [] }];
+  });
+}
+const numbersDayLabel = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
+/** Whether the data reaches past the period's last day, on the business's own calendar. Unknown freshness is not a yes. */
+export function numbersComplete(held) {
+  if (!held?.asOf || !held.to || Number.isNaN(Date.parse(held.asOf))) return false;
+  let day; try { day = new Date(held.asOf).toLocaleDateString("en-CA", { timeZone: held.zone || "UTC" }); } catch { day = held.asOf.slice(0, 10); }
+  return day > held.to;
+}
+/** How the period moved against the one before, or why that can't be said fairly: part of either period may be missing. */
+export function numbersChange(held, metric) {
+  if (!held || held.reading || typeof held.value !== "number" || typeof held.before !== "number") return null;
+  const before = numbersBefore(held.from, held.to);
+  if (!before || !numbersComplete(held)) return null;
+  // Data that begins part way through the earlier period would make growth out of nothing.
+  if (!held.since || numbersDays(before.from, held.since) > Math.max(2, before.days * 0.2)) return null;
+  const by = held.value - held.before, share = metric?.format === "percent";
+  if (!share && !held.before) return null;
+  const size = share ? by * 100 : (by / Math.abs(held.before)) * 100, shown = Math.abs(size) < 10 ? Math.round(size * 10) / 10 : Math.round(size);
+  const direction = shown > 0 ? "up" : shown < 0 ? "down" : "flat", good = metric?.direction === "up" ? "up" : metric?.direction === "down" ? "down" : null;
+  const figure = Math.abs(shown).toLocaleString("en-US");
+  return { direction, tone: direction === "flat" || !good ? "even" : direction === good ? "good" : "bad", text: direction === "flat" ? "No change" : `${figure}${share ? " pts" : "%"}`, than: `vs the ${before.days} days before`, before: held.before };
+}
+/** Why a known value has no change beside it, in a person's words. */
+export const numbersNoChange = (held) => (numbersComplete(held) ? "There isn't enough data before this to compare with." : held?.asOf ? "The last days may still be arriving, so it isn't compared yet." : "");
+/** A figure short enough for a card or an axis: "$1.2M". Below a million it is printed in full. */
+export function numbersShort(value, metric, from = 1e6) {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) < from || metric?.format === "percent") return numbersText(value, metric);
+  const money = metric?.format === "currency" || /^(currency|usd)$/i.test(metric?.unit ?? "");
+  return `${value < 0 ? "-" : ""}${money ? "$" : ""}${Math.abs(value).toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 })}`;
 }
 
 export function numbersText(value, metric) {

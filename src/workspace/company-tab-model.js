@@ -3,7 +3,7 @@
 // only chooses what to show and checks what is typed before anything is sent.
 
 /** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "access", label: "Access" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -93,7 +93,8 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
 /** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, brand, item } = params;
+  const { section, view, person, invitation, request, brand, item, group } = params;
+  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone"].includes(view) ? { view } : {}) } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
   if (section === "roles" || !manage) return { section: "roles" };

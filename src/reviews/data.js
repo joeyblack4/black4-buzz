@@ -1371,7 +1371,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       if (!isCurrent(at)) return;
       imageFlights.delete(cacheKey);
       setBounded(images, cacheKey, pending, REVIEW_CACHE_LIMITS.images);
-      if (!src) return;
+      if (!src) { if (thumbnail) changed(); return; } // the row gives its room back
       setBounded(pictures, cacheKey, src, REVIEW_CACHE_LIMITS.pictures);
       changed();
     });
@@ -1416,6 +1416,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         });
     }
     return ready ?? null;
+  };
+  /** Whether the queue's picture of this row is still being read: the row keeps its room until then. */
+  const queuePictureComing = (entry) => {
+    const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
+    return typeof link?.url === "string" && !queuePicture(entry) && imageFlights.has(`${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`);
   };
 
   // ---- deciding ----------------------------------------------------------------
@@ -1642,7 +1647,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     hasBefore: (businessId, assetId, key) => /^image\//.test(String(previews.get(reviewItemId(businessId, assetId, key))?.before?.contentType ?? "")),
     hasBeforeCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.beforeCapture,
     hasSearchCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.searchCapture,
-    queuePicture,
+    queuePicture, queuePictureComing,
     /** The work's own preview link (a page or file the server shared for
      * showing the work), or null. Never a decision token. */
     preview: (businessId, assetId, key) => {

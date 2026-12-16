@@ -99,9 +99,19 @@ function reviewsPart(ctx, bridge, services = {}) {
   // Business names list_businesses gave, for a business with nothing waiting (the queue names only those with work).
   const businessNames = new Map();
   const jobs = reviewJobs(bridge.call);
+  const jobDetails = reviewJobDetails(bridge.call);
+  const relayNow = () => { try { return (services.relay ?? service("relay"))()?.snapshot?.() ?? null; } catch { return null; } };
+  /** Opens one of a job's conversations with the review kept beside it; null where this Buzz can't open it. */
+  const openTalk = (thread, { assetId, itemKey }) => {
+    const nav = optional("navigation"), relay = relayNow();
+    if (typeof nav?.open !== "function" || !relay?.viewer || !relay.origin || !thread?.channelId || !thread.messageId) return null;
+    const target = `https://app.black4.ai/r/${encodeURIComponent(assetId)}?item=${encodeURIComponent(itemKey)}`;
+    return () => void Promise.resolve(nav.open({ version: 1, kind: "conversation", channelId: thread.channelId, scope: { viewer: relay.viewer, communityOrigin: relay.origin },
+      inline: thread.messageId, detail: { target, rootId: thread.messageId } })).catch(() => {});
+  };
   const carry = reviewCarry(bridge.call);
   const { Carrier } = reviewCarryScreens(React, carry, { ui, onHanded: () => bridge.queue.refresh() });
-  const screens = reviewScreens(React, store, { jobs, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
+  const screens = reviewScreens(React, store, { jobs, jobDetails, openTalk, session: () => relayNow()?.session ?? null, Carrier, openJob: bridge.openJob, use: bridge.use, SignInPrompt: bridge.SignInPrompt, browser: bridge.browser, openThread: bridge.openThread, profile: bridge.profile,
     businessName: (id) => businessNames.get(id) });
   const { ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, useStore, useConnection, NotConnected, decideTogether } = screens;
   // What was decided and what was set aside, for the business on screen.
@@ -313,13 +323,20 @@ function reviewsPart(ctx, bridge, services = {}) {
     }, [registerCommands, businessId, entry?.businessId, entry?.assetId, entry?.itemKey, lane, editing]);
   }
 
+  // Where each list was scrolled to, for coming back from a job, a conversation or a wide view.
+  const places = {};
+  const placeOf = (key) => (places[key] ??= { top: 0 });
+  // The decision open in each business's own Reviews, so Back from its job or a conversation returns to it.
+  const lastOpen = new Map();
+  const stillWaiting = (entry) => entry && reviewOrder(store.scopedQueue({ businessId: entry.businessId })).some((row) => row.assetId === entry.assetId && row.key === entry.itemKey) ? entry : null;
   function ReviewsPage({ navigation: pageNavigation, workspaceBusiness, params: workspaceParams, registerCommands } = {}) {
     const { link, queue: fullQueue, error, retry } = useQueue();
     const shared = useView();
     const locked = workspaceBusiness?.businessId;
     const queue = locked ? store.scopedQueue({ businessId: locked }) : fullQueue;
     const [local, setLocal] = React.useState(() => workspaceParams?.asset
-      ? { businessId: locked, assetId: workspaceParams.asset, itemKey: workspaceParams.item } : null);
+      ? { businessId: locked, assetId: workspaceParams.asset, itemKey: workspaceParams.item } : stillWaiting(lastOpen.get(locked)));
+    if (locked && local) lastOpen.set(locked, local);
     const current = locked ? { ...shared, filter: locked, entry: local, focus: !!local && shared.focus } : shared;
     // Opened from a sidebar row or a notification: its business, or its item.
     const params = pageNavigation?.target?.route?.params;
@@ -404,7 +421,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listToggle = current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, step, onCommand, onUnsaved: setUnsaved, bar: bulkBar,
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bar: bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [focused ? listToggle : null, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setView({ focus: false }); } : null })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
@@ -426,7 +443,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }));
+      h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }));
   }
 
   // ---- the side panel: one item, stepping through the queue -------------------
@@ -468,7 +485,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const onLane = relist(setLane);
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
-    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, !!workspaceBusiness) });
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, !!workspaceBusiness) });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
@@ -764,6 +781,8 @@ function reviewsPart(ctx, bridge, services = {}) {
       past.reset();
       carry.reset();
       jobs.reset();
+      jobDetails.reset();
+      lastOpen.clear();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });
       placed = { host: null, filter: null };

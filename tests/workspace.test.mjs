@@ -96,6 +96,24 @@ test("change clears the old selection before the new list arrives, drops late re
   assert.equal(scope.snapshot().current,null);
   scope.dispose();
 });
+test("a business someone just made opens once their sign-in includes it, and not over a draft", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const c = { name: "cedar", businessId: "cedar", buzzCommunity: a.buzzCommunity }, mine = { kind: "customer", businesses: [{ ...a, admin: true }] };
+  let rows = [a], renewed = 0, busy = false;
+  const sim = harness(mine, () => rows);
+  const scope = workspaceSession({ ...sim, renew: () => { renewed += 1; sim.switchTo(a, { kind: "customer", businesses: rows.map(row => ({ ...row, admin: true })) }); }, busy: () => busy });
+  await tick(); assert.equal(scope.snapshot().current, a);
+  const ready = scope.openNew(scope.snapshot(), c.businessId); await tick();
+  assert.equal(renewed, 0, "nothing on screen moves until it's there");
+  rows = [a, c]; t.mock.timers.tick(5_000); await tick(); await tick();
+  assert.equal(await ready, true); assert.equal(renewed, 1); assert.equal(scope.snapshot().current, c); assert.deepEqual(scope.snapshot().choices, [a, c]);
+  const never = scope.openNew(scope.snapshot(), "nowhere"); await tick();
+  for (let i = 0; i < 26; i += 1) { t.mock.timers.tick(5_000); await tick(); }
+  assert.equal(await never, false); assert.equal(scope.snapshot().current, c); assert.equal(renewed, 1);
+  scope.choose(scope.snapshot(), a); busy = true;
+  assert.equal(await scope.openNew(scope.snapshot(), c.businessId), false, "someone typing keeps their page"); assert.equal(renewed, 1);
+  scope.dispose();
+});
 test("scope every work request, including job mutations without a business argument", async () => {
   const scope = workspaceSession(harness(admin));
   await tick();

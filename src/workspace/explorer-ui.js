@@ -1,13 +1,15 @@
 // ---- Data Explorer: Buzz UI kit screen inside Data --------------------------
 // Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
 
-function explorerScreens(React, store) {
+function explorerScreens(React, store, { query: mayQuery = false } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const { QueryView } = explorerQueryScreens(React, store.query);
+  const QUERY = Symbol("query");
 
-  function TableDetail({ businessId, summary, detail, onBack }) {
+  function TableDetail({ businessId, summary, detail, onBack, onQuery }) {
     React.useEffect(() => {
       if (summary?.name) void store.loadDetail(businessId, summary.name);
     }, [businessId, summary?.name]);
@@ -33,6 +35,7 @@ function explorerScreens(React, store) {
             dataset.connector ? h(ui.Row, { title: "Source", trailing: ui.Value(dataset.connector) }) : null,
             h(ui.Row, { title: "Rows", trailing: ui.Value(explorerRowCount(dataset.row_count)) }),
             h(ui.Row, { title: "Last refreshed", trailing: ui.Value(activityWhen(dataset.last_refresh_at) || "Unknown") })),
+          onQuery ? h(ui.Actions, null, small("Query this table", () => onQuery(dataset.name || dataset.table))) : null,
           detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadDetail(businessId, summary.name, { force: true }) }) : null,
           detail?.loading && !columns.length
             ? h(ui.Skeleton, { layout: "list" })
@@ -50,7 +53,7 @@ function explorerScreens(React, store) {
                 : null)));
   }
 
-  function ExplorerSection({ businessId, compact = false }) {
+  function ExplorerSection({ businessId, compact = false, copyText }) {
     useStore();
     const state = store.stateOf(businessId);
     const [layer, setLayer] = React.useState("all");
@@ -65,17 +68,23 @@ function explorerScreens(React, store) {
     const datasets = state.datasets ?? [];
     const layers = explorerLayers(datasets);
     const filtered = explorerFilterDatasets(datasets, { layer, query });
-    const selected = selectedName ? datasets.find((d) => d.name === selectedName) ?? null : null;
+    const selected = typeof selectedName === "string" ? datasets.find((d) => d.name === selectedName) ?? null : null;
     const detail = selected ? state.details.get(selected.name) : null;
 
+    const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); setSelectedName(QUERY); } : undefined;
+    const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
+      h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
+
+    if (compact && mayQuery && selectedName === QUERY) return queryPage(() => setSelectedName(null));
     if (compact && selected) {
-      return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null) });
+      return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null), onQuery: ask });
     }
 
     const controls = h(ui.Stack, { gap: 2 },
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search tables, layers, or connectors…", value: query, onChange: setQuery }),
-        small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading })),
+        small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
+        mayQuery ? small("Write a query", () => setSelectedName(QUERY)) : null),
       layers.length > 2
         ? h(ui.FilterPills, {
             label: "Layer",
@@ -114,9 +123,9 @@ function explorerScreens(React, store) {
       label: "Warehouse tables",
       listHeader: controls,
       list: listBody,
-      showing: Boolean(selected),
-      detail: (narrow) => selected
-        ? h(TableDetail, { businessId, summary: selected, detail, onBack: narrow ? () => setSelectedName(null) : undefined })
+      showing: Boolean(selected) || (mayQuery && selectedName === QUERY),
+      detail: (narrow) => mayQuery && selectedName === QUERY ? queryPage(narrow ? () => setSelectedName(null) : undefined) : selected
+        ? h(TableDetail, { businessId, summary: selected, detail, onBack: narrow ? () => setSelectedName(null) : undefined, onQuery: ask })
         : h(ui.PanelBody, { narrow: true },
             h(ui.EmptyState, {
               glyph: "database",

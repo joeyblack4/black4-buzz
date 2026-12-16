@@ -56,6 +56,7 @@ function explorerStore(call) {
   }
 
   return {
+    query: explorerQueryStore(call, emit),
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     stateOf,

@@ -5509,7 +5509,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** Field.tsx around Textarea.tsx (AgentInstructions), or around Input.tsx
    * when `rows` is 1: label, the text, a muted description or the error. */
-  const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown, secret = false }) => {
+  const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown, secret = false, code = false }) => {
     const id = React.useId();
     return h("div", { "data-buzz-ui": "", className: "buzz-field" },
       h("label", { className: "buzz-field-label", htmlFor: id }, label,
@@ -5521,7 +5521,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           "data-buzz-ui": "", className: "buzz-input",
           "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
           onChange: (event) => onChange(event.target.value) })
+        // `code` is for something a computer reads: every character the same width, and nothing corrected.
         : h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          ...(code ? { spellCheck: false, autoCapitalize: "off", autoCorrect: "off", style: { fontFamily: "var(--font-mono)", fontSize: "var(--text-mono)", lineHeight: "var(--text-mono--line-height)" } } : {}),
           "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
           "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
           onChange: (event) => onChange(event.target.value) }),
@@ -32878,6 +32880,96 @@ function explorerLayerTone(layer) {
   return undefined;
 }
 
+// ---- Data Explorer: ask the warehouse a question of your own ----------------
+// One read-only statement at a time; Black 4 refuses anything that isn't a read. What the answer doesn't say stays unknown.
+
+const QUERY_ROWS = 200;
+
+/** A first query over one table. Its name comes from the warehouse, so a name that isn't plain is quoted. */
+export const explorerTableSql = (name) => `SELECT * FROM ${/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `\`${String(name).replace(/`/g, "")}\``} LIMIT 50`;
+
+/** One cell as text. null is "", which the table draws as a dash: an empty cell isn't a zero. */
+export function explorerCell(value) {
+  if (value === null || value === undefined) return "";
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+/** The rows as tab-separated text, which pastes into a spreadsheet as cells. Text that a spreadsheet would run as a formula stays text. */
+export function explorerSheet({ columns = [], rows = [] } = {}) {
+  const cell = (value) => {
+    const text = explorerCell(value).replace(/[\t\r\n]+/g, " ");
+    return /^[=+@-]/.test(text) && !/^[+-]?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(text) ? `'${text}` : text;
+  };
+  return [columns, ...rows.map((row) => columns.map((column) => row?.[column]))].map((line) => line.map(cell).join("\t")).join("\n");
+}
+
+/** What the answer covers: how many rows, how many are here, where from, and how old the oldest part is. */
+export function explorerSummary(result) {
+  const shown = result.rows.length, all = Number.isFinite(result.row_count) ? result.row_count : shown, sets = Array.isArray(result.datasets) ? result.datasets : [];
+  const ages = sets.map((set) => Date.parse(set.freshness_as_of ?? "")), oldest = ages.length && ages.every(Number.isFinite) ? Math.min(...ages) : null;
+  const count = (n) => `${n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}`;
+  return [all > shown ? `The first ${shown.toLocaleString("en-US")} of ${count(all)}` : result.truncated ? `The first ${count(shown)}` : count(shown),
+    sets.length ? `from ${numbersList([...new Set(sets.map((set) => set.view))], 3)}` : "",
+    oldest === null ? (sets.length ? "age unknown" : "") : `data from ${activityWhen(new Date(oldest).toISOString())}`].filter(Boolean).join(" · ");
+}
+
+function explorerQueryStore(call, emit) {
+  const held = new Map();
+  const stateOf = (businessId) => {
+    if (!held.has(businessId)) held.set(businessId, { sql: "", running: null, result: null, problem: null });
+    return held.get(businessId);
+  };
+  const write = (businessId, sql) => { stateOf(businessId).sql = sql; emit(); };
+  async function run(businessId) {
+    const state = stateOf(businessId), sql = state.sql.trim();
+    if (!sql || state.running) return;
+    const mine = {}; state.running = mine; state.problem = null; emit();
+    try {
+      const answer = panelUnwrap(await call("query_warehouse", { businessId, sql, limit: QUERY_ROWS }))?.result;
+      if (!Array.isArray(answer?.rows) || !Array.isArray(answer.columns)) throw new Error("Black 4 sent an answer this screen can't read.");
+      state.result = { ...answer, asked: sql };
+    } catch (error) {
+      state.result = null;
+      state.problem = dataProblem(error);
+    } finally { state.running = null; emit(); }
+  }
+  return { stateOf, write, run };
+}
+
+function explorerQueryScreens(React, store) {
+  const h = React.createElement, ui = buzzUi(React);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  function Answer({ result, copyText }) {
+    const [open, setOpen] = React.useState(null), [copied, setCopied] = React.useState(false), row = open === null ? null : result.rows[open];
+    React.useEffect(() => { setOpen(null); setCopied(false); }, [result]);
+    if (row) return h(ui.Stack, { gap: 2 },
+      h(ui.Actions, null, h(ui.BackButton, { label: "All rows", onClick: () => setOpen(null) })),
+      h(ui.SectionTitle, { title: `Row ${open + 1}` }),
+      h(ui.Group, null, ...result.columns.map((column) => h(ui.Row, { key: column, title: column, description: explorerCell(row[column]) || "No value" }))));
+    return h(ui.Stack, { gap: 3 },
+      ui.Caption(explorerSummary(result)),
+      ...(result.freshness_warnings ?? []).map((warning) => h(ui.Callout, { key: warning, tone: "attention", title: "Some of this may be out of date", detail: warning })),
+      result.rows.length ? h(ui.DataTable, { label: "What the query found", columns: result.columns.map((key) => ({ key, label: key, width: "10rem", render: (item) => explorerCell(item.row[key]) || "—" })),
+        rows: result.rows.map((item, at) => ({ id: at, row: item })), onSelect: (item) => setOpen(item.id) })
+        : h(ui.EmptyState, { title: "No rows match", description: "The query ran and found nothing.", frame: "none" }),
+      result.rows.length && copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy for a spreadsheet", () => { copyText(explorerSheet(result)); setCopied(true); })) : null);
+  }
+
+  /** `state.result.asked` is what the rows answer: an edited query says they're from the one before. */
+  function QueryView({ businessId, copyText }) {
+    const state = store.stateOf(businessId), run = () => void store.run(businessId), stale = state.result && state.sql.trim() !== state.result.asked;
+    return h(ui.Stack, { gap: 4 },
+      h(ui.TextField, { label: "SQL", description: "One question over your own tables. It can only read, never change anything.", code: true, rows: 6, value: state.sql, onChange: (sql) => store.write(businessId, sql),
+        onKeyDown: (event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); run(); } } }),
+      h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: run, disabled: !state.sql.trim(), loading: !!state.running }, "Run")),
+      state.problem ? h(ui.Failure, { message: state.problem, retry: run }) : null,
+      stale ? ui.Line("These rows are from the query before your change.") : null,
+      state.result ? h(Answer, { result: state.result, copyText }) : null);
+  }
+  return { QueryView };
+}
+
 // ---- Data Explorer: reactive store ------------------------------------------
 // Reads live warehouse datasets and table schemas via `inspect_warehouse`.
 
@@ -32936,6 +33028,7 @@ function explorerStore(call) {
   }
 
   return {
+    query: explorerQueryStore(call, emit),
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     stateOf,
@@ -32947,13 +33040,15 @@ function explorerStore(call) {
 // ---- Data Explorer: Buzz UI kit screen inside Data --------------------------
 // Drawn strictly with kit/buzz-ui.js: zero className, zero style, zero raw controls.
 
-function explorerScreens(React, store) {
+function explorerScreens(React, store, { query: mayQuery = false } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const { QueryView } = explorerQueryScreens(React, store.query);
+  const QUERY = Symbol("query");
 
-  function TableDetail({ businessId, summary, detail, onBack }) {
+  function TableDetail({ businessId, summary, detail, onBack, onQuery }) {
     React.useEffect(() => {
       if (summary?.name) void store.loadDetail(businessId, summary.name);
     }, [businessId, summary?.name]);
@@ -32979,6 +33074,7 @@ function explorerScreens(React, store) {
             dataset.connector ? h(ui.Row, { title: "Source", trailing: ui.Value(dataset.connector) }) : null,
             h(ui.Row, { title: "Rows", trailing: ui.Value(explorerRowCount(dataset.row_count)) }),
             h(ui.Row, { title: "Last refreshed", trailing: ui.Value(activityWhen(dataset.last_refresh_at) || "Unknown") })),
+          onQuery ? h(ui.Actions, null, small("Query this table", () => onQuery(dataset.name || dataset.table))) : null,
           detail?.error ? h(ui.Failure, { message: detail.error, retry: () => void store.loadDetail(businessId, summary.name, { force: true }) }) : null,
           detail?.loading && !columns.length
             ? h(ui.Skeleton, { layout: "list" })
@@ -32996,7 +33092,7 @@ function explorerScreens(React, store) {
                 : null)));
   }
 
-  function ExplorerSection({ businessId, compact = false }) {
+  function ExplorerSection({ businessId, compact = false, copyText }) {
     useStore();
     const state = store.stateOf(businessId);
     const [layer, setLayer] = React.useState("all");
@@ -33011,17 +33107,23 @@ function explorerScreens(React, store) {
     const datasets = state.datasets ?? [];
     const layers = explorerLayers(datasets);
     const filtered = explorerFilterDatasets(datasets, { layer, query });
-    const selected = selectedName ? datasets.find((d) => d.name === selectedName) ?? null : null;
+    const selected = typeof selectedName === "string" ? datasets.find((d) => d.name === selectedName) ?? null : null;
     const detail = selected ? state.details.get(selected.name) : null;
 
+    const ask = mayQuery ? (name) => { store.query.write(businessId, explorerTableSql(name)); setSelectedName(QUERY); } : undefined;
+    const queryPage = (onBack) => h(ui.Subview, { header: h(ui.PanelHeader, { title: "Query", navigation: onBack ? h(ui.BackButton, { label: "Explorer", onClick: onBack }) : undefined }) },
+      h(ui.PanelBody, null, h(QueryView, { businessId, copyText })));
+
+    if (compact && mayQuery && selectedName === QUERY) return queryPage(() => setSelectedName(null));
     if (compact && selected) {
-      return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null) });
+      return h(TableDetail, { businessId, summary: selected, detail, onBack: () => setSelectedName(null), onQuery: ask });
     }
 
     const controls = h(ui.Stack, { gap: 2 },
       h(ui.Actions, null,
         h(ui.SearchField, { width: "100%", label: "Search tables", placeholder: "Search tables, layers, or connectors…", value: query, onChange: setQuery }),
-        small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading })),
+        small("Refresh", () => void store.load(businessId, { force: true }), { loading: state.loading }),
+        mayQuery ? small("Write a query", () => setSelectedName(QUERY)) : null),
       layers.length > 2
         ? h(ui.FilterPills, {
             label: "Layer",
@@ -33060,9 +33162,9 @@ function explorerScreens(React, store) {
       label: "Warehouse tables",
       listHeader: controls,
       list: listBody,
-      showing: Boolean(selected),
-      detail: (narrow) => selected
-        ? h(TableDetail, { businessId, summary: selected, detail, onBack: narrow ? () => setSelectedName(null) : undefined })
+      showing: Boolean(selected) || (mayQuery && selectedName === QUERY),
+      detail: (narrow) => mayQuery && selectedName === QUERY ? queryPage(narrow ? () => setSelectedName(null) : undefined) : selected
+        ? h(TableDetail, { businessId, summary: selected, detail, onBack: narrow ? () => setSelectedName(null) : undefined, onQuery: ask })
         : h(ui.PanelBody, { narrow: true },
             h(ui.EmptyState, {
               glyph: "database",
@@ -33524,8 +33626,8 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
-        ? (compact ? h(ui.PanelBody, null, h(explorer.ExplorerSection, { businessId, compact: true }))
-            : h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, compact: false })))
+        ? (compact ? h(ui.PanelBody, null, h(explorer.ExplorerSection, { businessId, copyText, compact: true }))
+            : h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, copyText, compact: false })))
         : h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
         counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
         : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
@@ -37245,7 +37347,7 @@ export function installWorkspace(ctx, options) {
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
-          explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer) : null }).DataView,
+          explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {

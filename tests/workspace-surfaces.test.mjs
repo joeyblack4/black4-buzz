@@ -14,6 +14,7 @@ function loadWorkspaceHelpers() {
     read("src/workspace/activity-data.js"),
     read("src/workspace/activity-ui.js"),
     read("src/workspace/explorer-model.js"),
+    read("src/workspace/explorer-query.js").replace(/^export /gm, ""),
     read("src/workspace/explorer-data.js"),
     read("src/workspace/explorer-ui.js"),
     read("src/workspace/apps-model.js"),

@@ -207,8 +207,8 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
       inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring
-        ? (compact ? h(ui.PanelBody, null, h(explorer.ExplorerSection, { businessId, compact: true }))
-            : h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, compact: false })))
+        ? (compact ? h(ui.PanelBody, null, h(explorer.ExplorerSection, { businessId, copyText, compact: true }))
+            : h(ui.PanelFrame, null, h(explorer.ExplorerSection, { businessId, copyText, compact: false })))
         : h(ui.PanelBody, { key: JSON.stringify(place), narrow: true },
         counting || place.section === "numbers" ? h(numbers.NumbersSection, { businessId, place, open, openTab, openExternal, onDraft: setDraft })
         : h(React.Fragment, null, !notice ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),

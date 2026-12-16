@@ -1105,7 +1105,8 @@ test("black4Staff.call lets through every tool in the side panel's contract", as
   const staffBridge = ui.services.get("black4Staff").attach({ hosts: [], request: async () => { throw new Error("unused"); } });
   t.after(() => staffBridge.dispose());
   await until(() => staffBridge.active(), { what: "staff bridge active" });
-  const names = Object.keys(contract.tools);
+  // Core's own Data screen runs a person's query. The Staff bridge keeps refusing it (below), so no other plugin gets raw rows through Core.
+  const names = Object.keys(contract.tools).filter((name) => name !== "query_warehouse");
   assert.ok(names.length >= 20, "the contract lists the panel's tools");
   for (const name of names) {
     let pending;

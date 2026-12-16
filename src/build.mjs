@@ -46,6 +46,7 @@ export const MODULES = [
     "src/workspace/numbers-records.js",
     "src/workspace/numbers-ui.js",
     "src/workspace/explorer-model.js",
+    "src/workspace/explorer-query.js",
     "src/workspace/explorer-data.js",
     "src/workspace/explorer-ui.js",
     "src/workspace/data-tab-model.js",

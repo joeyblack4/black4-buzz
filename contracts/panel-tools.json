@@ -27,6 +27,17 @@
     "list_roadmap_items": { "tabs": ["roadmap"], "sends": ["businessId", "includeDone", "limit"] },
     "save_roadmap_item": { "tabs": ["roadmap"], "sends": ["businessId", "id", "title", "details", "stage", "kind", "waitingOn", "visibility", "workstream", "decisionOutcome", "archived"] },
     "list_agent_bindings": { "tabs": ["team"], "sends": ["businessId"] },
-    "discover_business_tools": { "tabs": ["team"], "sends": ["businessId"] }
+    "discover_business_tools": { "tabs": ["team"], "sends": ["businessId"] },
+    "get_business_connections": { "tabs": ["tools"], "sends": ["businessId"] },
+    "list_integration_catalog": { "tabs": ["tools"], "sends": [] },
+    "list_customer_access": { "tabs": ["tools"], "sends": ["businessId"] },
+    "start_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "connectionId", "agent", "model", "requestedBy"] },
+    "finalize_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "externalConnectionId", "connectionId", "agent", "model", "requestedBy"] },
+    "verify_connection": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "agent", "model", "requestedBy"] },
+    "set_connection_access": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "reads", "writes", "expectedUpdatedAt", "agent", "model", "requestedBy"] },
+    "disable_connection": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "agent", "model", "requestedBy"] },
+    "list_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "state", "connectionId"] },
+    "start_treg_connection": { "tabs": ["tools"], "sends": ["businessId", "provider", "agent", "model", "requestedBy"] },
+    "set_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "resourceIds", "agent", "model", "requestedBy"] }
   }
 }

@@ -1,0 +1,6 @@
+{
+  "categories": { "correctness": "off" },
+  "env": { "browser": true, "es2024": true },
+  "rules": { "no-undef": "error" },
+  "overrides": [{ "files": ["bridge/**", "machine/**"], "env": { "node": true } }]
+}

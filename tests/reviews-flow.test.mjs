@@ -569,11 +569,11 @@ test("every Review has the same sections before you decide, and one the agent le
   const SECTIONS = ["Why now", "What's at stake", "If you approve", "If you ask for changes", "If you reject", "Open questions"];
   const a = await app(t);
   const [hero, price] = a.reviews.review.items;
-  Object.assign(hero, { card: { question: "Publish the winter menu?", whyNow: "The menu starts Monday.", stake: { kind: "customers", text: "About 4,000 visitors a week" }, ifYes: "The new menu is live on Monday.", ifNo: "Last year's menu stays up.", openQuestions: 2 }, brief: { why: "A longer reason." } });
+  Object.assign(hero, { card: { question: "Publish the winter menu?", whyNow: "The menu starts Monday.", stake: { kind: "customers", text: "About 4,000 visitors a week" }, ifYes: "The new menu is live on Monday.", ifNo: "Last year's menu stays up.", openQuestions: 2, recommend: { answer: "yes", why: "The photos are ready." } }, brief: { why: "A longer reason." } });
   Object.assign(price, { card: null, brief: null, action: "Accept these notes." });
   const rowsOf = (view) => { const all = a.label(view); return SECTIONS.map((name) => all.indexOf(name)); };
   let view = await a.shown();
-  for (const words of ["The menu starts Monday.", "About 4,000 visitors a week", "The new menu is live on Monday.", "Last year's menu stays up.", "2 on the page itself."]) assert.ok(a.label(view).includes(words), words);
+  for (const words of ["The menu starts Monday.", "About 4,000 visitors a week", "The new menu is live on Monday.", "Last year's menu stays up.", "2 on the page itself.", "The agent recommends", "Yes: The photos are ready."]) assert.ok(a.label(view).includes(words), words);
   assert.deepEqual(rowsOf(view), [...rowsOf(view)].sort((x, y) => x - y)); assert.ok(!rowsOf(view).includes(-1));
   view = await a.shown("https://app.black4.ai/r/rv_bakery?v=1&item=price");
   assert.ok(!rowsOf(view).includes(-1), "the same sections");

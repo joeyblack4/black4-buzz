@@ -498,6 +498,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: !bridge.workspace, conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
   // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
   const reportsData = coreReportsData(bridge.call);
+  own(store.onReportMarked(({ businessId, assetId, as }) => reportsData.syncMark(businessId, assetId, as)));
   const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
     say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
   ctx.pages.register({ id: "reports", title: "Reports", conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
@@ -612,10 +613,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     });
     if (!visibleUrls.length) return null;
     const defaultCollapsed = visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
-    const together = reviewSetLink(visibleUrls.map((url) => reviewLocator(url).assetId));
+    const decisionUrls = visibleUrls.filter((url) => {
+      const locator = reviewLocator(url);
+      const cached = locator?.assetId ? store.peek(locator) : null;
+      return !(cached && reviewIsReport(cached, reviewInlineItem(cached, locator?.itemKey)));
+    });
+    const together = reviewSetLink(decisionUrls.map((url) => reviewLocator(url).assetId));
     return h(ui.Stack, { gap: 2 },
-      visibleUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${visibleUrls.length} decisions` }, h(ui.MessageRow, {
-        avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${visibleUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
+      decisionUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${decisionUrls.length} decisions` }, h(ui.MessageRow, {
+        avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${decisionUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
         onOpen: () => openBeside(together, open), openLabel: "Open together" })) : null,
       ...visibleUrls.map((url) => h(InlineReviewCard, {
       key: url,

@@ -14,13 +14,6 @@ export function apply(ctx) {
     },
   }));
   const ui = buzzUi(React);
-  const lookup = (name) => { try { return ctx.reflect?.get?.(name); } catch { return undefined; } };
-  const updates = createUpdateWatch({
-    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions",
-    updates: lookup("pluginInstaller")?.updates, notices: lookup("notices"),
-    storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
-  });
-  ctx.effect(() => { updates.start(); return () => updates.stop(); });
 
   function SubscriptionsSettings() {
     return h(ui.Stack, { gap: "section" },

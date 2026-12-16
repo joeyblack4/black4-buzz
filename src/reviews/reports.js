@@ -81,9 +81,24 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
     }
   };
 
+  /** Reflects a mark_report saved from an inline chat card without another network round-trip. */
+  const syncMark = (businessId, reportId, as) => {
+    let touched = false;
+    const patch = (report) => {
+      if (report.id !== reportId) return report;
+      touched = true;
+      return as === "new" ? { ...report, read: false, done: false } : { ...report, read: true, done: as === "done" ? true : !!report.done };
+    };
+    for (const [who, entry] of lists) {
+      lists.set(who, { ...entry, lists: entry.lists.map((list) => list.businessId !== businessId ? list : { ...list, reports: list.reports.map(patch) }) });
+    }
+    if (touched) emit();
+  };
+
   return {
     load,
     mark,
+    syncMark,
     state,
     unread: () => coreReportsShown(state("me").lists).filter(coreReportIsNew).length,
     reset() { businesses = null; lists.clear(); flights.clear(); emit(); },

@@ -1131,10 +1131,6 @@ export function apply(ctx) {
   const stockInstaller = STOCK_BUZZ_DOWNLOAD ? reflected("pluginInstaller") : undefined;
   const stockUpdates = stockUpdateChecks({ installer: stockInstaller, request: hostRequest });
   const isStockInstall = STOCK_BUZZ_DOWNLOAD && stockInstaller?.getInstallationSource?.("ai.black4") === "url";
-  const stockSubscriptions = isStockInstall && stockUpdates ? createUpdateWatch({
-    pluginId: "ai.black4.subscriptions", label: "Black 4 Local Subscriptions",
-    updates: stockUpdates, notices: reflected("notices"),
-  }) : null;
   const updatePluginId = ctx.pluginOwner?.id ?? "ai.black4";
   const isGitInstall = (() => { try { return reflected("pluginInstaller")?.getInstallationSource?.(updatePluginId) === "git"; } catch { return false; } })();
   const updateWatch = createUpdateWatch({
@@ -1147,8 +1143,7 @@ export function apply(ctx) {
   });
   ctx.effect(() => {
     updateWatch.start();
-    stockSubscriptions?.start();
-    return () => { updateWatch.stop(); stockSubscriptions?.stop(); };
+    return () => { updateWatch.stop(); };
   });
   let retry = 0;
   let retryTimer = null;
@@ -8288,11 +8283,27 @@ function reviewState(item, receipt) {
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
+/** Whether a review opened from `open_review` is a read-only report (marked
+ * Read / Done via `mark_report`) rather than a decision waiting for approval. */
+function reviewIsReport(review, item = null) {
+  if (!review) return false;
+  if (review.reviewKind === "report") return true;
+  if (review.reviewKind === "review") return false;
+  const isReportItem = (entry) => Boolean(entry) && (entry.reviewType === "report"
+    || (entry.workType === "document_feedback"
+      && (entry.brief?.reviewType === "report" || (!entry.brief?.reviewType && !String(entry.card?.question ?? "").trim()))));
+  const live = Array.isArray(review.items) ? review.items.filter((entry) => entry && entry.withdrawn !== true) : [];
+  if (live.length) return live.every(isReportItem);
+  return isReportItem(item);
+}
+
 /** Whether a review item has no pending decision left (already approved,
- * rejected, asked for changes, shelved, or superseded by a newer version).
+ * rejected, asked for changes, shelved, or superseded by a newer version), or
+ * a report already marked Done by this reader.
  * Settled items do not draw inline cards on the chat surface. */
 function reviewItemGone(review, item) {
   if (!review || !item) return false;
+  if (reviewIsReport(review, item) && review.report?.done === true) return true;
   return Boolean(item.decision || review.shelved || item.status === "decided" || item.status === "newer_version");
 }
 
@@ -8356,6 +8367,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
+  const reportStates = new Map(); // asset key -> { state, as, message }
+  const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
   const captures = new Map(); // item id -> { capture?, beforeCapture? }: the platform's pictures of the page (desktop size)
   const reviews = new Map(); // asset key -> { data, readAt }
@@ -8611,11 +8624,53 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const cachedReview = (businessId, assetId) => reviews.get(reviewAssetKey(businessId, assetId))?.data ?? null;
   /** A review already read for this locator, its business found from what is known. */
   const peek = (locator) => { const businessId = locator?.assetId ? businessOf(locator) : null; return businessId ? cachedReview(businessId, locator.assetId) : null; };
-  const canDecide = (review, item) => !!review && !!item && review.decideIn === "card" && item.decidable === true
+  const canDecide = (review, item) => !!review && !!item && !reviewIsReport(review, item) && review.decideIn === "card" && item.decidable === true
     && tokens.has(reviewItemId(review.businessId, review.assetId, item.key));
   const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+
+  /** Marks a read-only report as "read", "done", or "new" via `mark_report`.
+   * Never records a decision and never triggers an approval wake in chat. */
+  const markReport = async (review, as) => {
+    if (disposed || !review?.businessId || !review?.assetId || !["read", "done", "new"].includes(as)) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (reportStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    const cached = reviews.get(key);
+    const prevReport = cached?.data?.report ? { ...cached.data.report } : (review.report ? { ...review.report } : { read: false, done: false });
+    const nextReport = as === "new" ? { read: false, done: false } : { read: true, done: as === "done" ? true : Boolean(prevReport.done) };
+    if (cached) cached.data = { ...cached.data, report: nextReport };
+    reportStates.set(key, { state: "saving", as, message: "" });
+    changed();
+    try {
+      const { data } = answer(await call("mark_report", { businessId: review.businessId, reviewId: review.assetId, as }, { timeoutMs }));
+      if (stale()) return null;
+      const confirmed = {
+        read: typeof data?.read === "boolean" ? data.read : nextReport.read,
+        done: typeof data?.done === "boolean" ? data.done : nextReport.done,
+      };
+      const current = reviews.get(key);
+      if (current) current.data = { ...current.data, report: confirmed };
+      reportStates.delete(key);
+      changed();
+      for (const listener of [...reportListeners]) { try { listener({ businessId: review.businessId, assetId: review.assetId, as, report: confirmed }); } catch {} }
+      return { ok: true, report: confirmed };
+    } catch (error) {
+      if (stale()) return null;
+      const current = reviews.get(key);
+      if (current) current.data = { ...current.data, report: prevReport };
+      reportStates.set(key, {
+        state: "failed",
+        as,
+        message: plain(error?.message ?? error, 200) || "Couldn't save that. Try again.",
+      });
+      changed();
+      return { ok: false, error };
+    }
+  };
 
   /** Shelves or unshelves a review through the app-only tool using its
    * single-use voidToken. A shelved review leaves the queue with no verdict. */
@@ -9007,7 +9062,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -9016,6 +9071,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     receipts: () => [...receipts.values()],
     canShelve, shelfStatus, shelve,
+    reportStatus, markReport,
+    onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,
     dispose() {
       disposed = true;
@@ -9025,8 +9082,10 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       tokens.clear();
       voidTokens.clear();
       shelfStates.clear();
+      reportStates.clear();
       listeners.clear();
       decisionListeners.clear();
+      reportListeners.clear();
     },
   };
 }
@@ -9413,6 +9472,22 @@ function reviewScreens(React, store, bridge) {
   }
 
   // ---- one item --------------------------------------------------------------------
+  /** Footer for read-only reports: Mark read / Done (never Approve / Reject). */
+  function ReportBar({ review }) {
+    useStore();
+    const report = review.report ?? { read: false, done: false };
+    const status = store.reportStatus?.(review) ?? null;
+    const saving = status?.state === "saving";
+    const errLine = status?.state === "failed" ? Line(status.message, { danger: true, role: "alert" }) : null;
+    if (report.done) {
+      return h(DecisionBar, { status: h(Stack, { gap: 2 }, Caption("Done: off your list until a newer report"), errLine) },
+        h(Button, { key: "reopen", variant: "outline", shape: "capsule", loading: saving && status.as === "new", onClick: () => void store.markReport(review, "new") }, "Back on my list"));
+    }
+    return h(DecisionBar, { status: h(Stack, { gap: 2 }, Caption(report.read ? "Read · A report: nothing to approve" : "A report: nothing to approve"), errLine) },
+      !report.read ? h(Button, { key: "read", variant: "outline", shape: "capsule", loading: saving && status.as === "read", onClick: () => void store.markReport(review, "read") }, "Mark read") : null,
+      h(Button, { key: "done", variant: "prominent", shape: "capsule", loading: saving && status.as === "done", onClick: () => void store.markReport(review, "done") }, "Done"));
+  }
+
   /** One review item, work first, with the decision bar. `entry`: a locator
    * `{ businessId?, assetId, itemKey? }`. `step`: { position, total, next,
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
@@ -9451,6 +9526,13 @@ function reviewScreens(React, store, bridge) {
       }
     }, [upcoming?.assetId, review?.assetId, link.status]);
     const item = review ? (review.items.find((candidate) => candidate.key === entry.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    const isReport = Boolean(review && item && reviewIsReport(review, item));
+    // Opening a report directly in Reviews / Side panel marks it read once, matching the Reports tab.
+    React.useEffect(() => {
+      if (!bar && isReport && review && !review.report?.read && !review.report?.done && !store.reportStatus?.(review)) {
+        void store.markReport(review, "read");
+      }
+    }, [bar, isReport, review?.businessId, review?.assetId, review?.version]);
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     const receipt = id ? store.receipt(id) : null;
     // A saved decision moves on to the next waiting item by itself: only when
@@ -9530,11 +9612,11 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
-        item.decidable ? h(NewerWork, { review }) : null,
+        !isReport && item.decidable ? h(NewerWork, { review }) : null,
         contextChips.length ? h(ChipRow, null, ...contextChips) : null),
-      details: h(Stack, { gap: 2 }, h(BeforeDeciding, { review, item, open: !fit }), h(Details, { review, item })) },
+      details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
-    return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) }), fit);
+    return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -9637,15 +9719,23 @@ function reviewScreens(React, store, bridge) {
     const receipt = store.receipt(id);
     // Once decided or shelved (and not mid-save / Undo / error recovery), clear from chat.
     if (receipt?.state === "saved" || (reviewItemGone(review, item) && !receipt)) return null;
+    const isReport = reviewIsReport(review, item);
+    const markReadIfNeeded = () => {
+      if (isReport && !review.report?.read && !review.report?.done) void store.markReport(review, "read");
+    };
+    const onOpenFull = onFullView ? () => { markReadIfNeeded(); onFullView(); } : null;
+    const onOpenBeside = openBeside ? () => { markReadIfNeeded(); openBeside(); } : null;
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     const decision = receipt?.decision ?? item.decision;
     const state = reviewState(item, receipt);
-    const badgeText = !decision && review.shelved ? "Shelved" : state.text;
+    const badgeText = isReport
+      ? (review.report?.done ? "Done" : review.report?.read ? "Read" : "Report")
+      : (!decision && review.shelved ? "Shelved" : state.text);
     const destination = reviewDestination(item);
     const itemAssignee = reviewAssigneeOf(review, item);
     const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
-    const isPositiveState = Boolean(decision?.verdict === "approved" && decision?.executionStatus !== "blocked");
+    const isPositiveState = isReport ? Boolean(review.report?.done) : Boolean(decision?.verdict === "approved" && decision?.executionStatus !== "blocked");
     const expanded = manualExpanded !== null ? manualExpanded : !defaultCollapsed;
 
     if (!expanded) {
@@ -9667,15 +9757,16 @@ function reviewScreens(React, store, bridge) {
           subtitle: contextLine,
           thumbnail: toolMark ? null : thumbnail,
           avatar,
-          onActivate: openBeside ?? expandInline,
-          activateLabel: openBeside ? `Open ${headline} beside the chat` : `Expand ${headline}`,
-          expands: !openBeside,
+          onActivate: onOpenBeside ?? expandInline,
+          activateLabel: onOpenBeside ? `Open ${headline} beside the chat` : `Expand ${headline}`,
+          expands: !onOpenBeside,
           actions: [
-            destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+            destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
             // Only what waits shows in chat, so a card says its state once there is something to say.
-            receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null,
+            isReport ? h(Badge, { key: "state", tone: review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
+            isReport ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
-            onFullView ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onFullView }, "Full view") : null,
+            onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onOpenFull }, "Full view") : null,
           ].filter(Boolean),
         }));
     }
@@ -9684,7 +9775,7 @@ function reviewScreens(React, store, bridge) {
     const goals = ownGoals.length ? ownGoals : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const at = review.items.indexOf(item);
     // Once one is decided, the bar below counts what is left.
-    const among = review.items.length > 1 && !reviewProgress(review) ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
+    const among = !isReport && review.items.length > 1 && !reviewProgress(review) ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     const replaced = reviewReplaces(review);
     const metaChips = [
       card.stake?.text ? h(Chip, { key: "stake", glyph: STAKE_GLYPH[card.stake?.kind] ?? null, label: card.stake.text }) : null,
@@ -9699,26 +9790,28 @@ function reviewScreens(React, store, bridge) {
         h(Byline, { review, item, size: "tiny" })),
       h(Actions, { key: "controls" },
         assigneeLabel ? h(Chip, { key: "assignee", glyph: "people", label: assigneeLabel }) : null,
-        destination ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+        destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
         h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
         h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
-        openBeside ? h(Button, { key: "beside", size: "sm", variant: "outline", title: "Open it beside the chat", onClick: openBeside }, "Side panel") : null,
-        onFullView ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onFullView }, "Full view") : null),
+        onOpenBeside ? h(Button, { key: "beside", size: "sm", variant: "outline", title: "Open it beside the chat", onClick: onOpenBeside }, "Side panel") : null,
+        onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onOpenFull }, "Full view") : null),
     ];
     return h(DecisionCard, {
       key: `${id}@${item.version}`,
       label: headline,
       header,
-      footer: h(Decide, { review, item, compose, setCompose, progress: reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideStake: metaChips.length > 0 }),
+      footer: isReport
+        ? h(ReportBar, { review })
+        : h(Decide, { review, item, compose, setCompose, progress: reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideStake: metaChips.length > 0 }),
     },
       h(Stack, { gap: 2 },
         replaced ? Caption(replaced) : null,
         among,
         Title(headline),
-        h(NewerWork, { review }),
+        !isReport ? h(NewerWork, { review }) : null,
         metaChips.length ? h(ChipRow, null, ...metaChips) : null),
-      h(InlineWork, { review, item, open: onFullView }),
-      h(BeforeDeciding, { review, item }),
+      h(InlineWork, { review, item, open: onOpenFull }),
+      !isReport ? h(BeforeDeciding, { review, item }) : null,
       h(Details, { review, item }));
   }
 
@@ -10637,9 +10730,24 @@ function coreReportsData(call, { maxBusinesses = 8 } = {}) {
     }
   };
 
+  /** Reflects a mark_report saved from an inline chat card without another network round-trip. */
+  const syncMark = (businessId, reportId, as) => {
+    let touched = false;
+    const patch = (report) => {
+      if (report.id !== reportId) return report;
+      touched = true;
+      return as === "new" ? { ...report, read: false, done: false } : { ...report, read: true, done: as === "done" ? true : !!report.done };
+    };
+    for (const [who, entry] of lists) {
+      lists.set(who, { ...entry, lists: entry.lists.map((list) => list.businessId !== businessId ? list : { ...list, reports: list.reports.map(patch) }) });
+    }
+    if (touched) emit();
+  };
+
   return {
     load,
     mark,
+    syncMark,
     state,
     unread: () => coreReportsShown(state("me").lists).filter(coreReportIsNew).length,
     reset() { businesses = null; lists.clear(); flights.clear(); emit(); },
@@ -11230,6 +11338,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   ctx.pages.register({ id: REVIEWS_PAGE, title: "Reviews", primary: !bridge.workspace, conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", route: REVIEWS_ROUTE, badge: ReviewsBadge, component: ReviewsPage });
   // Reports: what jobs tell you, read and marked Done apart from the decisions above (Joey, 2026-12-13).
   const reportsData = coreReportsData(bridge.call);
+  own(store.onReportMarked(({ businessId, assetId, as }) => reportsData.syncMark(businessId, assetId, as)));
   const { ReportsPage, ReportsBadge } = coreReportsScreens(React, reportsData, { ui, ReviewItem, useConnection, NotConnected, accountActions,
     say: (message) => { try { optional("toast")?.({ message }); } catch {} } });
   ctx.pages.register({ id: "reports", title: "Reports", conversationNavigation: !!bridge.workspace, placement: "dock", layout: "workspace", badge: ReportsBadge, component: ReportsPage });
@@ -11344,10 +11453,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     });
     if (!visibleUrls.length) return null;
     const defaultCollapsed = visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
-    const together = reviewSetLink(visibleUrls.map((url) => reviewLocator(url).assetId));
+    const decisionUrls = visibleUrls.filter((url) => {
+      const locator = reviewLocator(url);
+      const cached = locator?.assetId ? store.peek(locator) : null;
+      return !(cached && reviewIsReport(cached, reviewInlineItem(cached, locator?.itemKey)));
+    });
+    const together = reviewSetLink(decisionUrls.map((url) => reviewLocator(url).assetId));
     return h(ui.Stack, { gap: 2 },
-      visibleUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${visibleUrls.length} decisions` }, h(ui.MessageRow, {
-        avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${visibleUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
+      decisionUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${decisionUrls.length} decisions` }, h(ui.MessageRow, {
+        avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${decisionUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
         onOpen: () => openBeside(together, open), openLabel: "Open together" })) : null,
       ...visibleUrls.map((url) => h(InlineReviewCard, {
       key: url,

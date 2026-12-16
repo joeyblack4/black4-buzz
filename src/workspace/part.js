@@ -235,7 +235,8 @@ export function workspaceSession({ ctx, account, listen, list }) {
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
-  "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access"]);
+  "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
+  "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
@@ -292,8 +293,8 @@ export function workspaceCall(scope, current, invoke) {
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
-    // The warehouse tools record who is signed in by themselves and take no name.
-    if (/warehouse/.test(name)) delete input.requestedBy;
+    // The warehouse and brand tools record who is signed in by themselves and take no name.
+    if (/warehouse|brand/.test(name)) delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -439,7 +440,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, company, data: dataTabStore(invoke), numbers: numbersStore(invoke),
+        context, tools, company, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -667,7 +668,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, tools, data, numbers, company, you, sidebar } = resources(s);
+    const { work, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -675,7 +676,7 @@ export function installWorkspace(ctx, options) {
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
     const views = React.useMemo(() => {
-      const hostUi = ctx.conversation?.ui ?? {};
+      const hostUi = ctx.conversation?.ui ?? {}, may = companyPermissions(s.account, businessId);
       const threads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown });
       const openReportChannel = ({ channelId, messageId }, request = {}) => {
         if (request.businessId !== businessId) return { ok: false };
@@ -701,7 +702,9 @@ export function installWorkspace(ctx, options) {
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
-        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name }).CompanyView,
+        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
+          billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";

@@ -5,7 +5,8 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { COMPANY_ROLES, companyEmails, companyPeople, companyToolWords, companyInviteProblem, companyProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { drawn } from "./drawn.mjs";
+import { companyPlace, COMPANY_ROLES, companyEmails, companyPeople, companyToolWords, companyInviteProblem, companyProblem, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "company-")), "plugin.mjs");
@@ -156,34 +157,9 @@ test("people changes stay on this business and say a person made them", async ()
   assert.match(companyProblem(refuse("customer_admin_required")), /Ask an admin/);
 });
 
-// A small React: enough to draw the screen, click what it drew, and draw it again.
 function draw(options, answers, params) {
-  const { store, calls } = rig(answers), cells = new Map();
-  let path = "", at = 0, effects = [];
-  const cell = (make) => { const key = `${path}#${at++}`; if (!cells.has(key)) cells.set(key, make()); return [key, cells.get(key)]; };
-  const react = { Fragment: "fragment", createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), createContext: () => null,
-    useState(first) { const [key, value] = cell(() => ({ value: typeof first === "function" ? first() : first })); return [value.value, (next) => { cells.get(key).value = typeof next === "function" ? next(cells.get(key).value) : next; }]; },
-    useEffect(run, deps) { const [, held] = cell(() => ({})); const now = JSON.stringify(deps); if (held.deps !== now) { held.deps = now; effects.push(run); } },
-    useLayoutEffect() { at += 1; }, useRef: (v) => cell(() => ({ current: v }))[1], useMemo: (f) => f(), useCallback: (f) => f, useId: () => `id${at++}`, useSyncExternalStore: (_, read) => read(), useContext: () => null };
-  const { CompanyView } = companyTabScreens(react, store, options);
-  const paint = () => {
-    const nodes = []; effects = [];
-    const walk = (node, where) => {
-      if (Array.isArray(node)) return node.forEach((child, i) => walk(child, `${where}.${child?.props?.key ?? i}`));
-      if (node == null || typeof node === "boolean") return;
-      if (typeof node !== "object") { nodes.push({ text: String(node) }); return; }
-      if (typeof node.type === "function") { const [was, count] = [path, at]; path = `${where}/${node.type.name}`; at = 0; const out = node.type({ ...node.props, children: node.props.children?.length === 1 ? node.props.children[0] : node.props.children }); [path, at] = [was, count]; return walk(out, `${where}/${node.type.name}`); }
-      nodes.push(node); walk(node.props.children, `${where}/${String(node.type)}`);
-    };
-    walk({ type: CompanyView, props: { businessId: "larkfield", params: params ?? {}, openExternal() {} } }, "root");
-    for (const run of effects) run();
-    return nodes;
-  };
-  const settle = async () => { for (let i = 0; i < 4; i += 1) { paint(); await new Promise((done) => setImmediate(done)); } return paint(); };
-  const words = (node) => node?.text ?? (Array.isArray(node) ? node.map(words).join("") : node && typeof node === "object" ? words(node.props?.children) : node == null || typeof node === "boolean" ? "" : String(node));
-  return { calls, store, settle, text: async () => (await settle()).filter((n) => n.text).map((n) => n.text).join(" | "),
-    async click(label) { const hit = (await settle()).find((n) => n.type === "button" && (n.props["aria-label"] === label || words(n) === label)); assert.ok(hit, `a ${label} button`); assert.ok(!hit.props.disabled, `${label} can be pressed`); await hit.props.onClick({ stopPropagation() {} }); },
-    async pick(title) { const nodes = await settle(); const at = nodes.findIndex((n) => n.props?.className === "buzz-choice-label" && words(n) === title); assert.ok(at > 0, `a ${title} choice`); nodes.slice(0, at).findLast((n) => n.props?.role === "radio").props.onClick(); } };
+  const { store, calls } = rig(answers);
+  return { calls, store, ...drawn((react) => companyTabScreens(react, store, options).CompanyView, { businessId: "larkfield", params: params ?? {}, openExternal() {} }) };
 }
 const writes = (screen) => screen.calls.filter(([name]) => !name.startsWith("list_"));
 
@@ -253,4 +229,13 @@ test("a company without sign-in offers setup to Black 4 staff only", async () =>
   const staff = draw({ manage: true, staff: true }, unbound);
   await staff.click("Set up company sign-in");
   assert.deepEqual(writes(staff).map(([name]) => name), ["setup_customer_access"]);
+});
+
+test("a link into Company opens only a place that exists, and keeps nothing it can't show", () => {
+  assert.deepEqual(companyPlace({ section: "brand", brand: "wren", item: "c1", view: "website" }), { section: "brand", brand: "wren", item: "c1" });
+  assert.deepEqual(companyPlace({ section: "brand", view: "nope" }), { section: "brand" });
+  assert.deepEqual(companyPlace({ section: "billing", view: "contact", person: "om_sam" }), { section: "billing", view: "contact" });
+  assert.deepEqual(companyPlace({ person: "om_sam" }, false), { section: "roles" });
+  assert.deepEqual(companyPlace({ person: "om_sam" }, true), { person: "om_sam" });
+  assert.deepEqual(companyPlace({ section: "elsewhere" }, true), {});
 });

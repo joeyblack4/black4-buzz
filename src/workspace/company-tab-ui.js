@@ -1,13 +1,11 @@
 // ---- Black 4 Company: people, who asked to join, and what each role can do ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function companyTabScreens(React, store, { manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+/** What every part of Company asks and says the same way. `state` holds the change under way and its notice. */
+function companyParts(React) {
   const h = React.createElement, ui = buzzUi(React);
-  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-  const face = (name) => h(ui.Avatar, { name, size: "compact" });
-
-  /** A change that reaches a person, said back before it happens. If it fails, it stays open and says why. */
+  /** A change that reaches people or their agents, said back before it happens. If it fails, it stays open and says why. */
   const Confirm = ({ title, lines = [], yes, no = "Cancel", danger = false, state, loading, onYes, onNo }) => {
     const busy = !!state.busy;
     return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ...lines.filter(Boolean).map((line, i) => h(React.Fragment, { key: i }, ui.Line(line))),
@@ -15,6 +13,15 @@ function companyTabScreens(React, store, { manage = false, staff = false, viewer
       h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "prominent", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
   };
   const Problem = ({ state }) => state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null;
+  return { small, Confirm, Problem };
+}
+
+/** `parts`: the sections that aren't people. Each has `View`, `head(place)` for the places inside it,
+ * `load(businessId, place)` and `dismiss(businessId)`. */
+function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const face = (name) => h(ui.Avatar, { name, size: "compact" });
 
   function Waiting({ businessId, state, open }) {
     const requests = companyPending(state.requests);
@@ -181,32 +188,32 @@ function companyTabScreens(React, store, { manage = false, staff = false, viewer
     return h(PeopleList, shared);
   }
 
-  function CompanyView({ businessId, params = {}, openExternal, registerCommands }) {
+  function CompanyView({ businessId, params = {}, openExternal, openTab, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const [place, setPlace] = React.useState(() => {
-      if (params.section === "roles" || !manage) return { section: "roles" };
-      return params.person ? { person: params.person } : params.invitation ? { invitation: params.invitation } : params.request ? { request: params.request } : params.view === "invite" ? { view: "invite" } : {};
-    });
+    const [place, setPlace] = React.useState(() => companyPlace(params, manage));
     const [draft, setDraft] = React.useState(false);
+    const section = place.section ?? "people", part = parts[section];
     React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
+    React.useEffect(() => { void part?.load(businessId, place); }, [businessId, section, place.brand]);
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({ editing: draft, getParams: () => place });
       return () => registerCommands(null);
     }, [registerCommands, place, draft]);
-    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) store.dismiss(businessId); setPlace(next); };
-    const section = place.section ?? "people", inside = !!(place.view || place.request || place.person || place.invitation);
-    const title = place.view === "invite" || place.request ? "Invite" : place.person ? "Person" : place.invitation ? "Invitation" : "Company";
+    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
+    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation
+      ? { title: place.person ? "Person" : place.invitation ? "Invitation" : "Invite", back: "People", to: {} } : null;
     const ready = !!state.access?.binding, notice = state.notice;
+    // Someone who can't manage people gets no empty People tab.
+    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, hideTrailing: draft, navigation: h(ui.BackButton, { label: "People", onClick: () => open({}) }) }
-        : { title, glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
-      // Someone who can't manage people still gets the roles, with no empty People tab beside them.
-      inside || !manage ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: COMPANY_SECTIONS.map((s) => ({ value: s.id, label: s.label })),
+      h(ui.PanelHeader, inside ? { title: inside.title, hideTrailing: draft, navigation: h(ui.BackButton, { label: inside.back, onClick: () => open(inside.to) }) }
+        : { title: "Company", glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
+      inside || tabs.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: tabs.map((s) => ({ value: s.id, label: s.label })),
         onChange: (id) => open(id === "people" ? {} : { section: id }) })),
       // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
-      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, h(ui.Stack, { gap: 4 },
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
         !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
         section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
         manage ? null : ui.Line("Admins at your company invite people and change their roles."),

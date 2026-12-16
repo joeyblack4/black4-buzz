@@ -2,9 +2,8 @@
 // Zero React, zero network. Platform Control decides who may change people; this
 // only chooses what to show and checks what is typed before anything is sent.
 
-/** The parts of Company, in order. A later part (Branding, Skills, Billing) is one more entry here
- * and one more screen in company-tab-ui.js. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }]);
+/** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -92,6 +91,14 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
 }
 
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
+/** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
+export function companyPlace(params = {}, manage = false) {
+  const { section, view, person, invitation, request, brand, item } = params;
+  if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
+  if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
+  if (section === "roles" || !manage) return { section: "roles" };
+  return person ? { person } : invitation ? { invitation } : request ? { request } : view === "invite" ? { view } : {};
+}
 const companyWebUrl = (businessId, query = {}) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/settings?${new URLSearchParams({ tab: "people", ...query })}`;
 
 /** A failed call as one sentence a person can act on. */

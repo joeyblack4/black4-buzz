@@ -57,6 +57,20 @@
     "set_customer_role": { "tabs": ["company"], "sends": ["businessId", "membershipId", "role", "agent", "model", "requestedBy"] },
     "revoke_customer_access": { "tabs": ["company"], "sends": ["businessId", "invitationId", "membershipId", "agent", "model", "requestedBy"] },
     "decline_access_request": { "tabs": ["company"], "sends": ["businessId", "requestId", "agent", "model", "requestedBy"] },
-    "setup_customer_access": { "tabs": ["company"], "sends": ["businessId", "agent", "model", "requestedBy"] }
+    "setup_customer_access": { "tabs": ["company"], "sends": ["businessId", "agent", "model", "requestedBy"] },
+    "list_business_brands": { "tabs": ["company"], "sends": ["businessId", "includeArchived"] },
+    "save_business_brand": { "tabs": ["company"], "sends": ["businessId", "brandId", "name", "website", "description", "status", "expectedRevision", "agent", "model"] },
+    "get_brand_context": { "tabs": ["company"], "sends": ["businessId", "brand", "kitRevision", "entryIds"] },
+    "get_brand_asset": { "tabs": ["company"], "sends": ["businessId", "brand", "assetId", "variant", "delivery", "offset", "length"] },
+    "save_brand_kit": { "tabs": ["company"], "sends": ["businessId", "brand", "kitRevision", "note", "rules", "colors", "typography", "assets", "retire", "agent", "model"] },
+    "import_brand_from_website": { "tabs": ["company"], "sends": ["businessId", "brand", "website", "agent", "model"] },
+    "check_brand_import": { "tabs": ["company"], "sends": ["businessId", "brand"] },
+    "apply_brand_import": { "tabs": ["company"], "sends": ["businessId", "brand", "importId", "kitRevision", "agent", "model"] },
+    "get_workspace_branding": { "tabs": ["company"], "sends": ["businessId", "includeLogo"] },
+    "save_workspace_branding": { "tabs": ["company"], "sends": ["businessId", "displayName", "logoKitRevision", "expectedRevision"] },
+    "get_billing": { "tabs": ["company"], "sends": ["businessId"] },
+    "get_billing_agreement": { "tabs": ["company"], "sends": ["businessId"] },
+    "get_billing_contact": { "tabs": ["company"], "sends": ["businessId"] },
+    "set_billing_contact": { "tabs": ["company"], "sends": ["businessId", "billingEmail", "ccEmails", "legalName", "address", "poNumber", "agent", "model", "requestedBy"] }
   }
 }

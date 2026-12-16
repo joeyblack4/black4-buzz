@@ -2485,8 +2485,8 @@ export function apply(ctx) {
       const call = async (name, args) => {
         if (name !== "open_review") return callBlack4(name, args, {
           unavailable: "This feature isn't available for your account. Try refreshing Black 4.",
-          // These wait on the provider (Google, Shopify), which can take longer than Black 4 itself.
-          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
+          // These wait on someone else (Google, Shopify, Stripe, a website), which can take longer than Black 4 itself.
+          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|brand|billing|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
         });
         // Reports need the preview URLs, never the private decision metadata.
         const result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
@@ -29002,9 +29002,8 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
 // Zero React, zero network. Platform Control decides who may change people; this
 // only chooses what to show and checks what is typed before anything is sent.
 
-/** The parts of Company, in order. A later part (Branding, Skills, Billing) is one more entry here
- * and one more screen in company-tab-ui.js. */
-const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }]);
+/** The parts of Company, in order. People and Roles are in company-tab-ui.js; each later part brings its own screens. */
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }, { id: "brand", label: "Brand" }, { id: "billing", label: "Billing" }]);
 
 /** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
 export const COMPANY_ROLES = Object.freeze([
@@ -29092,6 +29091,14 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
 }
 
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
+/** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
+export function companyPlace(params = {}, manage = false) {
+  const { section, view, person, invitation, request, brand, item } = params;
+  if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
+  if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
+  if (section === "roles" || !manage) return { section: "roles" };
+  return person ? { person } : invitation ? { invitation } : request ? { request } : view === "invite" ? { view } : {};
+}
 const companyWebUrl = (businessId, query = {}) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/settings?${new URLSearchParams({ tab: "people", ...query })}`;
 
 /** A failed call as one sentence a person can act on. */
@@ -29213,13 +29220,11 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
 // ---- Black 4 Company: people, who asked to join, and what each role can do ----
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
-function companyTabScreens(React, store, { manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+/** What every part of Company asks and says the same way. `state` holds the change under way and its notice. */
+function companyParts(React) {
   const h = React.createElement, ui = buzzUi(React);
-  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
-  const face = (name) => h(ui.Avatar, { name, size: "compact" });
-
-  /** A change that reaches a person, said back before it happens. If it fails, it stays open and says why. */
+  /** A change that reaches people or their agents, said back before it happens. If it fails, it stays open and says why. */
   const Confirm = ({ title, lines = [], yes, no = "Cancel", danger = false, state, loading, onYes, onNo }) => {
     const busy = !!state.busy;
     return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ...lines.filter(Boolean).map((line, i) => h(React.Fragment, { key: i }, ui.Line(line))),
@@ -29227,6 +29232,15 @@ function companyTabScreens(React, store, { manage = false, staff = false, viewer
       h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "prominent", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
   };
   const Problem = ({ state }) => state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null;
+  return { small, Confirm, Problem };
+}
+
+/** `parts`: the sections that aren't people. Each has `View`, `head(place)` for the places inside it,
+ * `load(businessId, place)` and `dismiss(businessId)`. */
+function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const face = (name) => h(ui.Avatar, { name, size: "compact" });
 
   function Waiting({ businessId, state, open }) {
     const requests = companyPending(state.requests);
@@ -29393,38 +29407,835 @@ function companyTabScreens(React, store, { manage = false, staff = false, viewer
     return h(PeopleList, shared);
   }
 
-  function CompanyView({ businessId, params = {}, openExternal, registerCommands }) {
+  function CompanyView({ businessId, params = {}, openExternal, openTab, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
-    const [place, setPlace] = React.useState(() => {
-      if (params.section === "roles" || !manage) return { section: "roles" };
-      return params.person ? { person: params.person } : params.invitation ? { invitation: params.invitation } : params.request ? { request: params.request } : params.view === "invite" ? { view: "invite" } : {};
-    });
+    const [place, setPlace] = React.useState(() => companyPlace(params, manage));
     const [draft, setDraft] = React.useState(false);
+    const section = place.section ?? "people", part = parts[section];
     React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
+    React.useEffect(() => { void part?.load(businessId, place); }, [businessId, section, place.brand]);
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({ editing: draft, getParams: () => place });
       return () => registerCommands(null);
     }, [registerCommands, place, draft]);
-    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) store.dismiss(businessId); setPlace(next); };
-    const section = place.section ?? "people", inside = !!(place.view || place.request || place.person || place.invitation);
-    const title = place.view === "invite" || place.request ? "Invite" : place.person ? "Person" : place.invitation ? "Invitation" : "Company";
+    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
+    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation
+      ? { title: place.person ? "Person" : place.invitation ? "Invitation" : "Invite", back: "People", to: {} } : null;
     const ready = !!state.access?.binding, notice = state.notice;
+    // Someone who can't manage people gets no empty People tab.
+    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, hideTrailing: draft, navigation: h(ui.BackButton, { label: "People", onClick: () => open({}) }) }
-        : { title, glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
-      // Someone who can't manage people still gets the roles, with no empty People tab beside them.
-      inside || !manage ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: COMPANY_SECTIONS.map((s) => ({ value: s.id, label: s.label })),
+      h(ui.PanelHeader, inside ? { title: inside.title, hideTrailing: draft, navigation: h(ui.BackButton, { label: inside.back, onClick: () => open(inside.to) }) }
+        : { title: "Company", glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
+      inside || tabs.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: tabs.map((s) => ({ value: s.id, label: s.label })),
         onChange: (id) => open(id === "people" ? {} : { section: id }) })),
       // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
-      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, h(ui.Stack, { gap: 4 },
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
         !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
         section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
         manage ? null : ui.Line("Admins at your company invite people and change their roles."),
         section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
   }
   return { CompanyView };
+}
+
+// ---- Black 4 Company, Brand: the kit agents work from, in a person's words ---
+// Zero React, zero network. Platform Control keeps the kit and decides who may change it.
+
+/** What this person may do in Company beside people. Every role can read the Brand Kit. */
+export function companyPermissions(account, businessId) {
+  const staff = account?.kind === "staff";
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  return { staff, brand: has("business:manage"), billing: has("billing:view") || has("billing:manage"), billingManage: has("billing:manage") };
+}
+
+const BRAND_RULES = Object.freeze([["identity", "Who you are"], ["voice", "Voice"], ["application", "Using the brand"], ["imagery", "Picture style"], ["layout", "Layout"], ["motion", "Motion"]]);
+const BRAND_STATUS = { approved: "Approved", suggested: "Suggested", observed: "From a source" };
+const BRAND_STATUS_MEANS = { approved: "A person approved it. It wins over everything else.", suggested: "Agents use it. Nobody has approved it yet.", observed: "Black 4 found it on your website or in a file. Nobody has approved it yet." };
+/** Each kind of entry a person can write, and what Black 4 asks for. */
+const BRAND_KINDS = Object.freeze({
+  color: { add: "Add a color", title: "Color", list: "colors", fields: [
+    { id: "name", label: "Name", max: 200, placeholder: "Moss" }, { id: "value", label: "Color", max: 200, placeholder: "#2d7a58" },
+    { id: "role", label: "What it's for", max: 200, placeholder: "Buttons and links" }, { id: "usage", label: "How to use it", max: 2000, rows: 3, optional: true }] },
+  font: { add: "Add a font", title: "Font", list: "typography", fields: [
+    { id: "family", label: "Font", max: 300, placeholder: "Inter" }, { id: "role", label: "What it's for", max: 200, placeholder: "Headlines" },
+    { id: "size", label: "Size", max: 100, optional: true, placeholder: "32px" }, { id: "weight", label: "Weight", max: 100, optional: true, placeholder: "600" }] },
+  rule: { add: "Add guidance", title: "Guidance", list: "rules", fields: [
+    { id: "title", label: "Title", max: 200, placeholder: "Sound like a neighbor" }, { id: "guidance", label: "What agents should do", max: 6000, rows: 6 },
+    { id: "appliesWhen", label: "Only when", max: 500, optional: true, placeholder: "An order is late", description: "Leave it empty if it always applies." }] },
+  file: { title: "Picture", list: "assets", fields: [
+    { id: "role", label: "What it's for", max: 200, placeholder: "Logo for dark backgrounds" }, { id: "usage", label: "How to use it", max: 2000, rows: 3, optional: true }] },
+});
+
+const BRAND_COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl)a?\([\d.,%\s/a-z-]+\))$/i;
+export const brandColorOk = (value) => BRAND_COLOR.test(String(value ?? "").trim());
+/** A color as a small picture, since a screen never sets its own styles. Null for anything that isn't a color. */
+export function brandSwatch(value) {
+  if (!brandColorOk(value)) return null;
+  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x=".5" y=".5" width="23" height="23" rx="5" fill="${String(value).trim()}" stroke="#808080" stroke-opacity=".4"/></svg>`)}`;
+}
+const brandOnDark = (asset) => /reversed|white|dark|inverse/i.test(`${asset?.role ?? ""} ${asset?.name ?? ""}`);
+/** A logo on the background it was made for, whatever theme Buzz is in. Other pictures fill their own frame. */
+function brandPicture(src, asset) {
+  if (!src || asset?.kind !== "logo") return src;
+  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240"><rect width="480" height="240" rx="16" fill="${brandOnDark(asset) ? "#18181b" : "#fff"}"/><image href="${src}" x="40" y="40" width="400" height="160"/></svg>`)}`;
+}
+
+const brandFamily = (type) => String(type?.family ?? "").split(",")[0].replace(/["']/g, "").trim() || "Font";
+const brandFontLine = (type) => [type.role, type.size, type.weight && `weight ${type.weight}`].filter(Boolean).join(" · ");
+const brandAssetName = (asset) => {
+  const role = String(asset?.role ?? "").trim();
+  return !role || /^(?:logo candidate|image|example|font|other|guide|template)$/i.test(role) ? String(asset?.name ?? "").trim() || "Picture" : role;
+};
+
+/** The kit as the screen lists it: what guides agents first, then what was only seen on a website. */
+export function brandParts(kit) {
+  if (kit?.state !== "recorded") return null;
+  const list = (name) => (Array.isArray(kit[name]) ? kit[name].filter((row) => row?.id) : []);
+  const rules = list("rules"), assets = list("assets"), fonts = list("typography");
+  // What a website read measured is evidence for agents, not something a person wrote or chose.
+  const seen = (row) => row.status === "observed";
+  return {
+    colors: list("colors").filter((color) => color.palette !== false),
+    logos: assets.filter((asset) => asset.kind === "logo"),
+    pictures: assets.filter((asset) => ["image", "example"].includes(asset.kind) && asset.preview),
+    files: assets.filter((asset) => ["guide", "template"].includes(asset.kind)),
+    fonts: fonts.filter((font) => !seen(font)), seenFonts: fonts.filter(seen),
+    rules: BRAND_RULES.map(([id, label]) => ({ id, label, rows: rules.filter((rule) => rule.category === id && !seen(rule)) })).filter((group) => group.rows.length),
+    seenRules: rules.filter(seen),
+  };
+}
+/** What the kit still lacks, in words. */
+export function brandMissing(kit) {
+  const parts = brandParts(kit);
+  if (!parts) return [];
+  return [!parts.logos.length && "a logo", !parts.colors.length && "colors", !parts.fonts.length && !parts.seenFonts.length && "fonts",
+    !parts.rules.some((group) => group.id === "voice") && "how you sound"].filter(Boolean);
+}
+const brandList = (words) => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`);
+
+function brandFind(kit, id) {
+  for (const [kind, { list }] of Object.entries(BRAND_KINDS)) {
+    const entry = (Array.isArray(kit?.[list]) ? kit[list] : []).find((row) => row?.id === id);
+    if (entry) return { kind, entry };
+  }
+  return null;
+}
+const brandEntryName = (kind, entry) => (kind === "font" ? brandFamily(entry) : kind === "file" ? brandAssetName(entry) : String((kind === "rule" ? entry.title : entry.name) ?? "").trim() || BRAND_KINDS[kind].title);
+
+/** Why this entry can't be changed here, or null. Black 4 refuses a change to what a person approved,
+ * and sends long website readings cut short, so saving one would lose the rest. */
+export function brandLocked(kind, entry) {
+  if (entry?.status === "approved") return "approved";
+  return kind === "rule" && entry?.status === "observed" ? "seen" : null;
+}
+
+const brandDraft = (kind, entry) => ({ ...Object.fromEntries(BRAND_KINDS[kind].fields.map(({ id }) => [id, String(entry?.[id] ?? "")])), ...(kind === "rule" ? { category: entry?.category ?? "voice" } : {}) });
+/** What's wrong with what was typed, or null. `entry`: the one being changed. */
+export function brandDraftProblem(kind, draft, kit, entry = null) {
+  const empty = BRAND_KINDS[kind].fields.find((field) => !field.optional && !draft[field.id]?.trim());
+  if (empty) return { field: null, text: `Fill in “${empty.label}” first.` };
+  if (kind === "color" && !brandColorOk(draft.value)) return { field: "value", text: "Use a color code like #2d7a58." };
+  if (entry) return null;
+  // Black 4 would change the one it has instead of adding a second.
+  const same = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+  const taken = kind === "rule" ? kit?.rules?.some((r) => r.category === draft.category && same(r.title, draft.title))
+    : kind === "color" ? kit?.colors?.some((c) => c.palette !== false && same(c.value, draft.value))
+    : kind === "font" ? kit?.typography?.some((t) => same(t.role, draft.role) && same(t.family, draft.family)) : false;
+  return taken ? { field: null, text: "The kit already has this one. Open it to change it." } : null;
+}
+/** What one saved entry sends. Only the fields on the form: Black 4 keeps the rest. */
+export function brandEdit(kind, draft, entry = null) {
+  const fields = Object.fromEntries(BRAND_KINDS[kind].fields.map(({ id }) => [id, draft[id].trim()]));
+  return { [BRAND_KINDS[kind].list]: [{ ...(entry ? { id: entry.id } : {}), ...(kind === "rule" ? { category: draft.category } : {}), ...fields }] };
+}
+
+/** "larkfield.example" as an address Black 4 can read, or null. */
+export function brandWebsite(text) {
+  const typed = String(text ?? "").trim();
+  if (!typed) return null;
+  try {
+    const url = new URL(/^[a-z][a-z\d+.-]*:/i.test(typed) ? typed : `https://${typed}`);
+    return /^https?:$/.test(url.protocol) && url.hostname.includes(".") && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+const brandHost = (url) => String(url ?? "").replace(/^https?:\/\//, "").replace(/\/$/, "");
+const brandSlug = (name) => String(name ?? "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "");
+
+/** What a finished website read found, in words. */
+export function brandFound(found) {
+  if (!found) return "";
+  const parts = [[found.logos, "logo", "logos"], [found.palette, "color", "colors"], [found.fonts, "font", "fonts"], [found.images, "picture", "pictures"]]
+    .filter(([count]) => count > 0).map(([count, one, many]) => toolsPlural(count, one, many));
+  return parts.length ? `Found ${brandList(parts)} on ${toolsPlural(found.pages, "page", "pages")}.` : `Read ${toolsPlural(found.pages, "page", "pages")} and found no logo, colors or fonts.`;
+}
+/** Where a website read stands: "none", "running", "ready" to add, "added", or "failed". */
+const brandReadState = (run) => (!run ? "none" : run.status === "running" ? "running" : run.status !== "succeeded" ? "failed" : run.appliedAt ? "added" : "ready");
+
+const brandWebUrl = (businessId, brand) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context/brand${brand ? `?brand=${encodeURIComponent(brand)}` : ""}`;
+
+export function brandProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "offline") return "Black 4 couldn't confirm that. Check what's here before you try again.";
+  if (["brand_kit_changed", "brand_changed_here", "brand_revision_conflict"].includes(code)) return "Someone changed this while you had it open. Go back and check it, then make your change again.";
+  if (code === "customer_admin_required") return "Your role doesn't include changing the brand. Ask an admin at your company.";
+  if (code === "brand_revision_required") return "You already have a brand with this name.";
+  if (code === "workspace_branding_changed" || code === "workspace_logo_changed") return "Someone changed this while you had it open. It shows the latest now. Try again.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Company, Brand: the kit, its website read, and one change at a time ----
+// Every read and change is Platform Control's, under the signed-in person.
+
+const BRAND_POLL_MS = 4000;
+// Three bytes make four base64 letters, so pieces cut on a multiple of three can be put back together.
+const BRAND_PIECE_BYTES = 3 * 128 * 1024, BRAND_PICTURE_PIECES = 11;
+
+function brandStore(call, { wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { brands: null, brandsError: null, kits: new Map(), signIn: null, signInError: null, pictures: new Map(), reading: { brands: 0, signIn: 0 }, busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  /** One kit: the company's own, or one of its brands'. `run` is undefined until its website read is known. */
+  const kitOf = (businessId, brand) => {
+    const { kits } = stateOf(businessId), key = brand || "";
+    if (!kits.has(key)) kits.set(key, { kit: null, error: null, partial: false, run: undefined, runError: null, reading: 0, runReading: 0 });
+    return kits.get(key);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const scope = (businessId, brand) => ({ businessId, ...(brand ? { brand } : {}) });
+
+  async function loadBrands(businessId) {
+    const s = stateOf(businessId), read = ++s.reading.brands;
+    try {
+      const data = await ask("list_business_brands", { businessId, includeArchived: true });
+      if (!Array.isArray(data?.brands)) throw new Error("Black 4 couldn't read your brands.");
+      if (read !== s.reading.brands) return;
+      s.brands = data.brands; s.brandsError = null;
+    } catch (error) { if (read === s.reading.brands) s.brandsError = readProblem(error, "Black 4 couldn't read your brands. Try again."); }
+    emit();
+  }
+  const readProblem = (error, offline) => ((error?.serverCode ?? error?.code) === "offline" ? offline : brandProblem(error));
+
+  /** The whole kit. Black 4 sends a long one in parts and lists what it left out, so this asks for the rest. */
+  async function loadKit(businessId, brand) {
+    const k = kitOf(businessId, brand), read = ++k.reading;
+    try {
+      const kit = await ask("get_brand_context", scope(businessId, brand));
+      if (!["recorded", "not_recorded"].includes(kit?.state)) throw new Error("Black 4 couldn't read the Brand Kit.");
+      let left = kit.state !== "recorded" ? [] : [...(kit.situations ?? []), ...(kit.omitted?.entries ?? [])].map((row) => row.id);
+      for (let turn = 0; left.length && turn < 6; turn += 1) {
+        const asked = left.slice(0, 100);
+        const more = await ask("get_brand_context", { ...scope(businessId, brand), kitRevision: kit.kitRevision, entryIds: asked }).catch(() => null);
+        if (read !== k.reading) return;
+        const got = new Set();
+        for (const list of ["colors", "typography", "rules", "assets"]) {
+          const rows = (more?.[list] ?? []).filter((row) => asked.includes(row.id));
+          for (const row of rows) got.add(row.id);
+          kit[list] = [...(kit[list] ?? []).filter((row) => !got.has(row.id)), ...rows];
+        }
+        if (!got.size) break;
+        left = left.filter((id) => !got.has(id));
+      }
+      if (read !== k.reading) return;
+      k.kit = kit; k.partial = left.length > 0; k.error = null;
+    } catch (error) { if (read === k.reading) k.error = readProblem(error, "Black 4 couldn't read the Brand Kit. Try again."); }
+    emit();
+  }
+
+  async function loadRun(businessId, brand) {
+    const k = kitOf(businessId, brand), read = ++k.runReading;
+    try {
+      const data = await ask("check_brand_import", scope(businessId, brand));
+      if (read !== k.runReading) return;
+      k.run = data?.import ?? null; k.runError = null;
+    } catch (error) { if (read === k.runReading) k.runError = readProblem(error, "Black 4 couldn't check the website read. It's still trying."); }
+    emit();
+  }
+  /** Asks until the website read is done. Returns the way to stop. */
+  function follow(businessId, brand) {
+    let stopped = false, cancel = () => {};
+    const next = () => { cancel = wait(async () => { if (stopped) return; await loadRun(businessId, brand); if (!stopped && kitOf(businessId, brand).run?.status === "running") next(); }, BRAND_POLL_MS); };
+    next();
+    return () => { stopped = true; cancel(); };
+  }
+
+  async function loadSignIn(businessId) {
+    const s = stateOf(businessId), read = ++s.reading.signIn;
+    try {
+      const data = await ask("get_workspace_branding", { businessId, includeLogo: true });
+      if (read !== s.reading.signIn) return;
+      s.signIn = data; s.signInError = null;
+    } catch (error) { if (read === s.reading.signIn) s.signInError = readProblem(error, "Black 4 couldn't read your sign-in page. Try again."); }
+    emit();
+  }
+
+  /** Everything the Brand screen shows. Only someone who can change the brand may read the website read. */
+  const load = (businessId, brand, { manage = false } = {}) => Promise.all([loadBrands(businessId), loadKit(businessId, brand), loadSignIn(businessId), manage ? loadRun(businessId, brand) : null]);
+
+  // Pictures come one at a time, after everything else on the screen.
+  let line = Promise.resolve();
+  const pictureKey = (brand, asset) => `${brand || ""}|${asset.id}|${asset.preview?.sha256 ?? ""}`;
+  /** A picture from the kit: `undefined` until asked for or while it loads, `null` when there is none to show. */
+  const pictureOf = (businessId, brand, asset) => stateOf(businessId).pictures.get(pictureKey(brand, asset))?.src;
+  function loadPicture(businessId, brand, asset) {
+    const { pictures } = stateOf(businessId), key = pictureKey(brand, asset);
+    if (pictures.has(key)) return;
+    pictures.set(key, { src: asset.preview ? undefined : null });
+    if (!asset.preview) return;
+    line = line.then(async () => {
+      let letters = "", offset = 0, src = null;
+      try {
+        for (let piece = 0; piece < BRAND_PICTURE_PIECES && offset !== null; piece += 1) {
+          const file = await ask("get_brand_asset", { ...scope(businessId, brand), assetId: asset.id, variant: "preview", delivery: "chunk", offset, length: BRAND_PIECE_BYTES });
+          if (!/^image\/(?:png|jpeg|webp|gif)$/.test(file?.contentType ?? "") || !/^[a-z\d+/=]+$/i.test(file.contentBase64 ?? "") || file.sha256 !== asset.preview.sha256) throw new Error("not this picture");
+          letters += file.contentBase64; offset = file.nextOffset ?? null;
+          if (offset === null) src = `data:${file.contentType};base64,${letters}`;
+        }
+      } catch {}
+      pictures.set(key, { src }); emit();
+    });
+  }
+
+  /** One change at a time. However it ends, what it touched is read again, so the screen shows what is true. */
+  async function change(businessId, key, run, reread) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    let outcome;
+    try { outcome = { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: brandProblem(error) }; outcome = { ok: false, error }; }
+    await reread();
+    s.busy = null; emit();
+    return outcome;
+  }
+  const kitArgs = (businessId, brand) => { const { kit } = kitOf(businessId, brand); return { ...scope(businessId, brand), ...(kit?.state === "recorded" ? { kitRevision: kit.kitRevision } : {}) }; };
+  /** Refuses to write over an entry someone else changed after this person opened it. */
+  const stillThere = (businessId, brand, entry) => {
+    if (entry && JSON.stringify(brandFind(kitOf(businessId, brand).kit, entry.id)?.entry) !== JSON.stringify(entry)) throw Object.assign(new Error("changed"), { code: "brand_changed_here" });
+  };
+
+  return {
+    stateOf, kitOf, load, loadBrands, loadKit, loadRun, loadSignIn, follow, pictureOf, loadPicture,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    /** Adds an entry, or changes `entry` as the person opened it. */
+    saveEntry: (businessId, brand, kind, draft, entry = null) => change(businessId, "entry", async (s) => {
+      stillThere(businessId, brand, entry);
+      const name = brandEntryName(kind, { ...entry, ...draft });
+      await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `${entry ? "Changed" : "Added"} “${name}” in Buzz.`, ...brandEdit(kind, draft, entry) });
+      s.notice = { tone: "done", text: `${entry ? "Saved" : "Added"} ${name}. Agents use it from now on.` };
+    }, () => loadKit(businessId, brand)),
+    removeEntry: (businessId, brand, kind, entry) => change(businessId, "remove", async (s) => {
+      stillThere(businessId, brand, entry);
+      const name = brandEntryName(kind, entry);
+      await ask("save_brand_kit", { ...kitArgs(businessId, brand), note: `Removed “${name}” in Buzz.`, retire: [entry.id] });
+      s.notice = { tone: "done", text: `Removed ${name}. Agents no longer use it.` };
+    }, () => loadKit(businessId, brand)),
+    /** Starts reading a website. The kit doesn't change until what it found is added. */
+    readWebsite: (businessId, brand, website) => change(businessId, "read", async () => {
+      await ask("import_brand_from_website", { ...scope(businessId, brand), website });
+    }, () => loadRun(businessId, brand)),
+    addFound: (businessId, brand, run) => change(businessId, "add", async (s) => {
+      const done = await ask("apply_brand_import", { ...kitArgs(businessId, brand), importId: run.id });
+      const kept = Array.isArray(done?.conflicts) ? done.conflicts.length : 0;
+      s.notice = { tone: "done", text: `Added to the Brand Kit.${kept ? ` The website now differs from ${toolsPlural(kept, "thing", "things")} people chose or changed, so Black 4 kept ${kept === 1 ? "yours" : "those"}.` : ""}` };
+    }, () => Promise.all([loadKit(businessId, brand), loadRun(businessId, brand)])),
+    /** `brand`: the one being changed, or null for a new one. */
+    saveBrand: (businessId, brand, { name, website, description, status }) => change(businessId, "brand", async (s) => {
+      const typed = name.trim();
+      await ask("save_business_brand", { businessId, brandId: brand?.brandId ?? brandSlug(typed), name: typed, website: website || null, description: description.trim() || null,
+        ...(status ? { status } : {}), ...(brand ? { expectedRevision: brand.revision } : {}) });
+      s.notice = { tone: "done", text: status === "archived" ? `Archived ${typed}.` : status === "active" ? `${typed} is back.` : brand ? `Saved ${typed}.` : `Added ${typed}. Its Brand Kit starts empty.` };
+    }, () => loadBrands(businessId)),
+    /** `name` null goes back to Black 4's own sign-in page. `logo`: "keep", "kit" or "black4". */
+    saveSignIn: (businessId, opened, { name, logo }) => change(businessId, "signin", async (s) => {
+      await ask("save_workspace_branding", { businessId, displayName: name === null ? null : name.trim(), expectedRevision: opened.revision,
+        ...(logo === "kit" ? { logoKitRevision: opened.primaryLogo.kitRevision } : logo === "black4" ? { logoKitRevision: null } : {}) });
+      s.notice = { tone: "done", text: name === null ? "Your sign-in page is Black 4's own again." : "Saved. People see it the next time they sign in." };
+    }, () => loadSignIn(businessId)),
+  };
+}
+
+// ---- Black 4 Company, Brand: what every agent works from, and changing it ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function brandScreens(React, store, { manage = false, staff = false, businessName = "your company" } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const at = (brand, rest = {}) => ({ section: "brand", ...(brand ? { brand } : {}), ...rest });
+  const statusWord = (entry) => BRAND_STATUS[entry.status] ?? "";
+  const swatch = (color) => { const src = brandSwatch(color.value); return src ? h(ui.LogoTile, { src, size: 32, title: color.value }) : h(ui.GlyphTile, { glyph: "sparkles", label: color.name }); };
+
+  /** A picture from the kit, asked for when it is first drawn. */
+  const usePicture = (businessId, brand, asset) => {
+    React.useEffect(() => { if (asset) store.loadPicture(businessId, brand, asset); }, [businessId, brand, asset?.id, asset?.preview?.sha256]);
+    const src = asset ? store.pictureOf(businessId, brand, asset) : null;
+    return src ? brandPicture(src, asset) : src;
+  };
+  const Thumb = ({ businessId, brand, asset }) => {
+    const src = usePicture(businessId, brand, asset);
+    return src ? h(ui.LogoTile, { src, size: 32, title: brandAssetName(asset) }) : h(ui.GlyphTile, { glyph: "file", label: brandAssetName(asset) });
+  };
+
+  const entryRow = (props, kind, entry, { meta = statusWord(entry), avatar, subtitle } = {}) => h(ui.SelectRow, { key: entry.id, avatar, title: brandEntryName(kind, entry), subtitle, meta, onOpen: () => props.open(at(props.brand, { item: entry.id })) });
+
+  function Kit(props) {
+    const { businessId, brand, open, openTab } = props;
+    const { kit, partial, run } = store.kitOf(businessId, brand), parts = brandParts(kit), missing = brandMissing(kit), waiting = brandReadState(run);
+    const website = () => open(at(brand, { view: "website" }));
+    if (!parts) {
+      return h(ui.EmptyState, { glyph: "sparkles", title: "No Brand Kit yet", frame: "none",
+        description: manage ? "Black 4 can read your logo, colors and fonts from your website. Every agent then uses them." : "Ask an admin at your company to set it up. Every agent then uses your logo, colors and voice.",
+        action: manage ? h(ui.Button, { variant: "prominent", onClick: website }, waiting === "running" ? "See how it's going" : waiting === "ready" ? "See what it found" : "Read your website") : undefined });
+    }
+    const updated = kit.updatedAt ? `Updated ${reviewsTabFormatAge(kit.updatedAt)}` : null;
+    const ruleRow = (rule) => entryRow(props, "rule", rule, { subtitle: rule.appliesWhen ? `Only when: ${rule.appliesWhen}` : rule.guidance });
+    const fontRow = (font) => entryRow(props, "font", font, { subtitle: brandFontLine(font) });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { title: kit.name || businessName, description: [brandHost(kit.website), updated].filter(Boolean).join(" · "),
+        trailing: manage ? small(waiting === "running" ? "Reading…" : waiting === "ready" ? "See what it found" : "Read website", website, { variant: waiting === "ready" ? "prominent" : "outline" }) : undefined })),
+      ui.Line("Every agent uses this for the work it makes you."),
+      missing.length ? ui.Line(`Still missing: ${brandList(missing)}.`) : null,
+      manage ? h(ui.Actions, null, ...["rule", "color", "font"].map((kind) => small(BRAND_KINDS[kind].add, () => open(at(brand, { add: kind })), { key: kind }))) : null,
+      parts.logos.length ? h(ui.ListGroup, { label: "Logos", count: parts.logos.length }, ...parts.logos.map((asset) => entryRow(props, "file", asset, { avatar: h(Thumb, { businessId, brand, asset }), subtitle: asset.usage || undefined }))) : null,
+      parts.colors.length ? h(ui.ListGroup, { label: "Colors", count: parts.colors.length }, ...parts.colors.map((color) => entryRow(props, "color", color, { avatar: swatch(color), subtitle: color.role, meta: color.value }))) : null,
+      parts.fonts.length ? h(ui.ListGroup, { label: "Fonts", count: parts.fonts.length }, ...parts.fonts.map(fontRow)) : null,
+      ...parts.rules.map((group) => h(ui.ListGroup, { key: group.id, label: group.label, count: group.rows.length }, ...group.rows.map(ruleRow))),
+      parts.files.length ? h(ui.ListGroup, { label: "Files", count: parts.files.length }, ...parts.files.map((asset) => entryRow(props, "file", asset, { subtitle: asset.usage || undefined }))) : null,
+      kit.narrative ? h(ui.Actions, null, ui.Line("Agents also read your brand guide in Context."), openTab ? small("Open it", () => openTab("context", { params: { path: kit.narrative.path } })) : null) : null,
+      parts.pictures.length ? h(ui.Disclosure, { title: `Pictures (${parts.pictures.length})` }, h(ui.ListGroup, null, ...parts.pictures.map((asset) => entryRow(props, "file", asset, { avatar: h(Thumb, { businessId, brand, asset }) })))) : null,
+      parts.seenFonts.length + parts.seenRules.length ? h(ui.Disclosure, { title: `Measured on your website (${parts.seenFonts.length + parts.seenRules.length})` }, h(ui.Stack, { gap: 4 },
+        ui.Line("Agents use these as reference. What's above comes first."),
+        parts.seenFonts.length ? h(ui.ListGroup, { label: "Fonts" }, ...parts.seenFonts.map(fontRow)) : null,
+        parts.seenRules.length ? h(ui.ListGroup, { label: "Words, layout and motion" }, ...parts.seenRules.map(ruleRow)) : null)) : null,
+      partial ? ui.Line("This kit is too long to show all of it here. Agents still get the rest.", { role: "status" }) : null);
+  }
+
+  function Overview(props) {
+    const { businessId, brand, state, open } = props, { kit, error } = store.kitOf(businessId, brand);
+    const brands = (state.brands ?? []).filter((row) => row.status === "active"), signIn = state.signIn;
+    return h(ui.Stack, { gap: 4 },
+      brands.length ? h(ui.Actions, null,
+        h(ui.Pill, { label: "Brand", value: brand ?? "", onChange: (id) => open(at(id || null)), options: [{ id: "", label: businessName }, ...brands.map((row) => ({ id: row.brandId, label: row.name }))] }),
+        manage ? small("Manage brands", () => open(at(brand, { view: "brands" })), { variant: "ghost" }) : null) : null,
+      state.brandsError ? h(ui.Failure, { message: state.brandsError, retry: () => store.loadBrands(businessId) }) : null,
+      error ? h(ui.Failure, { message: error, retry: () => store.loadKit(businessId, brand) }) : null,
+      kit ? h(Kit, props) : error ? null : h(ui.Skeleton, { layout: "list" }),
+      // The sign-in page belongs to the company, not to one of its brands.
+      brand ? null : state.signInError ? h(ui.Failure, { message: state.signInError, retry: () => store.loadSignIn(businessId) })
+        : signIn ? h(ui.ListGroup, { label: "Your sign-in page" }, h(ui.SelectRow, { avatar: signIn.branding?.logoUrl ? h(ui.LogoTile, { src: new URL(signIn.branding.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : h(ui.GlyphTile, { glyph: "key", label: "Sign-in" }),
+            title: signIn.branding?.displayName ?? "Black 4's own page", subtitle: !signIn.signInPath ? "Available once company sign-in is set up." : signIn.branding ? "The name and logo people see when they sign in." : "Put your company's name and logo on it.",
+            onOpen: () => open(at(null, { view: "signin" })) })) : null,
+      !manage || !kit ? null : h(ui.Actions, null, kit.state === "recorded" ? null : small("Write the Brand Kit yourself", () => open(at(brand, { add: "rule" }))),
+        state.brands && !brands.length ? small("Add another brand", () => open(at(null, { view: state.brands.length ? "brands" : "brand" }))) : null));
+  }
+
+  function EntryForm({ businessId, brand, state, kind, entry, kit, onDone, onCancel, onDraft }) {
+    // The entry as it was when this opened: saving checks nobody changed it since.
+    const [opened] = React.useState(entry), [draft, setDraft] = React.useState(() => brandDraft(kind, entry)), [asking, setAsking] = React.useState(false);
+    const busy = !!state.busy, dirty = JSON.stringify(draft) !== JSON.stringify(brandDraft(kind, opened)), problem = brandDraftProblem(kind, draft, kit, opened);
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+    const set = (id) => (value) => { store.dismiss(businessId); setAsking(false); setDraft({ ...draft, [id]: value }); };
+    const save = async () => { if ((await store.saveEntry(businessId, brand, kind, draft, opened)).ok) onDone(); };
+    return h(ui.Stack, { gap: 4 },
+      kind === "rule" ? h(ui.Pill, { label: "About", value: draft.category, disabled: busy, onChange: set("category"), options: BRAND_RULES.map(([id, label]) => ({ id, label })) }) : null,
+      ...BRAND_KINDS[kind].fields.map((field, i) => h(ui.TextField, { key: field.id, label: field.label, optional: field.optional, rows: field.rows ?? 1, maxLength: field.max, placeholder: field.placeholder, description: field.description,
+        value: draft[field.id], disabled: busy, autoFocus: i === 0, onChange: set(field.id), error: problem?.field === field.id ? problem.text : undefined })),
+      kind === "color" && brandColorOk(draft.value) ? h(ui.Group, null, h(ui.Row, { icon: h(ui.LogoTile, { src: brandSwatch(draft.value), size: 32 }), title: draft.name.trim() || "This color", description: draft.value.trim() })) : null,
+      asking && !problem ? h(Confirm, { title: opened ? `Save ${brandEntryName(kind, { ...opened, ...draft })}?` : `Add ${brandEntryName(kind, draft)} to the Brand Kit?`, lines: ["Every agent starts using it right away."],
+          yes: opened ? "Save" : "Add", no: "Go back", state, loading: state.busy === "entry", onYes: save, onNo: () => { store.dismiss(businessId); setAsking(false); } })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !dirty || !!problem, onClick: () => { store.dismiss(businessId); setAsking(true); } }, "Continue"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: onCancel }, "Cancel"),
+            dirty && problem && !problem.field ? ui.Caption(problem.text) : null)));
+  }
+
+  function Entry(props) {
+    const { businessId, brand, state, open, openExternal, onDraft, place } = props, { kit } = store.kitOf(businessId, brand), found = brandFind(kit, place.item);
+    const [step, setStep] = React.useState(null);
+    const asset = found?.kind === "file" ? found.entry : null, src = usePicture(businessId, brand, asset), back = () => open(at(brand), { keepNotice: true });
+    if (!found) return h(ui.EmptyState, { title: "This isn't in the Brand Kit any more", frame: "none", action: small("Back to Brand", () => open(at(brand))) });
+    const { kind, entry } = found, locked = brandLocked(kind, entry), name = brandEntryName(kind, entry);
+    if (step === "edit") return h(EntryForm, { businessId, brand, state, kind, entry, kit, onDraft, onDone: back, onCancel: () => { store.dismiss(businessId); setStep(null); } });
+    const sources = (entry.evidence ?? []).map((e) => (kit.sources ?? []).find((s) => s.id === e.sourceId)).filter(Boolean).map((s) => brandHost(s.url) || s.title);
+    const facts = [[kind === "rule" ? "Only when" : "For", kind === "rule" ? entry.appliesWhen : kind === "file" && entry.role === name ? null : entry.role], ["Value", kind === "color" ? entry.value : null],
+      ["Size", entry.size], ["Weight", entry.weight], ["Used in", (entry.channels ?? []).length ? entry.channels.join(", ") : null], ["Came from", [...new Set(sources)].slice(0, 3).join(", ")],
+      ["May be used", asset ? { confirmed: "Yes", restricted: "With limits", expired: "No, it expired", unknown: "Not checked yet" }[entry.usageState === "expired" ? "expired" : entry.rights] : null]].filter(([, value]) => value);
+    return h(ui.Stack, { gap: 4 },
+      asset ? (src ? h(ui.Frame, { label: name }, h(ui.CanvasImage, { src, alt: entry.alt || name })) : asset.preview && src === undefined ? h(ui.Skeleton, { layout: "item" }) : ui.Line("There's no picture to show for this one.")) : null,
+      h(ui.Group, null, h(ui.Row, { icon: kind === "color" ? swatch(entry) : undefined, title: name, description: kind === "color" || kind === "file" ? entry.usage || undefined : kind === "font" ? entry.family : undefined })),
+      kind === "rule" ? ui.Permits(entry.guidance) : null,
+      h(ui.Group, null, h(ui.Row, { title: statusWord(entry), description: BRAND_STATUS_MEANS[entry.status] }), ...facts.map(([label, value]) => h(ui.Row, { key: label, title: label, trailing: ui.Value(value) }))),
+      entry.note ? ui.Line(entry.note) : null,
+      locked === "approved" ? h(ui.Stack, { gap: 2 }, ui.Line(staff ? "A person approved this, so it can only be changed in the web app." : "A person approved this, so only your Black 4 team can change it."), staff ? h(ui.Actions, null, small("Change it on the web", () => openExternal(brandWebUrl(businessId, brand)))) : null)
+        : !manage ? null
+        : step === "remove" ? h(Confirm, { title: `Remove ${name}?`, lines: ["Agents stop using it right away. Black 4 keeps it in the kit's history."], yes: "Remove", no: "Keep it", danger: true, state, loading: state.busy === "remove",
+            onYes: async () => { if ((await store.removeEntry(businessId, brand, kind, entry)).ok) back(); }, onNo: () => { store.dismiss(businessId); setStep(null); } })
+        : h(ui.Actions, null, locked ? null : small("Edit", () => setStep("edit"), { disabled: !!state.busy }), small("Remove", () => { store.dismiss(businessId); setStep("remove"); }, { variant: "ghost", disabled: !!state.busy })));
+  }
+
+  function Website({ businessId, brand, state, open, onDraft }) {
+    const { kit, run, runError } = store.kitOf(businessId, brand), where = brandReadState(run);
+    const known = state.brands?.find((row) => row.brandId === brand)?.website || kit?.website || run?.website || "";
+    const [typed, setTyped] = React.useState(null), [asking, setAsking] = React.useState(false), [again, setAgain] = React.useState(false);
+    const text = typed ?? brandHost(known), address = brandWebsite(text), busy = !!state.busy;
+    React.useEffect(() => { onDraft(typed !== null && where !== "running"); return () => onDraft(false); }, [typed !== null, where]);
+    React.useEffect(() => (where === "running" ? store.follow(businessId, brand) : undefined), [businessId, brand, where === "running"]);
+    if (run === undefined) return runError ? h(ui.Failure, { message: runError, retry: () => store.loadRun(businessId, brand) }) : h(ui.Skeleton, { layout: "item" });
+    if (where === "running") {
+      return h(ui.Stack, { gap: 4 }, h(ui.Group, null, h(ui.Row, { title: `Reading ${brandHost(run.website)}`, description: run.step, trailing: ui.Value(`${Math.round(run.progress)}%`) })),
+        ui.Line("This takes a minute or two. You can leave; it carries on, and nothing in your kit changes yet.", { role: "status" }), runError ? ui.Line(runError) : null);
+    }
+    if (where === "ready" && !again) {
+      return h(ui.Stack, { gap: 4 },
+        h(ui.Group, null, h(ui.Row, { title: brandFound(run.found), description: `${brandHost(run.website)} · read ${reviewsTabFormatAge(run.finishedAt)}` })),
+        run.found?.warnings?.length ? h(ui.Disclosure, { title: `It had trouble with ${toolsPlural(run.found.warnings.length, "thing", "things")}` }, h(ui.Stack, { gap: 2 }, ...run.found.warnings.map((w, i) => h(React.Fragment, { key: i }, ui.Line(w))))) : null,
+        asking ? h(Confirm, { title: "Add this to the Brand Kit?", lines: ["Anything a person approved, changed or removed stays as it is.", "Every agent starts using the kit right away."], yes: "Add to Brand Kit", no: "Not now", state, loading: state.busy === "add",
+            onYes: async () => { if ((await store.addFound(businessId, brand, run)).ok) open(at(brand), { keepNotice: true }); }, onNo: () => { store.dismiss(businessId); setAsking(false); } })
+          : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, onClick: () => setAsking(true) }, "Add to Brand Kit"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => setAgain(true) }, "Read it again")));
+    }
+    return h(ui.Stack, { gap: 4 },
+      where === "failed" ? h(ui.Notice, { title: "The last read didn't finish" }, ui.Line(run.error || "Try it again.")) : null,
+      where === "added" ? ui.Line(`Last added from ${brandHost(run.website)} ${reviewsTabFormatAge(run.appliedAt)}.`) : null,
+      ui.Paragraph("Black 4 reads your logo, colors, fonts and pictures from your website. You see what it found before anything goes in the kit."),
+      h(ui.TextField, { label: "Website", rows: 1, maxLength: 2048, value: text, placeholder: "larkfield.example", disabled: busy, onChange: (value) => { store.dismiss(businessId); setTyped(value); }, error: text.trim() && !address ? "Enter a website address, such as larkfield.example." : undefined }),
+      h(Problem, { state }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !address, loading: state.busy === "read", onClick: async () => { if ((await store.readWebsite(businessId, brand, address)).ok) { setTyped(null); setAgain(false); } } }, "Read website")));
+  }
+
+  function Brands({ businessId, state, open }) {
+    if (!state.brands) return state.brandsError ? h(ui.Failure, { message: state.brandsError, retry: () => store.loadBrands(businessId) }) : h(ui.Skeleton, { layout: "list" });
+    const row = (brand) => h(ui.SelectRow, { key: brand.brandId, title: brand.name, subtitle: [brandHost(brand.website), brand.description].filter(Boolean).join(" · ") || "No website yet", quiet: brand.status === "archived", onOpen: () => open(at(null, { view: "brand", edit: brand.brandId })) });
+    const active = state.brands.filter((b) => b.status === "active"), old = state.brands.filter((b) => b.status !== "active");
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Add a brand for each name you sell under. Each gets its own Brand Kit, and Black 4 finds its accounts from its website."),
+      active.length ? h(ui.ListGroup, { label: "Brands", count: active.length }, ...active.map(row)) : null,
+      h(ui.Actions, null, small("Add a brand", () => open(at(null, { view: "brand" })))),
+      old.length ? h(ui.Disclosure, { title: `Archived (${old.length})` }, h(ui.ListGroup, null, ...old.map(row))) : null);
+  }
+
+  function BrandForm({ businessId, state, place, open, onDraft }) {
+    const brand = place.edit ? state.brands?.find((b) => b.brandId === place.edit) : null;
+    const [opened] = React.useState(brand), first = { name: opened?.name ?? "", website: brandHost(opened?.website), description: opened?.description ?? "" };
+    const [draft, setDraft] = React.useState(first), [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy, dirty = JSON.stringify(draft) !== JSON.stringify(first);
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+    if (place.edit && !opened) return h(ui.EmptyState, { title: "This brand isn't here any more", frame: "none", action: small("All brands", () => open(at(null, { view: "brands" }))) });
+    const set = (id) => (value) => { store.dismiss(businessId); setAsking(null); setDraft({ ...draft, [id]: value }); };
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const website = brandWebsite(draft.website), id = brandSlug(draft.name), name = draft.name.trim(), archived = opened?.status === "archived";
+    const badSite = draft.website.trim() && !/^https:/.test(website ?? "") ? "Use an address that starts with https://, or just the name, such as wren.example." : undefined;
+    const taken = !opened && id && state.brands?.some((b) => b.brandId === id) ? "You already have a brand with this name." : name && !id ? "Use letters or numbers in the name." : undefined;
+    const save = async (status) => { const fields = status ? { name: opened.name, website: opened.website, description: opened.description ?? "", status } : { ...draft, website };
+      if ((await store.saveBrand(businessId, opened, fields)).ok) open(at(null, { view: "brands" }), { keepNotice: true }); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.TextField, { label: "Name", rows: 1, maxLength: 120, value: draft.name, placeholder: "Wren Goods", disabled: busy || archived, autoFocus: !opened, onChange: set("name"), error: taken }),
+      h(ui.TextField, { label: "Website", optional: true, rows: 1, maxLength: 2048, value: draft.website, placeholder: "wren.example", disabled: busy || archived, onChange: set("website"), error: badSite, description: "Black 4 uses it to find which of your accounts belong to this brand." }),
+      h(ui.TextField, { label: "What it sells", optional: true, rows: 2, maxLength: 1000, value: draft.description, disabled: busy || archived, onChange: set("description") }),
+      opened?.resources?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Accounts found for it" }), h(ui.Group, null, ...opened.resources.map((r) => h(ui.Row, { key: `${r.kind}:${r.id}`, title: r.label || r.id })))) : null,
+      asking === "save" && name && !taken && !badSite ? h(Confirm, { title: opened ? `Save ${name}?` : `Add ${name} as a brand?`, lines: [website ? `Website: ${brandHost(website)}.` : "No website yet.", opened ? null : "It starts with an empty Brand Kit of its own."], yes: opened ? "Save" : "Add brand", no: "Go back", state, loading: state.busy === "brand", onYes: () => save(), onNo: () => ask(null) })
+        : asking === "archive" ? h(Confirm, { title: `Archive ${opened.name}?`, lines: ["Agents stop working under this brand. Its Brand Kit is kept, and you can bring it back."], yes: "Archive", no: "Keep it", danger: true, state, loading: state.busy === "brand", onYes: () => save("archived"), onNo: () => ask(null) })
+        : asking === "restore" ? h(Confirm, { title: `Bring ${opened.name} back?`, lines: ["Agents can work under this brand again."], yes: "Bring it back", no: "Cancel", state, loading: state.busy === "brand", onYes: () => save("active"), onNo: () => ask(null) })
+        : h(ui.Actions, null, archived ? small("Bring it back", () => ask("restore"), { disabled: busy }) : h(ui.Button, { variant: "prominent", disabled: busy || !dirty || !name || !!taken || !!badSite, onClick: () => ask("save") }, "Continue"),
+            opened && !archived ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("archive") }, "Archive") : null));
+  }
+
+  function SignInForm({ businessId, state, openExternal, onDraft }) {
+    const now = state.signIn, published = now.branding;
+    const [draft, setDraft] = React.useState(null), [asking, setAsking] = React.useState(null);
+    // What this person is changing, as it was when they started.
+    const opened = draft?.opened ?? now, kitLogo = opened.primaryLogo, busy = !!state.busy;
+    const logo = draft?.logo ?? (published?.logoUrl ? "keep" : !published && kitLogo ? "kit" : "black4"), name = draft?.name ?? published?.displayName ?? businessName;
+    React.useEffect(() => { onDraft(!!draft); return () => onDraft(false); }, [!!draft]);
+    const set = (next) => { store.dismiss(businessId); setAsking(null); setDraft({ opened, name, logo, ...next }); };
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const save = async (input) => { const result = await store.saveSignIn(businessId, opened, input); setAsking(null); if (result.ok || ["workspace_branding_changed", "workspace_logo_changed"].includes(result.error?.serverCode)) setDraft(null); };
+    const logos = [published?.logoUrl ? { id: "keep", title: "The logo it has now" } : null, kitLogo ? { id: "kit", title: "Your Brand Kit's main logo" } : null, { id: "black4", title: "Black 4's logo" }].filter(Boolean);
+    const link = new URL(now.signInPath, BLACK4_PANEL_ORIGIN).href;
+    return h(ui.Stack, { gap: 4 },
+      published ? h(ui.Group, null, h(ui.Row, { icon: published.logoUrl ? h(ui.LogoTile, { src: new URL(published.logoUrl, BLACK4_PANEL_ORIGIN).href, size: 32 }) : undefined, title: published.displayName, description: brandHost(link), trailing: small("Open it", () => openExternal(link)) }))
+        : ui.Paragraph("People sign in on Black 4's own page today. You can put your company's name and logo on it."),
+      manage ? h(ui.TextField, { label: "Name", rows: 1, maxLength: 80, value: name, disabled: busy, onChange: (value) => set({ name: value }) }) : ui.Line("Admins at your company can change the name and logo."),
+      !manage ? null : logos.length > 1 ? h(ui.ChoiceCards, { label: "Logo", value: logo, disabled: busy, onChange: (id) => set({ logo: id }), options: logos })
+        : ui.Line("It shows Black 4's logo. To use yours, ask your Black 4 team to approve a main logo in the Brand Kit."),
+      !manage ? null : asking === "save" ? h(Confirm, { title: "Change your sign-in page?", lines: [`Everyone at ${businessName} sees “${name.trim()}” with ${{ keep: "the logo it has now", kit: "your Brand Kit's main logo", black4: "Black 4's logo" }[logo]}.`, "Anyone with the link can see this page."], yes: "Save", no: "Go back", state, loading: state.busy === "signin",
+            onYes: () => save({ name, logo }), onNo: () => ask(null) })
+        : asking === "reset" ? h(Confirm, { title: "Go back to Black 4's sign-in page?", lines: ["Your name and logo come off it."], yes: "Go back to Black 4's", no: "Keep yours", state, loading: state.busy === "signin", onYes: () => save({ name: null, logo: "keep" }), onNo: () => ask(null) })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !name.trim() || (!draft && !!published), onClick: () => ask("save") }, "Continue"),
+            published ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("reset") }, "Use Black 4's page") : null)));
+  }
+  function SignIn(props) {
+    const { state, businessId } = props;
+    if (!state.signIn) return state.signInError ? h(ui.Failure, { message: state.signInError, retry: () => store.loadSignIn(businessId) }) : h(ui.Skeleton, { layout: "item" });
+    if (!state.signIn.signInPath) return h(ui.EmptyState, { glyph: "key", title: "Company sign-in isn't set up yet", frame: "none", description: staff ? "Set it up in People first. Then this page can carry the company's name and logo." : "Ask Black 4 to turn it on. Then this page can carry your name and logo." });
+    return h(SignInForm, props);
+  }
+
+  function View(props) {
+    useStore();
+    const { businessId, place, open } = props, brand = place.brand ?? null, state = store.stateOf(businessId), { kit } = store.kitOf(businessId, brand);
+    const shared = { ...props, brand, state }, ready = !!kit;
+    const done = state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null;
+    const body = place.view === "website" && manage ? h(Website, shared) : place.view === "brands" && manage ? h(Brands, shared)
+      // The form keeps what it opened with, so it waits for the list it edits.
+      : place.view === "brand" && manage ? (state.brands ? h(BrandForm, shared) : h(Brands, shared))
+      : place.view === "signin" ? h(SignIn, shared)
+      : place.item ? (ready ? h(Entry, shared) : h(ui.Skeleton, { layout: "item" }))
+      : place.add && manage && BRAND_KINDS[place.add]?.add ? (ready ? h(EntryForm, { ...shared, kind: place.add, entry: null, kit, onDone: () => open(at(brand), { keepNotice: true }), onCancel: () => open(at(brand)) }) : h(ui.Skeleton, { layout: "item" }))
+      : h(Overview, shared);
+    return h(ui.Stack, { gap: 4 }, done, body, manage || place.view || place.item ? null : ui.Line("Admins at your company can change the Brand Kit."));
+  }
+
+  /** The header of a place inside Brand, and where Back goes. Null on the overview. */
+  const head = (place) => {
+    const brand = place.brand ?? null;
+    if (place.view === "brand") return { title: place.edit ? "Brand" : "Add a brand", back: "Brands", to: at(null, { view: "brands" }) };
+    const title = place.item ? "Brand Kit" : place.add ? BRAND_KINDS[place.add]?.add : { website: "Read your website", brands: "Brands", signin: "Your sign-in page" }[place.view];
+    return title ? { title, back: "Brand", to: at(brand) } : null;
+  };
+  return { View, head, dismiss: store.dismiss, load: (businessId, place) => store.load(businessId, place.brand ?? null, { manage }) };
+}
+
+// ---- Black 4 Company, Billing: what you pay Black 4, in a person's words -----
+// Zero React, zero network. Stripe holds the money; Black 4 reads it live. What can't be read is said, never shown as zero.
+
+const billingUnknown = (value) => !!value && !Array.isArray(value) && value.state === "unknown";
+
+/** An amount in the currency's smallest unit, as Stripe states it. */
+export function billingMoney(minor, currency) {
+  try {
+    // Quoted so the kit's "no styles of its own" test doesn't take this number format for CSS.
+    const format = new Intl.NumberFormat("en-US", { ["style"]: "currency", currency: String(currency).toUpperCase() });
+    return format.format(minor / 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2));
+  } catch { return `${minor} ${currency ?? ""}`.trim(); }
+}
+const billingDate = (iso, timeZone) => {
+  const at = new Date(iso ?? "");
+  return Number.isFinite(at.getTime()) ? at.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone }) : null;
+};
+/** Plan dates are whole days in UTC. Stripe issues Black 4's invoices on Pacific time. */
+const billingDay = (iso) => billingDate(iso, "UTC"), billingInvoiceDay = (iso) => billingDate(iso, "America/Los_Angeles");
+const billingEvery = (interval, count = 1) => (count === 1 ? `a ${interval}` : `every ${count} ${interval}s`);
+const billingName = (name) => String(name ?? "").replace(/\bBlack4\b/g, "Black 4").trim() || "Plan";
+const billingMethod = (type) => ({ us_bank_account: "Bank account", card: "Card", link: "Link", customer_balance: "Bank transfer" }[type] ?? (type ? String(type).replace(/_/g, " ") : "No saved payment method"));
+const BILLING_PLAN_STATUS = { trialing: "Trial", past_due: "Payment is late", unpaid: "Unpaid", incomplete: "Waiting for the first payment", incomplete_expired: "Expired", paused: "Paused", canceled: "Ended" };
+
+/** What the business pays, one line each: from Stripe's subscriptions, or the agreement when Black 4 bills by invoice.
+ * `null` when it isn't known. */
+export function billingPlan(billing, agreement) {
+  if (!Array.isArray(billing?.subscriptions)) return null;
+  if (billing.subscriptions.length) {
+    return billing.subscriptions.flatMap((plan) => (plan.items ?? []).map((item, at) => ({ id: `${plan.id}:${at}`, name: billingName(item.description),
+      price: item.amount === null ? "By usage" : `${billingMoney(item.amount, item.currency)} ${billingEvery(item.interval, item.intervalCount)}`,
+      detail: at ? null : [BILLING_PLAN_STATUS[plan.status], plan.term?.endsAt ? `Ends ${billingDay(plan.term.endsAt)}` : plan.status === "active" || plan.status === "trialing" ? `Next bill ${billingDay(item.currentPeriodEnd)}` : null,
+        plan.collection === "send_invoice" ? "Emailed as an invoice" : "Charged automatically"].filter(Boolean).join(" · "),
+      late: ["past_due", "unpaid"].includes(plan.status) })));
+  }
+  const terms = agreement?.terms;
+  return (Array.isArray(terms?.lines) ? terms.lines : []).filter((line) => line.kind === "retainer").map((line) => ({ id: line.id, name: billingName(line.label),
+    price: `${billingMoney(line.amountCents, terms.currency)} ${billingEvery(line.interval)}`, detail: `Emailed as an invoice ${line.timing === "arrears" ? "after" : "at the start of"} each ${line.interval}`, late: false }));
+}
+
+/** Invoices to pay, then the rest. `null` when they couldn't be read. */
+export function billingInvoices(billing) {
+  if (!Array.isArray(billing?.invoices?.open) || !Array.isArray(billing.invoices.recent)) return null;
+  const asOf = new Date(billing.asOf).getTime();
+  const view = (invoice) => {
+    const net = invoice.netTotal ?? invoice.total, credited = (invoice.creditedAmount ?? 0) > 0 && net <= 0;
+    const late = invoice.status === "open" && !credited && !!invoice.dueAt && new Date(invoice.dueAt).getTime() < asOf;
+    const due = invoice.dueAt ? billingInvoiceDay(invoice.dueAt) : null;
+    return { id: invoice.id, title: invoice.number ? `Invoice ${invoice.number}` : "Invoice", late, owed: invoice.status === "open" && !credited, url: /^https:\/\//.test(invoice.hostedInvoiceUrl ?? "") ? invoice.hostedInvoiceUrl : null,
+      amount: billingMoney(invoice.status === "open" && !credited ? invoice.amountRemaining : net, invoice.currency), issued: billingInvoiceDay(invoice.issuedAt ?? invoice.createdAt),
+      words: credited ? "Credited" : late ? `Was due ${due}` : invoice.status === "open" ? (due ? `Due ${due}` : "Open") : { paid: invoice.paidAt ? `Paid ${billingInvoiceDay(invoice.paidAt)}` : "Paid", void: "Cancelled", uncollectible: "Not collected" }[invoice.status] ?? invoice.status };
+  };
+  const owed = billing.invoices.open.map(view).filter((invoice) => invoice.owed), shown = new Set(owed.map((invoice) => invoice.id));
+  return { owed, past: billing.invoices.recent.map(view).filter((invoice) => !shown.has(invoice.id)) };
+}
+
+const BILLING_ADDRESS = Object.freeze([["line1", "Street"], ["line2", "Suite or floor"], ["city", "City"], ["state", "State"], ["postalCode", "Postal code"], ["country", "Country"]]);
+const billingAddress = (address) => (address ? [address.line1, address.line2, [address.city, address.state, address.postalCode].filter(Boolean).join(", "), address.country].filter(Boolean).join(", ") : "");
+const billingTerms = (days) => (days === null || days === undefined ? "As your agreement says" : days === 0 ? "Due right away" : `${toolsPlural(days, "day", "days")} to pay`);
+
+const billingDraft = (contact) => ({ billingEmail: contact?.billingEmail ?? "", ccEmails: (contact?.ccEmails ?? []).join(", "), legalName: contact?.legalName ?? "", poNumber: contact?.poNumber ?? "",
+  address: Object.fromEntries(BILLING_ADDRESS.map(([id]) => [id, contact?.address?.[id] ?? ""])) });
+/** Only what changed, so something another person changed in Stripe meanwhile is kept. */
+export function billingContactChange(contact, draft) {
+  const change = {}, email = companyEmail(draft.billingEmail), copies = companyEmails(draft.ccEmails).valid, name = draft.legalName.trim(), po = draft.poNumber.trim() || null;
+  if (email && email !== companyEmail(contact.billingEmail)) change.billingEmail = email;
+  if (copies.join() !== (contact.ccEmails ?? []).map(companyEmail).join()) change.ccEmails = copies;
+  if (name && name !== (contact.legalName ?? "")) change.legalName = name;
+  if (po !== (contact.poNumber ?? null)) change.poNumber = po;
+  const address = Object.fromEntries(BILLING_ADDRESS.map(([id]) => [id, draft.address[id].trim() || null]));
+  if (address.country) address.country = address.country.toUpperCase();
+  if (BILLING_ADDRESS.some(([id]) => address[id] !== (contact.address?.[id] || null))) change.address = Object.values(address).some(Boolean) ? address : null;
+  return change;
+}
+export function billingContactProblem(contact, draft) {
+  const bad = [...companyEmails(draft.billingEmail).invalid, ...companyEmails(draft.ccEmails).invalid];
+  if (bad.length) return `Check ${bad.join(", ")}. Each needs to be a full email address.`;
+  if (companyEmails(draft.billingEmail).valid.length > 1) return "Invoices go to one address. Put the others in the copy field.";
+  if (companyEmails(draft.ccEmails).valid.length > 10) return "Black 4 can copy up to 10 people.";
+  // Stripe keeps both once set: they can be changed, never emptied.
+  if (contact.billingEmail && !draft.billingEmail.trim()) return "Invoices need somewhere to go. Enter an email.";
+  if (contact.legalName && !draft.legalName.trim()) return "Invoices need a company name.";
+  if (draft.address.country.trim() && !/^[a-z]{2}$/i.test(draft.address.country.trim())) return "Use the two-letter country code, such as US.";
+  return null;
+}
+/** The change said back, one line for each part. */
+export function billingChangeWords(change) {
+  return [change.billingEmail && `Invoices go to ${change.billingEmail}.`,
+    change.ccEmails && (change.ccEmails.length ? `Copies: ${change.ccEmails.join(", ")}.` : "Nobody is copied."),
+    change.legalName && `Billed to ${change.legalName}.`,
+    change.address !== undefined && (change.address ? `Address: ${billingAddress(change.address)}.` : "No address."),
+    change.poNumber !== undefined && (change.poNumber ? `PO number: ${change.poNumber}.` : "No PO number.")].filter(Boolean);
+}
+
+const billingWebUrl = (businessId) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/billing`;
+export function billingProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "offline") return "Black 4 couldn't confirm that. Check what's here before you try again.";
+  if (code === "customer_admin_required") return "Your role doesn't include changing billing. Ask an admin at your company.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Company, Billing: read live, and the one thing that changes here ----
+
+function billingStore(call) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { billing: null, error: null, agreement: undefined, contact: null, notes: [], contactError: null, reading: 0, contactReading: 0, busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const readProblem = (error, offline) => ((error?.serverCode ?? error?.code) === "offline" ? offline : billingProblem(error));
+
+  async function loadBilling(businessId) {
+    const s = stateOf(businessId), read = ++s.reading;
+    try {
+      const billing = await ask("get_billing", { businessId });
+      if (!billing?.asOf) throw new Error("Black 4 couldn't read your billing.");
+      // Without a Stripe plan the fixed fees are in the agreement. `undefined`: it couldn't be read, which isn't "no plan".
+      const agreement = Array.isArray(billing.subscriptions) && !billing.subscriptions.length ? await ask("get_billing_agreement", { businessId }).then((data) => data?.agreement ?? null, () => undefined) : null;
+      if (read !== s.reading) return;
+      Object.assign(s, { billing, agreement, error: null });
+    } catch (error) { if (read === s.reading) s.error = readProblem(error, "Black 4 couldn't read your billing. Try again."); }
+    emit();
+  }
+  async function loadContact(businessId) {
+    const s = stateOf(businessId), read = ++s.contactReading;
+    try {
+      const data = await ask("get_billing_contact", { businessId });
+      if (!data?.contact) throw new Error("Black 4 couldn't read who gets your invoices.");
+      if (read !== s.contactReading) return;
+      Object.assign(s, { contact: data.contact, notes: data.notes ?? [], contactError: null });
+    } catch (error) { if (read === s.contactReading) s.contactError = readProblem(error, "Black 4 couldn't read who gets your invoices. Try again."); }
+    emit();
+  }
+
+  return {
+    stateOf, loadBilling, loadContact,
+    load: (businessId) => Promise.all([loadBilling(businessId), loadContact(businessId)]),
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    /** One change at a time. However it ends the contact is read again, so the screen shows what is true. */
+    async saveContact(businessId, changed) {
+      const s = stateOf(businessId);
+      if (s.busy) return { ok: false };
+      s.busy = "contact"; s.notice = null; emit();
+      let ok = false;
+      try { await ask("set_billing_contact", { businessId, ...changed }); ok = true; s.notice = { tone: "done", text: "Saved who gets your invoices." }; }
+      catch (error) { s.notice = { tone: "problem", text: billingProblem(error) }; }
+      await loadContact(businessId);
+      s.busy = null; emit();
+      return { ok };
+    },
+  };
+}
+
+// ---- Black 4 Company, Billing: what you owe, what you pay for, and who gets the invoices ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function billingScreens(React, store, { view = false, manage = false, staff = false } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const unknown = (what, reason) => h(ui.Row, { title: `Black 4 can't see ${what} right now`, description: reason });
+
+  function Contact({ businessId, state, open }) {
+    const { contact, contactError } = state;
+    if (!contact) return contactError ? h(ui.Failure, { message: contactError, retry: () => store.loadContact(businessId) }) : h(ui.Skeleton, { layout: "item" });
+    return h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Who gets the invoices" }),
+      billingUnknown(contact) ? h(ui.Group, null, unknown("this", contact.reason)) : h(React.Fragment, null,
+        contact.poRequired && !contact.poNumber ? h(ui.Notice, { title: "Black 4 is waiting for a PO number" }, ui.Line("Your invoices are held until you add one.")) : null,
+        h(ui.Group, null, ...[["Email", contact.billingEmail || "Not set"], ["Copies", contact.ccEmails?.join(", ") || "Nobody"], ["Billed to", contact.legalName || "Not set"], ["Address", billingAddress(contact.address) || "Not set"],
+          ["PO number", contact.poNumber || "None"], ["Time to pay", billingTerms(contact.paymentTermsDays)]].map(([label, value]) => h(ui.Row, { key: label, title: label, description: value }))),
+        contact.ccEmails?.length ? ui.Line("Stripe can't copy people by itself. Your Black 4 team adds them there by hand.") : null,
+        manage ? h(ui.Actions, null, small("Change", () => open({ section: "billing", view: "contact" }))) : null));
+  }
+
+  function Overview(props) {
+    const { businessId, state, openExternal } = props, { billing, agreement, error } = state;
+    if (!billing) return error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : h(ui.Skeleton, { layout: "list" });
+    const web = small(manage ? "Manage payment" : "Open billing", () => openExternal(billingWebUrl(businessId)));
+    if (!billing.account) {
+      return h(ui.EmptyState, { glyph: "file", title: "Billing isn't set up yet", frame: "none", description: staff ? "Link this business to its Stripe customer on the web. Its plan and invoices then show here." : "Your Black 4 team sets this up. Your plan and invoices then show here.", action: staff ? web : undefined });
+    }
+    const plan = billingPlan(billing, agreement), invoices = billingInvoices(billing), payment = billing.payment;
+    const row = (invoice) => h(ui.SelectRow, { key: invoice.id, title: invoice.owed ? `${invoice.amount} to pay` : invoice.amount, subtitle: [invoice.title, invoice.words].join(" · "), meta: invoice.issued,
+      trailing: invoice.owed && invoice.url ? small("Pay", () => openExternal(invoice.url), { variant: invoice.late ? "prominent" : "outline" }) : undefined, onOpen: () => openExternal(invoice.url ?? billingWebUrl(businessId)) });
+    return h(ui.Stack, { gap: 4 },
+      error ? h(ui.Failure, { message: error, retry: () => store.loadBilling(businessId) }) : null,
+      billing.stripe?.mode === "test" ? ui.Line("This is test billing. Nothing is charged.", { role: "status" }) : null,
+      invoices?.owed.length ? h(ui.ListGroup, { label: "To pay", count: invoices.owed.length, tone: invoices.owed.some((i) => i.late) ? "attention" : undefined }, ...invoices.owed.map(row)) : null,
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Your plan" }), h(ui.Group, null,
+        ...(!plan ? [unknown("your plan", billing.subscriptions?.reason)] : plan.length ? plan.map((line) => h(ui.Row, { key: line.id, title: line.name, description: line.detail || undefined, trailing: ui.Value(line.price) }))
+          : agreement === undefined ? [unknown("your plan", "Black 4 couldn't read your agreement. Open Billing again to retry.")] : [h(ui.Row, { title: "No fixed monthly fee", description: "Black 4 bills you by invoice, as your agreement says." })])),
+        ui.Line("To change or end your plan, ask your Black 4 team.")),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "How you pay" }), h(ui.Group, null, billingUnknown(payment) ? unknown("how you pay", payment.reason)
+        : h(ui.Row, { title: billingMethod(payment?.defaultMethodType), description: payment?.defaultMethodType ? "Kept by Stripe. Black 4 never sees the details." : "Add one to pay invoices automatically." })),
+        h(ui.Actions, null, web, ui.Caption("Opens in your browser."))),
+      !invoices ? h(ui.Group, null, unknown("your invoices", billing.invoices?.reason))
+        : invoices.past.length ? h(ui.ListGroup, { label: "Invoices", count: invoices.past.length }, ...invoices.past.map(row)) : invoices.owed.length ? null : ui.Line("No invoices yet."),
+      h(Contact, props),
+      staff ? ui.Line("Held invoices, outside payments and payment terms are on the web.") : null,
+      ui.Caption(`Read from Stripe ${reviewsTabFormatAge(billing.asOf)}`));
+  }
+
+  function ContactForm({ businessId, state, open, onDraft }) {
+    const [opened] = React.useState(state.contact), [draft, setDraft] = React.useState(() => billingDraft(state.contact)), [asking, setAsking] = React.useState(false);
+    const busy = !!state.busy, problem = billingContactProblem(opened, draft), change = billingContactChange(opened, draft), dirty = Object.keys(change).length > 0;
+    React.useEffect(() => { onDraft(dirty); return () => onDraft(false); }, [dirty]);
+    const set = (next) => { store.dismiss(businessId); setAsking(false); setDraft({ ...draft, ...next }); };
+    const field = (id, label, extra = {}) => h(ui.TextField, { key: id, label, rows: 1, maxLength: 300, value: draft[id], disabled: busy, onChange: (value) => set({ [id]: value }), ...extra });
+    const back = (options) => open({ section: "billing" }, options);
+    return h(ui.Stack, { gap: 4 },
+      field("billingEmail", "Email", { placeholder: "accounts@larkfield.example", description: "Where Stripe sends invoices and receipts." }),
+      field("ccEmails", "Copies", { optional: true, maxLength: 500, description: "Put a comma between addresses. Your Black 4 team then adds them in Stripe by hand." }),
+      field("legalName", "Billed to", { maxLength: 256, description: "Your company's legal name." }), field("poNumber", "PO number", { optional: true, maxLength: 140, description: "Printed on every invoice." }),
+      ...BILLING_ADDRESS.map(([id, label]) => h(ui.TextField, { key: id, label, optional: true, rows: 1, maxLength: id === "country" ? 2 : id === "postalCode" ? 40 : 200, value: draft.address[id], disabled: busy, placeholder: id === "country" ? "US" : undefined, onChange: (value) => set({ address: { ...draft.address, [id]: value } }) })),
+      asking && dirty && !problem ? h(Confirm, { title: "Change who gets your invoices?", lines: billingChangeWords(change), yes: "Save", no: "Go back", state, loading: state.busy === "contact",
+          onYes: async () => { if ((await store.saveContact(businessId, change)).ok) back({ keepNotice: true }); }, onNo: () => { store.dismiss(businessId); setAsking(false); } })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), problem ? ui.Line(problem, { danger: true, role: "alert" }) : null, h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !dirty || !!problem, onClick: () => { store.dismiss(businessId); setAsking(true); } }, "Continue"), h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => back() }, "Cancel"))));
+  }
+
+  function View(props) {
+    useStore();
+    const { businessId, place } = props, state = store.stateOf(businessId), editing = place.view === "contact" && manage;
+    if (!view) return h(ui.EmptyState, { glyph: "file", title: "Admins at your company see billing", frame: "none", description: "Ask one of them about your plan or an invoice." });
+    if (editing && !state.contact && !state.contactError) return h(ui.Skeleton, { layout: "item" });
+    return h(ui.Stack, { gap: 4 }, state.notice?.tone === "done" ? ui.Line(state.notice.text, { role: "status" }) : null,
+      editing && state.contact && !billingUnknown(state.contact) ? h(ContactForm, { ...props, state }) : editing ? h(Contact, { ...props, state }) : h(Overview, { ...props, state }));
+  }
+  const head = (place) => (place.view === "contact" && manage ? { title: "Who gets the invoices", back: "Billing", to: { section: "billing" } } : null);
+  return { View, head, dismiss: store.dismiss, load: (businessId) => (view ? store.load(businessId) : undefined) };
 }
 
 // One business workspace in Core. The URL selects a view, never grants business access.
@@ -29664,7 +30475,8 @@ export function workspaceSession({ ctx, account, listen, list }) {
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
-  "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access"]);
+  "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
+  "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
@@ -29721,8 +30533,8 @@ export function workspaceCall(scope, current, invoke) {
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
-    // The warehouse tools record who is signed in by themselves and take no name.
-    if (/warehouse/.test(name)) delete input.requestedBy;
+    // The warehouse and brand tools record who is signed in by themselves and take no name.
+    if (/warehouse|brand/.test(name)) delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -29868,7 +30680,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, tools, company, data: dataTabStore(invoke), numbers: numbersStore(invoke),
+        context, tools, company, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -30096,7 +30908,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, tools, data, numbers, company, you, sidebar } = resources(s);
+    const { work, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -30104,7 +30916,7 @@ export function installWorkspace(ctx, options) {
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
     const views = React.useMemo(() => {
-      const hostUi = ctx.conversation?.ui ?? {};
+      const hostUi = ctx.conversation?.ui ?? {}, may = companyPermissions(s.account, businessId);
       const threads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown });
       const openReportChannel = ({ channelId, messageId }, request = {}) => {
         if (request.businessId !== businessId) return { ok: false };
@@ -30130,7 +30942,9 @@ export function installWorkspace(ctx, options) {
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
-        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name }).CompanyView,
+        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
+          billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";

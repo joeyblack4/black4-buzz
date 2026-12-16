@@ -21,7 +21,7 @@ function loadWorkspaceHelpers() {
     read("src/workspace/apps-model.js"),
     read("src/workspace/apps-data.js"),
     read("src/workspace/apps-ui.js"),
-    "return { activityFilterEvents, activityTotals, activityStore, activityScreens, explorerLayers, explorerFilterDatasets, explorerRowCount, explorerColumnsList, explorerStore, explorerScreens, appsListNormalized, appsHealthChip, appsRecordEntries, appsActionsList, appsStore, appsScreens };",
+    "return { activityFilterEvents, activityTotals, activityStore, activityScreens, explorerGroups, explorerFilterDatasets, explorerRowCount, explorerColumnsList, explorerStore, explorerScreens, appsListNormalized, appsHealthChip, appsRecordEntries, appsActionsList, appsStore, appsScreens };",
   ].join("\n\n");
   return new Function(code)();
 }
@@ -86,14 +86,14 @@ test("explorer model & store: lists warehouse tables compactly and loads column 
   await store.load("biz-1");
   const list = store.stateOf("biz-1").datasets;
   assert.equal(list.length, 2);
-  assert.deepEqual(W.explorerLayers(list), ["all", "raw", "semantic"]);
-  assert.equal(W.explorerFilterDatasets(list, { layer: "semantic" }).length, 1);
+  assert.equal(W.explorerGroups(list).ready[0].name, "daily_revenue");
+  assert.deepEqual(W.explorerGroups(list).tools.map((group) => [group.label, group.tables.length]), [["Shopify", 1]]);
   assert.equal(W.explorerRowCount(15200), "15K rows");
 
-  await store.loadDetail("biz-1", "orders");
-  const cols = W.explorerColumnsList(store.stateOf("biz-1").details.get("orders").dataset.columns);
+  await store.loadDetail("biz-1", list.find((d) => d.name === "orders"));
+  const cols = W.explorerColumnsList(store.stateOf("biz-1").details.get("raw.orders").dataset.columns);
   assert.deepEqual(cols.map((c) => [c.name, c.type]), [["order_id", "STRING"], ["total_usd", "NUMERIC"]]);
-  assert.equal(calls[1].args.keys[0], "orders");
+  assert.equal(calls.at(-1).args.keys[0], "orders");
 });
 
 test("apps model & store: lists apps, inspects records, and runs recovery with attribution", async () => {
@@ -184,8 +184,8 @@ test("activity, explorer, and apps views render cleanly with shared visual kit c
   const expScreen = drawn((react) => W.explorerScreens(react, expStore, { query: true }).ExplorerSection, { businessId: "biz-1", compact: true });
   const expText = await expScreen.text();
   assert.match(expText, /Write a query/);
-  assert.match(expText, /orders/);
-  assert.match(expText, /daily_revenue/);
+  assert.match(expText, /Revenue by day/);
+  assert.match(expText, /Straight from your tools/);
 
   const appStore = W.appsStore(async (name, args) => {
     if (!args.pluginId) return { apps: [{ pluginId: "plug_install", name: "Install Tracker" }] };

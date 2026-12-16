@@ -58,18 +58,21 @@ function explorerQueryScreens(React, store) {
   const h = React.createElement, ui = buzzUi(React);
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
+  const oneRow = (columns, row, at, onBack) => h(ui.Stack, { gap: 2 },
+    h(ui.Actions, null, h(ui.BackButton, { label: "All rows", onClick: onBack })),
+    h(ui.SectionTitle, { title: `Row ${at + 1}` }),
+    h(ui.Group, null, ...columns.map((column) => h(ui.Row, { key: column, title: column, description: explorerCell(row[column]) || "No value" }))));
+  const rowsTable = (label, columns, rows, onOpen) => h(ui.DataTable, { label, columns: columns.map((key) => ({ key, label: key, width: "10rem", render: (item) => explorerCell(item.row[key]) || "—" })),
+    rows: rows.map((item, at) => ({ id: at, row: item })), onSelect: (item) => onOpen(item.id) });
+
   function Answer({ result, copyText }) {
     const [open, setOpen] = React.useState(null), [copied, setCopied] = React.useState(false), row = open === null ? null : result.rows[open];
     React.useEffect(() => { setOpen(null); setCopied(false); }, [result]);
-    if (row) return h(ui.Stack, { gap: 2 },
-      h(ui.Actions, null, h(ui.BackButton, { label: "All rows", onClick: () => setOpen(null) })),
-      h(ui.SectionTitle, { title: `Row ${open + 1}` }),
-      h(ui.Group, null, ...result.columns.map((column) => h(ui.Row, { key: column, title: column, description: explorerCell(row[column]) || "No value" }))));
+    if (row) return oneRow(result.columns, row, open, () => setOpen(null));
     return h(ui.Stack, { gap: 3 },
       ui.Caption(explorerSummary(result)),
       ...(result.freshness_warnings ?? []).map((warning) => h(ui.Callout, { key: warning, tone: "attention", title: "Some of this may be out of date", detail: warning })),
-      result.rows.length ? h(ui.DataTable, { label: "What the query found", columns: result.columns.map((key) => ({ key, label: key, width: "10rem", render: (item) => explorerCell(item.row[key]) || "—" })),
-        rows: result.rows.map((item, at) => ({ id: at, row: item })), onSelect: (item) => setOpen(item.id) })
+      result.rows.length ? rowsTable("What the query found", result.columns, result.rows, setOpen)
         : h(ui.EmptyState, { title: "No rows match", description: "The query ran and found nothing.", frame: "none" }),
       result.rows.length && copyText ? h(ui.Actions, null, small(copied ? "Copied" : "Copy for a spreadsheet", () => { copyText(explorerSheet(result)); setCopied(true); })) : null);
   }
@@ -85,5 +88,5 @@ function explorerQueryScreens(React, store) {
       stale ? ui.Line("These rows are from the query before your change.") : null,
       state.result ? h(Answer, { result: state.result, copyText }) : null);
   }
-  return { QueryView };
+  return { QueryView, oneRow, rowsTable };
 }

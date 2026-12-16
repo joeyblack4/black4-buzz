@@ -304,6 +304,12 @@ function contextAuthorLabel(value) {
   return !text || /[@|:]|^[a-f0-9]{64}$|^npub1/i.test(text) ? "" : text;
 }
 
+/** Who saved a revision themselves: their name, or the address Black 4 recorded for them. */
+function contextPersonLabel(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return contextAuthorLabel(text) || (/^[^\s@|:]+@[^\s@|:]+$/.test(text) ? text : "");
+}
+
 function contextManualAuthor(name, staff) {
   const author = contextAuthorLabel(name);
   const team = staff ? "Black 4" : "Business team";
@@ -321,8 +327,7 @@ function contextRevisionByline(rev) {
   }
   const name = contextAuthorLabel(rev.changedBy);
   const requester = contextAuthorLabel(rev.requestedBy);
-  // The MCP transport records manual Buzz saves as agent operations too.
-  // Older revisions have the person's name but no team affiliation.
+  // Until Black 4 could tell a person's save from an agent's, a manual save was recorded as an agent operation.
   if (rev.agent === "Black 4 in Buzz" && rev.model === "Manual edit (no AI)") {
     return { actor: requester || "Signed-in Buzz user", badge: "Manual edit", detail: "" };
   }
@@ -335,7 +340,7 @@ function contextRevisionByline(rev) {
     };
   }
   const customer = rev.changeSource === "customer";
-  return { actor: name || (customer ? "Business team" : "Black 4 staff"), badge: customer ? "Customer" : "Staff", detail: "" };
+  return { actor: contextPersonLabel(rev.changedBy) || (customer ? "Business team" : "Black 4 staff"), badge: customer ? "Customer" : "Staff", detail: "" };
 }
 
 function contextDocAuthor(doc, history) {

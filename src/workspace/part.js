@@ -330,6 +330,9 @@ export function workspaceCall(scope, current, invoke) {
     if (!scope.valid(current)) throw stale();
     const data = contextUnwrap(result);
     if (data?.businessId && data.businessId !== businessId) throw stale();
+    // Black 4 records a person by the address they sign in with; to themselves they are their name.
+    if (name === "get_context_history" && current.account.name && Array.isArray(data?.revisions)) return { ...data, revisions: data.revisions.map((rev) =>
+      email && String(rev?.changedBy ?? "").trim().toLowerCase() === email ? { ...rev, changedBy: current.account.name } : rev) };
     if (!current.staff && name === "get_context_document" && contextIsInternal(data)) throw stale();
     if (!current.staff && (name === "get_business_context" || name === "recall_context")) {
       const visible = row => row && !contextIsInternal(row) && (!row.businessId || row.businessId === businessId);

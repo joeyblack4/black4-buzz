@@ -1250,6 +1250,12 @@ export function apply(ctx) {
    * and invoked by black4_call_tool. */
   let deferredTools = new Map();
 
+  // Agents here use the person's own sign-in, so Black 4 can't tell their work from the person's. Each call says which
+  // it is, set by where the call is made and never by its arguments. It labels the record and grants nothing.
+  const ACTION_META = "ai.black4/buzz-action";
+  /** A tool call from one of this plugin's own screens: the person's own work. */
+  const screenCall = (name, args) => ({ name, arguments: args, _meta: { [ACTION_META]: "person" } });
+
   const toolCall = (name) => async (client, context, args) => {
     // Only this plugin's own hardware provider mints door passes. An agent's
     // call carries the person's sign-in, so Black 4 cannot tell it apart.
@@ -1313,7 +1319,10 @@ export function apply(ctx) {
         arguments: input,
         // A review carries its verified place (the running agent's pubkey) so a decision
         // made on any device can wake that agent here; other writes carry the passive one.
-        ...(place ? { _meta: { [REVIEW_PLACE_META]: place } } : jobPlace && Object.keys(jobPlace).length ? { _meta: { [REVIEW_PLACE_META]: jobPlace } } : {}),
+        _meta: {
+          [ACTION_META]: "agent",
+          ...(place ? { [REVIEW_PLACE_META]: place } : jobPlace && Object.keys(jobPlace).length ? { [REVIEW_PLACE_META]: jobPlace } : {}),
+        },
       },
       { signal: client.signal },
     );
@@ -1567,8 +1576,8 @@ export function apply(ctx) {
   const callBlack4 = async (name, args, { unavailable = LINK_UNAVAILABLE, timeoutMs = LINK_TIMEOUT_MS } = {}) => {
     let result;
     try {
-      if (listedNames.has(name)) result = await request("tools/call", { name, arguments: args }, { timeoutMs });
-      else if (listedNames.has("call_tool")) result = await request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });
+      if (listedNames.has(name)) result = await request("tools/call", screenCall(name, args), { timeoutMs });
+      else if (listedNames.has("call_tool")) result = await request("tools/call", screenCall("call_tool", { name, arguments: args }), { timeoutMs });
       else throw Object.assign(new Error(unavailable), { code: "unavailable" });
     } catch (error) {
       if (error.code === "unavailable" || error.code === "signin") throw error;
@@ -2510,7 +2519,7 @@ export function apply(ctx) {
           ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|brand|billing|^(?:query_metric|get_glossary_questions|answer_glossary_question|invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
         });
         // Reports need the preview URLs, never the private decision metadata.
-        const result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
+        const result = await request("tools/call", screenCall(name, args), { timeoutMs: LINK_TIMEOUT_MS });
         const data = readAnswer(result);
         return { ...(data?.data ?? data), _meta: { "ai.black4/review-card": {
           previews: result?._meta?.["ai.black4/review-card"]?.previews,
@@ -2546,7 +2555,7 @@ export function apply(ctx) {
     call: async (name, args, { timeoutMs = LINK_TIMEOUT_MS } = {}) => {
       if (state.status !== "connected") throw Object.assign(new Error("Black 4 is reconnecting. Try again once connected."), { code: "offline" });
       const attempt = generation;
-      const result = await request("tools/call", { name, arguments: args }, { timeoutMs });
+      const result = await request("tools/call", screenCall(name, args), { timeoutMs });
       // A queue the person just read is the freshest count the badge can show:
       // the whole queue only, asked as the badge asks, never one narrowed to a business, a goal, a job or a label.
       if (name === "review_queue" && Object.keys(args ?? {}).every((key) => key in QUEUE_ARGS) && attempt === generation && state.status === "connected" && !result?.isError) {
@@ -2660,8 +2669,8 @@ export function apply(ctx) {
             throw new Error("That tool is unavailable in Black 4 Staff.");
           const timeoutMs = /^(list_|get_|read_|whoami$)/.test(name) ? LINK_TIMEOUT_MS : CALL_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))
-            return request("tools/call", { name, arguments: args }, { timeoutMs });
-          return request("tools/call", { name: "call_tool", arguments: { name, arguments: args } }, { timeoutMs });
+            return request("tools/call", screenCall(name, args), { timeoutMs });
+          return request("tools/call", screenCall("call_tool", { name, arguments: args }), { timeoutMs });
         },
         deviceReportingKey() {
           const email = state.account?.email;
@@ -2735,7 +2744,7 @@ export function apply(ctx) {
         if (!roadmapNames.has(name) || !listedNames.has(name) || !identity ||
           identity !== roadmapIdentity || identity.generation !== generation || state.status !== "connected")
           throw new Error("Reconnect to Black 4 and try again.");
-        return readAnswer(await request("tools/call", { name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS }));
+        return readAnswer(await request("tools/call", screenCall(name, args), { timeoutMs: CALL_TIMEOUT_MS }));
       },
     }));
     try {
@@ -25881,6 +25890,12 @@ function contextAuthorLabel(value) {
   return !text || /[@|:]|^[a-f0-9]{64}$|^npub1/i.test(text) ? "" : text;
 }
 
+/** Who saved a revision themselves: their name, or the address Black 4 recorded for them. */
+function contextPersonLabel(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return contextAuthorLabel(text) || (/^[^\s@|:]+@[^\s@|:]+$/.test(text) ? text : "");
+}
+
 function contextManualAuthor(name, staff) {
   const author = contextAuthorLabel(name);
   const team = staff ? "Black 4" : "Business team";
@@ -25898,8 +25913,7 @@ function contextRevisionByline(rev) {
   }
   const name = contextAuthorLabel(rev.changedBy);
   const requester = contextAuthorLabel(rev.requestedBy);
-  // The MCP transport records manual Buzz saves as agent operations too.
-  // Older revisions have the person's name but no team affiliation.
+  // Until Black 4 could tell a person's save from an agent's, a manual save was recorded as an agent operation.
   if (rev.agent === "Black 4 in Buzz" && rev.model === "Manual edit (no AI)") {
     return { actor: requester || "Signed-in Buzz user", badge: "Manual edit", detail: "" };
   }
@@ -25912,7 +25926,7 @@ function contextRevisionByline(rev) {
     };
   }
   const customer = rev.changeSource === "customer";
-  return { actor: name || (customer ? "Business team" : "Black 4 staff"), badge: customer ? "Customer" : "Staff", detail: "" };
+  return { actor: contextPersonLabel(rev.changedBy) || (customer ? "Business team" : "Black 4 staff"), badge: customer ? "Customer" : "Staff", detail: "" };
 }
 
 function contextDocAuthor(doc, history) {
@@ -35766,6 +35780,9 @@ export function workspaceCall(scope, current, invoke) {
     if (!scope.valid(current)) throw stale();
     const data = contextUnwrap(result);
     if (data?.businessId && data.businessId !== businessId) throw stale();
+    // Black 4 records a person by the address they sign in with; to themselves they are their name.
+    if (name === "get_context_history" && current.account.name && Array.isArray(data?.revisions)) return { ...data, revisions: data.revisions.map((rev) =>
+      email && String(rev?.changedBy ?? "").trim().toLowerCase() === email ? { ...rev, changedBy: current.account.name } : rev) };
     if (!current.staff && name === "get_context_document" && contextIsInternal(data)) throw stale();
     if (!current.staff && (name === "get_business_context" || name === "recall_context")) {
       const visible = row => row && !contextIsInternal(row) && (!row.businessId || row.businessId === businessId);

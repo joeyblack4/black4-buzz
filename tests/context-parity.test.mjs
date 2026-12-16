@@ -121,3 +121,14 @@ test("contextStore uploads file attachments on existing docs with expectedRevisi
   assert.equal(store.bundleState("alpine", "doc1").data.budget.usedBytes, 4);
   assert.deepEqual(calls.find((c) => c.name === "get_context_bundle").args, { businessId: "alpine", documentIds: ["doc1"] });
 });
+
+test("a person reads their own edits under their name, and everyone else's as Black 4 recorded them", async () => {
+  const revisions = [{ revision: 2, changedBy: "Pat@Alpine.example" }, { revision: 1, changedBy: "sam@alpine.example" }];
+  const call = workspaceCall(
+    { valid: () => true },
+    { current: { businessId: "alpine", name: "Alpine" }, staff: false, account: { name: "Pat", email: "pat@alpine.example" } },
+    async () => ({ businessId: "alpine", revisions }),
+  );
+  const history = await call("get_context_history", { businessId: "alpine", path: "PROFILE.md" });
+  assert.deepEqual(history.revisions.map((rev) => rev.changedBy), ["Pat", "sam@alpine.example"]);
+});

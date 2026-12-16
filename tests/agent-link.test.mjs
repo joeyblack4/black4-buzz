@@ -1123,3 +1123,28 @@ test("black4Staff.call lets through every tool in the side panel's contract", as
   assert.doesNotThrow(() => { futureCall = staffBridge.call("save_future_staff_panel_item", { id: "1" }); });
   await Promise.resolve(futureCall).catch(() => {});
 });
+
+test("what a person does on a Staff or roadmap screen is marked theirs, directly and through call_tool", async (t) => {
+  for (const direct of [false, true]) {
+    const listed = ["whoami", "call_tool", "read_product_roadmap", "save_roadmap_item", ...(direct ? ["save_goal"] : [])];
+    const black4 = server({ kind: "staff", listed });
+    const answer = black4.answer;
+    const recorded = [];
+    black4.answer = (message) => {
+      const { params } = message;
+      const name = params?.name === "call_tool" ? params.arguments.name : params?.name;
+      if (message.method !== "tools/call" || !["save_goal", "save_roadmap_item"].includes(name)) return answer(message);
+      recorded.push([name, params.name, params._meta]);
+      return { result: ok({}) };
+    };
+    const ui = await harness(t, black4, { staff: false });
+    const bridge = ui.services.get("black4Staff").attach({ hosts: [], request: async () => {} });
+    t.after(() => bridge.dispose());
+    await until(() => bridge.active(), { what: "Staff ready" });
+    await bridge.call("save_goal", {});
+    const roadmap = ui.services.get("black4Roadmap");
+    await roadmap.call(roadmap.snapshot(), "save_roadmap_item", {});
+    const person = { "ai.black4/buzz-action": "person" };
+    assert.deepEqual(recorded, [["save_goal", direct ? "save_goal" : "call_tool", person], ["save_roadmap_item", "save_roadmap_item", person]]);
+  }
+});

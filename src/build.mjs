@@ -17,6 +17,8 @@ export const MODULES = [
     "src/workspace/jobs-ui.js",
     "src/workspace/context-model.js",
     "src/workspace/context-data.js",
+    "src/workspace/context-source-model.js",
+    "src/workspace/context-source-ui.js",
     "src/workspace/context-ui.js",
     "src/workspace/reviews-tab-model.js",
     "src/workspace/reviews-tab-data.js",

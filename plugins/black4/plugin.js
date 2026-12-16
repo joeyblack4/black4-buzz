@@ -24220,6 +24220,9 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
         documents: [],
         defaults: null,
         source: null,
+        sourceLoading: false,
+        sourceError: null,
+        sourceLoadedAt: 0,
         references: null,
         deliveries: null,
         loadedAt: 0,
@@ -24310,7 +24313,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
           : Array.isArray(pack?.documents) ? pack.documents : [];
         entry.documents = docs;
         if (defaults) entry.defaults = defaults;
-        if (source) entry.source = source;
+        if (source) {
+          entry.source = source;
+          entry.sourceError = null;
+          entry.sourceLoadedAt = now();
+        }
         entry.loadedAt = now();
         entry.error = null;
         return entry;
@@ -24419,6 +24426,58 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
         emit();
       }
     });
+  }
+
+  async function loadSource(businessId, { force = false } = {}) {
+    if (!businessId) return null;
+    const entry = ensureBiz(businessId);
+    if (!force && entry.source && entry.sourceLoadedAt && (now() - entry.sourceLoadedAt) < CONTEXT_INDEX_TTL_MS && !entry.sourceError) {
+      return entry.source;
+    }
+    return dedup(`source:${businessId}`, async () => {
+      entry.sourceLoading = true;
+      entry.sourceError = null;
+      emit();
+      try {
+        const data = await invoke("get_context_source", { businessId });
+        entry.source = data;
+        entry.sourceLoadedAt = now();
+        entry.sourceError = null;
+        return data;
+      } catch (error) {
+        entry.sourceError = contextErrorText(error);
+        throw error;
+      } finally {
+        entry.sourceLoading = false;
+        emit();
+      }
+    });
+  }
+
+  async function syncSource(businessId) {
+    if (!businessId) return null;
+    const result = await invoke("sync_context_source", { businessId });
+    await Promise.all([
+      loadSource(businessId, { force: true }).catch(() => null),
+      loadBusiness(businessId, { force: true }).catch(() => null),
+    ]);
+    return result;
+  }
+
+  async function connectSharePoint(businessId, input = {}) {
+    if (!businessId) return null;
+    const args = { businessId };
+    if (input.tenantId) args.tenantId = String(input.tenantId).trim();
+    if (input.siteUrl) args.siteUrl = String(input.siteUrl).trim();
+    if (input.folderPath) args.folderPath = String(input.folderPath).trim();
+    const result = await invoke("connect_context_sharepoint", args);
+    if (result?.step === "connected" || result?.step === "review") {
+      await Promise.all([
+        loadSource(businessId, { force: true }).catch(() => null),
+        loadBusiness(businessId, { force: true }).catch(() => null),
+      ]);
+    }
+    return result;
   }
 
   async function recall(businessId, query) {
@@ -24550,6 +24609,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     businessesLoadedAt = 0;
     for (const entry of byBusiness.values()) {
       entry.loadedAt = 0;
+      entry.sourceLoadedAt = 0;
       entry.references = null;
       entry.deliveries = null;
     }
@@ -24575,6 +24635,9 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     loadHistory,
     loadReferences,
     loadDeliveries,
+    loadSource,
+    syncSource,
+    connectSharePoint,
     recall,
     saveDocument,
     uploadDocument,
@@ -24584,6 +24647,632 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
   };
 }
 
+// ---- Black 4 Context Source: where context lives (Black 4 or SharePoint) ----
+// Zero React, zero network. Platform Control enforces permissions on every call;
+// this model derives plain-language standing, step states and copy from
+// get_context_source, connect_context_sharepoint and sync_context_source.
+
+const CONTEXT_SOURCE_MICROSOFT = "microsoft.drives";
+
+const CONTEXT_SOURCE_STEP_WORDS = Object.freeze({
+  done: "Done",
+  todo: "To do",
+  failed: "Failed",
+  unknown: "Not confirmed",
+  ready: "Link ready",
+  waiting: "Awaiting approval",
+});
+
+function contextSourcePlural(n, one, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function contextSourceAgo(iso, now = Date.now()) {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const minutes = Math.max(0, Math.round((now - ts) / 60_000));
+  if (minutes < 2) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} days ago`;
+}
+
+function contextSourceWhen(iso) {
+  if (!iso) return "Never";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "Never";
+  try {
+    return new Date(ts).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  } catch {
+    return new Date(ts).toISOString();
+  }
+}
+
+function contextSourceSiteName(siteUrl) {
+  try {
+    return new URL(siteUrl).pathname.split("/").filter(Boolean).at(-1) ?? siteUrl;
+  } catch {
+    return String(siteUrl ?? "");
+  }
+}
+
+/** Who may view, sync, or connect SharePoint for this business. */
+function contextSourcePermissions(account, businessId) {
+  if (account?.kind === "staff") return { view: true, connect: true, sync: true };
+  const row = Array.isArray(account?.businesses)
+    ? account.businesses.find((b) => b?.businessId === businessId)
+    : null;
+  const held = Array.isArray(row?.permissions) ? row.permissions : [];
+  const has = (permission) => row?.admin === true || held.includes(permission);
+  return {
+    view: true,
+    connect: has("business:manage"),
+    sync: has("context:edit"),
+  };
+}
+
+/** Failure message when SharePoint sync failed or its change subscription expired. */
+function contextSourceFailure(source, now = Date.now()) {
+  const m = source?.microsoft;
+  if (!m) return null;
+  if (m.lastError) {
+    const when = m.lastErrorAt ? ` ${contextSourceAgo(m.lastErrorAt, now)}` : "";
+    return `The last sync failed${when}: ${m.lastError}`;
+  }
+  if (m.subscription?.status === "expired") {
+    return "SharePoint stopped telling Black 4 about changes: the subscription expired and was not renewed. Changes are still read once a day.";
+  }
+  return null;
+}
+
+/** Plain-language summary of where Context lives and how it stands. */
+function contextSourceStanding(source, { loading = false, error = null, now = Date.now() } = {}) {
+  if (!source && loading) {
+    return { where: "unknown", title: "Not known yet", detail: "Reading…", word: "Reading", tone: "idle", failure: null };
+  }
+  if (!source && error) {
+    return { where: "unknown", title: "Not known yet", detail: error, word: "Unknown", tone: "idle", failure: null };
+  }
+  if (!source) {
+    return { where: "black4", title: "Black 4", detail: "Your context is kept in Black 4. Connect SharePoint to keep working in Word, Excel and PowerPoint.", word: "Default", tone: "idle", failure: null };
+  }
+  if (source.provider !== CONTEXT_SOURCE_MICROSOFT || !source.microsoft) {
+    const sw = source.switch;
+    if (sw?.state === "awaiting_decision") {
+      return { where: "black4", title: "Black 4", detail: `Moving the context into ${sw.folderPath} waits for an administrator's approval.`, word: "Awaiting approval", tone: "idle", failure: null };
+    }
+    if (sw?.state === "blocked") {
+      return { where: "black4", title: "Black 4", detail: `Moving the context into ${sw.folderPath} stopped.`, word: "Switch stopped", tone: "bad", failure: sw.note ?? "The approved switch stopped before it finished." };
+    }
+    if (sw?.state === "approved" || sw?.state === "in_progress") {
+      return { where: "black4", title: "Black 4", detail: `Approved: the context is moving into ${sw.folderPath}.`, word: "Switching", tone: "idle", failure: null };
+    }
+    return { where: "black4", title: "Black 4", detail: "Your context is kept in Black 4. Connect SharePoint to keep working in Word, Excel and PowerPoint.", word: "Default", tone: "idle", failure: null };
+  }
+  const m = source.microsoft;
+  const failure = contextSourceFailure(source, now);
+  const folder = `${contextSourceSiteName(m.siteUrl)} · ${m.folderPath || "the site's library"}`;
+  if (failure) {
+    return { where: "sharepoint", title: "Microsoft SharePoint", detail: folder, word: m.lastError ? "Sync failed" : "Subscription expired", tone: "bad", failure };
+  }
+  if (m.lastSyncedAt) {
+    return { where: "sharepoint", title: "Microsoft SharePoint", detail: `${folder} · synced ${contextSourceAgo(m.lastSyncedAt, now)}`, word: "Synced", tone: "ok", failure: null };
+  }
+  return { where: "sharepoint", title: "Microsoft SharePoint", detail: `${folder} · not synced yet`, word: "Connecting", tone: "idle", failure: null };
+}
+
+/** A run's counts in one line, or empty string when nothing was counted. */
+function contextSourceCountsWords(counts) {
+  const c = counts && typeof counts === "object" ? counts : {};
+  return [
+    c.created ? `${contextSourcePlural(c.created, "document")} read in` : "",
+    c.updated ? `${c.updated} updated` : "",
+    c.archived ? `${c.archived} archived` : "",
+    c.unchanged ? `${c.unchanged} unchanged` : "",
+    c.refused ? `${c.refused} refused` : "",
+    c.failed ? `${c.failed} failed` : "",
+  ].filter(Boolean).join(", ");
+}
+
+/** A sync's outcome in one plain line. */
+function contextSourceSyncWords(result) {
+  if (!result) return "";
+  const parts = contextSourceCountsWords(result.counts);
+  const head = result.state === "failed"
+    ? `Sync failed: ${result.errors?.[0] ?? "no reason given"}`
+    : result.state === "partial"
+      ? "Synced part of the folder; the rest follows next pass"
+      : "Synced";
+  return parts ? `${head}: ${parts}.` : `${head}.`;
+}
+
+/** Change-notification subscription wording. */
+function contextSourceSubscriptionWords(subscription) {
+  switch (subscription?.status) {
+    case "active": return `SharePoint tells Black 4 about changes (until ${contextSourceWhen(subscription.expiresAt)})`;
+    case "expiring": return `SharePoint tells Black 4 about changes; renews soon (${contextSourceWhen(subscription.expiresAt)})`;
+    case "expired": return "Subscription expired; read once a day until it is renewed";
+    case "none": return "Read once a day; the next pass subscribes to changes";
+    default: return "Read once a day (this server takes no change notifications)";
+  }
+}
+
+/** Each of the 4 setup steps from get_context_source plus live interactive step progress. */
+function contextSourceStepStates(source, live = {}) {
+  const steps = Array.isArray(source?.steps) ? source.steps : [];
+  const of = (id) => steps.find((step) => step?.step === id)?.state ?? "todo";
+  const base = {
+    consent: of("consent"),
+    grant: of("grant"),
+    folder: of("folder"),
+    sync: source?.microsoft?.lastError ? "failed" : of("sync"),
+  };
+  const current = live.current ?? null;
+  const proven = current?.step === "folder" || current?.step === "connected";
+  const connected = live.connected ?? null;
+  const review = live.review ?? null;
+  return {
+    consent: base.consent === "done" || proven ? "done" : live.approveError ? "failed" : live.consent ? "ready" : base.consent,
+    grant: proven ? "done" : live.checkError ? "failed" : base.grant,
+    folder: connected?.step === "connected" || review ? "done" : live.connectError ? "failed" : base.folder,
+    sync: connected?.connected
+      ? (connected.connected.sync?.state === "failed" ? "failed" : "done")
+      : review
+        ? (review.state === "blocked" ? "failed" : "waiting")
+        : base.sync,
+  };
+}
+
+/** Plain status copy for a switch Review (when a business already has documents). */
+function contextSourceSwitchSummary(review, folder) {
+  if (!review) return null;
+  const target = folder || review.folderPath || "the folder";
+  const receipt = review.receipt ?? null;
+  const note = receipt?.note ?? review.note ?? null;
+  if (review.state === "blocked") {
+    return { tone: "bad", title: "Approved switch stopped", text: note ?? "See the Review for what stopped.", reviewUrl: review.reviewUrl ?? null, assetId: review.assetId ?? null };
+  }
+  if (review.state === "completed") {
+    return { tone: "ok", title: "Approved and done", text: note ?? `Context moved into ${target}.`, reviewUrl: review.reviewUrl ?? null, assetId: review.assetId ?? null };
+  }
+  if (review.state === "approved" || review.state === "in_progress") {
+    return { tone: "idle", title: "Moving documents", text: `Approved; the documents are moving into ${target} now.${note ? ` ${note}` : ""}`, reviewUrl: review.reviewUrl ?? null, assetId: review.assetId ?? null };
+  }
+  if (review.state === "rejected" || review.state === "changes_requested") {
+    return { tone: "idle", title: review.state === "rejected" ? "Review rejected" : "Changes requested", text: `The Review was ${review.state === "rejected" ? "rejected" : "sent back for changes"}; connect again to send a new one.`, reviewUrl: review.reviewUrl ?? null, assetId: review.assetId ?? null };
+  }
+  const stays = review.stays ? `; ${review.stays} internal ${review.stays === 1 ? "document stays" : "documents stay"} in Black 4` : "";
+  return {
+    tone: "idle",
+    title: "Sent for approval",
+    text: `${review.documents} ${review.documents === 1 ? "document moves" : "documents move"} into ${target} once an administrator of the business or Black 4 staff approves it${stays}. Nothing is written before that.`,
+    reviewUrl: review.reviewUrl ?? null,
+    assetId: review.assetId ?? null,
+  };
+}
+
+// ---- Black 4 Context Source: Where your context lives (Buzz UI kit) ---------
+// Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function contextSourceScreens(React, store, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const useStoreTick = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  function CopyAction({ text, label = "Copy", onCopy }) {
+    const [copied, setCopied] = React.useState(false);
+    const copy = () => {
+      if (onCopy) onCopy(text);
+      else try { void globalThis.navigator?.clipboard?.writeText?.(text); } catch {}
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    };
+    return small(copied ? "Copied" : label, copy, { variant: "ghost" });
+  }
+
+  function stepTone(state) {
+    if (state === "done") return "green";
+    if (state === "failed") return "amber";
+    if (state === "ready" || state === "waiting") return "blue";
+    return undefined;
+  }
+
+  function standingTone(tone) {
+    if (tone === "ok") return "green";
+    if (tone === "bad") return "amber";
+    return undefined;
+  }
+
+  function SwitchNotice({ review, folder, businessId, onOpenReview, openExternal }) {
+    const summary = contextSourceSwitchSummary(review, folder);
+    if (!summary) return null;
+    const open = () => {
+      if (onOpenReview && (summary.reviewUrl || summary.assetId)) {
+        onOpenReview(summary.reviewUrl, summary.assetId, businessId);
+      } else if (openExternal && summary.reviewUrl) {
+        openExternal(summary.reviewUrl);
+      }
+    };
+    const canOpen = Boolean((onOpenReview && (summary.reviewUrl || summary.assetId)) || (openExternal && summary.reviewUrl));
+    return h(ui.Notice, { title: summary.title },
+      h(ui.Stack, { gap: 2 },
+        summary.tone === "bad" ? ui.ErrorLine(summary.text) : ui.Line(summary.text, { role: "status" }),
+        canOpen ? h(ui.Actions, null, small("Open Review", open, { variant: "prominent" })) : null));
+  }
+
+  function LateWritesNotice({ lateWrites }) {
+    if (!Array.isArray(lateWrites) || !lateWrites.length) return null;
+    const one = lateWrites.length === 1;
+    return h(ui.Notice, { title: "Not imported" },
+      h(ui.Stack, { gap: 2 },
+        ui.Line(`${contextSourcePlural(lateWrites.length, "file")} in the folder ${one ? "matches" : "match"} an unresolved Black 4 upload of a document since archived; ${one ? "it wasn't" : "they weren't"} imported. Move ${one ? "it" : "them"} out of the folder, or restore the document.`),
+        h(ui.Group, null,
+          ...lateWrites.map((entry) => h(ui.Row, {
+            key: entry.itemId || entry.path,
+            title: entry.path,
+            description: entry.message || undefined,
+          })))));
+  }
+
+  function GrantBlock({ title, text, onCopy }) {
+    return h(ui.Stack, { gap: 2 },
+      h(ui.Row, { title, trailing: h(CopyAction, { text, label: "Copy", onCopy }) }),
+      ui.Pre(text));
+  }
+
+  function ConnectedSteps({ source }) {
+    const states = contextSourceStepStates(source);
+    const detail = (id) => (Array.isArray(source?.steps) ? source.steps.find((s) => s?.step === id)?.detail : "") || "";
+    const m = source?.microsoft;
+    return h(ui.Disclosure, { title: "Setup status", defaultOpen: Boolean(m?.lastError) },
+      h(ui.Group, null,
+        h(ui.Row, { title: "1. Approve Black 4 in Microsoft", description: detail("consent") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent, tone: stepTone(states.consent) }) }),
+        h(ui.Row, { title: "2. Grant Black 4 the one site", description: detail("grant") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant, tone: stepTone(states.grant) }) }),
+        h(ui.Row, { title: "3. Pick the folder", description: detail("folder") || undefined, trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder, tone: stepTone(states.folder) }) }),
+        h(ui.Row, {
+          title: "4. Connect & check",
+          description: states.sync === "failed"
+            ? m?.lastError
+            : m?.lastSyncedAt
+              ? `Last synced ${contextSourceWhen(m.lastSyncedAt)}. ${contextSourceSubscriptionWords(m.subscription)}.`
+              : detail("sync") || detail("notifications") || undefined,
+          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync, tone: stepTone(states.sync) }),
+        })));
+  }
+
+  function ConnectSteps({ businessId, source, onConnected, onOpenReview, openExternal, onCopy }) {
+    const [tenantId, setTenantId] = React.useState("");
+    const [siteUrl, setSiteUrl] = React.useState("");
+    const [folderPath, setFolderPath] = React.useState("");
+    const [consent, setConsent] = React.useState(null);
+    const [checked, setChecked] = React.useState(null);
+    const [connected, setConnected] = React.useState(null);
+    const [busy, setBusy] = React.useState(null);
+    const [errors, setErrors] = React.useState({});
+    const siteUrlRef = React.useRef("");
+
+    const changeSiteUrl = (value) => {
+      siteUrlRef.current = value;
+      setSiteUrl(value);
+      setFolderPath("");
+      setErrors((prev) => ({ ...prev, check: null, connect: null }));
+    };
+
+    const current = checked && checked.url === siteUrl.trim() ? checked.result : null;
+    const grant = current?.step === "grant" ? current.grant : null;
+    const folders = current?.step === "folder" && Array.isArray(current.folders) ? current.folders : [];
+    const canConnect = current?.step === "folder" && Boolean(folderPath.trim());
+
+    const sent = connected?.step === "review" ? connected.review : null;
+    const standingSwitch = !sent && source?.switch && ["awaiting_decision", "approved", "in_progress", "blocked"].includes(source.switch.state)
+      ? source.switch
+      : null;
+    const review = sent ?? standingSwitch;
+
+    const states = contextSourceStepStates(source, {
+      consent,
+      current,
+      connected,
+      review,
+      approveError: errors.approve,
+      checkError: errors.check,
+      connectError: errors.connect,
+    });
+
+    const runApprove = async () => {
+      setBusy("approve");
+      setErrors((prev) => ({ ...prev, approve: null }));
+      try {
+        const res = await store.connectSharePoint(businessId, { tenantId: tenantId.trim() || undefined });
+        setConsent(res);
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, approve: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const runCheck = async () => {
+      const targetUrl = siteUrl.trim();
+      if (!targetUrl) return;
+      setBusy("check");
+      setConnected(null);
+      setErrors((prev) => ({ ...prev, check: null }));
+      try {
+        const res = await store.connectSharePoint(businessId, { siteUrl: targetUrl });
+        if (targetUrl === siteUrlRef.current.trim()) {
+          setChecked({ url: targetUrl, result: res });
+        }
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const runConnect = async () => {
+      if (!canConnect || !checked?.url) return;
+      setBusy("connect");
+      setErrors((prev) => ({ ...prev, connect: null }));
+      try {
+        const res = await store.connectSharePoint(businessId, { siteUrl: checked.url, folderPath: folderPath.trim() });
+        setConnected(res);
+        if (onConnected) onConnected(res);
+      } catch (err) {
+        setErrors((prev) => ({ ...prev, connect: contextErrorText(err) }));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const pickedFolderLabel = review?.folderPath
+      || folders.find((f) => f.name === folderPath.trim())?.path
+      || folderPath.trim()
+      || "the folder";
+
+    return h(ui.Stack, { gap: 4 },
+      h(ui.SectionTitle, {
+        title: "Connect SharePoint",
+        subtitle: "Four steps. Two are done by your Microsoft 365 administrators; each step is safe to repeat.",
+      }),
+
+      // Step 1: Approve Black 4 in Microsoft
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "1. Approve Black 4 in Microsoft",
+          description: "A Global Administrator accepts Black 4 Context (Sites.Selected — opens no site on its own).",
+          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.consent] ?? states.consent, tone: stepTone(states.consent) }),
+        }),
+        h(ui.Row, {
+          title: "Microsoft 365 domain (optional)",
+          description: "Leave blank if unsure.",
+          trailing: h(ui.Input, {
+            value: tenantId,
+            placeholder: "contoso.onmicrosoft.com",
+            maxLength: 120,
+            disabled: busy === "approve",
+            onChange: (e) => setTenantId(e.target.value),
+          }),
+        }),
+        h(ui.Row, {
+          title: "Approval link",
+          trailing: h(ui.Actions, null,
+            small(consent ? "Get link again" : "Get approval link", runApprove, { loading: busy === "approve", disabled: Boolean(busy) }),
+            consent?.consentUrl && openExternal ? small("Open Microsoft approval", () => openExternal(consent.consentUrl), { variant: "prominent" }) : null,
+            consent?.consentUrl ? h(CopyAction, { text: consent.consentUrl, label: "Copy link", onCopy }) : null),
+        })),
+      errors.approve ? ui.ErrorLine(errors.approve) : null,
+
+      // Step 2: Enter SharePoint site URL
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "2. Enter your SharePoint site URL",
+          description: "The site that holds your context folder. Black 4 checks whether it can read it.",
+          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.grant] ?? states.grant, tone: stepTone(states.grant) }),
+        }),
+        h(ui.Row, {
+          title: "Site URL",
+          trailing: h(ui.Input, {
+            value: siteUrl,
+            placeholder: "https://contoso.sharepoint.com/sites/Operations",
+            maxLength: 2000,
+            disabled: busy === "check",
+            onChange: (e) => changeSiteUrl(e.target.value),
+          }),
+        }),
+        h(ui.Row, {
+          title: current?.site
+            ? `Black 4 can read ${current.site.name}${current.drive ? ` (${current.drive.name})` : ""}`
+            : "Check site access",
+          description: current?.site ? "Write access is confirmed on the first change Black 4 writes back." : undefined,
+          trailing: small(grant ? "Check again" : "Check site", runCheck, {
+            loading: busy === "check",
+            disabled: Boolean(busy) || !siteUrl.trim(),
+          }),
+        })),
+      errors.check ? ui.ErrorLine(errors.check) : null,
+      grant ? h(ui.Notice, { title: "Site grant needed" },
+        h(ui.Stack, { gap: 3 },
+          ui.Line(`Black 4 Context can't see ${grant.siteUrl} yet. A SharePoint Administrator grants it write on this one site using either method below, then press Check again.`),
+          grant.graphExplorer ? h(GrantBlock, { title: "Graph Explorer (signed in as SharePoint Administrator)", text: grant.graphExplorer, onCopy }) : null,
+          grant.pnp ? h(GrantBlock, { title: "Or PnP PowerShell", text: grant.pnp, onCopy }) : null)) : null,
+
+      // Step 3: Pick the folder
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "3. Pick the folder",
+          description: current?.step === "folder"
+            ? (folders.length ? "Choose an existing folder or type a folder path." : "No folders found yet — create one in SharePoint (for example Context) or name a path below.")
+            : "Folders appear once step 2 passes.",
+          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.folder] ?? states.folder, tone: stepTone(states.folder) }),
+        }),
+        h(ui.Row, {
+          title: "Folder",
+          trailing: h(ui.Input, {
+            value: folderPath,
+            placeholder: "Context",
+            maxLength: 1000,
+            disabled: current?.step !== "folder" || busy === "connect",
+            onChange: (e) => setFolderPath(e.target.value),
+          }),
+        })),
+      folders.length ? h(ui.ListGroup, { label: "Folders in library", count: folders.length },
+        ...folders.map((folder) => h(ui.SelectRow, {
+          key: folder.id || folder.name,
+          title: folder.path || folder.name,
+          selected: folderPath === folder.name,
+          onOpen: () => setFolderPath(folder.name),
+        }))) : null,
+
+      // Step 4: Connect & check
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "4. Connect & check",
+          description: "Makes this folder the business's context and reads it in. If Black 4 already holds documents, this sends a Review for approval first.",
+          trailing: h(ui.Chip, { label: CONTEXT_SOURCE_STEP_WORDS[states.sync] ?? states.sync, tone: stepTone(states.sync) }),
+        }),
+        h(ui.Row, {
+          title: review && review.state !== "blocked" ? "Check approval status" : "Connect folder",
+          trailing: small(review && review.state !== "blocked" ? "Check again" : "Connect & check", runConnect, {
+            variant: "prominent",
+            loading: busy === "connect",
+            disabled: Boolean(busy) || !canConnect,
+          }),
+        })),
+      errors.connect ? ui.ErrorLine(errors.connect) : null,
+      review ? h(SwitchNotice, { review, folder: pickedFolderLabel, businessId, onOpenReview, openExternal }) : null);
+  }
+
+  function ContextSourceView({
+    businessId,
+    businessName = "this business",
+    permissions = { view: true, connect: false, sync: false },
+    compact = false,
+    onBack,
+    onOpenReview,
+    openExternal,
+    onCopyLink,
+  }) {
+    useStoreTick();
+    const biz = store.businessState(businessId);
+    const source = biz?.source ?? null;
+    const sourceLoading = Boolean(biz?.sourceLoading);
+    const sourceError = biz?.sourceError ?? null;
+
+    const [syncing, setSyncing] = React.useState(false);
+    const [syncResult, setSyncResult] = React.useState(null);
+    const [syncError, setSyncError] = React.useState(null);
+    const [justConnected, setJustConnected] = React.useState(null);
+
+    React.useEffect(() => {
+      if (businessId) void store.loadSource(businessId).catch(() => {});
+    }, [businessId]);
+
+    const refresh = () => {
+      if (businessId) void store.loadSource(businessId, { force: true }).catch(() => {});
+    };
+
+    const runSync = async () => {
+      if (!businessId || syncing) return;
+      setSyncing(true);
+      setSyncError(null);
+      try {
+        const res = await store.syncSource(businessId);
+        setSyncResult(res);
+      } catch (err) {
+        setSyncError(contextErrorText(err));
+      } finally {
+        setSyncing(false);
+      }
+    };
+
+    const standing = contextSourceStanding(source, { loading: sourceLoading, error: sourceError });
+    const m = source?.microsoft ?? null;
+    const countsLine = m ? contextSourceCountsWords(m.lastCounts) : "";
+
+    const header = h(ui.PanelHeader, {
+      navigation: onBack ? h(ui.BackButton, { label: "Context", onClick: onBack }) : null,
+      title: "Where Context lives",
+      glyph: "link",
+      actions: h(ui.Actions, null,
+        h(ui.Chip, { label: standing.word, tone: standingTone(standing.tone) }),
+        h(ui.IconButton, { label: "Refresh source status", glyph: "refresh", onClick: refresh })),
+    });
+
+    let body;
+    if (!source && sourceLoading) {
+      body = h(ui.Skeleton, { layout: "list" });
+    } else if (!source && sourceError) {
+      body = h(ui.Failure, { message: sourceError, retry: refresh });
+    } else {
+      body = h(ui.Stack, { gap: 4 },
+        standing.failure ? h(ui.Notice, { title: "Needs attention" }, ui.ErrorLine(standing.failure)) : null,
+
+        h(ui.Stack, { gap: 2 },
+          h(ui.SectionTitle, {
+            title: standing.title,
+            subtitle: standing.where === "black4"
+              ? "Black 4 keeps your context by default. Connect SharePoint to keep editing Word, Excel, PowerPoint and PDF files where you already work."
+              : undefined,
+          }),
+          m ? h(ui.Group, null,
+            h(ui.Row, {
+              title: "Site",
+              description: m.siteUrl,
+              trailing: openExternal && m.siteUrl ? small("Open in SharePoint", () => openExternal(m.siteUrl)) : undefined,
+            }),
+            h(ui.Row, { title: "Folder", trailing: ui.Value(m.folderPath || "Not chosen yet") }),
+            h(ui.Row, {
+              title: "Last synced",
+              trailing: ui.Value(m.lastSyncedAt ? `${contextSourceWhen(m.lastSyncedAt)} (${contextSourceAgo(m.lastSyncedAt)})` : "Never"),
+            }),
+            countsLine ? h(ui.Row, { title: "Last sync", description: countsLine }) : null,
+            h(ui.Row, { title: "Changes", description: contextSourceSubscriptionWords(m.subscription) }),
+            permissions.sync ? h(ui.Row, {
+              title: "Pull latest changes",
+              description: "Reads changes from SharePoint into Black 4 now.",
+              trailing: small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }),
+            }) : null)
+            : h(ui.Group, null,
+              h(ui.Row, { title: "Kept in", trailing: ui.Value("Black 4 (the default)") })),
+          syncResult ? ui.Line(contextSourceSyncWords(syncResult), { role: "status" }) : null,
+          syncError ? ui.ErrorLine(syncError) : null,
+          m ? ui.Note("Word, Excel, PowerPoint and PDF files are edited in SharePoint; Black 4 reads their text and picks changes up. Markdown documents take edits in either place.") : null),
+
+        m?.lateWrites?.length ? h(LateWritesNotice, { lateWrites: m.lateWrites }) : null,
+
+        justConnected?.connected ? h(ui.Notice, { title: "Connected" },
+          h(ui.Stack, { gap: 2 },
+            ui.Line(justConnected.next || "SharePoint is connected."),
+            justConnected.connected.sync ? ui.Line(contextSourceSyncWords(justConnected.connected.sync)) : null,
+            ui.Line(`Changes: ${contextSourceSubscriptionWords(justConnected.connected.subscription)}${justConnected.connected.subscription?.error ? ` (${justConnected.connected.subscription.error})` : ""}.`))) : null,
+
+        standing.where === "sharepoint"
+          ? h(ConnectedSteps, { source })
+          : permissions.connect
+            ? h(ConnectSteps, {
+                businessId,
+                source,
+                onConnected: setJustConnected,
+                onOpenReview,
+                openExternal,
+                onCopy: onCopyLink,
+              })
+            : h(ui.Stack, { gap: 2 },
+                source?.switch ? h(SwitchNotice, { review: source.switch, folder: source.switch.folderPath, businessId, onOpenReview, openExternal }) : null,
+                h(ui.Notice, { title: "Connect SharePoint" },
+                  ui.Line(`Connecting SharePoint is for an administrator of ${businessName}. Ask an admin or Black 4 staff to connect it.`))));
+    }
+
+    return h(ui.Subview, { header }, h(ui.PanelBody, null, body));
+  }
+
+  return { ContextSourceView };
+}
+
 // ---- Black 4 Context: Buzz UI kit screens -----------------------------------
 // Drawn strictly with kit/buzz-ui.js + Buzz's native Markdown, DocumentEditor and Dialog.
 // Zero className, zero inline style, zero raw HTML controls.
@@ -24591,6 +25280,9 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
 function contextScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
+  const ContextSourceView = typeof contextSourceScreens === "function"
+    ? contextSourceScreens(React, store, helpers).ContextSourceView
+    : null;
   const HostMarkdown = helpers.Markdown ?? null;
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
   const HostDialog = helpers.Dialog ?? null;
@@ -25326,6 +26018,7 @@ function contextScreens(React, store, helpers = {}) {
     onStartFoundation,
     onCreateNew,
     onUploadNew,
+    onOpenSource,
     openTab,
     showRecent,
     openExternal,
@@ -25417,8 +26110,19 @@ function contextScreens(React, store, helpers = {}) {
               ...(helpers.staff ? [{ value: "customer", label: "Shared" }, { value: "internal", label: "Staff" }] : []),
             ],
           }) : null,
-      isSharePoint ? h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
-        openExternal ? h(ui.Button, { size: "text", variant: "link", onClick: () => openExternal(contextPlatformUrl(businessId, { source: true })) }, "Settings") : null) : null);
+      (() => {
+        const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
+        if (isSharePoint) {
+          const line = standing?.failure ? `SharePoint: ${standing.word}` : "Synced with SharePoint";
+          return h(ui.QuietLine, { glyph: "link" }, line,
+            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "Settings") : null);
+        }
+        if (sourceInfo?.switch && ["awaiting_decision", "approved", "in_progress", "blocked"].includes(sourceInfo.switch.state)) {
+          return h(ui.QuietLine, { glyph: "link" }, standing?.word || "SharePoint switch",
+            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "View") : null);
+        }
+        return null;
+      })());
 
     let listNavigation = null;
     let listContent;
@@ -25642,6 +26346,7 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
     const [creating, setCreating] = React.useState(initialMode === "new" ? {} : null);
+    const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     React.useEffect(() => {
       if (lastSave && (creating || lastSave.path !== selectedPath)) setLastSave(null);
     }, [lastSave, creating, selectedPath]);
@@ -25660,11 +26365,12 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setCreating(null); }
+      if (initialPath) { setSelectedPath(initialPath); setCreating(null); setSourceOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "new") setCreating({});
+      if (initialMode === "new") { setCreating({}); setSourceOpen(false); }
+      else if (initialMode === "source") { setSourceOpen(true); setCreating(null); }
     }, [initialMode]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -25700,6 +26406,12 @@ function contextScreens(React, store, helpers = {}) {
       store.rememberBusiness(nextId);
       setSelectedPath(null);
       setCreating(null);
+      setSourceOpen(false);
+    };
+
+    const openSource = () => {
+      setCreating(null);
+      setSourceOpen(true);
     };
 
     const refreshAll = () => {
@@ -25755,12 +26467,13 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setCreating(null); setSelectedPath(docPath); },
-      onStartFoundation: startFoundation,
-      onCreateNew: setCreating,
-      onUploadNew: setCreating,
+      onSelectDoc: (docPath) => { setCreating(null); setSourceOpen(false); setSelectedPath(docPath); },
+      onStartFoundation: (topic) => { setSourceOpen(false); startFoundation(topic); },
+      onCreateNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onUploadNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onOpenSource: openSource,
       openTab,
-      showRecent: !creating && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !creating && !sourceOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -25788,7 +26501,19 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Failure, { message: linkState === "failed" ? "Couldn’t load Context." : "This document is no longer available to you.", retry: retryLink }),
       h(ui.Button, { variant: "outline", onClick: () => setLinkState(null) }, "Browse Context"));
 
-    const detailNode = creating
+    const detailNode = sourceOpen && ContextSourceView
+      ? h(ContextSourceView, {
+          key: `source:${businessId}`,
+          businessId,
+          businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+          permissions: helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff), sync: Boolean(helpers.staff) },
+          compact,
+          onBack: () => setSourceOpen(false),
+          onOpenReview: helpers.openCoreReview,
+          openExternal,
+          onCopyLink,
+        })
+      : creating
       ? h(ContextDocEditor, {
           key: `create:${businessId}:${creating.path ?? (creating.upload ? "upload" : "blank")}`,
           businessId,
@@ -25837,16 +26562,16 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Upload", onSelect: upload },
         { label: "Refresh", onSelect: refreshAll },
+        { label: "Where Context lives", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [
           { label: "Open Context on web", onSelect: () => openExternal(contextPlatformUrl(businessId)) },
           { label: "Brand Kit", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
-          { label: "Source settings", onSelect: () => openExternal(contextPlatformUrl(businessId, { source: true })) },
         ] : []),
       ] }));
     if (compact) {
-      if (creating || selectedPath) return detailNode;
+      if (sourceOpen || creating || selectedPath) return detailNode;
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -25869,7 +26594,7 @@ function contextScreens(React, store, helpers = {}) {
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · N new · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(creating || selectedPath),
+      showing: Boolean(sourceOpen || creating || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed
@@ -30473,6 +31198,7 @@ export function workspaceSession({ ctx, account, listen, list }) {
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
+  "connect_context_sharepoint", "sync_context_source",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
@@ -30935,7 +31661,14 @@ export function installWorkspace(ctx, options) {
       return {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
-        context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
+        context: contextScreens(React, context, {
+          ...hostUi,
+          workStore: work,
+          staff: s.staff,
+          businessName: business.name,
+          openCoreReview,
+          sourcePermissions: contextSourcePermissions(s.account, businessId),
+        }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
@@ -30975,7 +31708,8 @@ export function installWorkspace(ctx, options) {
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
-      initialPath: args.path, initialDocRef: args.doc, initialMode: args.mode,
+      initialPath: args.path, initialDocRef: args.doc,
+      initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
       // On a mapped customer's full page the original board owns its tabs,
       // including the public roadmap. The compact reader stays business-specific.
       workspaceBusiness: tab === "roadmap" && !compact && !s.staff && !s.choices.length ? null : business };

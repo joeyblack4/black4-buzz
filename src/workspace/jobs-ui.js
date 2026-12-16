@@ -1668,8 +1668,15 @@ function jobsScreens(React, store, helpers = {}) {
   }
 
   // ---- Skills -------------------------------------------------------------------
-  function SkillsView({ businessId, openExternal }) {
+  const FullSkillsView = typeof skillsScreens === "function" && helpers.skillsStore
+    ? skillsScreens(React, store, helpers.skillsStore, helpers).SkillsWorkspaceView
+    : null;
+
+  function SkillsView({ businessId, businessName, jobs, openExternal }) {
     useWorkStore(React, store);
+    if (FullSkillsView) {
+      return h(FullSkillsView, { businessId, businessName: businessName || helpers.businessName, jobs });
+    }
     React.useEffect(() => { if (businessId) void store.loadSkills(businessId).catch(() => {}); }, [businessId]);
     const state = store.skills(businessId);
     const [pending, setPending] = React.useState(null);
@@ -2010,7 +2017,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       if (view === "skills") {
         const header = h(ui.PanelHeader, { title: "Skills", navigation: back(() => setView("jobs")) });
-        return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, openExternal })));
+        return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
       }
       const cq = search.trim().toLowerCase();
       let groups = (data ? workJobListGroups(data, filter.type) : [])
@@ -2133,7 +2140,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       if (view === "skills") {
         const header = h(ui.PanelHeader, { title: "Skills", navigation: narrow ? back(() => setView("jobs")) : undefined });
-        return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, openExternal })));
+        return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
       }
       if (effectiveJobId) {
         return h(JobDetail, {

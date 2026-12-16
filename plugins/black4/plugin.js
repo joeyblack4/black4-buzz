@@ -21417,6 +21417,835 @@ function homeScreens(React, store, helpers = {}) {
   return { HomeView, GoalForm, GoalDetail };
 }
 
+// ---- Black 4 Skills: pure model for library, business and team skills -------
+// Zero React, zero network. Platform Control enforces exact permissions on every
+// call; this model formats states, switches, slugs, notes and filters.
+
+function skillsIsOn(skill) {
+  return skill?.reason === "folder" || skill?.reason === "added" || (!skill?.reason && skill?.state !== "off");
+}
+
+/** Single-skill switch choice matching Platform Control's customer rule.
+ * Returns { on, mode } where mode is the set_business_skills exception to send,
+ * or null when the switch is locked (required platform folder or staff turn-off). */
+function skillsSwitchChoice(skill, required = false) {
+  if (!skill) return null;
+  if (skillsIsOn(skill)) {
+    return required ? null : { on: true, mode: "remove" };
+  }
+  if (skill.reason === "removed") {
+    return skill.exceptionBy === "customer" ? { on: false, mode: "none" } : null;
+  }
+  return { on: false, mode: "add" };
+}
+
+/** Plain explanation for why a shared skill is on or off. */
+function skillsReasonNote(skill, required = false) {
+  if (!skill) return null;
+  const who = skill.exceptionBy === "customer" ? "your team" : "Black 4";
+  if (required && skillsIsOn(skill)) return "Part of how Black 4 works: always on";
+  if (skill.reason === "added") return `Turned on by ${who}`;
+  if (skill.reason === "removed") return `Turned off by ${who}`;
+  return null;
+}
+
+/** Status chip for a skill (on, waiting on tools, or off). */
+function skillsStateChip(skill) {
+  if (skill?.state === "on") return { label: "On", tone: "green" };
+  if (skill?.state === "waiting") {
+    const missing = Array.isArray(skill.missing) && skill.missing.length ? skill.missing.join(", ") : "a tool";
+    return { label: `Needs ${missing}`, tone: "amber" };
+  }
+  return { label: "Off", tone: undefined };
+}
+
+/** Normalize a custom skill name to lowercase kebab-case, prefixed with teamSlug when team-owned. */
+function skillsSlugify(raw, teamSlug = "") {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (!cleaned) return "";
+  const slug = String(teamSlug ?? "").trim().toLowerCase();
+  if (!slug) return cleaned;
+  const prefix = `${slug}-`;
+  return cleaned.startsWith(prefix) ? cleaned : `${prefix}${cleaned}`;
+}
+
+/** Whether a skill matches a free-text search query. */
+function skillsSearchMatch(skill, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return true;
+  const haystack = [
+    skill?.name,
+    skill?.description,
+    skill?.folder,
+    skill?.team,
+    ...(Array.isArray(skill?.needs) ? skill.needs : []),
+    ...(Array.isArray(skill?.missing) ? skill.missing : []),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return haystack.includes(q);
+}
+
+/** Jobs on this business that reference a given skill name. */
+function skillsJobsUsing(jobs, skillName) {
+  if (!Array.isArray(jobs) || !skillName) return [];
+  const wanted = String(skillName).toLowerCase();
+  return jobs.filter((job) =>
+    Array.isArray(job?.skills) && job.skills.some((s) => String(s?.name ?? s ?? "").toLowerCase() === wanted),
+  );
+}
+
+/** Validate a custom skill draft before saving. Returns an error string or "". */
+function skillsValidateDraft({ name, description, body, isNew = true } = {}) {
+  const slug = String(name ?? "").trim();
+  if (!slug) return "Give the skill a short name, like weekly-sales-summary.";
+  if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(slug)) return "Use lowercase letters, numbers, and hyphens (up to 80 characters).";
+  if (isNew && !String(description ?? "").trim()) return "Describe when agents should use this skill.";
+  if (String(description ?? "").trim().length > 500) return "Keep the description under 500 characters.";
+  if (isNew && !String(body ?? "").trim()) return "Add instructions for what the skill should do.";
+  return "";
+}
+
+/** Parse comma-separated tool type needs cleanly. */
+function skillsParseNeeds(raw) {
+  return [...new Set(
+    String(raw ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+  )].slice(0, 10);
+}
+
+// ---- Black 4 Skills: reactive detail, note and editor store -----------------
+// Complements workStore's business skills index with full skill reads (get_skill),
+// skill file reads (get_skill_file), business notes (save_skill_note), and
+// business/team skill create, edit and archive (save_skill, archive_skill).
+
+function skillsDetailStore(call, workStore) {
+  const listeners = new Set();
+  let revision = 0;
+  const emit = () => {
+    revision++;
+    for (const fn of [...listeners]) {
+      try { fn(); } catch {}
+    }
+  };
+
+  const skillsCache = new Map();
+  const filesCache = new Map();
+  const inflight = new Map();
+
+  const skillKey = (businessId, name) => `${businessId}|${String(name ?? "").toLowerCase()}`;
+  const fileKey = (businessId, name, path) => `${businessId}|${String(name ?? "").toLowerCase()}|${path}`;
+  const errorText = (error) => String(error?.message ?? error ?? "Request failed.").slice(0, 260);
+  const invoke = async (name, args) => contextUnwrap(await call(name, args));
+
+  const dedup = (key, fn) => {
+    if (inflight.has(key)) return inflight.get(key);
+    const p = Promise.resolve().then(fn).finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  };
+
+  async function loadSkill(businessId, name, { force = false } = {}) {
+    if (!businessId || !name) return null;
+    const key = skillKey(businessId, name);
+    const cached = skillsCache.get(key);
+    if (!force && cached?.data && !cached.error) return cached.data;
+    return dedup(`skill:${key}`, async () => {
+      skillsCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+      emit();
+      try {
+        const data = await invoke("get_skill", { businessId, name });
+        skillsCache.set(key, { data, loading: false, error: null });
+        emit();
+        return data;
+      } catch (error) {
+        skillsCache.set(key, { data: cached?.data ?? null, loading: false, error: errorText(error) });
+        emit();
+        throw error;
+      }
+    });
+  }
+
+  async function loadSkillFile(businessId, name, path, { force = false } = {}) {
+    if (!businessId || !name || !path) return null;
+    const key = fileKey(businessId, name, path);
+    const cached = filesCache.get(key);
+    if (!force && cached?.data && !cached.error) return cached.data;
+    return dedup(`file:${key}`, async () => {
+      filesCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
+      emit();
+      try {
+        const data = await invoke("get_skill_file", { businessId, name, path });
+        filesCache.set(key, { data, loading: false, error: null });
+        emit();
+        return data;
+      } catch (error) {
+        filesCache.set(key, { data: cached?.data ?? null, loading: false, error: errorText(error) });
+        emit();
+        throw error;
+      }
+    });
+  }
+
+  async function saveNote(businessId, input) {
+    if (!businessId || !input?.skill) return null;
+    const args = { businessId, skill: input.skill };
+    if (input.clear === true) args.clear = true;
+    else if (input.reviewed === true) args.reviewed = true;
+    else if (input.text != null) args.text = String(input.text);
+    if (Number.isInteger(input.expectedVersion)) args.expectedVersion = input.expectedVersion;
+    const result = await invoke("save_skill_note", args);
+    skillsCache.delete(skillKey(businessId, input.skill));
+    await workStore.loadSkills(businessId, { force: true }).catch(() => null);
+    emit();
+    return result;
+  }
+
+  async function saveSkill(businessId, input) {
+    if (!businessId || !input?.name) return null;
+    const args = { name: input.name };
+    if (input.team) args.team = input.team;
+    else args.ownedBy = businessId;
+    if (input.maintainedBy) args.maintainedBy = input.maintainedBy;
+    if (input.description != null) args.description = String(input.description).trim();
+    if (input.body != null) args.body = String(input.body);
+    if (Array.isArray(input.needs)) args.needs = input.needs;
+    if (Number.isInteger(input.expectedVersion)) args.expectedVersion = input.expectedVersion;
+    if (input.note) args.note = String(input.note).trim();
+    const result = await invoke("save_skill", args);
+    skillsCache.delete(skillKey(businessId, input.name));
+    await workStore.loadSkills(businessId, { force: true }).catch(() => null);
+    emit();
+    return result;
+  }
+
+  async function archiveSkill(businessId, { name, archived = true }) {
+    if (!businessId || !name) return null;
+    const result = await invoke("archive_skill", { name, archived });
+    skillsCache.delete(skillKey(businessId, name));
+    await workStore.loadSkills(businessId, { force: true }).catch(() => null);
+    emit();
+    return result;
+  }
+
+  return {
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    skillState(businessId, name) { return skillsCache.get(skillKey(businessId, name)) ?? { data: null, loading: false, error: null }; },
+    fileState(businessId, name, path) { return filesCache.get(fileKey(businessId, name, path)) ?? { data: null, loading: false, error: null }; },
+    loadSkill,
+    loadSkillFile,
+    saveNote,
+    saveSkill,
+    archiveSkill,
+  };
+}
+
+// ---- Black 4 Skills: full business skills screen (Buzz UI kit) --------------
+// Drawn strictly with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function skillsScreens(React, workStore, detailStore, helpers = {}) {
+  const h = React.createElement;
+  const ui = buzzUi(React);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+
+  const useDetailTick = () => React.useSyncExternalStore(
+    detailStore ? detailStore.subscribe : () => () => {},
+    () => detailStore?.revision ?? 0,
+    () => detailStore?.revision ?? 0,
+  );
+
+  function SkillEditor({ businessId, businessName, teams, initial, onSaved, onCancel }) {
+    const isNew = !initial?.name;
+    const manageableTeams = (Array.isArray(teams) ? teams : []).filter((t) => t?.canChange);
+    const [scope, setScope] = React.useState(initial?.team ? `team:${initial.team}` : "business");
+    const teamSlug = scope.startsWith("team:") ? scope.slice(5) : "";
+    const [rawName, setRawName] = React.useState(initial?.name ?? "");
+    const [description, setDescription] = React.useState(initial?.description ?? "");
+    const [needsText, setNeedsText] = React.useState(Array.isArray(initial?.needs) ? initial.needs.join(", ") : "");
+    const [body, setBody] = React.useState(initial?.body ?? "");
+    const [note, setNote] = React.useState("");
+    const [saving, setSaving] = React.useState(false);
+    const [error, setError] = React.useState("");
+
+    const finalName = isNew ? skillsSlugify(rawName, teamSlug) : initial.name;
+
+    const save = async () => {
+      const problem = skillsValidateDraft({ name: finalName, description, body, isNew });
+      if (problem) { setError(problem); return; }
+      setSaving(true);
+      setError("");
+      try {
+        const saved = await detailStore.saveSkill(businessId, {
+          name: finalName,
+          ...(teamSlug ? { team: teamSlug } : {}),
+          description: description.trim(),
+          body,
+          needs: skillsParseNeeds(needsText),
+          ...(initial?.version ? { expectedVersion: initial.version } : {}),
+          ...(note.trim() ? { note: note.trim() } : {}),
+        });
+        onSaved(saved);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't save that skill."));
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const scopeOptions = [
+      { id: "business", title: `Only ${businessName || "this business"}`, description: "Always on for this business alone." },
+      ...manageableTeams.map((t) => ({
+        id: `team:${t.slug}`,
+        title: `${t.name} team`,
+        description: `Shared across ${t.name}'s businesses (prefixed ${t.slug}-).`,
+      })),
+    ];
+
+    return h(ui.Stack, { gap: 4 },
+      h(ui.PanelHeader, {
+        navigation: h(ui.BackButton, { label: "Skills", onClick: onCancel }),
+        title: isNew ? "New skill" : `Edit ${initial.name}`,
+        glyph: "sparkles",
+        actions: h(ui.Actions, null,
+          small("Cancel", onCancel, { variant: "ghost", disabled: saving }),
+          small(saving ? "Saving…" : isNew ? "Create skill" : "Save changes", save, { variant: "prominent", loading: saving, disabled: saving })),
+      }),
+      error ? ui.ErrorLine(error) : null,
+      isNew && scopeOptions.length > 1
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Who gets this skill" }),
+            h(ui.ChoiceCards, { label: "Skill owner", value: scope, disabled: saving, onChange: setScope, options: scopeOptions }))
+        : null,
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "Name",
+          description: isNew && finalName ? `Saved as ${finalName}` : "Short kebab-case name agents use to load it.",
+          trailing: isNew
+            ? h(ui.Input, { value: rawName, placeholder: "weekly-sales-summary", maxLength: 80, disabled: saving, onChange: (e) => setRawName(e.target.value) })
+            : ui.Value(initial.name),
+        }),
+        h(ui.Row, {
+          title: "When to use it",
+          description: "One sentence so agents know when to load this skill.",
+          trailing: h(ui.Input, { value: description, placeholder: "Use when preparing the weekly sales recap.", maxLength: 500, disabled: saving, onChange: (e) => setDescription(e.target.value) }),
+        }),
+        h(ui.Row, {
+          title: "Tools needed (optional)",
+          description: "Comma-separated tool types, e.g. shopify, google-ads.",
+          trailing: h(ui.Input, { value: needsText, placeholder: "shopify, hubspot", maxLength: 200, disabled: saving, onChange: (e) => setNeedsText(e.target.value) }),
+        }),
+        !isNew ? h(ui.Row, {
+          title: "What changed (optional)",
+          trailing: h(ui.Input, { value: note, placeholder: "Updated checklist", maxLength: 500, disabled: saving, onChange: (e) => setNote(e.target.value) }),
+        }) : null),
+      h(ui.TextField, {
+        label: "Instructions (Markdown)",
+        description: "The steps, rules and checks agents follow when running this skill.",
+        value: body,
+        rows: 12,
+        disabled: saving,
+        onChange: (e) => setBody(typeof e === "string" ? e : e?.target?.value ?? ""),
+      }));
+  }
+
+  function SkillDetail({ businessId, businessName, skillsData, item, kind, jobs, onBack, onEdit, onChanged }) {
+    useDetailTick();
+    const canChange = skillsData?.canChange === true;
+    const teamInfo = kind === "team" ? (skillsData?.teams ?? []).find((t) => t.slug === item.team) : null;
+    const canEditCustom = (kind === "own" && canChange) || (kind === "team" && Boolean(teamInfo?.canChange));
+    const folder = kind === "shared" ? (skillsData?.folders ?? []).find((f) => f.name === item.folder) : null;
+    const required = Boolean(folder?.customerRequired && folder?.on);
+    const switchChoice = kind === "own" ? null : skillsSwitchChoice(item, required);
+    const reasonText = kind === "shared"
+      ? skillsReasonNote(item, required)
+      : kind === "team"
+        ? (item.reason === "removed" ? `Turned off by ${item.exceptionBy === "customer" ? "your team" : "Black 4"}` : item.reason === "added" ? "Turned on for this business" : "Not turned on for this business")
+        : "Owned by this business — always on.";
+
+    const loaded = detailStore?.skillState(businessId, item.name) ?? { data: null, loading: false, error: null };
+    const [openFile, setOpenFile] = React.useState(null);
+    const [busy, setBusy] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const [status, setStatus] = React.useState(null);
+    const [editingNote, setEditingNote] = React.useState(false);
+    const [noteText, setNoteText] = React.useState(item.note?.text ?? "");
+    const [confirmArchive, setConfirmArchive] = React.useState(false);
+
+    React.useEffect(() => {
+      setNoteText(item.note?.text ?? "");
+    }, [item.name, item.note?.version]);
+
+    React.useEffect(() => {
+      if (detailStore && businessId && item.name && item.state !== "off") {
+        void detailStore.loadSkill(businessId, item.name).catch(() => {});
+      }
+    }, [businessId, item.name, item.state]);
+
+    React.useEffect(() => {
+      if (detailStore && businessId && item.name && openFile) {
+        void detailStore.loadSkillFile(businessId, item.name, openFile).catch(() => {});
+      }
+    }, [businessId, item.name, openFile]);
+
+    const toggleSkill = async () => {
+      if (!switchChoice || !canChange) return;
+      setBusy("toggle");
+      setError("");
+      try {
+        const answer = await workStore.changeSkills(businessId, { exceptions: [{ skill: item.name, mode: switchChoice.mode }] });
+        const undo = answer?.undo;
+        setStatus({
+          text: switchChoice.on ? `${item.name} is off for this business.` : `${item.name} is on for this business.`,
+          undo: undo && ((undo.folders?.length ?? 0) + (undo.exceptions?.length ?? 0)) ? undo : null,
+        });
+        if (onChanged) onChanged();
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't update that skill."));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const undoSwitch = async () => {
+      if (!status?.undo) return;
+      setBusy("undo");
+      setError("");
+      try {
+        await workStore.changeSkills(businessId, status.undo);
+        setStatus(null);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't undo that."));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const saveNote = async (opts = {}) => {
+      if (!detailStore) return;
+      setBusy("note");
+      setError("");
+      try {
+        await detailStore.saveNote(businessId, {
+          skill: item.name,
+          expectedVersion: item.note?.version ?? 0,
+          ...opts,
+        });
+        setEditingNote(false);
+        setStatus({ text: opts.clear ? "Business note removed." : opts.reviewed ? "Marked note as reviewed." : "Business note saved." });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't save the note."));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const handoffMaintenance = async () => {
+      if (!detailStore || !canEditCustom) return;
+      const nextMaintainer = item.maintainedBy === "team" ? "black4" : "team";
+      setBusy("handoff");
+      setError("");
+      try {
+        await detailStore.saveSkill(businessId, {
+          name: item.name,
+          ...(kind === "team" ? { team: item.team } : {}),
+          maintainedBy: nextMaintainer,
+          expectedVersion: item.version,
+          note: nextMaintainer === "team" ? "Team took over maintenance" : "Handed maintenance to Black 4",
+        });
+        setStatus({ text: nextMaintainer === "team" ? "Maintained by your team now." : "Handed maintenance to Black 4." });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't change maintenance."));
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const runArchive = async () => {
+      if (!detailStore || !canEditCustom) return;
+      setBusy("archive");
+      setError("");
+      try {
+        await detailStore.archiveSkill(businessId, { name: item.name, archived: true });
+        onBack({ archivedName: item.name });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't archive that skill."));
+        setBusy(null);
+      }
+    };
+
+    const usedBy = skillsJobsUsing(jobs, item.name);
+    const chip = skillsStateChip(item);
+    const fileState = openFile && detailStore ? detailStore.fileState(businessId, item.name, openFile) : null;
+    const files = Array.isArray(loaded.data?.files) ? loaded.data.files : [];
+
+    return h(ui.Stack, { gap: 4 },
+      h(ui.PanelHeader, {
+        navigation: h(ui.BackButton, { label: "Skills", onClick: () => onBack() }),
+        title: item.name,
+        glyph: "sparkles",
+        actions: h(ui.Actions, null,
+          h(ui.Chip, { label: chip.label, tone: chip.tone }),
+          item.version ? h(ui.Chip, { label: `v${item.version}` }) : null,
+          canEditCustom && onEdit
+            ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body ?? "", team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading })
+            : null),
+      }),
+
+      status ? h(ui.QuietLine, { glyph: "circleCheck" }, status.text, " ",
+        status.undo ? h(ui.Button, { size: "text", variant: "link", disabled: busy === "undo", onClick: undoSwitch }, "Undo") : null) : null,
+      error ? ui.ErrorLine(error) : null,
+
+      // Overview & switch card
+      h(ui.Group, null,
+        item.description ? h(ui.Row, { title: "When agents use it", description: item.description }) : null,
+        kind === "shared" ? h(ui.Row, { title: "Folder", trailing: ui.Value(item.folder) }) : null,
+        kind === "team" ? h(ui.Row, { title: "Team", trailing: ui.Value(teamInfo?.name || item.team) }) : null,
+        (kind === "own" || kind === "team") && item.maintainedBy
+          ? h(ui.Row, {
+              title: "Maintained by",
+              trailing: h(ui.Actions, null,
+                h(ui.Chip, { label: item.maintainedBy === "team" ? "Your team" : "Black 4", tone: item.maintainedBy === "team" ? "blue" : undefined }),
+                canEditCustom ? small(item.maintainedBy === "team" ? "Hand to Black 4" : "Take over", handoffMaintenance, { loading: busy === "handoff", disabled: Boolean(busy) }) : null),
+            })
+          : null,
+        switchChoice && canChange
+          ? h(ui.SwitchRow, {
+              label: "Enabled for this business",
+              description: reasonText || (switchChoice.on ? "Agents on this business can load this skill." : "Off for this business."),
+              checked: switchChoice.on,
+              disabled: Boolean(busy),
+              onCheckedChange: () => void toggleSkill(),
+            })
+          : reasonText ? h(ui.Row, { title: "Availability", description: reasonText }) : null,
+        Array.isArray(item.needs) && item.needs.length
+          ? h(ui.Row, {
+              title: "Tools required",
+              description: item.missing?.length ? `Missing: ${item.missing.join(", ")}` : "All required tools are connected.",
+              trailing: ui.Value(item.needs.join(", ")),
+            })
+          : null,
+        usedBy.length
+          ? h(ui.Row, { title: "Used by jobs", description: usedBy.map((j) => j.name).join(", ") })
+          : null),
+
+      // Business note on a shared skill
+      kind === "shared"
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, {
+              title: `${businessName || "Business"} note`,
+              subtitle: "Your own rules delivered alongside this skill — they win where they conflict.",
+            }),
+            item.note?.stale
+              ? h(ui.Notice, { title: "Skill updated since your note" },
+                  h(ui.Stack, { gap: 2 },
+                    ui.Line(`Your note was written against v${item.note.baseVersion}; the skill is now v${item.version}.`),
+                    canChange ? h(ui.Actions, null,
+                      small("Keep note as reviewed", () => void saveNote({ reviewed: true }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) }),
+                      small("Edit note", () => setEditingNote(true), { disabled: Boolean(busy) })) : null))
+              : null,
+            editingNote
+              ? h(ui.Stack, { gap: 2 },
+                  h(ui.TextField, {
+                    label: "Business note",
+                    description: "Add business-specific guardrails, tone rules, or exceptions.",
+                    value: noteText,
+                    rows: 5,
+                    disabled: busy === "note",
+                    onChange: (e) => setNoteText(typeof e === "string" ? e : e?.target?.value ?? ""),
+                  }),
+                  h(ui.Actions, null,
+                    small("Save note", () => void saveNote({ text: noteText }), { variant: "prominent", loading: busy === "note", disabled: Boolean(busy) || !noteText.trim() }),
+                    item.note ? small("Clear note", () => void saveNote({ clear: true }), { variant: "destructive", disabled: Boolean(busy) }) : null,
+                    small("Cancel", () => { setEditingNote(false); setNoteText(item.note?.text ?? ""); }, { variant: "ghost", disabled: Boolean(busy) })))
+              : h(ui.Group, null,
+                  h(ui.Row, {
+                    title: item.note ? "Saved note" : "No business note yet",
+                    description: item.note ? item.note.text : "Agents follow Black 4's standard skill instructions.",
+                    trailing: canChange ? small(item.note ? "Edit note" : "Add note", () => setEditingNote(true), { disabled: Boolean(busy) }) : undefined,
+                  })))
+        : null,
+
+      // Full instructions (SKILL.md)
+      item.state !== "off"
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Instructions" }),
+            loaded.loading && !loaded.data ? h(ui.Skeleton, { layout: "detail" }) : null,
+            loaded.error && !loaded.data
+              ? h(ui.Failure, { message: loaded.error, retry: () => void detailStore.loadSkill(businessId, item.name, { force: true }).catch(() => {}) })
+              : null,
+            loaded.data?.body ? ui.Pre(loaded.data.body) : null)
+        : h(ui.Notice, { title: "Skill is turned off" },
+            ui.Line("Turn this skill on to load its full instructions for this business.")),
+
+      // Attached files
+      files.length
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.ListGroup, { label: "Skill files", count: files.length },
+              ...files.map((file) => h(ui.SelectRow, {
+                key: file.path,
+                title: file.path,
+                meta: file.sizeBytes ? `${Math.max(1, Math.round(file.sizeBytes / 1024))} KB` : undefined,
+                selected: openFile === file.path,
+                onOpen: () => setOpenFile(openFile === file.path ? null : file.path),
+              }))),
+            openFile && fileState?.loading ? h(ui.Skeleton, { layout: "detail" }) : null,
+            openFile && fileState?.error ? h(ui.Failure, { message: fileState.error, retry: () => void detailStore.loadSkillFile(businessId, item.name, openFile, { force: true }).catch(() => {}) }) : null,
+            openFile && fileState?.data
+              ? (fileState.data.encoding === "utf8"
+                  ? ui.Pre(fileState.data.content)
+                  : ui.Note(`Binary file (${fileState.data.sizeBytes} bytes).`))
+              : null)
+        : null,
+
+      // Archive custom skill
+      canEditCustom
+        ? (confirmArchive
+            ? h(ui.Notice, { title: `Archive ${item.name}?` },
+                h(ui.Stack, { gap: 2 },
+                  ui.Line("Archiving removes this skill from active agent runs. History is preserved and you can restore it."),
+                  h(ui.Actions, null,
+                    small("Confirm archive", runArchive, { variant: "destructive", loading: busy === "archive", disabled: Boolean(busy) }),
+                    small("Cancel", () => setConfirmArchive(false), { variant: "ghost", disabled: Boolean(busy) }))))
+            : h(ui.Actions, null, small("Archive skill", () => setConfirmArchive(true), { variant: "destructive", disabled: Boolean(busy) })))
+        : null);
+  }
+
+  function SkillsWorkspaceView({ businessId, businessName, jobs = [] }) {
+    useDetailTick();
+    React.useEffect(() => { if (businessId) void workStore.loadSkills(businessId).catch(() => {}); }, [businessId]);
+    const state = workStore.skills(businessId);
+    const [pending, setPending] = React.useState(null);
+    const [error, setError] = React.useState("");
+    const [last, setLast] = React.useState(null);
+    const [query, setQuery] = React.useState("");
+    const [filter, setFilter] = React.useState("all");
+    const [selected, setSelected] = React.useState(null); // { kind, name }
+    const [editing, setEditing] = React.useState(null); // null | {} (new) | { name, ... } (edit)
+
+    if (!state.data && state.loading) return h(ui.Skeleton, { layout: "list" });
+    if (!state.data && state.error) {
+      return h(ui.Failure, { message: state.error, retry: () => void workStore.loadSkills(businessId, { force: true }).catch(() => {}) });
+    }
+    if (!state.data) return null;
+
+    const data = state.data;
+    const folders = workSkillFolders(data);
+    const sharedSkills = Array.isArray(data.skills) ? data.skills : [];
+    const ownSkills = Array.isArray(data.ownSkills) ? data.ownSkills : [];
+    const teamSkills = Array.isArray(data.teamSkills) ? data.teamSkills : [];
+    const canCreate = Boolean(detailStore && (data.canChange === true || (data.teams ?? []).some((t) => t?.canChange)));
+
+    if (editing && detailStore) {
+      return h(SkillEditor, {
+        businessId,
+        businessName,
+        teams: data.teams,
+        initial: editing,
+        onSaved: (saved) => {
+          setEditing(null);
+          if (saved?.name) {
+            setSelected({ kind: saved.team ? "team" : "own", name: saved.name });
+            setLast({ text: `${saved.name} saved (v${saved.version}).` });
+          }
+        },
+        onCancel: () => setEditing(null),
+      });
+    }
+
+    if (selected) {
+      const list = selected.kind === "own" ? ownSkills : selected.kind === "team" ? teamSkills : sharedSkills;
+      const item = list.find((s) => s.name === selected.name);
+      if (item) {
+        return h(SkillDetail, {
+          businessId,
+          businessName,
+          skillsData: data,
+          item,
+          kind: selected.kind,
+          jobs,
+          onBack: (result) => {
+            setSelected(null);
+            if (result?.archivedName) {
+              setLast({
+                text: `${result.archivedName} archived.`,
+                restoreName: result.archivedName,
+              });
+            }
+          },
+          onEdit: (draft) => setEditing(draft),
+        });
+      }
+    }
+
+    const flipFolder = async (folder, on) => {
+      setPending(folder.name);
+      setError("");
+      try {
+        const answer = await workStore.changeSkills(businessId, { folders: [{ name: folder.name, on }] });
+        const undo = answer?.undo;
+        setLast(answer?.changed === false ? null : {
+          text: `${folder.name} is ${on ? "on" : "off"}.`,
+          undo: undo && ((undo.folders?.length ?? 0) + (undo.exceptions?.length ?? 0)) ? undo : null,
+        });
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't change the skills."));
+      } finally {
+        setPending(null);
+      }
+    };
+
+    const undoLast = async () => {
+      if (last?.restoreName && detailStore) {
+        setPending("undo");
+        setError("");
+        try {
+          await detailStore.archiveSkill(businessId, { name: last.restoreName, archived: false });
+          setLast({ text: `${last.restoreName} restored.` });
+        } catch (err) {
+          setError(String(err?.message ?? err ?? "Black 4 couldn't restore that skill."));
+        } finally {
+          setPending(null);
+        }
+        return;
+      }
+      if (!last?.undo) return;
+      setPending("undo");
+      setError("");
+      try {
+        await workStore.changeSkills(businessId, last.undo);
+        setLast(null);
+      } catch (err) {
+        setError(String(err?.message ?? err ?? "Black 4 couldn't undo that."));
+      } finally {
+        setPending(null);
+      }
+    };
+
+    const matchesFilter = (skill, isCustom = false) => {
+      if (!skillsSearchMatch(skill, query)) return false;
+      if (filter === "on") return skill.state === "on";
+      if (filter === "waiting") return skill.state === "waiting";
+      if (filter === "custom") return isCustom;
+      return true;
+    };
+
+    const filteredOwn = ownSkills.filter((s) => matchesFilter(s, true));
+    const filteredTeam = teamSkills.filter((s) => matchesFilter(s, true));
+    const filteredShared = sharedSkills.filter((s) => matchesFilter(s, false));
+    const hasSearchOrFilter = Boolean(query.trim()) || filter !== "all";
+    const counts = data.counts ?? {
+      on: sharedSkills.filter((s) => s.state === "on").length + ownSkills.filter((s) => s.state === "on").length,
+      waiting: sharedSkills.filter((s) => s.state === "waiting").length + ownSkills.filter((s) => s.state === "waiting").length,
+      off: sharedSkills.filter((s) => s.state === "off").length,
+    };
+
+    const skillRow = (skill, kind) => {
+      const chip = skillsStateChip(skill);
+      const chips = [chip];
+      if (skill.note?.stale) chips.push({ label: "Note needs review", tone: "amber" });
+      else if (skill.note) chips.push({ label: "Has note", tone: "blue" });
+      if ((kind === "own" || kind === "team") && skill.maintainedBy === "team") {
+        chips.push({ label: "Team maintained" });
+      }
+      return h(ui.SelectRow, {
+        key: `${kind}:${skill.name}`,
+        title: skill.name,
+        subtitle: skill.description || (kind === "shared" ? skill.folder : undefined),
+        meta: kind === "shared" ? skill.folder : kind === "team" ? skill.team : "Business",
+        chips,
+        quiet: skill.state === "off",
+        onOpen: () => setSelected({ kind, name: skill.name }),
+      });
+    };
+
+    return h(ui.Stack, { gap: 4 },
+      data.canChange === false
+        ? h(ui.Notice, { title: "You can see these, not change them" }, ui.Line("A business admin or Black 4 staff can turn skills on or off or edit notes."))
+        : null,
+
+      last
+        ? h(ui.QuietLine, { glyph: "circleCheck" }, last.text, " ",
+            last.undo || last.restoreName
+              ? h(ui.Button, { size: "text", variant: "link", disabled: pending === "undo", onClick: undoLast }, "Undo")
+              : null)
+        : null,
+      error ? ui.ErrorLine(error) : null,
+
+      // Summary counts & New skill action
+      h(ui.Actions, null,
+        h(ui.ChipRow, null,
+          h(ui.Chip, { label: `${counts.on} on`, tone: "green" }),
+          counts.waiting ? h(ui.Chip, { label: `${counts.waiting} waiting on tools`, tone: "amber" }) : null,
+          h(ui.Chip, { label: `${counts.off} off` })),
+        canCreate ? small("New skill", () => setEditing({}), { variant: "prominent" }) : null),
+
+      // Search & Filter
+      h(ui.Stack, { gap: 2 },
+        h(ui.SearchField, { label: "Find a skill", placeholder: "Find a skill…", value: query, onChange: setQuery }),
+        h(ui.Tabs, {
+          variant: "segmented",
+          label: "Filter skills",
+          value: filter,
+          onChange: setFilter,
+          items: [
+            { value: "all", label: "All" },
+            { value: "on", label: "On" },
+            ...(counts.waiting > 0 ? [{ value: "waiting", label: "Waiting" }] : []),
+            ...(ownSkills.length + teamSkills.length > 0 ? [{ value: "custom", label: "Custom" }] : []),
+          ],
+        })),
+
+      // Skill folders switches (shown on All without search so folders stay front and center)
+      !hasSearchOrFilter && folders.length
+        ? h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Skill folders", subtitle: "Turn a whole area on or off, or open any skill below." }),
+            h(ui.Group, null, ...folders.map((folder) => h(ui.SwitchRow, {
+              key: folder.name,
+              label: folder.name,
+              description: pending === folder.name ? "Saving…" : folder.description,
+              checked: folder.on,
+              disabled: folder.locked || pending != null,
+              onCheckedChange: (on) => void flipFolder(folder, on),
+            }))))
+        : null,
+
+      // Business-owned & Team skills
+      filteredOwn.length
+        ? h(ui.ListGroup, { label: `${businessName || "Business"} skills`, count: filteredOwn.length },
+            ...filteredOwn.map((s) => skillRow(s, "own")))
+        : null,
+      filteredTeam.length
+        ? h(ui.ListGroup, { label: "Team skills", count: filteredTeam.length },
+            ...filteredTeam.map((s) => skillRow(s, "team")))
+        : null,
+
+      // Library skills
+      filteredShared.length
+        ? h(ui.ListGroup, { label: "Library skills", count: filteredShared.length },
+            ...filteredShared.map((s) => skillRow(s, "shared")))
+        : null,
+
+      !filteredOwn.length && !filteredTeam.length && !filteredShared.length && (hasSearchOrFilter || !folders.length)
+        ? h(ui.EmptyState, {
+            glyph: "sparkles",
+            title: hasSearchOrFilter ? "No matching skills" : "No skills yet",
+            description: hasSearchOrFilter ? `No skills match “${query.trim() || filter}”.` : "Black 4 has no skills for this business yet.",
+            frame: "none",
+          })
+        : null);
+  }
+
+  return { SkillsWorkspaceView, SkillDetail, SkillEditor };
+}
+
 // ---- Black 4 Jobs & Skills: Buzz UI kit screens ------------------------------
 // Ongoing and recurring jobs for the business (living brief, embedded live Buzz
 // threads, reviews, reports, pause/resume, and skill folders). Drawn strictly
@@ -23087,8 +23916,15 @@ function jobsScreens(React, store, helpers = {}) {
   }
 
   // ---- Skills -------------------------------------------------------------------
-  function SkillsView({ businessId, openExternal }) {
+  const FullSkillsView = typeof skillsScreens === "function" && helpers.skillsStore
+    ? skillsScreens(React, store, helpers.skillsStore, helpers).SkillsWorkspaceView
+    : null;
+
+  function SkillsView({ businessId, businessName, jobs, openExternal }) {
     useWorkStore(React, store);
+    if (FullSkillsView) {
+      return h(FullSkillsView, { businessId, businessName: businessName || helpers.businessName, jobs });
+    }
     React.useEffect(() => { if (businessId) void store.loadSkills(businessId).catch(() => {}); }, [businessId]);
     const state = store.skills(businessId);
     const [pending, setPending] = React.useState(null);
@@ -23429,7 +24265,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       if (view === "skills") {
         const header = h(ui.PanelHeader, { title: "Skills", navigation: back(() => setView("jobs")) });
-        return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, openExternal })));
+        return h(ui.Subview, { header }, h(ui.PanelBody, null, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
       }
       const cq = search.trim().toLowerCase();
       let groups = (data ? workJobListGroups(data, filter.type) : [])
@@ -23552,7 +24388,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       if (view === "skills") {
         const header = h(ui.PanelHeader, { title: "Skills", navigation: narrow ? back(() => setView("jobs")) : undefined });
-        return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, openExternal })));
+        return h(ui.Subview, { header }, h(ui.PanelBody, { narrow: true }, h(SkillsView, { businessId, businessName: helpers.businessName, jobs: workAllJobs(data), openExternal })));
       }
       if (effectiveJobId) {
         return h(JobDetail, {
@@ -31199,6 +32035,7 @@ export function workspaceSession({ ctx, account, listen, list }) {
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "connect_context_sharepoint", "sync_context_source",
+  "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
@@ -31208,6 +32045,8 @@ const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
+  const knownTeams = new Set();
+  const knownOwnedSkills = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
   // Black 4 lets an Admin or staff change other people's keys and agents too. This
   // screen is only ever about the person signed in, so a change must name something
@@ -31254,13 +32093,19 @@ export function workspaceCall(scope, current, invoke) {
       if (!jobs.has(args.standingWorkId)) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId) throw stale();
+    } else if (name === "save_skill") {
+      const ownBiz = args.ownedBy === businessId && !args.team;
+      const ownTeam = typeof args.team === "string" && knownTeams.has(args.team) && !args.ownedBy;
+      if (args.folder || (!ownBiz && !ownTeam)) throw stale();
+    } else if (name === "archive_skill") {
+      if (!knownOwnedSkills.has(args.name)) throw stale();
     } else if (args.businessId !== businessId) throw stale();
     const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
-    // The warehouse and brand tools record who is signed in by themselves and take no name.
-    if (/warehouse|brand/.test(name)) delete input.requestedBy;
+    // The warehouse, brand and skill-read tools record who is signed in by themselves and take no name.
+    if (/warehouse|brand/.test(name) || name === "get_skill" || name === "get_skill_file") delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -31289,6 +32134,13 @@ export function workspaceCall(scope, current, invoke) {
       for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
     }
     if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
+    if (name === "get_business_skills" || name === "set_business_skills") {
+      knownTeams.clear();
+      for (const t of Array.isArray(data?.teams) ? data.teams : []) if (t?.slug && t.canChange) knownTeams.add(t.slug);
+      for (const s of Array.isArray(data?.ownSkills) ? data.ownSkills : []) if (s?.name) knownOwnedSkills.add(s.name);
+      for (const s of Array.isArray(data?.teamSkills) ? data.teamSkills : []) if (s?.name && knownTeams.has(s.team)) knownOwnedSkills.add(s.name);
+    }
+    if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;
   };
 }
@@ -31405,7 +32257,7 @@ export function installWorkspace(ctx, options) {
       const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); } });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
         context, tools, company, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -31634,7 +32486,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
+    const { work, skills, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -31660,7 +32512,7 @@ export function installWorkspace(ctx, options) {
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,

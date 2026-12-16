@@ -234,6 +234,7 @@ export function workspaceSession({ ctx, account, listen, list }) {
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "connect_context_sharepoint", "sync_context_source",
+  "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
@@ -243,6 +244,8 @@ const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
+  const knownTeams = new Set();
+  const knownOwnedSkills = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
   // Black 4 lets an Admin or staff change other people's keys and agents too. This
   // screen is only ever about the person signed in, so a change must name something
@@ -289,13 +292,19 @@ export function workspaceCall(scope, current, invoke) {
       if (!jobs.has(args.standingWorkId)) throw stale();
     } else if (name === "create_standing_work") {
       if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId) throw stale();
+    } else if (name === "save_skill") {
+      const ownBiz = args.ownedBy === businessId && !args.team;
+      const ownTeam = typeof args.team === "string" && knownTeams.has(args.team) && !args.ownedBy;
+      if (args.folder || (!ownBiz && !ownTeam)) throw stale();
+    } else if (name === "archive_skill") {
+      if (!knownOwnedSkills.has(args.name)) throw stale();
     } else if (args.businessId !== businessId) throw stale();
     const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
-    // The warehouse and brand tools record who is signed in by themselves and take no name.
-    if (/warehouse|brand/.test(name)) delete input.requestedBy;
+    // The warehouse, brand and skill-read tools record who is signed in by themselves and take no name.
+    if (/warehouse|brand/.test(name) || name === "get_skill" || name === "get_skill_file") delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -324,6 +333,13 @@ export function workspaceCall(scope, current, invoke) {
       for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
     }
     if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
+    if (name === "get_business_skills" || name === "set_business_skills") {
+      knownTeams.clear();
+      for (const t of Array.isArray(data?.teams) ? data.teams : []) if (t?.slug && t.canChange) knownTeams.add(t.slug);
+      for (const s of Array.isArray(data?.ownSkills) ? data.ownSkills : []) if (s?.name) knownOwnedSkills.add(s.name);
+      for (const s of Array.isArray(data?.teamSkills) ? data.teamSkills : []) if (s?.name && knownTeams.has(s.team)) knownOwnedSkills.add(s.name);
+    }
+    if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;
   };
 }
@@ -440,7 +456,7 @@ export function installWorkspace(ctx, options) {
       const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); } });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
         context, tools, company, brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
@@ -669,7 +685,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
+    const { work, skills, context, reviews, reports, tools, data, numbers, company, brand, billing, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -695,7 +711,7 @@ export function installWorkspace(ctx, options) {
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,

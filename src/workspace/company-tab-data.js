@@ -7,7 +7,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, reading: 0, busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, dataAccess: null, dataError: null, reading: 0, readingData: 0, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -28,6 +28,17 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     emit();
   }
 
+  /** Which data areas there are and who is limited to some. Only the screen that changes them reads this. */
+  async function loadDataAccess(businessId, { force = false } = {}) {
+    const s = stateOf(businessId);
+    if (s.dataAccess && !force) return;
+    const read = ++s.readingData;
+    s.dataError = null; emit();
+    try { const value = await ask("get_data_access", { businessId }); if (read === s.readingData) s.dataAccess = value; }
+    catch (error) { if (read === s.readingData) s.dataError = companyProblem(error) || "Black 4 couldn't read data access. Try again."; }
+    emit();
+  }
+
   /** One change at a time. However it ends, the list is read again, so the screen shows what is true. */
   async function change(businessId, key, run) {
     const s = stateOf(businessId);
@@ -43,7 +54,7 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
   }
 
   return {
-    stateOf, load,
+    stateOf, load, loadDataAccess,
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
@@ -96,6 +107,12 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
     setJobTitle: (businessId, person, title) => change(businessId, `title:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });
       s.notice = { tone: "done", text: title.trim() ? `${person.name} is now listed as ${title.trim()}.` : `${person.name}'s job title is cleared.` };
+    }),
+    /** Tools go as the whole choice, data areas with them or alone, and never with a role: Platform Control takes them that way. */
+    setAccess: (businessId, person, { tools, dataAccess }) => change(businessId, `access:${person.id}`, async (s) => {
+      try { await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}), ...(dataAccess ? { dataAccess } : {}) }); }
+      finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
+      s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
     }),
     remove: (businessId, person) => change(businessId, `remove:${person.id}`, async (s) => {
       const done = await ask("revoke_customer_access", { businessId, membershipId: person.id });

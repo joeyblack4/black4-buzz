@@ -98,7 +98,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => setChosen(tool.catalogId) })))));
   }
 
-  function People({ businessId, state, connection, openExternal }) {
+  function People({ businessId, state, connection, openTab }) {
     React.useEffect(() => { if (permissions.people) void store.loadPeople(businessId); }, [businessId]);
     if (!permissions.people) return null;
     const people = toolsPeople(state.people, connection.id);
@@ -108,9 +108,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         : !state.people ? h(ui.Skeleton, { layout: "list" })
         : !people && state.people.memberships?.length ? ui.Line("Black 4 couldn't read who can use it just now.")
         : !people?.length ? ui.Line("Nobody at the company has a sign-in yet.")
-        : h(ui.Group, null, ...people.map((person) => h(ui.Row, { key: person.id, title: person.name,
-            description: person.name === person.email ? undefined : person.email, trailing: ui.Value(person.words) }))),
-      h(ui.Actions, null, small("Change who can use it", () => openExternal(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/settings?tab=people&view=data-access`))));
+        : h(ui.ListGroup, null, ...people.map((person) => h(ui.SelectRow, { key: person.id, title: person.name,
+            subtitle: person.name === person.email ? undefined : person.email, meta: person.words, onOpen: () => openTab?.("company", { businessId, params: { person: person.id, view: "tools" } }) }))),
+      people?.length ? ui.Line("Open someone to change what they can use.") : null);
   }
 
   const ACCESS = [
@@ -118,7 +118,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     { id: "read", title: "Read only", description: "Agents can look things up, never change anything.", reads: true, writes: false },
     { id: "off", title: "Paused", description: "Agents can't use it. It stays signed in.", reads: false, writes: false },
   ];
-  function ToolDetail({ businessId, state, connection, reconnect, openExternal }) {
+  function ToolDetail({ businessId, state, connection, reconnect, openTab }) {
     const [leaving, setLeaving] = React.useState(false);
     const label = toolsName(connection.displayName), status = toolsStatus(connection), busy = !!state.busy;
     const access = connection.access?.writes ? "edit" : connection.access?.reads ? "read" : "off";
@@ -137,7 +137,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: ACCESS.map(({ id, title, description }) => ({ id, title, description })),
               onChange: (id) => { const next = ACCESS.find((choice) => choice.id === id); void store.setAccess(businessId, connection, { reads: next.reads, writes: next.writes }); } })
           : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`)),
-      status === "off" ? null : h(People, { businessId, state, connection, openExternal }),
+      status === "off" ? null : h(People, { businessId, state, connection, openTab }),
       !permissions.manage || status === "off" ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
@@ -184,7 +184,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         ? ui.Paragraph(`What's chosen keeps working. To change it, sign in with your company's own Google account.`) : null);
   }
 
-  function ToolsView({ businessId, params = {}, openExternal, registerCommands }) {
+  function ToolsView({ businessId, params = {}, openExternal, openTab, registerCommands }) {
     useStore();
     const state = store.stateOf(businessId);
     const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : params.view === "add" && permissions.manage ? { view: "add" } : {};
@@ -215,7 +215,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const card = place.google ? toolsGoogleCards(state.google).find((g) => g.provider === place.google) : null;
     const title = connection ? toolsName(connection.displayName) : card ? card.label : place.view === "add" ? "Add a tool" : "Tools";
     const inside = !!(place.tool || place.google || place.view);
-    const shared = { businessId, state, open, reconnect, connect, connectGoogle, openExternal };
+    const shared = { businessId, state, open, reconnect, connect, connectGoogle, openExternal, openTab };
     const loading = !state.connections && !state.error;
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }

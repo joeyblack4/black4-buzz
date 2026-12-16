@@ -98,9 +98,8 @@ export function companyPlace(params = {}, manage = false) {
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
   if (section === "roles" || !manage) return { section: "roles" };
-  return person ? { person } : invitation ? { invitation } : request ? { request } : view === "invite" ? { view } : {};
+  return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : view === "invite" ? { view } : {};
 }
-const companyWebUrl = (businessId, query = {}) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/settings?${new URLSearchParams({ tab: "people", ...query })}`;
 
 /** A failed call as one sentence a person can act on. */
 export function companyProblem(error) {

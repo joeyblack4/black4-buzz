@@ -241,7 +241,7 @@ const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "arc
   "set_access_group", "set_data_access_default", "set_reporting_timezone",
   "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
 // What the You screen asks for belongs to the person, not to a business.
-const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
+const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profile", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
@@ -252,7 +252,7 @@ export function workspaceCall(scope, current, invoke) {
   // screen is only ever about the person signed in, so a change must name something
   // Black 4 just listed as theirs.
   const email = String(current.account?.email ?? "").trim().toLowerCase();
-  const own = { links: new Set(), linkAgents: new Set(), agents: new Set() };
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set() };
   const personal = async (name, args) => {
     const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
     const ok = !!email && ({
@@ -261,6 +261,12 @@ export function workspaceCall(scope, current, invoke) {
       revoke_agent_binding: () => only("agentKey") && own.agents.has(args.agentKey),
       set_agent_binding: () => only("agentKey", "worksFor", "accept", "revision") && own.agents.has(args.agentKey)
         && args.worksFor === "person" && args.accept === true && Number.isInteger(args.revision),
+      // Allowing an app opens the person's own mail to it, so it must be one Black 4 just showed them.
+      change_my_profile: () => ({
+        start: () => only("action", "provider", "email", "requestWrites"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
+        disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
+        app: () => only("action", "clientId", "allow") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
+      })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");
     const result = await invoke(name, name === "set_agent_binding" ? { ...args, agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: current.account.name || "Signed-in Buzz user" } : args);
@@ -272,6 +278,7 @@ export function workspaceCall(scope, current, invoke) {
       own.linkAgents = new Set(links.flatMap((link) => (link.agents ?? []).map((agent) => agent.agentKey)));
       return { ...data, links };
     }
+    if (name === "get_my_profile") own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
     if (name === "list_agent_bindings") {
       const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
       own.agents = new Set(bindings.map((binding) => binding.agentKey));
@@ -459,7 +466,7 @@ export function installWorkspace(ctx, options) {
       stores.set(s, {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
         context, tools, company, companyAccess: companyAccessStore(invoke, { companyStore: company }), brand: brandStore(invoke), billing: billingStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke),
-        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
+        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {

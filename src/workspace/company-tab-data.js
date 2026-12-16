@@ -93,6 +93,10 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       await ask("set_customer_role", { businessId, membershipId: person.id, role });
       s.notice = { tone: "done", text: `${person.name} is now ${companyRole(role).a}.` };
     }),
+    setJobTitle: (businessId, person, title) => change(businessId, `title:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });
+      s.notice = { tone: "done", text: title.trim() ? `${person.name} is now listed as ${title.trim()}.` : `${person.name}'s job title is cleared.` };
+    }),
     remove: (businessId, person) => change(businessId, `remove:${person.id}`, async (s) => {
       const done = await ask("revoke_customer_access", { businessId, membershipId: person.id });
       const jobs = (done?.offboarding?.jobsTheyOwn ?? []).map((job) => job.name).filter(Boolean);

@@ -5,12 +5,13 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { youRole, youBusinesses, youAgents, youKeys, youAccounts, youProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { drawn } from "./drawn.mjs";
+import { youRole, youBusinesses, youAgents, youKeys, youAccounts, youApps, youTitles, youEmailOk, youProblem, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store is the workspace's own, so a copy of the plugin hands it over.
 const copy = join(mkdtempSync(join(tmpdir(), "you-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { youTabStore };`);
-const { youTabStore } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { youTabStore, youTabScreens };`);
+const { youTabStore, youTabScreens } = await import(pathToFileURL(copy));
 
 const email = "pat@larkfield.example", hex = (c) => c.repeat(64);
 const binding = (agentKey, over = {}) => ({ agentKey, worksFor: "person", principal: { email }, businessIds: ["larkfield"], label: `Agent ${agentKey[0]}`, tools: { all: true },
@@ -23,7 +24,7 @@ function rig(answers, options = {}) {
     if (value instanceof Error) throw value; return value; }, { email, ...options });
   return { store, calls, named: (name) => calls.filter(([called]) => called === name).map(([, args]) => args) };
 }
-const answers = { whoami: { email, name: "Pat Doe", kind: "customer", businesses: [] }, list_agent_owner_keys: { links: [link("one")] }, list_agent_bindings: { bindings: [binding(hex("a"))] } };
+const answers = { whoami: { email, name: "Pat Doe", kind: "customer", businesses: [] }, list_agent_owner_keys: { links: [link("one")] }, list_agent_bindings: { bindings: [binding(hex("a"))] }, get_my_profile: { email, connections: [], apps: [], pendingConnections: [] } };
 
 test("a role is named from what the person may do, and this business comes first", () => {
   assert.equal(youRole({ admin: true }), "Admin");
@@ -55,19 +56,132 @@ test("keys put this Buzz first, leave out removed ones, and say which agents are
   assert.deepEqual(keys[0].agents.map((a) => [a.name, a.blocked]), [["Scout", false], ["Agent aaaaaaaa…aaaa", true]]);
 });
 
+const google = (over = {}) => ({ provider: "google", email, writesEnabled: false, writeScopesGranted: true, needsReconnect: false, verifiedAt: "2026-12-01T00:00:00Z", ...over });
+const profile = (over = {}) => ({ email, jobTitle: null, connections: [], pendingCleanupProviders: [], pendingConnections: [], apps: [], buzz: [], microsoftAdminConsent: null, ...over });
+const app = (clientId, state, over = {}) => ({ clientId, label: clientId, requestedAt: "2026-12-01T00:00:00Z", state, ...over });
+
 test("accounts say what is connected, what stopped working, and what isn't there", () => {
-  assert.deepEqual(youAccounts([{ provider: "google", email, writesEnabled: false, needsReconnect: false }]).map((a) => [a.provider, a.status, a.access]), [["google", "active", "Read only"], ["microsoft", "none", null]]);
-  assert.equal(youAccounts([{ provider: "microsoft", email, writesEnabled: true, needsReconnect: true }])[1].status, "attention");
-  assert.match(youProblem(refuse("personal_app_approval_required")), /AI apps in your profile/);
+  assert.deepEqual(youAccounts(profile({ connections: [google()] })).map((a) => [a.provider, a.status, a.access]), [["google", "active", "Read only"], ["microsoft", "none", null]]);
+  const left = youAccounts(profile({ connections: [google({ needsReconnect: true })], pendingConnections: [{ id: "try", provider: "microsoft", email, requestWrites: false }], pendingCleanupProviders: ["microsoft"] }));
+  assert.equal(left[0].status, "attention");
+  assert.deepEqual([left[1].unfinished.id, left[1].leftover], ["try", true]);
+  assert.deepEqual(["pat@larkfield.example", "pat", "a@b", "a@b.co, c@d.co"].map(youEmailOk), [true, false, false, false]);
 });
 
-test("opening the screen never reads the person's own accounts: that read lets Buzz use them", async () => {
-  const { store, named } = rig({ ...answers, list_personal_connections: { connections: [] } });
-  await store.load(); await store.load({ force: true });
-  assert.equal(named("list_personal_connections").length, 0);
-  await store.loadAccounts();
-  assert.deepEqual(named("list_personal_connections"), [{}]);
-  assert.deepEqual(store.state.accounts, []);
+test("apps waiting for an answer come first, and an agent goes by its own name", () => {
+  const list = youApps(profile({ apps: [app("claude", "revoked"), app("codex", "allowed"), app(`nostr:${hex("a")}`, "pending"), app("odd", "mystery")] }), (key) => key === hex("a") ? "Helper" : null);
+  assert.deepEqual(list.map((a) => [a.name, a.words, a.agent]), [["Helper", "Waiting for you", hex("a")], ["codex", "Allowed", null], ["claude", "Turned off", null]]);
+});
+
+test("one title for one company; at several, each can have its own", () => {
+  const at = (businessId, jobTitle, override) => ({ businessId, businessName: businessId, jobTitle, override });
+  assert.deepEqual(youTitles(profile({ jobTitle: "Owner", businessJobTitles: [at("larkfield", "Owner", true)] })).map((t) => [t.businessId, t.title]), [[null, "Owner"]]);
+  assert.deepEqual(youTitles(profile({ jobTitle: "Owner", businessJobTitles: [at("a", "Buyer", true), at("b", "Owner", false)] })).map((t) => [t.businessId, t.title]), [[null, "Owner"], ["a", "Buyer"], ["b", ""]]);
+});
+
+/** The You screen over a fake Black 4, with sign-in checks run by hand. */
+function screen(over = {}, params = {}, options = {}) {
+  const timers = [], went = [];
+  const { store, calls, named } = rig({ ...answers, get_my_profile: profile(), change_my_profile: { ok: true }, ...over }, { wait: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return () => { timer.live = false; }; }, ...options });
+  const tick = async () => { for (const timer of timers.splice(0)) if (timer.live) timer.fn(); await new Promise((done) => setImmediate(done)); await new Promise((done) => setImmediate(done)); };
+  const shown = drawn((react) => youTabScreens(react, store).YouView, { businessId: "larkfield", params, openExternal: (url) => went.push(url), copyText: async () => {} });
+  return { store, calls, timers, tick, went, changes: () => named("change_my_profile"), ...shown, async click(label) { await shown.click(label); await shown.settle(); }, async pick(title) { await shown.pick(title); await shown.settle(); } };
+}
+const started = (over = {}) => ({ ok: true, connect: { id: "try-1", provider: "google", email, requestWrites: false, connectLink: "https://connect.example/one", ...over } });
+
+test("connecting an account: the sign-in opens, the screen keeps asking, then shows it", async () => {
+  let done = false, finish = refuse("personal_connect_pending");
+  const s = screen({ get_my_profile: () => profile({ connections: done ? [google()] : [] }), change_my_profile: (args) => { if (args.action !== "finish") return started(); if (finish) throw finish; done = true; return { ok: true }; } }, { account: "google" });
+  assert.match(await s.text(), /can't change anything until you say so/);
+  await s.click("Continue to Google");
+  assert.deepEqual(s.went, ["https://connect.example/one"]);
+  assert.match(await s.text(), /Finish signing in to Google/);
+  await s.tick(); await s.tick();
+  assert.equal(s.changes().filter((c) => c.action === "finish").length, 2, "not yet is asked again");
+  finish = refuse("personal_identity_unavailable"); await s.tick();
+  assert.equal(s.timers.at(-1).ms, 15000, "slower while the provider is down");
+  finish = null; await s.tick();
+  assert.match(await s.text(), /Google is connected\..*Read only/);
+  assert.deepEqual(s.changes()[0], { action: "start", provider: "google", email });
+  assert.deepEqual(s.changes().at(-1), { action: "finish", provider: "google", id: "try-1" });
+  assert.equal(s.timers.filter((t) => t.live).length, 0);
+});
+
+test("the wrong address, an expired link or a link that isn't a web page ends the sign-in and says why", async () => {
+  let clock = 1000;
+  const wrong = screen({ change_my_profile: (args) => { if (args.action === "start") return started(); throw refuse("personal_email_mismatch", "You signed in with a different email address."); } }, { account: "google" });
+  await wrong.click("Continue to Google"); await wrong.tick();
+  assert.match(await wrong.text(), /different email address.*Continue to Google/);
+  assert.equal(wrong.timers.filter((t) => t.live).length, 0);
+  const late = screen({ change_my_profile: started() }, { account: "google" }, { now: () => clock });
+  await late.click("Continue to Google"); clock += 11 * 60_000; await late.tick();
+  assert.match(await late.text(), /link for Google expired/);
+  assert.equal(late.changes().length, 1, "an expired link isn't asked about");
+  const odd = screen({ change_my_profile: started({ connectLink: "javascript:alert(1)" }) }, { account: "google" });
+  await odd.click("Continue to Google");
+  assert.deepEqual(odd.went, []); assert.match(await odd.text(), /couldn't open this sign-in/);
+});
+
+test("a sign-in carries on in the next store when the session refreshes", async () => {
+  const pending = new Map(), first = screen({ change_my_profile: started() }, { account: "google" }, { pending });
+  await first.click("Continue to Google");
+  const next = screen({ change_my_profile: (args) => { if (args.action === "finish") return { ok: true }; return started(); } }, { account: "google" }, { pending });
+  assert.match(await next.text(), /Finish signing in to Google/);
+  await next.tick(); await first.tick();
+  assert.equal(next.changes().length, 1); assert.equal(first.changes().length, 1, "the old one has stopped asking");
+  assert.equal(pending.size, 0);
+});
+
+test("one left unfinished is never asked about by itself; the person finishes or cancels it", async () => {
+  const s = screen({ get_my_profile: profile({ pendingConnections: [{ id: "old", provider: "google", email, requestWrites: false }] }) }, { account: "google" });
+  assert.match(await s.text(), /didn't finish/); await s.tick();
+  assert.equal(s.changes().length, 0);
+  await s.click("Cancel");
+  assert.deepEqual(s.changes(), [{ action: "cancel", provider: "google", id: "old" }]);
+  await s.click("I finished it");
+  assert.deepEqual(s.changes().at(-1), { action: "finish", provider: "google", id: "old" });
+});
+
+test("editing turns on here for Google, and goes back to Microsoft to approve when it never did", async () => {
+  const g = screen({ get_my_profile: profile({ connections: [google()] }) }, { account: "google" });
+  await g.pick("Read and edit");
+  assert.deepEqual(g.changes(), [{ action: "access", provider: "google", writesEnabled: true }]); assert.deepEqual(g.went, []);
+  await g.pick("Read only"); assert.equal(g.changes().length, 1, "already read only");
+  const m = screen({ get_my_profile: profile({ connections: [google({ provider: "microsoft", writeScopesGranted: false })] }), change_my_profile: started({ provider: "microsoft", requestWrites: true }) }, { account: "microsoft" });
+  await m.pick("Read and edit");
+  assert.deepEqual(m.changes(), [{ action: "start", provider: "microsoft", email, requestWrites: true }]);
+  assert.deepEqual(m.went, ["https://connect.example/one"]);
+});
+
+test("disconnecting asks once more first", async () => {
+  const s = screen({ get_my_profile: profile({ connections: [google()] }) }, { account: "google" });
+  await s.click("Disconnect Google"); assert.equal(s.changes().length, 0);
+  await s.click("Disconnect");
+  assert.deepEqual(s.changes(), [{ action: "disconnect", provider: "google" }]);
+});
+
+test("an app is allowed or turned off by name, and an agent someone else set up explains itself", async () => {
+  const id = `nostr:${hex("a")}`, s = screen({ get_my_profile: profile({ apps: [app(id, "pending", { label: "Helper" }), app("codex", "allowed")] }) }, { app: id });
+  assert.match(await s.text(), /Someone else set this agent up for you/);
+  await s.click("Allow");
+  assert.deepEqual(s.changes(), [{ action: "app", clientId: id, allow: true }]);
+  const on = screen({ get_my_profile: profile({ apps: [app("codex", "allowed")] }) }, { app: "codex" });
+  await on.click("Turn off");
+  assert.deepEqual(on.changes(), [{ action: "app", clientId: "codex", allow: false }]);
+  assert.match(await screen({}, { app: "gone" }).text(), /isn't on your profile any more/);
+});
+
+test("a job title saves only what changed, and an empty one clears it", async () => {
+  const s = screen({ get_my_profile: profile({ jobTitle: "Owner", businessJobTitles: [{ businessId: "a", businessName: "Alder", jobTitle: "Buyer", override: true }, { businessId: "b", businessName: "Birch", jobTitle: "Owner", override: false }] }) });
+  await s.click("Add your job title");
+  await s.type("Alder", "");
+  await s.click("Save");
+  assert.deepEqual(s.changes(), [{ action: "jobTitle", jobTitle: null, businessId: "a" }]);
+});
+
+test("a profile that can't be read says so, and the rest of the screen stays", async () => {
+  assert.match(await screen({ get_my_profile: new Error("Profiles are down.") }).text(), /Pat Doe.*Agents that work for you.*Profiles are down\./);
+  assert.match(await screen({ get_my_profile: new Error("Profiles are down.") }, { account: "google" }).text(), /Profiles are down\./);
 });
 
 test("one part that can't be read leaves the others on screen", async () => {
@@ -112,12 +226,23 @@ const mine = { personEmail: email, includeRevoked: true };
 
 test("reads are only ever about the person signed in", async () => {
   const { call, calls } = gate();
-  for (const [name, args] of [["list_agent_owner_keys", { everyone: true }], ["whoami", { businessId: "larkfield" }], ["list_personal_connections", { email: "sam@larkfield.example" }],
+  for (const [name, args] of [["list_agent_owner_keys", { everyone: true }], ["whoami", { businessId: "larkfield" }], ["get_my_profile", { email: "sam@larkfield.example" }],
     ["list_agent_bindings", { personEmail: "sam@larkfield.example" }], ["list_agent_bindings", { personEmail: email, agentKey: hex("d") }]]) await assert.rejects(call(name, args), /isn't yours/, name);
   assert.equal(calls.length, 0);
   assert.deepEqual((await call("list_agent_owner_keys", {})).links.map((l) => l.linkId), ["one"]);
   assert.deepEqual((await call("list_agent_bindings", mine)).bindings.map((b) => b.agentKey[0]), ["a"]);
   await assert.rejects(call("list_agent_bindings", { businessId: "other" }), /Business changed/);
+});
+
+test("a profile change carries only its own fields, and an app must be one Black 4 just showed them", async () => {
+  const { call, calls } = gate({ get_my_profile: profile({ apps: [app("codex", "pending")] }) });
+  await assert.rejects(call("change_my_profile", { action: "app", clientId: "codex", allow: true }), /isn't yours/, "nothing has been shown yet");
+  await call("get_my_profile", {}); calls.length = 0;
+  for (const args of [{ action: "app", clientId: "evil", allow: true }, { action: "start", provider: "google", email, clientId: "codex" }, { action: "unlinkBuzz", id: "one" }, { action: "constructor" }, {},
+    { action: "jobTitle", jobTitle: "Boss", email: "sam@larkfield.example" }]) await assert.rejects(call("change_my_profile", args), /isn't yours/, JSON.stringify(args));
+  assert.equal(calls.length, 0);
+  await call("change_my_profile", { action: "app", clientId: "codex", allow: true });
+  assert.deepEqual(calls, [["change_my_profile", { action: "app", clientId: "codex", allow: true }]], "no agent is named as the one asking");
 });
 
 test("a change must name a key or an agent Black 4 just listed as theirs", async () => {

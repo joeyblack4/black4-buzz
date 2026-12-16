@@ -296,7 +296,7 @@ const order = { key: "order", label: "Order", plural: "Orders", key_field: "orde
 
 test("a record reads the way people say it, and what it doesn't say is left out", () => {
   const row = { order_id: "1042", order_date: "2026-12-14", customer_id: "c9", net_revenue: "1280.5", quantity: 0, channel: "Website", discounts: "5.00", is_wholesale: true, currency: "cad" };
-  assert.deepEqual(recordLine(row, order), { key: "1042", title: "Order 1042", subtitle: "Dec 14, 2026 · Website · Wholesale", meta: "CA$1,280.50" });
+  assert.deepEqual(recordLine(row, order), { key: "1042", title: "Order 1042", subtitle: "Dec 14, 2026 · Website · Wholesale", meta: "1,280.50 CAD" });
   assert.equal(recordLine({ name: "Maple Street", order_id: 7 }, order).title, "Maple Street");
   assert.equal(recordLine({ order_id: "8", net_revenue: 0 }, order).meta, "$0.00", "nothing charged is a real zero");
   assert.equal(recordLine({ order_id: "8" }, order).meta, "", "an amount the row doesn't give isn't one");
@@ -307,6 +307,7 @@ test("a record reads the way people say it, and what it doesn't say is left out"
   assert.ok(recordFacts(row, order, []).some((fact) => fact.text === "c9"), "an id nothing explains stays");
   assert.equal(recordText("order_id", 10442, { type: "INT64" }), "10442", "an id is never given commas");
   assert.equal(recordText("amount", "12", { type: "NUMERIC", currency: "points" }), "$12.00");
+  assert.equal(recordText("refunds", -4.5), "-$4.50");
 });
 
 test("a number opens only things whose table is known, and counts rows only when it's counted straight from them", () => {

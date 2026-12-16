@@ -159,5 +159,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     const via = place.via ?? [], to = via.length ? { number: place.number, ...via.at(-1), via: via.slice(0, -1) } : { number: place.number, records: place.records };
     return { label: rows.titleOf(businessId, state, to) ?? "Back", to };
   }
-  return { NumbersSection, titleOf, backOf };
+  /** The header above these screens names what they've read, so it has to follow them. */
+  const useNumbers = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  return { NumbersSection, titleOf, backOf, useNumbers };
 }

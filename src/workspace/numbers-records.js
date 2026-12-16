@@ -22,7 +22,8 @@ export function recordText(name, value, { type = "", currency = "" } = {}) {
   const number = typeof value === "number" ? value : /NUMERIC|FLOAT|INT|DECIMAL/.test(type) && /^-?\d+(\.\d+)?$/.test(text) ? Number(text) : null;
   if (number === null || /(^|_)id$/.test(name)) return text;
   if (!RECORD_MONEY.test(name)) return number.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  try { return number.toLocaleString("en-US", { style: "currency", currency: /^[A-Za-z]{3}$/.test(currency) ? currency.toUpperCase() : "USD" }); } catch { return number.toLocaleString("en-US"); }
+  const cents = Math.abs(number).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }), sign = number < 0 ? "-" : "";
+  return /^[A-Za-z]{3}$/.test(currency) && currency.toUpperCase() !== "USD" ? `${sign}${cents} ${currency.toUpperCase()}` : `${sign}$${cents}`;
 }
 
 /** A row in a list: what it's called, what it was worth and when. An id is used only when there is no name. */

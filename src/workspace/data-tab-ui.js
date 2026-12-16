@@ -170,7 +170,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function DataView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
-    useStore();
+    useStore(); numbers?.useNumbers?.();
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
       : numbers && params.number ? { number: params.number, ...(params.records ? { records: params.records, ...(params.record ? { record: params.record } : {}) } : {}) } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }

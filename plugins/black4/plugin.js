@@ -32591,7 +32591,8 @@ export function recordText(name, value, { type = "", currency = "" } = {}) {
   const number = typeof value === "number" ? value : /NUMERIC|FLOAT|INT|DECIMAL/.test(type) && /^-?\d+(\.\d+)?$/.test(text) ? Number(text) : null;
   if (number === null || /(^|_)id$/.test(name)) return text;
   if (!RECORD_MONEY.test(name)) return number.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  try { return number.toLocaleString("en-US", { style: "currency", currency: /^[A-Za-z]{3}$/.test(currency) ? currency.toUpperCase() : "USD" }); } catch { return number.toLocaleString("en-US"); }
+  const cents = Math.abs(number).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }), sign = number < 0 ? "-" : "";
+  return /^[A-Za-z]{3}$/.test(currency) && currency.toUpperCase() !== "USD" ? `${sign}${cents} ${currency.toUpperCase()}` : `${sign}$${cents}`;
 }
 
 /** A row in a list: what it's called, what it was worth and when. An id is used only when there is no name. */
@@ -32829,7 +32830,9 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     const via = place.via ?? [], to = via.length ? { number: place.number, ...via.at(-1), via: via.slice(0, -1) } : { number: place.number, records: place.records };
     return { label: rows.titleOf(businessId, state, to) ?? "Back", to };
   }
-  return { NumbersSection, titleOf, backOf };
+  /** The header above these screens names what they've read, so it has to follow them. */
+  const useNumbers = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  return { NumbersSection, titleOf, backOf, useNumbers };
 }
 
 // ---- Data Explorer: pure model (zero React, zero network) -------------------
@@ -33483,7 +33486,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function DataView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
-    useStore();
+    useStore(); numbers?.useNumbers?.();
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
       : numbers && params.number ? { number: params.number, ...(params.records ? { records: params.records, ...(params.record ? { record: params.record } : {}) } : {}) } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }

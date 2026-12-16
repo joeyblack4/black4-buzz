@@ -179,21 +179,21 @@ function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
   return whose.assignedToMe === true || (whose.assignedToMe === null && !whose.userId && !whose.name);
 }
 
-/** Whose decisions Reviews shows: mine unless the person chose everyone's, remembered on this computer. The page, the
- * side panel, the sidebar's count and the dock's badge all read this one choice, so they always agree. */
+/** Whose decisions Reviews shows: starts on yours ("Assigned to me") each Buzz session so it never stays stuck on
+ * "All" across reloads or restarts (matching Jobs and Reports). The page, the side panel, the sidebar's count and
+ * the dock's badge all read this one choice, so they always agree. */
 const REVIEW_ASSIGNEE_KEY = "black4.reviews.assignee.v1";
 function reviewAssigneeChoice(storage) {
-  const disk = () => { try { return (typeof storage === "function" ? storage() : storage) ?? null; } catch { return null; } };
+  // Drop any legacy persisted "all" value from earlier builds so existing users start on "Assigned to me".
+  try { (typeof storage === "function" ? storage() : storage)?.removeItem?.(REVIEW_ASSIGNEE_KEY); } catch {}
   const listeners = new Set();
   let value = REVIEW_ASSIGNEE_MINE;
-  try { if (disk()?.getItem(REVIEW_ASSIGNEE_KEY) === REVIEW_ASSIGNEE_ALL) value = REVIEW_ASSIGNEE_ALL; } catch {}
   return {
     get: () => value,
     set(next) {
       const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : REVIEW_ASSIGNEE_MINE;
       if (chosen === value) return;
       value = chosen;
-      try { disk()?.setItem(REVIEW_ASSIGNEE_KEY, chosen); } catch {}
       for (const listener of [...listeners]) listener();
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },

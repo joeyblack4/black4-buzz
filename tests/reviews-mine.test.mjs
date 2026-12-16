@@ -10,22 +10,25 @@ const review = (assetId, assignedToMe, keys, business = "business-crumb") => ({ 
   assignedToMe, ...(assignedToMe ? { assigneeUserId: "user_me", assigneeName: "Pat" } : {}), items: keys.map(item) });
 const queueOf = (reviews, more = {}) => ({ kind: "black4_review_queue", total: reviews.flatMap((r) => r.items).length, listed: reviews.flatMap((r) => r.items).length, reviews, assignedToMeCount: 1, unassignedCount: 1, ...more });
 
-test("the choice starts on yours, is remembered on this computer, and tells everyone who shows a count", () => {
-  const disk = new Map();
-  const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value) };
+test("the choice always starts on yours each session, clears stale storage, and tells everyone who shows a count", () => {
+  const disk = new Map([["black4.reviews.assignee.v1", "all"]]);
+  const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value), removeItem: (key) => disk.delete(key) };
   const choice = reviewAssigneeChoice(storage);
-  assert.equal(choice.get(), "mine");
+  assert.equal(choice.get(), "mine", "stale 'all' from earlier builds is ignored");
+  assert.equal(disk.has("black4.reviews.assignee.v1"), false, "stale 'all' key is cleaned up");
   let told = 0;
   const off = choice.subscribe(() => { told += 1; });
   choice.set("all");
   choice.set("all");
+  assert.equal(choice.get(), "all");
   assert.equal(told, 1);
-  assert.equal(reviewAssigneeChoice(() => storage).get(), "all", "the next start keeps it");
+  assert.equal(reviewAssigneeChoice(() => storage).get(), "mine", "a fresh session starts back on yours");
   off(); choice.set("mine");
   assert.equal(told, 1);
-  assert.equal(reviewAssigneeChoice(storage).get(), "mine");
-  // Nowhere to keep it: it still works for the session.
+  assert.equal(choice.get(), "mine");
+  // Storage errors never break the session choice.
   const blocked = reviewAssigneeChoice(() => { throw new Error("blocked"); });
+  assert.equal(blocked.get(), "mine");
   blocked.set("all");
   assert.equal(blocked.get(), "all");
 });

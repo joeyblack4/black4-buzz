@@ -4354,6 +4354,32 @@ class Platform(Base):
             self.a.ask_black4 = orig
         self.assertEqual(captured, [("get_buzz_audience", {"businessId": "biz_a"})])
 
+    def test_a_staff_agent_starts_only_on_a_host_marked_for_staff_agents(self):
+        def whoami(kind, businesses): (self.home / "whoami-reply.json").write_text(json.dumps(whoami_answer(kind, businesses)))
+        def mark(**more): self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz_a", **more}))
+        mark()
+        made = self.req(op="provision", name="Ops", community="wss://relay.example.com",
+                        config={"access": "full", "respondTo": "business", "businessId": "biz_a", "pays": "subscription"})
+        self.assertTrue(made.get("ok"), made)
+        d = self.a.AGENTS / made["pubkey"]
+        s = {**json.loads((d / "agent.json").read_text()), "auth": ["auth", "a" * 64, "", "b" * 128]}
+        problem = lambda: self.a.customer_vm_principal_problem(d, s)
+        whoami("staff", ["biz_a", "biz_b"])
+        self.assertIn("would act as staff", problem(), "a customer's host")
+        for value in (False, "true", 1):
+            mark(staffAgents=value)
+            self.assertIn("would act as staff", problem(), f"only true itself counts, not {value!r}")
+        mark(staffAgents=True)
+        self.assertIsNone(problem(), "Black 4's own host")
+        # Everything else still holds there.
+        whoami("customer", ["biz_b"])
+        self.assertIn("outside this customer VM", problem())
+        whoami("other", ["biz_a"])
+        self.assertIn("would act as other", problem())
+        (self.home / "whoami-reply.json").unlink()
+        self.assertIn("could not confirm", problem())
+        self.assertIn("customer cloud VM", self.req(op="settings.set", pubkey=d.name, respondTo="staff")["error"])
+
     def test_customer_vm_runner_refuses_unseated_staff_and_wrong_business_agents(self):
         (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))

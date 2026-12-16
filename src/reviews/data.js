@@ -747,6 +747,16 @@ function reviewByline(review, item) {
   return { maker, origin };
 }
 
+/** What Black 4 found in the work when it was published, for this item: what to look at first, then notes.
+ * Null when the server sent no checks (a customer's view, an older server). */
+function reviewChecks(review, item) {
+  const found = review?.checks?.findings;
+  if (!Array.isArray(found)) return null;
+  const here = found.filter((entry) => typeof entry?.message === "string" && entry.message.trim() && (!entry.itemKey || entry.itemKey === item?.key))
+    .map((entry) => ({ message: entry.message.trim(), fix: typeof entry.fix === "string" ? entry.fix.trim() : "", warning: entry.severity === "warning" }));
+  return { findings: [...here.filter((entry) => entry.warning), ...here.filter((entry) => !entry.warning)], warnings: here.filter((entry) => entry.warning).length };
+}
+
 /** What a redo replaces, in words: Platform Control's `supersedes` on a
  * review (Reject is final, so redone work comes back as a new review naming
  * the rejected one). Null when it replaces nothing. */
@@ -906,7 +916,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
-  const captures = new Map(); // item id -> { capture?, beforeCapture? }: the platform's pictures of the page (desktop size)
+  const captures = new Map(); // item id -> { capture?, beforeCapture?, searchCapture? }: the platform's pictures of the page (desktop size)
   const reviews = new Map(); // asset key -> { data, readAt }
   const flights = new Map(); // asset key -> a read in flight
   const businesses = new Map(); // assetId -> businessId (locators only)
@@ -1085,12 +1095,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       } else tokens.delete(id);
       const after = meta?.previews?.[item.key];
       const before = meta?.beforePreviews?.[item.key];
-      if (after || before) setBounded(previews, id, { after, before }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
-      // Captures of the item's page (and of its before page), desktop width.
+      const search = meta?.searchPreviews?.[item.key];
+      if (after || before || search) setBounded(previews, id, { after, before, search }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
+      // Captures of the item's page (and of its before and search pages), desktop width.
       const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
-      if (capture || beforeCapture) setBounded(captures, id, { capture, beforeCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
+      const searchCapture = shot(meta?.searchCaptures?.[item.key]);
+      if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
@@ -1366,11 +1378,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     return pending;
   };
   /** An image of the item's work as a data URL (or a capture's own link):
-   * `which` is "after" (the preview), "before", "capture" or "beforeCapture". */
+   * `which` is "after" (the preview), "before", "capture", "beforeCapture" or "searchCapture". */
   /** The link the server gave now for one of the item's pictures. */
   const mediaLink = (id, which) => {
     const shots = captures.get(id);
-    return which === "capture" ? shots?.capture : which === "beforeCapture" ? shots?.beforeCapture : previews.get(id)?.[which];
+    return ["capture", "beforeCapture", "searchCapture"].includes(which) ? shots?.[which] : previews.get(id)?.[which];
   };
   /** Pictures are kept by the exact link they were read from, so a new
    * version's work never shows an older version's picture, even one whose
@@ -1380,7 +1392,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const id = reviewItemId(businessId, assetId, key);
     const link = mediaLink(id, which);
     const version = cachedReview(businessId, assetId)?.items?.find((entry) => entry.key === key)?.version;
-    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: which === "capture" || which === "beforeCapture" });
+    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: ["capture", "beforeCapture", "searchCapture"].includes(which) });
   };
   /** The capture the queue lists for a review (a later platform slice), once read. */
   const queuePicture = (entry) => {
@@ -1629,6 +1641,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     hasBefore: (businessId, assetId, key) => /^image\//.test(String(previews.get(reviewItemId(businessId, assetId, key))?.before?.contentType ?? "")),
     hasBeforeCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.beforeCapture,
+    hasSearchCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.searchCapture,
     queuePicture,
     /** The work's own preview link (a page or file the server shared for
      * showing the work), or null. Never a decision token. */
@@ -1640,6 +1653,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
      * `beforePreviews`), to open live like the work; null without one. */
     beforePreview: (businessId, assetId, key) => {
       const link = previews.get(reviewItemId(businessId, assetId, key))?.before;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
+    /** How the page would look in search results, when the review carries that; null without one. */
+    searchPreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.search;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
     receipt: (id) => receipts.get(id) ?? null,

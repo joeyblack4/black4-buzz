@@ -171,3 +171,43 @@ test("kit: a page's capture on a card keeps every line of the page and drops onl
   assert.equal(shown((row) => (row < 300 ? 200 : row % 2 ? 6 : 0)), "40 / 323", "a JPEG's own noise doesn't");
   assert.equal(shown((row) => (row < 300 ? 200 : 0), { blocked: true }), "40 / 1000", "a picture that can't be read is shown whole");
 });
+
+test("kit: a panel's body opens where its place says, waits for work that draws late, and lets the person's own scroll win", (t) => {
+  const refs = []; let at = 0;
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useState: (v) => [v, () => {}], useEffect() {}, useRef: (v) => (refs[at++] ??= { current: v }) });
+  const frames = [];
+  globalThis.requestAnimationFrame = (run) => frames.push(run);
+  t.after(() => { delete globalThis.requestAnimationFrame; });
+  const frame = () => frames.splice(0).forEach((run) => run());
+  /** A box that scrolls no further than its content, as a real one does. */
+  const box = (room) => { let top = 0; return { room, get scrollTop() { return Math.min(top, this.room); }, set scrollTop(next) { top = Math.min(next, this.room); } }; };
+  const body = (place, node) => { at = 0; const drawn = ui.PanelBody({ place, children: [] }); drawn.props.ref(node); return drawn.props; };
+  const scroll = (props, node, top) => { node.scrollTop = top; props.onScroll({ target: node, currentTarget: node }); };
+
+  const first = { top: 0 }, node = box(1000);
+  scroll(body(first, node), node, 260);
+  assert.equal(first.top, 260, "how far it was read is kept");
+  body(first, node);
+  assert.equal(node.scrollTop, 260, "drawing again moves nothing");
+  body({ top: 0 }, node);
+  assert.equal(node.scrollTop, 0, "another place in the same box opens at its own top");
+
+  refs.length = 0;
+  const late = box(40), props = body(first, late);
+  props.onScroll({ target: late, currentTarget: late });
+  assert.equal(first.top, 260, "half-drawn work doesn't overwrite the place");
+  late.room = 1000; frame();
+  assert.equal(late.scrollTop, 260, "it gets there once the work has drawn");
+  assert.equal(frames.length, 0, "and stops trying");
+
+  refs.length = 0;
+  const own = box(40), mine = body(first, own);
+  mine.onWheel(); own.room = 1000; frame();
+  assert.equal(own.scrollTop, 40, "a person who scrolls is not pulled back");
+
+  refs.length = 0;
+  const plain = box(1000); plain.scrollTop = 70;
+  assert.equal(body(undefined, plain).onScroll, undefined);
+  assert.equal(plain.scrollTop, 70, "without a place the box is left alone");
+});

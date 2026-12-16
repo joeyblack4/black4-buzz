@@ -2486,7 +2486,7 @@ export function apply(ctx) {
         if (name !== "open_review") return callBlack4(name, args, {
           unavailable: "This feature isn't available for your account. Try refreshing Black 4.",
           // These wait on the provider (Google, Shopify), which can take longer than Black 4 itself.
-          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
+          ...(/^(?:start|finalize|verify|disable)_connection$|_treg_|warehouse|^(?:invite_customer_admin|set_customer_role|revoke_customer_access|setup_customer_access)$/.test(name) ? { timeoutMs: CALL_TIMEOUT_MS } : {}),
         });
         // Reports need the preview URLs, never the private decision metadata.
         const result = await request("tools/call", { name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });
@@ -19756,7 +19756,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           onDone: () => refresh(),
         }));
     }
-    const canOpenBusinessTools = Boolean(openBusinessTools && activeBusinessId && typeof workspaceCanSee === "function" && workspaceCanSee(account, activeBusinessId, "team"));
+    const canOpenBusinessTools = Boolean(openBusinessTools && activeBusinessId && typeof workspaceCanSee === "function" && workspaceCanSee(account, activeBusinessId) && bindingViewerOf(account, activeBusinessId)?.admin);
     const headerButtons = [
       assignableHosts.length > 0 && assignments?.create
         ? h(Button, { key: "new-personal", size: "sm", variant: "prominent", onClick: () => setCreatingPersonal(true) }, "New personal assistant")
@@ -27418,375 +27418,6 @@ function reportsScreens(React, store, helpers = {}) {
   return { ReportsView };
 }
 
-// ---- Black 4 Team & Tools Panel Tab: pure formatting & URL routing ----------
-// Zero React, zero network, zero DOM. Tested directly against plugins/black4/plugin.js.
-
-function teamTabShortKey(key) {
-  const s = String(key ?? "");
-  return s.length > 14 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s;
-}
-
-function teamTabWorksForLabel(worksFor) {
-  if (worksFor === "team") return "Team agent";
-  if (worksFor === "person") return "Personal";
-  if (worksFor === "staff") return "Staff";
-  return "Agent";
-}
-
-function teamTabToolsSummary(tools) {
-  if (!tools) return "Default tools";
-  if (tools.all) return "All tools";
-  const allowed = Array.isArray(tools.allowed) ? tools.allowed.length : 0;
-  const ro = Array.isArray(tools.readOnly) ? tools.readOnly.length : 0;
-  if (allowed && ro) return `${allowed} allowed · ${ro} read-only`;
-  if (allowed) return `${allowed} tool${allowed === 1 ? "" : "s"}`;
-  if (ro) return `${ro} read-only`;
-  return "No tools";
-}
-
-function teamTabBindingChips(binding) {
-  const chips = [];
-  if (binding.worksFor === "team") chips.push({ label: "Team agent", tone: "blue" });
-  else if (binding.worksFor === "person") chips.push({ label: "Personal", tone: "purple" });
-  else if (binding.worksFor === "staff") chips.push({ label: "Staff", tone: "amber" });
-
-  if (binding.revokedAt) chips.push({ label: "Revoked", tone: "red" });
-  else if (binding.personalAccess === "pending") chips.push({ label: "Awaiting accept", tone: "amber" });
-  else if (!binding.inEffect) chips.push({ label: "Inactive", tone: "amber" });
-  else chips.push({ label: "Active", tone: "green" });
-  return chips;
-}
-
-function teamTabConnectionAccess(conn) {
-  const reads = Boolean(conn?.access?.reads);
-  const writes = Boolean(conn?.access?.writes);
-  const mode = reads && writes ? "Read & write" : reads ? "Read only" : writes ? "Write only" : "Disabled";
-  const policy = conn?.approvalPolicy === "all"
-    ? "all actions require approval"
-    : conn?.approvalPolicy === "writes"
-      ? "writes require approval"
-      : "auto";
-  return writes ? `${mode} · ${policy}` : mode;
-}
-
-function teamTabWarehouseSummary(warehouse) {
-  if (!warehouse || typeof warehouse !== "object") return { label: "Unknown", tone: "amber", detail: "Warehouse status unavailable." };
-  if (warehouse.available === true) {
-    return {
-      label: warehouse.readsEnabled ? "Connected" : "Reads paused",
-      tone: warehouse.readsEnabled ? "green" : "amber",
-      detail: warehouse.readsEnabled
-        ? `${(warehouse.tools ?? []).length} tool${(warehouse.tools ?? []).length === 1 ? "" : "s"} · up to ${warehouse.rowLimit ?? 0} rows`
-        : "Warehouse provisioned, agent reads disabled.",
-    };
-  }
-  const reasons = {
-    warehouse_not_provisioned: "Not provisioned for this business.",
-    warehouse_reads_disabled: "Agent reads are disabled.",
-    warehouse_not_connected: "Warehouse is not connected.",
-    customer_not_active: "Business is not active.",
-    business_not_found: "Business not found.",
-  };
-  return {
-    label: warehouse.available === "unknown" ? "Unknown" : "Not connected",
-    tone: "amber",
-    detail: reasons[warehouse.reason] ?? warehouse.reason ?? "Manage warehouse in Black 4.",
-  };
-}
-
-function teamTabPlatformUrl(businessId, section = "team") {
-  if (!businessId) return BLACK4_PANEL_ORIGIN;
-  const suffix = section === "tools" ? "connections" : "team";
-  return `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/${suffix}`;
-}
-
-function teamTabMatchUrl(url) {
-  let parsed;
-  try { parsed = new URL(String(url ?? "")); } catch { return null; }
-  if (parsed.origin !== BLACK4_PANEL_ORIGIN) return null;
-  const clean = parsed.pathname.replace(/\/+$/, "");
-  const m = /^\/businesses\/([^/]+)\/(team|connections)$/.exec(clean);
-  if (!m) return null;
-  try {
-    return {
-      businessId: decodeURIComponent(m[1]),
-      params: { section: m[2] === "connections" ? "tools" : "agents" },
-    };
-  } catch {
-    return null;
-  }
-}
-
-// ---- Black 4 Team & Tools Panel Tab: reactive store on bindings + tools -----
-
-function teamTabStore(call) {
-  let revision = 0;
-  const listeners = new Set();
-  const emit = () => {
-    revision += 1;
-    for (const fn of [...listeners]) {
-      try { fn(); } catch {}
-    }
-  };
-
-  const byBusiness = new Map();
-  const inflight = new Map();
-
-  const ensure = (businessId) => {
-    let entry = byBusiness.get(businessId);
-    if (!entry) {
-      entry = {
-        bindings: [],
-        bindingsLoaded: false,
-        bindingsLoading: false,
-        bindingsError: null,
-        discovery: null,
-        toolsLoaded: false,
-        toolsLoading: false,
-        toolsError: null,
-      };
-      byBusiness.set(businessId, entry);
-    }
-    return entry;
-  };
-
-  const loadBindings = async (businessId, { force = false } = {}) => {
-    if (!businessId) return null;
-    const entry = ensure(businessId);
-    if (entry.bindingsLoaded && !force) return entry.bindings;
-    const key = `bindings:${businessId}`;
-    if (inflight.has(key)) return inflight.get(key);
-    entry.bindingsLoading = true;
-    entry.bindingsError = null;
-    emit();
-    const job = (async () => {
-      try {
-        const res = panelUnwrap(await call("list_agent_bindings", { businessId }));
-        entry.bindings = Array.isArray(res?.bindings) ? res.bindings : [];
-        entry.bindingsLoaded = true;
-        entry.bindingsError = null;
-        return entry.bindings;
-      } catch (err) {
-        entry.bindingsError = String(err?.message ?? err ?? "Could not load agent bindings.");
-        throw err;
-      } finally {
-        entry.bindingsLoading = false;
-        inflight.delete(key);
-        emit();
-      }
-    })();
-    inflight.set(key, job);
-    return job;
-  };
-
-  const loadTools = async (businessId, { force = false } = {}) => {
-    if (!businessId) return null;
-    const entry = ensure(businessId);
-    if (entry.toolsLoaded && !force) return entry.discovery;
-    const key = `tools:${businessId}`;
-    if (inflight.has(key)) return inflight.get(key);
-    entry.toolsLoading = true;
-    entry.toolsError = null;
-    emit();
-    const job = (async () => {
-      try {
-        const res = panelUnwrap(await call("discover_business_tools", { businessId }));
-        entry.discovery = res ?? null;
-        entry.toolsLoaded = true;
-        entry.toolsError = null;
-        return entry.discovery;
-      } catch (err) {
-        entry.toolsError = String(err?.message ?? err ?? "Could not load connected tools.");
-        throw err;
-      } finally {
-        entry.toolsLoading = false;
-        inflight.delete(key);
-        emit();
-      }
-    })();
-    inflight.set(key, job);
-    return job;
-  };
-
-  const loadAll = async (businessId, opts = {}) => {
-    await Promise.allSettled([loadBindings(businessId, opts), loadTools(businessId, opts)]);
-    return ensure(businessId);
-  };
-
-  const invalidate = (businessId) => {
-    if (businessId) {
-      const entry = byBusiness.get(businessId);
-      if (entry) { entry.bindingsLoaded = false; entry.toolsLoaded = false; }
-    } else {
-      for (const entry of byBusiness.values()) { entry.bindingsLoaded = false; entry.toolsLoaded = false; }
-    }
-    emit();
-  };
-
-  return {
-    loadBindings,
-    loadTools,
-    loadAll,
-    invalidate,
-    stateOf: (businessId) => (businessId ? byBusiness.get(businessId) ?? null : null),
-    subscribe(fn) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-    get revision() { return revision; },
-  };
-}
-
-// ---- Black 4 Team & Tools Panel Tab: Buzz UI kit views ----------------------
-// Zero className, zero style, zero raw HTML controls.
-
-function teamTabScreens(React, store, helpers = {}) {
-  const h = React.createElement;
-  const ui = buzzUi(React);
-  const { resolveProfile, openAgentProfile } = helpers;
-
-  function useStoreTick() {
-    const [, setTick] = React.useState(0);
-    const drawn = store.revision;
-    React.useEffect(() => {
-      const tick = () => setTick((n) => n + 1), off = store.subscribe(tick);
-      if (store.revision !== drawn) tick(); // it changed between the draw and this
-      return off;
-    }, []);
-    return drawn;
-  }
-
-  function TeamTabView({ businessId, openExternal }) {
-    useStoreTick();
-    const [query, setQuery] = React.useState("");
-
-    React.useEffect(() => {
-      if (businessId) void store.loadAll(businessId).catch(() => {});
-    }, [businessId]);
-
-    if (!businessId) {
-      return h(ui.PanelBody, null,
-        h(ui.EmptyState, { glyph: "user", title: "Choose a business", description: "Select a business above to view its agents and connections.", frame: "none" }));
-    }
-
-    const state = store.stateOf(businessId);
-    const loading = (state?.bindingsLoading && !state.bindingsLoaded) && (state?.toolsLoading && !state.toolsLoaded);
-    if (loading) {
-      return h(ui.PanelBody, null, h(ui.Skeleton, { layout: "list" }));
-    }
-
-    const bindings = state?.bindings ?? [];
-    const activeBindings = bindings.filter(b => !b.revokedAt);
-    const matching = activeBindings.filter(b => [resolveProfile?.(b.agentKey)?.name, b.label, b.agentKey]
-      .some(value => value?.toLowerCase().includes(query.trim().toLowerCase())));
-    const discovery = state?.discovery ?? null;
-    const tools = Array.isArray(discovery?.tools) ? discovery.tools : [];
-    const unavailable = Array.isArray(discovery?.unavailableConnectors) ? discovery.unavailableConnectors : [];
-    const wh = teamTabWarehouseSummary(discovery?.warehouse);
-
-    const agentsSection = activeBindings.length
-      ? h(ui.ListGroup, { label: "Agents", count: matching.length },
-          ...matching.map((b) => {
-            const profile = typeof resolveProfile === "function" ? resolveProfile(b.agentKey) : null;
-            const displayName = profile?.name || b.label || teamTabShortKey(b.agentKey);
-            const openRow = () => {
-              if (typeof openAgentProfile === "function" && openAgentProfile(b.agentKey)) return;
-              openExternal?.(teamTabPlatformUrl(businessId, "team"));
-            };
-            return h(ui.SelectRow, {
-              key: `${b.agentKey}:${b.revision}`,
-              avatar: h(ui.Avatar, {
-                name: displayName,
-                picture: profile?.picture ?? undefined,
-                size: "compact",
-                shape: "squircle",
-              }),
-              title: displayName,
-              subtitle: [
-                profile?.name && b.label && profile.name !== b.label ? b.label : null,
-                b.principal?.email,
-              ].filter(Boolean).join(" · ") || undefined,
-              meta: b.lastUsedAt ? reviewsTabFormatAge(b.lastUsedAt) : undefined,
-              onOpen: openRow,
-            });
-          }))
-      : null;
-
-    const connectionsSection = tools.length
-      ? h(ui.ListGroup, { label: "Connections", count: tools.length },
-          ...tools.map((conn) => {
-            const label = conn.connector || conn.catalogId || "Connection";
-            const logo = typeof bindingToolLogo === "function"
-              ? bindingToolLogo(conn.connectionId, label, conn.connector || conn.catalogId)
-              : null;
-            return h(ui.SelectRow, {
-              key: conn.connectionId || `${conn.connector}:${conn.catalogId}`,
-              avatar: logo?.src
-                ? h(ui.LogoTile, { src: logo.src, size: 32, title: label })
-                : h(ui.GlyphTile, { glyph: "key", label }),
-              title: label,
-              subtitle: conn.account || teamTabConnectionAccess(conn),
-              meta: conn.access?.writes ? "Read/Write" : "Read only",
-              onOpen: openExternal ? () => openExternal(teamTabPlatformUrl(businessId, "tools")) : undefined,
-            });
-          }))
-      : null;
-
-    const settingsCard = h(ui.Group, null,
-      state?.bindingsLoaded && !activeBindings.length
-        ? h(ui.Row, {
-            title: "Agents",
-            description: "None bound yet",
-            trailing: openExternal
-              ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "team")) }, "Add")
-              : undefined,
-          })
-        : null,
-      !tools.length
-        ? h(ui.Row, {
-            title: "Connected apps",
-            description: "Connect Shopify, Google, HubSpot, and more",
-            trailing: openExternal
-              ? h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "tools")) }, "Connect")
-              : undefined,
-          })
-        : null,
-      h(ui.Row, {
-        title: "Data Warehouse",
-        description: wh.detail,
-        trailing: ui.Caption(wh.label),
-      }),
-      openExternal
-        ? h(ui.Row, {
-            title: "Team, roles & billing",
-            description: "Invites, permissions, and plan",
-            trailing: h(ui.Button, { size: "sm", variant: "subtle", onClick: () => openExternal(teamTabPlatformUrl(businessId, "team")) }, "Manage"),
-          })
-        : null);
-
-    return h(ui.PanelBody, null,
-      h(ui.Stack, { gap: 4 },
-        unavailable.length > 0
-          ? h(ui.Notice, { title: `${unavailable.length} connection${unavailable.length === 1 ? "" : "s"} need attention` },
-              h(ui.Stack, { gap: 2 },
-                ...unavailable.map((u) => ui.Line(`${u.connectorName}${u.detail ? ` — ${u.detail}` : ""}`)),
-                openExternal
-                  ? h(ui.Actions, null,
-                      h(ui.Button, { size: "sm", variant: "prominent", onClick: () => openExternal(teamTabPlatformUrl(businessId, "tools")) }, "Reconnect"))
-                  : null))
-          : null,
-        state?.bindingsError ? h(ui.Failure, { message: state.bindingsError, retry: () => store.loadAll(businessId, { force: true }).catch(() => {}) }) : null,
-        state?.toolsError ? h(ui.Failure, { message: state.toolsError, retry: () => store.loadAll(businessId, { force: true }).catch(() => {}) }) : null,
-        activeBindings.length ? h(ui.SearchField, { label: "Find an agent", placeholder: "Find an agent", value: query, onChange: setQuery }) : null,
-        query && !matching.length ? ui.Caption("No matching agents") : null,
-        agentsSection,
-        connectionsSection,
-        settingsCard));
-  }
-
-  return { TeamTabView };
-}
-
 // ---- Black 4 Tools: what a business's connections say, in a person's words ----
 // Zero React, zero network. Platform Control decides who may read or change a
 // connection; this only chooses what to show and which sign-ins start in Buzz.
@@ -29085,13 +28716,442 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   return { YouView };
 }
 
+// ---- Black 4 Company: who is at the business, in a person's words -----------
+// Zero React, zero network. Platform Control decides who may change people; this
+// only chooses what to show and checks what is typed before anything is sent.
+
+/** The parts of Company, in order. A later part (Branding, Skills, Billing) is one more entry here
+ * and one more screen in company-tab-ui.js. */
+const COMPANY_SECTIONS = Object.freeze([{ id: "people", label: "People" }, { id: "roles", label: "Roles" }]);
+
+/** Every role a person can hold, with what it can and can't do. Platform Control's own bundles decide. */
+export const COMPANY_ROLES = Object.freeze([
+  { id: "business-admin", name: "Admin", a: "an Admin", summary: "Runs the account: people, tools, billing and every Review.",
+    can: "Invite and remove people, connect tools, manage billing, approve any Review, and do everything the other roles can.", cannot: null },
+  { id: "business-reviewer", name: "Reviewer", a: "a Reviewer", summary: "Works with agents and approves any Review.",
+    can: "Ask agents for work, edit Context, and approve or send back any Review.", cannot: "Manage people, tools or billing." },
+  { id: "business-teammate", name: "Teammate", a: "a Teammate", summary: "Works with agents and decides only their own Reviews.",
+    can: "Ask agents for work, edit Context, and approve or send back Reviews that are theirs.", cannot: "Decide other people's Reviews, or manage people, tools or billing." },
+  { id: "business-viewer", name: "Viewer", a: "a Viewer", summary: "Sees results and Reviews. Changes nothing.",
+    can: "Read Context, data and Reviews.", cannot: "Ask agents for work, decide Reviews or change anything." },
+]);
+const companyRole = (slug) => COMPANY_ROLES.find((role) => role.id === slug) ?? null;
+const companyRoleName = (slug) => companyRole(slug)?.name ?? "No role yet";
+const companyEmail = (value) => String(value ?? "").trim().toLowerCase();
+
+/** Addresses typed or pasted together: commas, semicolons, spaces or new lines. */
+export function companyEmails(text) {
+  const all = [...new Set(String(text ?? "").split(/[\s,;]+/).map(companyEmail).filter(Boolean))];
+  const good = (value) => value.length <= 256 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+  return { valid: all.filter(good), invalid: all.filter((value) => !good(value)) };
+}
+
+const companyDay = (iso) => {
+  const at = new Date(iso ?? "");
+  return Number.isFinite(at.getTime()) ? at.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+};
+const COMPANY_OPEN_INVITATION = new Set(["pending", "verifying", "expired", "accepted"]);
+function companyInvitationWords(invitation) {
+  const until = companyDay(invitation.expiresAt);
+  if (invitation.status === "pending") return until ? `Invited. The link works until ${until}.` : "Invited";
+  if (invitation.status === "accepted") return "Accepted. They join when they first sign in.";
+  if (invitation.status === "expired") return "The invitation expired. Send it again for a new one.";
+  return "Black 4 is still confirming this invitation.";
+}
+
+/** The company's people as the screen lists them. Agents that hold a seat are on Team Agents, not here.
+ * `null` until the list has been read, so nothing unread looks like an empty company. */
+export function companyPeople(access, viewerEmail = null) {
+  if (!Array.isArray(access?.memberships) || !Array.isArray(access?.invitations)) return null;
+  const me = companyEmail(viewerEmail);
+  const members = access.memberships.filter((m) => m?.id && !m.agent && m.status !== "inactive");
+  const admins = members.filter((m) => m.status === "active" && m.roleSlug === "business-admin");
+  const people = members.map((m) => {
+    const you = !!me && companyEmail(m.email) === me;
+    const leaving = m.status === "removal_pending";
+    return { id: m.id, userId: m.workosUserId, email: m.email, name: m.name?.trim() || m.email, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), jobTitle: m.jobTitle?.trim() || null,
+      you, leaving, onlyAdmin: admins.length === 1 && admins[0].id === m.id, editable: m.status === "active" && !you,
+      seen: leaving ? "Being removed" : m.status !== "active" ? "Joining" : m.lastSignInAt ? `Signed in ${reviewsTabFormatAge(m.lastSignInAt)}` : "Hasn't signed in yet" };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  const invited = access.invitations.filter((i) => i?.id && i.status !== "revoked").map((i) => ({ id: i.id, email: i.email, role: i.roleSlug, roleName: companyRoleName(i.roleSlug),
+    status: i.status, words: companyInvitationWords(i), tools: i.tools ?? { all: true, allowed: [] }, jobTitle: i.jobTitle?.trim() || null, canResend: ["pending", "expired"].includes(i.status) }))
+    .sort((a, b) => a.email.localeCompare(b.email));
+  return { people, invited, hasAdmin: admins.length > 0 || invited.some((i) => i.role === "business-admin" && ["pending", "accepted"].includes(i.status)) };
+}
+
+/** The connected tools a person can be given, without Black 4's own warehouse. `null`: they couldn't be read. */
+const companyTools = (access) => Array.isArray(access?.toolAccess?.tools)
+  ? access.toolAccess.tools.filter((tool) => tool?.connectionId && tool.provider !== "mdw-warehouse").map((tool) => ({ id: tool.connectionId, provider: tool.provider, label: toolsName(tool.label) })) : null;
+
+/** Which tools a choice gives, named. An unread list is never shown as none. */
+export function companyToolWords(selection, tools) {
+  if (!selection || selection.all) return "Every connected tool, now and later";
+  const ids = selection.allowed ?? [];
+  if (!ids.length) return "No tools yet";
+  const names = (tools ?? []).filter((tool) => ids.includes(tool.id)).map((tool) => `${tool.label}${(selection.warehouseOnly ?? []).includes(tool.id) ? " (reports only)" : (selection.readOnly ?? []).includes(tool.id) ? " (read only)" : ""}`);
+  return names.length ? names.join(", ") : toolsPlural(ids.length, "tool", "tools");
+}
+/** One member's tools, from their own setting and their groups'. */
+function companyMemberTools(access, userId) {
+  const tools = companyTools(access);
+  if (!tools) return null;
+  const given = tools.map((tool) => ({ ...tool, words: toolsPeople(access, tool.id)?.find((p) => p.id === userId)?.words ?? "No access" })).filter((tool) => tool.words !== "No access");
+  return { total: tools.length, given };
+}
+
+/** Why an invitation can't go to these addresses as typed, or null. `answering`: the address that asked to join. */
+export function companyInviteProblem(list, { valid, invalid }, answering = null) {
+  if (invalid.length) return `Check ${invalid.join(", ")}. Each needs to be a full email address.`;
+  const here = valid.filter((email) => list?.people.some((p) => companyEmail(p.email) === email));
+  if (here.length) return `${here.join(", ")} ${here.length === 1 ? "is" : "are"} already in the company.`;
+  const waiting = valid.filter((email) => email !== companyEmail(answering) && list?.invited.some((i) => companyEmail(i.email) === email && COMPANY_OPEN_INVITATION.has(i.status)));
+  if (waiting.length) return `${waiting.join(", ")} ${waiting.length === 1 ? "has" : "have"} already been invited. You can send an invitation again from the list.`;
+  return null;
+}
+
+const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
+const companyWebUrl = (businessId, query = {}) => `${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(businessId)}/settings?${new URLSearchParams({ tab: "people", ...query })}`;
+
+/** A failed call as one sentence a person can act on. */
+export function companyProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "offline") return "Black 4 couldn't confirm that. Check the list below before you try again.";
+  if (code === "customer_admin_required") return "Your role doesn't include managing people. Ask an admin at your company.";
+  if (code === "customer_invitation_outcome_unknown") return "Black 4 is still confirming an earlier invitation to this address. It won't be sent twice.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}
+
+// ---- Black 4 Company: the people, who asked to join, and one change at a time ----
+// Every read and change is Platform Control's, under the signed-in person.
+
+/** `onChange(businessId)` runs after people change, for other screens that show who can do what. */
+function companyTabStore(call, { onChange = () => {} } = {}) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, reading: 0, busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+
+  /** Reads everything again. Only the newest read counts: an older one may have been answered before a change. */
+  async function load(businessId) {
+    const s = stateOf(businessId), read = ++s.reading;
+    emit();
+    const [access, asked] = await Promise.allSettled([ask("list_customer_access", { businessId }), ask("list_access_requests", { businessId })]);
+    if (read !== s.reading) return;
+    if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) { s.access = access.value; s.error = null; }
+    else {
+      const offline = (access.reason?.serverCode ?? access.reason?.code) === "offline";
+      s.error = access.reason && !offline ? companyProblem(access.reason) : "Black 4 couldn't read who is at this company. Try again.";
+    }
+    if (asked.status === "fulfilled" && Array.isArray(asked.value?.requests)) { s.requests = asked.value.requests; s.requestsError = null; }
+    else s.requestsError = "Black 4 couldn't check who asked to join.";
+    emit();
+  }
+
+  /** One change at a time. However it ends, the list is read again, so the screen shows what is true. */
+  async function change(businessId, key, run) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    let outcome;
+    try { outcome = { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
+    await load(businessId);
+    s.busy = null; emit();
+    try { onChange(businessId); } catch {}
+    return outcome;
+  }
+
+  return {
+    stateOf, load,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    /** Sends each invitation in turn and reports the ones that didn't go. Losing the connection stops the rest,
+     * and an address that then shows as invited did go: the answer was lost, not the invitation. */
+    async invite(businessId, { emails, role, tools, jobTitle = "", request = null }) {
+      const failed = [], lost = [];
+      const s = stateOf(businessId);
+      const result = await change(businessId, "invite", async () => {
+        for (const [at, email] of emails.entries()) {
+          const answers = request && companyEmail(request.email) === email;
+          // Someone who was invited and then asked to join gets the email again, with the role chosen now.
+          const again = answers && (s.access?.invitations ?? []).some((i) => companyEmail(i.email) === email && ["pending", "expired"].includes(i.status));
+          try {
+            await ask("invite_customer_admin", { businessId, email, role, tools, ...(jobTitle.trim() ? { jobTitle: jobTitle.trim() } : {}),
+              ...(answers ? { accessRequestId: request.id } : {}), ...(again ? { resend: true } : {}) });
+          } catch (error) {
+            if ((error?.serverCode ?? error?.code) === "offline") { lost.push({ email, again }); failed.push(...emails.slice(at + 1).map((left) => ({ email: left, text: "Not sent yet." }))); break; }
+            failed.push({ email, text: companyProblem(error) });
+          }
+        }
+      });
+      if (!result.ok) return { ok: false, failed: [] };
+      for (const { email, again } of lost) {
+        // One that was already on the list proves nothing about this send.
+        if (again || !s.access?.invitations.some((i) => companyEmail(i.email) === email && i.status === "pending")) failed.unshift({ email, text: "Black 4 couldn't confirm this one. Check the list before you send it again." });
+      }
+      const sent = emails.filter((email) => !failed.some((f) => f.email === email));
+      s.notice = failed.length ? { tone: "problem", text: failed.map((f) => `${f.email}: ${f.text}`).join(" ") }
+        : { tone: "done", text: sent.length === 1 ? `Invited ${sent[0]} as ${companyRole(role).a}.` : `Invited ${sent.length} people as ${companyRoleName(role)}s.` };
+      emit();
+      return { ok: !failed.length, failed };
+    },
+    resend: (businessId, invitation) => change(businessId, `resend:${invitation.id}`, async (s) => {
+      await ask("invite_customer_admin", { businessId, email: invitation.email, resend: true });
+      s.notice = { tone: "done", text: `Sent ${invitation.email} their invitation again.` };
+    }),
+    cancelInvitation: (businessId, invitation) => change(businessId, `cancel:${invitation.id}`, async (s) => {
+      await ask("revoke_customer_access", { businessId, invitationId: invitation.id });
+      s.notice = { tone: "done", text: `Cancelled ${invitation.email}'s invitation. Their link no longer works.` };
+    }),
+    decline: (businessId, request) => change(businessId, `decline:${request.id}`, async (s) => {
+      await ask("decline_access_request", { businessId, requestId: request.id });
+      s.notice = { tone: "done", text: `Declined ${request.email}'s request.` };
+    }),
+    setRole: (businessId, person, role) => change(businessId, `role:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, role });
+      s.notice = { tone: "done", text: `${person.name} is now ${companyRole(role).a}.` };
+    }),
+    remove: (businessId, person) => change(businessId, `remove:${person.id}`, async (s) => {
+      const done = await ask("revoke_customer_access", { businessId, membershipId: person.id });
+      const jobs = (done?.offboarding?.jobsTheyOwn ?? []).map((job) => job.name).filter(Boolean);
+      s.notice = { tone: "done", text: `${person.name} no longer has access.${jobs.length ? ` ${jobs.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${jobs.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
+    }),
+    setUp: (businessId) => change(businessId, "setup", async (s) => {
+      await ask("setup_customer_access", { businessId });
+      s.notice = { tone: "done", text: "Company sign-in is ready. Invite its first Admin." };
+    }),
+  };
+}
+
+// ---- Black 4 Company: people, who asked to join, and what each role can do ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+function companyTabScreens(React, store, { manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  const face = (name) => h(ui.Avatar, { name, size: "compact" });
+
+  /** A change that reaches a person, said back before it happens. If it fails, it stays open and says why. */
+  const Confirm = ({ title, lines = [], yes, no = "Cancel", danger = false, state, loading, onYes, onNo }) => {
+    const busy = !!state.busy;
+    return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ...lines.filter(Boolean).map((line, i) => h(React.Fragment, { key: i }, ui.Line(line))),
+      h(Problem, { state }),
+      h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "prominent", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
+  };
+  const Problem = ({ state }) => state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null;
+
+  function Waiting({ businessId, state, open }) {
+    const requests = companyPending(state.requests);
+    if (state.requestsError) return h(ui.Failure, { message: state.requestsError, retry: () => store.load(businessId) });
+    if (!requests.length) return null;
+    return h(ui.ListGroup, { label: "Asked to join", count: requests.length, tone: "attention" }, ...requests.map((r) => h(ui.SelectRow, { key: r.id, avatar: face(r.email), title: r.email,
+      subtitle: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline", meta: reviewsTabFormatAge(r.askedAt), onOpen: () => open({ request: r.id }) })));
+  }
+
+  function PeopleList({ businessId, state, list, open }) {
+    const [query, setQuery] = React.useState("");
+    const wanted = query.trim().toLowerCase();
+    const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
+    const people = list.people.filter((p) => match(p.name, p.email, p.roleName, p.jobTitle));
+    const invited = list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle));
+    if (!list.people.length && !list.invited.length) {
+      return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
+        h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
+          action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
+    }
+    return h(ui.Stack, { gap: 4 },
+      h(Waiting, { businessId, state, open }),
+      list.people.length + list.invited.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person", value: query, onChange: setQuery }) : null,
+      people.length ? h(ui.ListGroup, { label: "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id, avatar: face(p.name), title: p.you ? `${p.name} (you)` : p.name,
+        subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: p.roleName, quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
+      invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id, avatar: face(i.email), title: i.email, subtitle: i.words, meta: i.roleName,
+        onOpen: () => open({ invitation: i.id }) }))) : null,
+      wanted && !people.length && !invited.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
+      ui.Line("Black 4's own team runs the account with you and always has access. Your agents are in Team Agents."));
+  }
+
+  function ToolChoice({ tools, value, onChange, disabled }) {
+    const way = value.all ? "all" : "some";
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title: "Tools they can use", subtitle: "Their agents get the same access they do." }),
+      h(ui.ChoiceCards, { label: "Tools they can use", value: way, disabled, onChange: (id) => onChange(id === "all" ? { all: true, allowed: [] } : { all: false, allowed: [] }),
+        options: [{ id: "some", title: "Only the tools you pick", description: "Start with none and add the ones they need." }, { id: "all", title: "Every connected tool", description: "Including any connected later." }] }),
+      way === "all" ? null : !tools ? ui.Line("Black 4 couldn't read your tools just now. You can give them tools after they join.")
+        : !tools.length ? ui.Line("No tools are connected yet.")
+        : h(ui.ListGroup, null, ...tools.map((tool) => {
+          const picked = value.allowed.includes(tool.id), logo = bindingToolLogo(tool.id, tool.label, tool.provider);
+          const toggle = () => { if (!disabled) onChange({ all: false, allowed: picked ? value.allowed.filter((id) => id !== tool.id) : [...value.allowed, tool.id] }); };
+          return h(ui.SelectRow, { key: tool.id, avatar: logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: tool.label }) : h(ui.GlyphTile, { glyph: "key", label: tool.label }),
+            title: tool.label, picked, pickLabel: `Give them ${tool.label}`, onPick: toggle, onOpen: toggle });
+        })));
+  }
+
+  function Invite({ businessId, state, list, request, open, onDraft }) {
+    const [text, setText] = React.useState(request?.email ?? ""), [jobTitle, setJobTitle] = React.useState("");
+    const [role, setRole] = React.useState(list.hasAdmin ? null : "business-admin"), [tools, setTools] = React.useState({ all: false, allowed: [] });
+    const [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy, known = companyTools(state.access);
+    const emails = request ? { valid: [companyEmail(request.email)], invalid: [] } : companyEmails(text);
+    const problem = companyInviteProblem(list, emails, request?.email);
+    const draft = request ? !!role || !!jobTitle.trim() : !!text.trim() || !!jobTitle.trim();
+    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const change = (set) => (value) => { setAsking(null); set(value); };
+    const decline = async () => { if ((await store.decline(businessId, request)).ok) open({}, { keepNotice: true }); };
+    const send = async () => {
+      const result = await store.invite(businessId, { emails: emails.valid, role, tools, jobTitle, request });
+      if (result.ok) return open({}, { keepNotice: true });
+      setAsking(null);
+      // Only the ones that didn't go stay in the form, so sending again never repeats one that did.
+      if (!request && result.failed.length) setText(result.failed.map((f) => f.email).join("\n"));
+    };
+    const who = emails.valid.join(", "), chosen = companyRole(role);
+    return h(ui.Stack, { gap: 4 },
+      request ? h(ui.Group, null, h(ui.Row, { icon: face(request.email), title: request.email, description: request.note?.trim() ? `“${request.note.trim()}”` : `Asked to join ${reviewsTabFormatAge(request.askedAt)}` }))
+        : h(ui.TextField, { label: "Email", rows: 2, value: text, disabled: busy, placeholder: "name@company.com", autoFocus: true, onChange: change(setText),
+            description: "Add several by putting a comma between them.", error: asking || !/[\s,;]$|\.[a-z]{2,}$/i.test(text) ? undefined : problem ?? undefined }),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role", subtitle: list.hasAdmin ? undefined : "The first person at a company should be an Admin." }),
+        h(ui.ChoiceCards, { label: "Role", value: role, disabled: busy, onChange: change(setRole), options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })) })),
+      h(ToolChoice, { tools: known, value: tools, onChange: change(setTools), disabled: busy }),
+      h(ui.TextField, { label: "Job title", optional: true, rows: 1, maxLength: 120, value: jobTitle, disabled: busy, placeholder: "Store manager", onChange: change(setJobTitle), description: "Helps agents pitch their answers. It never changes what they can do." }),
+      asking === "decline"
+        ? h(Confirm, { title: `Decline ${request.email}?`, lines: ["They won't be told. They can ask again."], yes: "Decline", no: "Go back", state, loading: state.busy === `decline:${request.id}`, onYes: decline, onNo: () => ask(null) })
+        : asking && chosen && !problem
+        ? h(Confirm, { title: emails.valid.length === 1 ? `Invite ${who} as ${chosen.a}?` : `Invite ${emails.valid.length} people as ${chosen.name}s?`,
+            lines: [emails.valid.length === 1 ? null : `${who}.`, chosen.summary, `Tools: ${companyToolWords(tools, known)}.`, `Black 4 emails ${emails.valid.length === 1 ? "them" : "each of them"} an invitation to ${businessName}. It works for 7 days.`],
+            yes: emails.valid.length === 1 ? "Send invitation" : "Send invitations", no: "Go back", state, loading: state.busy === "invite", onYes: send, onNo: () => ask(null) })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !chosen || !emails.valid.length || !!problem, onClick: () => ask("invite") }, "Continue"),
+            request ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("decline") }, "Decline") : null,
+            !chosen && emails.valid.length ? ui.Caption("Choose a role first.") : null)));
+  }
+
+  function Person({ businessId, state, person, open, openExternal }) {
+    const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
+    const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
+    const tools = companyMemberTools(state.access, person.userId);
+    const remove = async () => { const result = await store.remove(businessId, person); if (result.ok) open({}, { keepNotice: true }); };
+    const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: face(person.name), title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
+        description: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · ") })),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
+        !person.editable || person.onlyAdmin
+          ? ui.Paragraph(`${person.roleName}. ${companyRole(person.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : person.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
+          : h(ui.ChoiceCards, { label: `${person.name}'s role`, value: role ?? person.role, disabled: busy, options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })),
+              onChange: (id) => fresh(id, false) }),
+        next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [`They're ${companyRole(person.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
+          yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
+      person.leaving ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+        !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
+          : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
+        h(ui.Actions, null, small(person.you ? "Change your tools" : "Change their tools", () => openExternal(companyWebUrl(businessId, { view: "data-access", subject: person.userId }))))),
+      !person.editable || person.onlyAdmin ? null : removing
+        ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${person.name === person.email ? "They" : `${person.email}`} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
+            loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: () => fresh(null, false) })
+        : h(ui.Actions, null, small("Remove from company", () => fresh(null, true), { variant: "ghost", disabled: busy })));
+  }
+
+  function Invitation({ businessId, state, invitation, open }) {
+    const [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy;
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const finish = async (work) => { const result = await work; if (result.ok) open({}, { keepNotice: true }); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: face(invitation.email), title: invitation.email, description: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · ") })),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "When they join" }),
+        h(ui.Group, null, h(ui.Row, { title: "Role", description: companyRole(invitation.role)?.summary, trailing: ui.Value(invitation.roleName) }),
+          h(ui.Row, { title: "Tools", description: companyToolWords(invitation.tools, companyTools(state.access)) }))),
+      asking === "resend" ? h(Confirm, { title: `Send ${invitation.email} their invitation again?`, lines: [`They'll join as ${companyRole(invitation.role)?.a ?? "a member"}.`], yes: "Send again", state, loading: state.busy === `resend:${invitation.id}`,
+          onYes: () => finish(store.resend(businessId, invitation)), onNo: () => ask(null) })
+        : asking === "cancel" ? h(Confirm, { title: `Cancel ${invitation.email}'s invitation?`, lines: ["The link in their email stops working. You can invite them again."], yes: "Cancel invitation", no: "Keep it", danger: true, state, loading: state.busy === `cancel:${invitation.id}`,
+          onYes: () => finish(store.cancelInvitation(businessId, invitation)), onNo: () => ask(null) })
+        : h(ui.Actions, null, invitation.canResend ? small("Send again", () => ask("resend"), { disabled: busy }) : null, small("Cancel invitation", () => ask("cancel"), { variant: "ghost", disabled: busy })));
+  }
+
+  function Roles({ list }) {
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Everyone at the company has one role. Their agents can never do more than they can."),
+      ...COMPANY_ROLES.map((role) => {
+        const count = list?.people.filter((p) => p.role === role.id).length;
+        return h(ui.InfoCard, { key: role.id, title: role.name, lead: role.summary, badge: count ? ui.Caption(toolsPlural(count, "person", "people")) : undefined },
+          ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
+      }),
+      ui.Line("Which tools someone can use is set for each person, whatever their role."));
+  }
+
+  function People({ businessId, state, place, open, openExternal, onDraft }) {
+    const list = companyPeople(state.access, viewerEmail);
+    if (!list) return state.error ? null : h(ui.Skeleton, { layout: "list" });
+    if (!state.access.binding) {
+      return h(ui.EmptyState, { glyph: "people", title: "Company sign-in isn't set up yet", frame: "none",
+        description: staff ? `Set it up, then invite ${businessName}'s first Admin. Nobody is emailed yet.` : "Ask Black 4 to turn it on, then you can invite people.",
+        action: staff ? h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "setup", onClick: () => store.setUp(businessId) }, "Set up company sign-in") : undefined });
+    }
+    const shared = { businessId, state, list, open, openExternal };
+    const gone = (title) => h(ui.EmptyState, { title, frame: "none", action: small("All people", () => open({})) });
+    if (place.view === "invite") return h(Invite, { ...shared, request: null, onDraft });
+    if (place.request) {
+      const request = companyPending(state.requests).find((r) => r.id === place.request);
+      return request ? h(Invite, { key: request.id, ...shared, request, onDraft }) : !state.requests && !state.requestsError ? h(ui.Skeleton, { layout: "list" }) : gone("This request has been answered");
+    }
+    if (place.person) {
+      const person = list.people.find((p) => p.id === place.person);
+      return person ? h(Person, { key: person.id, ...shared, person }) : gone("This person isn't in the company any more");
+    }
+    if (place.invitation) {
+      const invitation = list.invited.find((i) => i.id === place.invitation);
+      return invitation ? h(Invitation, { key: invitation.id, ...shared, invitation }) : gone("This invitation isn't open any more");
+    }
+    return h(PeopleList, shared);
+  }
+
+  function CompanyView({ businessId, params = {}, openExternal, registerCommands }) {
+    useStore();
+    const state = store.stateOf(businessId);
+    const [place, setPlace] = React.useState(() => {
+      if (params.section === "roles" || !manage) return { section: "roles" };
+      return params.person ? { person: params.person } : params.invitation ? { invitation: params.invitation } : params.request ? { request: params.request } : params.view === "invite" ? { view: "invite" } : {};
+    });
+    const [draft, setDraft] = React.useState(false);
+    React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: draft, getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place, draft]);
+    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) store.dismiss(businessId); setPlace(next); };
+    const section = place.section ?? "people", inside = !!(place.view || place.request || place.person || place.invitation);
+    const title = place.view === "invite" || place.request ? "Invite" : place.person ? "Person" : place.invitation ? "Invitation" : "Company";
+    const ready = !!state.access?.binding, notice = state.notice;
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title, hideTrailing: draft, navigation: h(ui.BackButton, { label: "People", onClick: () => open({}) }) }
+        : { title, glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
+      // Someone who can't manage people still gets the roles, with no empty People tab beside them.
+      inside || !manage ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: COMPANY_SECTIONS.map((s) => ({ value: s.id, label: s.label })),
+        onChange: (id) => open(id === "people" ? {} : { section: id }) })),
+      // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, h(ui.Stack, { gap: 4 },
+        !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" }) : ui.Line(notice.text, { role: "status" }),
+        section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
+        manage ? null : ui.Line("Admins at your company invite people and change their roles."),
+        section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
+  }
+  return { CompanyView };
+}
+
 // One business workspace in Core. The URL selects a view, never grants business access.
 const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
 const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["data", "Data", "database"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -29225,17 +29285,14 @@ function workspaceHost(input) {
 }
 
 /** Navigation policy for a selected business. Membership opens every
- * destination. Future per-view rules can read the membership's permissions.
- * The separate access-management screen needs an admin. The API authorizes
- * each read and write independently. */
-export function workspaceCanSee(account, businessId, view) {
+ * destination; a screen says who can help with what a role leaves out.
+ * The API authorizes each read and write independently. */
+export function workspaceCanSee(account, businessId) {
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
   const membership = account.businesses.find(row => row?.businessId === businessId);
-  if (!membership || membership.status === "retired") return false;
-  if (view === "team") return !!bindingViewerOf(account, businessId)?.admin;
-  return true;
+  return !!membership && membership.status !== "retired";
 }
 
 /** A retired or unauthorized match must never turn into another company's workspace.
@@ -29324,7 +29381,8 @@ export function workspaceSession({ ctx, account, listen, list }) {
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
-  "start_warehouse_loading", "save_warehouse_connection"]);
+  "start_warehouse_loading", "save_warehouse_connection",
+  "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access"]);
 // What the You screen asks for belongs to the person, not to a business.
 const WORKSPACE_PERSONAL = new Set(["whoami", "list_personal_connections", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
@@ -29522,10 +29580,13 @@ export function installWorkspace(ctx, options) {
         },
       };
       const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
+      const tools = toolsTabStore(invoke, { pending: pendingSignIns(s) });
+      // Tools lists who can use each one, so it reads people again once they change here.
+      const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); } });
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }), data: dataTabStore(invoke),
+        context, tools, company, data: dataTabStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -29672,7 +29733,7 @@ export function installWorkspace(ctx, options) {
         // business's list. Opening another business's link still asks first.
         const next = scope.snapshot();
         if (visit?.kind === "conversation" && linked && linked.business === s.current?.businessId &&
-            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id, linked.tab)) {
+            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id)) {
           void launch(next, linked.tab, visit);
         }
       } });
@@ -29695,7 +29756,7 @@ export function installWorkspace(ctx, options) {
       reports: reports.unreadCount(businessId) };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
-      ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+      ...WORKSPACE_ROWS.map(([id, label, glyph]) => {
         const count = id === "reviews" ? waiting : counts[id];
         const trailing = count ? String(count) : undefined;
         const title = id === "reports" && reportState?.truncated
@@ -29728,7 +29789,7 @@ export function installWorkspace(ctx, options) {
     const s = useScope();
     const rosterReady = () => {
       if (!s.account || (!s.current && !limited(s))) return false;
-      if (s.current && !workspaceCanSee(s.account, s.current.businessId, "agents")) return false;
+      if (s.current && !workspaceCanSee(s.account, s.current.businessId)) return false;
       // Customer hosts are bound to the relay. Never offer the old community's
       // directory while Buzz is switching between relay sessions.
       if (!s.staff && (!s.origin ||
@@ -29753,7 +29814,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, tools, data, you, sidebar } = resources(s);
+    const { work, context, reviews, reports, tools, data, company, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -29786,7 +29847,7 @@ export function installWorkspace(ctx, options) {
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId) }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
-        team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
+        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
@@ -29833,7 +29894,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools", "data", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
@@ -29860,15 +29921,12 @@ export function installWorkspace(ctx, options) {
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
-      return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
+      return choice && workspaceCanSee(s.account, choice.businessId)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => scope.choose(s, choice) }, "Switch to " + choice.name) })
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab ?? "jobs")) {
-        return h(ui.EmptyState, { title: "Only a business admin can manage access", frame: "none" });
-      }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
@@ -29883,7 +29941,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","data","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["tools","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.
@@ -29945,7 +30003,7 @@ export function installWorkspace(ctx, options) {
         const valid = () => {
           const relay = ctx.relay?.snapshot?.();
           return scope.valid(s) && viewer === relay?.viewer && workspaceHost(relay.origin) === workspaceHost(s.origin)
-            && s.choices.includes(choice) && workspaceCanSee(s.account, ref.business, ref.tab);
+            && s.choices.includes(choice) && workspaceCanSee(s.account, ref.business);
         };
         let active = true, observer;
         async function load() {
@@ -30000,12 +30058,12 @@ export function installWorkspace(ctx, options) {
       const s = useScope(), ref = workspaceChatTarget(url);
       if (!ref) return null;
       const visit = () => openCard(url, open);
-      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business, ref.tab)) {
+      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab });
       }
       const choice = s.choices.find(b => b.businessId === ref.business);
       const viewer = ctx.relay?.snapshot?.()?.viewer;
-      const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business, ref.tab);
+      const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title: allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab], loading: s.loading,
         subtitle: choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open"),
@@ -30037,7 +30095,7 @@ export function installWorkspace(ctx, options) {
         && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
       component: function SaveToContextAction({ message, session: msgSession, close }) {
         const s = useScope();
-        if (!s.current || !scope.valid(s) || !workspaceCanSee(s.account, s.current.businessId, "context")) {
+        if (!s.current || !scope.valid(s) || !workspaceCanSee(s.account, s.current.businessId)) {
           return h(ui.Stack, { gap: 4 },
             ui.Paragraph(s.account
               ? "Switch to a business community where you have Context access to save messages."
@@ -30109,7 +30167,7 @@ export function installWorkspace(ctx, options) {
    * conversation on screen when there is one, so a reader never loses the chat; otherwise its page. */
   function jobOpener(businessId, jobId) {
     const s = scope.snapshot();
-    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId, "jobs")) return null;
+    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId)) return null;
     return async () => {
       if (!scope.valid(s) || editing(s)) return;
       const dest = target("jobs", { job: jobId, business: businessId });

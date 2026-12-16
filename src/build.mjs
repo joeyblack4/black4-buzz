@@ -12,6 +12,7 @@ const sharedFleet = ["src/fleet/team.js", "src/fleet/businesses.js", "src/fleet/
 export const MODULES = [
   { name: "workspace", files: [
     "src/workspace/home-model.js",
+    "src/workspace/job-look-model.js",
     "src/workspace/home-data.js",
     "src/workspace/home-ui.js",
     "src/workspace/skills-model.js",

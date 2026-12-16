@@ -2378,10 +2378,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
   // Colour carries meaning only: green is good or current, amber needs a person, blue is moving, red is wrong.
   // Words always stand beside it, so nothing is told by colour alone.
+  // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
   const SIGNAL = {
     good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
     moving: { tone: "blue", glyph: "refresh" }, ready: { tone: "purple", glyph: "right" },
-    bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", glyph: "alert" },
+    bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", fill: "var(--border-danger)", glyph: "alert" },
     off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
   };
   const signal = (tone) => { const held = SIGNAL[tone] ?? SIGNAL.off; return held.tone ? { ...CATEGORICAL[held.tone], glyph: held.glyph } : held; };
@@ -2394,6 +2395,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { "aria-hidden": true, style: { display: "grid", color: look.mark } }, busy ? icon(ICON.loader, 12, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph], 12)), children);
   };
 
+  /** Counts as one thin bar, split by state. Say the numbers in words beside it. */
+  const SplitBar = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
+    ...items.filter((item) => item.count > 0).map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).fill ?? signal(item.tone).mark } })));
+
   /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out. */
   const SignalSummary = ({ label, items = [] }) => {
     const shown = items.filter((item) => item.count > 0);
@@ -2404,15 +2409,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
           h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
             h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
-      h("div", { "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
-        ...shown.map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).mark } }))));
+      h(SplitBar, { items: shown }));
   };
 
-  /** Something that needs this person, tinted so it's seen first. */
-  const Callout = ({ tone = "attention", eyebrow, title, detail, action, onOpen }) => {
+  /** Something that needs this person, tinted so it's seen first. `mark` stands in for the tone's own icon (a tool's logo). */
+  const Callout = ({ tone = "attention", mark, eyebrow, title, detail, action, onOpen }) => {
     const look = signal(tone);
     const body = [
-      h("span", { key: "mark", "aria-hidden": true, style: { flex: "none", display: "grid", marginTop: "2px", color: look.mark } }, icon(ICON[look.glyph], 18)),
+      h("span", { key: "mark", "aria-hidden": mark ? undefined : true, style: { flex: "none", display: "grid", marginTop: mark ? 0 : "2px", color: look.mark } }, mark ?? icon(ICON[look.glyph], 18)),
       h("span", { key: "words", style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
         eyebrow ? h("span", { className: "text-caption", style: { fontWeight: 500, color: look.color } }, eyebrow) : null,
         h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
@@ -2423,20 +2427,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
   };
 
-  /** Cards side by side: two beside a conversation, more when the page is wide. `min`: the narrowest a card reads well at. */
-  const CardGrid = ({ label, min = "13rem", children }) =>
-    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(auto-fill, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
+  /** Cards side by side: two beside a conversation, more when the page is wide. `min`: the narrowest a card reads well at. `fit`: a few cards fill the row. */
+  const CardGrid = ({ label, min = "13rem", fit = false, children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(${fit ? "auto-fit" : "auto-fill"}, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0, display: "grid" } }, child)));
 
   const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
-  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `action` is the one thing to do from here. */
-  const StatusCard = ({ mark, title, detail, status, action, onOpen }) =>
+  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `split`: how the things inside it stand (SplitBar's items); `action` is the one thing to do from here. */
+  const StatusCard = ({ mark, title, detail, status, split, action, onOpen }) =>
     h("div", { "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column" } },
       h("button", { type: "button", onClick: onOpen, style: { flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-3)", minWidth: 0, padding: "var(--space-4)", paddingBottom: action ? "var(--space-2)" : "var(--space-4)", border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "start", cursor: "pointer" } },
         h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark, status),
         h("span", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0 } },
           h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
-          detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null)),
+          detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null),
+        split ? h(SplitBar, { items: split }) : null),
       action ? h("div", { style: { padding: "0 var(--space-4) var(--space-4)" } }, action) : null);
 
   /** A page about one thing: its mark, state and line across the top, with the one thing to do. `title` only when the page's bar doesn't already name it. */
@@ -2471,17 +2476,40 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("path", { d: plot.line, fill: "none", stroke: color, strokeWidth: width, strokeLinecap: "round", strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" }));
   const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)", boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
 
+  /** A picture or tile with its state in the corner: who it is and how it's going, in one look. */
+  const Marked = ({ tone = "off", label, busy = false, children }) => {
+    const look = signal(tone);
+    return h("span", { "data-buzz-ui": "", style: { position: "relative", display: "grid", width: "fit-content" } }, children,
+      h("span", { role: "img", "aria-label": label, title: label, style: { position: "absolute", insetInlineEnd: "-4px", bottom: "-4px", width: "16px", height: "16px", display: "grid", placeItems: "center", borderRadius: "var(--radius-pill)",
+          background: look.fill ?? look.mark, color: "var(--surface-panel)", boxShadow: "0 0 0 2px var(--surface-panel)" } },
+        busy ? icon(ICON.loader, 10, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph === "circleCheck" ? "check" : look.glyph], 10)));
+  };
+
+  /** A repeating thing's history as bars, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a short bar. */
+  const RunStrip = ({ label, items = [], value, onChange }) => {
+    if (items.length < 2) return null;
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("div", { role: "group", "aria-label": label, style: { display: "flex", alignItems: "flex-end", gap: "3px", height: "1.5rem" } }, ...items.map((item) => {
+        const on = item.id === value, look = signal(item.tone);
+        return h("button", { key: item.id, type: "button", title: item.label, "aria-label": item.label, "aria-pressed": on, onClick: () => onChange?.(item.id),
+            style: { flex: "1 1 0", minWidth: 0, maxWidth: "2rem", height: "100%", padding: 0, border: 0, background: "transparent", display: "flex", alignItems: "flex-end", cursor: "pointer" } },
+          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: item.tone === "off" ? "35%" : "100%", borderRadius: "4px", background: look.fill ?? look.mark, opacity: value && !on ? 0.45 : 1 } }));
+      })),
+      h("p", { className: "m-0 text-caption text-subtle" }, label));
+  };
+
   /** One figure as a card: its name, the value, how it moved, and its shape over the period.
-   * `status`: { tone, label } draws a mark beside the name; `note` replaces the change when there's something to say instead. */
-  const StatTile = ({ label, value, change, note, trend, status, quiet = false, onOpen }) => {
+   * `status`: { tone, label } draws a mark beside the name; `note` replaces the change when there's something to say instead.
+   * `words`: the value is a date or a phrase, drawn smaller so it stays on one line. */
+  const StatTile = ({ label, value, change, note, trend, status, quiet = false, words = false, onOpen }) => {
     const points = trend?.filter((point) => point.value !== null).length > 1 ? trend : null, plot = points ? plotted(points, ...plotBox(points)) : null;
     const last = points ? points.findLastIndex((point) => point.value !== null) : -1, look = status ? signal(status.tone) : null;
-    return h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...cardFrame, display: "flex", flexDirection: "column", width: "100%", padding: 0, font: "inherit", textAlign: "start", cursor: "pointer" } },
+    return h(onOpen ? "button" : "div", { ...(onOpen ? { type: "button", onClick: onOpen } : {}), "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column", width: "100%", padding: 0, font: "inherit", textAlign: "start", cursor: onOpen ? "pointer" : undefined } },
       h("span", { style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-4) var(--space-4) var(--space-3)", minWidth: 0 } },
         h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } },
           h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, label),
           status ? h("span", { role: "img", "aria-label": status.label, title: status.label, style: { flex: "none", display: "grid", color: look.mark } }, icon(ICON[look.glyph], 16)) : null),
-        h("span", { className: quiet ? "text-body text-subtle" : "text-title text-standard", style: { fontWeight: quiet ? undefined : 600, lineHeight: 1.15, overflowWrap: "anywhere" } }, value),
+        h("span", { className: quiet ? "text-body text-subtle" : words ? "text-heading text-standard" : "text-title text-standard", style: { fontWeight: quiet ? undefined : 600, lineHeight: 1.15, overflowWrap: "anywhere" } }, value),
         h("span", { className: "text-caption text-subtle", style: { minHeight: "1.25rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 var(--space-1h)" } }, note ?? (change ? [h(Change, { key: "change", change }), h("span", { key: "than" }, change.than)] : null))),
       plot ? h("span", { style: { display: "block", marginTop: "auto", padding: "0 var(--space-4) var(--space-4)" } },
         h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, "var(--icon-categorical-blue)"), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
@@ -2532,7 +2560,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,

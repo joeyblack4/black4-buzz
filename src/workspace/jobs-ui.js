@@ -508,25 +508,25 @@ function jobsScreens(React, store, helpers = {}) {
     : h(ui.Stack, { gap: 2 }, ...String(text).split(/\n{2,}/).map((part, index) => h(React.Fragment, { key: index }, ui.Paragraph(part.trim()))));
   const back = (onBack, label = "All jobs") => h(ui.BackButton, { label, onClick: onBack });
 
+  const pill = ({ tone, busy, label }) => h(ui.SignalPill, { tone, busy }, label);
+  /** Who does it, or what kind of job it is, with how it's going in the corner. */
+  const jobMark = (job) => h(ui.Marked, jobLook(job), agentAvatar(agents.find(job.latestUpdate?.agent ?? job.lastResult?.agent))
+    ?? h(ui.GlyphTile, workIsProject(job) ? { glyph: "sparkles", tone: "blue" } : { glyph: "clock" }));
+
   // `live`: the newest message in this job's conversation, when the reader is in it.
   function jobRow(job, onOpen, selected = false, businessReviews = [], live = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
-    const health = workHealth(job);
-    const isProject = workIsProject(job);
+    const look = jobLook(job);
     const jobRev = workJobReviews(job.id, businessReviews);
     const chips = [];
-    if (workMissingSkills(job).length) chips.push({ label: "A skill it needs is off", tone: "amber", glyph: "alert" });
     if (jobRev.waiting > 0) chips.push({ label: jobRev.waiting === 1 ? "1 review for you" : `${jobRev.waiting} reviews for you`, tone: "amber" });
-    const leading = isProject
-      ? h(ui.GlyphTile, { glyph: "sparkles", tone: "blue" })
-      : (agentAvatar(agents.find(job.latestUpdate?.agent ?? job.lastResult?.agent)) ?? h(ui.GlyphTile, { glyph: "clock" }));
     return h(ui.SelectRow, {
       key: job.id,
-      avatar: leading,
+      avatar: jobMark(job),
       title: job.name,
       subtitle: jobsListSubtitle(job, now()),
       // Work that is fine only says when it last moved. A word here means something to look at.
-      meta: !workQuietHealth(job) ? health.word : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
+      meta: !workQuietHealth(job) ? pill(look) : said ? workAgo(said.at, now()) ?? undefined : jobsListWhen(job, now()),
       selected,
       chips: chips.length ? chips : undefined,
       onOpen: () => onOpen(job),
@@ -617,6 +617,7 @@ function jobsScreens(React, store, helpers = {}) {
     const [recentResolved, setRecentResolved] = React.useState(null); // { item, note }
     const [showResolved, setShowResolved] = React.useState(false);
     const [expandedRun, setExpandedRun] = React.useState(null);
+    const [picked, setPicked] = React.useState(null); // the run picked from its bars
     const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
     const [allReviews, setAllReviews] = React.useState(false);
     const [reviewLane, setReviewLane] = React.useState(null); // null: the first list with anything in it
@@ -654,6 +655,7 @@ function jobsScreens(React, store, helpers = {}) {
       setShowBrief(false);
       setAllThreads(false);
       setExpandedRun(null);
+      setPicked(null);
       setOpenNote(null);
       setAllReviews(false);
       setReviewLane(null);
@@ -1042,7 +1044,6 @@ function jobsScreens(React, store, helpers = {}) {
       actions: jobActions,
     });
 
-    const health = workHealth(job);
     const missing = workMissingSkills(job);
     const skills = Array.isArray(job.skills) ? job.skills : [];
     const openQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && !u.resolvedAt);
@@ -1143,8 +1144,14 @@ function jobsScreens(React, store, helpers = {}) {
     };
     const reviewGroup = (label, reviews, { count = reviews.length, tone, chips } = {}) => {
       const shown = allReviews ? reviews : reviews.slice(0, compact ? 5 : 10);
+      // What waits for this person is tinted; what's decided is a quiet row.
+      const row = tone === "attention" ? (rev) => {
+        const mark = helpers.reviewMark?.(rev);
+        return h(ui.Callout, { key: rev.id, mark: mark?.tile, title: rev.title || "Untitled review",
+          detail: [mark?.system, jobsSanitizeLine(rev.latestNote, 90), Number(rev.pendingDecisions) > 1 ? `${rev.pendingDecisions} changes to decide` : "", reviewsTabFormatAge(rev.updatedAt)].filter(Boolean).join(" · "), onOpen: () => openReview(rev) });
+      } : null;
       return h(ui.Stack, { gap: 2 },
-        h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => {
+        row ? h(ui.Stack, { gap: 2 }, label ? h(ui.SectionTitle, { title: label }) : null, ...shown.map(row)) : h(ui.ListGroup, { label, count, tone }, ...shown.map((rev) => {
           // The system it changes, by logo and by name, as the Reviews page shows it.
           const mark = helpers.reviewMark?.(rev);
           return h(ui.SelectRow, {
@@ -1202,9 +1209,14 @@ function jobsScreens(React, store, helpers = {}) {
       } finally { setBusy(false); }
     };
     const runner = isProject ? null : agents.find(full?.lastRun?.agent ?? job.lastResult?.agent);
-    const newestRun = runs[0] ?? null;
-    const shownRun = newestRun && !(latest && newestRun.reviewIds?.includes(latest.id)) ? newestRun : null;
-    const olderRuns = runs.slice(1);
+    // A run under way has nothing to read yet: the newest one that's over does.
+    const newestRun = runs.find((run) => run.state !== "running") ?? runs[0] ?? null;
+    const failedNote = recurringStatus?.latestAttempt?.alert ? jobsSanitizeLine(historyRuns[0]?.summary, 200) : "";
+    const failedIsAll = Boolean(failedNote) && newestRun === historyRuns[0] && !jobsNoteLine(newestRun.summary, 200).more && !newestRun.threads?.length && !newestRun.reviewIds?.length;
+    const runBars = isProject ? [] : jobRunBars(historyRuns, businessId, now());
+    const pickedRun = historyRuns.find((run) => run.id === picked) ?? null;
+    const shownRun = pickedRun ?? (newestRun && !failedIsAll && !(latest && newestRun.reviewIds?.includes(latest.id)) ? newestRun : null);
+    const olderRuns = runs.filter((run) => run !== newestRun);
     const historyCount = timeline.length + olderRuns.length + resolvedQuestions.length;
     const nothingYet = Boolean(isProject && full && !done && !fullState.loading && !fullState.error && !logging
       && !updates.length && !resolvedThreads.length && !links.length && !jobRev.items.length && !reports.count && !runs.length);
@@ -1241,13 +1253,12 @@ function jobsScreens(React, store, helpers = {}) {
       error ? ui.ErrorLine(error) : null,
       fullState.error ? h(ui.Failure, { message: "Couldn't refresh job details.", retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) }) : null,
       outputs.error ? h(ui.Failure, { message: "Couldn't refresh the job's reviews or reports.", retry: outputs.refresh }) : null,
-      h(ui.TitleBlock, {
+      h(ui.StatusHeader, {
         title: job.name,
-        subtitle: !openTab && goalLabels.length ? goalLabels.map((g) => g.title).join(" · ") : undefined,
-        // Only what is out of the ordinary. Active and on time is what a job should be.
-        eyebrow: workQuietHealth(job) && job.approval !== "auto" ? undefined : h(ui.ChipRow, null,
-          workQuietHealth(job) ? null : h(ui.StatusBadge, { tone: health.tone }, health.word),
-          job.approval === "auto" ? h(ui.Chip, { label: "Acts without asking", glyph: "robot" }) : null),
+        status: pill(jobLook(job)),
+        detail: [isProject ? "Ongoing" : "Recurring",
+          job.approval === "auto" ? "Acts without asking" : "",
+          !openTab && goalLabels.length ? goalLabels.map((g) => g.title).join(", ") : ""].filter(Boolean).join(" · "),
       }),
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
@@ -1256,36 +1267,17 @@ function jobsScreens(React, store, helpers = {}) {
         ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine),
             briefLine !== brief ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", "aria-expanded": showBrief, onClick: () => setShowBrief((v) => !v) }, showBrief ? "Show less" : "Show more")) : null)
         : null,
-      recurringStatus
-        ? h(ui.Group, null,
-            recurringStatus.latestAttempt
-              ? h(ui.Row, {
-                  key: "latest-attempt",
-                  icon: h(ui.Glyph, { name: recurringStatus.latestAttempt.glyph }),
-                  title: recurringStatus.latestAttempt.title,
-                  description: recurringStatus.latestAttempt.description,
-                  trailing: recurringStatus.latestAttempt.alert
-                    ? ui.Alert(recurringStatus.latestAttempt.value)
-                    : ui.Value(recurringStatus.latestAttempt.value),
-                })
-              : null,
-            h(ui.Row, {
-              key: "last-finished",
-              icon: h(ui.Glyph, { name: recurringStatus.lastFinished.glyph }),
-              title: recurringStatus.lastFinished.title,
-              description: recurringStatus.lastFinished.description,
-              trailing: recurringStatus.lastFinished.alert
-                ? ui.Alert(recurringStatus.lastFinished.value)
-                : ui.Value(recurringStatus.lastFinished.value),
-            }),
-            h(ui.Row, {
-              key: "next-run",
-              icon: h(ui.Glyph, { name: recurringStatus.nextRun.glyph }),
-              title: recurringStatus.nextRun.title,
-              description: recurringStatus.nextRun.description,
-              trailing: ui.Value(recurringStatus.nextRun.value),
-            }))
-        : null,
+      // What went wrong last time comes before when it runs next.
+      recurringStatus?.latestAttempt ? h(ui.Callout, {
+        tone: recurringStatus.latestAttempt.alert ? "bad" : recurringStatus.latestAttempt.value === "In progress" ? "moving" : "off",
+        title: failedNote || (recurringStatus.latestAttempt.value === "In progress" ? "Running now" : `${recurringStatus.latestAttempt.title}: ${recurringStatus.latestAttempt.value}`),
+        eyebrow: failedNote ? "The last run failed" : undefined,
+        detail: failedNote ? recurringStatus.latestAttempt.description.replace(/^Failed · /, "") : recurringStatus.latestAttempt.description,
+      }) : null,
+      recurringStatus ? h(ui.CardGrid, { label: "When it runs", min: "12rem", fit: true },
+        ...[recurringStatus.lastFinished, recurringStatus.nextRun].map((fact) => h(ui.StatTile, { key: fact.title, words: true, label: fact.title, value: fact.value, note: fact.description,
+          status: fact.alert ? { tone: "bad", label: "It failed" } : undefined }))) : null,
+      runBars.length > 1 ? h(ui.RunStrip, { label: jobRunsLine(runBars), items: runBars, value: pickedRun?.id ?? null, onChange: (id) => setPicked(pickedRun?.id === id ? null : id) }) : null,
       logging
         ? h(ui.Stack, { as: "form", gap: 3, onSubmit: submitActivity },
             h(ui.TextField, { label: "What happened?", rows: 3, maxLength: 2000, value: logBody, onChange: setLogBody, autoFocus: true, disabled: busy, placeholder: "The new photos are done. Waiting on prices from Sam." }),
@@ -1305,10 +1297,12 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setLogging(false) }, "Cancel")))
         : null,
       missing.length
-        ? h(ui.Notice, { title: "This job needs a skill that's off" },
-            ui.Line(`It won't run until ${missing.map((skill) => skill.name).join(", ")} ${missing.length === 1 ? "is" : "are"} on${missing.some((skill) => skill.missing?.length) ? ` (waiting on ${[...new Set(missing.flatMap((skill) => skill.missing ?? []))].join(", ")})` : ""}.`),
-            h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills")))
+        ? h(ui.Callout, { title: "This job needs a skill that's off",
+            detail: `It won't run until ${missing.map((skill) => skill.name).join(", ")} ${missing.length === 1 ? "is" : "are"} on${missing.some((skill) => skill.missing?.length) ? ` (waiting on ${[...new Set(missing.flatMap((skill) => skill.missing ?? []))].join(", ")})` : ""}.`,
+            action: h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills") })
         : null,
+      isProject && blocked && !openQuestions.length ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
+        action: h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => change("active") }, "No longer stuck") }) : null,
       // Reviews lead while one needs a decision or a finish; once all are decided they sit below the latest news.
       reviewsNeedYou ? reviewsSection : null,
       // Open questions & blockers: full-width cards with actions cleanly below the text,
@@ -1338,27 +1332,23 @@ function jobsScreens(React, store, helpers = {}) {
                     h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(null); setResolveNote(""); } }, "Cancel")))
               : null,
             openQuestions.length > 0
-              ? h(ui.Section, { title: "Needs an answer", glyph: "alert", count: openQuestions.length }, h(ui.ListGroup, { spaced: true },
+              ? h(ui.Stack, { gap: 2 },
                   ...openQuestions.map((u) => {
                     const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
                     const note = jobsNoteLine(u.body, 220);
                     const open = openNote === u.id;
-                    return h(ui.ItemCard, {
-                      key: u.id,
-                      glyph: "alert",
-                      tone: "amber",
-                      title: note.line,
-                      meta: [WORK_UPDATE_LABELS[u.kind] ?? u.kind, u.agent, uThread?.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
-                      children: open ? fullNote(u.body, session) : null,
-                      actions: [
-                        note.more ? h(ui.Button, { key: "note", size: "sm", variant: "subtle", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Show less" : "Show more") : null,
-                        uThread
-                          ? h(ui.Button, { key: "thread", size: "sm", variant: "subtle", onClick: () => openThreadOrEmbed(uThread) }, uThread.label || "Thread")
-                          : null,
-                        h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, u.kind === "blocker" ? "Sorted" : "Answer"),
-                      ],
-                    });
-                  })))
+                    return h(React.Fragment, { key: u.id },
+                      h(ui.Callout, {
+                        eyebrow: u.kind === "blocker" ? "Problem" : "Needs your answer",
+                        title: note.line,
+                        detail: [u.agent, uThread?.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
+                        action: h(ui.Actions, null,
+                          h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, u.kind === "blocker" ? "Sorted" : "Answer"),
+                          uThread ? h(ui.Button, { key: "thread", size: "sm", variant: "ghost", onClick: () => openThreadOrEmbed(uThread) }, uThread.label || "Thread") : null,
+                          note.more ? h(ui.Button, { key: "note", size: "sm", variant: "ghost", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Show less" : "Show more") : null),
+                      }),
+                      open ? h(ui.ContextBox, { label: u.kind === "blocker" ? "The whole problem" : "The whole question" }, fullNote(jobsWithoutIds(u.body), session)) : null);
+                  }))
               : null)
         : null,
       quickLink && quickLink === pendingThread
@@ -1408,7 +1398,7 @@ function jobsScreens(React, store, helpers = {}) {
               })))
         : null,
       // A run that published the report above would only say it again.
-      shownRun ? h(ui.Section, { title: "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
+      shownRun ? h(ui.Section, { title: pickedRun && pickedRun !== newestRun ? "This run" : "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
       reviewsNeedYou ? null : reviewsSection,
       // Multi-channel Buzz threads: deduplicated, highlights the open conversation, and keeps this Job pinned beside cross-channel jumps.
@@ -1484,12 +1474,12 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       linkButton,
       goalLabels.length > 0 && openTab
-        ? h(ui.Section, { title: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps", glyph: "radar" },
-            h(ui.ListGroup, null, ...goalLabels.map((goal) => h(ui.SelectRow, {
-              key: goal.id || goal.path,
-              title: goal.title,
-              onOpen: () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }),
-            }))))
+        ? h(ui.ListGroup, { label: goalLabels.length === 1 ? "Goal it helps" : "Goals it helps" }, ...goalLabels.map((goal) => h(ui.SelectRow, {
+            key: goal.id || goal.path,
+            avatar: h(ui.GlyphTile, { glyph: "radar", tone: "green" }),
+            title: goal.title,
+            onOpen: () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }),
+          })))
         : null,
       // Everything older in one place, closed until someone wants it.
       historyCount
@@ -1957,6 +1947,8 @@ function jobsScreens(React, store, helpers = {}) {
     const matchesWhose = (job) => !onlyMine || job.mine === true;
     const counts = jobsFilterCounts(goalJobs);
     const mineCount = goalJobs.filter((job) => job.mine === true).length;
+    const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
+    const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing) }) : null;
     const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
     const whose = knowsMine ? h(ui.FilterPills, {
@@ -2075,9 +2067,9 @@ function jobsScreens(React, store, helpers = {}) {
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
         goalFilterBanner,
         counts.all > 0
-          ? h(ui.Stack, { gap: 2 },
+          ? h(ui.Stack, { gap: 4 }, summary, h(ui.Stack, { gap: 2 },
               counts.all > 4 ? h(ui.SearchField, { width: "100%", label: "Search jobs", placeholder: "Search jobs", value: search, onChange: setSearch }) : null,
-              filters)
+              filters))
           : null,
         !data && state.loading ? h(ui.Skeleton, { layout: "list" })
           : !data && state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) })
@@ -2129,6 +2121,7 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New job"),
               h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkDraft(null) }, "Cancel")))
         : null,
+      summary,
       counts.all > 4
         ? h(ui.SearchField, { width: "100%", label: "Search jobs", placeholder: "Search jobs", value: search, onChange: setSearch })
         : null,

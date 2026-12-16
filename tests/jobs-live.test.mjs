@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { workStore, useWorkStore, workLiveReplies, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+const { workStore, useWorkStore, workLiveReplies, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
   .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
 const later = () => { let done; const wait = new Promise((resolve) => { done = resolve; }); return { wait, done }; };
 const goals = (...titles) => ({ businessId: "biz", goals: titles.map((title) => ({ id: title, path: `goals/${title}.md`, title, description: "A number", revision: 1, jobs: [] })), unlinkedJobs: [] });
@@ -88,7 +88,7 @@ test("a goal someone just saved appears in the open list by itself", async (t) =
   const store = workStore(async () => structuredClone(answer));
   const view = stage((React) => homeScreens(React, store).HomeView, { businessId: "biz" });
   view.draw(); await settle();
-  assert.match(words(view.draw()), /New goal.*Sell more A number No jobs yet/);
+  assert.match(words(view.draw()), /New goal No jobs yet Sell more A number/);
   answer = goals("Sell more", "Reach three million");
   t.mock.timers.tick(20_000); await settle();
   assert.match(words(view.draw()), /Reach three million/);
@@ -109,7 +109,7 @@ test("a link to a goal: one newer than the list is found, and a missing one says
   view.draw(); await settle(); view.draw(); await settle();
   assert.match(words(view.draw()), /This goal isn't here/);
   all(view.draw(), "button").find((b) => words(b) === "Show all goals").props.onClick();
-  assert.match(words(view.draw()), /New goal Sell more .*fresh /);
+  assert.match(words(view.draw()), /New goal .*Sell more .*fresh /);
   view.close();
 });
 

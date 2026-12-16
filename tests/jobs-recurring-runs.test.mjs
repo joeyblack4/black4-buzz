@@ -12,7 +12,7 @@ const mod = new Function(
   "panelUrlFor",
   [
     "kit/buzz-ui.js",
-    ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "job-edit-model", "job-edit-ui", "jobs-ui"].map((name) => `src/workspace/${name}.js`),
+    ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`),
   ]
     .map((path) => read(path).replace(/^import .*$/gm, "").replace(/^export /gm, ""))
     .concat("return { jobsScreens, jobsSanitizeLine, jobsFormatLocalTime, jobsRunOutcome, jobsListSubtitle, jobsRecurringStatus, jobsRunRowInfo };")
@@ -404,7 +404,7 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
       finishedAt: "2026-12-14T13:00:00Z" }));
     fullDetail.job.lastRun = failures[0];
     fullDetail.runs = [...failures.slice(0, 12), { ...savedRuns[0], summary: "Older successful run" }];
-    assert.match(words(draw()), /Last finished 9 hours ago/);
+    assert.match(words(draw()), /Last finished [^.]{4,20} 9 hours ago/);
     fullDetail.runs = failures;
     assert.match(words(draw()), /No completed run in the last 20 runs/);
     fullDetail.runs = savedRuns;

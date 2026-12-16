@@ -6035,6 +6035,65 @@ print(json.dumps({response_payload!r}))
         self.assertIn("review_inbox", prompt_text)
         self.assertIn("start_next_standing_run", prompt_text)
 
+    DUE = {"ok": True, "result": {"structuredContent": {"data": {
+        "due": True,
+        "dueJobs": [{"id": "sw_demo", "name": "Morning orders", "slotAt": "2026-12-15T14:40:00.000Z", "businessIds": ["biz-meadowlark"], "private": False}],
+        "actionableReviews": 0, "reviewBusinessIds": [], "nextSlotAt": None,
+    }}}}
+
+    def test_a_reply_written_together_with_an_update_is_heard_at_once(self):
+        """claude-agent-acp sends an update and then the reply, often in one
+        write. The reply must not wait in a buffer until the turn's time is up."""
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        write_exe(self.a.BIN / "claude-agent-acp", f"""#!{PY}
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    result = {{"initialize": {{"protocolVersion": 1}}, "session/new": {{"sessionId": "s1", "modes": {{"availableModes": [{{"id": "bypassPermissions"}}]}}}},
+              "session/prompt": {{"stopReason": "end_turn"}}}}.get(m["method"], {{}})
+    update = json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s1"}}}})
+    sys.stdout.write(update + "\\n" + json.dumps({{"jsonrpc": "2.0", "id": m["id"], "result": result}}) + "\\n")
+    sys.stdout.flush()
+""")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        self.a.SCHEDULE_TURN_TIMEOUT = 20
+        started = time.time()
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["lastOutcome"], "ok", state)
+        self.assertLess(time.time() - started, 10)
+
+    def test_a_setup_step_without_an_answer_leaves_the_turn_its_time(self):
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        write_exe(self.a.BIN / "claude-agent-acp", f"""#!{PY}
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["method"] == "session/set_mode": continue
+    result = {{"initialize": {{"protocolVersion": 1}}, "session/new": {{"sessionId": "s1", "modes": {{"availableModes": [{{"id": "bypassPermissions"}}]}}}},
+              "session/prompt": {{"stopReason": "end_turn"}}}}.get(m["method"], {{}})
+    print(json.dumps({{"jsonrpc": "2.0", "id": m["id"], "result": result}}), flush=True)
+""")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        self.a.SCHEDULE_TURN_TIMEOUT, self.a.SCHEDULE_SETUP_TIMEOUT = 20, 1
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["lastOutcome"], "ok", state)
+
+    def test_pipe_lines_joins_split_lines_and_reports_the_end(self):
+        read, write = os.pipe()
+        with os.fdopen(read, "rb") as stream:
+            lines = self.a.PipeLines(stream)
+            self.assertIsNone(lines.next(0.05))
+            os.write(write, b"one\ntwo\nthr")
+            self.assertEqual([lines.next(1), lines.next(1)], [b"one\n", b"two\n"])
+            self.assertIsNone(lines.next(0.05), "half a line is not a line yet")
+            os.write(write, b"ee\nlast")
+            os.close(write)
+            self.assertEqual([lines.next(1), lines.next(1), lines.next(1)], [b"three\n", b"last", b""])
+
     def test_zero_token_wake_keeps_buzz_acp_lazy_and_preserves_custom_heartbeat(self):
         self.sign_in()
         self.install_fake_mcp({"ok": True, "result": {"structuredContent": {"data": {"due": False}}}})

@@ -12,6 +12,7 @@ const QA_HEX = /^[0-9a-f]{64}$/;
 
 function qaActTools(k) {
   const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse, refs } = k;
+  const sameCommunity = k.sameCommunity ?? (() => true);
   const view = doc?.defaultView ?? globalThis;
   const upOf = (el) => el?.parentElement ?? el?.parent ?? null;
   const inside = (outer, el) => { for (let up = el; up; up = upOf(up)) if (up === outer) return true; return false; };
@@ -106,7 +107,9 @@ function qaActTools(k) {
         const before = target.scrollTop ?? 0;
         target.scrollBy({ top: Number(value) || 200 });
         fire(target, "scroll", "Event", { bubbles: false });
-        return { scrolled: true, before: Math.round(before), after: Math.round(target.scrollTop ?? 0) };
+        const after = Math.round(target.scrollTop ?? 0);
+        // A real browser gives every element scrollBy, so only movement counts as a scroll.
+        return { scrolled: after !== Math.round(before), before: Math.round(before), after };
       }
       case "key": { const chord = parseChord(value); for (const type of ["keydown", "keypress", "keyup"]) fire(el, type, "KeyboardEvent", chord); return { key: chord.key, metaKey: chord.metaKey, ctrlKey: chord.ctrlKey, altKey: chord.altKey, shiftKey: chord.shiftKey }; }
       default:
@@ -279,6 +282,7 @@ function qaActTools(k) {
         if (!held.ok) return block(client, held.denied);
         const active = policy.session();
         if (active.mode === "ui") return block(client, "mode_forbids_chat");
+        if (!sameCommunity()) return block(client, "community_changed", {}, "chat_send");
         const text = String(args.text ?? "").trim();
         if (!text) return block(client, "text_required");
         if (/@\S/.test(text) || /nostr:(npub|nprofile)1/i.test(text)) return block(client, "mention_in_text", {}, "chat_send");
@@ -294,7 +298,7 @@ function qaActTools(k) {
           mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
         }, options());
         if (!allowed.ok) return refuse(allowed);
-        const current = () => policy.holds(client, sessionId, options()).ok && chatGrant(channelId, sender, mentions).ok
+        const current = () => policy.holds(client, sessionId, options()).ok && sameCommunity() && chatGrant(channelId, sender, mentions).ok
           && mentions.every((key) => policy.settings().allowedTargetAgentPubkeys.includes(key))
           && String(client?.pubkey ?? client?.key ?? "").toLowerCase() === sender;
         let event;
@@ -318,6 +322,7 @@ function qaActTools(k) {
         const sessionId = args.sessionId;
         const held = policy.holds(client, sessionId, options());
         if (!held.ok) return refuse(held);
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         const active = policy.session();
         if (active.mode === "ui") return refuse({ denied: "mode_forbids_chat" });
         if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
@@ -333,6 +338,7 @@ function qaActTools(k) {
         // Ask again once the query is back: the caller, the viewer and the allowlist as they are now.
         const still = policy.holds(client, sessionId, options());
         if (!still.ok) return refuse(still);
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         if (viewer() !== viewerBefore) return refuse({ denied: "viewer_changed" });
         if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
         const nowAuthors = policy.settings().allowedTargetAgentPubkeys;

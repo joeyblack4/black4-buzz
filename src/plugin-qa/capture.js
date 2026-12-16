@@ -52,11 +52,13 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
     if (QA_DROP.has(tag)) return null;
     const box = orig.getBoundingClientRect?.() ?? { width: 0, height: 0 };
     const imageInput = tag === "INPUT" && String(orig.getAttribute?.("type") ?? "").toLowerCase() === "image";
-    if (QA_OPAQUE.has(tag) || imageInput) {
+    // Buzz draws live pages (review and report previews) as a div with data-browser-session under a native view.
+    const browserView = orig.getAttribute?.("data-browser-session") != null;
+    if (QA_OPAQUE.has(tag) || imageInput || browserView) {
       report.media += 1;
-      if (QA_EMBEDDED.has(tag)) report.embeddedViews += 1;
+      if (QA_EMBEDDED.has(tag) || browserView) report.embeddedViews += 1;
       const stand = doc.createElement("div");
-      stand.setAttribute("data-qa-placeholder", tag.toLowerCase());
+      stand.setAttribute("data-qa-placeholder", browserView ? "live-page" : tag.toLowerCase());
       // Keep where the media sat (position, flex, grid), so the grey box covers the same spot.
       const computed = view?.getComputedStyle?.(orig);
       const kept = inlineStyles ? qaInlineStyle(computed).css : "";

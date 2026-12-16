@@ -673,6 +673,7 @@ export function createQaTools(policy, host) {
   tools.push(...qaActTools({
     policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
     refs: () => refs, dropRefs, current, scopeOfRoute,
+    sameCommunity: () => !pinnedOrigin || originNow() === pinnedOrigin,
   }));
 
   function viewerScope() {

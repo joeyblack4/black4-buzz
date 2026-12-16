@@ -21997,6 +21997,14 @@ function workAgentDirectory(ctx) {
 
 const WORK_REFRESH_MS = 20 * 1000;
 
+/** What a screen read counts as current for a minute: opening it later reads it again, with the last answer on screen
+ * meanwhile. Agents and other people change these while Buzz stays open for days. `seen(key)` after each good read. */
+const SCREEN_CURRENT_MS = 60 * 1000;
+function screenAge(now = () => Date.now()) {
+  const at = new Map();
+  return { seen(key) { at.set(key, now()); }, current: (key) => at.has(key) && now() - at.get(key) < SCREEN_CURRENT_MS };
+}
+
 /** Keep an open screen current: agents add goals and move jobs while a person is
  * looking. Reads at once, then every 20 s and on coming back to the window, only while visible. */
 function useWorkRefresh(React, refresh, deps) {
@@ -22433,7 +22441,8 @@ function skillsParseNeeds(raw) {
 // skill file reads (get_skill_file), business notes (save_skill_note), and
 // business/team skill create, edit and archive (save_skill, archive_skill).
 
-function skillsDetailStore(call, workStore) {
+function skillsDetailStore(call, workStore, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -22463,12 +22472,13 @@ function skillsDetailStore(call, workStore) {
     if (!businessId || !name) return null;
     const key = skillKey(businessId, name);
     const cached = skillsCache.get(key);
-    if (!force && cached?.data && !cached.error) return cached.data;
+    if (!force && cached?.data && !cached.error && age.current(key)) return cached.data;
     return dedup(`skill:${key}`, async () => {
       skillsCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
       emit();
       try {
         const data = await invoke("get_skill", { businessId, name });
+        age.seen(key);
         skillsCache.set(key, { data, loading: false, error: null });
         emit();
         return data;
@@ -22484,12 +22494,13 @@ function skillsDetailStore(call, workStore) {
     if (!businessId || !name || !path) return null;
     const key = fileKey(businessId, name, path);
     const cached = filesCache.get(key);
-    if (!force && cached?.data && !cached.error) return cached.data;
+    if (!force && cached?.data && !cached.error && age.current(key)) return cached.data;
     return dedup(`file:${key}`, async () => {
       filesCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
       emit();
       try {
         const data = await invoke("get_skill_file", { businessId, name, path });
+        age.seen(key);
         filesCache.set(key, { data, loading: false, error: null });
         emit();
         return data;
@@ -22903,7 +22914,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                 selected: openFile === file.path,
                 onOpen: () => setOpenFile(openFile === file.path ? null : file.path),
               }))),
-            openFile && fileState?.loading ? h(ui.Skeleton, { layout: "detail" }) : null,
+            openFile && fileState?.loading && !fileState.data ? h(ui.Skeleton, { layout: "detail" }) : null,
             openFile && fileState?.error ? h(ui.Failure, { message: fileState.error, retry: () => void detailStore.loadSkillFile(businessId, item.name, openFile, { force: true }).catch(() => {}) }) : null,
             openFile && fileState?.data
               ? (fileState.data.encoding === "utf8"
@@ -23233,7 +23244,8 @@ function activityActorLine(item) {
 // ---- Agent Activity: reactive store -----------------------------------------
 // Reads live business agent activity via `get_agent_activity` with cursor pagination.
 
-function activityStore(call) {
+function activityStore(call, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const byBusiness = new Map();
   let revision = 0;
@@ -23252,10 +23264,11 @@ function activityStore(call) {
     if (!businessId) return;
     const current = stateOf(businessId);
     if (current.loading) return;
-    if (!force && current.data && !current.error) return;
+    if (!force && current.data && !current.error && age.current(businessId)) return;
     patch(businessId, { loading: true, error: null });
     try {
       const data = panelUnwrap(await call("get_agent_activity", { businessId }));
+      age.seen(businessId);
       patch(businessId, {
         data,
         events: Array.isArray(data?.events) ? data.events : [],
@@ -26857,7 +26870,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     if (!businessId || !path) return null;
     const key = docKey(businessId, path);
     const cached = docsCache.get(key);
-    if (!force && cached?.doc && !cached.error) return cached.doc;
+    if (!force && cached?.doc && !cached.error && (now() - cached.loadedAt) < CONTEXT_INDEX_TTL_MS) return cached.doc;
     return dedup(`doc:${key}`, async () => {
       setBounded(docsCache, key, { doc: cached?.doc ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_DOCS_CACHE_MAX);
       emit();
@@ -31228,7 +31241,7 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
  * the person is away in their browser finishing one of these. */
 function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0, stopped = false;
-  const listeners = new Set(), businesses = new Map();
+  const listeners = new Set(), businesses = new Map(), age = screenAge(now);
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
@@ -31250,28 +31263,28 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
 
   const loadConnections = (businessId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if (s.connections && !force) return Promise.resolve();
+    if (s.connections && !force && age.current(`connections:${businessId}`)) return Promise.resolve();
     return once(`connections:${businessId}`, force, async () => {
       s.loading = true; emit();
       try {
         const data = await ask("get_business_connections", { businessId });
         if (!Array.isArray(data?.connections)) throw new Error("Black 4 couldn't read this business's tools.");
-        s.connections = data.connections; s.error = null;
+        s.connections = data.connections; s.error = null; age.seen(`connections:${businessId}`);
       } catch (error) { s.error = toolsProblem(error); }
       finally { s.loading = false; }
     });
   };
   const loadGoogle = (businessId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if ((s.google || s.googleOff) && !force) return Promise.resolve();
+    if ((s.google || s.googleOff) && !force && age.current(`google:${businessId}`)) return Promise.resolve();
     return once(`google:${businessId}`, force, async () => {
       try {
         const data = await ask("list_treg_resources", { businessId });
         if (!Array.isArray(data?.logins)) throw new Error("Black 4 couldn't read the Google sign-ins.");
-        s.google = data.logins; s.googleOff = false; s.googleError = null;
+        s.google = data.logins; s.googleOff = false; s.googleError = null; age.seen(`google:${businessId}`);
       } catch (error) {
         // Off is an answer, not a failure: the business simply has no Google sign-ins here.
-        if ((error?.serverCode ?? error?.code) === "treg_not_enabled") { s.google = null; s.googleOff = true; s.googleError = null; }
+        if ((error?.serverCode ?? error?.code) === "treg_not_enabled") { s.google = null; s.googleOff = true; s.googleError = null; age.seen(`google:${businessId}`); }
         else s.googleError = toolsProblem(error);
       }
     });
@@ -31297,10 +31310,10 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
   const loadPeople = (businessId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if (s.people && !force) return Promise.resolve();
+    if (s.people && !force && age.current(`people:${businessId}`)) return Promise.resolve();
     return once(`people:${businessId}`, force, async () => {
       s.peopleError = null;
-      try { s.people = await ask("list_customer_access", { businessId }); }
+      try { s.people = await ask("list_customer_access", { businessId }); age.seen(`people:${businessId}`); }
       catch (error) { s.peopleError = toolsProblem(error); }
     });
   };
@@ -31926,7 +31939,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const state = store.stateOf(businessId);
     const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : apps && params.section === "apps" ? { section: "apps" } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
-    React.useEffect(() => { if (permissions.view) void store.load(businessId, { manage: permissions.manage }); }, [businessId]);
+    // A tool can stop working while this is open, so it keeps looking.
+    useWorkRefresh(React, () => (permissions.view ? store.load(businessId, { manage: permissions.manage }) : undefined), [businessId]);
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({ editing: false, getParams: () => place });
@@ -32056,7 +32070,8 @@ function appsActionsList(actions) {
 // ---- Business Apps (Managed Apps): reactive store ---------------------------
 // Reads and operates business managed apps via `inspect_managed_app` and `recover_managed_app`.
 
-function appsStore(call) {
+function appsStore(call, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const byBusiness = new Map();
   let revision = 0;
@@ -32075,10 +32090,11 @@ function appsStore(call) {
     if (!businessId) return;
     const current = stateOf(businessId);
     if (current.loading) return;
-    if (!force && current.apps && !current.error) return;
+    if (!force && current.apps && !current.error && age.current(businessId)) return;
     patch(businessId, { loading: true, error: null });
     try {
       const res = panelUnwrap(await call("inspect_managed_app", { businessId }));
+      age.seen(businessId);
       patch(businessId, { apps: appsListNormalized(res), loading: false, error: null });
     } catch (error) {
       patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not load business apps.") });
@@ -32090,13 +32106,14 @@ function appsStore(call) {
     const current = stateOf(businessId);
     const existing = current.details.get(pluginId);
     if (existing?.loading) return;
-    if (!force && !after && existing?.data && !existing.error) return;
+    if (!force && !after && existing?.data && !existing.error && age.current(`${businessId}:${pluginId}`)) return;
     const nextDetails = new Map(current.details);
     nextDetails.set(pluginId, { data: existing?.data ?? null, loading: true, error: null });
     patch(businessId, { details: nextDetails });
     try {
       const data = panelUnwrap(await call("inspect_managed_app", { businessId, pluginId, ...(after ? { after } : {}) }));
       const updated = new Map(stateOf(businessId).details);
+      age.seen(`${businessId}:${pluginId}`);
       updated.set(pluginId, { data, loading: false, error: null });
       patch(businessId, { details: updated });
     } catch (error) {
@@ -33114,7 +33131,8 @@ function explorerQueryScreens(React, store) {
 // ---- Data Explorer: reactive store ------------------------------------------
 // Reads live warehouse datasets and table schemas via `inspect_warehouse`.
 
-function explorerStore(call) {
+function explorerStore(call, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const byBusiness = new Map();
   let revision = 0;
@@ -33133,12 +33151,13 @@ function explorerStore(call) {
     if (!businessId) return;
     const current = stateOf(businessId);
     if (current.loading) return;
-    if (!force && current.datasets && !current.error) return;
+    if (!force && current.datasets && !current.error && age.current(businessId)) return;
     patch(businessId, { loading: true, error: null });
     try {
       const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", compact: true }));
       const payload = res?.result ?? res?.answer ?? res;
       const datasets = Array.isArray(payload?.datasets) ? payload.datasets : [];
+      age.seen(businessId);
       patch(businessId, { datasets, dataAccess: payload?.dataAccess ?? null, loading: false, error: null });
     } catch (error) {
       patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
@@ -33150,7 +33169,7 @@ function explorerStore(call) {
     const current = stateOf(businessId);
     const existing = current.details.get(datasetName);
     if (existing?.loading) return;
-    if (!force && existing?.dataset && !existing.error) return;
+    if (!force && existing?.dataset && !existing.error && age.current(`${businessId}:${datasetName}`)) return;
     const nextMap = new Map(current.details);
     nextMap.set(datasetName, { dataset: existing?.dataset ?? null, loading: true, error: null });
     patch(businessId, { details: nextMap });
@@ -33159,11 +33178,12 @@ function explorerStore(call) {
       const payload = res?.result ?? res?.answer ?? res;
       const found = Array.isArray(payload?.datasets) ? payload.datasets.find((d) => d?.name === datasetName) ?? payload.datasets[0] ?? null : null;
       const updated = new Map(stateOf(businessId).details);
+      if (found) age.seen(`${businessId}:${datasetName}`);
       updated.set(datasetName, { dataset: found, loading: false, error: found ? null : "Table details unavailable." });
       patch(businessId, { details: updated });
     } catch (error) {
       const updated = new Map(stateOf(businessId).details);
-      updated.set(datasetName, { dataset: null, loading: false, error: String(error?.message ?? error ?? "Could not load table columns.") });
+      updated.set(datasetName, { dataset: existing?.dataset ?? null, loading: false, error: String(error?.message ?? error ?? "Could not load table columns.") });
       patch(businessId, { details: updated });
     }
   }
@@ -33906,7 +33926,7 @@ const YOU_POLL_MS = 4000, YOU_PROVIDER_DOWN_MS = 15_000, YOU_SIGNIN_MS = 10 * 60
 function youTabStore(call, { email = null, keysChanged = () => {}, pending = new Map(), now = () => Date.now(),
   wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0;
-  const listeners = new Set(), inflight = new Map();
+  const listeners = new Set(), inflight = new Map(), age = screenAge(now);
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
     profile: null, profileError: null, signIn: null, busy: null, notice: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
@@ -33915,10 +33935,10 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   const read = async (kind, force, run) => {
     const running = inflight.get(kind);
     if (running && !force) return running;
-    if (state[kind] && !force) return undefined;
+    if (state[kind] && !force && age.current(kind)) return undefined;
     const job = (async () => {
       await running?.catch(() => {});
-      try { state[kind] = await run(); state[`${kind}Error`] = null; }
+      try { state[kind] = await run(); state[`${kind}Error`] = null; age.seen(kind); }
       catch (error) { state[`${kind}Error`] = youProblem(error); }
     })();
     inflight.set(kind, job);
@@ -35336,7 +35356,8 @@ function accessTimezoneProblem(tz) {
 // ---- Black 4 Company Access: reactive store for groups, data areas & log ----
 // Uses Core's scoped workspaceCall (`call(name, args)`).
 
-function companyAccessStore(call, { companyStore = null } = {}) {
+function companyAccessStore(call, { companyStore = null, now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const businesses = new Map();
   let revision = 0;
@@ -35374,7 +35395,7 @@ function companyAccessStore(call, { companyStore = null } = {}) {
   async function load(businessId, { force = false } = {}) {
     if (!businessId) return;
     const s = stateOf(businessId);
-    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError) return;
+    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError && age.current(businessId)) return;
     const read = ++s.reading;
     s.accessError = null;
     s.dataAccessError = null;
@@ -35384,6 +35405,7 @@ function companyAccessStore(call, { companyStore = null } = {}) {
       ask("get_data_access", { businessId }),
     ]);
     if (read !== s.reading) return;
+    if (accRes.status === "fulfilled" && dataRes.status === "fulfilled") age.seen(businessId);
     if (accRes.status === "fulfilled") { s.access = accRes.value; s.accessError = null; }
     else s.accessError = errText(accRes.reason);
     if (dataRes.status === "fulfilled") { s.dataAccess = dataRes.value; s.dataAccessError = null; }

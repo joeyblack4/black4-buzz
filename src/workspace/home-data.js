@@ -394,6 +394,14 @@ function workAgentDirectory(ctx) {
 
 const WORK_REFRESH_MS = 20 * 1000;
 
+/** What a screen read counts as current for a minute: opening it later reads it again, with the last answer on screen
+ * meanwhile. Agents and other people change these while Buzz stays open for days. `seen(key)` after each good read. */
+const SCREEN_CURRENT_MS = 60 * 1000;
+function screenAge(now = () => Date.now()) {
+  const at = new Map();
+  return { seen(key) { at.set(key, now()); }, current: (key) => at.has(key) && now() - at.get(key) < SCREEN_CURRENT_MS };
+}
+
 /** Keep an open screen current: agents add goals and move jobs while a person is
  * looking. Reads at once, then every 20 s and on coming back to the window, only while visible. */
 function useWorkRefresh(React, refresh, deps) {

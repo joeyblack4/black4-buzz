@@ -8,7 +8,7 @@ const YOU_POLL_MS = 4000, YOU_PROVIDER_DOWN_MS = 15_000, YOU_SIGNIN_MS = 10 * 60
 function youTabStore(call, { email = null, keysChanged = () => {}, pending = new Map(), now = () => Date.now(),
   wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0;
-  const listeners = new Set(), inflight = new Map();
+  const listeners = new Set(), inflight = new Map(), age = screenAge(now);
   const state = { me: null, meError: null, keys: null, keysError: null, agents: null, agentsError: null,
     profile: null, profileError: null, signIn: null, busy: null, notice: null };
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
@@ -17,10 +17,10 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
   const read = async (kind, force, run) => {
     const running = inflight.get(kind);
     if (running && !force) return running;
-    if (state[kind] && !force) return undefined;
+    if (state[kind] && !force && age.current(kind)) return undefined;
     const job = (async () => {
       await running?.catch(() => {});
-      try { state[kind] = await run(); state[`${kind}Error`] = null; }
+      try { state[kind] = await run(); state[`${kind}Error`] = null; age.seen(kind); }
       catch (error) { state[`${kind}Error`] = youProblem(error); }
     })();
     inflight.set(kind, job);

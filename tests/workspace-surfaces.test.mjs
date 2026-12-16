@@ -10,6 +10,7 @@ function loadWorkspaceHelpers() {
   const code = [
     read("kit/buzz-ui.js"),
     "const panelUnwrap = (x) => x?.data ?? x;",
+    read("src/workspace/home-data.js").replace(/^export /gm, ""),
     read("src/workspace/activity-model.js"),
     read("src/workspace/activity-data.js"),
     read("src/workspace/activity-ui.js"),

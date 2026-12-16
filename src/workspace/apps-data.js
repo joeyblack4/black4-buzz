@@ -1,7 +1,8 @@
 // ---- Business Apps (Managed Apps): reactive store ---------------------------
 // Reads and operates business managed apps via `inspect_managed_app` and `recover_managed_app`.
 
-function appsStore(call) {
+function appsStore(call, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const byBusiness = new Map();
   let revision = 0;
@@ -20,10 +21,11 @@ function appsStore(call) {
     if (!businessId) return;
     const current = stateOf(businessId);
     if (current.loading) return;
-    if (!force && current.apps && !current.error) return;
+    if (!force && current.apps && !current.error && age.current(businessId)) return;
     patch(businessId, { loading: true, error: null });
     try {
       const res = panelUnwrap(await call("inspect_managed_app", { businessId }));
+      age.seen(businessId);
       patch(businessId, { apps: appsListNormalized(res), loading: false, error: null });
     } catch (error) {
       patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not load business apps.") });
@@ -35,13 +37,14 @@ function appsStore(call) {
     const current = stateOf(businessId);
     const existing = current.details.get(pluginId);
     if (existing?.loading) return;
-    if (!force && !after && existing?.data && !existing.error) return;
+    if (!force && !after && existing?.data && !existing.error && age.current(`${businessId}:${pluginId}`)) return;
     const nextDetails = new Map(current.details);
     nextDetails.set(pluginId, { data: existing?.data ?? null, loading: true, error: null });
     patch(businessId, { details: nextDetails });
     try {
       const data = panelUnwrap(await call("inspect_managed_app", { businessId, pluginId, ...(after ? { after } : {}) }));
       const updated = new Map(stateOf(businessId).details);
+      age.seen(`${businessId}:${pluginId}`);
       updated.set(pluginId, { data, loading: false, error: null });
       patch(businessId, { details: updated });
     } catch (error) {

@@ -8,7 +8,7 @@ const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 3
  * the person is away in their browser finishing one of these. */
 function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0, stopped = false;
-  const listeners = new Set(), businesses = new Map();
+  const listeners = new Set(), businesses = new Map(), age = screenAge(now);
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
@@ -30,28 +30,28 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
 
   const loadConnections = (businessId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if (s.connections && !force) return Promise.resolve();
+    if (s.connections && !force && age.current(`connections:${businessId}`)) return Promise.resolve();
     return once(`connections:${businessId}`, force, async () => {
       s.loading = true; emit();
       try {
         const data = await ask("get_business_connections", { businessId });
         if (!Array.isArray(data?.connections)) throw new Error("Black 4 couldn't read this business's tools.");
-        s.connections = data.connections; s.error = null;
+        s.connections = data.connections; s.error = null; age.seen(`connections:${businessId}`);
       } catch (error) { s.error = toolsProblem(error); }
       finally { s.loading = false; }
     });
   };
   const loadGoogle = (businessId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if ((s.google || s.googleOff) && !force) return Promise.resolve();
+    if ((s.google || s.googleOff) && !force && age.current(`google:${businessId}`)) return Promise.resolve();
     return once(`google:${businessId}`, force, async () => {
       try {
         const data = await ask("list_treg_resources", { businessId });
         if (!Array.isArray(data?.logins)) throw new Error("Black 4 couldn't read the Google sign-ins.");
-        s.google = data.logins; s.googleOff = false; s.googleError = null;
+        s.google = data.logins; s.googleOff = false; s.googleError = null; age.seen(`google:${businessId}`);
       } catch (error) {
         // Off is an answer, not a failure: the business simply has no Google sign-ins here.
-        if ((error?.serverCode ?? error?.code) === "treg_not_enabled") { s.google = null; s.googleOff = true; s.googleError = null; }
+        if ((error?.serverCode ?? error?.code) === "treg_not_enabled") { s.google = null; s.googleOff = true; s.googleError = null; age.seen(`google:${businessId}`); }
         else s.googleError = toolsProblem(error);
       }
     });
@@ -77,10 +77,10 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
   const loadPeople = (businessId, { force = false } = {}) => {
     const s = stateOf(businessId);
-    if (s.people && !force) return Promise.resolve();
+    if (s.people && !force && age.current(`people:${businessId}`)) return Promise.resolve();
     return once(`people:${businessId}`, force, async () => {
       s.peopleError = null;
-      try { s.people = await ask("list_customer_access", { businessId }); }
+      try { s.people = await ask("list_customer_access", { businessId }); age.seen(`people:${businessId}`); }
       catch (error) { s.peopleError = toolsProblem(error); }
     });
   };

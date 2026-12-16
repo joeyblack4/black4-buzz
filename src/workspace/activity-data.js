@@ -1,7 +1,8 @@
 // ---- Agent Activity: reactive store -----------------------------------------
 // Reads live business agent activity via `get_agent_activity` with cursor pagination.
 
-function activityStore(call) {
+function activityStore(call, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const byBusiness = new Map();
   let revision = 0;
@@ -20,10 +21,11 @@ function activityStore(call) {
     if (!businessId) return;
     const current = stateOf(businessId);
     if (current.loading) return;
-    if (!force && current.data && !current.error) return;
+    if (!force && current.data && !current.error && age.current(businessId)) return;
     patch(businessId, { loading: true, error: null });
     try {
       const data = panelUnwrap(await call("get_agent_activity", { businessId }));
+      age.seen(businessId);
       patch(businessId, {
         data,
         events: Array.isArray(data?.events) ? data.events : [],

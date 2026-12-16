@@ -227,10 +227,10 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    connect: (businessId, { catalogId, connectionId, label, answer = null }) => change(businessId, `connect:${catalogId}`, async () => {
+    connect: (businessId, { catalogId, connectionId, label, answer = null, worksAs = null }) => change(businessId, `connect:${catalogId}`, async () => {
       const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
       // A reconnect keeps the site, repository or org it already has, so it carries no answer.
-      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer } : {};
+      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer, ...(question.ways && worksAs ? { [question.ways.key]: worksAs } : {}) } : {};
       const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
       return begin(businessId, { label, catalogId, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),

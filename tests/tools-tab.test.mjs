@@ -199,6 +199,13 @@ test("the answer goes with the call that takes it, and is still there after Buzz
   await force.run();
   assert.equal(force.named("start_connection")[0].salesforceEnvironment, "sandbox");
   assert.equal("salesforceEnvironment" in force.named("finalize_connection")[0], false);
+  assert.equal("salesforceAuthFlow" in force.named("start_connection")[0], false, "not said unless it was asked");
+  const app = rig(answers);
+  await app.store.connect("larkfield", { catalogId: "catalog-salesforce", label: "Salesforce", answer: "production", worksAs: "client_credentials" });
+  assert.deepEqual(app.named("start_connection"), [{ businessId: "larkfield", catalogId: "catalog-salesforce", salesforceEnvironment: "production", salesforceAuthFlow: "client_credentials" }]);
+  const { setup } = toolsQuestion("catalog-salesforce");
+  assert.match(setup("client_credentials").steps.join(" "), /Client Credentials Flow.*Run As/);
+  assert.match(setup("browser").steps.join(" "), /refresh_token/);
   const again = rig(answers);
   await again.store.connect("larkfield", { catalogId: "catalog-jira", connectionId: "c1", label: "Jira" });
   await again.run();

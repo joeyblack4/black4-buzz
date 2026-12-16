@@ -31388,7 +31388,17 @@ const TOOLS_QUESTIONS = Object.freeze({
     read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9][a-z0-9-]{0,62})(?:(?:\.cdn)?\.prismic\.io(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? name.toLowerCase() : null; } },
   "catalog-salesforce": { key: "salesforceEnvironment", at: "start", label: "Which Salesforce is it?", choices: [
     { id: "production", title: "Live", description: "The org your company works in." },
-    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }] },
+    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }],
+    // Either way goes through an app in the company's own Salesforce, so its admin has something to do first.
+    ways: { key: "salesforceAuthFlow", label: "Who should agents work as?", choices: [
+      { id: "browser", title: "Whoever signs in", description: "Someone signs in to Salesforce on the next page." },
+      { id: "client_credentials", title: "A user your admin picks", description: "Nobody signs in. The app itself is trusted." }] },
+    setup: (way) => ({ whoCanCreate: "A Salesforce admin, once.", steps: [
+      "In Salesforce Setup, open External Client App Manager and make an app named Black 4. Set Distribution State to Local.",
+      way === "client_credentials"
+        ? "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scope api. Turn on Client Credentials Flow, then under Policies set Run As to the user agents should work as. Give that user only the access agents need."
+        : "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scopes api, id, openid and refresh_token. Require the secret for the Web Server and Refresh Token flows.",
+      "Connect below. On the page that opens, enter the app's Consumer Key as Client ID, its Consumer Secret as Client Secret, and your Salesforce address as Hostname, such as yourcompany.my.salesforce.com. A new app can take 30 minutes to start working."] }) },
 });
 /** What a new sign-in to this tool has to know first, or null. */
 export const toolsQuestion = (catalogId) => TOOLS_QUESTIONS[catalogId] ?? null;
@@ -31792,10 +31802,10 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    connect: (businessId, { catalogId, connectionId, label, answer = null }) => change(businessId, `connect:${catalogId}`, async () => {
+    connect: (businessId, { catalogId, connectionId, label, answer = null, worksAs = null }) => change(businessId, `connect:${catalogId}`, async () => {
       const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
       // A reconnect keeps the site, repository or org it already has, so it carries no answer.
-      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer } : {};
+      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer, ...(question.ways && worksAs ? { [question.ways.key]: worksAs } : {}) } : {};
       const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
       return begin(businessId, { label, catalogId, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),
@@ -32115,7 +32125,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
   }
 
   function AddTool({ businessId, state, open, show, connect, connectGoogle, openExternal }) {
-    const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null), [given, setGiven] = React.useState("");
+    const [query, setQuery] = React.useState(""), [chosen, setChosen] = React.useState(null), [given, setGiven] = React.useState(""), [worksAs, setWorksAs] = React.useState("");
     React.useEffect(() => { void store.loadCatalog(businessId); }, [businessId]);
     if (state.catalogError) return h(ui.Failure, { message: state.catalogError, retry: () => store.loadCatalog(businessId, { force: true }) });
     if (!state.catalog || !state.connections) return h(ui.Skeleton, { layout: "list" });
@@ -32125,23 +32135,28 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     // A key the tool didn't accept still leaves a connection, which takes the tool off this list; its form stays open.
     const picked = tools.find((tool) => tool.catalogId === chosen?.catalogId) ?? (chosen?.key ? chosen : undefined);
     if (picked) {
-      const another = h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { setChosen(null); setGiven(""); } }, "Choose another");
+      const another = h(ui.Button, { variant: "ghost", disabled: !!state.busy, onClick: () => { setChosen(null); setGiven(""); setWorksAs(""); } }, "Choose another");
       const typed = store.canTakeKeys && (picked.way === "key" || chosen?.key);
-      const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given);
-      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value });
+      const question = picked.way === "signin" ? toolsQuestion(picked.catalogId) : null, answer = toolsAnswer(picked.catalogId, given), ways = question?.ways ?? null;
+      const ready = !question || (!!answer.value && (!ways || !!worksAs));
+      const start = () => picked.provider ? connectGoogle(picked) : picked.way !== "signin" ? openExternal(toolsWebUrl(businessId, picked.catalogId)) : connect({ ...picked, answer: answer.value, ...(ways ? { worksAs } : {}) });
       return h(ui.Stack, { gap: 4 },
         h(ui.Group, null, h(ui.Row, { icon: mark(picked.catalogId, picked.label, picked.name), title: picked.label,
-          description: picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : "You'll sign in on their site, then come back here.") })),
+          description: picked.what ?? (typed ? "You'll make a key on their site and enter it here." : picked.way !== "signin" ? "Finish this one in your browser." : question?.setup ? "An admin sets this up in your own org, then you connect it here." : "You'll sign in on their site, then come back here.") })),
         typed ? h(KeyForm, { key: picked.catalogId, businessId, state, tool: picked, openExternal, onDone: (id) => show({ tool: id }), other: another }) : h(React.Fragment, null,
-        h(Steps, { setup: picked.setup }),
+        question?.setup ? null : h(Steps, { setup: picked.setup }),
         !question || state.signIn ? null : question.choices
           ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: question.label }),
               h(ui.ChoiceCards, { label: question.label, value: given, options: question.choices, disabled: !!state.busy, onChange: setGiven }))
           : h(ui.TextField, { label: question.label, rows: 1, maxLength: 200, value: given, placeholder: question.placeholder, description: question.why,
               error: answer.problem ?? undefined, disabled: !!state.busy, onChange: setGiven }),
+        !ways || state.signIn ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: ways.label }),
+          h(ui.ChoiceCards, { label: ways.label, value: worksAs, options: ways.choices, disabled: !!state.busy, onChange: setWorksAs })),
+        // What to do differs by the answer. It stays up while the sign-in page is open, since that page asks for it.
+        question?.setup && worksAs ? h(Steps, { setup: question.setup(worksAs) }) : null,
         h(ui.Actions, null,
           // While a sign-in is open in the browser, its card above is what to do next.
-          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || (!!question && !answer.value), loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
+          state.signIn ? null : h(ui.Button, { variant: "prominent", disabled: !!state.busy || !ready, loading: !!state.busy, onClick: start }, picked.way !== "signin" ? "Continue in browser" : `Connect ${picked.label}`),
           store.canTakeKeys && toolsTakesKey(picked) && !state.signIn ? small("Use a key instead", () => setChosen({ ...picked, key: true }), { disabled: !!state.busy }) : null,
           another)));
     }
@@ -32152,7 +32167,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       !shown.length ? h(ui.EmptyState, { title: `No tool matches “${query.trim()}”`, description: "Ask Black 4 to add it.", frame: "none" }) : null,
       ...names.map((name) => h(ui.ListGroup, { key: name, label: name }, ...shown.filter((tool) => tool.group === name).map((tool) =>
         h(ui.SelectRow, { key: tool.catalogId, avatar: mark(tool.catalogId, tool.label, tool.name), title: tool.label,
-          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setChosen({ ...tool, key: tool.way === "key" }); } })))));
+          subtitle: tool.another ? "Add another account" : tool.what, onOpen: () => { setGiven(""); setWorksAs(""); setChosen({ ...tool, key: tool.way === "key" }); } })))));
   }
 
   function People({ businessId, state, connection, openTab }) {
@@ -32289,7 +32304,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
     const open = (next) => { store.dismiss(businessId); setPlace(next); };
     const launch = async (starting) => { const result = await starting; if (result.ok) openExternal(result.value); };
-    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer }));
+    const connect = (tool) => launch(store.connect(businessId, { catalogId: tool.catalogId, connectionId: tool.connectionId, label: tool.label, answer: tool.answer, worksAs: tool.worksAs }));
     const connectGoogle = (card) => launch(store.connectGoogle(businessId, { provider: card.provider, label: card.label }));
     // A tool that takes a key gets a new one, also where a sign-in would do; everything else signs in again.
     const reconnect = async (c) => {
@@ -32325,7 +32340,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           : h(ui.PanelFrame, null, h(apps.AppsSection, { businessId, compact: false })));
     }
 
-    if (!compact && state.connections && place.view !== "add") {
+    // With nothing connected there is nothing to choose between: one column, one way in.
+    const none = Boolean(state.connections) && !state.connections.length && !toolsGoogleCards(state.google).some((g) => g.status !== "none");
+    if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
         h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: addAction }),
         sectionBar,
@@ -32342,8 +32359,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 ? h(ui.Skeleton, { layout: "list" })
                 : connection ? h(ToolDetail, { key: connection.id, ...shared, connection, entering: place.key === true })
                 : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
-                : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "Inspect access, reconnect sign-ins, or add another tool.", frame: "none",
-                    action: permissions.manage ? h(ui.Button, { variant: "prominent", onClick: () => open({ view: "add" }) }, "Add a tool") : undefined });
+                : h(ui.EmptyState, { glyph: "key", title: "Choose a tool", description: "See what agents can do with it, or sign in again.", frame: "none" });
               return h(ui.Subview, {
                 header: (connection || card)
                   ? h(ui.PanelHeader, { title, navigation: narrow ? back("Tools", () => open({})) : undefined })
@@ -32355,7 +32371,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
 
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: addAction }),
+        : { title, glyph: "key", actions: none ? undefined : addAction }),
       sectionBar,
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),

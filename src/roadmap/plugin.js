@@ -430,6 +430,34 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             : { position: aurora ? "relative" : undefined, zIndex: aurora ? 1 : undefined, overflow: "auto", padding: "var(--space-4)", display: "flex", flexDirection: "column", gap: "var(--space-4)", minHeight: 0, flex: 1 } },
           ...each(children))));
 
+  /** Where a scrolling box is, kept in `place` ({ top }), an object the caller holds: the box opens there, another
+   * `place` in the same box opens at its own, and no `place` leaves it alone. Work that draws a moment later is
+   * waited for, until the person scrolls. */
+  const usePlace = (place) => {
+    const held = React.useRef(null);
+    React.useEffect(() => () => { held.current = null; }, []);
+    const ref = (node) => {
+      if (!node || (held.current?.node === node && held.current.place === place)) return;
+      const mine = held.current = { node, place, settling: false };
+      if (!place) return;
+      const top = place.top ?? 0, until = Date.now() + 2000;
+      node.scrollTop = top;
+      if (typeof requestAnimationFrame !== "function" || !(node.scrollTop < top - 1)) return;
+      mine.settling = true;
+      const again = () => {
+        if (held.current !== mine || !mine.settling) return;
+        node.scrollTop = top;
+        if (node.scrollTop < top - 1 && Date.now() < until) requestAnimationFrame(again);
+        else mine.settling = false;
+      };
+      requestAnimationFrame(again);
+    };
+    if (!place) return { ref };
+    const stop = () => { if (held.current) held.current.settling = false; };
+    return { ref, onWheel: stop, onPointerDown: stop, onKeyDown: stop,
+      onScroll: (event) => { if (event.target === event.currentTarget && !held.current?.settling) place.top = event.currentTarget.scrollTop; } };
+  };
+
   /** A drill-in inside a panel (PanelSubview): its bar stays put while the body scrolls. */
   const Subview = ({ header, footer, children }) =>
     h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, header, ...each(children), footer ?? null);
@@ -438,8 +466,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
   /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
    * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
-  const PanelBody = ({ fit = false, narrow = false, children }) =>
-    h("div", { "data-buzz-ui": "", style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
+  const PanelBody = ({ fit = false, narrow = false, place, children }) =>
+    h("div", { "data-buzz-ui": "", ...usePlace(place), style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
       ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
@@ -986,12 +1014,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * caller keeps, where the list's scroll is remembered while the list is away. */
   const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false, place }) => {
     const box = React.useRef(null);
-    const rail = React.useRef(null);
-    const hold = (node) => {
-      if (!node || (rail.current?.node === node && rail.current.place === place)) return;
-      rail.current = { node, place };
-      if (place) node.scrollTop = place.top ?? 0;
-    };
+    const rail = usePlace(place);
     const narrow = useNarrow(box, 720);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
@@ -999,7 +1022,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
-        h("div", { ref: hold, onScroll: place ? (event) => { place.top = event.currentTarget.scrollTop; } : undefined, style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
+        h("div", { ...rail, style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
         listFooter ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listFooter) : null),
       narrow && !showing ? null : h("div", { style: { ...pane, flex: 1, background: "var(--surface-panel)" } }, typeof detail === "function" ? detail(narrow) : detail));
   };

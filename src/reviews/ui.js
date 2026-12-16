@@ -473,7 +473,7 @@ function reviewScreens(React, store, bridge) {
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
-  function ReviewItem({ entry, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [] }) {
+  function ReviewItem({ entry, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -555,8 +555,12 @@ function reviewScreens(React, store, bridge) {
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
         ...accountActions,
       ].filter(Boolean) });
+    // Each decision opens at its top, never as far down as the last one was read, so its question is seen before Approve.
+    // `reading` keeps how far the open one was read, for coming back to it from its job or a conversation.
+    const ownReading = React.useRef({}), kept = reading ?? ownReading.current;
+    if (id && kept.id !== id) Object.assign(kept, { id, place: { top: 0 } });
     const wrap = (title, body, bar = null, fit = false) =>
-      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit }, body));
+      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit, place: id ? kept.place : undefined }, body));
 
     if (link.status !== "connected") return wrap("Reviews", h(NotConnected, { link }));
     if (state.error) {

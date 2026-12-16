@@ -5647,6 +5647,34 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             : { position: aurora ? "relative" : undefined, zIndex: aurora ? 1 : undefined, overflow: "auto", padding: "var(--space-4)", display: "flex", flexDirection: "column", gap: "var(--space-4)", minHeight: 0, flex: 1 } },
           ...each(children))));
 
+  /** Where a scrolling box is, kept in `place` ({ top }), an object the caller holds: the box opens there, another
+   * `place` in the same box opens at its own, and no `place` leaves it alone. Work that draws a moment later is
+   * waited for, until the person scrolls. */
+  const usePlace = (place) => {
+    const held = React.useRef(null);
+    React.useEffect(() => () => { held.current = null; }, []);
+    const ref = (node) => {
+      if (!node || (held.current?.node === node && held.current.place === place)) return;
+      const mine = held.current = { node, place, settling: false };
+      if (!place) return;
+      const top = place.top ?? 0, until = Date.now() + 2000;
+      node.scrollTop = top;
+      if (typeof requestAnimationFrame !== "function" || !(node.scrollTop < top - 1)) return;
+      mine.settling = true;
+      const again = () => {
+        if (held.current !== mine || !mine.settling) return;
+        node.scrollTop = top;
+        if (node.scrollTop < top - 1 && Date.now() < until) requestAnimationFrame(again);
+        else mine.settling = false;
+      };
+      requestAnimationFrame(again);
+    };
+    if (!place) return { ref };
+    const stop = () => { if (held.current) held.current.settling = false; };
+    return { ref, onWheel: stop, onPointerDown: stop, onKeyDown: stop,
+      onScroll: (event) => { if (event.target === event.currentTarget && !held.current?.settling) place.top = event.currentTarget.scrollTop; } };
+  };
+
   /** A drill-in inside a panel (PanelSubview): its bar stays put while the body scrolls. */
   const Subview = ({ header, footer, children }) =>
     h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, header, ...each(children), footer ?? null);
@@ -5655,8 +5683,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
   /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
    * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
-  const PanelBody = ({ fit = false, narrow = false, children }) =>
-    h("div", { "data-buzz-ui": "", style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
+  const PanelBody = ({ fit = false, narrow = false, place, children }) =>
+    h("div", { "data-buzz-ui": "", ...usePlace(place), style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
       ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
@@ -6203,12 +6231,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * caller keeps, where the list's scroll is remembered while the list is away. */
   const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false, place }) => {
     const box = React.useRef(null);
-    const rail = React.useRef(null);
-    const hold = (node) => {
-      if (!node || (rail.current?.node === node && rail.current.place === place)) return;
-      rail.current = { node, place };
-      if (place) node.scrollTop = place.top ?? 0;
-    };
+    const rail = usePlace(place);
     const narrow = useNarrow(box, 720);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
@@ -6216,7 +6239,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
-        h("div", { ref: hold, onScroll: place ? (event) => { place.top = event.currentTarget.scrollTop; } : undefined, style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
+        h("div", { ...rail, style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
         listFooter ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listFooter) : null),
       narrow && !showing ? null : h("div", { style: { ...pane, flex: 1, background: "var(--surface-panel)" } }, typeof detail === "function" ? detail(narrow) : detail));
   };
@@ -10209,7 +10232,7 @@ function reviewScreens(React, store, bridge) {
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
-  function ReviewItem({ entry, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [] }) {
+  function ReviewItem({ entry, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -10291,8 +10314,12 @@ function reviewScreens(React, store, bridge) {
         step ? h(IconButton, { key: "next", label: "Next decision (J)", glyph: "down", large: true, disabled: !step.next, onClick: () => step.next?.() }) : null,
         ...accountActions,
       ].filter(Boolean) });
+    // Each decision opens at its top, never as far down as the last one was read, so its question is seen before Approve.
+    // `reading` keeps how far the open one was read, for coming back to it from its job or a conversation.
+    const ownReading = React.useRef({}), kept = reading ?? ownReading.current;
+    if (id && kept.id !== id) Object.assign(kept, { id, place: { top: 0 } });
     const wrap = (title, body, bar = null, fit = false) =>
-      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit }, body));
+      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit, place: id ? kept.place : undefined }, body));
 
     if (link.status !== "connected") return wrap("Reviews", h(NotConnected, { link }));
     if (state.error) {
@@ -12202,6 +12229,8 @@ function reviewsPart(ctx, bridge, services = {}) {
   // Where each list was scrolled to, for coming back from a job, a conversation or a wide view.
   const places = {};
   const placeOf = (key) => (places[key] ??= { top: 0 });
+  const readings = {};
+  const readingOf = (key) => (readings[key] ??= {});
   // The decision open in each business's own Reviews, so Back from its job or a conversation returns to it.
   const lastOpen = new Map();
   const stillWaiting = (entry) => entry && reviewOrder(store.scopedQueue({ businessId: entry.businessId })).some((row) => row.assetId === entry.assetId && row.key === entry.itemKey) ? entry : null;
@@ -12297,7 +12326,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listToggle = current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bar: bulkBar,
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bar: bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [focused ? listToggle : null, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setView({ focus: false }); } : null })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;

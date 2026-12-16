@@ -951,6 +951,37 @@ test("only finished work: All caught up, and no Follow-up tab", async (t) => {
   assert.match(a.label(view), /All caught up/);
 });
 
+test("the next decision opens at its top, and coming back to a decision opens it where it was read", async (t) => {
+  const a = await app(t, { stateful: true });
+  await settle();
+  a.page(); await settle(); a.page(); await settle();
+  const title = (view) => a.label(a.find(view, (n) => n.type === "button" && n.props["aria-current"])) || a.label(view);
+  /** The open decision's own scrolling box, as the browser would attach it. */
+  const reader = (view, node) => {
+    const body = a.all(view, (n) => n.props?.onWheel && n.props.onScroll).at(-1);
+    assert.ok(body, "the open decision keeps its place");
+    body.props.ref(node);
+    return { node, to(top) { node.scrollTop = top; body.props.onScroll({ target: node, currentTarget: node }); } };
+  };
+  const box = { scrollTop: 0 };
+  let view = a.page();
+  const before = title(view);
+  reader(view, box).to(300);
+  reader(a.page(), box);
+  assert.equal(box.scrollTop, 300, "drawing again moves nothing");
+  // Back from a job or a conversation: Reviews is drawn afresh.
+  const fresh = () => a.expand({ type: a.registered.page.component, props: { key: "again" }, children: [] });
+  fresh(); await settle(); fresh(); await settle();
+  const again = reader(fresh(), { scrollTop: 0 });
+  assert.equal(again.node.scrollTop, 300, "back where it was read");
+  a.button(a.page(), "Next decision (J)").props.onClick();
+  await settle(); a.page(); await settle();
+  view = a.page();
+  assert.notEqual(title(view), before, "another decision is open");
+  reader(view, box);
+  assert.equal(box.scrollTop, 0, "it opens at its top");
+});
+
 test("looking at Follow-up keeps the open decision, its Undo and the count", async (t) => {
   const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, blocked: followUps(2), blockedTotal: 44 }) });
   await settle();

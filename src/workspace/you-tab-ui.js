@@ -22,23 +22,89 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
   }
   const part = (value, error, draw) => error ? h(ui.Failure, { message: error, retry: () => store.load({ force: true }) }) : !value ? h(ui.Skeleton, { layout: "list" }) : draw();
 
-  function Accounts({ openExternal }) {
-    const { accounts, accountsError, accountsLoading } = store.state;
-    const manage = small("Manage in your profile", () => openExternal(youProfileUrl("personal-accounts")));
-    const logo = (a) => { const found = bindingToolLogo(a.provider, a.label, a.provider); return found?.src ? h(ui.LogoTile, { src: found.src, size: 32, title: a.label }) : h(ui.GlyphTile, { glyph: "key", label: a.label }); };
+  const logo = (a) => { const found = bindingToolLogo(a.provider, a.label, a.provider); return found?.src ? h(ui.LogoTile, { src: found.src, size: 32, title: a.label }) : h(ui.GlyphTile, { glyph: "key", label: a.label }); };
+  const appFace = (app) => app.agent ? bot(app.name) : h(ui.GlyphTile, { glyph: "key", label: app.name });
+
+  function Accounts({ accounts, apps, open }) {
+    const { profile, profileError, signIn } = store.state;
+    const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in" : a.status === "attention" ? `${a.email} stopped working. Sign in again to fix it.` : a.status === "active" ? a.email : a.what;
+    const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
+    const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: app.state === "pending" ? undefined : app.words, quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: "Your own accounts", subtitle: "Your own email, calendar and files. Admins at your company never see them." }),
-      accountsError ? h(React.Fragment, null, ui.Line(accountsError, { role: "alert", danger: true }), h(ui.Actions, null, small("Try again", store.loadAccounts, { loading: accountsLoading }), manage))
-        : !accounts ? h(React.Fragment, null, ui.Line("Showing them here also lets Black 4 in Buzz use them. You can turn that off under AI apps in your profile."),
-            h(ui.Actions, null, small("Show my accounts", store.loadAccounts, { loading: accountsLoading }), manage))
-        : h(React.Fragment, null,
-            h(ui.Group, null, ...youAccounts(accounts).map((a) => h(ui.Row, { key: a.provider, icon: logo(a), title: a.label,
-              description: a.status === "none" ? a.what : a.status === "attention" ? `${a.email} stopped working. Sign in again to fix it.` : a.email,
-              trailing: a.status === "active" ? ui.Value(a.access) : small(a.status === "none" ? "Connect" : "Reconnect", () => openExternal(youProfileUrl("personal-accounts"))) }))),
-            h(ui.Actions, null, small("Check again", store.loadAccounts, { loading: accountsLoading }), manage)));
+      part(profile, profileError, () => h(ui.Stack, { gap: 4 },
+        h(ui.ListGroup, null, ...accounts.map((a) => h(ui.SelectRow, { key: a.provider, avatar: logo(a), title: a.label, subtitle: says(a),
+          meta: a.status === "active" ? a.access : a.status === "none" && signIn?.provider !== a.provider && !a.unfinished ? "Connect" : undefined, onOpen: () => open({ account: a.provider }) }))),
+        asking.length ? h(ui.ListGroup, { label: "Asking to use them", count: asking.length, tone: "attention" }, ...asking.map(appRow)) : null,
+        asked.length ? h(ui.ListGroup, { label: "Who can use them" }, ...asked.map(appRow)) : asking.length ? null : ui.Line("No AI app or agent has used them yet. Each one that does shows here, and you can turn it off."))));
   }
 
-  function Overview({ businessId, agents, keys, open, openExternal }) {
+  function Approval({ account, copyText }) {
+    const [copied, setCopied] = React.useState(null);
+    if (!account.approval || !copyText) return null;
+    const copy = (label, id, link) => small(copied === id ? "Copied" : label, () => { void Promise.resolve(copyText(link)).then(() => setCopied(id)).catch(() => {}); });
+    return h(ui.Disclosure, { title: "Microsoft says you need admin approval?" }, h(ui.Stack, { gap: 2 },
+      ui.Paragraph("Send one of these links to whoever runs Microsoft 365 at your company. Once they approve, come back and connect your account."),
+      h(ui.Actions, null, copy("Copy link: read only", "read", account.approval.readOnlyUrl), copy("Copy link: read and edit", "write", account.approval.readWriteUrl))));
+  }
+
+  function AccountDetail({ account, openExternal, copyText, onDraft }) {
+    const { me, signIn, busy } = store.state, waiting = signIn?.provider === account.provider ? signIn : null;
+    const [address, setAddress] = React.useState(() => account.email ?? me?.email ?? ""), typed = address.trim().toLowerCase() !== String(account.email ?? me?.email ?? "").toLowerCase();
+    React.useEffect(() => { onDraft(!waiting && account.status !== "active" && typed); return () => onDraft(false); }, [waiting, account.status, typed]);
+    const connect = async (to, options) => { const link = await store.connect(account, to, options); if (link) openExternal(link); };
+    const starting = busy === `connect:${account.provider}`;
+    if (waiting || account.unfinished) {
+      const asked = waiting ?? account.unfinished;
+      return h(ui.Notice, { title: `Finish signing in to ${account.label}` }, h(ui.Stack, { gap: 2 },
+        ui.Line(waiting ? `Sign in as ${asked.email} in your browser. This screen notices when you're done.` : `You started signing in as ${asked.email} and didn't finish.`),
+        h(ui.Actions, null, waiting ? small("Open sign-in again", () => openExternal(waiting.link)) : small("Start again", () => connect(asked.email, { requestWrites: asked.requestWrites }), { loading: starting, disabled: !!busy }),
+          waiting ? small("Check now", () => { void store.check(waiting); }, { loading: waiting.checking }) : small("I finished it", () => { void store.finish(account); }, { loading: busy === `finish:${account.provider}`, disabled: !!busy }),
+          small("Cancel", () => { void store.cancelSignIn(account); }, { variant: "ghost", disabled: !!busy }))));
+    }
+    const leftover = account.leftover ? h(ui.Notice, { title: "One step left to remove your old sign-in" }, h(ui.Stack, { gap: 2 }, ui.Line("Nothing can use it any more. Black 4 still has to delete the saved sign-in."),
+      h(ui.Actions, null, small("Finish removing it", () => { void store.cleanUp(account); }, { loading: busy === `cleanup:${account.provider}`, disabled: !!busy })))) : null;
+    if (account.status === "none") return h(ui.Stack, { gap: 4 }, leftover,
+      ui.Paragraph(`Connect ${account.label} and your AI apps and agents can read your ${account.what}. They can't change anything until you say so.`),
+      h(ui.TextField, { label: `Your ${account.label} email`, rows: 1, maxLength: 254, value: address, disabled: !!busy, placeholder: "name@company.com", onChange: setAddress, description: "Sign in with this same address on the next page." }),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address); } }, `Continue to ${account.label}`)),
+      h(Approval, { account, copyText }));
+    const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true }); else void store.setWrites(account, writes); };
+    return h(ui.Stack, { gap: 4 }, leftover,
+      h(ui.Group, null, h(ui.Row, { icon: logo(account), title: account.email, description: account.status === "attention" ? "Stopped working. Sign in again to fix it." : account.what,
+        trailing: small("Reconnect", () => { void connect(account.email, { requestWrites: account.canWrite && account.provider === "microsoft" }); }, { loading: starting, disabled: !!busy }) })),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What your AI apps and agents can do" }),
+        h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
+          { id: "read", title: "Read only", description: "They can look things up and never change anything." },
+          { id: "edit", title: "Read and edit", description: account.canWrite ? "They can also draft, send and change things for you." : `They can also draft, send and change things for you. ${account.label} asks you to approve this.` }] })),
+      h(Approval, { account, copyText }),
+      h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
+  }
+
+  function AppDetail({ app }) {
+    const busy = !!store.state.busy, loading = store.state.busy === `app:${app.id}`;
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, h(ui.Row, { icon: appFace(app), title: app.words, description: app.askedAt ? `First asked ${reviewsTabFormatAge(app.askedAt)}` : undefined })),
+      ui.Paragraph(app.state === "allowed" ? "It can use the accounts you connected, the way you set each one." : app.state === "pending" ? "Someone else set this agent up for you. It can't reach your email, calendar or files until you allow it." : "It can't reach your email, calendar or files."),
+      app.state === "allowed" ? h(ui.Actions, null, small("Turn off", () => { void store.setApp(app, false); }, { variant: "destructive", disabled: busy, loading }))
+        : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"),
+          app.state === "pending" ? small("Don't allow", () => { void store.setApp(app, false); }, { variant: "ghost", disabled: busy }) : null));
+  }
+
+  function Titles({ titles, done, onDraft }) {
+    const [draft, setDraft] = React.useState({}), busy = !!store.state.busy;
+    const value = (t) => draft[t.businessId ?? ""] ?? t.title, changed = titles.filter((t) => value(t).trim() !== t.title.trim());
+    React.useEffect(() => { onDraft(changed.length > 0); return () => onDraft(false); }, [changed.length > 0]);
+    const save = async () => { for (const t of changed) if (!await store.setTitle(value(t), t.businessId)) return; done(); };
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Your title helps agents pitch their answers. It never changes what you can do."),
+      ...titles.map((t) => h(ui.TextField, { key: t.businessId ?? "", label: t.businessId ? t.name : "Job title", optional: true, rows: 1, maxLength: 120, value: value(t), disabled: busy,
+        placeholder: t.businessId ? titles[0].title || "Same as above" : "Store manager", onChange: (text) => setDraft((held) => ({ ...held, [t.businessId ?? ""]: text })),
+        description: t.businessId ? undefined : titles.length > 1 ? "Used everywhere, unless you give one company its own below." : undefined })),
+      h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !changed.length, loading: store.state.busy === "title", onClick: () => { void save(); } }, "Save"), small("Cancel", done, { variant: "ghost", disabled: busy })));
+  }
+
+  function Overview({ businessId, agents, keys, accounts, apps, open }) {
     const { me, meError, keysError, agentsError } = store.state;
     const places = youBusinesses(me, businessId), name = me?.name?.trim() || me?.email;
     const agentRow = (agent) => h(ui.SelectRow, { key: agent.key, avatar: bot(agent.name), title: agent.name, quiet: agent.stopped,
@@ -49,7 +115,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         h(ui.Group, null, h(ui.Row, { icon: person(name), title: name,
           description: [me.name ? me.email : null, me.jobTitle].filter(Boolean).join(" · ") || undefined,
           trailing: me.kind === "staff" ? ui.Value("Black 4 staff") : places.length === 1 ? ui.Value(places[0].role) : undefined })),
-        h(ui.Actions, null, small("Edit job title", () => openExternal(youProfileUrl()))))),
+        h(ui.Actions, null, small(me.jobTitle ? "Edit job title" : "Add your job title", () => open({ title: true }), { disabled: !store.state.profile })))),
       places.length > 1 ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Where you work" }),
         h(ui.Group, null, ...places.map((b) => h(ui.Row, { key: b.id, title: b.name, description: [b.here ? "Open now" : null, b.jobTitle].filter(Boolean).join(" · ") || undefined, trailing: ui.Value(b.role) })))) : null,
       h(ui.Stack, { gap: 2 },
@@ -66,10 +132,10 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
             subtitle: [key.here ? "The one you're using now" : null, key.agents.length ? toolsPlural(key.agents.length, "agent", "agents") : "No agents", used(key.lastUsedAt)].filter(Boolean).join(" · "), onOpen: () => open({ key: key.id }) })))
             : ui.Line("No Buzz key is linked to you, so your agents can't use Black 4 yet."),
           keys.some((key) => key.here) ? null : h(ui.Actions, null, small("Link my agents", openSettings))))),
-      h(Accounts, { openExternal }));
+      h(Accounts, { accounts, apps, open }));
   }
 
-  function AgentDetail({ agent, openExternal }) {
+  function AgentDetail({ agent, app, open }) {
     const busy = !!store.state.busy, accounts = { allowed: "It can use them.", pending: "Waiting for you to allow it.", revoked: "You turned this off.", }[agent.personal];
     return h(ui.Stack, { gap: 4 },
       h(ui.Group, null,
@@ -77,9 +143,9 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         agent.where ? h(ui.Row, { title: "Where it works", description: agent.where }) : null,
         h(ui.Row, { title: "What it can use", description: agent.canUse }),
         h(ui.Row, { title: agent.setUp, description: reviewsTabFormatAge(agent.binding.createdAt) || undefined }),
-        accounts ? h(ui.Row, { title: "Your own accounts", description: accounts, trailing: small("Change", () => openExternal(youProfileUrl("personal-apps"))) }) : null),
+        accounts ? h(ui.Row, { title: "Your own accounts", description: accounts, trailing: app ? small("Change", () => open({ app: app.id })) : undefined }) : null),
       agent.asking ? h(ui.Stack, { gap: 2 },
-        ui.Paragraph("If you accept, it can use the company tools above as soon as it's next asked something. Your own email, calendar and files stay closed to it until you allow them in your profile."),
+        ui.Paragraph("If you accept, it can use the company tools above as soon as it's next asked something. Your own email, calendar and files stay closed to it until you allow them here too."),
         h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading: store.state.busy === `accept:${agent.key}`, onClick: () => store.accept(agent) }, "Accept"))) : null,
       agent.stopped ? null : h(Confirm, { trigger: agent.asking ? "Decline" : "Stop this agent", title: agent.asking ? `Decline ${agent.name}?` : `Stop ${agent.name}?`, action: agent.asking ? "Decline" : "Stop it",
         keep: agent.asking ? "Not now" : "Keep it", line: "Black 4 refuses it everywhere from its next request. Only Black 4 can turn it back on.", onConfirm: () => store.stop(agent) }));
@@ -99,16 +165,17 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         line: `${item.here ? "This is the key you're using now. " : ""}Every agent on it loses Black 4 from its next request. You can link it again in Settings, under Black 4.`, onConfirm: () => void store.removeKey(item).then((removed) => { if (removed) back(); }) }));
   }
 
-  function YouView({ businessId, business, params = {}, openExternal, registerCommands }) {
+  function YouView({ businessId, business, params = {}, openExternal, copyText, registerCommands }) {
     useStore();
     const { state } = store;
-    const [place, setPlace] = React.useState(() => params.agent ? { agent: params.agent } : params.key ? { key: params.key } : {});
+    const [place, setPlace] = React.useState(() => Object.fromEntries(["agent", "key", "account", "app"].filter((k) => params[k]).slice(0, 1).map((k) => [k, params[k]])));
+    const [draft, setDraft] = React.useState(false);
     React.useEffect(() => { void store.load(); }, []);
     React.useEffect(() => {
       if (!registerCommands) return undefined;
-      registerCommands({ editing: false, getParams: () => place });
+      registerCommands({ editing: draft, getParams: () => place.title ? {} : place });
       return () => registerCommands(null);
-    }, [registerCommands, place]);
+    }, [registerCommands, place, draft]);
     const open = (next) => { store.dismiss(); setPlace(next); };
     const named = (key) => nameOf(key)?.name || null;
     const businesses = Array.isArray(state.me?.businesses) ? state.me.businesses : business ? [business] : [];
@@ -116,16 +183,22 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const keys = youKeys(state.keys, { viewer: viewer(), nameOf: named });
     const agent = place.agent ? Object.values(agents).flat().find((a) => a.key === place.agent) : null;
     const item = place.key ? keys.find((k) => k.id === place.key) : null;
-    const inside = !!(place.agent || place.key);
-    const waiting = inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
+    const accounts = youAccounts(state.profile), apps = youApps(state.profile, named);
+    const account = place.account ? accounts.find((a) => a.provider === place.account) : null, app = place.app ? apps.find((a) => a.id === place.app) : null;
+    const inside = !!(place.agent || place.key || place.account || place.app || place.title), ofProfile = !!(place.account || place.app || place.title);
+    const waiting = ofProfile ? !state.profile && !state.profileError : inside && !agent && !item && (!(place.agent ? state.agents && state.me : state.keys) && !(place.agent ? state.agentsError || state.meError : state.keysError));
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? "You", navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
+      h(ui.PanelHeader, inside ? { title: agent?.name ?? item?.name ?? account?.label ?? app?.name ?? (place.title ? "Job title" : "You"), hideTrailing: draft, navigation: h(ui.BackButton, { label: "You", onClick: () => open({}) }) } : { title: "You", glyph: "user" }),
       h(ui.PanelBody, { narrow: true }, h(Messages),
         waiting ? h(ui.Skeleton, { layout: "list" })
-          : agent ? h(AgentDetail, { key: agent.key, agent, openExternal })
+          : ofProfile && !state.profile ? h(ui.Failure, { message: state.profileError, retry: () => store.load({ force: true }) })
+          : place.title ? h(Titles, { titles: youTitles(state.profile), done: () => setPlace({}), onDraft: setDraft })
+          : account ? h(AccountDetail, { key: account.provider, account, openExternal, copyText, onDraft: setDraft })
+          : app ? h(AppDetail, { key: app.id, app })
+          : agent ? h(AgentDetail, { key: agent.key, agent, app: apps.find((a) => a.id === youAppOfAgent(agent.key)), open })
           : item ? h(KeyDetail, { key: item.id, item, back: () => setPlace({}) })
-          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
-          : h(Overview, { businessId, agents, keys, open, openExternal })));
+          : inside ? h(ui.EmptyState, { title: place.agent ? "This agent isn't here any more" : ofProfile ? "This isn't on your profile any more" : "This key isn't linked to you any more", frame: "none", action: small("Back to You", () => setPlace({})) })
+          : h(Overview, { businessId, agents, keys, accounts, apps, open })));
   }
   return { YouView };
 }

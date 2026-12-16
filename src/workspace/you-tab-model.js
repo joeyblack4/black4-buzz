@@ -2,8 +2,6 @@
 // Zero React, zero network. Everything here is the person's own; Platform Control
 // decides what they may read or change.
 
-/** What has no tool yet opens this person's profile in the browser, at the part it names. */
-const youProfileUrl = (part) => `${BLACK4_PANEL_ORIGIN}/profile${part ? `#${part}` : ""}`;
 const youSame = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
 
 /** The person's role at one business, as Black 4 names it. It is read from what they may do, which is all a sign-in says. */
@@ -62,19 +60,41 @@ const YOU_ACCOUNTS = Object.freeze([
   { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
   { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
 ]);
-/** The person's own accounts, connected or not. */
-export function youAccounts(connections) {
+/** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from. */
+export function youAccounts(profile) {
+  const of = (list, provider) => (Array.isArray(list) ? list : []).find((c) => (c?.provider ?? c) === provider) ?? null;
   return YOU_ACCOUNTS.map((account) => {
-    const held = (Array.isArray(connections) ? connections : []).find((c) => c?.provider === account.provider);
+    const held = of(profile?.connections, account.provider), unfinished = of(profile?.pendingConnections, account.provider);
     return { ...account, email: held?.email ?? null, status: !held ? "none" : held.needsReconnect ? "attention" : "active",
-      access: held ? held.writesEnabled ? "Read and edit" : "Read only" : null };
+      writes: !!held?.writesEnabled, canWrite: !!held?.writeScopesGranted, access: held ? held.writesEnabled ? "Read and edit" : "Read only" : null,
+      unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites } : null,
+      leftover: !!of(profile?.pendingCleanupProviders, account.provider), approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null };
   });
 }
+
+const YOU_APP_STATE = Object.freeze({ pending: "Waiting for you", allowed: "Allowed", revoked: "Turned off" });
+/** The AI apps and agents that have asked for the person's own accounts, the ones waiting first. */
+export function youApps(profile, nameOf = () => null) {
+  const order = ["pending", "allowed", "revoked"];
+  return (Array.isArray(profile?.apps) ? profile.apps : []).filter((app) => app?.clientId && order.includes(app.state)).map((app) => {
+    const agent = /^nostr:([0-9a-f]{64})$/i.exec(app.clientId)?.[1] ?? null;
+    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt };
+  }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.name.localeCompare(b.name));
+}
+export const youAppOfAgent = (key) => `nostr:${key}`;
+
+/** The job titles a person can edit: the one used everywhere, then each business's own when they work at several. */
+export function youTitles(profile) {
+  const places = Array.isArray(profile?.businessJobTitles) ? profile.businessJobTitles : [];
+  const usual = { businessId: null, name: places.length > 1 ? "Everywhere" : null, title: profile?.jobTitle ?? "", own: true };
+  return places.length > 1 ? [usual, ...places.map((p) => ({ businessId: p.businessId, name: p.businessName, title: p.override ? p.jobTitle ?? "" : "", own: !!p.override }))] : [usual];
+}
+export const youEmailOk = (text) => /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]{2,}$/.test(String(text ?? "").trim());
 
 /** A failed call as one sentence a person can act on. */
 export function youProblem(error) {
   const code = error?.serverCode ?? error?.code;
   if (code === "agent_binding_changed") return "This agent changed since you opened it. Look at it again.";
-  if (code === "personal_app_approval_required") return "Buzz isn't allowed to use your own accounts. You can allow it under AI apps in your profile.";
+  if (code === "personal_connect_pending") return "Finish signing in in your browser, then check again.";
   return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
 }

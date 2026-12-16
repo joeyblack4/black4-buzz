@@ -108,7 +108,15 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
             !chosen && emails.valid.length ? ui.Caption("Choose a role first.") : null)));
   }
 
-  function Person({ businessId, state, person, open, openExternal }) {
+  function JobTitle({ businessId, state, person, onDraft }) {
+    const [title, setTitle] = React.useState(person.jobTitle ?? ""), busy = !!state.busy, changed = title.trim() !== (person.jobTitle ?? "");
+    React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
+    return h(ui.Stack, { gap: 2 },
+      h(ui.TextField, { label: "Job title", optional: true, rows: 1, maxLength: 120, value: title, disabled: busy, placeholder: "Store manager", onChange: setTitle, description: "Helps agents pitch their answers. It never changes what they can do." }),
+      changed ? h(ui.Actions, null, small("Save job title", () => { void store.setJobTitle(businessId, person, title); }, { disabled: busy, loading: state.busy === `title:${person.id}` }), small("Undo", () => setTitle(person.jobTitle ?? ""), { variant: "ghost", disabled: busy })) : null);
+  }
+
+  function Person({ businessId, state, person, open, openExternal, onDraft }) {
     const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
     const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
     const tools = companyMemberTools(state.access, person.userId);
@@ -124,6 +132,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
               onChange: (id) => fresh(id, false) }),
         next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [`They're ${companyRole(person.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
           yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
+      !person.editable ? null : h(JobTitle, { key: person.jobTitle ?? "", businessId, state, person, onDraft }),
       person.leaving ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
         !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
           : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
@@ -179,7 +188,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     }
     if (place.person) {
       const person = list.people.find((p) => p.id === place.person);
-      return person ? h(Person, { key: person.id, ...shared, person }) : gone("This person isn't in the company any more");
+      return person ? h(Person, { key: person.id, ...shared, person, onDraft }) : gone("This person isn't in the company any more");
     }
     if (place.invitation) {
       const invitation = list.invited.find((i) => i.id === place.invitation);

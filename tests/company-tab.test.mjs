@@ -172,6 +172,17 @@ test("a role changes only after a confirmation that names the person and the rol
   assert.deepEqual(writes(screen).map(([name, args]) => [name, args.membershipId, args.role]), [["set_customer_role", "om_sam", "business-admin"]]);
 });
 
+test("an Admin edits a teammate's job title on its own, and not their own here", async () => {
+  const people = { list_customer_access: access({ memberships: [member("pat", { roleSlug: "business-admin" }), member("sam", { name: "Sam Lee", jobTitle: "Buyer" })] }) };
+  const screen = draw({ manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }, people, { person: "om_sam" });
+  assert.doesNotMatch(await screen.text(), /Save job title/, "nothing to save yet");
+  await screen.type("Job title", " Store manager ");
+  await screen.click("Save job title");
+  assert.deepEqual(writes(screen), [["set_customer_role", { businessId: "larkfield", membershipId: "om_sam", jobTitle: "Store manager" }]]);
+  const own = draw({ manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }, people, { person: "om_pat" });
+  assert.doesNotMatch(await own.text(), /Job title/);
+});
+
 test("removing someone asks first", async () => {
   const screen = draw({ manage: true, viewerEmail: "pat@larkfield.example", businessName: "Larkfield" }, {}, { person: "om_sam" });
   await screen.click("Remove from company");

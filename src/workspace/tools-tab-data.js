@@ -135,7 +135,7 @@ function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait
         return;
       }
       const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
-        ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}) });
+        ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
       if (s.signIn !== signIn) return;
       endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id });
       await loadConnections(businessId, { force: true });
@@ -164,10 +164,12 @@ function toolsTabStore(call, { pending = new Map(), now = () => Date.now(), wait
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    connect: (businessId, { catalogId, connectionId, label }) => change(businessId, `connect:${catalogId}`, async () => {
+    connect: (businessId, { catalogId, connectionId, label, answer = null }) => change(businessId, `connect:${catalogId}`, async () => {
       const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
-      const started = await ask("start_connection", { businessId, catalogId, ...exact });
-      return begin(businessId, { label, catalogId, ...exact, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
+      // A reconnect keeps the site, repository or org it already has, so it carries no answer.
+      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer } : {};
+      const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
+      return begin(businessId, { label, catalogId, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),
     connectGoogle: (businessId, { provider, label }) => change(businessId, `google:${provider}`, async () => {
       const started = await ask("start_treg_connection", { businessId, provider });

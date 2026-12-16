@@ -10,8 +10,31 @@ const TOOLS_GOOGLE = Object.freeze([
 ]);
 // Reconnecting one of these names the exact account; any other tool has one per business.
 const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
-// These ask for more than a sign-in (a site, a repository, another account), which the web page collects.
-const TOOLS_ON_WEB = new Set(["catalog-x-social", "catalog-jira", "catalog-prismic-mcp"]);
+// X adds each account through its own page.
+const TOOLS_ON_WEB = new Set(["catalog-x-social"]);
+// These take a key or a sign-in; the sign-in is the one Buzz can start.
+const TOOLS_SIGNIN_TOO = new Set(["catalog-prismic-mcp"]);
+// One thing to know before the sign-in opens. `at` is the call that carries the answer.
+const TOOLS_QUESTIONS = Object.freeze({
+  "catalog-jira": { key: "jiraSiteUrl", at: "finish", label: "Your Jira address", placeholder: "yourcompany.atlassian.net", why: "Agents can read only this site.",
+    wrong: "Enter your Jira Cloud address, such as yourcompany.atlassian.net.",
+    read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9-]+)(?:\.atlassian\.net(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? `https://${name.toLowerCase()}.atlassian.net` : null; } },
+  "catalog-prismic-mcp": { key: "prismicRepository", at: "finish", label: "Your Prismic repository", placeholder: "your-repository", why: "Agents can use only this repository.",
+    wrong: "Enter the repository's name, the first part of its prismic.io address.",
+    read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9][a-z0-9-]{0,62})(?:(?:\.cdn)?\.prismic\.io(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? name.toLowerCase() : null; } },
+  "catalog-salesforce": { key: "salesforceEnvironment", at: "start", label: "Which Salesforce is it?", choices: [
+    { id: "production", title: "Live", description: "The org your company works in." },
+    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }] },
+});
+/** What a new sign-in to this tool has to know first, or null. */
+export const toolsQuestion = (catalogId) => TOOLS_QUESTIONS[catalogId] ?? null;
+/** A typed or pasted answer as the server takes it: { value } or { problem }. */
+export function toolsAnswer(catalogId, text) {
+  const question = toolsQuestion(catalogId), given = String(text ?? "").trim();
+  if (!question) return { value: null, problem: null };
+  const value = question.choices ? (question.choices.some((choice) => choice.id === given) ? given : null) : given ? question.read(given) : null;
+  return { value, problem: value || !given ? null : question.wrong ?? "Choose one to continue." };
+}
 const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing", social: "Social", ecommerce: "Online store", crm: "Customers and sales", cms: "Website",
   productivity: "Work", workspace: "Work", "knowledge-base": "Work", engineering: "Engineering", creative: "Creative", erp: "Operations", finance: "Operations",
   communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
@@ -78,6 +101,7 @@ export function toolsGoogleCards(logins) {
 
 /** How a tool is connected: signed in from Buzz, or on the web page that takes its key. */
 export function toolsConnectWay(connector) {
+  if (TOOLS_SIGNIN_TOO.has(connector.catalogId)) return "signin";
   if (connector.credentialEntry || !/^oauth/.test(connector.authType ?? "") || TOOLS_ON_WEB.has(connector.catalogId)) return "web";
   return "signin";
 }

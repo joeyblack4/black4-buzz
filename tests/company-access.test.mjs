@@ -19,7 +19,7 @@ const mod = new Function(
     .map((path) => readFileSync(new URL("../" + path, import.meta.url), "utf8").replace(/^export /gm, ""))
     .concat(
       "const companyParts = () => ({}), bindingToolLogo = () => null;",
-      "return { companyAccessStore, companyAccessScreens, accessGroupsList, accessMembers, accessAreasBySource, accessCompanyPolicy, accessGroupPolicy, accessDataSelectionWords, accessCanGrantArea, accessLogRow, accessGroupProblem, accessTimezoneProblem, companyPlace };",
+      "return { companyAccessStore, companyAccessScreens, accessGroupsList, accessMembers, accessAreasBySource, accessCompanyPolicy, accessGroupPolicy, accessDataSelectionWords, accessCanGrantArea, accessLogOutcome, accessLogFilter, accessLogRow, accessExportDateProblem, accessExportSummary, accessFormatExport, accessGroupProblem, accessTimezoneProblem, companyPlace };",
     )
     .join("\n"),
 )();
@@ -34,7 +34,12 @@ const {
   accessGroupPolicy,
   accessDataSelectionWords,
   accessCanGrantArea,
+  accessLogOutcome,
+  accessLogFilter,
   accessLogRow,
+  accessExportDateProblem,
+  accessExportSummary,
+  accessFormatExport,
   accessGroupProblem,
   accessTimezoneProblem,
   companyPlace,
@@ -143,8 +148,39 @@ test("company access model formats groups, data areas, log rows and validation",
   );
   assert.equal(row.title, "get_shopify_orders");
   assert.match(row.subtitle, /Pat \(via agent\)/);
-  assert.match(row.subtitle, /Error \(forbidden\)/);
+  assert.match(row.subtitle, /Refused \(forbidden\)/);
+  assert.equal(row.outcome, "refused");
   assert.equal(row.failed, true);
+
+  const errRow = accessLogRow(
+    { id: "e2", at: "2026-12-16T03:01:00Z", kind: "customer", workosUserId: "u1", operation: "sync", effect: "write", outcome: "error", code: "upstream_timeout", ms: 500 },
+    new Map([["u1", { name: "Pat" }]]),
+  );
+  assert.equal(errRow.outcome, "failed");
+  assert.match(errRow.subtitle, /Failed \(upstream_timeout\)/);
+  assert.equal(accessLogOutcome({ outcome: "ok", code: null }), "succeeded");
+  assert.equal(accessLogFilter([{ outcome: "ok" }, { outcome: "error", code: "forbidden" }], "failed").length, 1);
+
+  assert.equal(accessExportDateProblem({ from: "2026-01-01", to: "2026-06-01" }), "");
+  assert.match(accessExportDateProblem({ from: "2026-06-01", to: "2026-01-01" }), /on or before/);
+  assert.match(accessExportDateProblem({ from: "bad" }), /YYYY-MM-DD/);
+
+  const sampleRecord = {
+    business: { id: "alpine", name: "Alpine Bakery" },
+    generatedAt: "2026-12-16T00:00:00Z",
+    period: { from: "2026-01-01", to: null },
+    reviewScope: "shared",
+    goals: { items: [{ id: "g1", path: "goals/rev.md", title: "Grow revenue", description: "Up 20%", updatedAt: "2026-12-01T00:00:00Z", jobIds: ["j1"] }] },
+    jobs: { items: [{ id: "j1", name: "Weekly digest", status: "active", schedule: "Mondays", updatedAt: "2026-12-01T00:00:00Z" }], runs: [{ id: "r1" }] },
+    skills: { own: [{ name: "pricing", description: "Pricing skill", version: 2, updatedAt: "2026-12-01T00:00:00Z" }], shared: [{ name: "seo", description: "SEO", folder: "core" }] },
+    reviews: { items: [{ id: "rv1", title: "Price update", createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z", voided: null, items: [{ id: "i1" }] }] },
+    managedApps: { apps: [{ pluginId: "p1" }] },
+  };
+  assert.deepEqual(accessExportSummary(sampleRecord), { goals: 1, jobs: 1, runs: 1, skills: 2, ownSkills: 1, sharedSkills: 1, reviews: 1, apps: 1 });
+  assert.match(accessFormatExport(sampleRecord, "json").text, /"Alpine Bakery"/);
+  assert.match(accessFormatExport(sampleRecord, "markdown").text, /# Alpine Bakery — Record Export/);
+  assert.match(accessFormatExport(sampleRecord, "csv").text, /goal,g1,Grow revenue/);
+  assert.deepEqual(companyPlace({ section: "access", view: "export" }, true), { section: "access", view: "export" });
 
   assert.match(accessGroupProblem({ name: "" }), /Give the group a name/);
   assert.equal(accessGroupProblem({ name: "Sales" }), "");
@@ -190,6 +226,7 @@ test("companyAccessStore loads access, data areas, log and attributes writes via
       if (name === "set_access_group") return { businessId: "alpine", group: { groupId: "g2", name: args.name } };
       if (name === "set_data_access_default") return { businessId: "alpine", dataAccess: args.dataAccess };
       if (name === "set_reporting_timezone") return { businessId: "alpine", timezone: args.timezone, previous: null };
+      if (name === "export_business_record") return { business: { id: "alpine", name: "Alpine Bakery" }, generatedAt: "2026-12-16T00:00:00Z", period: { from: args.from ?? null, to: args.to ?? null }, reviewScope: "shared", goals: { items: [] }, jobs: { items: [], runs: [] }, skills: { own: [], shared: [] }, reviews: { items: [] } };
       return {};
     },
   );
@@ -216,6 +253,11 @@ test("companyAccessStore loads access, data areas, log and attributes writes via
   const tzCall = calls.find((c) => c.name === "set_reporting_timezone");
   assert.equal(tzCall.args.timezone, "America/New_York");
   assert.equal("requestedBy" in tzCall.args, false);
+
+  const exp = await store.runExport("alpine", { from: "2026-01-01" });
+  assert.equal(exp.ok, true);
+  assert.equal(store.stateOf("alpine").exportRecord.business.name, "Alpine Bakery");
+  assert.deepEqual(calls.find((c) => c.name === "export_business_record").args, { businessId: "alpine", from: "2026-01-01" });
 });
 
 test("companyAccessScreens renders overview, groups, data access and log views", async () => {

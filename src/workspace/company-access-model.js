@@ -78,6 +78,20 @@ function accessCanGrantArea(ownAccess, areaId) {
   return Array.isArray(ownAccess.areas) && ownAccess.areas.includes(areaId);
 }
 
+const ACCESS_REFUSAL_CODE = /read_only|readonly|forbidden|denied|not_allowed|not_permitted|unauthori[sz]ed|refused|no_access|requires_approval|review_required/i;
+
+/** Classify an access-log call: succeeded, refused (policy working), or failed (unexpected error). */
+function accessLogOutcome(entry) {
+  if (entry?.outcome === "ok") return "succeeded";
+  return entry?.code && ACCESS_REFUSAL_CODE.test(entry.code) ? "refused" : "failed";
+}
+
+/** Narrow loaded log entries to all calls or only calls that did not succeed. */
+function accessLogFilter(entries, filter = "all") {
+  const list = Array.isArray(entries) ? entries : [];
+  return filter === "failed" ? list.filter((e) => e?.outcome !== "ok") : list;
+}
+
 /** Format one access-log row into readable title, subtitle and meta. */
 function accessLogRow(entry, memberMap) {
   const who = entry?.workosUserId
@@ -87,15 +101,102 @@ function accessLogRow(entry, memberMap) {
       : "Unknown caller";
   const actor = entry?.agentKey ? `${who} (via agent)` : who;
   const ms = Number.isFinite(entry?.ms) ? `${entry.ms} ms` : null;
-  const status = entry?.outcome === "error" ? (entry.code ? `Error (${entry.code})` : "Error") : "OK";
+  const outcome = accessLogOutcome(entry);
+  const status = outcome === "succeeded"
+    ? "OK"
+    : outcome === "refused"
+      ? (entry.code ? `Refused (${entry.code})` : "Refused")
+      : (entry.code ? `Failed (${entry.code})` : "Failed");
   const subtitle = [actor, entry?.effect, status, ms].filter(Boolean).join(" · ");
   return {
     id: entry?.id || `${entry?.at}:${entry?.operation}`,
     title: entry?.operation || "Tool call",
     subtitle,
     meta: entry?.at ? reviewsTabFormatAge(entry.at) : "",
+    outcome,
     failed: entry?.outcome === "error",
   };
+}
+
+/** Validate optional YYYY-MM-DD date filters for record export. */
+function accessExportDateProblem({ from = "", to = "" } = {}) {
+  const iso = /^\d{4}-\d{2}-\d{2}$/;
+  const f = String(from ?? "").trim();
+  const t = String(to ?? "").trim();
+  if (f && !iso.test(f)) return "Use YYYY-MM-DD for the start date.";
+  if (t && !iso.test(t)) return "Use YYYY-MM-DD for the end date.";
+  if (f && t && f > t) return "Start date must be on or before the end date.";
+  return "";
+}
+
+/** Counts of sections inside an export_business_record response. */
+function accessExportSummary(record) {
+  if (!record || typeof record !== "object") return null;
+  const goals = Array.isArray(record.goals?.items) ? record.goals.items.length : 0;
+  const jobs = Array.isArray(record.jobs?.items) ? record.jobs.items.length : 0;
+  const runs = Array.isArray(record.jobs?.runs) ? record.jobs.runs.length : 0;
+  const ownSkills = Array.isArray(record.skills?.own) ? record.skills.own.length : 0;
+  const sharedSkills = Array.isArray(record.skills?.shared) ? record.skills.shared.length : 0;
+  const reviews = Array.isArray(record.reviews?.items) ? record.reviews.items.length : 0;
+  const apps = Array.isArray(record.managedApps?.apps) ? record.managedApps.apps.length : 0;
+  return { goals, jobs, runs, skills: ownSkills + sharedSkills, ownSkills, sharedSkills, reviews, apps };
+}
+
+/** Format an export_business_record payload into JSON, Markdown, or CSV for copy or download. */
+function accessFormatExport(record, format = "json") {
+  if (!record || typeof record !== "object") return { text: "", mime: "text/plain", ext: "txt" };
+  const slug = String(record.business?.id || "business").replace(/[^a-z0-9_-]+/gi, "-");
+  if (format === "markdown") {
+    const sum = accessExportSummary(record);
+    const lines = [
+      `# ${record.business?.name || "Business"} — Record Export`,
+      "",
+      `- Generated: ${record.generatedAt || ""}`,
+      `- Period: ${record.period?.from || "start"} to ${record.period?.to || "now"}`,
+      `- Review scope: ${record.reviewScope || "shared"}`,
+      `- Totals: ${sum.goals} goals, ${sum.jobs} jobs (${sum.runs} runs), ${sum.skills} skills, ${sum.reviews} reviews, ${sum.apps} apps`,
+      "",
+    ];
+    if (record.goals?.items?.length) {
+      lines.push("## Goals", "");
+      for (const g of record.goals.items) lines.push(`- **${g.title}** (${g.path})${g.description ? ` — ${g.description}` : ""}`);
+      lines.push("");
+    }
+    if (record.jobs?.items?.length) {
+      lines.push("## Jobs", "");
+      for (const j of record.jobs.items) lines.push(`- **${j.name}** [${j.status}]${j.schedule ? ` (${j.schedule})` : ""}`);
+      lines.push("");
+    }
+    if (record.skills?.own?.length || record.skills?.shared?.length) {
+      lines.push("## Skills", "");
+      for (const s of record.skills.own ?? []) lines.push(`- **${s.name}** (own, v${s.version}) — ${s.description}`);
+      for (const s of record.skills.shared ?? []) lines.push(`- **${s.name}** (shared · ${s.folder}) — ${s.description}`);
+      lines.push("");
+    }
+    if (record.reviews?.items?.length) {
+      lines.push("## Reviews", "");
+      for (const r of record.reviews.items) {
+        const count = Array.isArray(r.items) ? r.items.length : 0;
+        lines.push(`- **${r.title}** (${r.createdAt?.slice(0, 10) || ""}) · ${count} item${count === 1 ? "" : "s"}${r.voided ? " · voided" : ""}`);
+      }
+      lines.push("");
+    }
+    return { text: lines.join("\n"), mime: "text/markdown;charset=utf-8", ext: "md", filename: `${slug}-record.md` };
+  }
+  if (format === "csv") {
+    const esc = (v) => {
+      const s = String(v ?? "");
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const rows = [["kind", "id", "title", "status_or_path", "updated_at", "detail"]];
+    for (const g of record.goals?.items ?? []) rows.push(["goal", g.id, g.title, g.path, g.updatedAt, g.description ?? ""]);
+    for (const j of record.jobs?.items ?? []) rows.push(["job", j.id, j.name, j.status, j.updatedAt, j.schedule ?? ""]);
+    for (const s of record.skills?.own ?? []) rows.push(["skill_own", s.name, s.name, `v${s.version}`, s.updatedAt, s.description ?? ""]);
+    for (const s of record.skills?.shared ?? []) rows.push(["skill_shared", s.name, s.name, s.folder, "", s.description ?? ""]);
+    for (const r of record.reviews?.items ?? []) rows.push(["review", r.id, r.title, r.voided ? "voided" : "active", r.updatedAt, `${(r.items ?? []).length} items`]);
+    return { text: rows.map((r) => r.map(esc).join(",")).join("\n") + "\n", mime: "text/csv;charset=utf-8", ext: "csv", filename: `${slug}-record.csv` };
+  }
+  return { text: JSON.stringify(record, null, 2), mime: "application/json;charset=utf-8", ext: "json", filename: `${slug}-record.json` };
 }
 
 /** Validate a group draft before saving. Returns error string or "". */

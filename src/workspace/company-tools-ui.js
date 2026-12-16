@@ -4,7 +4,7 @@
 /** Every tool or chosen ones, and how far each goes. `mine`: what the Admin holds (`companyMyLevels`); `groups`: what already comes another way. */
 function companyToolPicker(React) {
   const h = React.createElement, ui = buzzUi(React);
-  return function ToolPicker({ title = "Tools they can use", subtitle = "Their agents get the same access they do.", tools, value, onChange, disabled, mine = null, groups = [], unread = "Black 4 couldn't read your tools just now." }) {
+  return function ToolPicker({ title = "Tools they can use", subtitle = "Their agents get the same access they do.", tools, value, onChange, disabled, mine = null, groups = [], allowReports = true, unread = "Black 4 couldn't read your tools just now." }) {
     const everything = groups.find((group) => group.all);
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title, subtitle }),
@@ -15,10 +15,12 @@ function companyToolPicker(React) {
       value.all ? null : !tools ? ui.Line(unread) : !tools.length ? ui.Line("No tools are connected yet.")
         : h(ui.Stack, { gap: 2 }, h(ui.Group, null, ...tools.map((tool) => {
           const logo = bindingToolLogo(tool.id, tool.label, tool.provider), level = companyLevelOf(value, tool);
+          const rawOpts = companyLevelOptions(tool, level, mine);
+          const opts = allowReports ? rawOpts : rawOpts.filter((o) => o.id !== "reports");
           return h(ui.Row, { key: tool.id, icon: logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: tool.label }) : h(ui.GlyphTile, { glyph: "key", label: tool.label }), title: tool.label,
             description: (everything ? null : companyThroughGroups(groups, tool)) ?? undefined,
-            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: level, options: companyLevelOptions(tool, level, mine), disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
-        })), ui.Line("Reports only means loaded data, never the live tool.")));
+            trailing: h(ui.Pill, { label: `Access to ${tool.label}`, value: !allowReports && level === "reports" ? "read" : level, options: opts, disabled, onChange: (id) => onChange(companySetLevel(value, tool.id, id)) }) });
+        })), allowReports ? ui.Line("Reports only means loaded data, never the live tool.") : null));
   };
 }
 

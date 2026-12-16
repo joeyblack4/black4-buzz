@@ -211,10 +211,12 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
   }
 
   function AccessLogView({ businessId, state }) {
+    const [outcomeFilter, setOutcomeFilter] = React.useState("all");
     const members = accessMembers(state.access);
     const memberMap = new Map(members.map((m) => [m.userId, m]));
     const personOptions = [{ id: "", label: "Everyone" }, ...members.map((m) => ({ id: m.userId, label: m.name }))];
     const busy = state.busy === "log" || state.busy === "log:more";
+    const visible = accessLogFilter(state.log, outcomeFilter);
 
     React.useEffect(() => {
       if (!state.logLoaded && !busy && !state.logError) {
@@ -230,27 +232,113 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
           options: personOptions,
           onChange: (next) => void store.loadLog(businessId, { person: next }),
         }),
+        h(ui.Pill, {
+          label: "Filter by outcome",
+          value: outcomeFilter,
+          options: [
+            { id: "all", label: "All calls" },
+            { id: "failed", label: "Failed & refused only" },
+          ],
+          onChange: setOutcomeFilter,
+        }),
         small("Refresh", () => void store.loadLog(businessId, { person: state.logPerson }), { loading: state.busy === "log", disabled: busy })),
       state.logError ? h(ui.Failure, { message: state.logError, retry: () => void store.loadLog(businessId, { person: state.logPerson }) }) : null,
       !state.logLoaded && busy ? h(ui.Skeleton, { layout: "list" }) : null,
-      state.logLoaded && !state.log.length
-        ? h(ui.EmptyState, { glyph: "list", title: "No activity recorded", description: "Tool calls made by people and agents appear here.", frame: "none" })
+      state.logLoaded && !visible.length
+        ? h(ui.EmptyState, {
+            glyph: "list",
+            title: outcomeFilter === "failed" && state.log.length ? "No failed or refused calls loaded" : "No activity recorded",
+            description: outcomeFilter === "failed" && state.log.length ? "Everything in the loaded log succeeded." : "Tool calls made by people and agents appear here.",
+            frame: "none",
+          })
         : null,
-      state.log.length
-        ? h(ui.Group, null, ...state.log.map((entry) => {
+      visible.length
+        ? h(ui.Group, null, ...visible.map((entry) => {
             const row = accessLogRow(entry, memberMap);
             return h(ui.Row, {
               key: row.id,
               title: row.title,
               description: row.subtitle,
               trailing: h(ui.Actions, null,
-                row.failed ? h(ui.Chip, { label: "Error", tone: "amber" }) : null,
+                row.outcome === "failed" ? h(ui.Chip, { label: "Failed", tone: "amber" }) : row.outcome === "refused" ? h(ui.Chip, { label: "Refused" }) : null,
                 row.meta ? ui.Caption(row.meta) : null),
             });
           }))
         : null,
       state.logNextBefore
         ? h(ui.Actions, null, small("Load older", () => void store.loadLog(businessId, { append: true }), { loading: state.busy === "log:more", disabled: busy }))
+        : null);
+  }
+
+  function ExportView({ businessId, state, copyText }) {
+    const [from, setFrom] = React.useState("");
+    const [to, setTo] = React.useState("");
+    const [format, setFormat] = React.useState("json");
+    const [copied, setCopied] = React.useState(false);
+    const busy = state.busy === "export";
+    const problem = accessExportDateProblem({ from, to });
+    const record = state.exportRecord;
+    const summary = accessExportSummary(record);
+    const formatted = record ? accessFormatExport(record, format) : null;
+
+    const doCopy = () => {
+      if (!formatted?.text || !copyText) return;
+      copyText(formatted.text);
+      setCopied(true);
+    };
+
+    const doDownload = () => {
+      if (!formatted?.text || typeof document === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) return;
+      const blob = new Blob([formatted.text], { type: formatted.mime });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = formatted.filename || "business-record.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+    };
+
+    return h(ui.Stack, { gap: 4 },
+      h(ui.SectionTitle, {
+        title: "Export business record",
+        subtitle: "Download or copy goals, jobs, runs, skills, Reviews and published apps for this business.",
+      }),
+      h(ui.Group, null,
+        h(ui.Row, {
+          title: "From date",
+          description: "Optional start date (YYYY-MM-DD) for runs and Reviews.",
+          trailing: h(ui.Input, { value: from, placeholder: "2026-01-01", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setFrom(e.target.value); } }),
+        }),
+        h(ui.Row, {
+          title: "To date",
+          description: "Optional end date (YYYY-MM-DD).",
+          trailing: h(ui.Input, { value: to, placeholder: "2026-12-31", maxLength: 10, disabled: busy, onChange: (e) => { setCopied(false); setTo(e.target.value); } }),
+        })),
+      h(ui.SegmentedField, {
+        label: "Format",
+        value: format,
+        disabled: busy,
+        items: [
+          { value: "json", label: "JSON" },
+          { value: "markdown", label: "Markdown" },
+          { value: "csv", label: "CSV" },
+        ],
+        onChange: (next) => { setCopied(false); setFormat(next); },
+      }),
+      problem ? ui.ErrorLine(problem) : null,
+      state.exportError ? h(ui.Failure, { message: state.exportError }) : null,
+      h(ui.Actions, null,
+        small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
+        formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
+        formatted && typeof document !== "undefined" ? small(`Download .${formatted.ext}`, doDownload, { disabled: busy }) : null),
+      summary ? h(ui.Group, null,
+        h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
+        h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),
+        h(ui.Row, { title: "Skills", trailing: ui.Value(`${summary.ownSkills} own · ${summary.sharedSkills} shared`) }),
+        h(ui.Row, { title: "Reviews", trailing: ui.Value(String(summary.reviews)) }),
+        h(ui.Row, { title: "Managed apps", trailing: ui.Value(String(summary.apps)) })) : null,
+      record?.reviews?.truncated || record?.jobs?.truncated
+        ? ui.Line("Some older runs or Reviews were trimmed to fit one export. Narrow the date range to export a slice in full.")
         : null);
   }
 
@@ -356,6 +444,11 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
             subtitle: "See every tool call made by people and agents in this company.",
             onOpen: () => open({ section: "access", view: "log" }),
           }),
+          h(ui.SelectRow, {
+            title: "Export business record",
+            subtitle: "Copy or download goals, jobs, skills and Reviews in JSON, Markdown or CSV.",
+            onOpen: () => open({ section: "access", view: "export" }),
+          }),
           canTimezone
             ? h(ui.SelectRow, {
                 title: "Reporting timezone",
@@ -367,7 +460,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function View(props) {
     useStore();
-    const { businessId, place, open, onDraft } = props;
+    const { businessId, place, open, onDraft, copyText } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
       return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
@@ -383,6 +476,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     }
     if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
     if (place.view === "log") return h(AccessLogView, { businessId, state });
+    if (place.view === "export") return h(ExportView, { businessId, state, copyText });
     if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
 
     return h(ui.Stack, { gap: 4 },
@@ -396,6 +490,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     if (place.group) return { title: "Edit group", back: "Access", to: { section: "access" } };
     if (place.view === "data-default") return { title: "Default data access", back: "Access", to: { section: "access" } };
     if (place.view === "log") return { title: "Access log", back: "Access", to: { section: "access" } };
+    if (place.view === "export") return { title: "Export record", back: "Access", to: { section: "access" } };
     if (place.view === "timezone" && canTimezone) return { title: "Reporting timezone", back: "Access", to: { section: "access" } };
     return null;
   };

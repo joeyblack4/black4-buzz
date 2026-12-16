@@ -51,6 +51,7 @@ export function companyPeople(access, viewerEmail = null) {
     const you = !!me && companyEmail(m.email) === me;
     const leaving = m.status === "removal_pending";
     return { id: m.id, userId: m.workosUserId, email: m.email, name: m.name?.trim() || m.email, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), jobTitle: m.jobTitle?.trim() || null,
+      buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
       you, leaving, onlyAdmin: admins.length === 1 && admins[0].id === m.id, editable: m.status === "active" && !you,
       seen: leaving ? "Being removed" : m.status !== "active" ? "Joining" : m.lastSignInAt ? `Signed in ${reviewsTabFormatAge(m.lastSignInAt)}` : "Hasn't signed in yet" };
   }).sort((a, b) => a.name.localeCompare(b.name));
@@ -58,6 +59,45 @@ export function companyPeople(access, viewerEmail = null) {
     status: i.status, words: companyInvitationWords(i), tools: i.tools ?? { all: true, allowed: [] }, jobTitle: i.jobTitle?.trim() || null, canResend: ["pending", "expired"].includes(i.status) }))
     .sort((a, b) => a.email.localeCompare(b.email));
   return { people, invited, hasAdmin: admins.length > 0 || invited.some((i) => i.role === "business-admin" && ["pending", "accepted"].includes(i.status)) };
+}
+
+/** Agents working for the company (team seats and person-bound agents), merged by agentKey. */
+export function companyAgents(access, bindings) {
+  const byKey = new Map();
+  const seats = Array.isArray(access?.memberships) ? access.memberships.filter((m) => m?.agent?.agentKey && m.status !== "inactive") : [];
+  for (const m of seats) {
+    const key = m.agent.agentKey;
+    const ownTools = (access?.toolAccess?.people ?? []).find((p) => p.workosUserId === m.workosUserId) ?? null;
+    byKey.set(key, {
+      agentKey: key,
+      label: m.agent.label?.trim() || m.name?.trim() || `Agent ${key.slice(0, 8)}`,
+      worksFor: "team",
+      principalEmail: m.email || null,
+      seated: true,
+      seatMembershipId: m.id,
+      tools: ownTools ?? { all: true, allowed: [], readOnly: [] },
+      revision: null,
+      lastUsedAt: m.lastSignInAt ?? null,
+      inEffect: m.status === "active",
+    });
+  }
+  const rows = Array.isArray(bindings) ? bindings.filter((b) => b?.agentKey && !b.revokedAt) : [];
+  for (const b of rows) {
+    const prev = byKey.get(b.agentKey);
+    byKey.set(b.agentKey, {
+      agentKey: b.agentKey,
+      label: b.label?.trim() || prev?.label || `Agent ${b.agentKey.slice(0, 8)}`,
+      worksFor: b.worksFor || prev?.worksFor || "team",
+      principalEmail: b.principal?.email || prev?.principalEmail || null,
+      seated: Boolean(prev?.seated || b.worksFor === "team"),
+      seatMembershipId: prev?.seatMembershipId ?? null,
+      tools: b.tools ?? prev?.tools ?? { all: true, allowed: [], readOnly: [] },
+      revision: b.revision ?? null,
+      lastUsedAt: b.lastUsedAt ?? prev?.lastUsedAt ?? null,
+      inEffect: typeof b.inEffect === "boolean" ? b.inEffect : (prev?.inEffect ?? true),
+    });
+  }
+  return [...byKey.values()].sort((a, b) => a.label.localeCompare(b.label));
 }
 
 /** The connected tools a person can be given, without Black 4's own warehouse. `null`: they couldn't be read. */
@@ -93,12 +133,12 @@ export function companyInviteProblem(list, { valid, invalid }, answering = null)
 const companyPending = (requests) => (Array.isArray(requests) ? requests : []).filter((r) => r?.id && r.status === "pending");
 /** Where a link into Company opens. Nothing for People is kept for someone who can't manage people. */
 export function companyPlace(params = {}, manage = false) {
-  const { section, view, person, invitation, request, brand, item, group } = params;
-  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone"].includes(view) ? { view } : {}) } : { section: "roles" };
+  const { section, view, person, invitation, request, agent, brand, item, group } = params;
+  if (section === "access") return manage ? { section, ...(group ? { group } : {}), ...(["new-group", "data-default", "log", "timezone", "export"].includes(view) ? { view } : {}) } : { section: "roles" };
   if (section === "brand") return { section, ...(brand ? { brand } : {}), ...(item ? { item } : ["website", "brands", "signin"].includes(view) ? { view } : {}) };
   if (section === "billing") return { section, ...(view === "contact" ? { view } : {}) };
   if (section === "roles" || !manage) return { section: "roles" };
-  return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : view === "invite" ? { view } : {};
+  return person ? { person, ...(view === "tools" ? { view } : {}) } : invitation ? { invitation } : request ? { request } : agent ? { agent } : view === "invite" ? { view } : {};
 }
 
 /** A failed call as one sentence a person can act on. */

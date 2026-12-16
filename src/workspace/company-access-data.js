@@ -24,6 +24,8 @@ function companyAccessStore(call, { companyStore = null } = {}) {
         logLoaded: false,
         logError: null,
         timezone: null,
+        exportRecord: null,
+        exportError: null,
         busy: null,
         notice: null,
         reading: 0,
@@ -150,6 +152,29 @@ function companyAccessStore(call, { companyStore = null } = {}) {
     }
   }
 
+  async function runExport(businessId, { from = "", to = "" } = {}) {
+    if (!businessId) return { ok: false };
+    const s = stateOf(businessId);
+    s.busy = "export";
+    s.exportError = null;
+    emit();
+    try {
+      const args = { businessId };
+      if (String(from ?? "").trim()) args.from = String(from).trim();
+      if (String(to ?? "").trim()) args.to = String(to).trim();
+      const res = await ask("export_business_record", args);
+      s.exportRecord = res;
+      s.exportError = null;
+      return { ok: true, record: res };
+    } catch (err) {
+      s.exportError = errText(err);
+      return { ok: false };
+    } finally {
+      s.busy = null;
+      emit();
+    }
+  }
+
   function dismiss(businessId) {
     const s = businesses.get(businessId);
     if (!s?.notice) return;
@@ -166,6 +191,7 @@ function companyAccessStore(call, { companyStore = null } = {}) {
     saveGroup,
     saveDefaultDataAccess,
     saveTimezone,
+    runExport,
     dismiss,
   };
 }

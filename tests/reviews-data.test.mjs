@@ -506,6 +506,14 @@ test("what approving writes to is named from the pinned request only, as Platfor
   assert.match(wp.logo, /^data:image\/svg\+xml;base64,/);
 
   // Multi-tool targets preserve every logo.
+  // A connection named after the customer still shows its system, by name and logo.
+  const named = reviewDestination({ workType: "paid_media", targets: [{ key: "acme-bakery-google-ads-company", name: "acme-bakery-google-ads-company" }] });
+  assert.equal(named.name, "Updates Google Ads");
+  assert.equal(named.logo, reviewDestination({ targets: [{ key: "google-ads", name: "Google Ads" }] }).logo);
+  assert.ok(named.logo);
+  const unknown = reviewDestination({ targets: [{ key: "acme-metadata-tool", name: "acme-metadata-tool" }] });
+  assert.deepEqual([unknown.system, unknown.logo], ["acme-metadata-tool", null], "only a whole word names a system");
+  assert.equal(reviewDestination({ targets: [{ key: "acme-google-ads", name: "Acme ads" }] }).system, "Acme ads", "a name Platform Control gave stays");
   const multi = reviewDestination({ workType: "crm", targets: [{ key: "hubspot", name: "HubSpot" }, { key: "google-tag-manager", name: "Google Tag Manager" }] });
   assert.equal(multi.name, "Updates HubSpot + Google Tag Manager");
   assert.equal(multi.logos.length, 2);

@@ -455,6 +455,14 @@ function reviewLogoFor(key, name = "") {
     ?? (name.startsWith("Google ") ? "google" : name.startsWith("Microsoft ") ? "microsoft" : name.startsWith("Zoho ") ? "zoho" : null);
   return logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null;
 }
+/** The system a connection's own name holds, wherever it sits ("acme-bakery-google-ads-company": Google Ads), or null.
+ * The longest name wins, so Google Ads beats Google. */
+function reviewProviderWithin(slug) {
+  const words = `-${String(slug ?? "").toLowerCase().trim().replace(/[\s_:]+/g, "-")}-`;
+  return Object.keys(REVIEW_PROVIDER_NAMES)
+    .filter((key) => key !== "black4" && key !== "x" && words.includes(`-${key}-`))
+    .sort((a, b) => b.length - a.length)[0] ?? null;
+}
 function reviewTargetFromSlug(raw) {
   const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
   if (String(raw).startsWith("black4:")) {
@@ -489,9 +497,14 @@ function reviewDestinationFromTargets(targets) {
   const seen = new Set();
   for (const target of targets) {
     if (!target || typeof target !== "object") continue;
-    const key = String(target.key ?? "").trim().toLowerCase();
-    const rawName = String(target.name ?? "").trim();
+    let key = String(target.key ?? "").trim().toLowerCase();
+    let rawName = String(target.name ?? "").trim();
     if (!key && !rawName) continue;
+    // A connection named after the customer, with no name of its own: call it by its system.
+    if (key && (!rawName || rawName.toLowerCase() === key) && !REVIEW_PROVIDER_NAMES[key]) {
+      const provider = reviewProviderWithin(key);
+      if (provider) { key = provider; rawName = REVIEW_PROVIDER_NAMES[provider]; }
+    }
     const systemObject = Boolean(target.systemObject || key === "black4");
     const detail = typeof target.detail === "string" && target.detail.trim() ? plain(target.detail, 60) : null;
     const label = systemObject ? (detail ? `Black 4 · ${detail}` : "Black 4") : plain(rawName || REVIEW_PROVIDER_NAMES[key] || key, 60);

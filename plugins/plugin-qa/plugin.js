@@ -2536,22 +2536,32 @@ const QA_MAX_CHECKS = 40;
  */
 export function qaNormalizeJob(job, checks) {
   if (job == null && checks == null) return { ok: true, job: null, checks: [] };
+  if (job == null) return { ok: false, denied: "job_required" };
   const id = typeof job?.id === "string" ? job.id.trim() : "";
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return { ok: false, denied: "bad_job" };
-  const title = typeof job?.title === "string" ? job.title.trim().slice(0, 160) : null;
-  const list = Array.isArray(checks) ? checks : [];
-  if (list.length > QA_MAX_CHECKS) return { ok: false, denied: "too_many_checks" };
+  const text = (value, max) => { const clean = typeof value === "string" ? qaScrubText(value.trim()).slice(0, max) : ""; return clean || null; };
+  const title = text(job.title, 160);
+  // A job run must say what it checks; a run without checks is a plain break-only run.
+  if (!Array.isArray(checks)) return { ok: false, denied: checks == null ? "checks_required" : "bad_checks" };
+  if (!checks.length) return { ok: false, denied: "checks_required" };
+  if (checks.length > QA_MAX_CHECKS) return { ok: false, denied: "too_many_checks" };
   const seen = new Set();
   const out = [];
-  for (const [index, check] of list.entries()) {
-    const expect = typeof check?.expect === "string" ? check.expect.trim().slice(0, 300) : "";
+  for (const [index, check] of checks.entries()) {
+    const expect = text(check?.expect, 300);
     if (!expect) return { ok: false, denied: "check_expect_required" };
-    const checkId = typeof check?.id === "string" && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(check.id) ? check.id : `c${index + 1}`;
+    if (check?.id != null && (typeof check.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(check.id))) return { ok: false, denied: "bad_check_id" };
+    const checkId = check?.id ?? `c${index + 1}`;
     if (seen.has(checkId)) return { ok: false, denied: "duplicate_check" };
     seen.add(checkId);
-    out.push({ id: checkId, expect, source: typeof check?.source === "string" ? check.source.slice(0, 200) : null, result: "not_checked", evidence: null });
+    out.push({ id: checkId, expect, source: text(check?.source, 200), result: "not_checked", evidence: null });
   }
   return { ok: true, job: { id, title }, checks: out };
+}
+
+/** Counts of each check result. */
+export function qaCheckTotals(checks = []) {
+  return Object.fromEntries(QA_CHECK_RESULTS.map((result) => [result, checks.filter((check) => check.result === result).length]));
 }
 
 /** A plugin id as Buzz compares it: trimmed and lowercased, so case or spaces can't slip past a check. */
@@ -2710,7 +2720,8 @@ export function createQaPolicy({
       // Who acted, as far as this computer can tell: Black 4 agent bindings
       // only report today, so the log names the identities and never assumes.
       driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
-      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], executionAttribution: extra.attribution ?? null, claimedAcceptedBy: session?.claimedAcceptedBy ?? null }]
+      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], executionAttribution: extra.attribution ?? null, claimedAcceptedBy: session?.claimedAcceptedBy ?? null,
+      jobId: extra.jobId ?? session?.job?.id ?? null }]
       .slice(-QA_AUDIT_SIZE);
     save();
     notify();
@@ -2745,11 +2756,11 @@ export function createQaPolicy({
       mode: ended.mode, channelId: ended.channelId, claimedAcceptedBy: ended.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
       label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
       denied: ended.denied, job: ended.job ?? null, checks: (ended.checks ?? []).map((check) => ({ ...check })),
-      checkTotals: Object.fromEntries(QA_CHECK_RESULTS.map((result) => [result, (ended.checks ?? []).filter((check) => check.result === result).length])),
+      checkTotals: qaCheckTotals(ended.checks ?? []),
       executionAttributions: { ...ended.attributions }, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
     };
     for (const hook of [...endHooks]) { try { hook(summary); } catch (error) { console.warn("[Black 4 Plugin QA] restore:", error); } }
-    record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer });
+    record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer, jobId: ended.job?.id ?? null });
     return summary;
   };
 
@@ -2830,7 +2841,8 @@ export function createQaPolicy({
       const active = live();
       return active ? { sessionId: active.id, targetPluginId: active.targetPluginId, targetPluginIds: active.targets, elevated: active.elevated,
         mode: active.mode, channelId: active.channelId, claimedAcceptedBy: active.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
-        label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal } : null;
+        label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal,
+        job: active.job ?? null, checkTotals: active.job ? qaCheckTotals(active.checks) : null } : null;
     },
     staff: () => staff,
     /** Staff Elevated Mode: `{ until }` while on, or null. */
@@ -3055,19 +3067,20 @@ export function createQaPolicy({
      * Marks one job check pass, fail or not_checked, with what showed it. It
      * spends no budget and acts on nothing: it only records the driver's verdict.
      */
-    recordCheck(client, { sessionId, checkId, result, evidence } = {}) {
-      const driver = driverOf(client);
-      const active = live();
-      const fail = (reason) => { record("check", "denied", reason, { driver }); return deny(reason); };
-      if (!active || active.id !== sessionId || active.driver !== driver) return fail("no_session");
-      if (!active.job) return fail("no_job");
-      if (!QA_CHECK_RESULTS.includes(result)) return fail("bad_result");
-      const check = active.checks.find((item) => item.id === checkId);
-      if (!check) return fail("unknown_check");
-      check.result = result;
-      check.evidence = typeof evidence === "string" ? qaScrubText(evidence).slice(0, 500) : null;
-      record("check", "allowed", `${checkId}:${result}`, { driver });
-      return { ok: true, check: { ...check } };
+    recordCheck(client, { sessionId, checkId, result, evidence } = {}, options = {}) {
+      // Through the same gate as every tool: staff, QA on, the listed driver, the viewer; refusals are audited.
+      return gate("check", client, options, (driver) => {
+        const held = requireSession(sessionId, driver);
+        if (!held.ok) return held;
+        const active = held.session;
+        if (!active.job) return deny("no_job");
+        if (!QA_CHECK_RESULTS.includes(result)) return deny("bad_result");
+        const check = active.checks.find((item) => item.id === checkId);
+        if (!check) return deny("unknown_check");
+        check.result = result;
+        check.evidence = typeof evidence === "string" ? qaScrubText(evidence).slice(0, 500) || null : null;
+        return { ok: true, sessionId: active.id, check: { ...check }, checkTotals: qaCheckTotals(active.checks) };
+      });
     },
     recordObservation(client, { sessionId, observed, check, executionIdentity } = {}) {
       const driver = driverOf(client);
@@ -3164,12 +3177,12 @@ export function qaSettingsCard(React, ui, policy) {
         h(SectionTitle, { title: "Plugin QA", subtitle: "Lets listed agents test plugins and chats inside the limits below. Black 4 staff only." }),
         h(Group, null,
           h(SwitchRow, { label: "Enable Plugin QA", description: "Off means every QA tool refuses.", checked: draft.enabled, onCheckedChange: set("enabled") }),
-          h(SwitchRow, { label: "Staff Elevated Mode",
+          h(SwitchRow, { label: "Elevated Mode",
             description: elevation ? `On until ${new Date(elevation.until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. A run may test several plugins and Buzz screens.` : "Lets one run test several plugins and Buzz screens. Turns off after 30 minutes.",
             checked: !!elevation, disabled: !settings.enabled,
             onCheckedChange: (on) => { if (on) policy.elevate(); else policy.revokeElevation(); } }),
           h(SwitchRow, { label: "Allow clicking and typing on unclassified screens",
-            description: "During Staff Elevated Mode only. Runs with your own access and is logged that way. Turns off with it.",
+            description: "During Elevated Mode only. Runs with your own access and is logged that way. Turns off with it.",
             checked: !!elevation?.unclassifiedActions, disabled: !elevation,
             onCheckedChange: (on) => policy.allowUnclassifiedActions(on) }),
           h(SwitchRow, { label: "Allow human mentions", description: "Off means a QA chat may mention only test agents.", checked: draft.allowHumanMentions, onCheckedChange: set("allowHumanMentions") }))),
@@ -3210,6 +3223,17 @@ const QA_SECRET_TEXT = /\b(nsec1[02-9ac-hj-np-z]{20,}|sk-[A-Za-z0-9_-]{16,}|gh[p
 /** Text with anything that looks like a secret replaced. */
 export function qaScrub(text) {
   return String(text ?? "").replace(QA_SECRET_TEXT, "[REDACTED]");
+}
+
+/** Where a plugin was installed from, without any local path. */
+export function qaInstallSource(source) {
+  if (!source || typeof source !== "object") return null;
+  const kind = typeof source.kind === "string" ? source.kind : null;
+  const local = /folder|local|path|directory/i.test(kind ?? "");
+  const repository = !local && typeof source.repository === "string" ? source.repository.slice(0, 200) : null;
+  const reference = !local && typeof (source.reference ?? source.ref) === "string" ? String(source.reference ?? source.ref).slice(0, 120) : null;
+  const url = !local && typeof source.url === "string" && /^https:\/\//.test(source.url) ? source.url.slice(0, 300) : null;
+  return { kind, repository, reference, url, localFolder: local };
 }
 
 /** Problems with one agent tool definition, as Buzz would see them. */
@@ -3406,7 +3430,7 @@ export function createQaTools(policy, host) {
   let lastCoverage = null;
   let lastUsability = null;
   let lastJob = null;
-  const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks } : lastJob; dropRefs(); consoleLog.stop(); });
+  const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks, checkTotals: summary.checkTotals } : null; dropRefs(); consoleLog.stop(); });
 
   const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
@@ -3557,7 +3581,7 @@ export function createQaTools(policy, host) {
     },
     {
       name: "b4qa_session_start",
-      description: "Black 4 Plugin QA: start a test run. Every run checks whether the plugin breaks (errors, failed screens, layout, tools). Add job and checks to also test whether it does what a Black 4 job says. Standard mode tests one installed plugin (targetPluginId). Staff Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
+      description: "Black 4 Plugin QA: start a test run. Every run checks whether the plugin breaks (errors, failed screens, layout, tools). Add job and checks to also test whether it does what a Black 4 job says. Standard mode tests one installed plugin (targetPluginId). Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
       inputSchema: { type: "object", additionalProperties: false, properties: {
         targetPluginId: { type: "string" }, targetPluginIds: { anyOf: [{ type: "array", items: { type: "string" } }, { const: "*" }] },
         mode: { enum: ["ui", "chat", "full"] }, channelId: { type: "string" }, label: { type: "string" },
@@ -3620,6 +3644,9 @@ export function createQaTools(policy, host) {
         const prefixed = parts.agentTools.filter((tool) => !tool.name.startsWith(pluginId.split(".").pop().replace(/[^a-z0-9]/g, "")));
         return json({
           ok: true, pluginId, installed: !!installed, enabled: installed?.enabled ?? null, bundled: installed?.bundled ?? null, revision, active,
+          // Where it was installed from (release link, Git branch or local folder), so a run can tell staging from stable from a local copy.
+          // A local folder's path stays on this computer.
+          source: qaInstallSource(installed?.source),
           registered: parts,
           checks: {
             registersSomething: parts.pages.length + parts.panels.length + parts.settingsCards.length + parts.sidebarSections.length + parts.agentTools.length > 0,
@@ -3751,11 +3778,10 @@ export function createQaTools(policy, host) {
         sessionId: { type: "string" }, checkId: { type: "string" }, result: { enum: ["pass", "fail", "not_checked"] }, evidence: { type: "string", maxLength: 500 },
       } },
       async call(client, _context, args = {}) {
-        const held = policy.holds(client, args.sessionId, options());
-        if (!held.ok) return refuse(held);
-        const result = policy.recordCheck(client, args);
+        const result = policy.recordCheck(client, args, options());
         if (!result.ok) return refuse(result);
-        mark("job", "ran");
+        // Coverage counts the job as tested only once a check was actually verified.
+        if (result.check.result !== "not_checked") mark("job", "ran");
         return json(result);
       },
     },
@@ -4291,18 +4317,19 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
             session
               ? h(Group, null,
                   h(Row, { title: "Testing", description: session.targetPluginIds === "*" ? "Every plugin and Buzz screen except QA" : [].concat(session.targetPluginIds ?? session.targetPluginId).join(", "),
-                    trailing: h(Badge, { tone: session.elevated ? "neutral" : "success" }, session.elevated ? "Staff Elevated" : "Standard") }),
+                    trailing: h(Badge, { tone: session.elevated ? "neutral" : "success" }, session.elevated ? "Elevated" : "Standard") }),
+                  session.job ? h(Row, { title: "Job", description: `${session.job.title ?? session.job.id}: ${session.checkTotals.pass} pass, ${session.checkTotals.fail} fail, ${session.checkTotals.not_checked} not checked` }) : null,
                   h(Row, { title: "Mode", description: session.channelId ? `${session.mode} in ${session.channelId}` : session.mode }),
                   h(Row, { title: "Left", description: `${budgets.actionsRemaining} actions, ${budgets.chatTriggersRemaining} chat sends, ${budgets.dailyChatTriggersRemaining} sends today` }),
                   h(Row, { title: "Ends", description: clock(session.expiresAt) }),
                   h(Row, { title: "Stop", description: "Ends the run now and puts Buzz back where you were.", trailing: stop }))
-              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Staff Elevated Mode is on until ${clock(elevation.until)}.` : "An allowed agent starts a run with b4qa_session_start." })),
+              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Elevated Mode is on until ${clock(elevation.until)}.` : "An allowed agent starts a run with b4qa_session_start." })),
           last ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),
               trailing: h(Badge, { tone: value === "ran" ? "success" : "neutral" }, value.replace(/_/g, " ")) })))) : null,
           lastJob?.job ? h(Stack, { gap: 4 },
-            h(SectionTitle, { title: "Job checks", subtitle: lastJob.job.title ?? lastJob.job.id }),
+            h(SectionTitle, { title: "Job checks", subtitle: `${lastJob.job.title ?? lastJob.job.id}: ${lastJob.checkTotals?.pass ?? 0} pass, ${lastJob.checkTotals?.fail ?? 0} fail, ${lastJob.checkTotals?.not_checked ?? 0} not checked` }),
             h(Group, null, ...lastJob.checks.map((check) => h(Row, { key: check.id, title: check.expect, description: check.evidence ?? undefined,
               trailing: h(Badge, { tone: check.result === "pass" ? "success" : "neutral" }, check.result.replace(/_/g, " ")) })))) : null,
           seen ? h(Stack, { gap: 4 },

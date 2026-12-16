@@ -513,3 +513,53 @@ test("job input is validated, and a run without a job refuses checks", async () 
   assert.equal(ended.summary.job, null);
   assert.deepEqual(ended.summary.checks, []);
 });
+
+test("job review fixes: checks required, ids and text validated and scrubbed", async () => {
+  const { qaNormalizeJob } = await import("../plugins/plugin-qa/plugin.js");
+  assert.equal(qaNormalizeJob({ id: "sw_x" }, []).denied, "checks_required");
+  assert.equal(qaNormalizeJob({ id: "sw_x" }).denied, "checks_required");
+  assert.equal(qaNormalizeJob({ id: "sw_x" }, "x").denied, "bad_checks");
+  assert.equal(qaNormalizeJob(null, [{ expect: "x" }]).denied, "job_required");
+  assert.equal(qaNormalizeJob({ id: "sw_x" }, [{ id: "Tabs-1", expect: "x" }]).denied, "bad_check_id");
+  const plan = qaNormalizeJob({ id: "sw_x", title: "   " }, [{ expect: "key sk-ABCDEFGHIJKLMNOPQRSTUV shows", source: "  " }]);
+  assert.equal(plan.job.title, null, "a blank title falls back to the id");
+  assert.equal(plan.checks[0].source, null);
+  assert.equal(plan.checks[0].expect.includes("sk-ABCDEFGHIJKLMNOPQRSTUV"), false, "expect is scrubbed");
+});
+
+test("job review fixes: check goes through the gate, the audit carries the job, and not_checked alone is not coverage", async () => {
+  const { policy, call } = setup({ settings: { ...open, allowedDriverAgentPubkeys: [DRIVER, OTHER] } });
+  const job = { id: "sw_EXAMPLE12345", title: "Example job" };
+  const run = await call("b4qa_session_start", { targetPluginId: "example.plugin", job, checks: [{ id: "a", expect: "A shows" }, { id: "b", expect: "B shows" }] });
+  assert.equal((await call("b4qa_check", { sessionId: run.sessionId, checkId: "a", result: "pass" }, { pubkey: OTHER, owner: VIEWER })).denied, "session_owner_mismatch");
+  assert.ok(policy.audit().some((entry) => entry.tool === "check" && entry.outcome === "denied"), "refusals are audited");
+  policy.saveSettings({ enabled: false });
+  policy.saveSettings({ enabled: true });
+  const again = await call("b4qa_session_start", { targetPluginId: "example.plugin", job, checks: [{ id: "a", expect: "A shows" }] });
+  assert.equal(policy.recordCheck({ pubkey: DRIVER, owner: OTHER }, { sessionId: again.sessionId, checkId: "a", result: "pass" }, { viewer: VIEWER }).denied, "owner_mismatch", "direct calls hit the same gate");
+  assert.equal(policy.session().job.id, job.id, "the live session shows its job");
+  await call("b4qa_check", { sessionId: again.sessionId, checkId: "a", result: "not_checked" });
+  const ended = await call("b4qa_session_end", { sessionId: again.sessionId });
+  assert.equal(ended.summary.coverage.job, "not_run", "nothing verified means no job coverage");
+  assert.ok(policy.audit().filter((entry) => entry.sessionId === again.sessionId).every((entry) => entry.jobId === job.id), "every entry names the job");
+});
+
+test("job review fixes: a later run without a job clears the dashboard's job", async () => {
+  const { qa, call } = setup();
+  const run = await call("b4qa_session_start", { targetPluginId: "example.plugin", job: { id: "sw_x" }, checks: [{ expect: "x" }] });
+  await call("b4qa_check", { sessionId: run.sessionId, checkId: "c1", result: "fail", evidence: "missing" });
+  await call("b4qa_session_end", { sessionId: run.sessionId });
+  assert.deepEqual(qa.lastJob().checkTotals, { pass: 0, fail: 1, not_checked: 0 });
+  const plain = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  await call("b4qa_session_end", { sessionId: plain.sessionId });
+  assert.equal(qa.lastJob(), null);
+});
+
+test("audit reports where a plugin came from, without local paths", async () => {
+  const { qaInstallSource } = await import("../plugins/plugin-qa/plugin.js");
+  assert.deepEqual(qaInstallSource({ kind: "git", repository: "example/repo", reference: "main" }), { kind: "git", repository: "example/repo", reference: "main", url: null, localFolder: false });
+  const local = qaInstallSource({ kind: "folder", path: "/Users/someone/secret", repository: "/Users/someone/secret" });
+  assert.equal(local.localFolder, true);
+  assert.equal(JSON.stringify(local).includes("/Users"), false);
+  assert.equal(qaInstallSource(null), null);
+});

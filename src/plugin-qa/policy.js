@@ -55,22 +55,32 @@ const QA_MAX_CHECKS = 40;
  */
 export function qaNormalizeJob(job, checks) {
   if (job == null && checks == null) return { ok: true, job: null, checks: [] };
+  if (job == null) return { ok: false, denied: "job_required" };
   const id = typeof job?.id === "string" ? job.id.trim() : "";
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return { ok: false, denied: "bad_job" };
-  const title = typeof job?.title === "string" ? job.title.trim().slice(0, 160) : null;
-  const list = Array.isArray(checks) ? checks : [];
-  if (list.length > QA_MAX_CHECKS) return { ok: false, denied: "too_many_checks" };
+  const text = (value, max) => { const clean = typeof value === "string" ? qaScrubText(value.trim()).slice(0, max) : ""; return clean || null; };
+  const title = text(job.title, 160);
+  // A job run must say what it checks; a run without checks is a plain break-only run.
+  if (!Array.isArray(checks)) return { ok: false, denied: checks == null ? "checks_required" : "bad_checks" };
+  if (!checks.length) return { ok: false, denied: "checks_required" };
+  if (checks.length > QA_MAX_CHECKS) return { ok: false, denied: "too_many_checks" };
   const seen = new Set();
   const out = [];
-  for (const [index, check] of list.entries()) {
-    const expect = typeof check?.expect === "string" ? check.expect.trim().slice(0, 300) : "";
+  for (const [index, check] of checks.entries()) {
+    const expect = text(check?.expect, 300);
     if (!expect) return { ok: false, denied: "check_expect_required" };
-    const checkId = typeof check?.id === "string" && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(check.id) ? check.id : `c${index + 1}`;
+    if (check?.id != null && (typeof check.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(check.id))) return { ok: false, denied: "bad_check_id" };
+    const checkId = check?.id ?? `c${index + 1}`;
     if (seen.has(checkId)) return { ok: false, denied: "duplicate_check" };
     seen.add(checkId);
-    out.push({ id: checkId, expect, source: typeof check?.source === "string" ? check.source.slice(0, 200) : null, result: "not_checked", evidence: null });
+    out.push({ id: checkId, expect, source: text(check?.source, 200), result: "not_checked", evidence: null });
   }
   return { ok: true, job: { id, title }, checks: out };
+}
+
+/** Counts of each check result. */
+export function qaCheckTotals(checks = []) {
+  return Object.fromEntries(QA_CHECK_RESULTS.map((result) => [result, checks.filter((check) => check.result === result).length]));
 }
 
 /** A plugin id as Buzz compares it: trimmed and lowercased, so case or spaces can't slip past a check. */
@@ -229,7 +239,8 @@ export function createQaPolicy({
       // Who acted, as far as this computer can tell: Black 4 agent bindings
       // only report today, so the log names the identities and never assumes.
       driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
-      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], executionAttribution: extra.attribution ?? null, claimedAcceptedBy: session?.claimedAcceptedBy ?? null }]
+      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], executionAttribution: extra.attribution ?? null, claimedAcceptedBy: session?.claimedAcceptedBy ?? null,
+      jobId: extra.jobId ?? session?.job?.id ?? null }]
       .slice(-QA_AUDIT_SIZE);
     save();
     notify();
@@ -264,11 +275,11 @@ export function createQaPolicy({
       mode: ended.mode, channelId: ended.channelId, claimedAcceptedBy: ended.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
       label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
       denied: ended.denied, job: ended.job ?? null, checks: (ended.checks ?? []).map((check) => ({ ...check })),
-      checkTotals: Object.fromEntries(QA_CHECK_RESULTS.map((result) => [result, (ended.checks ?? []).filter((check) => check.result === result).length])),
+      checkTotals: qaCheckTotals(ended.checks ?? []),
       executionAttributions: { ...ended.attributions }, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
     };
     for (const hook of [...endHooks]) { try { hook(summary); } catch (error) { console.warn("[Black 4 Plugin QA] restore:", error); } }
-    record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer });
+    record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer, jobId: ended.job?.id ?? null });
     return summary;
   };
 
@@ -349,7 +360,8 @@ export function createQaPolicy({
       const active = live();
       return active ? { sessionId: active.id, targetPluginId: active.targetPluginId, targetPluginIds: active.targets, elevated: active.elevated,
         mode: active.mode, channelId: active.channelId, claimedAcceptedBy: active.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
-        label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal } : null;
+        label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal,
+        job: active.job ?? null, checkTotals: active.job ? qaCheckTotals(active.checks) : null } : null;
     },
     staff: () => staff,
     /** Staff Elevated Mode: `{ until }` while on, or null. */
@@ -574,19 +586,20 @@ export function createQaPolicy({
      * Marks one job check pass, fail or not_checked, with what showed it. It
      * spends no budget and acts on nothing: it only records the driver's verdict.
      */
-    recordCheck(client, { sessionId, checkId, result, evidence } = {}) {
-      const driver = driverOf(client);
-      const active = live();
-      const fail = (reason) => { record("check", "denied", reason, { driver }); return deny(reason); };
-      if (!active || active.id !== sessionId || active.driver !== driver) return fail("no_session");
-      if (!active.job) return fail("no_job");
-      if (!QA_CHECK_RESULTS.includes(result)) return fail("bad_result");
-      const check = active.checks.find((item) => item.id === checkId);
-      if (!check) return fail("unknown_check");
-      check.result = result;
-      check.evidence = typeof evidence === "string" ? qaScrubText(evidence).slice(0, 500) : null;
-      record("check", "allowed", `${checkId}:${result}`, { driver });
-      return { ok: true, check: { ...check } };
+    recordCheck(client, { sessionId, checkId, result, evidence } = {}, options = {}) {
+      // Through the same gate as every tool: staff, QA on, the listed driver, the viewer; refusals are audited.
+      return gate("check", client, options, (driver) => {
+        const held = requireSession(sessionId, driver);
+        if (!held.ok) return held;
+        const active = held.session;
+        if (!active.job) return deny("no_job");
+        if (!QA_CHECK_RESULTS.includes(result)) return deny("bad_result");
+        const check = active.checks.find((item) => item.id === checkId);
+        if (!check) return deny("unknown_check");
+        check.result = result;
+        check.evidence = typeof evidence === "string" ? qaScrubText(evidence).slice(0, 500) || null : null;
+        return { ok: true, sessionId: active.id, check: { ...check }, checkTotals: qaCheckTotals(active.checks) };
+      });
     },
     recordObservation(client, { sessionId, observed, check, executionIdentity } = {}) {
       const driver = driverOf(client);

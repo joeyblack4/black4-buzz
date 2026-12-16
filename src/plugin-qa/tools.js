@@ -12,6 +12,17 @@ export function qaScrub(text) {
   return String(text ?? "").replace(QA_SECRET_TEXT, "[REDACTED]");
 }
 
+/** Where a plugin was installed from, without any local path. */
+export function qaInstallSource(source) {
+  if (!source || typeof source !== "object") return null;
+  const kind = typeof source.kind === "string" ? source.kind : null;
+  const local = /folder|local|path|directory/i.test(kind ?? "");
+  const repository = !local && typeof source.repository === "string" ? source.repository.slice(0, 200) : null;
+  const reference = !local && typeof (source.reference ?? source.ref) === "string" ? String(source.reference ?? source.ref).slice(0, 120) : null;
+  const url = !local && typeof source.url === "string" && /^https:\/\//.test(source.url) ? source.url.slice(0, 300) : null;
+  return { kind, repository, reference, url, localFolder: local };
+}
+
 /** Problems with one agent tool definition, as Buzz would see them. */
 export function qaToolProblems(tool) {
   const problems = [];
@@ -206,7 +217,7 @@ export function createQaTools(policy, host) {
   let lastCoverage = null;
   let lastUsability = null;
   let lastJob = null;
-  const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks } : lastJob; dropRefs(); consoleLog.stop(); });
+  const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks, checkTotals: summary.checkTotals } : null; dropRefs(); consoleLog.stop(); });
 
   const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
@@ -357,7 +368,7 @@ export function createQaTools(policy, host) {
     },
     {
       name: "b4qa_session_start",
-      description: "Black 4 Plugin QA: start a test run. Every run checks whether the plugin breaks (errors, failed screens, layout, tools). Add job and checks to also test whether it does what a Black 4 job says. Standard mode tests one installed plugin (targetPluginId). Staff Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
+      description: "Black 4 Plugin QA: start a test run. Every run checks whether the plugin breaks (errors, failed screens, layout, tools). Add job and checks to also test whether it does what a Black 4 job says. Standard mode tests one installed plugin (targetPluginId). Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
       inputSchema: { type: "object", additionalProperties: false, properties: {
         targetPluginId: { type: "string" }, targetPluginIds: { anyOf: [{ type: "array", items: { type: "string" } }, { const: "*" }] },
         mode: { enum: ["ui", "chat", "full"] }, channelId: { type: "string" }, label: { type: "string" },
@@ -420,6 +431,9 @@ export function createQaTools(policy, host) {
         const prefixed = parts.agentTools.filter((tool) => !tool.name.startsWith(pluginId.split(".").pop().replace(/[^a-z0-9]/g, "")));
         return json({
           ok: true, pluginId, installed: !!installed, enabled: installed?.enabled ?? null, bundled: installed?.bundled ?? null, revision, active,
+          // Where it was installed from (release link, Git branch or local folder), so a run can tell staging from stable from a local copy.
+          // A local folder's path stays on this computer.
+          source: qaInstallSource(installed?.source),
           registered: parts,
           checks: {
             registersSomething: parts.pages.length + parts.panels.length + parts.settingsCards.length + parts.sidebarSections.length + parts.agentTools.length > 0,
@@ -551,11 +565,10 @@ export function createQaTools(policy, host) {
         sessionId: { type: "string" }, checkId: { type: "string" }, result: { enum: ["pass", "fail", "not_checked"] }, evidence: { type: "string", maxLength: 500 },
       } },
       async call(client, _context, args = {}) {
-        const held = policy.holds(client, args.sessionId, options());
-        if (!held.ok) return refuse(held);
-        const result = policy.recordCheck(client, args);
+        const result = policy.recordCheck(client, args, options());
         if (!result.ok) return refuse(result);
-        mark("job", "ran");
+        // Coverage counts the job as tested only once a check was actually verified.
+        if (result.check.result !== "not_checked") mark("job", "ran");
         return json(result);
       },
     },

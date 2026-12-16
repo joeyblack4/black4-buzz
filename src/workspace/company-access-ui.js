@@ -270,7 +270,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         : null);
   }
 
-  function ExportView({ businessId, state, copyText }) {
+  function ExportView({ businessId, state, copyText, openExternal }) {
     const [from, setFrom] = React.useState("");
     const [to, setTo] = React.useState("");
     const [format, setFormat] = React.useState("json");
@@ -287,21 +287,10 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       setCopied(true);
     };
 
-    const doDownload = () => {
-      if (!formatted?.text || typeof document === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) return;
-      const blob = new Blob([formatted.text], { type: formatted.mime });
-      const href = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = href;
-      a.download = formatted.filename || "business-record.json";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(href), 1000);
-    };
-
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
         title: "Export business record",
-        subtitle: "Download or copy goals, jobs, runs, skills, Reviews and published apps for this business.",
+        subtitle: "Copy goals, jobs, runs, skills, Reviews and published apps for this business.",
       }),
       h(ui.Group, null,
         h(ui.Row, {
@@ -330,7 +319,8 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       h(ui.Actions, null,
         small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
         formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
-        formatted && typeof document !== "undefined" ? small(`Download .${formatted.ext}`, doDownload, { disabled: busy }) : null),
+        // A plugin can't save a file in Buzz, so the file itself comes from the web app.
+        openExternal ? small("Save as a file on the web", () => openExternal(`https://app.black4.ai/businesses/${encodeURIComponent(businessId)}/settings?tab=business`), { variant: "ghost" }) : null),
       summary ? h(ui.Group, null,
         h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
         h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),
@@ -460,7 +450,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function View(props) {
     useStore();
-    const { businessId, place, open, onDraft, copyText } = props;
+    const { businessId, place, open, onDraft, copyText, openExternal } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
       return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
@@ -476,7 +466,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     }
     if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
     if (place.view === "log") return h(AccessLogView, { businessId, state });
-    if (place.view === "export") return h(ExportView, { businessId, state, copyText });
+    if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
     if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
 
     return h(ui.Stack, { gap: 4 },

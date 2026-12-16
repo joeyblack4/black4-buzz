@@ -96,6 +96,7 @@ export const APP_ONLY_TOOLS = Object.freeze([
   "list_staff_fleet_devices", "report_staff_fleet_device",
   "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings",
   "review_decision_history", "shelved_reviews", "get_tool_settings", "save_tool_settings",
+  "send_context_file_part", "get_context_file_link",
 ]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
@@ -26067,7 +26068,21 @@ const CONTEXT_GROUPS_ORDER = Object.freeze([
   "Marketing", "Sales", "Operations", "Finance", "Context", "Internal", "Sources", "General",
 ]);
 
-const CONTEXT_UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
+const CONTEXT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+// Buzz refuses a request over 1 MiB, and a file grows by a third inside one. So only a small file goes
+// with the save itself; the rest goes first, in the pieces Black 4 expects (its CONTEXT_FILE_PART_BYTES).
+const CONTEXT_INLINE_FILE_BYTES = 256 * 1024;
+const CONTEXT_FILE_PART_BYTES = 720 * 1024;
+
+function contextFileBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+async function contextFileSha256(bytes) {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 const CONTEXT_GROUP_DEFS = Object.freeze([
   { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },
@@ -27046,30 +27061,47 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     return saved;
   }
 
-  /** Save a Context document with an attached file: both server routes cap at 2 MiB.
-   * Works for both new uploads and attaching/replacing the file on an existing document. */
-  async function uploadDocument({ businessId, path, newPath, expectedRevision, title, description, body, audience, note, contextMetadata, file }) {
-    if (!file || !file.name) throw new Error("Choose a file to upload.");
-    const sizeBytes = file.bytes?.byteLength ?? (file.contentBase64
-      ? Math.floor(file.contentBase64.replace(/=+$/, "").length * 3 / 4) : Number(file.sizeBytes ?? 0));
-    if (!sizeBytes) throw new Error("Choose a nonempty file.");
-    if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
-      throw new Error(`Files must be ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB or smaller.`);
-    }
-    const contentType = file.contentType || "application/octet-stream";
-    let filePayload;
-    if (file.contentBase64) {
-      filePayload = { name: file.name, contentType, contentBase64: file.contentBase64 };
-    } else if (file.bytes) {
-      const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  /** Sends a file ahead of its save, in pieces small enough for Buzz, and says which upload it is. */
+  async function sendFile({ businessId, path, name, contentType, bytes, onProgress }) {
+    const prepared = await invoke("prepare_context_upload", { businessId, path, name, contentType, sizeBytes: bytes.length, sha256: await contextFileSha256(bytes) });
+    const uploadId = prepared?.uploadId;
+    if (!uploadId) throw new Error("Black 4 didn't take the file. Try again.");
+    const parts = Math.ceil(bytes.length / CONTEXT_FILE_PART_BYTES);
+    let next = 0, sent = 0, failed = false;
+    onProgress?.(0);
+    const send = async () => {
+      while (next < parts && !failed) {
+        const part = next++;
+        const args = { businessId, uploadId, part, contentBase64: contextFileBase64(bytes.subarray(part * CONTEXT_FILE_PART_BYTES, (part + 1) * CONTEXT_FILE_PART_BYTES)) };
+        // Sending a piece twice changes nothing, so one lost answer doesn't cost the whole file.
+        try { await invoke("send_context_file_part", args).catch(() => invoke("send_context_file_part", args)); } catch (error) { failed = true; throw error; }
+        sent++;
+        onProgress?.(sent / parts);
       }
-      filePayload = { name: file.name, contentType, contentBase64: btoa(binary) };
-    } else {
-      throw new Error("Could not read file contents.");
-    }
+    };
+    await Promise.all([send(), send(), send()]);
+    return uploadId;
+  }
+
+  /** A link that downloads a document's original for the next few minutes. A plugin can't save a file itself. */
+  async function fileLink(businessId, documentId) {
+    const link = await invoke("get_context_file_link", { businessId, documentId });
+    if (!/^https:\/\/api\.black4\.ai\/api\/v1\/client\/files\/[\w.-]+$/.test(link?.url ?? "")) throw new Error("Black 4 didn't send a link for this file. Try again.");
+    return link.url;
+  }
+
+  /** Save a Context document with an attached file, up to Black 4's own limit.
+   * Works for both new uploads and attaching/replacing the file on an existing document. */
+  async function uploadDocument({ businessId, path, newPath, expectedRevision, title, description, body, audience, note, contextMetadata, file, onProgress }) {
+    if (!file || !file.name) throw new Error("Choose a file to upload.");
+    if (!file.bytes) throw new Error("Could not read file contents.");
+    const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
+    if (!bytes.length) throw new Error("Choose a nonempty file.");
+    if (bytes.length > CONTEXT_UPLOAD_MAX_BYTES) throw new Error(`Files must be ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB or smaller.`);
+    const contentType = file.contentType || "application/octet-stream";
+    const filePayload = { name: file.name, contentType, ...(bytes.length <= CONTEXT_INLINE_FILE_BYTES
+      ? { contentBase64: contextFileBase64(bytes) }
+      : { uploadId: await sendFile({ businessId, path, name: file.name, contentType, bytes, onProgress }) }) };
     return saveDocument({
       businessId,
       path,
@@ -27175,6 +27207,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     recall,
     saveDocument,
     uploadDocument,
+    fileLink,
     archiveDocument,
     searchCached,
     invalidateAll,
@@ -27881,6 +27914,7 @@ function contextScreens(React, store, helpers = {}) {
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
     const [conflict, setConflict] = React.useState(false);
+    const [sent, setSent] = React.useState(null); // how much of a large file has gone, 0 to 1
 
     const initialGroup = initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context");
     useUnsavedText(React, onUnsaved, !!pickedFile || !!summary.trim()
@@ -27922,7 +27956,7 @@ function contextScreens(React, store, helpers = {}) {
       const sizeBytes = Number(rawFile.size ?? 0);
       if (!sizeBytes) { setFileError("Choose a nonempty file."); return; }
       if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
-        setFileError(`File is ${contextFormatBytes(sizeBytes)} — max upload size is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB.`);
+        setFileError(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
         return;
       }
       try {
@@ -27973,12 +28007,14 @@ function contextScreens(React, store, helpers = {}) {
             note: note.trim() || `Uploaded ${pickedFile.name} in Buzz`,
             contextMetadata: metadata,
             file: pickedFile,
+            onProgress: setSent,
           });
           onSaved?.(saved);
         } catch (err) {
           setError(String(err?.message ?? err ?? "Could not upload document."));
         } finally {
           setSaving(false);
+          setSent(null);
         }
         return;
       }
@@ -28002,6 +28038,7 @@ function contextScreens(React, store, helpers = {}) {
             contextMetadata: metadata,
             note: trimmedNote,
             file: pickedFile,
+            onProgress: setSent,
           });
         } else {
           const payload = {
@@ -28024,6 +28061,7 @@ function contextScreens(React, store, helpers = {}) {
         setConflict(contextIsRevisionConflict(err));
       } finally {
         setSaving(false);
+        setSent(null);
       }
     };
 
@@ -28065,7 +28103,7 @@ function contextScreens(React, store, helpers = {}) {
         isCreate && createMode === "upload"
           ? h(ui.FileDropZone, {
               label: "Drop a file or click to browse",
-              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 2 MiB). Black 4 extracts text when available. Scanned pages may need a text copy.",
+              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB). Black 4 extracts text when available. Scanned pages may need a text copy.",
               file: pickedFile,
               disabled: saving,
               error: fileError,
@@ -28157,7 +28195,7 @@ function contextScreens(React, store, helpers = {}) {
           ? h(ui.Disclosure, { title: existingDoc?.file ? `Replace attached file (${existingDoc.file.name})` : "Attach original file", defaultOpen: false },
               h(ui.FileDropZone, {
                 label: existingDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
-                description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 2 MiB).",
+                description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB).",
                 file: pickedFile,
                 disabled: saving,
                 error: fileError,
@@ -28190,7 +28228,7 @@ function contextScreens(React, store, helpers = {}) {
 
     const footer = h(ui.DecisionBar, {
       status: saving
-        ? ui.Status(createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
+        ? ui.Status(sent !== null && sent < 1 ? `Sending the file · ${Math.round(sent * 100)}%` : createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
         : ui.Caption(destination),
       stacked: compact,
     },
@@ -28198,6 +28236,22 @@ function contextScreens(React, store, helpers = {}) {
         isCreate ? (createMode === "upload" ? "Upload document" : "Create document") : "Save changes"));
 
     return h(ui.Subview, { header, footer }, formBody);
+  }
+
+  /** The person's browser saves the file; Buzz has no way for a plugin to. */
+  function DownloadOriginal({ businessId, doc, openExternal }) {
+    const [state, setState] = React.useState({ busy: false, error: "" });
+    const download = async () => {
+      setState({ busy: true, error: "" });
+      try {
+        openExternal(await store.fileLink(businessId, doc.id));
+        setState({ busy: false, error: "" });
+      } catch (error) { setState({ busy: false, error: contextErrorText(error) }); }
+    };
+    return h(ui.Stack, { gap: 2 },
+      h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", loading: state.busy, disabled: state.busy, onClick: download },
+        `Download ${doc.file.name} · ${contextFormatBytes(doc.file.sizeBytes)}`)),
+      state.error ? ui.ErrorLine(state.error) : null);
   }
 
   // ---- Document Reader + History + Links & Receipts ---------------------------
@@ -28471,11 +28525,7 @@ function contextScreens(React, store, helpers = {}) {
           doc.file && !cleanBody.trim()
             ? h(ui.EmptyState, { title: "Original file saved", description: "No readable text was found. Edit the document to add text for your agents.", frame: "none" })
             : h(ContextMarkdown, { content: cleanBody, session })),
-        doc.file && openExternal
-          ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link",
-              onClick: () => openExternal(contextPlatformUrl(businessId, { docId: doc.id })) },
-              "View original on web · " + contextFormatBytes(doc.file.sizeBytes)))
-          : null,
+        doc.file && openExternal ? h(DownloadOriginal, { key: doc.id, businessId, doc, openExternal }) : null,
         relatedDocs.length
           ? h(ui.ListGroup, { label: "Read together", count: relatedDocs.length },
               ...relatedDocs.map((rel) => h(ui.SelectRow, {
@@ -35277,7 +35327,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
         : null);
   }
 
-  function ExportView({ businessId, state, copyText }) {
+  function ExportView({ businessId, state, copyText, openExternal }) {
     const [from, setFrom] = React.useState("");
     const [to, setTo] = React.useState("");
     const [format, setFormat] = React.useState("json");
@@ -35294,21 +35344,10 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       setCopied(true);
     };
 
-    const doDownload = () => {
-      if (!formatted?.text || typeof document === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) return;
-      const blob = new Blob([formatted.text], { type: formatted.mime });
-      const href = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = href;
-      a.download = formatted.filename || "business-record.json";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(href), 1000);
-    };
-
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
         title: "Export business record",
-        subtitle: "Download or copy goals, jobs, runs, skills, Reviews and published apps for this business.",
+        subtitle: "Copy goals, jobs, runs, skills, Reviews and published apps for this business.",
       }),
       h(ui.Group, null,
         h(ui.Row, {
@@ -35337,7 +35376,8 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
       h(ui.Actions, null,
         small(record ? "Refresh export" : "Generate export", () => { setCopied(false); void store.runExport(businessId, { from, to }); }, { variant: "prominent", loading: busy, disabled: busy || Boolean(problem) }),
         formatted && copyText ? small(copied ? "Copied" : `Copy ${format.toUpperCase()}`, doCopy, { disabled: busy }) : null,
-        formatted && typeof document !== "undefined" ? small(`Download .${formatted.ext}`, doDownload, { disabled: busy }) : null),
+        // A plugin can't save a file in Buzz, so the file itself comes from the web app.
+        openExternal ? small("Save as a file on the web", () => openExternal(`https://app.black4.ai/businesses/${encodeURIComponent(businessId)}/settings?tab=business`), { variant: "ghost" }) : null),
       summary ? h(ui.Group, null,
         h(ui.Row, { title: "Goals", trailing: ui.Value(String(summary.goals)) }),
         h(ui.Row, { title: "Jobs & runs", trailing: ui.Value(`${summary.jobs} jobs · ${summary.runs} runs`) }),
@@ -35467,7 +35507,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
 
   function View(props) {
     useStore();
-    const { businessId, place, open, onDraft, copyText } = props;
+    const { businessId, place, open, onDraft, copyText, openExternal } = props;
     const state = store.stateOf(businessId);
     if (!manage) {
       return h(ui.EmptyState, { glyph: "lock", title: "Admins manage access controls", frame: "none", description: "Ask an admin at your company about groups, data areas or the access log." });
@@ -35483,7 +35523,7 @@ function companyAccessScreens(React, store, { manage = false, canTimezone = fals
     }
     if (place.view === "data-default") return h(DataDefaultForm, { businessId, state, open, onDraft });
     if (place.view === "log") return h(AccessLogView, { businessId, state });
-    if (place.view === "export") return h(ExportView, { businessId, state, copyText });
+    if (place.view === "export") return h(ExportView, { businessId, state, copyText, openExternal });
     if (place.view === "timezone" && canTimezone) return h(TimezoneView, { businessId, state, open });
 
     return h(ui.Stack, { gap: 4 },

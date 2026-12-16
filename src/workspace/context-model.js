@@ -20,7 +20,21 @@ const CONTEXT_GROUPS_ORDER = Object.freeze([
   "Marketing", "Sales", "Operations", "Finance", "Context", "Internal", "Sources", "General",
 ]);
 
-const CONTEXT_UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
+const CONTEXT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+// Buzz refuses a request over 1 MiB, and a file grows by a third inside one. So only a small file goes
+// with the save itself; the rest goes first, in the pieces Black 4 expects (its CONTEXT_FILE_PART_BYTES).
+const CONTEXT_INLINE_FILE_BYTES = 256 * 1024;
+const CONTEXT_FILE_PART_BYTES = 720 * 1024;
+
+function contextFileBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+async function contextFileSha256(bytes) {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 const CONTEXT_GROUP_DEFS = Object.freeze([
   { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },

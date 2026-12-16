@@ -36,6 +36,14 @@ test("a schedule reads back in words, naming the zone only when it isn't the vie
   assert.deepEqual(jobScheduleFrom({ way: "times", times: "9am", days: [0, 1, 2, 3, 4, 5, 6], zone: ZONE }).schedule, { times: ["09:00"], timezone: ZONE });
 });
 
+test("what a job delivers and why it exists are saved, cleared and copied", async () => {
+  const told = job({ summary: "Right prices every Monday.", why: "Regulars kept calling." });
+  assert.deepEqual(change(told, {}), {});
+  assert.deepEqual(change(job(), { why: " Regulars kept calling. " }), { why: "Regulars kept calling." });
+  assert.deepEqual(change(told, { summary: " ", why: "" }), { summary: null, why: null }, "cleared, not left as it was");
+  assert.match(jobConflictWords(told, { ...told, why: "Because." }, { why: "Mine" }, "larkfield"), /including why it exists/);
+});
+
 test("saving sends only what changed", () => {
   assert.deepEqual(change(job(), {}), {}, "opening and saving changes nothing");
   assert.deepEqual(change(job({ schedule: { times: ["09:00"] } }), {}), {}, "nor does a schedule that names no zone or days");

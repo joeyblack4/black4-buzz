@@ -186,13 +186,14 @@ function workStore(call, { now = () => Date.now(), sync = null, changes = null }
   }
 
   /** A new recurring or project job for this business; the lists re-read so it shows at once. */
-  async function createJob(businessId, { kind = "recurring", name, summary = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null,
+  async function createJob(businessId, { kind = "recurring", name, summary = null, why = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null,
     skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null } = {}) {
     const isProject = kind === "project";
     const answer = await invoke("create_standing_work", {
       ...(isProject ? { kind: "project" } : {}),
       name: String(name ?? "").trim(),
       ...(summary && String(summary).trim() ? { summary: String(summary).trim() } : {}),
+      ...(why && String(why).trim() ? { why: String(why).trim() } : {}),
       instructions: String(instructions ?? "").trim(),
       businessIds: [businessId],
       goalPaths,

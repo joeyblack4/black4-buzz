@@ -1221,9 +1221,9 @@ function jobsScreens(React, store, helpers = {}) {
     const talk = resolvedThreads.find((item) => item.messageId) ?? null;
     const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
-      { label: "Why", value: asked?.name ? `${asked.name} asked ${workAgo(asked.at, now()) ?? ""}`.trim() : started ? `Started in ${started.label}` : "Nobody wrote down why",
-        quote: askedWords || undefined, note: !started && workAgo(full.createdAt, now()) ? `Set up ${workAgo(full.createdAt, now())}` : undefined,
-        onOpen: started && (openChannel || openChannelBesidePanel || (canEmbedThread && started.messageId)) ? () => openThreadOrEmbed({ ...started, title: started.label }) : undefined },
+      ...jobWhyFacts({ why: jobsWithoutIds(full.why ?? "").trim(), asked, words: askedWords, place: started?.label, askedAgo: workAgo(asked?.at, now()), madeAgo: workAgo(full.createdAt, now()),
+        open: started && (openChannel || openChannelBesidePanel || (canEmbedThread && started.messageId)) ? () => openThreadOrEmbed({ ...started, title: started.label }) : undefined,
+        write: mayEdit ? () => setEditing("edit") : undefined }),
       ...(goalLabels.length ? goalLabels.map((goal, at) => ({ label: at ? "Also helps" : "Goal", value: goal.title,
         onOpen: openTab ? () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }) : undefined })).slice(0, 2)
         : cameFrom ? [{ label: "Goal", value: cameFrom.title }] : [{ label: "Goal", value: "Not tied to a goal yet" }]),
@@ -1604,13 +1604,14 @@ function jobsScreens(React, store, helpers = {}) {
     const [kind, setKind] = React.useState(initialKind === "recurring" ? "recurring" : "project");
     const [name, setName] = React.useState(initialThread?.title ? initialThread.title.slice(0, 120) : "");
     const [instructions, setInstructions] = React.useState("");
+    const [why, setWhy] = React.useState("");
     const [goal, setGoal] = React.useState(goalPath ?? "");
     const [schedule, setSchedule] = React.useState(() => ({ ...jobScheduleDraft(null), way: "times", days: [1] }));
     const [asks, setAsks] = React.useState(true);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
     const [startName] = React.useState(name);
-    useUnsavedText(React, onUnsaved, Boolean(instructions.trim()) || name !== startName);
+    useUnsavedText(React, onUnsaved, Boolean(instructions.trim() || why.trim()) || name !== startName);
 
     const save = async (event) => {
       event?.preventDefault?.();
@@ -1624,6 +1625,7 @@ function jobsScreens(React, store, helpers = {}) {
           name,
           // Its line in the list: the first sentence of what was asked for.
           summary: kind === "project" ? jobsNoteLine(instructions, 200).line : null,
+          why,
           instructions,
           goalPaths: goal ? [goal] : [],
           schedule: kind === "recurring" ? jobScheduleFrom(schedule).schedule : null,
@@ -1656,6 +1658,7 @@ function jobsScreens(React, store, helpers = {}) {
               ? "Photograph the new products, write their pages and have them live by March 1."
               : "Check what we spent on ads against the budget and tell me if anything looks off.",
           }),
+          h(ui.TextField, { label: "Why does it matter?", optional: true, rows: 2, maxLength: JOB_LIMITS.why, value: why, onChange: setWhy, disabled: saving, placeholder: "Regulars kept calling to ask about prices." }),
           h(ui.TextField, { label: "Give it a short name", rows: 1, maxLength: 160, value: name, onChange: setName, disabled: saving, placeholder: kind === "project" ? "Launch the spring catalog" : "Weekly ads check" }),
           h(ui.Tabs, {
             variant: "segmented",

@@ -6,7 +6,7 @@ const JOB_EVERY = Object.freeze([5, 10, 15, 30, 60, 120, 240, 360, 720, 1440]);
 const JOB_ZONES = Object.freeze(["America/Los_Angeles", "America/Denver", "America/Phoenix", "America/Chicago", "America/New_York", "America/Anchorage", "Pacific/Honolulu", "Europe/London", "Europe/Paris", "Asia/Tokyo", "Australia/Sydney", "UTC"]);
 /** Platform Control's own default, for a schedule that names no time zone. */
 const JOB_DEFAULT_ZONE = "America/Los_Angeles";
-const JOB_LIMITS = Object.freeze({ name: 160, instructions: 8000, note: 4000, skills: 20, goals: 20, files: 30 });
+const JOB_LIMITS = Object.freeze({ name: 160, summary: 2000, why: 1000, instructions: 8000, note: 4000, skills: 20, goals: 20, files: 30 });
 
 const jobOwnZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || JOB_DEFAULT_ZONE; } catch { return JOB_DEFAULT_ZONE; } };
 const jobList = (items) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
@@ -104,7 +104,7 @@ export function jobMayEdit(job, businessId, access) {
 /** A job as the form holds it, for the business on screen. */
 export function jobDraft(job, businessId) {
   return {
-    name: job.name ?? "", instructions: job.instructions ?? "",
+    name: job.name ?? "", summary: job.summary ?? "", why: job.why ?? "", instructions: job.instructions ?? "",
     schedule: jobScheduleDraft(job.schedule ?? null, job.endsAt),
     asks: job.approval !== "auto",
     reviewer: job.businessAssignees?.[businessId]?.userId || job.assigneeUserId || "",
@@ -128,6 +128,8 @@ export function jobChanges(job, draft, businessId) {
   const from = jobDraft(job, businessId), changes = {};
   const several = !!job.allActive || (job.businessIds ?? []).length > 1;
   if (draft.name.trim() !== from.name) changes.name = draft.name.trim();
+  // Cleared is null: Platform Control keeps a field that is left out.
+  for (const key of ["summary", "why"]) if (draft[key].trim() !== from[key].trim()) changes[key] = draft[key].trim() || null;
   if (draft.instructions.trim() !== from.instructions.trim()) changes.instructions = draft.instructions.trim();
   if (draft.asks !== from.asks) changes.approval = draft.asks ? "review" : "auto";
   if (!jobSameSet(draft.goals, from.goals)) changes.goalPaths = draft.goals;
@@ -149,7 +151,7 @@ export function jobChanges(job, draft, businessId) {
   return changes;
 }
 
-const JOB_FIELD_WORDS = Object.freeze({ name: "the name", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
+const JOB_FIELD_WORDS = Object.freeze({ name: "the name", summary: "what it delivers", why: "why it exists", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
   contextPaths: "the files", businessContextPaths: "the files", businessNotes: "the note", assigneeUserId: "the reviewer", businessAssignees: "the reviewer" });
 
 /** Someone saved this job first. Saving again puts these changes over theirs, so name what both changed. */
@@ -166,7 +168,7 @@ const jobCopyDraft = (job, businessId) => ({ ...jobDraft(job, businessId), name:
 /** A draft as createJob takes it. */
 function jobNewFields(draft, businessId, { kind = "recurring" } = {}) {
   const recurring = kind !== "project", files = [...new Set([...draft.files, ...draft.ownFiles])];
-  return { kind, name: draft.name, instructions: draft.instructions, goalPaths: draft.goals, approval: draft.asks ? "review" : "auto",
+  return { kind, name: draft.name, summary: draft.summary, why: draft.why, instructions: draft.instructions, goalPaths: draft.goals, approval: draft.asks ? "review" : "auto",
     schedule: recurring ? jobScheduleFrom(draft.schedule).schedule ?? null : null,
     ...(recurring && draft.schedule.ends ? { endsAt: jobEndsAt(draft.schedule.ends) } : {}),
     ...(draft.skills.length ? { skills: draft.skills } : {}), ...(files.length ? { contextPaths: files } : {}),

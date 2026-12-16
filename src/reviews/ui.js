@@ -71,7 +71,6 @@ function reviewScreens(React, store, bridge) {
   };
   /** The Customer menu's value for every business. */
   const REVIEW_ALL_CUSTOMERS = "all";
-  const capital = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : text);
   const STAKE_GLYPH = { money: "money", customers: "people", risk: "alert", none: null };
 
   /** Where Black 4 stands, while not connected: Sign in, or a line. */

@@ -8242,6 +8242,8 @@ function reviewNewerWork(review, ago) {
   return lines.length ? { job, short, text: lines.join(" "), latest: updates ? plain(newer.latest?.text, 280) : "" } : null;
 }
 
+const capital = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : text);
+
 /** What a person needs before deciding, the same rows in the same order on every Review (Rocha, 2026-12-15). One the
  * agent left out says so: a gap is worth knowing before you approve. */
 function reviewBeforeDeciding(item) {
@@ -9119,7 +9121,6 @@ function reviewScreens(React, store, bridge) {
   };
   /** The Customer menu's value for every business. */
   const REVIEW_ALL_CUSTOMERS = "all";
-  const capital = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : text);
   const STAKE_GLYPH = { money: "money", customers: "people", risk: "alert", none: null };
 
   /** Where Black 4 stands, while not connected: Sign in, or a line. */

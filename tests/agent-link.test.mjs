@@ -557,6 +557,7 @@ test("a declined, expired or cancelled approval keeps today's words on the step 
   black4.renew.polls = ["pending"];
   const { remote } = hardwareType(ui);
   const made = remote.provision(provisionArgs());
+  made.catch(() => {}); // Cancel refuses it before the check below listens; unheard, that fails the test.
   await until(() => /LINK-CODE/.test(ui.wholeText()), { what: "the code" });
   await ui.clickAnywhere("Cancel");
   await assert.rejects(made, APPROVAL_WORDS, "cancelled");

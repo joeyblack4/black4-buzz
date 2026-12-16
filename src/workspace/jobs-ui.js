@@ -373,10 +373,15 @@ export function jobsFilterCounts(jobs) {
   return { all: jobs.length, projects: jobs.filter(workIsProject).length, recurring: jobs.filter((job) => !workIsProject(job)).length };
 }
 
-/** The type of job last picked for a business ("filter": how it was saved before). */
+/** The type of job last picked for a business ("filter": how it was saved before), and whose: everyone's, or yours. */
 export function jobsFilterFrom(remembered) {
   const type = remembered?.type ?? remembered?.filter;
-  return { type: ["projects", "recurring"].includes(type) ? type : "all" };
+  return { type: ["projects", "recurring"].includes(type) ? type : "all", ...(remembered?.whose === "mine" ? { whose: "mine" } : {}) };
+}
+
+/** Platform Control marks each job yours or not (`mine`). An older server marks none, so there is nothing to filter on. */
+export function jobsKnowsMine(jobs) {
+  return jobs.some((job) => typeof job.mine === "boolean");
 }
 
 /** A long agent note as one plain line: no Markdown marks, no lone heading,
@@ -1774,7 +1779,7 @@ function jobsScreens(React, store, helpers = {}) {
     const businessReviews = useReviews(businessId);
     const isListVisit = params?.view === "list" && !params?.job;
     const remembered = isListVisit ? null : jobsReadRemembered(businessId);
-    const hasParamFilter = Boolean(params?.type);
+    const hasParamFilter = Boolean(params?.type || params?.whose);
     const [view, setView] = React.useState(params?.view === "skills" ? "skills" : "jobs");
     const [jobId, setJobId] = React.useState(isListVisit ? null : (compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null)));
     const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered)); // { type: all|projects|recurring }
@@ -1819,6 +1824,7 @@ function jobsScreens(React, store, helpers = {}) {
         ...(selectedId ? { job: selectedId, ...(from ? { from } : {}) } : { view: "list" }),
         ...(goalFilter ? { goal: goalFilter } : {}),
         ...(activeFilter.type !== "all" ? { type: activeFilter.type } : {}),
+        ...(activeFilter.whose ? { whose: activeFilter.whose } : {}),
       };
     }, [goalFilter, from]);
 
@@ -1827,16 +1833,16 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       if (params?.goal) {
         setGoalFilter(params.goal);
-        if (!params?.type) setFilter(jobsFilterFrom(null));
+        if (!hasParamFilter) setFilter(jobsFilterFrom(null));
         setSearch("");
         setView("jobs");
         setCreating(null);
         if (!params?.job) setJobId(null);
       }
-    }, [params?.goal, params?.job, params?.type]);
+    }, [params?.goal, params?.job, hasParamFilter]);
     React.useEffect(() => {
-      if (params?.type) setFilter(jobsFilterFrom(params));
-    }, [params?.type]);
+      if (hasParamFilter) setFilter(jobsFilterFrom(params));
+    }, [params?.type, params?.whose]);
     React.useEffect(() => {
       if (params?.job) { selectJob(params.job); setFrom(params.from ?? null); setView("jobs"); setCreating(null); }
       else if (params?.view === "list") {
@@ -1845,9 +1851,10 @@ function jobsScreens(React, store, helpers = {}) {
         setView("jobs");
         setCreating(null);
         if (!params?.goal) setGoalFilter(null);
-        if (!params?.type) setFilter(jobsFilterFrom(null));
+        // A plain visit to the list shows every type, and keeps whose jobs you last chose.
+        if (!hasParamFilter) setFilter(jobsFilterFrom({ whose: jobsReadRemembered(businessId)?.whose }));
       }
-    }, [params?.job, params?.from, params?.view, params?.goal, params?.type, selectJob]);
+    }, [params?.job, params?.from, params?.view, params?.goal, hasParamFilter, selectJob]);
     React.useEffect(() => { if (params?.view === "skills") { setView("skills"); setCreating(null); } }, [params?.view]);
     React.useEffect(() => {
       if (businessId) void store.loadSkills(businessId).catch(() => {});
@@ -1900,11 +1907,21 @@ function jobsScreens(React, store, helpers = {}) {
       const lower = String(goalFilter).toLowerCase();
       return (Array.isArray(job.goalPaths) ? job.goalPaths : []).some((p) => String(p).toLowerCase() === lower);
     };
-    const scopedJobs = workAllJobs(data).filter(matchesGoal);
-    const counts = jobsFilterCounts(scopedJobs);
+    const goalJobs = workAllJobs(data).filter(matchesGoal);
+    const knowsMine = jobsKnowsMine(goalJobs);
+    const onlyMine = knowsMine && filter.whose === "mine";
+    const matchesWhose = (job) => !onlyMine || job.mine === true;
+    const counts = jobsFilterCounts(goalJobs);
+    const mineCount = goalJobs.filter((job) => job.mine === true).length;
     const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
-    const filters = h(ui.Tabs, {
+    const whose = knowsMine ? h(ui.FilterPills, {
+      key: "whose", label: "Whose jobs", value: onlyMine ? "mine" : "all",
+      items: [{ value: "mine", label: mineCount ? `My jobs · ${mineCount}` : "My jobs" }, { value: "all", label: "Everyone's" }],
+      onChange: (value) => selectFilter({ whose: value === "mine" ? "mine" : undefined }),
+    }) : null;
+    const types = h(ui.Tabs, {
+      key: "type",
       variant: "segmented",
       label: "Type of job",
       value: filter.type,
@@ -1915,13 +1932,16 @@ function jobsScreens(React, store, helpers = {}) {
       ],
       onChange: (type) => selectFilter({ type }),
     });
+    const filters = whose ? h(ui.Stack, { gap: 2 }, whose, types) : types;
+    const kindWords = filter.type === "projects" ? "ongoing jobs" : filter.type === "recurring" ? "recurring jobs" : "jobs";
     const noMatch = (query) => h(ui.EmptyState, {
       glyph: "search",
-      title: query ? "No matching jobs" : `No ${filter.type === "projects" ? "ongoing" : "recurring"} jobs yet`,
-      description: query ? `Nothing matched "${query}".`
+      title: query ? "No matching jobs" : onlyMine ? `None of the ${kindWords} are yours` : `No ${kindWords} yet`,
+      description: query ? `Nothing matched "${query}"${onlyMine ? " in your jobs" : ""}.`
+        : onlyMine ? "Yours are the ones assigned to you, that you set up, or that you or your agents worked on in the last 30 days."
         : filter.type === "projects" ? "Ongoing jobs are work you move forward over time." : "Recurring jobs are work an agent repeats on a schedule.",
       frame: "none",
-      action: filter.type !== "all" ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all" }) }, "Show all jobs") : undefined,
+      action: filter.type !== "all" || onlyMine ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => selectFilter({ type: "all", whose: undefined }) }, "Show all jobs") : undefined,
     });
     const listGroups = (groups, row) => h(ui.Stack, { gap: 4 }, ...groups.map((group) => group.folded
       ? h(ui.Disclosure, { key: group.key, title: `${group.label} (${group.jobs.length})`, glyph: "clock", defaultOpen: Boolean(search.trim()) || groups.length === 1 },
@@ -1976,7 +1996,7 @@ function jobsScreens(React, store, helpers = {}) {
       let groups = (data ? workJobListGroups(data, filter.type) : [])
         .map((group) => ({
           ...group,
-          jobs: group.jobs.filter((job) => matchesGoal(job) && (!cq || `${job.name ?? ""} ${job.summary ?? ""} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase().includes(cq))),
+          jobs: group.jobs.filter((job) => matchesGoal(job) && matchesWhose(job) && (!cq || `${job.name ?? ""} ${job.summary ?? ""} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase().includes(cq))),
         }))
         .filter((group) => group.jobs.length > 0);
       if (currentConv?.rootId) {
@@ -2026,7 +2046,7 @@ function jobsScreens(React, store, helpers = {}) {
       .map((group) => ({
         ...group,
         jobs: group.jobs.filter((job) => {
-          if (!matchesGoal(job)) return false;
+          if (!matchesGoal(job) || !matchesWhose(job)) return false;
           if (!q) return true;
           const goalText = workGoalLabelsForJob(data, job).map((g) => g.title).join(" ");
           const hay = `${job.name ?? ""} ${job.summary ?? ""} ${job.lastResult?.agent ?? ""} ${job.assigneeName ?? ""} ${goalText} ${workResolveChannel(job, session)?.label ?? ""}`.toLowerCase();

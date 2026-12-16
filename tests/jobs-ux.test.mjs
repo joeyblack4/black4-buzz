@@ -22,6 +22,8 @@ test("a filter remembered from an earlier version never hides jobs", () => {
   assert.deepEqual(jobsFilterFrom({ filter: "projects" }), { type: "projects" });
   assert.deepEqual(jobsFilterFrom({ type: "recurring", state: "paused" }), { type: "recurring" }, "a status filter has no control any more, so it can't apply unseen");
   assert.deepEqual(jobsFilterFrom({ type: "nonsense", state: 4 }), { type: "all" });
+  assert.deepEqual(jobsFilterFrom({ type: "projects", whose: "mine" }), { type: "projects", whose: "mine" });
+  assert.deepEqual(jobsFilterFrom({ whose: "nonsense" }), { type: "all" });
 });
 
 test("a note's line is plain words; `more` says when there is something left to open", () => {
@@ -96,6 +98,29 @@ for (const compact of [true, false]) {
     assert.match(now, /No ongoing jobs/);
     press(view.draw(), "Show all jobs");
     assert.match(words(view.draw()), /Job a.*Job c/);
+  });
+
+  test(`${place}: My jobs shows only yours, with any type, and stays chosen on the next visit`, () => {
+    const businessId = `biz-mine-${compact}`;
+    const jobs = [job("a", "recurring", { mine: true }), job("b", "recurring", { mine: false }), job("c", "project", { mine: false })];
+    const view = screen(jobs, { compact, businessId });
+    assert.match(words(view.draw()), /My jobs · 1 Everyone's.*Job c.*Job a.*Job b/, "everyone's to start with");
+    press(view.draw(), "My jobs");
+    assert.match(words(view.draw()), /Job a/);
+    assert.doesNotMatch(words(view.draw()), /Job b|Job c/);
+    press(view.draw(), "Ongoing");
+    assert.match(words(view.draw()), /None of the ongoing jobs are yours Yours are the ones assigned to you/);
+    const next = screen(jobs, { compact, businessId, params: { view: "list" } });
+    assert.match(words(next.draw()), /Job a/);
+    assert.doesNotMatch(words(next.draw()), /Job b|Job c/, "still yours");
+    press(next.draw(), "Everyone's");
+    assert.match(words(next.draw()), /Job c.*Job a.*Job b/);
+  });
+
+  test(`${place}: a server that doesn't say whose jobs they are gets no My jobs filter, and nothing is hidden`, () => {
+    const now = words(screen([job("a", "recurring"), job("b", "project")], { compact, params: { whose: "mine" } }).draw());
+    assert.doesNotMatch(now, /My jobs/);
+    assert.match(now, /Job b.*Job a/);
   });
 }
 

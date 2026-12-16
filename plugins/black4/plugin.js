@@ -7621,7 +7621,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const SplitBar = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
     ...items.filter((item) => item.count > 0).map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).fill ?? signal(item.tone).mark } })));
 
-  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out. */
+  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out, and one state alone has no bar: there's nothing to compare. */
   const SignalSummary = ({ label, items = [] }) => {
     const shown = items.filter((item) => item.count > 0);
     if (!shown.length) return null;
@@ -7631,7 +7631,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
           h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
             h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
-      h(SplitBar, { items: shown }));
+      shown.length > 1 ? h(SplitBar, { items: shown }) : null);
   };
 
   /** Something that needs this person, tinted so it's seen first. `mark` stands in for the tone's own icon (a tool's logo). */
@@ -34751,7 +34751,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
   const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const ToolPicker = companyToolPicker(React), PersonAccess = companyPersonAccess(React, store, { staff, viewerEmail });
-  const face = (name) => h(ui.Avatar, { name, size: "compact" });
+  // No badge on these: it would cover the one letter they hold.
+  const face = (name) => h(ui.Avatar, { name, size: "small" });
 
   const roleChip = (slug, label) => {
     const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : slug === "business-teammate" ? "green" : undefined;
@@ -34797,7 +34798,8 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
       ...(agents.length ? [{ value: "agents", label: `Agents (${agents.length})` }] : []),
     ];
     return h(ui.Stack, { gap: 4 },
-      !wanted ? h(ui.SignalSummary, {
+      // With only people here, the list's own count says it.
+      !wanted && pendingRequests.length + list.invited.length + agents.length ? h(ui.SignalSummary, {
         label: "Company directory",
         items: [
           { tone: "attention", label: "Asked to join", count: pendingRequests.length },
@@ -34812,12 +34814,13 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
         : null,
       list.people.length + list.invited.length + agents.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person or agent", value: query, onChange: setQuery }) : null,
       people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id,
-        avatar: h(ui.Marked, { tone: p.leaving ? "attention" : "good", label: p.leaving ? "Being removed" : "Active" }, face(p.name)),
+        avatar: face(p.name),
         title: p.you ? `${p.name} (you)` : p.name,
-        subtitle: [p.jobTitle, p.seen].filter(Boolean).join(" · "), meta: roleChip(p.role, p.roleName), quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
+        subtitle: [p.jobTitle, p.leaving ? p.roleName : p.seen].filter(Boolean).join(" · "), meta: p.leaving ? h(ui.SignalPill, { tone: "attention" }, "Being removed") : roleChip(p.role, p.roleName), quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
       invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id,
-        avatar: h(ui.Marked, { tone: i.status === "expired" ? "attention" : "moving", label: i.status === "expired" ? "Expired" : "Invited" }, face(i.email)),
-        title: i.email, subtitle: i.words, meta: roleChip(i.role, i.roleName),
+        avatar: face(i.email),
+        title: i.email, subtitle: i.status === "expired" ? `${i.roleName} · Send it again for a new link` : i.words,
+        meta: i.status === "expired" ? h(ui.SignalPill, { tone: "attention" }, "Expired") : roleChip(i.role, i.roleName),
         onOpen: () => open({ invitation: i.id }) }))) : null,
       shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey,
         avatar: h(ui.Marked, { tone: a.inEffect ? "ready" : "off", label: a.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: a.label })),
@@ -34884,7 +34887,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
-        mark: h(ui.Marked, { tone: person.leaving ? "attention" : "good", label: person.leaving ? "Being removed" : "Active" }, face(person.name)),
+        mark: face(person.name),
         title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
         status: roleChip(person.role, person.roleName),
         detail: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · "),
@@ -34924,7 +34927,7 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const finish = async (work) => { const result = await work; if (result.ok) open({}, { keepNotice: true }); };
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
-        mark: h(ui.Marked, { tone: invitation.status === "expired" ? "attention" : "moving", label: invitation.status === "expired" ? "Expired" : "Invited" }, face(invitation.email)),
+        mark: face(invitation.email),
         title: invitation.email,
         status: h(ui.SignalPill, { tone: invitation.status === "expired" ? "attention" : "moving" }, invitation.status === "expired" ? "Expired" : "Invited"),
         detail: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · "),

@@ -33,7 +33,7 @@ async function harness(t, options = {}) {
     },
   });
   const net = https({ authkit, mcp, offline: options.offline ?? new Set() });
-  const request = async (input) => { await options.beforeRequest?.(input); return net.request(input); };
+  const request = async (input) => { await options.beforeRequest?.(input); return options.client && new URL(input.url).pathname.startsWith("/api/v1/client/") ? options.client(new URL(input.url).pathname, input) : net.request(input); };
   if (options.signedIn !== false) await signInStore.save(authkit.issue().refresh_token);
   let cleanup;
   let card;
@@ -515,4 +515,46 @@ test("non-read-only Black 4 tools carry ai.black4/buzz-place metadata from the B
   assert.equal(byName("list_standing_work").params._meta, undefined);
   const lastWhoami = toolCalls.filter((call) => call.params?.name === "whoami").at(-1);
   assert.equal(lastWhoami.params._meta, undefined);
+});
+
+/** The screen reads (`/api/v1/client/*`): a bootstrap, and a queue that answers 304 once it has been read. */
+const clientReads = ({ oldest, seen = [] } = {}) => (path, input) => {
+  seen.push(input);
+  const reply = (status, body, etag) => ({ status, headers: { "content-type": "application/json", ...(etag ? { etag } : {}) }, body: body ? JSON.stringify(body) : "" });
+  if (path === "/api/v1/client/bootstrap") return reply(200, { viewer: { data: { kind: "staff", email: "operator@example.test" } }, businesses: { businesses: [] }, reviewQueue: null, ...(oldest === undefined ? {} : { plugin: { oldest } }) });
+  if (path === "/api/v1/client/queue") return input.headers["If-None-Match"] ? reply(304, null, "one") : reply(200, { kind: "black4_review_queue", reviews: [], total: 0 }, "one");
+  return reply(404, { error: "no" });
+};
+
+test("an unchanged queue still checks for decisions an agent is waiting on", async (t) => {
+  const real = globalThis.setTimeout, minute = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms === 60_000 ? (minute.push(fn), 0) : real(fn, ms, ...rest));
+  t.after(() => { globalThis.setTimeout = real; });
+  const app = await harness(t, { client: clientReads() });
+  await settle();
+  const asked = () => calls(app.mcp, "tools/call").filter((call) => JSON.stringify(call.params).includes("review_decision_feed")).length;
+  const before = asked();
+  assert.ok(before > 0, "read with the first queue");
+  minute.splice(0).forEach((fn) => fn()); await settle();
+  assert.equal(asked(), before + 1, "and again when the next poll answers 304");
+});
+
+test("every request says which Core is asking, to Black 4 only", async (t) => {
+  const seen = [], app = await harness(t, { client: clientReads({ seen }) });
+  await settle();
+  const said = [...seen, ...app.net.requests.filter((request) => request.origin === MCP && request.path === "/mcp")].map((request) => request.headers["black4-plugin"]);
+  assert.ok(said.length > 3); assert.ok(said.every((value) => value === "core/1 unknown"), said.join());
+  assert.ok(app.net.requests.filter((request) => request.origin !== MCP).every((request) => !("black4-plugin" in request.headers)), "the sign-in server isn't told");
+});
+
+test("the plugin header carries a build and nothing that could break a header", async () => {
+  const { pluginHeader } = await freshPlugin();
+  assert.deepEqual(pluginHeader("b15745633a54a969a989c87c5c11"), { "black4-plugin": "core/1 b15745633a54" });
+  assert.deepEqual(pluginHeader("a\r\nx: y"), { "black4-plugin": "core/1 axy" }); assert.deepEqual(pluginHeader(null), { "black4-plugin": "core/1 unknown" });
+});
+
+test("a Core that Black 4 has moved past is told to update, not that the account can't", async () => {
+  const { coreOutdated, featureMissing, CORE_CONTRACT } = await freshPlugin();
+  assert.deepEqual([undefined, {}, { oldest: "x" }, { oldest: CORE_CONTRACT }, { oldest: CORE_CONTRACT + 1 }].map(coreOutdated), [false, false, false, false, true]);
+  assert.match(featureMissing(true), /Update it in Buzz/); assert.match(featureMissing(false), /your account/);
 });

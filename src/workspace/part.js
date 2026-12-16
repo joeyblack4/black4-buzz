@@ -504,7 +504,7 @@ export function installWorkspace(ctx, options) {
     const { businessId } = s.current, { work, reports } = resources(s);
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-      const offs = [work.subscribe(tick), reports.subscribe(tick)];
+      const offs = [work.subscribe(tick), reports.subscribe(tick), jobsWhoseSubscribe(tick)];
       tick(); // a read another screen made may have landed between the draw and this
       void work.loadGoals(businessId).catch(() => {});
       void reports.load(businessId).catch(() => {});
@@ -514,7 +514,7 @@ export function installWorkspace(ctx, options) {
       () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
-    const counts = { jobs: data && workCounts(data).attention,
+    const counts = { jobs: data && jobsAttention(businessId, data),
       reports: reports.unreadCount(businessId) };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),

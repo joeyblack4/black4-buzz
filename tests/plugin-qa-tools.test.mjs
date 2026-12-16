@@ -723,6 +723,37 @@ test("a panel under a hidden ancestor is not counted or picked", async () => {
   assert.equal(JSON.stringify(shot.nodes).includes("RETAINED PANEL"), false);
 });
 
+test("start waits for Buzz to identify the community before creating a run or capturing the console", async () => {
+  const { call, host, policy } = setup();
+  const connected = host.relay.snapshot;
+  const originalWarn = host.con.warn;
+  for (const origin of [undefined, "", "   "]) {
+    host.relay.snapshot = () => ({ ...connected(), origin });
+    const result = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+    assert.equal(result.denied, "community_unavailable");
+    assert.equal(policy.session(), null);
+    assert.equal(host.con.warn, originalWarn);
+  }
+  host.relay.snapshot = connected;
+  const run = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  assert.equal(run.ok, true);
+  assert.equal((await call("b4qa_snapshot", { sessionId: run.sessionId })).ok, true);
+});
+
+test("opening a page rechecks the community after navigation settles", async () => {
+  const { call, host } = setup();
+  const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const connected = host.relay.snapshot;
+  const openPage = host.navigation.open;
+  host.navigation.open = async (target) => {
+    const result = await openPage(target);
+    host.relay.snapshot = () => ({ ...connected(), origin: undefined });
+    return result;
+  };
+  const result = await call("b4qa_open", { sessionId, kind: "plugin_page", pluginId: "example.plugin", pageId: "home" });
+  assert.deepEqual(result, { ok: false, denied: "community_changed" });
+});
+
 test("a run is pinned to its community: switching communities stops reads and opens with a clear reason", async () => {
   const { call, host } = setup();
   const { sessionId } = await call("b4qa_session_start", { targetPluginId: "example.plugin" });

@@ -406,6 +406,10 @@ export function createQaPolicy({
       if (!allowed.ok) return allowed;
       return requireSession(sessionId, allowed.driver);
     },
+    inCommunity(origin) {
+      const active = live();
+      return !!active && active.communityOrigin === origin;
+    },
     /** True while that exact session is still running. */
     isLive(sessionId) { const active = live(); return !!active && active.id === sessionId; },
     /** Core's staff sign-in. Losing it ends any session at once. */
@@ -476,10 +480,11 @@ export function createQaPolicy({
           const place = qaChannelCheck(channelId, channelKind);
           if (!place.ok) return place;
         } else if (channelId) return deny("channel_needs_chat_mode");
+        if (typeof options.communityOrigin !== "string" || !options.communityOrigin.trim()) return deny("community_unavailable");
         const startedAt = now();
         const id = makeId();
         session = {
-          id, driver, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
+          id, driver, communityOrigin: options.communityOrigin, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
           // What the driver says; Buzz offers no accepted-assignment record to check it against yet.
           claimedAcceptedBy: typeof claimedAcceptedBy === "string" && claimedAcceptedBy ? claimedAcceptedBy.toLowerCase() : null, verifiedAcceptedBy: null, mode, channelId: mode === "ui" ? null : channelId,
           label: typeof label === "string" ? label.slice(0, 120) : null, priorRoute: priorRoute ?? null,

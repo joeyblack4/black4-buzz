@@ -11,8 +11,7 @@ const QA_SEND_LABEL = /^(send|post|submit)\b/i;
 const QA_HEX = /^[0-9a-f]{64}$/;
 
 function qaActTools(k) {
-  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse, refs } = k;
-  const sameCommunity = k.sameCommunity ?? (() => true);
+  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, sameCommunity, ownedBy, unattributed, mark, json, refuse, refs } = k;
   const view = doc?.defaultView ?? globalThis;
   const upOf = (el) => el?.parentElement ?? el?.parent ?? null;
   const inside = (outer, el) => { for (let up = el; up; up = upOf(up)) if (up === outer) return true; return false; };

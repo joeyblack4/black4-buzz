@@ -117,7 +117,7 @@ async function app(t, options = {}) {
   const label = (node) => text(node).replace(/\s+/g, " ").trim();
   const panel = (target = LINK) => expand(registered.panel.component({ target }));
   const page = () => expand({ type: registered.page.component, props: {}, children: [] });
-  const button = (view, words) => find(view, (node) => node.type === "button" && label(node) === words);
+  const button = (view, words) => find(view, (node) => node.type === "button" && (label(node) === words || node.props["aria-label"] === words));
   /** The panel once its review is read (the first render asks; the next shows it). */
   const shown = async (target) => { panel(target); await settle(); return panel(target); };
   return { reviews, mcp, tools, registered, panel, page, shown, button, find, all, label, text, expand };
@@ -140,6 +140,35 @@ test("a live artifact fits the panel body above the separate decision bar", asyn
   assert.ok(a.button(bar, "Approve"));
   assert.ok(a.button(bar, "Ask for changes"));
   assert.ok(a.button(bar, "Reject"));
+});
+
+test("over a live page the bar is only its buttons, and everything it said is one click away in full", async (t) => {
+  const a = await app(t, { stateful: true,
+    reviews: { preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" } },
+    browser: { available: true, View: () => ({ type: "browser-view" }) },
+  });
+  const stake = "About 900 visitors a day land here, and the winter prices stay up until it is replaced.";
+  const action = "Publish the spring menu at /menu/spring and send /menu/winter there. Nothing else on the site changes.";
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, { action, goals: [{ path: "goals/lunches.md", title: "Grow weekday lunches" }],
+    producer: { agent: "Wren", agentKey: null, model: "gpt-6", effort: null, app: "agent", person: "ops@example.test", verified: { person: true, agentKey: false } }, card: { ...hero.card, stake: { kind: "customers", text: stake }, ifYes: "Customers see the spring menu." } });
+  let view = await a.shown();
+  const bar = a.find(view, (node) => node.props?.["aria-label"] === "Decision");
+  assert.equal(a.find(bar, (node) => node.props?.["aria-live"] === "polite"), null, "no words beside the buttons");
+  for (const verdict of ["Approve", "Ask for changes", "Reject"]) assert.ok(a.button(bar, verdict), verdict);
+  assert.doesNotMatch(a.label(view), /Grow weekday lunches|gpt-6/, "the goal and the app are in Details");
+  // Closed, it still says what approving does.
+  const opener = a.find(view, (node) => node.type === "button" && /^Before you decide/.test(a.label(node)));
+  assert.match(a.label(opener), /If you approve: Customers see the spring menu\./);
+  opener.props.onClick();
+  a.find(view, (node) => node.type === "button" && a.label(node) === "Details").props.onClick();
+  view = a.panel();
+  const words = a.label(view);
+  assert.ok(words.includes(stake), "the whole stake");
+  assert.match(words, /If you approve\s*Customers see the spring menu\.\s*What approving allows/);
+  assert.ok(words.includes(action), "the whole action, though the card has friendlier words for the result");
+  assert.match(words, /Goal\s*Grow weekday lunches/);
+  assert.match(words, /Made with\s*gpt-6 · for ops@example\.test/, "the app and the person, and no app called agent");
 });
 
 test("initialize declares the MCP Apps extension, so Black 4 may issue decision tokens", async (t) => {
@@ -325,11 +354,11 @@ test("the message card: 1-2 review links start expanded with inline Approve, Und
   let card = renderCard();
   const words = a.label(card);
   assert.match(words, /Crumb & Co/, "business name in header");
-  assert.match(words, /Goal: More spring orders/, "goal chip in header");
+  assert.doesNotMatch(words, /More spring orders/, "the goal is in Details");
   assert.match(words, /copy-bot · Mira/, "maker byline in header");
   assert.match(words, /Asked by Weekly refresh/, "origin in header");
   assert.match(words, /Updates Shopify/, "destination chip under the title");
-  assert.match(words, /Waiting for you/, "live state badge in header");
+  assert.doesNotMatch(words, /Waiting for you/, "only waiting reviews show in chat, so a card doesn't repeat it");
   assert.match(words, /Change the hero\?/, "first review headline");
   assert.match(words, /Change the price\?/, "second review headline");
   assert.ok(a.find(card, (node) => node.type === "h2" && a.label(node) === "Change the hero?"), "bold h2 headline");
@@ -494,7 +523,7 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   assert.doesNotMatch(c.label(mixedView), /Change the hero\?/, "approved review is omitted from chat");
   assert.doesNotMatch(c.label(mixedView), /Change the footer\?/, "rejected review is omitted from chat");
   assert.equal(c.button(mixedView, "Open together"), null, "one decision left: nothing to open together");
-  assert.ok(c.button(mixedView, "Side panel"), "an open card can be read beside the chat too");
+  assert.ok(c.button(mixedView, "Open beside the chat"), "an open card can be read beside the chat too");
   assert.ok(c.button(mixedView, "Approve"), "single pending review starts expanded even when paired with 2 decided links");
 
   // A review-level link (no item param) targets the remaining pending item, then disappears once that last item is approved.
@@ -555,8 +584,9 @@ test("the open review shows its whole question, stake and action; the bar keeps 
   const status = a.find(bar, (node) => node.props?.["aria-live"] === "polite");
   assert.equal(status.props.style.overflowY, "auto");
   assert.ok(status.props.style.maxBlockSize);
-  // The byline names no "agent" app, and Details does not repeat the raw madeBy.
-  assert.match(a.label(view), /gpt-6 · for ops@example\.test/);
+  // The app and the person are in Details, which names no "agent" app and does not repeat the raw madeBy.
+  assert.doesNotMatch(a.label(view), /gpt-6/);
+  assert.doesNotMatch(a.label(view), /via agent|nostr:/);
   assert.doesNotMatch(a.label(view), /via agent|nostr:/);
   // An item with no stake and no facts gets no stake line, not the business name.
   const plain = await a.shown("https://app.black4.ai/r/rv_bakery?v=1&item=price");

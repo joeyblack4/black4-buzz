@@ -793,10 +793,13 @@ function reviewBeforeDeciding(item) {
   const say = (...values) => values.map((value) => (typeof value === "string" ? value.trim() : "")).find(Boolean);
   const open = Number.isInteger(card.openQuestions) ? card.openQuestions : null;
   const recommend = card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : null;
+  // Only approving this, and nothing beyond it, is allowed: said in full even when the card has friendlier words.
+  const result = say(card.ifYes, brief.expectedResult, item?.action), action = say(item?.action);
   return [
     ["Why now", say(card.whyNow, brief.why) ?? "The agent didn't say."],
     ["What's at stake", [card.stake?.text, ...(card.facts ?? [])].filter(Boolean).join(" · ") || "The agent didn't say."],
-    ["If you approve", say(card.ifYes, brief.expectedResult, item?.action) ?? "The agent didn't say."],
+    ["If you approve", result ?? "The agent didn't say."],
+    ...(action && action !== result ? [["What approving allows", action]] : []),
     ["If you ask for changes", "The agent revises this same Review and brings it back. Nothing runs."],
     ["If you reject", say(card.ifNo) ?? "This Review closes. Nothing runs."],
     ["Open questions", open ? `${open} on the page itself.` : "None listed."],
@@ -916,7 +919,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
-  const captures = new Map(); // item id -> { capture?, beforeCapture?, searchCapture? }: the platform's pictures of the page (desktop size)
+  const captures = new Map(); // item id -> { capture?, beforeCapture?, searchCapture?, phoneCapture?, beforePhoneCapture? }: the platform's pictures of the page (desktop size, and phone size for a narrow card)
   const reviews = new Map(); // asset key -> { data, readAt }
   const flights = new Map(); // asset key -> a read in flight
   const businesses = new Map(); // assetId -> businessId (locators only)
@@ -1098,11 +1101,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const search = meta?.searchPreviews?.[item.key];
       if (after || before || search) setBounded(previews, id, { after, before, search }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
       // Captures of the item's page (and of its before and search pages), desktop width.
-      const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
+      const shot = (entry, link = entry?.desktop ?? entry?.phone) => { return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
       const searchCapture = shot(meta?.searchCaptures?.[item.key]);
-      if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
+      const phones = { phoneCapture: shot(null, meta?.captures?.[item.key]?.phone), beforePhoneCapture: shot(null, meta?.beforeCaptures?.[item.key]?.phone) };
+      if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture, ...phones }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
@@ -1378,11 +1382,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     return pending;
   };
   /** An image of the item's work as a data URL (or a capture's own link):
-   * `which` is "after" (the preview), "before", "capture", "beforeCapture" or "searchCapture". */
+   * `which` is "after" (the preview), "before", or a capture of the page (REVIEW_SHOTS). */
+  const REVIEW_SHOTS = ["capture", "beforeCapture", "searchCapture", "phoneCapture", "beforePhoneCapture"];
   /** The link the server gave now for one of the item's pictures. */
   const mediaLink = (id, which) => {
     const shots = captures.get(id);
-    return ["capture", "beforeCapture", "searchCapture"].includes(which) ? shots?.[which] : previews.get(id)?.[which];
+    return REVIEW_SHOTS.includes(which) ? shots?.[which] : previews.get(id)?.[which];
   };
   /** Pictures are kept by the exact link they were read from, so a new
    * version's work never shows an older version's picture, even one whose
@@ -1392,7 +1397,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const id = reviewItemId(businessId, assetId, key);
     const link = mediaLink(id, which);
     const version = cachedReview(businessId, assetId)?.items?.find((entry) => entry.key === key)?.version;
-    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: ["capture", "beforeCapture", "searchCapture"].includes(which) });
+    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: REVIEW_SHOTS.includes(which) });
   };
   /** The capture the queue lists for a review (a later platform slice), once read. */
   const queuePicture = (entry) => {
@@ -1641,6 +1646,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     hasBefore: (businessId, assetId, key) => /^image\//.test(String(previews.get(reviewItemId(businessId, assetId, key))?.before?.contentType ?? "")),
     hasBeforeCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.beforeCapture,
+    /** The phone-size picture's name for a view ("after" or "before"), or null when only the desktop one was taken. */
+    phoneKind: (businessId, assetId, key, shown) => {
+      const kind = shown === "before" ? "beforePhoneCapture" : "phoneCapture";
+      return captures.get(reviewItemId(businessId, assetId, key))?.[kind] ? kind : null;
+    },
     hasSearchCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.searchCapture,
     queuePicture,
     /** The work's own preview link (a page or file the server shared for

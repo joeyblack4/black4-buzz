@@ -212,8 +212,8 @@ function reviewScreens(React, store, bridge) {
       h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
       open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
   }
-  /** What its job knows, before you decide: a problem nobody has sorted out, and the last thing said in the job's
-   * other conversations. Quoted, never judged. `line`: the one thing that matters most, on one line, so a live page
+  /** What its job knows, before you decide: a problem nobody has sorted out, and the last thing a person said in
+   * the job's other conversations (an agent's status is not a reason to stop; its blocker is the open problem). Quoted, never judged. `line`: the one thing that matters most, on one line, so a live page
    * under it keeps its height; the rest is in Before you decide. `loud`: a problem keeps its whole card even so. */
   function JobContext({ review, item, line = false, loud = false }) {
     const job = useJob(review, item), jobId = job?.id ?? null, { businessId } = review;
@@ -227,11 +227,10 @@ function reviewScreens(React, store, bridge) {
     const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null;
     const threads = detail ? reviewJobTalk(detail, { businessId, jobId, session, threadId: item.threadId ?? item.origin?.threadId ?? null }) : [];
     const viewer = bridge.viewer?.() ?? null;
-    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 5, worth: (event) => workWorthQuoting(event, viewer) });
+    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 20, worth: (event, profile) => workSaidByPerson(event, profile) && workWorthQuoting(event, viewer) });
     const problems = reviewJobProblems(detail);
     // Only what this person can read in Buzz has words; the rest is on the job's own page.
-    const talk = threads.map((thread) => ({ ...thread, live: said.get(thread.key) ?? null })).filter((thread) => thread.live?.text)
-      .sort((a, b) => b.live.at - a.live.at);
+    const talk = reviewTalkSaid(threads, said);
     if (!problems.length && !talk.length) return null;
     const open = (thread) => bridge.openTalk?.(thread, { businessId, assetId: review.assetId, itemKey: item.key }) ?? null;
     const [problem] = problems, where = problem?.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;

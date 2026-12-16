@@ -1107,6 +1107,7 @@ function jobsScreens(React, store, helpers = {}) {
     };
     const brief = jobsWithoutIds(workBriefSummary(full ?? job)).trim();
     const briefLine = workUpdateHeadline(brief, 240);
+    const briefMore = briefLine !== brief ? h(ui.Button, { size: "text", variant: "link", "aria-expanded": showBrief, onClick: () => setShowBrief((v) => !v) }, showBrief ? "Show less" : "Show more") : null;
     const recurringStatus = !isProject
       ? jobsRecurringStatus(job, full, historyRuns, businessId, now(), { loading: fullState.loading })
       : null;
@@ -1235,7 +1236,9 @@ function jobsScreens(React, store, helpers = {}) {
     const openNewest = !newest ? undefined : newest.kind === "report" ? () => openReportItem(newest.item) : newest.kind === "review" ? () => openReview(newest.item)
       : openExternal ? () => openReferenceLink(newest.item) : undefined;
     const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
+    const delivers = jobsWithoutIds(full?.summary ?? "").trim();
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
+      { ...jobDeliversFact({ summary: showBrief ? delivers : delivers && briefLine, write: mayEdit ? () => setEditing("edit") : undefined }), more: delivers ? briefMore : null },
       ...jobWhyFacts({ why: jobsWithoutIds(full.why ?? "").trim(), asked, words: askedWords, place: started?.label, askedAgo: workAgo(asked?.at, now()), madeAgo: workAgo(full.createdAt, now()),
         open: started && (openChannel || openChannelBesidePanel || (canEmbedThread && started.messageId)) ? () => openThreadOrEmbed({ ...started, title: started.label }) : undefined,
         write: mayEdit ? () => setEditing("edit") : undefined }),
@@ -1379,10 +1382,8 @@ function jobsScreens(React, store, helpers = {}) {
       isPrivate ? h(ui.QuietLine, { glyph: "lock" }, sendTo.length <= 3
         ? `Private to ${sendTo.map((person) => person.name || person.email || "one person").join(", ").replace(/, ([^,]*)$/, " and $1")}`
         : `Private to ${sendTo[0].name || sendTo[0].email || "one person"} and ${sendTo.length - 1} others`) : null,
-      briefLine
-        ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine),
-            briefLine !== brief ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", "aria-expanded": showBrief, onClick: () => setShowBrief((v) => !v) }, showBrief ? "Show less" : "Show more")) : null)
-        : null,
+      // What it delivers is the first fact; without it, the start of the instructions stands in.
+      briefLine && !delivers ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine), briefMore ? h(ui.Actions, null, briefMore) : null) : null,
       facts,
       // What went wrong last time comes before when it runs next.
       recurringStatus?.latestAttempt ? h(ui.Callout, {

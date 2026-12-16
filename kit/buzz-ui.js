@@ -1158,8 +1158,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("p", { className: "m-0 text-caption text-subtle", style: { display: "flex", gap: "var(--space-1)", alignItems: "baseline", minWidth: 0 } },
       glyph && ICON[glyph] ? icon(ICON[glyph], 12, { style: { flex: "none", alignSelf: "flex-start", marginBlockStart: "0.125rem" } }) : null,
       h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, children));
-  /** What something is, as a short list of named facts: `{ label, value, avatar, note, quote, onOpen }`. The name is a quiet
-   * column, so the answers line up; `note` says more under an answer; `quote` is someone's own words, three lines at most. */
+  /** What something is, as a short list of named facts: `{ label, value, avatar, more, note, quote, onOpen }`. The name is a quiet
+   * column, so the answers line up; `note` says more under an answer; `quote` is someone's own words, three lines at most; `more` is a button under the answer. */
   const FactList = ({ label, items }) =>
     h("dl", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "var(--space-3)" } },
       ...items.filter(Boolean).flatMap((item) => [
@@ -1170,6 +1170,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen }, h("span", { style: { whiteSpace: "normal", textAlign: "start" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
             item.chip ? h(Chip, item.chip) : null),
           item.quote ? h("span", { className: "text-body-sm text-subtle", style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" } }, `“${item.quote}”`) : null,
+          item.more ?? null,
           item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);

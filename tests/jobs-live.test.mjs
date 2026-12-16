@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
+const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobDeliversFact, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobDeliversFact, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
 const later = () => { let done; const wait = new Promise((resolve) => { done = resolve; }); return { wait, done }; };
 const goals = (...titles) => ({ businessId: "biz", goals: titles.map((title) => ({ id: title, path: `goals/${title}.md`, title, description: "A number", revision: 1, jobs: [] })), unlinkedJobs: [] });
 
@@ -346,6 +346,29 @@ test("a written reason leads; without one the opening message is the reason; wit
   assert.equal(jobWhyFacts({ write })[0].onOpen, write);
   assert.equal(jobWhyFacts({})[0].onOpen, undefined);
   assert.equal(jobWhyFacts({})[0].value, "Nobody wrote down why");
+});
+
+test("a job always says what it delivers, or asks whoever may write it", async () => {
+  const write = () => {};
+  assert.deepEqual(jobDeliversFact({ summary: "A price list that's right every Monday.", write }), { label: "Delivers", value: "A price list that's right every Monday." });
+  assert.deepEqual([jobDeliversFact({ write }).value, jobDeliversFact({ write }).onOpen, jobDeliversFact({}).value, jobDeliversFact({}).onOpen], ["Say what this job delivers", write, "Nobody wrote down what it delivers", undefined]);
+  const draw = async (job, id) => {
+    const view = stage((React) => jobsScreens(React, jobStore({ job })).JobsView, { businessId: id, params: { job: "sw_1" } });
+    view.draw(); await settle(); view.draw(); await settle();
+    return [view, words(view.draw())];
+  };
+  const [view, written] = await draw({ summary: "A holiday menu live before the season starts.", instructions: "Collect the photos, then the prices." }, "biz-d1");
+  assert.match(written, /Delivers A holiday menu live before the season starts\. Why/); assert.equal(written.match(/A holiday menu live/g).length, 1, "said once");
+  view.close();
+  const [bare, missing] = await draw({ summary: null, instructions: "Collect the photos, then the prices." }, "biz-d2");
+  assert.match(missing, /Collect the photos, then the prices\. Delivers Nobody wrote down what it delivers Why/, "its instructions stand in, and the gap is named");
+  bare.close();
+  const long = `${"Every price on the menu page is right. ".repeat(12)}The end.`;
+  const [tall, cut] = await draw({ summary: long }, "biz-d3");
+  assert.doesNotMatch(cut, /The end\./);
+  all(tall.draw(), "button").find((b) => words(b) === "Show more").props.onClick();
+  assert.match(words(tall.draw()), /The end\..*Show less/);
+  tall.close();
 });
 
 test("a job's latest work is the newest thing it made, never something it only reads", () => {

@@ -4,8 +4,8 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 
 const source = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
-const { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, reviewState, buzzUi, useWorkLiveReplies } =
-  await import(`data:text/javascript;base64,${Buffer.from(`${source}\nexport { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, useWorkLiveReplies };`).toString("base64")}`);
+const { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, reviewState, buzzUi, useWorkLiveReplies, reviewTalkSaid, workLiveReplies, workSaidByPerson } =
+  await import(`data:text/javascript;base64,${Buffer.from(`${source}\nexport { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, useWorkLiveReplies, reviewTalkSaid };`).toString("base64")}`);
 const answer = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const root = (c) => c.repeat(64);
 
@@ -77,3 +77,32 @@ test("a decision its agent took back says so instead of View only", () => {
   assert.equal(reviewState({ status: "view_only", decidable: false, withdrawn: { reason: "Replaced by the 50 loaves rule.", at: "2026-12-16T00:00:00Z" } }).text, "Taken back by its agent");
   assert.equal(reviewState({ status: "view_only", decidable: false }).text, "View only");
 });
+
+// The test pass of 2026-12-16: a card quoted an agent's "I'm waiting on you" from the chat its job was started in.
+test("only people are quoted, and the conversation a job was started from comes last", () => {
+  const thread = (id, c) => ({ id, url: `buzz://message?channel=ch&id=${root(c)}`, channelId: "ch", threadId: root(c), title: id, businessId: "biz", standingWorkId: "sw_1" });
+  const detail = { job: { id: "sw_1", sourceThreadUrl: `buzz://message?channel=ch&id=${root("e")}&thread=${root("a")}` }, threads: [thread("where it started", "a"), thread("the concern", "b"), thread("only agents", "c")] };
+  const said = (id, c, pubkey, at, content, tags = []) => ({ id, kind: 9, pubkey, created_at: at, content, tags: [["h", "ch"], ["e", root(c), "", "root"], ...tags] });
+  const people = new Map([["pat", { name: "Pat" }], ["bot", { name: "Helper", isAgent: true }], ["owned", { name: "Helper 2", ownerPubkey: "pat" }], ["blank", { name: "blank1", nameIsFallback: true }]]);
+  const quoted = (events) => reviewTalkSaid(reviewJobTalk(detail, { businessId: "biz", jobId: "sw_1", threadId: null }),
+    workLiveReplies(events, { profiles: { snapshot: () => people } }, workSaidByPerson)).map((entry) => [entry.title, entry.live.text]);
+  const concern = said("m1", "b", "pat", 100, "The card form fails on phones."), status = said("m2", "a", "bot", 900, "Next is the test pass, and it's waiting on you.");
+  assert.deepEqual(quoted([concern, status, said("m3", "c", "owned", 950, "Checks are green on my side."), said("m4", "c", "stranger", 960, "Who wrote this one?"), said("m5", "c", "blank", 970, "And who wrote that?")]), [["the concern", "The card form fails on phones."]]);
+  assert.deepEqual(quoted([concern, said("m6", "b", "bot", 500, "Looking into it now, back soon.")]), [["the concern", "The card form fails on phones."]], "an agent's later words don't hide a person's");
+  assert.deepEqual(quoted([concern, said("m7", "a", "pat", 900, "Hold this until Friday please.")]).map(([title]) => title), ["the concern", "where it started"], "newer, but it may be about something else");
+  assert.deepEqual(quoted([said("m8", "b", "pat", 700, "Posted for my agent: all done.", [["relayed-from", root("9")]])]), [], "an agent's words, posted for it");
+  assert.deepEqual(quoted([said(root("e"), "a", "pat", 100, "Can someone set up a supplier job?")]), [], "what started the job is its why, not news");
+});
+
+test("who wrote a message is looked up before it counts as a person's", async () => { for (const start of [[], [["pat", { name: "npub1pat", nameIsFallback: true }]]]) {
+  const known = new Map(start), wanted = [], drawn = [];
+  const event = { id: "m1", kind: 9, pubkey: "pat", created_at: 100, content: "The card form fails on phones.", tags: [["h", "ch"], ["e", root("a"), "", "root"]] };
+  const session = { profiles: { snapshot: () => known, ensure: async (keys) => { wanted.push(...keys); known.set("pat", { name: "Pat" }); } },
+    observe: () => ({ snapshot: () => ({ events: [event] }), subscribe: () => () => {}, refresh: async () => {} }) };
+  const React = { useState: (value) => [value, (next) => drawn.push(next)], useEffect: (run) => { run(); } };
+  useWorkLiveReplies(React, session, [{ channelId: "ch", messageId: root("a") }], { worth: workSaidByPerson });
+  assert.equal(drawn.at(-1).map.size, 0, "not yet known");
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(wanted, ["pat"]);
+  assert.equal(drawn.at(-1).map.get(`ch:${root("a")}`).name, "Pat");
+} });

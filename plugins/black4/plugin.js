@@ -30358,7 +30358,9 @@ function reviewsTabFormatAge(iso) {
   if (hr < 24) return said(hr, "hour");
   const day = Math.floor(hr / 24);
   if (day < 30) return said(day, "day");
-  return new Date(ms).toISOString().slice(0, 10);
+  // Past a month, a date as people say it: "Sep 10", and the year only when it isn't this one.
+  const at = new Date(ms);
+  return at.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(at.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
 }
 
 function reviewsTabIsReport(review) {
@@ -34124,8 +34126,10 @@ export function dataPermissions(account, businessId) {
   return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: false };
 }
 
-/** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. */
+/** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. One that
+ * can't load yet waits on a person only when the server names that person's step: signing in to it. */
 export function dataSourceGroup(source) {
+  if (source.state === "unavailable" && source.personStep && source.connectionId) return "attention";
   if (source.state === "loaded") return source.nextStep ? "attention" : "fresh";
   if (["needs_choice", "needs_reconnect", "needs_access", "failed"].includes(source.state)) return "attention";
   if (source.state === "loading") return "loading";
@@ -34138,6 +34142,13 @@ export function dataSignal(group, source = null) {
   const [tone, label] = DATA_SIGNALS[group] ?? DATA_SIGNALS.off;
   return { tone, label: source?.state === "loaded" && source.nextStep ? "Running late" : label };
 }
+
+/** The server words its advice for the web app, where tools live under Connections and this page is "Data, Sources". */
+const dataHere = (text) => String(text ?? "").replace(/; its row on Data, Sources says[^.]*/g, "").replace(/, or its loading on Data, Sources/g, "")
+  .replace(/\b[Ii]n Connections\b|\bon Connections\b/g, "in Tools").replace(/\bOn Connections\b/g, "In Tools").replace(/\bSync it now\b/g, "Update it now");
+
+/** What happens next for a source that isn't right, in the server's words: what to do, or who is already on it. */
+export const dataSourceStep = (source) => ["attention", "off"].includes(dataSourceGroup(source)) ? dataHere(source.nextStep) : "";
 
 /** One line under a source's name. The server's own sentence stands wherever it says more than its state does. */
 export function dataSourceLine(source) {
@@ -34154,7 +34165,8 @@ export function dataSourceLine(source) {
     case "not_started": return "Ready to load";
     case "needs_go": return "Black 4 starts this one by hand";
     case "paused": return updated ? `Paused. ${updated}.` : "Paused";
-    default: return source.message || "Can't be loaded yet";
+    case "unavailable": if (dataSourceGroup(source) === "attention") return "Nobody has signed in to it yet."; // falls through
+    default: return dataHere(source.message) || "Can't be loaded yet";
   }
 }
 
@@ -34167,6 +34179,7 @@ export function dataSourceNote(source) {
 /** The one thing a person can do here for a source, or null. `tools` means its connection, in Tools. */
 export function dataSourceAction(source, { manage = false, staff = false } = {}) {
   if (!manage) return null;
+  if (source.state === "unavailable") return dataSourceGroup(source) === "attention" ? { id: "tools", label: "Sign in" } : null;
   switch (source.action) {
     case "start": return { id: "start", label: "Start loading" };
     case "try_again": return { id: "try_again", label: "Try again" };
@@ -34176,6 +34189,13 @@ export function dataSourceAction(source, { manage = false, staff = false } = {})
     case "reconnect": case "turn_on_reads": return source.connectionId ? { id: "tools", label: source.action === "reconnect" ? "Reconnect" : "Allow reading" } : null;
     default: return null;
   }
+}
+
+/** Where in Tools that is: a Google product signed in on its own has its own page there, named in the server's link. */
+export function dataToolsPlace(source) {
+  let opens = null;
+  try { opens = new URL(source.personStep.url).searchParams.get("connect"); } catch { /* No step, or no link in it. */ }
+  return TOOLS_GOOGLE.some((product) => product.provider === opens) ? { google: opens } : { tool: source.connectionId };
 }
 
 /** Sources in reading order: what needs a person, what's moving, what's current, what's off. */
@@ -34356,7 +34376,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
   const run = (businessId, source, action, { open, openTab }) => {
-    if (action.id === "tools") return openTab?.("tools", { businessId, params: { tool: source.connectionId } });
+    if (action.id === "tools") return openTab?.("tools", { businessId, params: dataToolsPlace(source) });
     if (action.id === "choose") return open({ source: source.sourceKey });
     return store.start(businessId, source, { sync: action.id === "sync_now", resume: action.id === "resume" });
   };
@@ -34416,13 +34436,16 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
 
   function SourceDetail(props) {
     const { businessId, state, source, openTab } = props;
-    const choices = source.choices ?? [], more = source.alsoAvailable ?? [], group = dataSourceGroup(source);
+    const choices = source.choices ?? [], more = source.alsoAvailable ?? [], group = dataSourceGroup(source), act = dataSourceAction(source, permissions);
+    // "Update it now." under an Update now button says nothing; without the button it is the advice.
+    const said = dataSourceStep(source), step = act?.id === "sync_now" && said === "Update it now." ? "" : said;
     const pick = (choice) => h(ui.Row, { key: choice.resourceId, title: choice.label, description: choice.label === choice.resourceId ? undefined : choice.resourceId,
       trailing: small("Load", () => store.start(businessId, source, { resourceId: choice.resourceId, label: choice.label }), { disabled: !!state.busy, loading: state.busy === `start:${source.sourceKey}:${choice.resourceId}` }) });
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, { mark: sourceMark(source), detail: dataSourceNote(source), status: h(ui.SignalPill, { tone: dataSignal(group).tone, busy: group === "loading" }, dataSignal(group, source).label),
         action: source.action === "choose" ? undefined : actionButton(props, source, group === "attention" ? "prominent" : "outline") }),
       ["needs_access", "needs_go", "paused"].includes(source.state) ? ui.Paragraph(source.message) : null,
+      step ? ui.Paragraph(step) : null,
       source.state === "loading" && source.load?.estimatedFinishAt ? ui.Line(`Should finish around ${new Date(source.load.estimatedFinishAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`) : null,
       choices.length && permissions.manage ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Which one should Black 4 load?" }), h(ui.Group, null, ...choices.map(pick))) : null,
       source.landed?.length ? h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What's in it" }),
@@ -34431,7 +34454,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
           trailing: Number.isFinite(set.rows) ? ui.Value(toolsPlural(set.rows, "row", "rows").replace(/^\d+/, (n) => Number(n).toLocaleString("en-US"))) : undefined })))) : null,
       more.length && permissions.manage ? h(ui.Disclosure, { title: `More you can load (${more.length})` }, h(ui.Group, null, ...more.map(pick))) : null,
       source.detail ? h(ui.Disclosure, { title: "Technical details", glyph: "settings" }, ui.Pre(source.detail)) : null,
-      source.connectionId && openTab ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
+      source.connectionId && openTab && act?.id !== "tools" ? h(ui.Actions, null, small("Open its connection", () => openTab("tools", { businessId, params: { tool: source.connectionId } }), { variant: "ghost" })) : null);
   }
 
   function LinkDetail({ link, openExternal }) {

@@ -21,8 +21,10 @@ export function dataPermissions(account, businessId) {
   return { loading: has("connections:view") || has("connections:manage"), places: has("data:view"), manage: has("connections:manage"), staff: false };
 }
 
-/** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. */
+/** attention, loading, ready, fresh or off. A loaded source the server gives a next step for is running late. One that
+ * can't load yet waits on a person only when the server names that person's step: signing in to it. */
 export function dataSourceGroup(source) {
+  if (source.state === "unavailable" && source.personStep && source.connectionId) return "attention";
   if (source.state === "loaded") return source.nextStep ? "attention" : "fresh";
   if (["needs_choice", "needs_reconnect", "needs_access", "failed"].includes(source.state)) return "attention";
   if (source.state === "loading") return "loading";
@@ -35,6 +37,13 @@ export function dataSignal(group, source = null) {
   const [tone, label] = DATA_SIGNALS[group] ?? DATA_SIGNALS.off;
   return { tone, label: source?.state === "loaded" && source.nextStep ? "Running late" : label };
 }
+
+/** The server words its advice for the web app, where tools live under Connections and this page is "Data, Sources". */
+const dataHere = (text) => String(text ?? "").replace(/; its row on Data, Sources says[^.]*/g, "").replace(/, or its loading on Data, Sources/g, "")
+  .replace(/\b[Ii]n Connections\b|\bon Connections\b/g, "in Tools").replace(/\bOn Connections\b/g, "In Tools").replace(/\bSync it now\b/g, "Update it now");
+
+/** What happens next for a source that isn't right, in the server's words: what to do, or who is already on it. */
+export const dataSourceStep = (source) => ["attention", "off"].includes(dataSourceGroup(source)) ? dataHere(source.nextStep) : "";
 
 /** One line under a source's name. The server's own sentence stands wherever it says more than its state does. */
 export function dataSourceLine(source) {
@@ -51,7 +60,8 @@ export function dataSourceLine(source) {
     case "not_started": return "Ready to load";
     case "needs_go": return "Black 4 starts this one by hand";
     case "paused": return updated ? `Paused. ${updated}.` : "Paused";
-    default: return source.message || "Can't be loaded yet";
+    case "unavailable": if (dataSourceGroup(source) === "attention") return "Nobody has signed in to it yet."; // falls through
+    default: return dataHere(source.message) || "Can't be loaded yet";
   }
 }
 
@@ -64,6 +74,7 @@ export function dataSourceNote(source) {
 /** The one thing a person can do here for a source, or null. `tools` means its connection, in Tools. */
 export function dataSourceAction(source, { manage = false, staff = false } = {}) {
   if (!manage) return null;
+  if (source.state === "unavailable") return dataSourceGroup(source) === "attention" ? { id: "tools", label: "Sign in" } : null;
   switch (source.action) {
     case "start": return { id: "start", label: "Start loading" };
     case "try_again": return { id: "try_again", label: "Try again" };
@@ -73,6 +84,13 @@ export function dataSourceAction(source, { manage = false, staff = false } = {})
     case "reconnect": case "turn_on_reads": return source.connectionId ? { id: "tools", label: source.action === "reconnect" ? "Reconnect" : "Allow reading" } : null;
     default: return null;
   }
+}
+
+/** Where in Tools that is: a Google product signed in on its own has its own page there, named in the server's link. */
+export function dataToolsPlace(source) {
+  let opens = null;
+  try { opens = new URL(source.personStep.url).searchParams.get("connect"); } catch { /* No step, or no link in it. */ }
+  return TOOLS_GOOGLE.some((product) => product.provider === opens) ? { google: opens } : { tool: source.connectionId };
 }
 
 /** Sources in reading order: what needs a person, what's moving, what's current, what's off. */

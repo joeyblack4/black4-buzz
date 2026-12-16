@@ -232,10 +232,16 @@ const stagingFeed = () => ({
 });
 
 /** Stock Core over HTTPS with the given installed Core digest and feeds. */
-function stock({ installed, production = productionFeed(), staging = stagingFeed(), stagingResponse } = {}) {
+function memoryStorage(entries = {}) {
+  const map = new Map(Object.entries(entries));
+  return { getItem: (key) => map.get(key) ?? null, setItem: (key, value) => { map.set(key, String(value)); }, map };
+}
+
+function stock({ installed, production = productionFeed(), staging = stagingFeed(), stagingResponse, storage = memoryStorage() } = {}) {
   const asked = [];
   const reviewed = [];
   const checks = stockUpdateChecks({
+    storage,
     installer: {
       sources: ["url"],
       getInstallationSource: (id) => id === "ai.black4" ? "url" : "absent",
@@ -289,6 +295,24 @@ test("production and unknown digests keep today's production behavior", async ()
   await promoted.checks.refresh();
   assert.equal(promoted.core().candidateRevision, sha("9"));
   assert.equal(promoted.core().staging, undefined);
+});
+
+test("a Core this device ever saw as production is never taken for staging, even when the staging feed lists it", async () => {
+  // Production named build 2 once (on this device); later the feed lags or a stable release was deleted,
+  // so production says 9 and the staging feed lists 2 as a plain staging build.
+  const storage = memoryStorage();
+  const first = stock({ installed: sha("a"), production: productionFeed(sha("2")), storage });
+  await first.checks.refresh();
+  assert.deepEqual(JSON.parse(storage.map.get("ai.black4.production-cores")), [sha("2")]);
+  const later = stock({ installed: sha("2"), production: productionFeed(sha("9")), storage });
+  await later.checks.refresh();
+  assert.equal(later.core().candidateRevision, sha("9"), "production is offered, as today");
+  assert.equal(later.core().staging, undefined);
+  assert.deepEqual(later.asked, [PRODUCTION_FEED], "the staging feed is not even asked");
+  // A device that never saw it as production still follows staging.
+  const tester = stock({ installed: sha("2"), production: productionFeed(sha("9")) });
+  await tester.checks.refresh();
+  assert.equal(tester.core().candidateRevision, sha("3"));
 });
 
 test("staging feed failure falls back to the production behavior", async () => {

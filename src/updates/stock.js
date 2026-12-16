@@ -86,8 +86,9 @@ export function parseStagingFeed(body) {
  * newest staging build and what changed since the installed one, newest
  * first, one line per pull request, capped at STAGING_CHANGES_SHOWN.
  */
-export function stagingStanding({ installed, feed, productionCore }) {
-  if (!feed || typeof installed !== "string" || installed === feed.production || installed === productionCore) return null;
+export function stagingStanding({ installed, feed, productionCore, productionSeen = new Set() }) {
+  if (!feed || typeof installed !== "string" || installed === feed.production || installed === productionCore
+    || productionSeen.has(installed)) return null;
   const index = feed.builds.findIndex((build) => build.core.sha256 === installed);
   if (index < 0) return null;
   const seen = new Set();
@@ -106,10 +107,39 @@ export function stagingStanding({ installed, feed, productionCore }) {
   };
 }
 
-export function stockUpdateChecks({ installer, request }) {
+/**
+ * Every Core digest the production feed has named on this device. A Core
+ * that was ever production here is never taken for staging, even when the
+ * staging feed lists it (a deleted stable release, or a server whose cached
+ * lists lag a promotion by a few minutes).
+ */
+export const PRODUCTION_CORES_KEY = "ai.black4.production-cores";
+const PRODUCTION_CORES_KEPT = 200;
+
+function productionCores(storage) {
+  const read = () => {
+    try {
+      const value = JSON.parse(storage?.getItem(PRODUCTION_CORES_KEY) ?? "[]");
+      return Array.isArray(value) ? value.filter((sha) => typeof sha === "string" && /^[a-f0-9]{64}$/.test(sha)) : [];
+    } catch { return []; }
+  };
+  let known = read();
+  return {
+    has: (sha) => known.includes(sha),
+    add(sha) {
+      known = read();
+      if (known.includes(sha)) return;
+      known = [...known, sha].slice(-PRODUCTION_CORES_KEPT);
+      try { storage?.setItem(PRODUCTION_CORES_KEY, JSON.stringify(known)); } catch {}
+    },
+  };
+}
+
+export function stockUpdateChecks({ installer, request, storage = (() => { try { return globalThis.localStorage; } catch { return undefined; } })() }) {
   if (!installer?.sources?.includes("url") || typeof installer.getInstallationArtifactHash !== "function"
     || typeof installer.getInstallationSource !== "function" || typeof installer.requestInstall !== "function") return;
 
+  const productionSeen = productionCores(storage);
   let release = null;
   let staging = null; // the parsed staging feed, while it answers
   let checking;
@@ -119,7 +149,7 @@ export function stockUpdateChecks({ installer, request }) {
     if (!release?.[key] || installer.getInstallationSource(id) !== "url") return [];
     const { status, sha256: installedRevision } = installer.getInstallationArtifactHash(id);
     if (status !== "available") return [];
-    const standing = key === "core" ? stagingStanding({ installed: installedRevision, feed: staging, productionCore: release.core.sha256 }) : null;
+    const standing = key === "core" ? stagingStanding({ installed: installedRevision, feed: staging, productionCore: release.core.sha256, productionSeen }) : null;
     if (standing) {
       // A staging install follows staging; the newest staging build is always at or past production.
       const source = standing.newest.core;
@@ -160,9 +190,11 @@ export function stockUpdateChecks({ installer, request }) {
       pins[key] = { id, url: url.href, sha256: source.sha256 };
     }
     // Only once the production check works is staging asked about, and never
-    // by a Core that is the production build.
+    // by a Core that is, or ever was on this device, the production build.
+    productionSeen.add(pins.core.sha256);
     const core = installer.getInstallationSource("ai.black4") === "url" ? installer.getInstallationArtifactHash("ai.black4") : null;
-    staging = core?.status === "available" && core.sha256 !== pins.core.sha256 ? await fetchStaging() : null;
+    staging = core?.status === "available" && core.sha256 !== pins.core.sha256 && !productionSeen.has(core.sha256)
+      ? await fetchStaging() : null;
     release = pins;
     for (const listener of listeners) listener();
   };

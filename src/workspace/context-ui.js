@@ -72,6 +72,7 @@ function contextScreens(React, store, helpers = {}) {
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
     const [conflict, setConflict] = React.useState(false);
+    const [sent, setSent] = React.useState(null); // how much of a large file has gone, 0 to 1
 
     const initialGroup = initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context");
     useUnsavedText(React, onUnsaved, !!pickedFile || !!summary.trim()
@@ -113,7 +114,7 @@ function contextScreens(React, store, helpers = {}) {
       const sizeBytes = Number(rawFile.size ?? 0);
       if (!sizeBytes) { setFileError("Choose a nonempty file."); return; }
       if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
-        setFileError(`File is ${contextFormatBytes(sizeBytes)} — max upload size is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB.`);
+        setFileError(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
         return;
       }
       try {
@@ -164,12 +165,14 @@ function contextScreens(React, store, helpers = {}) {
             note: note.trim() || `Uploaded ${pickedFile.name} in Buzz`,
             contextMetadata: metadata,
             file: pickedFile,
+            onProgress: setSent,
           });
           onSaved?.(saved);
         } catch (err) {
           setError(String(err?.message ?? err ?? "Could not upload document."));
         } finally {
           setSaving(false);
+          setSent(null);
         }
         return;
       }
@@ -193,6 +196,7 @@ function contextScreens(React, store, helpers = {}) {
             contextMetadata: metadata,
             note: trimmedNote,
             file: pickedFile,
+            onProgress: setSent,
           });
         } else {
           const payload = {
@@ -215,6 +219,7 @@ function contextScreens(React, store, helpers = {}) {
         setConflict(contextIsRevisionConflict(err));
       } finally {
         setSaving(false);
+        setSent(null);
       }
     };
 
@@ -256,7 +261,7 @@ function contextScreens(React, store, helpers = {}) {
         isCreate && createMode === "upload"
           ? h(ui.FileDropZone, {
               label: "Drop a file or click to browse",
-              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 2 MiB). Black 4 extracts text when available. Scanned pages may need a text copy.",
+              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB). Black 4 extracts text when available. Scanned pages may need a text copy.",
               file: pickedFile,
               disabled: saving,
               error: fileError,
@@ -348,7 +353,7 @@ function contextScreens(React, store, helpers = {}) {
           ? h(ui.Disclosure, { title: existingDoc?.file ? `Replace attached file (${existingDoc.file.name})` : "Attach original file", defaultOpen: false },
               h(ui.FileDropZone, {
                 label: existingDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
-                description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 2 MiB).",
+                description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB).",
                 file: pickedFile,
                 disabled: saving,
                 error: fileError,
@@ -381,7 +386,7 @@ function contextScreens(React, store, helpers = {}) {
 
     const footer = h(ui.DecisionBar, {
       status: saving
-        ? ui.Status(createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
+        ? ui.Status(sent !== null && sent < 1 ? `Sending the file · ${Math.round(sent * 100)}%` : createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
         : ui.Caption(destination),
       stacked: compact,
     },
@@ -389,6 +394,22 @@ function contextScreens(React, store, helpers = {}) {
         isCreate ? (createMode === "upload" ? "Upload document" : "Create document") : "Save changes"));
 
     return h(ui.Subview, { header, footer }, formBody);
+  }
+
+  /** The person's browser saves the file; Buzz has no way for a plugin to. */
+  function DownloadOriginal({ businessId, doc, openExternal }) {
+    const [state, setState] = React.useState({ busy: false, error: "" });
+    const download = async () => {
+      setState({ busy: true, error: "" });
+      try {
+        openExternal(await store.fileLink(businessId, doc.id));
+        setState({ busy: false, error: "" });
+      } catch (error) { setState({ busy: false, error: contextErrorText(error) }); }
+    };
+    return h(ui.Stack, { gap: 2 },
+      h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", loading: state.busy, disabled: state.busy, onClick: download },
+        `Download ${doc.file.name} · ${contextFormatBytes(doc.file.sizeBytes)}`)),
+      state.error ? ui.ErrorLine(state.error) : null);
   }
 
   // ---- Document Reader + History + Links & Receipts ---------------------------
@@ -662,11 +683,7 @@ function contextScreens(React, store, helpers = {}) {
           doc.file && !cleanBody.trim()
             ? h(ui.EmptyState, { title: "Original file saved", description: "No readable text was found. Edit the document to add text for your agents.", frame: "none" })
             : h(ContextMarkdown, { content: cleanBody, session })),
-        doc.file && openExternal
-          ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link",
-              onClick: () => openExternal(contextPlatformUrl(businessId, { docId: doc.id })) },
-              "View original on web · " + contextFormatBytes(doc.file.sizeBytes)))
-          : null,
+        doc.file && openExternal ? h(DownloadOriginal, { key: doc.id, businessId, doc, openExternal }) : null,
         relatedDocs.length
           ? h(ui.ListGroup, { label: "Read together", count: relatedDocs.length },
               ...relatedDocs.map((rel) => h(ui.SelectRow, {

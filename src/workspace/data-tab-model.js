@@ -29,6 +29,13 @@ export function dataSourceGroup(source) {
   return source.state === "not_started" ? "ready" : "off";
 }
 
+/** The state in a word or two, for its pill. The line under the name says the rest. */
+const DATA_SIGNALS = Object.freeze({ attention: ["attention", "Needs you"], loading: ["moving", "Loading"], ready: ["ready", "Ready to load"], fresh: ["good", "Up to date"], off: ["off", "Not loading"] });
+export function dataSignal(group, source = null) {
+  const [tone, label] = DATA_SIGNALS[group] ?? DATA_SIGNALS.off;
+  return { tone, label: source?.state === "loaded" && source.nextStep ? "Running late" : label };
+}
+
 /** One line under a source's name. The server's own sentence stands wherever it says more than its state does. */
 export function dataSourceLine(source) {
   const updated = source.lastLandedAt ? `Updated ${reviewsTabFormatAge(source.lastLandedAt)}` : "";
@@ -46,6 +53,12 @@ export function dataSourceLine(source) {
     case "paused": return updated ? `Paused. ${updated}.` : "Paused";
     default: return source.message || "Can't be loaded yet";
   }
+}
+
+/** The same line where a pill already says the state: only what it adds. */
+export function dataSourceNote(source) {
+  const line = dataSourceLine(source).replace(/^(Loading now|Running late)\. /, "");
+  return ["Loading now", "Ready to load", "Loaded"].includes(line) ? "" : line;
 }
 
 /** The one thing a person can do here for a source, or null. `tools` means its connection, in Tools. */

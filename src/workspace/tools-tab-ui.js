@@ -8,6 +8,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const logo = typeof bindingToolLogo === "function" ? bindingToolLogo(id, label, provider) : null;
     return logo?.src ? h(ui.LogoTile, { src: logo.src, size: 32, title: label }) : h(ui.GlyphTile, { glyph: "key", label });
   };
+  const ToolSettings = toolsSettingsParts(React, ui, store);
   const back = (label, onClick) => h(ui.BackButton, { label, onClick });
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
 
@@ -197,6 +198,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: ACCESS.map(({ id, title, description }) => ({ id, title, description })),
               onChange: (id) => { const next = ACCESS.find((choice) => choice.id === id); void store.setAccess(businessId, connection, { reads: next.reads, writes: next.writes }); } })
           : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`)),
+      status === "off" || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
       status === "off" ? null : h(People, { businessId, state, connection, openTab }),
       !permissions.manage || status === "off" ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },

@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { toolsPermissions, toolsName, toolsAccessWords, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, workspaceCall } from "../plugins/black4/plugin.js";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
@@ -257,4 +257,48 @@ test("the page where a key is made opens only once its address is known", () => 
   assert.equal(toolsKeyPage({ createUrl: "http://app.example.com" }), null);
   assert.equal(toolsKeyPage(undefined), null);
   assert.equal(toolsKeyProblem(undefined, " No. "), "No.");
+});
+
+// ---- A tool's own settings ----
+const meta = (over = {}) => ({ businessId: "larkfield", connectionId: "meta", canChange: true, websites: null, gitlab: null,
+  social: { version: "v1", oneAccount: false, canTurnBackOn: false, actions: [{ action: "publish", label: "Publish", mode: "automatic", locked: null }], accounts: [] }, ...over });
+
+test("only social tools, Ahrefs and GitLab have settings of their own", () => {
+  assert.deepEqual(["meta-social", "x-ads", "ahrefs", "gitlab", "shopify"].map((connectorName) => toolsSettingsKind({ connectorName })), ["social", "social", "websites", "groups", null]);
+  assert.equal(toolsActionName({ action: "brand_new", label: "Pin posts" }), "Pin posts", "a kind of act this build doesn't know still has a name");
+  assert.deepEqual(toolsModeCounts([{ mode: "automatic" }, { mode: "disabled" }, { mode: "automatic" }]).map((m) => [m.label, m.count]), [["Allowed", 2], ["Never", 1]]);
+});
+
+test("a website is taken as typed, pasted or repeated", () => {
+  const held = [{ url: "https://www.larkfield.example" }];
+  assert.equal(toolsWebsite(" Shop.Larkfield.example/about?x=1 ", held).value, "https://shop.larkfield.example");
+  assert.match(toolsWebsite("http://larkfield.example/", held).problem, /already here/);
+  assert.match(toolsWebsite("our shop", held).problem, /web address/);
+  assert.deepEqual(toolsWebsite("  ", held), { value: null, problem: null });
+});
+
+test("a saved setting shows what Black 4 answered; a refused one shows what is true now, beside it", async () => {
+  let reads = 0, refusal = null;
+  const { store, named } = rig({ get_tool_settings: () => { reads += 1; return meta({ social: { ...meta().social, version: `read-${reads}` } }); },
+    save_tool_settings: () => refusal ?? meta({ social: { ...meta().social, version: "saved" } }) });
+  const state = store.stateOf("larkfield"), connection = conn("meta", { connectorName: "meta-social" }), change = { social: { version: "read-1", actions: [{ action: "publish", mode: "approval_required" }] } };
+  await store.loadSettings("larkfield", "meta"); await store.loadSettings("larkfield", "meta");
+  assert.equal(reads, 1, "read once until something changes");
+  assert.deepEqual(await store.saveSettings("larkfield", connection, change, "publish"), { ok: true });
+  assert.deepEqual(named("save_tool_settings"), [{ businessId: "larkfield", connectionId: "meta", ...change }]);
+  assert.equal(state.settings.get("meta").value.social.version, "saved");
+  refusal = refuse("stale_social_configuration", "Social configuration changed since it was loaded.");
+  const refused = await store.saveSettings("larkfield", connection, change, "publish");
+  assert.match(refused.problem, /Someone changed this/);
+  assert.equal(state.settings.get("meta").value.social.version, "read-2");
+  assert.equal(state.notice, null);
+  refusal = {};
+  assert.equal((await store.saveSettings("larkfield", connection, change, "publish")).ok, false, "an answer that isn't the settings is not a save");
+});
+
+test("checking a connection reads its settings again, since a check finds accounts", async () => {
+  let reads = 0;
+  const { store } = rig({ get_tool_settings: () => { reads += 1; return meta(); }, verify_connection: { status: "active" }, get_business_connections: { connections: [conn("meta")] } });
+  await store.verify("larkfield", conn("meta")); assert.equal(reads, 0, "not for a tool nobody opened");
+  await store.loadSettings("larkfield", "meta"); await store.verify("larkfield", conn("meta")); assert.equal(reads, 2);
 });

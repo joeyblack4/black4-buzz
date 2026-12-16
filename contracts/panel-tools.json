@@ -43,6 +43,8 @@
     "finalize_connection": { "tabs": ["tools"], "sends": ["businessId", "catalogId", "externalConnectionId", "connectionId", "jiraSiteUrl", "prismicRepository", "agent", "model", "requestedBy"] },
     "verify_connection": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "agent", "model", "requestedBy"] },
     "set_connection_access": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "reads", "writes", "expectedUpdatedAt", "agent", "model", "requestedBy"] },
+    "get_tool_settings": { "tabs": ["tools"], "sends": ["businessId", "connectionId"] },
+    "save_tool_settings": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "social", "websites", "gitlabGroups"] },
     "disable_connection": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "agent", "model", "requestedBy"] },
     "list_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "state", "connectionId"] },
     "start_treg_connection": { "tabs": ["tools"], "sends": ["businessId", "provider", "agent", "model", "requestedBy"] },

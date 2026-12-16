@@ -13,7 +13,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
       businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), signIn: null, busy: null, notice: null });
+        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -97,6 +97,22 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     });
   };
 
+  /** What agents may do with one tool beyond reading and editing: its accounts, groups or websites. */
+  const loadSettings = (businessId, connectionId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.settings.get(connectionId)?.value && !force) return Promise.resolve();
+    return once(`settings:${businessId}:${connectionId}`, force, async () => {
+      // What was read stays on screen while it is read again.
+      const held = s.settings.get(connectionId)?.value ?? null;
+      s.settings.set(connectionId, { value: held, error: null }); emit();
+      try {
+        const value = await ask("get_tool_settings", { businessId, connectionId });
+        if (typeof value?.canChange !== "boolean") throw new Error("Black 4 couldn't read this tool's settings.");
+        s.settings.set(connectionId, { value, error: null });
+      } catch (error) { s.settings.set(connectionId, { value: null, error: toolsProblem(error) }); }
+    });
+  };
+
   const keyId = (catalogId, connectionId) => `${catalogId}:${connectionId ?? ""}`;
   /** The form a tool's key is typed into, as Black 4 describes it. `browser` says an older Black 4 only takes it on its web page. */
   const loadKeyForm = (businessId, catalogId, connectionId, { force = false } = {}) => {
@@ -153,6 +169,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
         ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
       if (s.signIn !== signIn) return;
       endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id });
+      s.settings.clear();
       await loadConnections(businessId, { force: true });
     } catch (error) {
       if (s.signIn !== signIn) return;
@@ -175,7 +192,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
 
   return {
-    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, check,
+    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
     canTakeKeys: typeof toolKey === "function",
     keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
     /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
@@ -220,7 +237,8 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
     verify: (businessId, connection) => change(businessId, `verify:${connection.id}`, async (s) => {
       const result = await ask("verify_connection", { businessId, connectionId: connection.id });
-      await loadConnections(businessId, { force: true });
+      // A check is also what finds new accounts and lets an ad account spend.
+      await Promise.all([loadConnections(businessId, { force: true }), s.settings.has(connection.id) ? loadSettings(businessId, connection.id, { force: true }) : null]);
       const name = toolsName(connection.displayName), missing = result?.scopeStatus && result.scopeStatus.status !== "complete";
       s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
         : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
@@ -231,6 +249,25 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
           ...(connection.access?.updatedAt ? { expectedUpdatedAt: connection.access.updatedAt } : {}) });
       } finally { await loadConnections(businessId, { force: true }); }
     }),
+    /** Saves one kind of setting: { social }, { websites } or { gitlabGroups }. What comes back is what is true now. */
+    saveSettings: async (businessId, connection, settings, part = "") => {
+      let problem = "Finish the other change first.";
+      const result = await change(businessId, `settings:${connection.id}:${part}`, async (s) => {
+        try {
+          const value = await ask("save_tool_settings", { businessId, connectionId: connection.id, ...settings });
+          if (typeof value?.canChange !== "boolean") throw new Error("Black 4 didn't confirm this change.");
+          s.settings.set(connection.id, { value, error: null });
+          return true;
+        } catch (error) {
+          problem = toolsProblem(error);
+          // Refused, or never heard back: either way show what Black 4 has now, not what was clicked.
+          await loadSettings(businessId, connection.id, { force: true });
+          return false;
+        }
+      });
+      // Said beside the setting, which can be far below where the screen's own messages are.
+      return result.ok && result.value ? { ok: true } : { ok: false, problem };
+    },
     disconnect: (businessId, connection) => change(businessId, `disconnect:${connection.id}`, async (s) => {
       try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
       finally { await loadConnections(businessId, { force: true }); }

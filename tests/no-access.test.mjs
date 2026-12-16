@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accessWords, accessAsked, accessRequest, ACCESS_REQUESTS_URL } from "../plugins/black4/plugin.js";
+import { accessWords, accessAsked, accessRequest, ACCESS_REQUESTS_URL, buzzStartRequest, BUZZ_START_URL } from "../plugins/black4/plugin.js";
 import { fakeAuthKit, fakeMcp, https, freshPlugin } from "./fakes.mjs";
 const { createSession, createMcp, memoryStore } = await freshPlugin();
 
@@ -65,4 +65,22 @@ test("finish setup: a saved invite becomes Buzz's join link, and the community c
   assert.equal(inCommunity("wss://Fictional.communities.buzz.xyz/", "relay:wss://fictional.communities.buzz.xyz/"), true);
   assert.equal(inCommunity("wss://other.example/", "relay:wss://fictional.communities.buzz.xyz/"), false);
   assert.equal(inCommunity("", "relay:wss://fictional.communities.buzz.xyz/"), false);
+});
+
+test("in-Buzz start: reads start state, creates a business, withdraws requests, and surfaces errors", async () => {
+  const calls = [];
+  const request = async (input) => {
+    calls.push(input);
+    return { status: 200, headers: {}, body: JSON.stringify({ allowed: true, businessId: "biz_1" }) };
+  };
+  await buzzStartRequest({ request, token: "t", action: "read" });
+  await buzzStartRequest({ request, token: "t", action: "create", body: { name: "Alex", businessName: "Larkfield Goods", website: "larkfield.example" } });
+  await buzzStartRequest({ request, token: "t", action: "withdraw" });
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.body && JSON.parse(c.body), c.headers.authorization]), [
+    ["GET", BUZZ_START_URL, undefined, "Bearer t"],
+    ["POST", `${BUZZ_START_URL}/business`, { name: "Alex", businessName: "Larkfield Goods", website: "larkfield.example" }, "Bearer t"],
+    ["POST", `${BUZZ_START_URL}/withdraw`, undefined, "Bearer t"],
+  ]);
+  const refused = async () => ({ status: 403, headers: {}, body: JSON.stringify({ error: "Black 4 isn't taking sign-ups here yet.", code: "self_serve_signup_closed" }) });
+  await assert.rejects(buzzStartRequest({ request: refused, token: "t", action: "create", body: {} }), /isn't taking sign-ups/);
 });

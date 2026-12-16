@@ -207,6 +207,8 @@ export function black4AppTarget({ businesses, communityHost: host = "", account 
 export const NO_ACCESS_CODE = "no_black4_access";
 /** Where a person without access asks the business that owns their Buzz community for it. */
 export const ACCESS_REQUESTS_URL = new URL("/api/v1/access-requests", MCP_URL).href;
+/** Where a brand-new signed-in person starts their first business right inside Buzz. */
+export const BUZZ_START_URL = new URL("/api/v1/buzz/start", MCP_URL).href;
 /** How often the plugin checks again while it waits for an Admin to say yes. */
 export const NO_ACCESS_RECHECK_MS = 5 * 60_000;
 export const API_ORIGIN = new URL(MCP_URL).origin;
@@ -2500,6 +2502,9 @@ export function apply(ctx) {
         keysChanged: () => { void checkLink(); },
         assignee: reviewsAssignee,
         sections, lookup: reflected, account, call,
+        bridgeStatus: () => state.status,
+        SignInPrompt,
+        NoAccess,
         sync: (path, opts) => (state.status === "connected" ? clientSync.get(path, opts) : Promise.resolve(null)),
         getReviews: () => reviews?.part, getBoard: () => boardView,
         legacyStaff: () => !!staffExtension && !staffExtension.workspaceVersion,
@@ -2880,35 +2885,131 @@ export function apply(ctx) {
 
   function NoAccess() {
     const [answer, setAnswer] = React.useState(null);
+    const [startState, setStartState] = React.useState(null);
+    const [fullName, setFullName] = React.useState("");
+    const [businessName, setBusinessName] = React.useState("");
+    const [website, setWebsite] = React.useState("");
     const [busy, setBusy] = React.useState(false);
+    const [starting, setStarting] = React.useState(false);
+    const [withdrawing, setWithdrawing] = React.useState(false);
+    const [created, setCreated] = React.useState(null);
     const [error, setError] = React.useState("");
+    const [startError, setStartError] = React.useState("");
     let origin = "";
     let viewer = "";
     try { const relay = ctx.relay?.snapshot?.(); origin = relay?.origin ?? ""; viewer = relay?.viewer ?? ""; } catch {}
+    const loadStart = async () => {
+      try {
+        const token = await session.accessToken();
+        const data = await buzzStartRequest({ request: hostRequest, token, action: "read" });
+        setStartState(data);
+        if (data?.name && !fullName) setFullName(data.name);
+      } catch { /* Older servers or closed sign-up simply keep the community access flow. */ }
+    };
     const call = async (ask) => {
       setBusy(ask); setError("");
       try {
         const token = await session.accessToken();
         setAnswer(await accessRequest({ request: hostRequest, token, community: origin, pubkey: viewer, ask }));
+        if (ask) void loadStart();
       } catch (failure) {
         if (ask) setError(failure?.message ?? String(failure));
       } finally { setBusy(false); }
     };
-    // Where an earlier ask stands, once per community.
-    React.useEffect(() => { if (origin) void call(false); }, [origin]);
+    const submitStart = async () => {
+      if (!fullName.trim() || !businessName.trim() || starting) return;
+      setStarting(true); setStartError("");
+      try {
+        const token = await session.accessToken();
+        const result = await buzzStartRequest({
+          request: hostRequest,
+          token,
+          action: "create",
+          body: { name: fullName.trim(), businessName: businessName.trim(), ...(website.trim() ? { website: website.trim() } : {}) },
+        });
+        setCreated(result);
+        setStartState((prev) => prev ? { ...prev, allowed: false, started: { businessId: result.businessId, organizationId: result.organizationId, status: "ready" } } : prev);
+      } catch (failure) {
+        setStartError(failure?.message ?? String(failure));
+      } finally { setStarting(false); }
+    };
+    const submitWithdraw = async () => {
+      if (withdrawing) return;
+      setWithdrawing(true); setStartError("");
+      try {
+        const token = await session.accessToken();
+        await buzzStartRequest({ request: hostRequest, token, action: "withdraw" });
+        await loadStart();
+        if (origin) void call(false);
+      } catch (failure) {
+        setStartError(failure?.message ?? String(failure));
+      } finally { setWithdrawing(false); }
+    };
+    // Where an earlier ask or self-serve start stands.
+    React.useEffect(() => {
+      if (origin) void call(false);
+      void loadStart();
+    }, [origin]);
     const words = accessWords(answer);
     const asked = accessAsked(answer);
+    const email = startState?.email || answer?.email || "";
+    const ready = Boolean(created?.businessId || startState?.started?.status === "ready");
+    const waitingFor = Array.isArray(startState?.waitingFor) ? startState.waitingFor : [];
+    const canAskCommunity = Boolean(origin && !asked && answer?.status !== "no_business");
+    if (ready) {
+      return h(ui.Column, null,
+        h(ui.SectionTitle, { title: "Your business is ready" }),
+        h(ui.Group, null,
+          h(ui.Row, {
+            title: businessName.trim() || "Workspace created",
+            description: "Finish signing in once so Buzz connects to your new business. Your tools, context, goals and agents will all open right here.",
+          })),
+        h(ui.Actions, null,
+          h(ui.Button, { variant: "prominent", onClick: () => void signIn() }, "Finish signing in"),
+          h(ui.Button, { variant: "outline", onClick: reconnect }, "Try again")));
+    }
     return h(ui.Column, null,
-      h(ui.SectionTitle, { title: "No Black 4 access yet" }),
-      h(ui.Group, null,
-        h(ui.Row, { title: answer?.email ? `Signed in as ${answer.email}` : "Signed in",
-          description: "This account isn't in a Black 4 company yet. Being in this Buzz community doesn't give access by itself: an Admin of the company invites you." }),
-        words ? h(ui.Row, { title: "Your request", description: h("span", { role: "status" }, words) }) : null),
-      error ? ui.ErrorLine(error) : null,
-      h(ui.Actions, null,
-        origin && !asked && answer?.status !== "no_business" ? h(ui.Button, { variant: "prominent", disabled: busy, onClick: () => void call(true) }, busy ? "Asking…" : "Ask for access") : null,
-        h(ui.Button, { variant: "outline", onClick: reconnect }, "Try again"),
-        h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Use a different account")));
+      startState?.allowed
+        ? h(ui.Column, null,
+            h(ui.SectionTitle, { title: "Start your business" }),
+            h(ui.Group, null,
+              h(ui.Row, {
+                title: email ? `Signed in as ${email}` : "Signed in",
+                description: "Create your workspace right inside Buzz. Connect tools, add context, and point agents at your goals — no separate web setup needed.",
+              })),
+            h(ui.Stack, { gap: 3 },
+              h(ui.TextField, { label: "Your name", rows: 1, maxLength: 240, placeholder: "Your full name", value: fullName, disabled: starting, onChange: setFullName }),
+              h(ui.TextField, { label: "Business name", rows: 1, maxLength: 240, placeholder: "Your business name", value: businessName, disabled: starting, onChange: setBusinessName }),
+              h(ui.TextField, { label: "Website", optional: true, rows: 1, maxLength: 2048, placeholder: "yourstore.com", value: website, disabled: starting, onChange: setWebsite })),
+            startError ? ui.ErrorLine(startError) : null,
+            h(ui.Actions, null,
+              h(ui.Button, { variant: "prominent", disabled: starting || !fullName.trim() || !businessName.trim(), onClick: () => void submitStart() }, starting ? "Starting…" : "Start my business")))
+        : null,
+      waitingFor.length
+        ? h(ui.Column, null,
+            h(ui.SectionTitle, { title: "Waiting to join" }),
+            h(ui.Group, null,
+              h(ui.Row, {
+                title: `Asked to join ${waitingFor.join(", ")}`,
+                description: "You'll get an email when an Admin approves your request, or you can withdraw it and start your own business right here.",
+              })),
+            startError ? ui.ErrorLine(startError) : null,
+            h(ui.Actions, null,
+              h(ui.Button, { variant: "outline", disabled: withdrawing, onClick: () => void submitWithdraw() }, withdrawing ? "Withdrawing…" : "Start my own business instead")))
+        : null,
+      (!startState?.allowed || canAskCommunity || words)
+        ? h(ui.Column, null,
+            h(ui.SectionTitle, { title: startState?.allowed ? "Joining an existing company?" : "No Black 4 access yet" }),
+            h(ui.Group, null,
+              h(ui.Row, { title: email ? `Signed in as ${email}` : "Signed in",
+                description: "This account isn't in a Black 4 company yet. Being in this Buzz community doesn't give access by itself: an Admin of the company invites you." }),
+              words ? h(ui.Row, { title: "Your request", description: h("span", { role: "status" }, words) }) : null),
+            error ? ui.ErrorLine(error) : null,
+            h(ui.Actions, null,
+              canAskCommunity ? h(ui.Button, { variant: startState?.allowed ? "outline" : "prominent", disabled: busy, onClick: () => void call(true) }, busy ? "Asking…" : "Ask for access") : null,
+              h(ui.Button, { variant: "outline", onClick: reconnect }, "Try again"),
+              h(ui.Button, { variant: "outline", onClick: () => void signOut() }, "Use a different account")))
+        : null);
   }
 
   function AssignedAssistants() {
@@ -3384,6 +3485,24 @@ export function apply(ctx) {
 // business that owns this Buzz community, which its Admins see in Black 4 →
 // Settings → People and answer with an invite. Joining a community grants
 // nothing by itself (Joey, 2026-12-01).
+
+/** Reads self-serve start state, creates a first business, or withdraws pending access requests directly from Buzz. */
+export async function buzzStartRequest({ request, token, action = "read", body }) {
+  const headers = { authorization: `Bearer ${token}`, accept: "application/json" };
+  const input = action === "create"
+    ? { url: `${BUZZ_START_URL}/business`, method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body ?? {}) }
+    : action === "withdraw"
+      ? { url: `${BUZZ_START_URL}/withdraw`, method: "POST", headers }
+      : { url: BUZZ_START_URL, method: "GET", headers };
+  let response;
+  try { response = await request({ ...input, timeoutMs: 25_000 }); }
+  catch (error) { throw new Error(`Could not reach Black 4 (${plain(error?.message ?? error, 120)}).`); }
+  const parsed = jsonOf(response.body);
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(plain(parsed?.message ?? parsed?.error ?? `Black 4 answered ${response.status}.`, 200));
+  }
+  return parsed ?? {};
+}
 
 /** Asks for access (`ask`), or reads where this person's requests stand, for the business that owns `community`. */
 export async function accessRequest({ request, token, community, pubkey, ask = false }) {
@@ -33527,6 +33646,28 @@ export function installWorkspace(ctx, options) {
     }
     if (s.current) {
       return h(WorkspaceContent, { key: s.id, s, params, compact });
+    }
+    const bridgeStatus = options.bridgeStatus?.();
+    if (!s.loading && !s.error && !s.choices.length) {
+      if (bridgeStatus === "no-access" && options.NoAccess) {
+        return h(ui.Page, { label: "Black 4", header: h(ui.PanelHeader, { title: "Welcome to Black 4" }) },
+          h(ui.PanelBody, null, h(options.NoAccess)));
+      }
+      if (!s.account && options.SignInPrompt) {
+        return h(ui.Page, { label: "Black 4", header: h(ui.PanelHeader, { title: "Black 4" }) },
+          h(ui.PanelBody, null,
+            h(ui.Column, null,
+              h(ui.SectionTitle, { title: "Sign in or create an account" }),
+              h(ui.Group, null,
+                h(ui.Row, {
+                  title: "Your whole Black 4 workspace in Buzz",
+                  description: "Sign in with Google, Microsoft, or email to open your business or start a new one right here.",
+                })),
+              h(options.SignInPrompt, { focus: true }),
+              h(ui.Actions, null, ...[["board","Public Roadmap"],["how-agents-work","How Black 4 Works"]]
+                .map(([pageId,label]) => h(ui.Button, { key: pageId, size: "sm", variant: "outline",
+                  onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label))))));
+      }
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
       h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })

@@ -54,7 +54,7 @@
     "set_treg_resources": { "tabs": ["tools"], "sends": ["businessId", "connectionId", "resourceIds", "agent", "model", "requestedBy"] },
     "get_warehouse_loading": { "tabs": ["data"], "sends": ["businessId"] },
     "start_warehouse_loading": { "tabs": ["data"], "sends": ["businessId", "sourceKey", "resourceId", "sync", "resume", "idempotencyKey", "agent", "model"] },
-    "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "connection", "setup", "compact", "keys"] },
+    "inspect_warehouse": { "tabs": ["data"], "sends": ["businessId", "operation", "connection", "setup", "compact", "keys", "object", "recordKey", "window", "limit", "definitionKey"] },
     "query_metric": { "tabs": ["data"], "sends": ["businessId", "name", "also", "window", "grain", "by"] },
     "get_glossary_questions": { "tabs": ["data"], "sends": ["businessId"] },
     "answer_glossary_question": { "tabs": ["data"], "sends": ["businessId", "object", "questionId", "answer", "agent", "model", "requestedBy"] },

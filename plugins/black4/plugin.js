@@ -32430,7 +32430,7 @@ function numbersStore(call) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), splits: new Map(), busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), splits: new Map(), records: new Map(), busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -32444,7 +32444,7 @@ function numbersStore(call) {
       const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
       if (read !== s.reading) return;
       const result = model.value?.result;
-      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.error = null; s.empty = false; }
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.error = null; s.empty = false; }
       else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
       else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
       if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
@@ -32499,6 +32499,22 @@ function numbersStore(call) {
     } catch (error) { done({ problem: dataProblem(error) }); }
   }
 
+  /** Reads once and keeps it until what the numbers mean is read again. */
+  async function keep(businessId, key, args, shape, force) {
+    const { records } = stateOf(businessId);
+    if (records.has(key) && !force) return;
+    const held = { reading: true }, done = (value) => { if (records.get(key) === held) { records.set(key, value); emit(); } };
+    records.set(key, held); emit();
+    try { done(shape((await ask("inspect_warehouse", { businessId, ...args }))?.result) ?? { problem: "Black 4 sent an answer this screen can't read." }); }
+    catch (error) { done({ problem: dataProblem(error) }); }
+  }
+  /** The newest rows of one kind in a period; with a number, only the ones it counts. Full means there may be more. */
+  const rowsKey = (object, window, metric) => JSON.stringify([object, window, metric ?? ""]);
+  const records = (businessId, object, window, metric, { force = false } = {}) => keep(businessId, rowsKey(object, window, metric), { operation: "object_rows", object, window, limit: NUMBERS_RECORDS_LIMIT, ...(metric ? { definitionKey: metric } : {}) },
+    (answer) => Array.isArray(answer?.rows) ? { rows: answer.rows, cut: answer.truncated === true || answer.rows.length >= NUMBERS_RECORDS_LIMIT } : null, force);
+  const record = (businessId, object, recordKey, { force = false } = {}) => keep(businessId, `${object} = ${recordKey}`, { operation: "object_record", object, recordKey },
+    (answer) => answer && "record" in answer ? { record: answer.record, linked: answer.linked ?? [] } : null, force);
+
   /** The period before, and each day of both, for numbers already read. Extra to the value: if it's refused the value stands alone. */
   async function shape(businessId, keys, held) {
     const { from, to } = held.get(keys[0]), before = numbersBefore(from, to);
@@ -32519,7 +32535,9 @@ function numbersStore(call) {
   }
 
   return {
-    stateOf, load, loadValues, split,
+    stateOf, load, loadValues, split, records, record,
+    recordsOf: (businessId, object, window, metric) => stateOf(businessId).records.get(rowsKey(object, window, metric)) ?? null,
+    recordOf: (businessId, object, recordKey) => stateOf(businessId).records.get(`${object} = ${recordKey}`) ?? null,
     splitOf: (businessId, metric, by) => { const s = stateOf(businessId); return s.splits.get(splitKey(s, metric, by)) ?? null; },
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
@@ -32549,6 +32567,107 @@ function numbersStore(call) {
   };
 }
 
+// ---- Black 4 Data, Numbers: the orders, leads or customers a number is counted from ----
+// Each record is the business's own row, as Black 4 reads it. Something the row doesn't say is left out, never zero.
+
+const NUMBERS_RECORDS_LIMIT = 50;
+const RECORD_MONEY = /(^|_)(sales|revenue|amount|discounts?|refunds?|price|cost|spend|value|total|budget)$/;
+
+/** What this number is counted from and can be opened: things whose own table is known. */
+export function numbersThings(metric, objects = []) {
+  return (metric?.objects ?? []).map((key) => objects.find((object) => object.key === key)).filter((object) => object?.binding);
+}
+
+/** Whether Black 4 can pick out the very rows a number counts. A number built from others has no rows of its own. */
+export const numbersCounts = (metric, key) => metric?.type === "simple" && metric.object === key;
+
+const recordWords = (name) => numbersName({ label: String(name).replace(/^is_/, "") }).replace(/\bid\b/gi, "ID");
+/** One value as a person reads it. "" when the row doesn't say. */
+export function recordText(name, value, { type = "", currency = "" } = {}) {
+  if (value === null || value === undefined || value === "") return "";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  const text = String(value);
+  if ((/DATE|TIME/.test(type) || /_(date|at)$/.test(name)) && /^\d{4}-\d\d-\d\d/.test(text)) return new Date(`${text.slice(0, 10)}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+  const number = typeof value === "number" ? value : /NUMERIC|FLOAT|INT|DECIMAL/.test(type) && /^-?\d+(\.\d+)?$/.test(text) ? Number(text) : null;
+  if (number === null || /(^|_)id$/.test(name)) return text;
+  if (!RECORD_MONEY.test(name)) return number.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  try { return number.toLocaleString("en-US", { style: "currency", currency: /^[A-Za-z]{3}$/.test(currency) ? currency.toUpperCase() : "USD" }); } catch { return number.toLocaleString("en-US"); }
+}
+
+/** A row in a list: what it's called, what it was worth and when. An id is used only when there is no name. */
+export function recordLine(row, object) {
+  const fields = object?.fields ?? [], said = (name) => recordText(name, row?.[name], { type: fields.find((field) => field.name === name)?.type, currency: row?.currency });
+  const key = object?.key_field && row?.[object.key_field] != null ? String(row[object.key_field]) : null;
+  const called = ["name", "title", "email"].map(said).find(Boolean), money = ["net_revenue", "amount", "price", "spend", "gross_sales"].map(said).find(Boolean);
+  const used = new Set(["name", "title", "email", "currency", "net_revenue", "amount", "price", "spend", "gross_sales", object?.key_field, object?.time_field]);
+  const rest = fields.filter((field) => !used.has(field.name) && !/(^|_)id$/.test(field.name) && typeof row?.[field.name] === "string" && !/DATE|TIME|NUMERIC|DECIMAL|FLOAT|INT/.test(field.type ?? "") && !RECORD_MONEY.test(field.name)).map((field) => said(field.name)).filter(Boolean).slice(0, 3);
+  const flags = fields.filter((field) => field.name.startsWith("is_") && row?.[field.name] === true).map((field) => recordWords(field.name));
+  return { key, title: called || (key ? `${object.label} ${key}` : object?.label ?? "Record"), subtitle: [said(object?.time_field), ...rest, ...flags].filter(Boolean).join(" · "), meta: money ?? "" };
+}
+
+/** Everything one record says, in the order its kind lists it. Its currency is already in the amounts, and the id of something shown beside it would only repeat it. */
+export function recordFacts(row, object, linked = []) {
+  const fields = object?.fields ?? [], known = new Set(fields.map((field) => field.name));
+  return [...fields, ...Object.keys(row ?? {}).filter((name) => !known.has(name)).map((name) => ({ name }))]
+    .map((field) => ({ id: field.name, label: recordWords(field.name), text: recordText(field.name, row?.[field.name], { type: field.type, currency: row?.currency }) }))
+    .filter((fact) => fact.text && fact.id !== "currency" && !(fact.id !== object?.key_field && /(^|_)id$/.test(fact.id) && linked.some((link) => link.direction === "to" && link.rows?.some((item) => String(item[fact.id] ?? "") === fact.text))));
+}
+
+function recordsScreens(React, store) {
+  const h = React.createElement, ui = buzzUi(React);
+  const thingOf = (state, key) => state.model.objects.find((object) => object.key === key);
+
+  /** From a number to what it's counted from. */
+  function Things({ state, metric, open }) {
+    const things = numbersThings(metric, state.model.objects);
+    return things.length ? h(ui.ListGroup, { label: "Counted from" }, ...things.map((object) => h(ui.SelectRow, { key: object.key, title: object.plural, subtitle: `See the ${object.plural.toLowerCase()} from this period`, onOpen: () => open({ number: metric.key, records: object.key }) }))) : null;
+  }
+
+  const row = (line, at, onOpen) => h(ui.SelectRow, { key: line.key ?? at, title: line.title, subtitle: line.subtitle, meta: line.meta, onOpen });
+
+  function Records({ businessId, state, metric, object, open }) {
+    const range = state.values.get(state.window)?.get(metric.key), window = range?.from && range?.to ? `${range.from}..${range.to}` : state.window, only = numbersCounts(metric, object.key) ? metric.key : undefined;
+    React.useEffect(() => { void store.records(businessId, object.key, window, only); }, [businessId, object.key, window, only]);
+    const held = store.recordsOf(businessId, object.key, window, only), things = object.plural.toLowerCase();
+    if (!held || held.reading) return h(ui.Skeleton, { layout: "list" });
+    if (held.problem) return h(ui.Failure, { message: held.problem, retry: () => void store.records(businessId, object.key, window, only, { force: true }) });
+    const dated = object.binding.fields?.[object.time_field] ? numbersRange(range?.from, range?.to) : "", when = only ? numbersRange(range?.from, range?.to) : dated;
+    const many = held.cut ? `The newest ${held.rows.length} ${things}` : toolsPlural(held.rows.length, object.label.toLowerCase(), things);
+    return h(ui.Stack, { gap: 3 },
+      held.rows.length ? ui.Caption(only ? `${many} counted in ${numbersName(metric)}${when ? `, ${when}` : ""}.`
+        : `${many}${when ? ` by ${recordWords(object.time_field).toLowerCase()}, ${when}` : ", any date"}. ${numbersName(metric)} is worked out from other numbers, so it may not use every one.`) : null,
+      held.rows.length ? h(ui.ListGroup, null, ...held.rows.map((item, at) => { const line = recordLine(item, object); return row(line, at, line.key ? () => open({ number: metric.key, records: object.key, record: line.key }) : undefined); }))
+        : h(ui.EmptyState, { title: when ? `No ${things} in this period` : `No ${things} yet`, frame: "none" }));
+  }
+
+  function Record({ businessId, state, metric, object, recordKey, via, open }) {
+    React.useEffect(() => { void store.record(businessId, object.key, recordKey); }, [businessId, object.key, recordKey]);
+    const held = store.recordOf(businessId, object.key, recordKey);
+    if (!held || held.reading) return h(ui.Skeleton, { layout: "list" });
+    if (held.problem) return h(ui.Failure, { message: held.problem, retry: () => void store.record(businessId, object.key, recordKey, { force: true }) });
+    if (!held.record) return h(ui.EmptyState, { title: `This ${object.label.toLowerCase()} isn't here any more`, frame: "none" });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.Group, null, ...recordFacts(held.record, object, held.linked).map((fact) => h(ui.Row, { key: fact.id, title: fact.label, trailing: ui.Value(fact.text) }))),
+      ...held.linked.filter((link) => link.rows?.length).map((link, at) => { const other = thingOf(state, link.object); return other ? h(ui.ListGroup, { key: at, label: link.rows.length === 1 && link.direction === "to" ? other.label : other.plural, count: link.direction === "to" ? undefined : link.rows.length },
+        ...link.rows.map((item, n) => { const line = recordLine(item, other); return row(line, n, line.key ? () => open({ number: metric.key, records: other.key, record: line.key, via: [...via, { records: object.key, record: recordKey }] }) : undefined); })) : null; }));
+  }
+
+  /** `place.records` is the kind; `place.record` is one of them. */
+  function RecordsView({ businessId, state, metric, place, open }) {
+    const object = thingOf(state, place.records);
+    if (!object?.binding) return h(ui.EmptyState, { title: "This isn't here any more", frame: "none" });
+    return place.record ? h(Record, { key: place.record, businessId, state, metric, object, recordKey: place.record, via: place.via ?? [], open }) : h(Records, { businessId, state, metric, object, open });
+  }
+  /** A record is called what its row calls it once that's been read. */
+  const titleOf = (businessId, state, place) => {
+    const object = state.model && thingOf(state, place.records);
+    if (!object || !place.record) return object?.plural ?? null;
+    const read = store.recordOf(businessId, object.key, place.record)?.record;
+    return read ? recordLine(read, object).title : object.label;
+  };
+  return { Things, RecordsView, titleOf };
+}
+
 // ---- Black 4 Data, Numbers: what is this number, and can I rely on it? ---------
 // Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
 
@@ -32557,7 +32676,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
   const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
   const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
-  const DATES = "dates";
+  const DATES = "dates", rows = recordsScreens(React, store);
   /** The period every number here covers: the ones people ask for most, or any two days that are over. */
   function Windows({ businessId, state }) {
     const own = state.window.includes("..") ? state.window.split("..") : null, [dates, setDates] = React.useState(null);
@@ -32630,13 +32749,13 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
         small("Cancel", onDone, { variant: "ghost", disabled: busy })));
   }
 
-  function NumberDetail({ businessId, state, metric, onDraft }) {
+  function NumberDetail({ businessId, state, metric, open, onDraft }) {
     const [note, setNote] = React.useState(null), [comparing, setComparing] = React.useState(false), proof = numbersProof(metric), held = valueOf(state, metric), standing = numbersStanding(metric), busy = state.busy === `status:${metric.key}`;
     const ready = numbersSplit([metric]).ready.length > 0, range = numbersRange(held?.from, held?.to);
     React.useEffect(() => { onDraft(!!note?.trim()); return () => onDraft(false); }, [!!note?.trim()]);
     const uses = (metric.objects ?? []).map((key) => state.model.objects.find((object) => object.key === key)?.plural).filter(Boolean);
     const facts = [
-      ["What it counts", metric.description], ["How your business counts it", metric.counting_note], ["Counted from", numbersList(uses, 6)],
+      ["What it counts", metric.description], ["How your business counts it", metric.counting_note], ["Counted from", numbersThings(metric, state.model.objects).length ? "" : numbersList(uses, 6)],
       ["Also called", numbersList(metric.synonyms ?? [], 6)],
     ].filter(([, text]) => text);
     const read = held && !held.reading, known = read && typeof held.value === "number", change = numbersChange(held, metric);
@@ -32648,7 +32767,8 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read ? null : held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
         known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
-        known ? h(Parts, { businessId, state, metric }) : null)
+        known ? h(Parts, { businessId, state, metric }) : null,
+        h(rows.Things, { state, metric, open }))
         : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
       h(ui.Callout, { tone: standing.tone === "good" ? "good" : standing.tone === "bad" ? "bad" : "attention", title: standing.label, detail: say,
         action: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),
@@ -32683,7 +32803,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
 
   const numberAt = (state, place) => (place.number ? state.model?.metrics.find((metric) => metric.key === place.number) : null);
   const questionAt = (state, place) => (place.question ? state.questions?.find((q) => numbersQuestionId(q) === place.question) : null);
-  const titleOf = (businessId, place) => { const state = store.stateOf(businessId), metric = numberAt(state, place); return metric ? numbersName(metric) : place.question ? questionAt(state, place)?.objectLabel ?? "Question" : "Number"; };
+  const titleOf = (businessId, place) => { const state = store.stateOf(businessId), metric = numberAt(state, place); return metric ? (place.records && rows.titleOf(businessId, state, place)) || numbersName(metric) : place.question ? questionAt(state, place)?.objectLabel ?? "Question" : "Number"; };
 
   function NumbersSection(props) {
     const { businessId, place, open } = props, state = store.stateOf(businessId);
@@ -32695,12 +32815,21 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { force: true }).then(() => store.loadValues(businessId)) }) : null,
       state.empty ? h(ui.EmptyState, { glyph: "database", title: "No numbers yet", description: "Black 4 starts counting once a connected tool's data has loaded.", frame: "none" })
         : !state.model ? (state.error ? null : h(ui.Skeleton, { layout: "list" }))
+        : metric && place.records ? h(rows.RecordsView, { businessId, state, metric, place, open })
         : metric ? h(NumberDetail, { key: metric.key, ...props, state, metric })
         : question ? h(QuestionDetail, { key: place.question, ...props, state, question })
         : inside ? h(ui.EmptyState, { title: "This isn't here any more", frame: "none", action: small("All numbers", () => open({ section: "numbers" })) })
         : h(List, { ...props, state }));
   }
-  return { NumbersSection, titleOf };
+  /** One step back: a record to what it was opened from, a list to its number, a number to all of them. */
+  function backOf(businessId, place) {
+    const state = store.stateOf(businessId), metric = numberAt(state, place);
+    if (!metric || !place.records) return { label: "Numbers", to: { section: "numbers" } };
+    if (!place.record) return { label: numbersName(metric), to: { number: place.number } };
+    const via = place.via ?? [], to = via.length ? { number: place.number, ...via.at(-1), via: via.slice(0, -1) } : { number: place.number, records: place.records };
+    return { label: rows.titleOf(businessId, state, to) ?? "Back", to };
+  }
+  return { NumbersSection, titleOf, backOf };
 }
 
 // ---- Data Explorer: pure model (zero React, zero network) -------------------
@@ -33357,7 +33486,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     useStore();
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
-      : numbers && params.number ? { number: params.number } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
+      : numbers && params.number ? { number: params.number, ...(params.records ? { records: params.records, ...(params.record ? { record: params.record } : {}) } : {}) } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
       : explorer && params.section === "explorer" ? { section: "explorer" }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
@@ -33375,6 +33504,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const connection = place.place && place.place !== "home" ? state.places?.connections.find((c) => c.name === place.place) : null;
     const home = place.place === "home" ? state.places?.home : null;
     const counting = !!(place.number || place.question), inside = counting || !!(place.source || place.link || place.place || place.view);
+    const back = counting ? numbers.backOf(businessId, place) : { label: "Data", to: {} };
     const title = counting ? numbers.titleOf(businessId, place) : source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
     const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
     const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
@@ -33386,7 +33516,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     ];
     const exploring = Boolean(explorer && place.section === "explorer");
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: counting ? "Numbers" : "Data", onClick: () => open(counting ? { section: "numbers" } : {}) }) } : { title, glyph: "database" }),
+      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: back.label, onClick: () => open(back.to) }) } : { title, glyph: "database" }),
       inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring

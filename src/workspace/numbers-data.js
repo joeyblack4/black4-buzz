@@ -8,7 +8,7 @@ function numbersStore(call) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), splits: new Map(), busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), splits: new Map(), records: new Map(), busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -22,7 +22,7 @@ function numbersStore(call) {
       const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
       if (read !== s.reading) return;
       const result = model.value?.result;
-      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.error = null; s.empty = false; }
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.records.clear(); s.error = null; s.empty = false; }
       else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
       else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
       if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
@@ -77,6 +77,22 @@ function numbersStore(call) {
     } catch (error) { done({ problem: dataProblem(error) }); }
   }
 
+  /** Reads once and keeps it until what the numbers mean is read again. */
+  async function keep(businessId, key, args, shape, force) {
+    const { records } = stateOf(businessId);
+    if (records.has(key) && !force) return;
+    const held = { reading: true }, done = (value) => { if (records.get(key) === held) { records.set(key, value); emit(); } };
+    records.set(key, held); emit();
+    try { done(shape((await ask("inspect_warehouse", { businessId, ...args }))?.result) ?? { problem: "Black 4 sent an answer this screen can't read." }); }
+    catch (error) { done({ problem: dataProblem(error) }); }
+  }
+  /** The newest rows of one kind in a period; with a number, only the ones it counts. Full means there may be more. */
+  const rowsKey = (object, window, metric) => JSON.stringify([object, window, metric ?? ""]);
+  const records = (businessId, object, window, metric, { force = false } = {}) => keep(businessId, rowsKey(object, window, metric), { operation: "object_rows", object, window, limit: NUMBERS_RECORDS_LIMIT, ...(metric ? { definitionKey: metric } : {}) },
+    (answer) => Array.isArray(answer?.rows) ? { rows: answer.rows, cut: answer.truncated === true || answer.rows.length >= NUMBERS_RECORDS_LIMIT } : null, force);
+  const record = (businessId, object, recordKey, { force = false } = {}) => keep(businessId, `${object} = ${recordKey}`, { operation: "object_record", object, recordKey },
+    (answer) => answer && "record" in answer ? { record: answer.record, linked: answer.linked ?? [] } : null, force);
+
   /** The period before, and each day of both, for numbers already read. Extra to the value: if it's refused the value stands alone. */
   async function shape(businessId, keys, held) {
     const { from, to } = held.get(keys[0]), before = numbersBefore(from, to);
@@ -97,7 +113,9 @@ function numbersStore(call) {
   }
 
   return {
-    stateOf, load, loadValues, split,
+    stateOf, load, loadValues, split, records, record,
+    recordsOf: (businessId, object, window, metric) => stateOf(businessId).records.get(rowsKey(object, window, metric)) ?? null,
+    recordOf: (businessId, object, recordKey) => stateOf(businessId).records.get(`${object} = ${recordKey}`) ?? null,
     splitOf: (businessId, metric, by) => { const s = stateOf(businessId); return s.splits.get(splitKey(s, metric, by)) ?? null; },
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },

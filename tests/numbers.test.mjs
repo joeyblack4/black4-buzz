@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
 import { settle } from "./fakes.mjs";
-import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersDaily, numbersChange, numbersComplete, numbersShort, numbersSplits, numbersParts, numbersDates } from "../plugins/black4/plugin.js";
+import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersDaily, numbersChange, numbersComplete, numbersShort, numbersSplits, numbersParts, numbersDates, numbersThings, numbersCounts, recordText, recordLine, recordFacts } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "numbers-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { numbersStore, numbersScreens };`);
@@ -289,4 +289,85 @@ test("a number's page splits it, keeps each period's split apart, and asks again
   assert.equal(store.splitOf("larkfield", leads, "plan").cut, true);
   store.stateOf("larkfield").window = "previous_month";
   assert.equal(store.splitOf("larkfield", leads, "channel"), null);
+});
+
+const order = { key: "order", label: "Order", plural: "Orders", key_field: "order_id", time_field: "order_date", ...bound("order_id", "order_date", "net_revenue"),
+  fields: [["order_id", "STRING"], ["order_date", "DATE"], ["customer_id", "STRING"], ["net_revenue", "NUMERIC"], ["quantity", "INT64"], ["channel", "STRING"], ["is_wholesale", "BOOL"]].map(([name, type]) => ({ name, type })) };
+
+test("a record reads the way people say it, and what it doesn't say is left out", () => {
+  const row = { order_id: "1042", order_date: "2026-12-14", customer_id: "c9", net_revenue: "1280.5", quantity: 0, channel: "Website", discounts: "5.00", is_wholesale: true, currency: "cad" };
+  assert.deepEqual(recordLine(row, order), { key: "1042", title: "Order 1042", subtitle: "Dec 14, 2026 · Website · Wholesale", meta: "CA$1,280.50" });
+  assert.equal(recordLine({ name: "Maple Street", order_id: 7 }, order).title, "Maple Street");
+  assert.equal(recordLine({ order_id: "8", net_revenue: 0 }, order).meta, "$0.00", "nothing charged is a real zero");
+  assert.equal(recordLine({ order_id: "8" }, order).meta, "", "an amount the row doesn't give isn't one");
+  assert.deepEqual(recordLine({ channel: "Email" }, { ...order, key_field: null }), { key: null, title: "Order", subtitle: "Email", meta: "" });
+  assert.deepEqual(recordFacts({ order_id: "8", quantity: 0, channel: null, note: "Gift" }, order).map((fact) => [fact.label, fact.text]), [["Order ID", "8"], ["Quantity", "0"], ["Note", "Gift"]]);
+  const beside = [{ direction: "to", rows: [{ customer_id: "c9" }] }];
+  assert.deepEqual(recordFacts(row, order, beside).map((fact) => fact.label), ["Order ID", "Order date", "Net revenue", "Quantity", "Channel", "Wholesale", "Discounts"], "neither the currency nor the id of the customer shown beside it");
+  assert.ok(recordFacts(row, order, []).some((fact) => fact.text === "c9"), "an id nothing explains stays");
+  assert.equal(recordText("order_id", 10442, { type: "INT64" }), "10442", "an id is never given commas");
+  assert.equal(recordText("amount", "12", { type: "NUMERIC", currency: "points" }), "$12.00");
+});
+
+test("a number opens only things whose table is known, and counts rows only when it's counted straight from them", () => {
+  assert.deepEqual(numbersThings({ objects: ["order", "ghost", "lead"] }, [order, { key: "ghost", plural: "Ghosts", binding: null }]).map((thing) => thing.key), ["order"]);
+  assert.equal(numbersCounts(metric("orders"), "order"), true);
+  assert.equal(numbersCounts(metric("orders"), "customer"), false);
+  assert.equal(numbersCounts(metric("rate", "order", { type: "ratio" }), "order"), false);
+});
+
+function opened(over = {}) {
+  const model = semantics(metric("orders"), metric("rate", "order", { type: "ratio" })); model.result.objects = [order, { key: "customer", label: "Customer", plural: "Customers", key_field: "customer_id", time_field: "first_order_date", ...bound("customer_id"), fields: [{ name: "name", type: "STRING" }] }];
+  const own = rig({ get_glossary_questions: { questions: [] }, query_metric: counted, inspect_warehouse: (args) => args.operation === "semantics" ? model : (over[args.operation] ?? (() => ({ result: { rows: [] } })))(args) });
+  const went = [], screen = numbersScreens, at = (place) => drawn((react) => screen(react, own.store, {}).NumbersSection, { businessId: "larkfield", place: { section: "numbers", ...place }, open: (next) => went.push(next), onDraft() {} });
+  return { ...own, went, at, asked: (operation) => own.named("inspect_warehouse").filter((args) => args.operation === operation), ready: async () => { await own.store.load("larkfield"); await own.store.loadValues("larkfield"); } };
+}
+
+test("the rows behind a number are the ones it counts, over the days its figure covers", async () => {
+  const b4 = opened({ object_rows: () => ({ result: { rows: [{ order_id: "1042", order_date: "2026-12-14", net_revenue: 80 }], truncated: false } }) });
+  await b4.ready();
+  assert.match(await b4.at({ number: "orders" }).text(), /Counted from.*Orders/);
+  const list = b4.at({ number: "orders", records: "order" });
+  await list.text(); await settle();
+  assert.match(await list.text(), /1 order counted in Orders, Nov 15 to Dec 14\..*Order 1042 \| \$80\.00 \| Dec 14, 2026/);
+  assert.deepEqual(b4.asked("object_rows"), [{ businessId: "larkfield", operation: "object_rows", object: "order", window: "2026-11-15..2026-12-14", limit: 50, definitionKey: "orders" }]);
+  const worked = b4.at({ number: "rate", records: "order" });
+  await worked.text(); await settle();
+  assert.match(await worked.text(), /by order date, Nov 15 to Dec 14\. Rate is worked out from other numbers, so it may not use every one/);
+  assert.equal("definitionKey" in b4.asked("object_rows")[1], false);
+});
+
+test("a full list says it's the newest, an empty one says so, and a refused one can be tried again", async () => {
+  let rows = () => { throw new Error("The warehouse is busy."); };
+  const b4 = opened({ object_rows: () => rows() });
+  await b4.ready();
+  const list = b4.at({ number: "orders", records: "order" });
+  await list.text(); await settle();
+  assert.match(await list.text(), /The warehouse is busy/);
+  rows = () => ({ result: {} }); await list.click("Retry"); await settle();
+  assert.match(await list.text(), /can't read/, "an answer without rows isn't an empty list");
+  rows = () => ({ result: { rows: Array.from({ length: 50 }, (_, i) => ({ order_id: String(i) })), truncated: false } }); await list.click("Retry"); await settle();
+  assert.match(await list.text(), /The newest 50 orders counted/);
+  rows = () => ({ result: { rows: [], truncated: false } });
+  await b4.store.records("larkfield", "order", "2026-11-15..2026-12-14", "orders", { force: true });
+  assert.match(await list.text(), /No orders in this period/);
+});
+
+test("a record opens with what it belongs to, and each step back is one step", async () => {
+  const b4 = opened({ object_record: ({ recordKey }) => ({ result: recordKey === "gone" ? { record: null, linked: [] } : { record: { order_id: "1042", net_revenue: 80 }, linked: [{ direction: "to", label: "placed by", object: "customer", rows: [{ customer_id: "c9", name: "Maple Street" }] }, { direction: "from", label: "of", object: "unheard_of", rows: [{ id: 1 }] }] } }) });
+  await b4.ready();
+  const one = b4.at({ number: "orders", records: "order", record: "1042" });
+  await one.text(); await settle();
+  assert.match(await one.text(), /Net revenue \| \$80\.00.*Customer \| Maple Street/);
+  const gone = b4.at({ number: "orders", records: "order", record: "gone" });
+  await gone.text(); await settle();
+  assert.match(await gone.text(), /isn't here any more/);
+  const { backOf, titleOf } = numbersScreens({ createElement() {}, createContext: () => null }, b4.store, {});
+  assert.deepEqual(backOf("larkfield", { number: "orders", records: "order", record: "1042" }), { label: "Orders", to: { number: "orders", records: "order" } });
+  assert.deepEqual(backOf("larkfield", { number: "orders", records: "order" }), { label: "Orders", to: { number: "orders" } });
+  assert.deepEqual(backOf("larkfield", { number: "orders" }), { label: "Numbers", to: { section: "numbers" } });
+  const customer = { number: "orders", records: "customer", record: "c9", via: [{ records: "order", record: "1042" }] };
+  assert.deepEqual(backOf("larkfield", customer), { label: "Order 1042", to: { number: "orders", records: "order", record: "1042", via: [] } }, "a customer opened from an order goes back to that order");
+  assert.equal(titleOf("larkfield", { number: "orders", records: "order", record: "1042" }), "Order 1042");
+  assert.equal(titleOf("larkfield", { number: "orders", records: "order", record: "unread" }), "Order");
 });

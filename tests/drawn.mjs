@@ -28,6 +28,8 @@ export function drawn(screen, props) {
   const words = (node) => node?.text ?? (Array.isArray(node) ? node.map(words).join("") : node && typeof node === "object" ? words(node.props?.children) : node == null || typeof node === "boolean" ? "" : String(node));
   return { settle, text: async () => (await settle()).filter((n) => n.text).map((n) => n.text).join(" | "),
     async click(label) { const hit = (await settle()).find((n) => n.type === "button" && (n.props["aria-label"] === label || words(n) === label)); assert.ok(hit, `a ${label} button`); assert.ok(!hit.props.disabled, `${label} can be pressed`); await hit.props.onClick({ stopPropagation() {} }); },
+    /** Opens the closed section called `title`. */
+    async expand(title) { const hit = (await settle()).find((n) => n.type === "button" && n.props["aria-expanded"] === false && words(n).startsWith(title)); assert.ok(hit, `a closed ${title} section`); hit.props.onClick(); },
     /** Types into the field with this label. */
     async type(label, value) { const nodes = await settle(), field = nodes.find((n) => n.type === "label" && words(n).startsWith(label)); assert.ok(field, `a ${label} field`); const box = nodes.find((n) => (n.type === "input" || n.type === "textarea") && n.props.id === field.props.htmlFor); assert.ok(box, `${label} can be typed in`); box.props.onChange({ target: { value }, currentTarget: { value } }); },
     /** Opens nothing: the list is drawn beside its pill, so this picks `option` from the dropdown called `label`. */

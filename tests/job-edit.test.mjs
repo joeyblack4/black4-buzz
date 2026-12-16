@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { jobTimes, jobScheduleFrom, jobScheduleSaid, jobMayEdit, jobDraft, jobDraftProblem, jobChanges, jobConflictWords, jobsAccess, workspaceCall } from "../plugins/black4/plugin.js";
+import { jobTimes, jobScheduleFrom, jobScheduleSaid, jobMayEdit, jobDraft, jobDraftProblem, jobChanges, jobConflictWords, jobChangedSaid, jobSetupSaid, jobsAccess, workspaceCall } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "job-edit-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { workStore, jobEditScreens };`);
@@ -98,13 +98,18 @@ test("the form saves a reviewer, a skill, a file and a goal in one change, again
   const view = await editor(job());
   const text = await view.text();
   assert.match(text, /Mondays? at 9:00 AM|Every Monday at 9:00 AM/);
-  assert.match(text, /Our voice/);
-  assert.doesNotMatch(text, /Staff notes|bot@example/, "nobody is offered a staff file or an agent as reviewer");
+  assert.match(text, /Skills \| ads \| /, "a closed section says what it holds");
+  assert.match(text, /Files to read \| Our voice \| /);
+  assert.match(text, /Goals \| Grow online \| /);
+  assert.match(text, /Nothing changed yet/);
+  for (const title of ["Skills", "Files to read", "Note for this business"]) await view.expand(title);
+  assert.doesNotMatch(await view.text(), /Staff notes|bot@example/, "nobody is offered a staff file or an agent as reviewer");
   await view.choose("Reviewer", "Sam Roe");
   await view.choose("Add a skill", "larkfield-voice");
   await view.choose("Add a file", "The plan");
   await view.click("Remove ads");
-  await view.type("Note for this business", "Skip the sample sale.");
+  await view.type("Note", "Skip the sample sale.");
+  assert.match(await view.text(), /You changed the skills, the files, the note and the reviewer\./);
   await view.click("Save");
   assert.deepEqual(view.named("change_job_settings"), [{ standingWorkId: "sw_1", expectedVersion: 4, skills: ["larkfield-voice"], contextPaths: ["brand/voice.md", "plan.md"], businessNotes: { larkfield: "Skip the sample sale." }, assigneeUserId: "user_sam" }]);
   await view.settle();
@@ -143,6 +148,21 @@ test("the days picked are told apart from the rest", async () => {
   await view.click("Thursday");
   assert.deepEqual((await picked()).map(([name]) => name), ["Monday", "Thursday"]);
   assert.equal((await days()).length, 7);
+});
+
+test("a closed section says when a skill the job needs isn't on", async () => {
+  assert.match(await (await editor(job({ skills: ["ads", "seo"] }))).text(), /Skills \| seo isn't on/);
+  assert.match(await (await editor(job({ skills: [], contextPaths: [] }))).text(), /Skills \| None.*Files to read \| None/);
+});
+
+test("the bar under the form says what a save changes, and what a new job will do", () => {
+  assert.equal(jobChangedSaid([]), "Nothing changed yet.");
+  assert.equal(jobChangedSaid(["schedule", "assigneeUserId", "businessAssignees"]), "You changed the schedule and the reviewer.", "one thing once");
+  const draft = { ...jobDraft(job({ schedule: { everyMinutes: 60 } }), "larkfield") };
+  assert.equal(jobSetupSaid(draft), "Every hour, day and night. It asks before acting.");
+  assert.equal(jobSetupSaid({ ...draft, asks: false }), "Every hour, day and night. It acts by itself.");
+  assert.equal(jobSetupSaid({ ...draft, schedule: { ...draft.schedule, way: "times", times: "soon" } }), "", "the schedule's own line says what is wrong");
+  assert.match(jobSetupSaid(draft, { recurring: false }), /until it's done/);
 });
 
 test("what the form can't save is said before anything is sent", async () => {

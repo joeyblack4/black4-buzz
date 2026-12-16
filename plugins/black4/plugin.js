@@ -6032,12 +6032,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, several items (variant "form") in one SettingsGroup card,
-   * so they read as Buzz's rows: `items` { id, title, content }; `open`: the
-   * ids open at first. */
+   * so they read as Buzz's rows: `items` { id, title, summary, content }; `open`: the
+   * ids open at first. `summary`: what is inside, on the same line, while it is closed. */
   const Accordion = ({ label, items = [], open = [] }) =>
     h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": "rows", role: "list", "aria-label": label },
       ...items.map((item) => h("div", { key: item.id, role: "listitem", style: { paddingBlock: "var(--space-1)" } },
-        h(Disclosure, { title: item.title, defaultOpen: open.includes(item.id) }, item.content))));
+        h(Disclosure, { title: item.title, summary: item.summary, defaultOpen: open.includes(item.id) }, item.content))));
 
   /** A table in Diffs' card frame (as ChangeTable draws its rows): column
    * heads in the caption role, a row per entry, each cell a kit part.
@@ -24177,11 +24177,23 @@ export function jobChanges(job, draft, businessId) {
 const JOB_FIELD_WORDS = Object.freeze({ name: "the name", summary: "what it delivers", why: "why it exists", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
   contextPaths: "the files", businessContextPaths: "the files", businessNotes: "the note", assigneeUserId: "the reviewer", businessAssignees: "the reviewer" });
 
+const jobFieldList = (fields) => jobList([...new Set(fields.map((field) => JOB_FIELD_WORDS[field] ?? field))]);
+
+/** What Save will do, in words, so nobody has to scroll back over a long form. */
+export const jobChangedSaid = (fields) => fields.length ? `You changed ${jobFieldList(fields)}.` : "Nothing changed yet.";
+
+/** What a job about to be made will do: when it runs, and whether it asks first. */
+export function jobSetupSaid(draft, { recurring = true } = {}) {
+  if (!recurring) return "You and your agents keep at it until it's done.";
+  const read = jobScheduleFrom(draft.schedule);
+  return read.problem ? "" : `${jobScheduleSaid(read.schedule)} ${draft.asks ? "It asks before acting." : "It acts by itself."}`;
+}
+
 /** Someone saved this job first. Saving again puts these changes over theirs, so name what both changed. */
 export function jobConflictWords(base, fresh, changes, businessId) {
   const theirs = fresh ? jobChanges(base, jobDraft(fresh, businessId), businessId) : {};
-  const both = [...new Set(Object.keys(changes).filter((field) => field in theirs).map((field) => JOB_FIELD_WORDS[field] ?? field))];
-  return both.length ? `Someone else just changed this job, including ${jobList(both)}. Save again to replace theirs with yours.`
+  const both = Object.keys(changes).filter((field) => field in theirs);
+  return both.length ? `Someone else just changed this job, including ${jobFieldList(both)}. Save again to replace theirs with yours.`
     : "Someone else just changed this job. Your changes don't touch theirs, so you can save again.";
 }
 
@@ -24212,8 +24224,8 @@ function jobEditScreens(React, store, helpers = {}) {
     React.useEffect(() => other?.subscribe?.(() => tick((n) => n + 1)), []);
   }
 
-  /** When a job runs: set times on chosen days, every so often, or only when asked. */
-  function ScheduleFields({ value, onChange, disabled }) {
+  /** When a job runs: set times on chosen days, every so often, or only when asked. `said: false`: the screen says it back itself. */
+  function ScheduleFields({ value, onChange, disabled, said = true }) {
     const set = (change) => onChange({ ...value, ...change });
     const own = jobOwnZone(), read = jobScheduleFrom(value);
     const zones = [...new Set([own, value.zone, ...JOB_ZONES])];
@@ -24231,14 +24243,14 @@ function jobEditScreens(React, store, helpers = {}) {
           : h(ui.Row, { title: "Time zone", trailing: h(ui.Pill, { label: "Time zone", value: value.zone, disabled, onChange: (zone) => set({ zone }), options: zones.map((zone) => ({ id: zone, label: jobZoneName(zone), detail: zone === own ? "Yours" : undefined })) }) }),
         h(ui.Row, { title: "Last day", description: value.ends ? "It stops after this day." : "Leave empty to keep it going.",
           trailing: h(ui.Input, { type: "date", controlSize: "sm", width: "10rem", value: value.ends, disabled, "aria-label": "Last day", onChange: (event) => set({ ends: event.target.value }) }) })),
-      read.problem ? ui.ErrorLine(read.problem) : ui.Line(jobScheduleSaid(read.schedule)));
+      read.problem ? ui.ErrorLine(read.problem) : said ? ui.Line(jobScheduleSaid(read.schedule)) : null);
   }
 
   /** The things a job names, each with a way off, and one way to add another. */
-  function Picked({ title, subtitle, empty, items, options, addLabel, full, disabled, onAdd, onRemove }) {
+  function Picked({ subtitle, empty, items, options, addLabel, full, disabled, onAdd, onRemove }) {
     const left = options.filter((option) => !items.some((item) => item.id === option.id));
     return h(ui.Stack, { gap: 2 },
-      h(ui.SectionTitle, { title, subtitle }),
+      ui.Caption(subtitle),
       items.length ? h(ui.Group, null, ...items.map((item) => h(ui.Row, { key: item.id, title: item.label, description: item.detail,
         trailing: h(ui.IconButton, { label: `Remove ${item.label}`, glyph: "x", disabled, onClick: () => onRemove(item.id) }) }))) : ui.Line(empty),
       left.length && !full ? h(ui.Actions, null, h(ui.Pill, { label: addLabel, placeholder: addLabel, value: "", disabled, options: left, onChange: onAdd })) : null);
@@ -24294,7 +24306,33 @@ function jobEditScreens(React, store, helpers = {}) {
       } finally { setSaving(false); }
     };
 
-    return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: h(ui.BackButton, { label: copy ? "Back to the job" : "Back without saving", onClick: onCancel }), hideTrailing: true }) },
+    // What most people never change stays closed, with what it holds on the same line.
+    const names = (labels) => labels.length ? labels.join(", ") : "None", stopped = draft.skills.filter(off);
+    const more = [
+      { id: "goals", title: "Goals", summary: names(draft.goals.map((path) => goals.find((goal) => goal.path === path)?.title || path)),
+        content: h(ui.Stack, { gap: 2 },
+          goals.length ? ui.Caption("Its results count toward these.") : ui.Line("There are no goals yet."),
+          goals.length ? h(ui.ListGroup, null, ...goals.map((goal) => {
+            const on = draft.goals.includes(goal.path), flip = () => { if (!saving) set({ goals: on ? draft.goals.filter((path) => path !== goal.path) : [...draft.goals, goal.path] }); };
+            return h(ui.SelectRow, { key: goal.path, title: goal.title || goal.path, picked: on, pickLabel: `Work toward ${goal.title || goal.path}`, onPick: flip, onOpen: flip });
+          })) : null) },
+      { id: "skills", title: "Skills", summary: stopped.length ? `${jobList(stopped)} ${stopped.length === 1 ? "isn't" : "aren't"} on` : names(draft.skills),
+        content: h(Picked, { subtitle: "How-to guides the agent follows.", empty: "None. The agent works from the instructions alone.", addLabel: "Add a skill", disabled: saving, full: draft.skills.length >= JOB_LIMITS.skills,
+          items: draft.skills.map((name) => ({ id: name, label: name, detail: off(name) })), options: [...new Map(skills.map((skill) => [skill.name, { id: skill.name, label: skill.name, detail: off(skill.name) }])).values()].sort((a, b) => a.label.localeCompare(b.label)),
+          onAdd: (name) => set({ skills: [...draft.skills, name] }), onRemove: (name) => set({ skills: draft.skills.filter((other) => other !== name) }) }) },
+      { id: "files", title: "Files to read", summary: names(fileIds.map(fileLabel)),
+        content: h(Picked, { subtitle: "From Context, read in full on every run.", empty: "None yet.", addLabel: "Add a file", disabled: saving, full: fileIds.length >= JOB_LIMITS.files,
+          items: fileIds.map((path) => ({ id: path, label: fileLabel(path), detail: fileLabel(path) === path ? undefined : path })), options: documents.map((doc) => ({ id: doc.path, label: doc.title || doc.path, detail: doc.title ? doc.path : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+          onAdd: (path) => set(several ? { ownFiles: [...draft.ownFiles, path] } : { files: [...draft.files, path] }),
+          onRemove: (path) => set({ files: draft.files.filter((other) => other !== path), ownFiles: draft.ownFiles.filter((other) => other !== path) }) }) },
+      { id: "note", title: "Note for this business", summary: draft.note.trim().split("\n")[0] || "None",
+        content: h(ui.TextField, { label: "Note", rows: 3, maxLength: JOB_LIMITS.note, value: draft.note, disabled: saving, onChange: (note) => set({ note }), description: "Anything the agent should know that isn't in the instructions." }) },
+    ];
+    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : ui.Caption(copy ? jobSetupSaid(draft, { recurring }) : jobChangedSaid([...Object.keys(changes), ...(unread ? ["schedule"] : [])])) },
+      h(ui.Button, { key: "save", variant: "prominent", loading: saving, disabled: !changed, onClick: save }, copy ? "Create job" : letsGo ? "Save and let it act" : "Save"),
+      h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
+
+    return h(ui.Subview, { footer, header: h(ui.PanelHeader, { navigation: h(ui.BackButton, { label: copy ? "Back to the job" : "Back without saving", onClick: onCancel }), hideTrailing: true }) },
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { as: "form", gap: "section", onSubmit: save },
           h(ui.Stack, { gap: 4 },
@@ -24314,25 +24352,7 @@ function jobEditScreens(React, store, helpers = {}) {
               mayLetGo ? h(ui.SwitchRow, { label: "Ask before acting", checked: draft.asks, disabled: saving, onCheckedChange: (asks) => set({ asks }),
                 description: draft.asks ? "Nothing goes out until someone approves it in Reviews." : "It makes changes by itself. You can look back at them in Reviews." }) : null),
             letsGo ? h(ui.Notice, { title: "It won't ask anyone first" }, ui.Line("Once you save, an agent running this job can publish and change things in your tools without a yes. You can turn asking back on at any time.")) : null),
-          h(ui.Stack, { gap: 2 },
-            h(ui.SectionTitle, { title: "Goals", subtitle: goals.length ? "Its results count toward these." : undefined }),
-            goals.length ? h(ui.ListGroup, null, ...goals.map((goal) => {
-              const on = draft.goals.includes(goal.path), flip = () => { if (!saving) set({ goals: on ? draft.goals.filter((path) => path !== goal.path) : [...draft.goals, goal.path] }); };
-              return h(ui.SelectRow, { key: goal.path, title: goal.title || goal.path, picked: on, pickLabel: `Work toward ${goal.title || goal.path}`, onPick: flip, onOpen: flip });
-            })) : ui.Line("There are no goals yet.")),
-          h(Picked, { title: "Skills", subtitle: "How-to guides the agent follows.", empty: "None. The agent works from the instructions alone.", addLabel: "Add a skill", disabled: saving, full: draft.skills.length >= JOB_LIMITS.skills,
-            items: draft.skills.map((name) => ({ id: name, label: name, detail: off(name) })), options: [...new Map(skills.map((skill) => [skill.name, { id: skill.name, label: skill.name, detail: off(skill.name) }])).values()].sort((a, b) => a.label.localeCompare(b.label)),
-            onAdd: (name) => set({ skills: [...draft.skills, name] }), onRemove: (name) => set({ skills: draft.skills.filter((other) => other !== name) }) }),
-          h(Picked, { title: "Files to read", subtitle: "From Context, read in full on every run.", empty: "None yet.", addLabel: "Add a file", disabled: saving, full: fileIds.length >= JOB_LIMITS.files,
-            items: fileIds.map((path) => ({ id: path, label: fileLabel(path), detail: fileLabel(path) === path ? undefined : path })), options: documents.map((doc) => ({ id: doc.path, label: doc.title || doc.path, detail: doc.title ? doc.path : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
-            onAdd: (path) => set(several ? { ownFiles: [...draft.ownFiles, path] } : { files: [...draft.files, path] }),
-            onRemove: (path) => set({ files: draft.files.filter((other) => other !== path), ownFiles: draft.ownFiles.filter((other) => other !== path) }) }),
-          h(ui.TextField, { label: "Note for this business", optional: true, rows: 3, maxLength: JOB_LIMITS.note, value: draft.note, disabled: saving, onChange: (note) => set({ note }), description: "Anything the agent should know that isn't in the instructions." }),
-          h(ui.Stack, { gap: 2 },
-            error ? ui.ErrorLine(error) : null,
-            h(ui.Actions, null,
-              h(ui.Button, { variant: "prominent", loading: saving, disabled: !changed, onClick: save }, copy ? "Create job" : letsGo ? "Save and let it act" : "Save"),
-              h(ui.Button, { variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"))))));
+          h(ui.Accordion, { label: "More about this job", items: more }))));
   }
 
   return { JobEditor, ScheduleFields };
@@ -25842,7 +25862,8 @@ function jobsScreens(React, store, helpers = {}) {
                 key: latest.id,
                 avatar: h(ui.GlyphTile, { glyph: "inbox", tone: "blue" }),
                 title: latest.title || "Untitled report",
-                subtitle: jobsSanitizeLine(latest.latestNote, 90) || undefined,
+                // Its finding, never the agent's version note.
+                subtitle: reportsTakeaway(latest) || undefined,
                 meta: reviewsTabFormatAge(latest.updatedAt),
                 chips: reportsIsNew(latest) ? [{ label: "New", tone: "blue" }] : undefined,
                 onOpen: () => openReportItem(latest),
@@ -25952,13 +25973,14 @@ function jobsScreens(React, store, helpers = {}) {
     const [name, setName] = React.useState(initialThread?.title ? initialThread.title.slice(0, 120) : "");
     const [instructions, setInstructions] = React.useState("");
     const [why, setWhy] = React.useState("");
+    const [delivers, setDelivers] = React.useState("");
     const [goal, setGoal] = React.useState(goalPath ?? "");
     const [schedule, setSchedule] = React.useState(() => ({ ...jobScheduleDraft(null), way: "times", days: [1] }));
     const [asks, setAsks] = React.useState(true);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
     const [startName] = React.useState(name);
-    useUnsavedText(React, onUnsaved, Boolean(instructions.trim() || why.trim()) || name !== startName);
+    useUnsavedText(React, onUnsaved, Boolean(instructions.trim() || why.trim() || delivers.trim()) || name !== startName);
 
     const save = async (event) => {
       event?.preventDefault?.();
@@ -25970,8 +25992,8 @@ function jobsScreens(React, store, helpers = {}) {
         const job = await store.createJob(businessId, {
           kind,
           name,
-          // Its line in the list: the first sentence of what was asked for.
-          summary: kind === "project" ? jobsNoteLine(instructions, 200).line : null,
+          // Ongoing: its line in the list is the first sentence of what was asked for.
+          summary: kind === "project" ? jobsNoteLine(instructions, 200).line : delivers.trim() || null,
           why,
           instructions,
           goalPaths: goal ? [goal] : [],
@@ -25990,50 +26012,45 @@ function jobsScreens(React, store, helpers = {}) {
     };
 
     const header = h(ui.PanelHeader, { navigation: back(onCancel), hideTrailing: true });
-    return h(ui.Subview, { header },
+    const recurring = kind === "recurring", said = jobSetupSaid({ schedule, asks }, { recurring });
+    const footer = h(ui.DecisionBar, { status: error ? ui.ErrorLine(error) : said ? ui.Caption(said) : null },
+      h(ui.Button, { key: "save", variant: "prominent", loading: saving, onClick: save }, "Create job"),
+      h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"));
+    return h(ui.Subview, { header, footer },
       h(ui.PanelBody, { narrow: true },
         h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
           h(ui.TitleBlock, { title: "New job" }),
+          // First, because it changes what the rest asks.
+          h(ui.ChoiceCards, { label: "Job type", value: kind, disabled: saving, onChange: setKind, options: [
+            { id: "project", title: "Ongoing", description: "You and your agents keep at it until it's done." },
+            { id: "recurring", title: "Recurring", description: "An agent repeats it on a schedule." },
+          ] }),
+          initialThread?.url
+            ? h(ui.QuietLine, { glyph: "message" }, `It starts with your conversation${initialThread.channelName ? ` in #${initialThread.channelName.replace(/^#/, "")}` : ""}.`)
+            : null,
           h(ui.TextField, {
-            label: kind === "project" ? "What needs to get done?" : "What should the agent do each time?",
+            label: recurring ? "What should the agent do each time?" : "What needs to get done?",
             rows: 4,
             value: instructions,
             onChange: setInstructions,
             autoFocus: true,
             disabled: saving,
-            placeholder: kind === "project"
-              ? "Photograph the new products, write their pages and have them live by March 1."
-              : "Check what we spent on ads against the budget and tell me if anything looks off.",
+            placeholder: recurring
+              ? "Check what we spent on ads against the budget and tell me if anything looks off."
+              : "Photograph the new products, write their pages and have them live by March 1.",
           }),
-          h(ui.TextField, { label: "Why does it matter?", optional: true, rows: 2, maxLength: JOB_LIMITS.why, value: why, onChange: setWhy, disabled: saving, placeholder: "Regulars kept calling to ask about prices." }),
-          h(ui.TextField, { label: "Give it a short name", rows: 1, maxLength: 160, value: name, onChange: setName, disabled: saving, placeholder: kind === "project" ? "Launch the spring catalog" : "Weekly ads check" }),
-          h(ui.Tabs, {
-            variant: "segmented",
-            label: "Job type",
-            value: kind,
-            items: [
-              { value: "project", label: "Ongoing" },
-              { value: "recurring", label: "Recurring" },
-            ],
-            onChange: setKind,
-          }),
-          ui.Caption(kind === "project" ? "Ongoing: you and your agents keep at it until it's done." : "Recurring: an agent repeats it on a schedule."),
-          initialThread?.url
-            ? h(ui.QuietLine, { glyph: "message" }, `It starts with your conversation${initialThread.channelName ? ` in #${initialThread.channelName.replace(/^#/, "")}` : ""}.`)
-            : null,
-          kind === "recurring" ? h(ScheduleFields, { value: schedule, disabled: saving, onChange: setSchedule }) : null,
+          recurring ? h(ui.TextField, { label: "What it delivers", optional: true, rows: 2, maxLength: JOB_LIMITS.summary, value: delivers, onChange: setDelivers, disabled: saving, placeholder: "A short note every Monday: what we spent, and anything that looks off." }) : null,
+          h(ui.TextField, { label: "Why it exists", optional: true, rows: 2, maxLength: JOB_LIMITS.why, value: why, onChange: setWhy, disabled: saving, placeholder: recurring ? "We went over budget twice last fall." : "Shoppers keep asking for them." }),
+          h(ui.TextField, { label: "Short name", rows: 1, maxLength: 160, value: name, onChange: setName, disabled: saving, placeholder: recurring ? "Weekly ads check" : "Launch the spring catalog" }),
+          recurring ? h(ScheduleFields, { value: schedule, disabled: saving, onChange: setSchedule, said: false }) : null,
           h(ui.Group, null,
             h(ui.Row, { title: "Goal", trailing: h(ui.Pill, {
               label: "Goal", value: goal, placeholder: "No goal", disabled: saving, onChange: setGoal,
               options: [{ id: "", label: "No goal" }, ...goals.map((entry) => ({ id: entry.path, label: entry.title || entry.path }))],
             }) }),
-            kind === "recurring" && helpers.access?.manage
+            recurring && helpers.access?.manage
               ? h(ui.SwitchRow, { label: "Ask before acting", description: asks ? "Nothing goes out until you approve it in Reviews." : "It makes changes by itself. You can look back at them in Reviews.", checked: asks, disabled: saving, onCheckedChange: setAsks })
-              : null),
-          error ? ui.ErrorLine(error) : null,
-          h(ui.Actions, null,
-            h(ui.Button, { variant: "prominent", loading: saving, onClick: save }, "Create job"),
-            h(ui.Button, { variant: "outline", disabled: saving, onClick: onCancel }, "Cancel")))));
+              : null))));
   }
 
   // ---- Skills -------------------------------------------------------------------

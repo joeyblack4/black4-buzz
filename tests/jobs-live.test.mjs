@@ -128,19 +128,32 @@ test("New job asks once what needs to get done, and the list line comes from it"
   const store = workStore(async (name, args) => { if (name === "create_standing_work") { sent.push(args); return { job: { id: "new" } }; } return goals("Sell more"); });
   const view = stage((React) => jobsScreens(React, store).JobForm, { businessId: "biz" });
   let tree = view.draw();
-  assert.match(words(tree), /New job What needs to get done\?.*short name.*Ongoing.*Recurring.*Goal/);
+  assert.match(words(tree), /New job Ongoing.*Recurring.*What needs to get done\?.*Why it exists.*Short name.*Goal/);
   assert.equal(all(tree, "textarea").length + all(tree, "input").length, 3, "what, why and a name");
   const fields = [...all(tree, "input"), ...all(tree, "textarea")];
   const type = (like, value) => { const field = [...all(view.draw(), "input"), ...all(view.draw(), "textarea")].find((f) => like.test(f.props.placeholder)); field.props.onChange({ target: { value } }); };
   assert.equal(fields.length, 3);
   type(/spring catalog/i, "Holiday menu");
   type(/Photograph/, "Put the holiday menu on the site. Then email regulars about it.");
-  type(/Regulars/, " Regulars kept calling. ");
+  type(/Shoppers/, " Regulars kept calling. ");
   await all(view.draw(), "button").find((b) => words(b) === "Create job").props.onClick();
   assert.equal(sent[0].kind, "project");
   assert.equal(sent[0].why, "Regulars kept calling.");
   assert.equal(sent[0].summary, "Put the holiday menu on the site.");
   assert.equal(sent[0].instructions, "Put the holiday menu on the site. Then email regulars about it.");
+  view.close();
+});
+
+test("a new recurring job is asked what it delivers, and the list line is that", async () => {
+  const sent = [];
+  const store = workStore(async (name, args) => { if (name === "create_standing_work") { sent.push(args); return { job: { id: "new" } }; } return goals("Sell more"); });
+  const view = stage((React) => jobsScreens(React, store).JobForm, { businessId: "biz", initialKind: "recurring" });
+  const type = (like, value) => { const field = [...all(view.draw(), "input"), ...all(view.draw(), "textarea")].find((f) => like.test(f.props.placeholder)); field.props.onChange({ target: { value } }); };
+  type(/Weekly ads/, "Ads check");
+  type(/spent on ads/, "Compare spend with the budget.");
+  type(/short note every Monday/, " What we spent each week. ");
+  await all(view.draw(), "button").find((b) => words(b) === "Create job").props.onClick();
+  assert.deepEqual([sent[0].summary, sent[0].instructions], ["What we spent each week.", "Compare spend with the budget."]);
   view.close();
 });
 

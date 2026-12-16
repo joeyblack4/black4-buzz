@@ -154,11 +154,23 @@ export function jobChanges(job, draft, businessId) {
 const JOB_FIELD_WORDS = Object.freeze({ name: "the name", summary: "what it delivers", why: "why it exists", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
   contextPaths: "the files", businessContextPaths: "the files", businessNotes: "the note", assigneeUserId: "the reviewer", businessAssignees: "the reviewer" });
 
+const jobFieldList = (fields) => jobList([...new Set(fields.map((field) => JOB_FIELD_WORDS[field] ?? field))]);
+
+/** What Save will do, in words, so nobody has to scroll back over a long form. */
+export const jobChangedSaid = (fields) => fields.length ? `You changed ${jobFieldList(fields)}.` : "Nothing changed yet.";
+
+/** What a job about to be made will do: when it runs, and whether it asks first. */
+export function jobSetupSaid(draft, { recurring = true } = {}) {
+  if (!recurring) return "You and your agents keep at it until it's done.";
+  const read = jobScheduleFrom(draft.schedule);
+  return read.problem ? "" : `${jobScheduleSaid(read.schedule)} ${draft.asks ? "It asks before acting." : "It acts by itself."}`;
+}
+
 /** Someone saved this job first. Saving again puts these changes over theirs, so name what both changed. */
 export function jobConflictWords(base, fresh, changes, businessId) {
   const theirs = fresh ? jobChanges(base, jobDraft(fresh, businessId), businessId) : {};
-  const both = [...new Set(Object.keys(changes).filter((field) => field in theirs).map((field) => JOB_FIELD_WORDS[field] ?? field))];
-  return both.length ? `Someone else just changed this job, including ${jobList(both)}. Save again to replace theirs with yours.`
+  const both = Object.keys(changes).filter((field) => field in theirs);
+  return both.length ? `Someone else just changed this job, including ${jobFieldList(both)}. Save again to replace theirs with yours.`
     : "Someone else just changed this job. Your changes don't touch theirs, so you can save again.";
 }
 

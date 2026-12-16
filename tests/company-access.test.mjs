@@ -10,6 +10,7 @@ const mod = new Function(
     "src/workspace/reviews-tab-model.js",
     "src/workspace/tools-tab-model.js",
     "src/workspace/company-tab-model.js",
+    "src/workspace/home-data.js",
     "src/workspace/company-access-model.js",
     "src/workspace/company-access-data.js",
     "src/workspace/company-tools-model.js",

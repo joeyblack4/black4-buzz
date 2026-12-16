@@ -346,7 +346,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
                 selected: openFile === file.path,
                 onOpen: () => setOpenFile(openFile === file.path ? null : file.path),
               }))),
-            openFile && fileState?.loading ? h(ui.Skeleton, { layout: "detail" }) : null,
+            openFile && fileState?.loading && !fileState.data ? h(ui.Skeleton, { layout: "detail" }) : null,
             openFile && fileState?.error ? h(ui.Failure, { message: fileState.error, retry: () => void detailStore.loadSkillFile(businessId, item.name, openFile, { force: true }).catch(() => {}) }) : null,
             openFile && fileState?.data
               ? (fileState.data.encoding === "utf8"

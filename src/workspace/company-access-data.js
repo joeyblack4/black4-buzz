@@ -1,7 +1,8 @@
 // ---- Black 4 Company Access: reactive store for groups, data areas & log ----
 // Uses Core's scoped workspaceCall (`call(name, args)`).
 
-function companyAccessStore(call, { companyStore = null } = {}) {
+function companyAccessStore(call, { companyStore = null, now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const businesses = new Map();
   let revision = 0;
@@ -39,7 +40,7 @@ function companyAccessStore(call, { companyStore = null } = {}) {
   async function load(businessId, { force = false } = {}) {
     if (!businessId) return;
     const s = stateOf(businessId);
-    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError) return;
+    if (!force && s.access && s.dataAccess && !s.accessError && !s.dataAccessError && age.current(businessId)) return;
     const read = ++s.reading;
     s.accessError = null;
     s.dataAccessError = null;
@@ -49,6 +50,7 @@ function companyAccessStore(call, { companyStore = null } = {}) {
       ask("get_data_access", { businessId }),
     ]);
     if (read !== s.reading) return;
+    if (accRes.status === "fulfilled" && dataRes.status === "fulfilled") age.seen(businessId);
     if (accRes.status === "fulfilled") { s.access = accRes.value; s.accessError = null; }
     else s.accessError = errText(accRes.reason);
     if (dataRes.status === "fulfilled") { s.dataAccess = dataRes.value; s.dataAccessError = null; }

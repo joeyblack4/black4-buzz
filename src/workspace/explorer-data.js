@@ -1,7 +1,8 @@
 // ---- Data Explorer: reactive store ------------------------------------------
 // Reads live warehouse datasets and table schemas via `inspect_warehouse`.
 
-function explorerStore(call) {
+function explorerStore(call, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   const byBusiness = new Map();
   let revision = 0;
@@ -20,12 +21,13 @@ function explorerStore(call) {
     if (!businessId) return;
     const current = stateOf(businessId);
     if (current.loading) return;
-    if (!force && current.datasets && !current.error) return;
+    if (!force && current.datasets && !current.error && age.current(businessId)) return;
     patch(businessId, { loading: true, error: null });
     try {
       const res = panelUnwrap(await call("inspect_warehouse", { businessId, operation: "schema", compact: true }));
       const payload = res?.result ?? res?.answer ?? res;
       const datasets = Array.isArray(payload?.datasets) ? payload.datasets : [];
+      age.seen(businessId);
       patch(businessId, { datasets, dataAccess: payload?.dataAccess ?? null, loading: false, error: null });
     } catch (error) {
       patch(businessId, { loading: false, error: String(error?.message ?? error ?? "Could not inspect warehouse tables.") });
@@ -37,7 +39,7 @@ function explorerStore(call) {
     const current = stateOf(businessId);
     const existing = current.details.get(datasetName);
     if (existing?.loading) return;
-    if (!force && existing?.dataset && !existing.error) return;
+    if (!force && existing?.dataset && !existing.error && age.current(`${businessId}:${datasetName}`)) return;
     const nextMap = new Map(current.details);
     nextMap.set(datasetName, { dataset: existing?.dataset ?? null, loading: true, error: null });
     patch(businessId, { details: nextMap });
@@ -46,11 +48,12 @@ function explorerStore(call) {
       const payload = res?.result ?? res?.answer ?? res;
       const found = Array.isArray(payload?.datasets) ? payload.datasets.find((d) => d?.name === datasetName) ?? payload.datasets[0] ?? null : null;
       const updated = new Map(stateOf(businessId).details);
+      if (found) age.seen(`${businessId}:${datasetName}`);
       updated.set(datasetName, { dataset: found, loading: false, error: found ? null : "Table details unavailable." });
       patch(businessId, { details: updated });
     } catch (error) {
       const updated = new Map(stateOf(businessId).details);
-      updated.set(datasetName, { dataset: null, loading: false, error: String(error?.message ?? error ?? "Could not load table columns.") });
+      updated.set(datasetName, { dataset: existing?.dataset ?? null, loading: false, error: String(error?.message ?? error ?? "Could not load table columns.") });
       patch(businessId, { details: updated });
     }
   }

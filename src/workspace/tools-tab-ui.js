@@ -312,7 +312,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const state = store.stateOf(businessId);
     const start = () => params.tool ? { tool: params.tool } : params.google ? { google: params.google } : apps && params.section === "apps" ? { section: "apps" } : params.view === "add" && permissions.manage ? { view: "add" } : {};
     const [place, setPlace] = React.useState(start);
-    React.useEffect(() => { if (permissions.view) void store.load(businessId, { manage: permissions.manage }); }, [businessId]);
+    // A tool can stop working while this is open, so it keeps looking.
+    useWorkRefresh(React, () => (permissions.view ? store.load(businessId, { manage: permissions.manage }) : undefined), [businessId]);
     React.useEffect(() => {
       if (!registerCommands) return undefined;
       registerCommands({ editing: false, getParams: () => place });

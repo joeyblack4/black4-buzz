@@ -3,7 +3,8 @@
 // skill file reads (get_skill_file), business notes (save_skill_note), and
 // business/team skill create, edit and archive (save_skill, archive_skill).
 
-function skillsDetailStore(call, workStore) {
+function skillsDetailStore(call, workStore, { now } = {}) {
+  const age = screenAge(now);
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -33,12 +34,13 @@ function skillsDetailStore(call, workStore) {
     if (!businessId || !name) return null;
     const key = skillKey(businessId, name);
     const cached = skillsCache.get(key);
-    if (!force && cached?.data && !cached.error) return cached.data;
+    if (!force && cached?.data && !cached.error && age.current(key)) return cached.data;
     return dedup(`skill:${key}`, async () => {
       skillsCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
       emit();
       try {
         const data = await invoke("get_skill", { businessId, name });
+        age.seen(key);
         skillsCache.set(key, { data, loading: false, error: null });
         emit();
         return data;
@@ -54,12 +56,13 @@ function skillsDetailStore(call, workStore) {
     if (!businessId || !name || !path) return null;
     const key = fileKey(businessId, name, path);
     const cached = filesCache.get(key);
-    if (!force && cached?.data && !cached.error) return cached.data;
+    if (!force && cached?.data && !cached.error && age.current(key)) return cached.data;
     return dedup(`file:${key}`, async () => {
       filesCache.set(key, { data: cached?.data ?? null, loading: true, error: null });
       emit();
       try {
         const data = await invoke("get_skill_file", { businessId, name, path });
+        age.seen(key);
         filesCache.set(key, { data, loading: false, error: null });
         emit();
         return data;

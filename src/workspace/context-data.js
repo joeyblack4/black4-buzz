@@ -185,7 +185,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     if (!businessId || !path) return null;
     const key = docKey(businessId, path);
     const cached = docsCache.get(key);
-    if (!force && cached?.doc && !cached.error) return cached.doc;
+    if (!force && cached?.doc && !cached.error && (now() - cached.loadedAt) < CONTEXT_INDEX_TTL_MS) return cached.doc;
     return dedup(`doc:${key}`, async () => {
       setBounded(docsCache, key, { doc: cached?.doc ?? null, loading: true, error: null, loadedAt: cached?.loadedAt ?? 0 }, CONTEXT_DOCS_CACHE_MAX);
       emit();

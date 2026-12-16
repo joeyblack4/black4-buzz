@@ -6126,7 +6126,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * the panel. The browser itself scrolls within the space between them. */
   const Article = ({ label, heading, details, fit = false, children }) =>
     h("article", { "aria-label": label, style: fit
-        ? { display: "grid", gridTemplateRows: "fit-content(25%) minmax(0, 1fr) fit-content(25%)", gap: "var(--space-3)", flex: 1, minHeight: 0 }
+        ? { display: "grid", gridTemplateRows: "fit-content(40%) minmax(0, 1fr) fit-content(40%)", gap: "var(--space-3)", flex: 1, minHeight: 0 }
         : { display: "flex", flexDirection: "column", gap: "var(--space-3)", flex: "1 0 auto", minHeight: "100%" } },
       fit ? h("div", { style: { overflow: "auto" } }, heading) : heading, ...each(children),
       fit ? h("div", { style: { overflow: "auto" } }, details) : details);
@@ -8226,6 +8226,40 @@ function reviewReplaces(review) {
   return `Replaces “${title}”, which was rejected${why ? `: ${why}` : ""}`;
 }
 
+/** What its job has done since a waiting review was written, as Black 4 found it (`newerWork`): a few words, the whole
+ * line, its latest update's words, and the job to open. Null when nothing newer happened. `ago`: says how long ago. */
+function reviewNewerWork(review, ago) {
+  const newer = review?.newerWork;
+  const job = reviewJobOf({ job: newer?.job });
+  if (!job) return null;
+  const when = (at) => ago(at) ?? "since then";
+  const updates = Number.isInteger(newer.updates) && newer.updates > 0 ? newer.updates : 0;
+  const lines = [
+    newer.review?.publishedAt ? `${job.name} ran again and sent in another Review ${when(newer.review.publishedAt)}.` : null,
+    updates ? `${job.name} has ${updates === 1 ? "an update" : `${updates} updates`} since, ${updates === 1 ? "" : "the latest "}${when(newer.latest?.at)}.` : null,
+  ].filter(Boolean);
+  const short = updates ? `${updates === 1 ? "1 update" : `${updates} updates`} since this was written` : "Newer Review since this was written";
+  return lines.length ? { job, short, text: lines.join(" "), latest: updates ? plain(newer.latest?.text, 280) : "" } : null;
+}
+
+/** What a person needs before deciding, the same rows in the same order on every Review (Rocha, 2026-12-15). One the
+ * agent left out says so: a gap is worth knowing before you approve. */
+function reviewBeforeDeciding(item) {
+  const card = item?.card ?? {}, brief = item?.brief ?? {};
+  const say = (...values) => values.map((value) => (typeof value === "string" ? value.trim() : "")).find(Boolean);
+  const open = Number.isInteger(card.openQuestions) ? card.openQuestions : null;
+  const recommend = card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : null;
+  return [
+    ["Why now", say(card.whyNow, brief.why) ?? "The agent didn't say."],
+    ["What's at stake", [card.stake?.text, ...(card.facts ?? [])].filter(Boolean).join(" · ") || "The agent didn't say."],
+    ["If you approve", say(card.ifYes, brief.expectedResult, item?.action) ?? "The agent didn't say."],
+    ["If you ask for changes", "The agent revises this same Review and brings it back. Nothing runs."],
+    ["If you reject", say(card.ifNo) ?? "This Review closes. Nothing runs."],
+    ["Open questions", open ? `${open} on the page itself.` : "None listed."],
+    ...(recommend ? [["The agent recommends", recommend]] : []),
+  ];
+}
+
 /** An item's state in words, from its own decision fields: approval is never
  * shown as completion. */
 function reviewState(item, receipt) {
@@ -9211,7 +9245,25 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
-  /** Why, evidence, provenance and the pinned request: one closed disclosure. */
+  /** The job moved on after this was written: one line under the question, which must stay in view above a live page.
+   * The job's own page has its threads, files and Reviews. */
+  function NewerWork({ review }) {
+    const newer = reviewNewerWork(review, workAgo);
+    if (!newer) return null;
+    const open = bridge.openJob?.(review.businessId, newer.job.id);
+    return h(Actions, null,
+      h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
+      open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
+  }
+  /** Why now, the stake, and what each answer does: the same on every Review. `open`: shown without a click. */
+  function BeforeDeciding({ review, item, open = false }) {
+    const newer = item.decidable ? reviewNewerWork(review, workAgo) : null;
+    const rows = [...(newer ? [["Since this was written", [newer.text, newer.latest ? `“${newer.latest}”` : ""].filter(Boolean).join(" ")]] : []), ...reviewBeforeDeciding(item)];
+    return h(Disclosure, { title: "Before you decide", glyph: "decisions", defaultOpen: open },
+      h(Group, null, ...rows.map(([title, description]) => h(Row, { key: title, title, description }))));
+  }
+
+  /** Evidence, provenance and the pinned request: one closed disclosure. */
   function Details({ review, item }) {
     const card = item.card ?? {};
     const brief = item.brief ?? {};
@@ -9225,13 +9277,10 @@ function reviewScreens(React, store, bridge) {
     return h(Disclosure, { title: "Details", glyph: "gear" },
       h(Stack, { gap: 4 },
         h(Group, null,
-          row("Recommendation", card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : ""),
-          row("Stake", card.stake?.text),
-          row("Facts", (card.facts ?? []).join(" · ")),
-          row("If yes", card.ifYes || brief.expectedResult),
-          row("If no", card.ifNo),
           row("Tradeoff", card.tradeoff),
-          row("Why", brief.why),
+          // Said above as "Why now" and "If you approve" unless the card has shorter words for them.
+          row("Why, in full", card.whyNow ? brief.why : ""),
+          row("Expected result", card.ifYes ? brief.expectedResult : ""),
           row("Before", brief.before),
           row("After", brief.after),
           row("Success looks like", brief.successMeasure),
@@ -9476,8 +9525,9 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
+        item.decidable ? h(NewerWork, { review }) : null,
         contextChips.length ? h(ChipRow, null, ...contextChips) : null),
-      details: h(Details, { review, item }) },
+      details: h(Stack, { gap: 2 }, h(BeforeDeciding, { review, item, open: !fit }), h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
     return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) }), fit);
   }
@@ -9660,8 +9710,10 @@ function reviewScreens(React, store, bridge) {
         replaced ? Caption(replaced) : null,
         among,
         Title(headline),
+        h(NewerWork, { review }),
         metaChips.length ? h(ChipRow, null, ...metaChips) : null),
       h(InlineWork, { review, item, open: onFullView }),
+      h(BeforeDeciding, { review, item }),
       h(Details, { review, item }));
   }
 

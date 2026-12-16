@@ -197,7 +197,25 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
-  /** Why, evidence, provenance and the pinned request: one closed disclosure. */
+  /** The job moved on after this was written: one line under the question, which must stay in view above a live page.
+   * The job's own page has its threads, files and Reviews. */
+  function NewerWork({ review }) {
+    const newer = reviewNewerWork(review, workAgo);
+    if (!newer) return null;
+    const open = bridge.openJob?.(review.businessId, newer.job.id);
+    return h(Actions, null,
+      h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
+      open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
+  }
+  /** Why now, the stake, and what each answer does: the same on every Review. `open`: shown without a click. */
+  function BeforeDeciding({ review, item, open = false }) {
+    const newer = item.decidable ? reviewNewerWork(review, workAgo) : null;
+    const rows = [...(newer ? [["Since this was written", [newer.text, newer.latest ? `“${newer.latest}”` : ""].filter(Boolean).join(" ")]] : []), ...reviewBeforeDeciding(item)];
+    return h(Disclosure, { title: "Before you decide", glyph: "decisions", defaultOpen: open },
+      h(Group, null, ...rows.map(([title, description]) => h(Row, { key: title, title, description }))));
+  }
+
+  /** Evidence, provenance and the pinned request: one closed disclosure. */
   function Details({ review, item }) {
     const card = item.card ?? {};
     const brief = item.brief ?? {};
@@ -211,13 +229,10 @@ function reviewScreens(React, store, bridge) {
     return h(Disclosure, { title: "Details", glyph: "gear" },
       h(Stack, { gap: 4 },
         h(Group, null,
-          row("Recommendation", card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : ""),
-          row("Stake", card.stake?.text),
-          row("Facts", (card.facts ?? []).join(" · ")),
-          row("If yes", card.ifYes || brief.expectedResult),
-          row("If no", card.ifNo),
           row("Tradeoff", card.tradeoff),
-          row("Why", brief.why),
+          // Said above as "Why now" and "If you approve" unless the card has shorter words for them.
+          row("Why, in full", card.whyNow ? brief.why : ""),
+          row("Expected result", card.ifYes ? brief.expectedResult : ""),
           row("Before", brief.before),
           row("After", brief.after),
           row("Success looks like", brief.successMeasure),
@@ -462,8 +477,9 @@ function reviewScreens(React, store, bridge) {
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
+        item.decidable ? h(NewerWork, { review }) : null,
         contextChips.length ? h(ChipRow, null, ...contextChips) : null),
-      details: h(Details, { review, item }) },
+      details: h(Stack, { gap: 2 }, h(BeforeDeciding, { review, item, open: !fit }), h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
     return wrap(review.businessName, body, bar ?? h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) }), fit);
   }
@@ -646,8 +662,10 @@ function reviewScreens(React, store, bridge) {
         replaced ? Caption(replaced) : null,
         among,
         Title(headline),
+        h(NewerWork, { review }),
         metaChips.length ? h(ChipRow, null, ...metaChips) : null),
       h(InlineWork, { review, item, open: onFullView }),
+      h(BeforeDeciding, { review, item }),
       h(Details, { review, item }));
   }
 

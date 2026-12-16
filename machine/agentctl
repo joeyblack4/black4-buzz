@@ -343,6 +343,34 @@ def write_settings(d, settings):
 PROC = Path("/proc")  # Linux only; a Mac has none
 
 
+class PipeLines:
+    """Reads a child's output line by line with a wait. It keeps its own buffer
+    on purpose: select() sees only the pipe, so a line that readline() had
+    already pulled into Python's buffer, behind the one it returned, looked
+    like silence until the child wrote again. Nothing else may read `stream`."""
+
+    def __init__(self, stream):
+        self.fd, self.held, self.ended = stream.fileno(), b"", False
+
+    def next(self, wait):
+        """The next line as bytes, b"" once the child closed its output, or
+        None when nothing whole arrived within `wait` seconds."""
+        until = time.monotonic() + max(0.0, wait)
+        while True:
+            line, newline, rest = self.held.partition(b"\n")
+            if newline:
+                self.held = rest
+                return line + newline
+            if self.ended:
+                self.held = b""
+                return line
+            ready, _, _ = select.select([self.fd], [], [], max(0.0, until - time.monotonic()))
+            if not ready: return None
+            chunk = os.read(self.fd, 65536)
+            self.held += chunk
+            self.ended = not chunk
+
+
 def process_command(pid):
     """The command line of a live process, or "" (gone, or a zombie). Read from
     /proc where there is one (Linux): starting `ps` costs far more, and the
@@ -1014,15 +1042,14 @@ def call_codex_account(read_quota=False):
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     except OSError:
         return None, None
-    import select
+    lines = PipeLines(proc.stdout)
     deadline = time.time() + (10 if read_quota else 45)
 
     def call(i, method, params):
         proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
         while time.time() < deadline:
-            r, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if not r: continue
-            line = proc.stdout.readline()
+            line = lines.next(0.5)
+            if line is None: continue
             if not line: return None
             try: msg = json.loads(line)
             except ValueError: continue
@@ -1571,15 +1598,13 @@ def grok_quota():
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
     except OSError:
         return None
-    import select
+    lines = PipeLines(proc.stdout)
     deadline = time.time() + 20
 
     def call(i, method, params):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
         while time.time() < deadline:
-            ready, _, _ = select.select([proc.stdout], [], [], max(0.1, deadline - time.time()))
-            if not ready: break
-            line = proc.stdout.readline()
+            line = lines.next(max(0.1, deadline - time.time()))
             if not line: break
             try: message = json.loads(line)
             except ValueError: continue
@@ -2405,6 +2430,7 @@ def heartbeat_view(s, d=None):
 SCHEDULE_EVERY = 60                # seconds between zero-token checks per agent
 SCHEDULE_LOG_CAP = 1 << 20         # schedule.log rolls at 1 MB
 SCHEDULE_TURN_TIMEOUT = 1800       # 30-minute default cap for one scheduled wake
+SCHEDULE_SETUP_TIMEOUT = 120       # the most one setup step (before the prompt) may take
 SCHEDULE_CLAIM_TTL = 600           # VM-level dedup window so two agents never double-wake a slot
 SCHEDULE_SAME_SIG_COOLDOWN = 300   # wait 5m before re-waking on the exact same due signature
 SCHEDULE_FAIL_BACKOFF_BASE = 120   # exponential backoff on failed wakes (2m..30m)
@@ -2818,26 +2844,29 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
             start_new_session=True,
         )
         next_id = 1
+        lines = PipeLines(proc.stdout)
 
         def send_msg(obj):
             proc.stdin.write((json.dumps(obj) + "\n").encode())
             proc.stdin.flush()
 
-        def rpc(method, params):
+        def rpc(method, params, limit=None):
+            """One call. `limit` ends a setup step early, so a step that gets no
+            answer cannot use up the turn's own time."""
             nonlocal next_id
+            until = min(deadline, time.time() + limit) if limit else deadline
             req_id = next_id
             next_id += 1
             send_msg({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             while True:
-                remaining = deadline - time.time()
+                remaining = until - time.time()
                 if remaining <= 0:
-                    raise TimeoutError(f"ACP {method} timed out after {timeout}s")
-                ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 2.0))
-                if not ready:
+                    raise TimeoutError(f"ACP {method} timed out after {limit or timeout}s")
+                raw = lines.next(min(remaining, 2.0))
+                if raw is None:
                     if proc.poll() is not None:
                         raise RuntimeError(f"ACP adapter exited ({proc.returncode}) during {method}")
                     continue
-                raw = proc.stdout.readline()
                 if not raw:
                     raise RuntimeError(f"ACP adapter closed stdout during {method}")
                 try: msg = json.loads(raw.decode("utf-8", errors="replace"))
@@ -2862,18 +2891,18 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
             "clientInfo": {"name": "black4-agentctl", "version": "1.0.0"},
-        })
-        created = rpc("session/new", {"cwd": str(d / "work"), "mcpServers": mcp_servers})
+        }, SCHEDULE_SETUP_TIMEOUT)
+        created = rpc("session/new", {"cwd": str(d / "work"), "mcpServers": mcp_servers}, SCHEDULE_SETUP_TIMEOUT)
         session_id = created.get("sessionId")
         if not session_id: raise RuntimeError("ACP session/new returned no sessionId")
         available_modes = [m.get("id") for m in ((created.get("modes") or {}).get("availableModes") or []) if isinstance(m, dict)]
         if permission_mode and permission_mode in available_modes:
-            try: rpc("session/set_mode", {"sessionId": session_id, "modeId": permission_mode})
+            try: rpc("session/set_mode", {"sessionId": session_id, "modeId": permission_mode}, SCHEDULE_SETUP_TIMEOUT)
             except Exception: pass
         if model_env.get("BUZZ_ACP_MODEL"):
-            try: rpc("session/set_model", {"sessionId": session_id, "modelId": model_env["BUZZ_ACP_MODEL"]})
+            try: rpc("session/set_model", {"sessionId": session_id, "modelId": model_env["BUZZ_ACP_MODEL"]}, SCHEDULE_SETUP_TIMEOUT)
             except Exception:
-                try: rpc("session/set_config_option", {"sessionId": session_id, "configId": "model", "value": model_env["BUZZ_ACP_MODEL"]})
+                try: rpc("session/set_config_option", {"sessionId": session_id, "configId": "model", "value": model_env["BUZZ_ACP_MODEL"]}, SCHEDULE_SETUP_TIMEOUT)
                 except Exception: pass
         prompt_res = rpc("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]})
         stop_reason = prompt_res.get("stopReason") if isinstance(prompt_res, dict) else None
@@ -4142,15 +4171,14 @@ def refresh_codex_models():
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except OSError:
             return False
-        import select
+        lines = PipeLines(proc.stdout)
         deadline = time.time() + 15
 
         def call(i, method, params):
             proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
             while time.time() < deadline:
-                r, _, _ = select.select([proc.stdout], [], [], 0.5)
-                if not r: continue
-                line = proc.stdout.readline()
+                line = lines.next(0.5)
+                if line is None: continue
                 if not line: return None
                 try: msg = json.loads(line)
                 except ValueError: continue
@@ -6020,15 +6048,16 @@ def member_helper(login_id, d, info):
         try: os.killpg(proc.pid, signal.SIGKILL)
         except OSError: pass
 
+    lines = PipeLines(proc.stdout)
+
     def next_line(deadline):
         """The next JSON object the script prints, or None (nothing by the deadline, cancelled, or it exited)."""
         while time.time() < deadline:
             if not d.exists(): return None
-            r, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if not r:
+            line = lines.next(0.5)
+            if line is None:
                 if proc.poll() is not None: return None
                 continue
-            line = proc.stdout.readline()
             if not line: return None
             try: msg = json.loads(line)
             except ValueError: continue

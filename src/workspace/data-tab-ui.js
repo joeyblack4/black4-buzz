@@ -170,10 +170,10 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
   }
 
   function DataView({ businessId, params = {}, compact = false, openExternal, openTab, copyText, registerCommands }) {
-    useStore();
+    useStore(); numbers?.useNumbers?.();
     const state = store.stateOf(businessId), able = permissions.loading || permissions.places, [draft, setDraft] = React.useState(false);
     const [place, setPlace] = React.useState(() => params.source ? { source: params.source } : params.place ? { place: params.place } : params.link ? { link: params.link }
-      : numbers && params.number ? { number: params.number } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
+      : numbers && params.number ? { number: params.number, ...(params.records ? { records: params.records, ...(params.record ? { record: params.record } : {}) } : {}) } : numbers && params.question ? { question: params.question } : numbers && params.section === "numbers" ? { section: "numbers" }
       : explorer && params.section === "explorer" ? { section: "explorer" }
       : params.view === "snowflake" && permissions.manage ? { view: "snowflake" } : {});
     React.useEffect(() => { if (able) void store.load(businessId, { loading: permissions.loading, places: permissions.places }); }, [businessId]);
@@ -191,6 +191,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     const connection = place.place && place.place !== "home" ? state.places?.connections.find((c) => c.name === place.place) : null;
     const home = place.place === "home" ? state.places?.home : null;
     const counting = !!(place.number || place.question), inside = counting || !!(place.source || place.link || place.place || place.view);
+    const back = counting ? numbers.backOf(businessId, place) : { label: "Data", to: {} };
     const title = counting ? numbers.titleOf(businessId, place) : source?.tool ?? link?.tool ?? (connection ? dataPlaceName(connection) : home ? "Black 4's warehouse" : place.view ? "Connect Snowflake" : "Data");
     const shared = { businessId, state, open, openTab, openExternal, copyText }, notice = state.notice;
     const waiting = (place.source || place.link) && !state.loading && !state.loadingError || (place.place || place.view) && !state.places && !state.placesError;
@@ -202,7 +203,7 @@ function dataTabScreens(React, store, { permissions = { loading: true, places: t
     ];
     const exploring = Boolean(explorer && place.section === "explorer");
     return h(React.Fragment, null,
-      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: counting ? "Numbers" : "Data", onClick: () => open(counting ? { section: "numbers" } : {}) }) } : { title, glyph: "database" }),
+      h(ui.PanelHeader, inside ? { title, navigation: h(ui.BackButton, { label: back.label, onClick: () => open(back.to) }) } : { title, glyph: "database" }),
       inside || tabItems.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Data", value: place.section ?? "sources", items: tabItems,
         onChange: (section) => open(section === "sources" ? {} : { section }) })),
       exploring

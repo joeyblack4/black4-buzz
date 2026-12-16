@@ -825,7 +825,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, variant "form", one item: a section that opens. */
-  const Disclosure = ({ title, glyph, children, defaultOpen = false }) => {
+  const Disclosure = ({ title, glyph, summary, children, defaultOpen = false }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(defaultOpen);
     return h("div", { "data-buzz-ui": "", className: "buzz-accordion", "data-variant": "form" },
@@ -834,8 +834,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("button", { type: "button", id: `${id}-trigger`, className: "buzz-accordion-trigger text-body", "aria-expanded": open, "aria-controls": `${id}-panel`,
               onClick: () => setOpen(!open) },
             // `glyph`: an ICON name drawn before the title (a gear before Technical details).
-            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", null, title)),
-            icon(ICON.chevron, 14))),
+            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", { style: summary ? { flex: "none" } : undefined }, title),
+              // `summary`: the start of what is inside, on the same line, while it is closed.
+              summary && !open ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, summary) : null),
+            icon(ICON.chevron, 14, summary ? { style: { flex: "none" } } : undefined))),
         h("div", { id: `${id}-panel`, role: "region", "aria-labelledby": `${id}-trigger`, className: "buzz-accordion-panel", hidden: !open },
           open ? children : null)));
   };
@@ -1233,18 +1235,24 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
   /** Who made something and what set it off, as Buzz writes a message's
    * author line: the maker's Avatar and name (and the app they used), then
-   * the origin with its mark. `onOrigin` makes the origin open its thread. */
-  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin }) =>
+   * the origin with its mark. `onOrigin` makes the origin open its thread.
+   * `inline`: the origin and `children` (chips) share the author's line. */
+  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, children }) => {
+    const mark = originGlyph && ICON[originGlyph] ? originGlyph : null;
+    const from = !origin ? null : onOrigin
+      ? h(Button, { variant: "link", size: "text", title: inline ? `From ${origin}` : undefined, onClick: onOrigin }, h(Fragment, null, mark ? icon(ICON[mark], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin))
+      : h("span", { className: "flex items-center gap-1 text-caption text-subtle" }, mark ? icon(ICON[mark], 12) : null, origin);
+    return (
     h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
       h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
         avatar ?? null,
         h("span", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, name),
         // Badge.tsx (tone success): a fact Black 4 checked, not one the agent reported.
         badge ? h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": "success" }, badge) : null,
-        detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null),
-      origin ? (onOrigin
-        ? h("span", null, h(Button, { variant: "link", size: "text", onClick: onOrigin }, h(Fragment, null, originGlyph && ICON[originGlyph] ? icon(ICON[originGlyph], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin)))
-        : h("span", { className: "flex items-center gap-1 text-caption text-subtle" }, originGlyph && ICON[originGlyph] ? icon(ICON[originGlyph], 12) : null, origin)) : null);
+        detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null,
+        ...(inline ? [from ? h("span", { key: "from", style: { minWidth: 0 } }, from) : null, ...each(children)] : [])),
+      from && !inline ? h("span", null, from) : null));
+  };
   /** The work, big: a frame that takes the panel's height (Diffs' card,
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
@@ -1280,24 +1288,50 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * of a page). A tall one (a whole page) is shown at the canvas's width from
    * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
    * makes it a button (open it bigger). */
-  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view" }) => {
+  /** How far down a picture's own content goes, from 0 to 1: a page's capture is as tall as the window it was taken in,
+   * so a short page ends in one plain colour. 1 when it can't be read (a picture from another site). */
+  const contentEnd = (node) => {
+    try {
+      const width = node.naturalWidth, tall = node.naturalHeight, step = 200;
+      const canvas = node.ownerDocument.createElement("canvas");
+      const ink = canvas.getContext("2d", { willReadFrequently: true });
+      let blank = null;
+      // From the bottom up in strips, at full size, so one line of small pale text still counts and a long page costs little.
+      for (let top = tall - step; top > -step; top -= step) {
+        const from = Math.max(0, top), rows = top + step - from;
+        Object.assign(canvas, { width, height: rows });
+        ink.drawImage(node, 0, from, width, rows, 0, 0, width, rows);
+        const { data } = ink.getImageData(0, 0, width, rows);
+        blank ??= [...data.slice(-4)];
+        for (let at = data.length - 4; at >= 0; at -= 4) {
+          // 12 of 255: more than a JPEG's own noise on a plain colour.
+          if (Math.abs(data[at] - blank[0]) > 12 || Math.abs(data[at + 1] - blank[1]) > 12 || Math.abs(data[at + 2] - blank[2]) > 12) return Math.min(1, (from + Math.floor(at / 4 / width) + 24) / tall);
+        }
+      }
+      return 1;
+    } catch { return 1; }
+  };
+  /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat). */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false }) => {
     // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
     const [measured, setMeasured] = React.useState(null);
     const tall = !!src && measured?.src === src && measured.tall;
     const measure = (node) => {
       if (!node?.naturalWidth) return;
       const next = node.naturalHeight > node.naturalWidth * 1.4;
-      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next }));
+      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next, width: node.naturalWidth, height: node.naturalHeight, end: natural ? contentEnd(node) : 1 }));
     };
+    const own = natural && measured?.src === src ? measured : null;
     if (!src) return h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
     const picture = h("img", { src, alt, ref: (node) => { if (node?.complete) measure(node); },
       onLoad: (event) => measure(event.currentTarget),
-      style: tall
+      style: own ? { display: "block", width: "100%", height: "auto" } : tall
         ? { display: "block", width: "100%", maxWidth: "80rem", height: "auto", margin: "0 auto", alignSelf: "flex-start" }
         : { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } });
-    if (!onOpen) return picture;
+    const shown = own ? h("span", { style: { display: "block", overflow: "hidden", width: "100%", maxWidth: `${own.width}px`, margin: "0 auto", alignSelf: "flex-start", aspectRatio: `${own.width} / ${Math.round(own.height * own.end)}` } }, picture) : picture;
+    if (!onOpen) return shown;
     return h("button", { type: "button", "aria-label": `${openLabel}: ${alt}`, title: openLabel, onClick: onOpen,
-      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall ? "flex-start" : "stretch" } }, picture);
+      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall || own ? "flex-start" : "stretch" } }, shown);
   };
   /** Now / After, as two clear choices above the work (not a small toggle):
    * each says what it shows. `items`: [{ value, label, detail }]. */
@@ -1339,7 +1373,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("article", { "data-buzz-ui": "", "aria-label": label, style: { minWidth: 0, width: "100%", overflow: "hidden", border: "1px solid var(--border-standard)",
         borderRadius: "var(--radius-container)", background: "var(--surface-panel)", color: "var(--text-standard)", boxShadow: "var(--shadow-sm)", display: "flex", flexDirection: "column" } },
       header ? h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
-        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, ...each(header)) : null,
+        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, 
+        // What it is takes the room and wraps; the controls keep their place at the end of its line.
+        ...each(header).filter(Boolean).map((part, at) => h("div", { key: at, style: at ? { flex: "0 1 auto", minWidth: 0 } : { flex: "1 1 12rem", minWidth: 0 } }, part))) : null,
       h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-3)", padding: "var(--space-4) var(--space-panel-inset)", minWidth: 0 } }, ...each(children)),
       footer ?? null);
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */

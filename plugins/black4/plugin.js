@@ -5824,7 +5824,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, variant "form", one item: a section that opens. */
-  const Disclosure = ({ title, glyph, children, defaultOpen = false }) => {
+  const Disclosure = ({ title, glyph, summary, children, defaultOpen = false }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(defaultOpen);
     return h("div", { "data-buzz-ui": "", className: "buzz-accordion", "data-variant": "form" },
@@ -5833,8 +5833,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("button", { type: "button", id: `${id}-trigger`, className: "buzz-accordion-trigger text-body", "aria-expanded": open, "aria-controls": `${id}-panel`,
               onClick: () => setOpen(!open) },
             // `glyph`: an ICON name drawn before the title (a gear before Technical details).
-            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", null, title)),
-            icon(ICON.chevron, 14))),
+            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", { style: summary ? { flex: "none" } : undefined }, title),
+              // `summary`: the start of what is inside, on the same line, while it is closed.
+              summary && !open ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, summary) : null),
+            icon(ICON.chevron, 14, summary ? { style: { flex: "none" } } : undefined))),
         h("div", { id: `${id}-panel`, role: "region", "aria-labelledby": `${id}-trigger`, className: "buzz-accordion-panel", hidden: !open },
           open ? children : null)));
   };
@@ -6232,18 +6234,24 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
   /** Who made something and what set it off, as Buzz writes a message's
    * author line: the maker's Avatar and name (and the app they used), then
-   * the origin with its mark. `onOrigin` makes the origin open its thread. */
-  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin }) =>
+   * the origin with its mark. `onOrigin` makes the origin open its thread.
+   * `inline`: the origin and `children` (chips) share the author's line. */
+  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, children }) => {
+    const mark = originGlyph && ICON[originGlyph] ? originGlyph : null;
+    const from = !origin ? null : onOrigin
+      ? h(Button, { variant: "link", size: "text", title: inline ? `From ${origin}` : undefined, onClick: onOrigin }, h(Fragment, null, mark ? icon(ICON[mark], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin))
+      : h("span", { className: "flex items-center gap-1 text-caption text-subtle" }, mark ? icon(ICON[mark], 12) : null, origin);
+    return (
     h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
       h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
         avatar ?? null,
         h("span", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, name),
         // Badge.tsx (tone success): a fact Black 4 checked, not one the agent reported.
         badge ? h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": "success" }, badge) : null,
-        detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null),
-      origin ? (onOrigin
-        ? h("span", null, h(Button, { variant: "link", size: "text", onClick: onOrigin }, h(Fragment, null, originGlyph && ICON[originGlyph] ? icon(ICON[originGlyph], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin)))
-        : h("span", { className: "flex items-center gap-1 text-caption text-subtle" }, originGlyph && ICON[originGlyph] ? icon(ICON[originGlyph], 12) : null, origin)) : null);
+        detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null,
+        ...(inline ? [from ? h("span", { key: "from", style: { minWidth: 0 } }, from) : null, ...each(children)] : [])),
+      from && !inline ? h("span", null, from) : null));
+  };
   /** The work, big: a frame that takes the panel's height (Diffs' card,
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
@@ -6279,24 +6287,50 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * of a page). A tall one (a whole page) is shown at the canvas's width from
    * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
    * makes it a button (open it bigger). */
-  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view" }) => {
+  /** How far down a picture's own content goes, from 0 to 1: a page's capture is as tall as the window it was taken in,
+   * so a short page ends in one plain colour. 1 when it can't be read (a picture from another site). */
+  const contentEnd = (node) => {
+    try {
+      const width = node.naturalWidth, tall = node.naturalHeight, step = 200;
+      const canvas = node.ownerDocument.createElement("canvas");
+      const ink = canvas.getContext("2d", { willReadFrequently: true });
+      let blank = null;
+      // From the bottom up in strips, at full size, so one line of small pale text still counts and a long page costs little.
+      for (let top = tall - step; top > -step; top -= step) {
+        const from = Math.max(0, top), rows = top + step - from;
+        Object.assign(canvas, { width, height: rows });
+        ink.drawImage(node, 0, from, width, rows, 0, 0, width, rows);
+        const { data } = ink.getImageData(0, 0, width, rows);
+        blank ??= [...data.slice(-4)];
+        for (let at = data.length - 4; at >= 0; at -= 4) {
+          // 12 of 255: more than a JPEG's own noise on a plain colour.
+          if (Math.abs(data[at] - blank[0]) > 12 || Math.abs(data[at + 1] - blank[1]) > 12 || Math.abs(data[at + 2] - blank[2]) > 12) return Math.min(1, (from + Math.floor(at / 4 / width) + 24) / tall);
+        }
+      }
+      return 1;
+    } catch { return 1; }
+  };
+  /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat). */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false }) => {
     // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
     const [measured, setMeasured] = React.useState(null);
     const tall = !!src && measured?.src === src && measured.tall;
     const measure = (node) => {
       if (!node?.naturalWidth) return;
       const next = node.naturalHeight > node.naturalWidth * 1.4;
-      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next }));
+      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next, width: node.naturalWidth, height: node.naturalHeight, end: natural ? contentEnd(node) : 1 }));
     };
+    const own = natural && measured?.src === src ? measured : null;
     if (!src) return h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
     const picture = h("img", { src, alt, ref: (node) => { if (node?.complete) measure(node); },
       onLoad: (event) => measure(event.currentTarget),
-      style: tall
+      style: own ? { display: "block", width: "100%", height: "auto" } : tall
         ? { display: "block", width: "100%", maxWidth: "80rem", height: "auto", margin: "0 auto", alignSelf: "flex-start" }
         : { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } });
-    if (!onOpen) return picture;
+    const shown = own ? h("span", { style: { display: "block", overflow: "hidden", width: "100%", maxWidth: `${own.width}px`, margin: "0 auto", alignSelf: "flex-start", aspectRatio: `${own.width} / ${Math.round(own.height * own.end)}` } }, picture) : picture;
+    if (!onOpen) return shown;
     return h("button", { type: "button", "aria-label": `${openLabel}: ${alt}`, title: openLabel, onClick: onOpen,
-      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall ? "flex-start" : "stretch" } }, picture);
+      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall || own ? "flex-start" : "stretch" } }, shown);
   };
   /** Now / After, as two clear choices above the work (not a small toggle):
    * each says what it shows. `items`: [{ value, label, detail }]. */
@@ -6338,7 +6372,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("article", { "data-buzz-ui": "", "aria-label": label, style: { minWidth: 0, width: "100%", overflow: "hidden", border: "1px solid var(--border-standard)",
         borderRadius: "var(--radius-container)", background: "var(--surface-panel)", color: "var(--text-standard)", boxShadow: "var(--shadow-sm)", display: "flex", flexDirection: "column" } },
       header ? h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
-        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, ...each(header)) : null,
+        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, 
+        // What it is takes the room and wraps; the controls keep their place at the end of its line.
+        ...each(header).filter(Boolean).map((part, at) => h("div", { key: at, style: at ? { flex: "0 1 auto", minWidth: 0 } : { flex: "1 1 12rem", minWidth: 0 } }, part))) : null,
       h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-3)", padding: "var(--space-4) var(--space-panel-inset)", minWidth: 0 } }, ...each(children)),
       footer ?? null);
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
@@ -8656,10 +8692,13 @@ function reviewBeforeDeciding(item) {
   const say = (...values) => values.map((value) => (typeof value === "string" ? value.trim() : "")).find(Boolean);
   const open = Number.isInteger(card.openQuestions) ? card.openQuestions : null;
   const recommend = card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : null;
+  // Only approving this, and nothing beyond it, is allowed: said in full even when the card has friendlier words.
+  const result = say(card.ifYes, brief.expectedResult, item?.action), action = say(item?.action);
   return [
     ["Why now", say(card.whyNow, brief.why) ?? "The agent didn't say."],
     ["What's at stake", [card.stake?.text, ...(card.facts ?? [])].filter(Boolean).join(" · ") || "The agent didn't say."],
-    ["If you approve", say(card.ifYes, brief.expectedResult, item?.action) ?? "The agent didn't say."],
+    ["If you approve", result ?? "The agent didn't say."],
+    ...(action && action !== result ? [["What approving allows", action]] : []),
     ["If you ask for changes", "The agent revises this same Review and brings it back. Nothing runs."],
     ["If you reject", say(card.ifNo) ?? "This Review closes. Nothing runs."],
     ["Open questions", open ? `${open} on the page itself.` : "None listed."],
@@ -8779,7 +8818,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
   const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
-  const captures = new Map(); // item id -> { capture?, beforeCapture?, searchCapture? }: the platform's pictures of the page (desktop size)
+  const captures = new Map(); // item id -> { capture?, beforeCapture?, searchCapture?, phoneCapture?, beforePhoneCapture? }: the platform's pictures of the page (desktop size, and phone size for a narrow card)
   const reviews = new Map(); // asset key -> { data, readAt }
   const flights = new Map(); // asset key -> a read in flight
   const businesses = new Map(); // assetId -> businessId (locators only)
@@ -8961,11 +9000,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const search = meta?.searchPreviews?.[item.key];
       if (after || before || search) setBounded(previews, id, { after, before, search }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
       // Captures of the item's page (and of its before and search pages), desktop width.
-      const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
+      const shot = (entry, link = entry?.desktop ?? entry?.phone) => { return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
       const searchCapture = shot(meta?.searchCaptures?.[item.key]);
-      if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
+      const phones = { phoneCapture: shot(null, meta?.captures?.[item.key]?.phone), beforePhoneCapture: shot(null, meta?.beforeCaptures?.[item.key]?.phone) };
+      if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture, ...phones }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
@@ -9241,11 +9281,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     return pending;
   };
   /** An image of the item's work as a data URL (or a capture's own link):
-   * `which` is "after" (the preview), "before", "capture", "beforeCapture" or "searchCapture". */
+   * `which` is "after" (the preview), "before", or a capture of the page (REVIEW_SHOTS). */
+  const REVIEW_SHOTS = ["capture", "beforeCapture", "searchCapture", "phoneCapture", "beforePhoneCapture"];
   /** The link the server gave now for one of the item's pictures. */
   const mediaLink = (id, which) => {
     const shots = captures.get(id);
-    return ["capture", "beforeCapture", "searchCapture"].includes(which) ? shots?.[which] : previews.get(id)?.[which];
+    return REVIEW_SHOTS.includes(which) ? shots?.[which] : previews.get(id)?.[which];
   };
   /** Pictures are kept by the exact link they were read from, so a new
    * version's work never shows an older version's picture, even one whose
@@ -9255,7 +9296,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const id = reviewItemId(businessId, assetId, key);
     const link = mediaLink(id, which);
     const version = cachedReview(businessId, assetId)?.items?.find((entry) => entry.key === key)?.version;
-    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: ["capture", "beforeCapture", "searchCapture"].includes(which) });
+    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: REVIEW_SHOTS.includes(which) });
   };
   /** The capture the queue lists for a review (a later platform slice), once read. */
   const queuePicture = (entry) => {
@@ -9509,6 +9550,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     hasBefore: (businessId, assetId, key) => /^image\//.test(String(previews.get(reviewItemId(businessId, assetId, key))?.before?.contentType ?? "")),
     hasBeforeCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.beforeCapture,
+    /** The phone-size picture's name for a view ("after" or "before"), or null when only the desktop one was taken. */
+    phoneKind: (businessId, assetId, key, shown) => {
+      const kind = shown === "before" ? "beforePhoneCapture" : "phoneCapture";
+      return captures.get(reviewItemId(businessId, assetId, key))?.[kind] ? kind : null;
+    },
     hasSearchCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.searchCapture,
     queuePicture, queuePictureComing,
     /** The work's own preview link (a page or file the server shared for
@@ -9746,9 +9792,12 @@ function reviewScreens(React, store, bridge) {
     const job = told ?? bridge.jobs?.peek(businessId, assetId) ?? null;
     return job ? { ...job, open: bridge.openJob?.(businessId, job.id) ?? null } : null;
   }
+  /** The app that made it and the person it worked for. */
+  const madeWith = (maker) => [maker.app, maker.person ? `for ${maker.person}` : null].filter(Boolean).join(" · ");
   /** The maker (a Buzz identity when the review names an agent key) and what
-   * set it off. `size`: the avatar's. */
-  function Byline({ review, item, size = "small" }) {
+   * set it off. `size`: the avatar's. `inline`: one line, with `children` at its
+   * end; the app and the person are in Details. */
+  function Byline({ review, item, size = "small", inline = false, where, children }) {
     const { maker, origin } = reviewByline(review, item);
     const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
     const name = profile?.name || maker.name;
@@ -9757,10 +9806,10 @@ function reviewScreens(React, store, bridge) {
     return h(BylineLine, {
       avatar: h(Avatar, { name, picture: profile?.picture, size, shape: maker.agent ? "squircle" : "circle" }),
       name, badge: maker.signed ? "Signed" : undefined,
-      detail: [maker.app, maker.person ? `for ${maker.person}` : null].filter(Boolean).join(" · ") || undefined,
-      origin: job ? `From the job: ${job.name}` : origin.text, originGlyph: ORIGIN_GLYPH[job ? "job" : origin.kind],
+      inline, detail: inline ? where : madeWith(maker) || undefined,
+      origin: job ? (inline ? job.name : `From the job: ${job.name}`) : origin.text, originGlyph: ORIGIN_GLYPH[job ? "job" : origin.kind],
       onOrigin: job ? (job.open ?? undefined) : canOpen ? () => bridge.openThread(origin) : undefined,
-    });
+    }, children);
   }
 
   // ---- the work itself: a canvas, by kind of work -------------------------------------
@@ -9910,8 +9959,10 @@ function reviewScreens(React, store, bridge) {
     const newer = item.decidable ? reviewNewerWork(review, workAgo) : null;
     const rows = [...(newer ? [["Since this was written", [newer.text, newer.latest ? `“${newer.latest}”` : ""].filter(Boolean).join(" ")]] : []), ...reviewBeforeDeciding(item)];
     const past = item.decision && !item.decision.withdrawn ? item.decision : null;
-    const said = past ? rows.flatMap(([title, text]) => (title === "If you approve" ? (past.verdict === "approved" ? [["What was approved", text]] : []) : /^If you /.test(title) ? [] : [[title, text]])) : rows;
-    return h(Disclosure, { key: past ? "decided" : "deciding", title: past ? "Why this came up" : "Before you decide", glyph: "decisions", defaultOpen: open && !past },
+    const said = past ? rows.flatMap(([title, text]) => (title === "If you approve" ? (past.verdict === "approved" ? [["What was approved", text]] : []) : title === "What approving allows" ? (past.verdict === "approved" ? [["What approving allowed", text]] : []) : /^If you /.test(title) ? [] : [[title, text]])) : rows;
+    return h(Disclosure, { key: past ? "decided" : "deciding", title: past ? "Why this came up" : "Before you decide", glyph: "decisions", defaultOpen: open && !past,
+        // Closed, it still says what approving does.
+        summary: past || !item.decidable ? undefined : `If you approve: ${rows.find(([title]) => title === "If you approve")[1]}` },
       h(Stack, { gap: 3 }, context ? h(JobContext, { review, item }) : null,
         h(Group, null, ...said.map(([title, description]) => h(Row, { key: title, title, description })))));
   }
@@ -9940,6 +9991,7 @@ function reviewScreens(React, store, bridge) {
           row("Evidence", brief.baselineSource ? `${brief.baselineSource}${brief.baselineObservedAt ? ` · ${brief.baselineObservedAt}` : ""}` : ""),
           // The byline already names the maker when Black 4 sends `producer`.
           row("Made by", item.producer ?? review.producer ? "" : reviewMadeBy(item.madeBy ?? review.madeBy)),
+          row("Made with", madeWith(reviewByline(review, item).maker)),
           row("Asked by", item.requestedBy),
           row("Assigned to", assignee.assignedToMe ? "You" : assignee.name),
           row("Job", origin.jobName || origin.jobId),
@@ -9974,8 +10026,10 @@ function reviewScreens(React, store, bridge) {
 
   // Words written and not sent, by decision and version: stepping to another decision and back keeps them.
   const drafts = new Map();
-  /** The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideStake = false }) {
+  /** `hideTerms`: Before you decide is on screen beside the bar and holds the stake and what approving allows, so the
+   * bar is only its buttons and the work gets the room.
+   * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
+  function Decide({ review, item, onReload, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
@@ -10057,13 +10111,13 @@ function reviewScreens(React, store, bridge) {
           h(Button, { key: "cancel", variant: "outline", onClick: cancel }, "Cancel")));
     }
     const card = item.card ?? {};
-    return h(DecisionBar, { status: h(Stack, { gap: 2 },
-        progress ? h(ChipRow, null, h(Chip, { key: "saved", glyph: "circleCheck", tone: "green", label: progress.saved }), h(Chip, { key: "left", label: progress.left })) : null,
+    const status = [progress ? h(ChipRow, null, h(Chip, { key: "saved", glyph: "circleCheck", tone: "green", label: progress.saved }), h(Chip, { key: "left", label: progress.left })) : null,
         // No stake and no facts: no line (the header already names the business).
-        !hideStake && (card.stake?.text || card.facts?.length) ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
-        item.action ? ui.Permits(item.action) : null,
+        !hideTerms && (card.stake?.text || card.facts?.length) ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
+        item.action && !hideTerms ? ui.Permits(item.action) : null,
         shelfLine,
-        shelfError) },
+        shelfError].filter(Boolean);
+    return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null },
       h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
       h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
       h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
@@ -10214,17 +10268,14 @@ function reviewScreens(React, store, bridge) {
     const older = item.workFirst === false && card.show && card.show.type !== "media";
     const preview = older ? null : store.preview(review.businessId, review.assetId, item.key);
     const fit = !!(preview && bridge.browser);
-    const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
-    const goalChips = ownGoals.length ? ownGoals : reviewListed(store.queue).find((candidate) => candidate.assetId === review.assetId && candidate.key === item.key)?.goals ?? [];
     const contextChips = [
       destination?.state === "known" ? h(Chip, { key: "target", ...destinationChipProps(destination) }) : null,
-      ...goalChips.map((goal) => h(Chip, { key: `goal-${goal.id ?? goal.title}`, label: `Goal: ${goal.title}`, tone: "purple" })),
     ].filter(Boolean);
     // Keyed by version too: a new version is a new card, with nothing carried over.
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
         reviewerProblem(review),
-        h(Byline, { review, item }),
+        h(Byline, { review, item, size: "tiny", inline: true }, ...contextChips),
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
         among,
         Question(headline),
@@ -10232,12 +10283,11 @@ function reviewScreens(React, store, bridge) {
         plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null,
         !isReport && item.decidable ? h(OtherVersion, { review, item, onItem }) : null,
         !isReport && item.decidable ? h(NewerWork, { review }) : null,
-        !isReport && item.decidable ? h(JobContext, { key: `context-${id}`, review, item, line: fit }) : null,
-        contextChips.length ? h(ChipRow, null, ...contextChips) : null),
+        !isReport && item.decidable ? h(JobContext, { key: `context-${id}`, review, item, line: fit }) : null),
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit, context: fit && item.decidable }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
-    return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -10250,10 +10300,12 @@ function reviewScreens(React, store, bridge) {
       : store.hasBefore(review.businessId, review.assetId, item.key);
     const [which, setWhich] = React.useState("after");
     const shown = hasBefore ? which : "after";
-    const activeKind = shown === "before" ? (kind === "capture" ? "beforeCapture" : "before") : kind;
+    // A chat is about as wide as a phone screen or two: the phone-size picture can be read there, the desktop one can't.
+    const phone = kind === "capture" ? store.phoneKind?.(review.businessId, review.assetId, item.key, shown) ?? null : null;
+    const activeKind = phone ?? (shown === "before" ? (kind === "capture" ? "beforeCapture" : "before") : kind);
     const queued = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
     const fetched = usePicture(review, item, activeKind);
-    const src = (shown === "after" && queued ? store.queuePicture(queued) : null) ?? fetched;
+    const src = (shown === "after" && queued && !phone ? store.queuePicture(queued) : null) ?? fetched;
     const show = item.card?.show;
     const brief = item.brief ?? {};
     const hasStructured = Boolean(
@@ -10269,7 +10321,7 @@ function reviewScreens(React, store, bridge) {
       // A whole page shows from its top at full width and scrolls here; a click opens it big.
       return h(Canvas, { label: `The work: ${item.title}`, toolbar, compact: true },
         src
-          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}`, onOpen: open })
+          ? h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}`, onOpen: open, natural: kind === "capture" })
           : h(Column, { gap: 2 },
               Note(item.capture === "pending" ? "Preparing a preview of the page." : "Preview isn't ready inline yet."),
               open ? h(Button, { size: "sm", variant: "outline", onClick: open }, "Open live preview") : null));
@@ -10392,8 +10444,6 @@ function reviewScreens(React, store, bridge) {
         }));
     }
 
-    const ownGoals = reviewGoalsOf(item.goals ?? review.goals);
-    const goals = ownGoals.length ? ownGoals : reviewListed(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key)?.goals ?? [];
     const at = review.items.indexOf(item);
     // Once one is decided, the bar below counts what is left.
     const among = !isReport && review.items.length > 1 && !reviewProgress(review) ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
@@ -10404,18 +10454,18 @@ function reviewScreens(React, store, bridge) {
       card.recommend?.answer ? h(Chip, { key: "recommend", label: `Recommend: ${capital(String(card.recommend.answer))}${card.recommend.why ? ` · ${card.recommend.why}` : ""}` }) : null,
     ].filter(Boolean);
     const header = [
+      // One line: whose it is, who made it, what it changes. The goal, the app and the person are in Details.
       h(Stack, { key: "context", gap: 2 },
-        h(Actions, null,
-          Strong(review.businessName),
-          ...goals.map((goal) => h(Chip, { key: goal.path, label: `Goal: ${goal.title}` }))),
-        h(Byline, { review, item, size: "tiny" }), reviewerProblem(review)),
+        h(Byline, { review, item, size: "tiny", inline: true, where: review.businessName },
+          destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
+          // Only what waits shows in chat, so a card says its state once there is something to say.
+          isReport || receipt || decision || review.shelved ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
+        reviewerProblem(review)),
       h(Actions, { key: "controls" },
         h(Reviewer, { key: "reviewer", review, item }),
-        destination && !isReport ? h(Chip, { key: "writes", ...destinationChipProps(destination) }) : null,
-        h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText),
-        h(Button, { key: "collapse", size: "sm", variant: "ghost", "aria-expanded": true, onClick: () => { setCompose(null); setManualExpanded(false); } }, "Collapse"),
-        onOpenBeside ? h(Button, { key: "beside", size: "sm", variant: "outline", title: "Open it beside the chat", onClick: onOpenBeside }, "Side panel") : null,
-        onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "outline", onClick: onOpenFull }, "Full view") : null),
+        onOpenBeside ? h(IconButton, { key: "beside", label: "Open beside the chat", glyph: "columns", onClick: onOpenBeside }) : null,
+        onOpenFull ? h(IconButton, { key: "full-view", label: "Full view", glyph: "expand", onClick: onOpenFull }) : null,
+        h(IconButton, { key: "collapse", label: "Collapse", glyph: "up", onClick: () => { setCompose(null); setManualExpanded(false); } })),
     ];
     return h(DecisionCard, {
       key: `${id}@${item.version}`,
@@ -10423,7 +10473,7 @@ function reviewScreens(React, store, bridge) {
       header,
       footer: isReport
         ? h(ReportBar, { review })
-        : h(Decide, { review, item, compose, setCompose, progress: reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideStake: metaChips.length > 0 }),
+        : h(Decide, { review, item, compose, setCompose, progress: reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideTerms: true }),
     },
       h(Stack, { gap: 2 },
         replaced ? Caption(replaced) : null,

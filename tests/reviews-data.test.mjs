@@ -277,6 +277,10 @@ test("captures: the page's picture (and its before) from _meta, through get_revi
   assert.equal(await store.image(review.businessId, review.assetId, "hero", "capture"), CAPTURE, "not a review file: shown from its own exact-file link");
   assert.equal(await store.image(review.businessId, review.assetId, "hero", "beforeCapture"), "data:image/jpeg;base64,aGk=", "a review file: read through the MCP");
   assert.deepEqual(calls.filter((call) => call.name === "get_review_file").map((call) => call.args.path), ["_captures/hero-1440.jpg", "before.jpg"]);
+  // A chat's card asks for the phone-size picture; one that was never taken is null, so the desktop one stands in.
+  assert.equal(store.phoneKind(review.businessId, review.assetId, "hero", "after"), "phoneCapture");
+  assert.equal(store.phoneKind(review.businessId, review.assetId, "hero", "before"), null);
+  assert.equal(await store.image(review.businessId, review.assetId, "hero", "phoneCapture"), "https://content.example.test/v/g/p.jpg");
   // The queue's own capture link, when the platform sends one.
   const entry = { businessId: "business-crumb", assetId: "rv_bakery", version: 1, capture: { url: CAPTURE, contentType: "image/jpeg" } };
   assert.equal(store.queuePicture(entry), null, "asked for, not yet read");

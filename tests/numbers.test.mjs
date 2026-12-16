@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersDaily, numbersChange, numbersComplete, numbersShort } from "../plugins/black4/plugin.js";
+import { settle } from "./fakes.mjs";
+import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped, numbersBefore, numbersDaily, numbersChange, numbersComplete, numbersShort, numbersSplits, numbersParts, numbersDates } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "numbers-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { numbersStore, numbersScreens };`);
@@ -235,4 +236,57 @@ test("a number whose days can't be read still shows its value", async () => {
   await store.load("larkfield"); await store.loadValues("larkfield");
   const a = store.stateOf("larkfield").values.get("last_30_days").get("a");
   assert.deepEqual([a.value, a.before, a.points, a.problem], [290, null, [], undefined]);
+});
+
+const bound = (...fields) => ({ binding: { fields: Object.fromEntries(fields.map((name) => [name, name])) } });
+test("a number is split only by what its data holds", () => {
+  const objects = [{ key: "visit", ...bound("channel", "campaign_id", "campaign_name", "step", "step_order") }, { key: "order", ...bound("channel") }, { key: "ghost" }];
+  const by = (dimensions, ...of) => numbersSplits({ dimensions, objects: of }, objects).map((choice) => choice.id);
+  assert.deepEqual(by(["channel", "landing_page"], "visit"), ["channel"], "declared, but this business's data has no landing page");
+  assert.deepEqual(by(["campaign_id", "campaign_name", "step", "step_order"], "visit"), ["campaign_name", "step"], "a name stands for its id, and a thing for its order");
+  assert.deepEqual(by(["channel", "campaign_id"], "visit", "order"), ["channel"], "every part of the number has to answer");
+  assert.deepEqual(by(["channel"], "ghost"), []);
+  assert.deepEqual(by(["orders.channel"]), []);
+  assert.equal(numbersSplits({ dimensions: ["campaign_name"], objects: ["visit"] }, objects)[0].label, "Campaign");
+});
+
+test("a split reads biggest first, names what has no name, and never makes an unknown a zero", () => {
+  const rows = numbersParts("channel", { result: { values: [{ channel: "Direct", value: 2 }, { channel: null, value: 9 }, { channel: "Email", value: null }, { channel: "Search", value: 1200 }] } }, { key: "sessions" });
+  assert.deepEqual(rows.map((row) => [row.label, row.text, row.value]), [["Search", "1,200", 1200], ["Not set", "9", 9], ["Direct", "2", 2], ["Email", "Unknown", null]]);
+  assert.equal(numbersParts("paid", { result: { values: [{ paid: true, value: 1 }] } }, {})[0].label, "Yes");
+  assert.equal(numbersParts("channel", { result: {} }, {}), null, "an answer without rows isn't an empty one");
+});
+
+test("the days a person picks: both, in order, over, and a year at most", () => {
+  const at = (from, to) => numbersDates(from, to, "2026-12-16");
+  assert.deepEqual(at("2026-11-03", "2026-11-20"), { window: "2026-11-03..2026-11-20", problem: "" });
+  assert.deepEqual(at("2026-11-03", ""), { window: null, problem: "" });
+  assert.match(at("2026-11-20", "2026-11-03").problem, /after the last/);
+  assert.match(at("2026-11-20", "2026-12-16").problem, /Today/);
+  assert.match(at("2025-01-01", "2026-12-01").problem, /year or less/);
+  assert.equal(at("2026-02-30x", "2026-12-01").window, null);
+});
+
+test("a number's page splits it, keeps each period's split apart, and asks again after a failure", async () => {
+  let broken = true;
+  const held = { ...semantics(metric("leads", "order", { dimensions: ["channel", "plan"], objects: ["order"] })) };
+  held.result.objects = [{ key: "order", plural: "Orders", ...bound("channel", "plan") }];
+  const { store, named } = rig({ inspect_warehouse: held, get_glossary_questions: { questions: [] }, query_metric: (args) => {
+    if (!args.by) return counted(args);
+    if (args.by[0] === "plan" && broken) throw new Error("no plans today");
+    return { result: { values: [{ [args.by[0]]: "Walk-in", value: 40 }, { [args.by[0]]: "Website", value: 250 }], truncated: args.by[0] === "plan" } };
+  } });
+  await store.load("larkfield"); await store.loadValues("larkfield");
+  const page = drawn((react) => numbersScreens(react, store, {}).NumbersSection, { businessId: "larkfield", place: { section: "numbers", number: "leads" }, open() {}, onDraft() {} });
+  await page.text(); await settle();
+  assert.match(await page.text(), /Website \| 250 \| Walk-in \| 40/);
+  const leads = store.stateOf("larkfield").model.metrics[0];
+  await store.split("larkfield", leads, "channel");
+  assert.equal(named("query_metric").filter((args) => args.by).length, 1, "a split already read isn't asked for again");
+  await store.split("larkfield", leads, "plan");
+  assert.equal(store.splitOf("larkfield", leads, "plan").problem, "no plans today");
+  broken = false; await store.split("larkfield", leads, "plan", { force: true });
+  assert.equal(store.splitOf("larkfield", leads, "plan").cut, true);
+  store.stateOf("larkfield").window = "previous_month";
+  assert.equal(store.splitOf("larkfield", leads, "channel"), null);
 });

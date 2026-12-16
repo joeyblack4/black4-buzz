@@ -2525,6 +2525,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       change ? h("div", { className: "flex flex-wrap items-center gap-2" }, h(Change, { change }), h("span", { className: "text-body-sm text-subtle" }, change.than)) : null,
       caption ? h("p", { className: "m-0 text-body-sm text-subtle" }, caption) : null);
 
+  /** One figure split by what it's made of, biggest first: a bar each, all one colour because the names tell them apart.
+   * `items`: { id, label, value|null, text }. Past `show` the rest wait behind a button. */
+  const BarList = ({ label, items = [], show = 8, more = (count) => `Show all ${count}` }) => {
+    const [all, setAll] = React.useState(false), top = Math.max(0, ...items.map((item) => item.value ?? 0)), rows = all ? items : items.slice(0, show);
+    if (!items.length) return null;
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("ul", { "aria-label": label, className: "m-0 p-0", style: { listStyle: "none", display: "grid", gap: "var(--space-3)" } }, ...rows.map((item) => h("li", { key: item.id, style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
+        h("span", { className: "text-body-sm", style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "var(--space-3)" } },
+          h("span", { className: item.quiet ? "text-subtle" : "text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, item.label),
+          h("span", { className: `tabular-nums whitespace-nowrap ${item.value === null ? "text-subtle" : "text-standard"}`, style: { fontWeight: item.value === null ? undefined : 500 } }, item.text)),
+        h("span", { "aria-hidden": true, style: { display: "block", height: "6px", borderRadius: "var(--radius-pill)", background: "var(--surface-inset)", overflow: "hidden" } },
+          item.value > 0 && top ? h("span", { style: { display: "block", height: "100%", width: `max(${((item.value / top) * 100).toFixed(2)}%, 4px)`, borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)" } }) : null)))),
+      items.length > show ? h("div", null, h(Button, { size: "sm", variant: "ghost", "aria-expanded": all, onClick: () => setAll(!all) }, all ? "Show fewer" : more(items.length))) : null);
+  };
+
   /** Round numbers for an axis that reaches `low` and `high`. */
   const axisTicks = (low, high) => {
     const span = high - low || 1, rough = span / 3, size = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map((n) => n * size).find((n) => n >= rough);
@@ -2562,7 +2577,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,

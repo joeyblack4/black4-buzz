@@ -6,7 +6,34 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
   const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
   const valueOf = (state, metric) => state.values.get(state.window)?.get(metric.key);
   const shown = (held, metric) => (!held || held.reading ? "…" : held.problem ? "Couldn't read" : numbersText(held.value, metric));
-  const Windows = ({ businessId, state }) => h(ui.Tabs, { label: "Period", variant: "segmented", value: state.window, items: NUMBERS_WINDOWS.map(([value, label]) => ({ value, label })), onChange: (window) => void store.setWindow(businessId, window) });
+  const DATES = "dates";
+  /** The period every number here covers: the ones people ask for most, or any two days that are over. */
+  function Windows({ businessId, state }) {
+    const own = state.window.includes("..") ? state.window.split("..") : null, [dates, setDates] = React.useState(null);
+    const picking = dates ?? (own ? { from: own[0], to: own[1] } : null), problem = picking ? numbersDates(picking.from, picking.to).problem : "";
+    const pick = (value) => { if (value === DATES) { const known = [...(state.values.get(state.window)?.values() ?? [])].find((held) => held.from); setDates({ from: known?.from ?? "", to: known?.to ?? "" }); } else { setDates(null); void store.setWindow(businessId, value); } };
+    const set = (patch) => { const next = { ...picking, ...patch }, { window } = numbersDates(next.from, next.to); setDates(next); if (window) void store.setWindow(businessId, window); };
+    const day = (key, label, limits) => h(ui.Input, { type: "date", controlSize: "sm", width: "9.5rem", value: picking[key], "aria-label": label, ...limits, onChange: (event) => set({ [key]: event.target.value }) });
+    return h(ui.Stack, { gap: 2 }, h(ui.Actions, null,
+      h(ui.Pill, { label: "Period", value: picking ? DATES : state.window, options: [...NUMBERS_WINDOWS.map(([id, label]) => ({ id, label })), { id: DATES, label: "Pick the days" }], onChange: pick }),
+      picking ? day("from", "First day", { max: picking.to || undefined }) : null, picking ? ui.Caption("to") : null, picking ? day("to", "Last day", { min: picking.from || undefined }) : null),
+      problem ? ui.Line(problem, { danger: true, role: "alert" }) : null);
+  }
+
+  /** What the number is made of, by whichever of its parts the person picks. */
+  function Parts({ businessId, state, metric }) {
+    const choices = numbersSplits(metric, state.model.objects), [by, setBy] = React.useState(choices[0]?.id ?? null);
+    React.useEffect(() => { if (by) void store.split(businessId, metric, by); }, [by, metric.key, state.window, state.splits.size]);
+    if (!by) return null;
+    const held = store.splitOf(businessId, metric, by), name = choices.find((choice) => choice.id === by)?.label ?? "";
+    return h(ui.Stack, { gap: 3 },
+      h(ui.Actions, null, ui.Strong("Split by"), choices.length > 1 ? h(ui.Pill, { label: "Split by", value: by, options: choices, onChange: setBy }) : ui.Strong(name.toLowerCase())),
+      !held || held.reading ? h(ui.Skeleton, { layout: "list" })
+        : held.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.split(businessId, metric, by, { force: true }) })
+        : !held.rows.length ? ui.Caption("Nothing was counted in this period.")
+        : h(ui.BarList, { key: `${by} ${state.window}`, label: `${numbersName(metric)} by ${name.toLowerCase()}`, items: held.rows }),
+      held?.cut ? ui.Caption("There are more than Black 4 can list here, so some are missing.") : null);
+  }
 
   /** The value's card. Its words are the number's own name and what changed: what it counts is inside. */
   const tile = (state, metric, open) => {
@@ -69,7 +96,8 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
           caption: !read ? null : held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
-        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null)
+        known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
+        known ? h(Parts, { businessId, state, metric }) : null)
         : h(ui.Callout, { tone: "off", title: "This can't be counted yet", detail: "It needs data that isn't loaded." }),
       h(ui.Callout, { tone: standing.tone === "good" ? "good" : standing.tone === "bad" ? "bad" : "attention", title: standing.label, detail: say,
         action: permissions.dispute && standing.tone === "bad" ? small("It's fine now", () => store.settle(businessId, metric), { disabled: !!state.busy, loading: busy }) : undefined }),

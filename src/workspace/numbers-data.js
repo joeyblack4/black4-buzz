@@ -8,7 +8,7 @@ function numbersStore(call) {
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, window: "last_30_days", values: new Map(), splits: new Map(), busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
@@ -22,7 +22,7 @@ function numbersStore(call) {
       const [model, asked] = await Promise.allSettled([ask("inspect_warehouse", { businessId, operation: "semantics" }), ask("get_glossary_questions", { businessId })]);
       if (read !== s.reading) return;
       const result = model.value?.result;
-      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.error = null; s.empty = false; }
+      if (Array.isArray(result?.metrics) && Array.isArray(result.objects)) { s.model = result; s.splits.clear(); s.error = null; s.empty = false; }
       else if ((model.reason?.serverCode ?? model.reason?.code) === "warehouse_not_provisioned") { s.empty = true; s.error = null; }
       else s.error = model.reason ? dataProblem(model.reason) : "Black 4 couldn't read what this business's numbers mean. Try again.";
       if (Array.isArray(asked.value?.questions)) { s.questions = asked.value.questions; s.questionsError = null; }
@@ -63,6 +63,20 @@ function numbersStore(call) {
     await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, draw));
   }
 
+  /** One number for the period on screen, split by one thing. Kept until what the numbers mean is read again. */
+  const splitKey = (s, metric, by) => `${s.window} ${metric.key} ${by}`;
+  async function split(businessId, metric, by, { force = false } = {}) {
+    const s = stateOf(businessId), key = splitKey(s, metric, by), splits = s.splits, window = s.window;
+    if (splits.has(key) && !force) return;
+    const held = { reading: true };
+    splits.set(key, held); emit();
+    const done = (value) => { if (splits.get(key) === held) { splits.set(key, value); emit(); } };
+    try {
+      const answer = await ask("query_metric", { businessId, name: metric.key, window, grain: "total", by: [by] }), rows = numbersParts(by, answer, metric);
+      done(rows ? { rows, cut: answer.result.truncated === true } : { problem: "Black 4 sent an answer this screen can't read." });
+    } catch (error) { done({ problem: dataProblem(error) }); }
+  }
+
   /** The period before, and each day of both, for numbers already read. Extra to the value: if it's refused the value stands alone. */
   async function shape(businessId, keys, held) {
     const { from, to } = held.get(keys[0]), before = numbersBefore(from, to);
@@ -83,7 +97,8 @@ function numbersStore(call) {
   }
 
   return {
-    stateOf, load, loadValues,
+    stateOf, load, loadValues, split,
+    splitOf: (businessId, metric, by) => { const s = stateOf(businessId); return s.splits.get(splitKey(s, metric, by)) ?? null; },
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     dismiss(businessId) { stateOf(businessId).notice = null; emit(); },

@@ -2,7 +2,15 @@
 // Zero React, zero network. Platform Control defines and counts every number; this
 // groups the reads and says each answer plainly. Unknown is never shown as zero.
 
-const NUMBERS_WINDOWS = Object.freeze([["last_7_days", "7 days"], ["last_30_days", "30 days"], ["last_90_days", "90 days"]]);
+const NUMBERS_WINDOWS = Object.freeze([["last_7_days", "Last 7 days"], ["last_30_days", "Last 30 days"], ["last_90_days", "Last 90 days"], ["month_to_date", "This month so far"], ["previous_month", "Last month"], ["quarter_to_date", "This quarter so far"], ["year_to_date", "This year so far"]]);
+/** Two days a person picked, as Black 4 reads them, or what's wrong with them. Today isn't counted yet, and a year is
+ * the longest that can be drawn beside the year before it. */
+export function numbersDates(from, to, today = new Date().toLocaleDateString("en-CA")) {
+  const day = (value) => /^\d{4}-\d\d-\d\d$/.test(value ?? "") && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+  if (!day(from) || !day(to)) return { window: null, problem: "" };
+  const problem = from > to ? "The first day comes after the last." : to >= today ? "Pick days that are over. Today is still being counted." : numbersDays(from, to) > 366 ? "Pick a year or less." : "";
+  return { window: problem ? null : `${from}..${to}`, problem };
+}
 const NUMBERS_PER_READ = 20;
 
 /** Anyone who reads the data sees its numbers. Answering asks for work; disputing changes what a number is trusted for. */
@@ -42,6 +50,23 @@ export function numbersFrom(keys, answer) {
   const base = { from: result.window?.start ?? null, to: result.window?.end ?? null, zone: result.window?.timezone ?? null, asOf: sets.length && fresh.length === sets.length ? fresh[0] : null,
     engines: [...new Set(sets.map((set) => set.engine).filter(Boolean))] };
   return keys.map((key, i) => [key, { ...base, value: numbersFinite(key in row ? row[key] : i === 0 ? result.value : null) }]);
+}
+/** What a number can be split by: only what every part of it can answer, since a business's data may not hold them all.
+ * An id gives way to its name, and a sort order to what it orders. */
+export function numbersSplits(metric, objects = []) {
+  const parts = (metric?.objects ?? []).map((key) => objects.find((object) => object.key === key)?.binding?.fields);
+  if (!parts.length || parts.some((fields) => !fields)) return [];
+  const asked = (metric.dimensions ?? []).filter((name) => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name) && parts.every((fields) => name in fields));
+  return asked.filter((name) => !(name.endsWith("_id") && asked.includes(`${name.slice(0, -3)}_name`)) && !(name.endsWith("_order") && asked.includes(name.slice(0, -6))))
+    .map((name) => ({ id: name, label: numbersName({ label: name.replace(/_(name|id)$/, "") }) }));
+}
+/** A split's rows, biggest first. One the data didn't name says so; one without a value is last and never zero. */
+export function numbersParts(name, answer, metric) {
+  const rows = answer?.result?.values;
+  if (!Array.isArray(rows)) return null;
+  return rows.map((row, at) => { const value = numbersFinite(row.value ?? row[metric?.key]), said = row[name] === true ? "Yes" : row[name] === false ? "No" : String(row[name] ?? "").trim();
+    return { id: `${at}`, label: said || "Not set", quiet: !said, value, text: numbersText(value, metric) }; })
+    .sort((a, b) => (b.value ?? -Infinity) - (a.value ?? -Infinity) || a.label.localeCompare(b.label));
 }
 const numbersFinite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
 

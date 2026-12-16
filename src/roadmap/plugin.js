@@ -885,11 +885,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * bottom): a `status` line, then the actions. `stacked`: a field above.
    * A long status wraps in full and scrolls past a third of the window, so
    * the actions stay on screen. */
-  const DecisionBar = ({ status, stacked = false, children }) =>
+  /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow. */
+  const DecisionBar = ({ status, stacked = false, roomy = false, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)" } },
-      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
+      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : roomy ? "1 1 22rem" : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
       ...(children == null ? [] : [stacked ? h("div", { key: "actions", className: "grid gap-2" }, ...each(children))
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 

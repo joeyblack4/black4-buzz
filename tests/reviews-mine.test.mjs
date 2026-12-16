@@ -81,6 +81,16 @@ test("with none of yours waiting, the list says how many wait for the team and o
   assert.match(drawn({ queue: queueOf([]), assignee: "mine", onAssignee() {} }).text, /Nothing to decide/, "nothing anywhere isn't called not yours");
 });
 
+test("a list the server cut short counts the team's with the server's number, and never says yours are missing", () => {
+  const cut = (reviews, props = {}) => drawn({ queue: queueOf(reviews, { total: 107, listed: 2, truncated: true }), assignee: "mine", onAssignee() {}, exact: true, ...props }).text;
+  const theirs = [review("rv_b", false, ["three", "four"])];
+  assert.match(cut(theirs), /107 waiting for the team\./); assert.doesNotMatch(cut(theirs), /Showing/);
+  assert.match(cut(theirs, { exact: false }), /2 or more waiting for the team\./, "a count that isn't for this list isn't used");
+  assert.match(cut(theirs, { assignee: "all" }), /Showing 2 of 107\. Decide some to see the rest\./);
+  assert.doesNotMatch(cut([review("rv_a", true, ["one"]), review("rv_b", false, ["two"])]), /Showing/, "one of yours, and it is here");
+  assert.match(cut([review("rv_a", true, ["one", "two"])]), /Showing 2 of 107/, "all it listed are yours, so more may be");
+});
+
 test("the business menu is there only when there is another business to switch to", () => {
   const menu = (businesses, filter) => drawn({ queue: queueOf([review("rv_a", true, ["one"])], { businesses }), filter, onFilter() {}, assignee: "mine" }).labels.includes("Customer");
   const crumb = { businessId: "business-crumb", businessName: "Crumb & Co", decisions: 2 }, dune = { businessId: "business-dune", businessName: "Dune Kites", decisions: 9 };

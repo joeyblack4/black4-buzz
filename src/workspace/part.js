@@ -813,6 +813,28 @@ export function installWorkspace(ctx, options) {
     if (s.current) {
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }
+    const bridgeStatus = options.bridgeStatus?.();
+    if (!s.loading && !s.error && !s.choices.length) {
+      if (bridgeStatus === "no-access" && options.NoAccess) {
+        return h(ui.Page, { label: "Black 4", header: h(ui.PanelHeader, { title: "Welcome to Black 4" }) },
+          h(ui.PanelBody, null, h(options.NoAccess)));
+      }
+      if (!s.account && options.SignInPrompt) {
+        return h(ui.Page, { label: "Black 4", header: h(ui.PanelHeader, { title: "Black 4" }) },
+          h(ui.PanelBody, null,
+            h(ui.Column, null,
+              h(ui.SectionTitle, { title: "Sign in or create an account" }),
+              h(ui.Group, null,
+                h(ui.Row, {
+                  title: "Your whole Black 4 workspace in Buzz",
+                  description: "Sign in with Google, Microsoft, or email to open your business or start a new one right here.",
+                })),
+              h(options.SignInPrompt, { focus: true }),
+              h(ui.Actions, null, ...[["board","Public Roadmap"],["how-agents-work","How Black 4 Works"]]
+                .map(([pageId,label]) => h(ui.Button, { key: pageId, size: "sm", variant: "outline",
+                  onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label))))));
+      }
+    }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
       h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })
         : s.error ? h(ui.Failure, { message: "Could not load businesses.", retry: scope.reload })

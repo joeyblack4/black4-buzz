@@ -80,3 +80,37 @@ test("someone who can't change them reads them, and an answer without its detail
   await store.load("larkfield");
   assert.match(await page.text(), /couldn't read your business's details/);
 });
+
+/** An agency: its Details screen also adds clients. `answer` is what Black 4 says to the add. */
+function agency(answer, { openBusiness = async () => true, details = {} } = {}) {
+  const added = [], drafts = [];
+  const store = companyDetailsStore(async (name, args) => {
+    if (name === "get_business_details") return { businessId: "birch", name: "Birch Agency", legalName: null, website: null, updatedAt: "v1", agency: { name: "Birch Agency" }, ...details };
+    added.push([name, args]); return answer();
+  });
+  return { added, drafts, store, page: drawn((react) => companyDetailsScreens(react, store, { manage: true, openBusiness }).View, { businessId: "birch", onDraft: (dirty) => drafts.push(dirty) }) };
+}
+
+test("an agency adds a client by name and website, then opens it", async () => {
+  const went = [], b4 = agency(() => ({ businessId: "birch", clientBusinessId: "fern", receiptId: "r" }), { openBusiness: async (id) => { went.push(id); return true; } });
+  await b4.store.load("birch"); await b4.page.click("Add a client");
+  await b4.page.type("Client name", " Fern Dairy "); await b4.page.type("Client website", "fern"); await b4.page.settle();
+  assert.equal(b4.drafts.at(-1), true, "leaving now asks first");
+  assert.match(await b4.page.text(), /doesn't look right/); assert.deepEqual(b4.added, []);
+  await b4.page.type("Client website", "fern.example"); await b4.page.click("Add client"); await settle();
+  assert.deepEqual(b4.added, [["add_agency_client", { businessId: "birch", name: "Fern Dairy", website: "https://fern.example" }]]);
+  assert.match(await b4.page.text(), /Client added/); assert.equal(b4.drafts.at(-1), false);
+  await b4.page.click("Open Fern Dairy"); await settle(); assert.deepEqual(went, ["fern"]);
+});
+
+test("a client that couldn't be added says so and keeps what was typed; one that isn't there yet can be opened again", async () => {
+  let offline = true; const b4 = agency(() => { if (offline) throw Object.assign(new Error("x"), { code: "offline" }); return { clientBusinessId: "fern" }; }, { openBusiness: async () => false });
+  await b4.store.load("birch"); await b4.page.click("Add a client"); await b4.page.type("Client name", "Fern Dairy"); await b4.page.click("Add client"); await settle();
+  assert.match(await b4.page.text(), /won't be added twice/); assert.doesNotMatch(await b4.page.text(), /Client added/);
+  offline = false; await b4.page.click("Add client"); await settle(); assert.deepEqual(b4.added.map(([, args]) => args.name), ["Fern Dairy", "Fern Dairy"]);
+  await b4.page.click("Open Fern Dairy"); await settle(); assert.match(await b4.page.text(), /isn't ready to open yet/); await b4.page.click("Open Fern Dairy");
+});
+
+test("only an agency is offered clients", async () => {
+  for (const details of [{ agency: null }, { agency: undefined }]) { const b4 = agency(() => ({}), { details }); await b4.store.load("birch"); assert.doesNotMatch(await b4.page.text(), /Client/); }
+});

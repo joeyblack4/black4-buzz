@@ -176,7 +176,11 @@ export function workspaceBusinesses(rows, account, origin) {
   return { current: null, choices };
 }
 
-export function workspaceSession({ ctx, account, listen, list }) {
+/** How long a business made a moment ago may take to reach this person's sign-in, and how often to look. */
+const WORKSPACE_NEW_FOR_MS = 120_000, WORKSPACE_NEW_EVERY_MS = 5_000;
+
+/** `renew` reads the person's sign-in again, with every business they can open now. `busy` says they are typing something. */
+export function workspaceSession({ ctx, account, listen, list, renew = () => {}, busy = () => false }) {
   let reader;
   try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
   // Buzz stores a membership key (sometimes an alias), but focus and
@@ -191,9 +195,21 @@ export function workspaceSession({ ctx, account, listen, list }) {
     } catch { /* No retained session for this membership. */ }
     return selected;
   };
-  let state = {}, epoch = 0, stopped = false;
+  let state = {}, epoch = 0, stopped = false, opening = null;
   const subscribers = new Set();
   const emit = () => { for (const fn of subscribers) fn(); };
+  const settle = found => { const ending = opening; opening = null; clearTimeout(ending?.timer); ending?.done(found); };
+  const later = () => { if (!opening) return; clearTimeout(opening.timer); opening.timer = setTimeout(look, WORKSPACE_NEW_EVERY_MS); };
+  /** Black 4's servers learn of a new business one by one, so this asks quietly and renews the sign-in only once it's there. */
+  async function look() {
+    const mine = opening;
+    if (!mine) return;
+    if (Date.now() > mine.until) return settle(false);
+    const rows = await Promise.resolve().then(list).catch(() => null);
+    if (stopped || mine !== opening) return;
+    if (mine.origin !== origin() || busy()) return settle(false);
+    if (Array.isArray(rows) && rows.some(b => b?.businessId === mine.id)) renew(); else later();
+  }
   function sync(force = false) {
     const person = account(), selected = origin();
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
@@ -207,8 +223,12 @@ export function workspaceSession({ ctx, account, listen, list }) {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
       const selection = workspaceBusinesses(rows, person, selected);
+      if (opening && opening.origin !== selected) settle(false);
+      const made = opening && [selection.current, ...selection.choices].find(b => b?.businessId === opening.id);
+      if (made) selection.current = made;
       state = { ...state, ...selection, loading: false };
       emit();
+      if (made) settle(true); else later();
     }).catch(() => {
       if (id !== epoch || stopped) return;
       state = { ...state, loading: false, error: true };
@@ -224,11 +244,21 @@ export function workspaceSession({ ctx, account, listen, list }) {
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
     choose(s, business) {
       if (stopped || s !== state || account() !== s.account || origin() !== s.origin || s.current === business || !s.choices.includes(business)) return;
+      settle(false);
       state = { ...state, current: business, id: ++epoch };
       emit();
     },
+    /** Opens a business this person just made, as soon as their sign-in includes it. False when it didn't show up in time. */
+    openNew(s, businessId) {
+      if (stopped || s !== state) return Promise.resolve(false);
+      settle(false);
+      return new Promise(done => {
+        opening = { id: businessId, origin: s.origin, until: Date.now() + WORKSPACE_NEW_FOR_MS, done };
+        void look();
+      });
+    },
     reload: () => sync(true),
-    dispose() { stopped = true; ++epoch; offs.forEach(off => off?.()); subscribers.clear(); },
+    dispose() { stopped = true; ++epoch; settle(false); offs.forEach(off => off?.()); subscribers.clear(); },
   };
 }
 
@@ -384,7 +414,8 @@ export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localS
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
-  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses });
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect,
+    busy: () => { const s = scope.snapshot(); return !!s.current && resources(s).sidebar.drafting(); } });
   const workspaceTitle = "Black 4";
   // Signed out, connecting or in an unrelated community: the same rows, so the
   // card never empties or reshuffles. They open pages that say what to do, and
@@ -456,6 +487,7 @@ export function installWorkspace(ctx, options) {
           if (editing) editors.add(owner);
           else if (editors.delete(owner) && blocked) { blocked = false; emit(); }
         },
+        drafting: () => editors.size > 0,
         warn: owner => blocked && editors.has(owner),
         protectDraft() {
           if (!editors.size) return false;
@@ -769,7 +801,7 @@ export function installWorkspace(ctx, options) {
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
         company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
-          details: companyDetailsScreens(React, details, { manage: may.brand }),
+          details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
           billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };

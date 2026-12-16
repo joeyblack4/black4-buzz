@@ -6540,12 +6540,20 @@ def customer_vm_allowed_businesses():
     return allowed
 
 
+def staff_agents_allowed():
+    """Whether this host is Black 4's own: runner.json `"staffAgents": true`,
+    set by hand on a host that serves no customer. It lets an agent that acts
+    as Black 4 staff start here; every other customer-VM rule still holds."""
+    return runner().get("staffAgents") is True
+
+
 def customer_vm_principal_problem(d, s):
     """Why an agent on a dedicated customer cloud VM may not start, or None.
     Customer VMs run full-capability agents (`access: "full"`), so they must
     never start an agent whose Black 4 MCP identity resolves to Black 4 staff
     or reaches any business outside this host's declared `allowedBusinessIds`
-    in runner.json (including for `owner-only` agents)."""
+    in runner.json (including for `owner-only` agents). Black 4's own host is
+    the one exception (staff_agents_allowed)."""
     business = s.get("businessId")
     # A VM provisioned before allowedBusinessIds existed has only {"profile":"customer-vm"}: it falls back to the
     # agent's own business rather than refusing every agent (the staff check below still applies).
@@ -6558,6 +6566,7 @@ def customer_vm_principal_problem(d, s):
     data = _whoami_data(result)
     kind = data.get("kind")
     businesses = _whoami_business_ids(data)
+    if kind == "staff" and staff_agents_allowed(): return None
     if kind != "customer":
         target = business or (allowed[0] if allowed else "its business")
         return (f"This agent on a customer cloud VM would act as {kind or 'unknown'} (cross-business access), not a customer. "

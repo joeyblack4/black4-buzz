@@ -434,6 +434,33 @@ export function installWorkspace(ctx, options) {
   const offFocus = focusService?.subscribe?.(remember);
   const offSession = scope.subscribe(remember);
   remember();
+  let besideSeq = 0, disposed = false;
+  const waitBeside = options.wait ?? ((ms) => new Promise((done) => { const timer = setTimeout(done, ms); timer.unref?.(); }));
+  const isPanelShown = (want) => (options.panelShown ? options.panelShown(want) : panelShown(want));
+  // Buzz can drop the companion panel on the first navigation back to a channel
+  // (e.g. from Settings right after a plugin install, or when returning to a thread).
+  // Re-open it once the channel settles unless the panel appeared or the user moved on.
+  async function restoreBeside(attempt, channelId, target, expectedTab) {
+    for (const ms of [250, 500]) {
+      await waitBeside(ms);
+      if (disposed || attempt !== besideSeq) return;
+      if (isPanelShown(expectedTab)) return;
+      const t = nav?.snapshot?.()?.entry?.target;
+      if (t?.kind !== "conversation" || t.channelId !== channelId) return;
+      const liveRoot = t.inline || t.threadRootId || undefined;
+      const liveCross = !!(t.inline && t.inlineChannel && t.inlineChannel !== t.channelId);
+      const detailChannel = liveCross ? t.inlineChannel : t.channelId;
+      const detail = { target, ...(liveRoot ? { rootId: liveRoot } : {}), ...(liveCross ? { channelId: t.inlineChannel } : {}) };
+      try {
+        if (t.detail?.target === target) {
+          ctx.panels?.requestOpen?.({ channelId: detailChannel, ...(liveRoot ? { rootId: liveRoot } : {}), target });
+        } else {
+          const openedPanel = !liveRoot && ctx.panels?.requestOpen?.({ channelId: detailChannel, target }) === true;
+          if (!openedPanel) await nav.open({ ...t, detail }, { replace: true, focus: "preserve", sidebar: "preserve" });
+        }
+      } catch { return; }
+    }
+  }
   function beside(source, params, link) {
     remember();
     const screen = nav?.snapshot?.()?.entry?.target;
@@ -450,13 +477,22 @@ export function installWorkspace(ctx, options) {
     // Preserve the original URL so a different business still needs an explicit switch.
     const target = link ?? BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams(params);
     try {
-      if (live && !inline && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) return true;
+      if (live && !inline && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) {
+        besideSeq += 1;
+        return true;
+      }
       if (!nav?.open) return false;
+      const attempt = ++besideSeq;
+      const expectedTab = params?.tab ?? parsePanel(target)?.tab ?? null;
       const visit = nav.open({ version: 1, kind: "conversation", channelId,
         scope: location ?? { viewer: relay?.viewer, communityOrigin: origin },
         ...(inline ? { inline } : {}), ...(inlineMessage ? { inlineMessage } : {}), ...(cross ? { inlineChannel } : {}),
         detail: { target, ...(rootId ? { rootId } : {}), ...(cross ? { channelId: inlineChannel } : {}) } });
-      return Promise.resolve(visit).then(r => r === true || ["opened", "superseded"].includes(r?.status), () => false);
+      return Promise.resolve(visit).then(r => {
+        const ok = r === true || ["opened", "superseded"].includes(r?.status);
+        if ((r === true || r?.status === "opened") && expectedTab) void restoreBeside(attempt, channelId, target, expectedTab);
+        return ok;
+      }, () => false);
     } catch { return false; }
   }
   function editing(s) {
@@ -656,20 +692,21 @@ export function installWorkspace(ctx, options) {
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
-    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark));
+    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark, { tab }));
   }
   // Which side panels a person can see now: mounted, laid out and not put away.
-  const marks = new Set();
-  const panelShown = () => [...marks].some(node => node.isConnected && node.getClientRects().length > 0
+  const marks = new Map();
+  const panelShown = (want) => [...marks.entries()].some(([node, shownTab]) => (!want || shownTab === want)
+    && node.isConnected && node.getClientRects().length > 0
     && !node.closest?.('[inert], [hidden], [aria-hidden="true"]'));
-  function PanelMark() {
+  function PanelMark({ tab }) {
     const own = React.useRef(null);
     React.useEffect(() => {
       const node = own.current;
       if (!node) return undefined;
-      marks.add(node);
+      marks.set(node, tab);
       return () => marks.delete(node);
-    }, []);
+    }, [tab]);
     return h("span", { ref: own });
   }
   function Workspace({ route, navigation, compact = false, linked = false }) {
@@ -920,7 +957,7 @@ export function installWorkspace(ctx, options) {
   // Buzz keeps one order per community and account, known once it has connected there.
   function placeCard() { if (card) placeWorkspaceCardFirst(ctx.relay?.snapshot?.()?.scope); }
   const off = scope.subscribe(syncCard), offPlace = ctx.relay?.subscribe?.(placeCard);
-  const dispose = () => { off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
+  const dispose = () => { disposed = true; besideSeq += 1; off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
   try { syncCard(); } catch (error) { dispose(); throw error; }
   ctx.effect(() => dispose);
   /** What opens a job of this business, or null where this person has no Jobs to open here. Beside the

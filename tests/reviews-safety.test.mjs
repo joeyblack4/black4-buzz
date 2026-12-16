@@ -48,7 +48,7 @@ test("app-only tools are recognised by visibility and by name", () => {
   assert.deepEqual([...APP_ONLY_TOOLS.slice(0, 5)], ["decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review"]);
   assert.equal(appOnly(listed("decide_review_item")), true, "by name, even without the mark");
   assert.equal(appOnly(listed("shelve_review")), true, "by name, even without the mark");
-  for (const own of ["confirm_warehouse_definition", "change_my_profile"]) assert.equal(appOnly(listed(own)), true, `${own} is the person's own act`);
+  for (const own of ["confirm_warehouse_definition", "change_my_profile", "change_job_settings"]) assert.equal(appOnly(listed(own)), true, `${own} is the person's own act`);
   assert.equal(appOnly(listed("unshelve_review")), true, "by name, even without the mark");
   for (const operation of ["list_staff_fleet_devices", "report_staff_fleet_device"]) {
     assert.equal(appOnly(listed(operation)), true);

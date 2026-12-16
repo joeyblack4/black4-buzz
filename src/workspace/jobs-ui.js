@@ -447,6 +447,7 @@ function jobsScreens(React, store, helpers = {}) {
   const ReviewDock = typeof helpers.ReviewDock === "function" ? helpers.ReviewDock : null;
   const BrowserView = typeof helpers.BrowserView === "function" ? helpers.BrowserView : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
+  const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
   const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
 
   function useActiveConversation() {
@@ -584,6 +585,7 @@ function jobsScreens(React, store, helpers = {}) {
     onClearLinkDraft,
     onUnsaved,
     onBack,
+    onCopied,
     fromGoal = null,
     onSkills,
     openTab,
@@ -603,6 +605,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     const [confirming, setConfirming] = React.useState(false);
     const [graduating, setGraduating] = React.useState(false);
+    const [editing, setEditing] = React.useState(null); // "edit" or "copy"
     const [gradCadence, setGradCadence] = React.useState("weekly");
     const [logging, setLogging] = React.useState(false);
     const [logKind, setLogKind] = React.useState("note");
@@ -638,6 +641,7 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       setConfirming(false);
       setGraduating(false);
+      setEditing(null);
       setLogging(false);
       // Words meant for one job never turn up on another.
       setLogBody("");
@@ -786,6 +790,17 @@ function jobsScreens(React, store, helpers = {}) {
             ? h(ui.Failure, { message: fullState.error, retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) })
             : h(ui.EmptyState, { glyph: "search", title: "This job isn't here", description: "It may have been removed, or it belongs to another business.", frame: "none",
                 action: onBack || onShowList ? h(ui.Button, { size: "sm", variant: "outline", onClick: onBack ?? onShowList }, "Show all jobs") : undefined })));
+    }
+
+    // The editor takes the screen while it's open, and starts from the job as it was then.
+    if (editing && full) {
+      return h(JobEditor, { key: `${editing}:${jobId}`, businessId, job: full, copy: editing === "copy", onUnsaved, onCancel: () => setEditing(null),
+        onDone: (saved) => {
+          const copied = editing === "copy";
+          setEditing(null);
+          toast?.({ message: copied ? "Created the new job." : "Saved." });
+          if (copied && saved?.id) onCopied?.(saved);
+        } });
     }
 
     const paused = job.status === "paused";
@@ -1013,9 +1028,11 @@ function jobsScreens(React, store, helpers = {}) {
       ...(isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
       ...(isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
       ...(!isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
+      ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
     ];
-    const jobActions = h(ui.Actions, null, mainAction, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null);
+    const mayEdit = jobMayEdit(full, businessId, helpers.access);
+    const jobActions = h(ui.Actions, null, mainAction, mayEdit ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setEditing("edit") }, "Edit") : null, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null);
     const header = h(ui.PanelHeader, {
       navigation: cameFrom && openTab
         ? back(() => openTab("home", { businessId, params: { goal: fromGoal } }), "Back to goal")
@@ -1583,7 +1600,7 @@ function jobsScreens(React, store, helpers = {}) {
     const [name, setName] = React.useState(initialThread?.title ? initialThread.title.slice(0, 120) : "");
     const [instructions, setInstructions] = React.useState("");
     const [goal, setGoal] = React.useState(goalPath ?? "");
-    const [cadence, setCadence] = React.useState("weekly");
+    const [schedule, setSchedule] = React.useState(() => ({ ...jobScheduleDraft(null), way: "times", days: [1] }));
     const [asks, setAsks] = React.useState(true);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
@@ -1592,7 +1609,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     const save = async (event) => {
       event?.preventDefault?.();
-      const problem = workJobFormError({ name, instructions });
+      const problem = workJobFormError({ name, instructions }) || (kind === "recurring" ? jobScheduleFrom(schedule).problem : "");
       if (problem) { setError(problem); return; }
       setSaving(true);
       setError("");
@@ -1604,10 +1621,12 @@ function jobsScreens(React, store, helpers = {}) {
           summary: kind === "project" ? jobsNoteLine(instructions, 200).line : null,
           instructions,
           goalPaths: goal ? [goal] : [],
-          schedule: kind === "recurring" ? workSchedule(cadence) : null,
+          schedule: kind === "recurring" ? jobScheduleFrom(schedule).schedule : null,
+          ...(kind === "recurring" && schedule.way !== "none" && schedule.ends ? { endsAt: jobEndsAt(schedule.ends) } : {}),
           approval: asks ? "review" : "auto",
           sourceThreadUrl: initialThread?.url ?? null,
         });
+        if (job?.stillAsks) toast?.({ message: `The job is set up, but it still asks before acting. ${job.stillAsks}` });
         onDone?.(job);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't create the job."));
@@ -1647,18 +1666,13 @@ function jobsScreens(React, store, helpers = {}) {
           initialThread?.url
             ? h(ui.QuietLine, { glyph: "message" }, `It starts with your conversation${initialThread.channelName ? ` in #${initialThread.channelName.replace(/^#/, "")}` : ""}.`)
             : null,
+          kind === "recurring" ? h(ScheduleFields, { value: schedule, disabled: saving, onChange: setSchedule }) : null,
           h(ui.Group, null,
             h(ui.Row, { title: "Goal", trailing: h(ui.Pill, {
               label: "Goal", value: goal, placeholder: "No goal", disabled: saving, onChange: setGoal,
               options: [{ id: "", label: "No goal" }, ...goals.map((entry) => ({ id: entry.path, label: entry.title || entry.path }))],
             }) }),
-            kind === "recurring"
-              ? h(ui.Row, { title: "How often", description: "At 9:00 in the morning, your time.", trailing: h(ui.Pill, {
-                  label: "How often", value: cadence, disabled: saving, onChange: setCadence,
-                  options: WORK_CADENCES.map((entry) => ({ id: entry.id, label: entry.label })),
-                }) })
-              : null,
-            kind === "recurring"
+            kind === "recurring" && helpers.access?.manage
               ? h(ui.SwitchRow, { label: "Ask before acting", description: asks ? "Nothing goes out until you approve it in Reviews." : "It makes changes by itself. You can look back at them in Reviews.", checked: asks, disabled: saving, onCheckedChange: setAsks })
               : null),
           error ? ui.ErrorLine(error) : null,
@@ -2027,7 +2041,7 @@ function jobsScreens(React, store, helpers = {}) {
           onBack: () => {
             selectJob(null);
             keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(null) }));
-          }, onSkills: () => { selectJob(null); setView("skills"); },
+          }, onCopied: (made) => selectJob(made.id), onSkills: () => { selectJob(null); setView("skills"); },
         });
       }
       if (view === "skills") {
@@ -2177,7 +2191,7 @@ function jobsScreens(React, store, helpers = {}) {
           openTab,
           openExternal,
           onBack: narrow ? () => selectJob(null) : undefined,
-          onSkills: () => { setCreating(null); setView("skills"); },
+          onCopied: (made) => selectJob(made.id), onSkills: () => { setCreating(null); setView("skills"); },
         });
       }
       return h(ui.PanelBody, { narrow: true },

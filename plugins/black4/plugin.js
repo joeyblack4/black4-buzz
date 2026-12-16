@@ -94,7 +94,7 @@ export function mintsPass(name, args, depth = 0) {
 export const APP_ONLY_TOOLS = Object.freeze([
   "decide_review_item", "void_review", "restore_review", "shelve_review", "unshelve_review",
   "list_staff_fleet_devices", "report_staff_fleet_device",
-  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile",
+  "save_staff_subscription_account", "confirm_warehouse_definition", "change_my_profile", "change_job_settings",
 ]);
 const DECIDE_REFUSED = "Agents cannot decide, void or restore Black 4 reviews. The person decides each item in Buzz (Reviews) or in Black 4 Reviews.";
 /** Whether a listed tool is for the app only, never the model (MCP Apps
@@ -21048,7 +21048,8 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
   }
 
   /** A new recurring or project job for this business; the lists re-read so it shows at once. */
-  async function createJob(businessId, { kind = "recurring", name, summary = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null } = {}) {
+  async function createJob(businessId, { kind = "recurring", name, summary = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null,
+    skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null } = {}) {
     const isProject = kind === "project";
     const answer = await invoke("create_standing_work", {
       ...(isProject ? { kind: "project" } : {}),
@@ -21057,12 +21058,39 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
       instructions: String(instructions ?? "").trim(),
       businessIds: [businessId],
       goalPaths,
-      approval,
+      ...(skills.length ? { skills } : {}),
+      ...(contextPaths.length ? { contextPaths } : {}),
+      ...(businessNotes ? { businessNotes } : {}),
+      ...(assigneeUserId ? { assigneeUserId } : {}),
+      approval: "review",
       ...(!isProject && schedule ? { schedule } : {}),
+      ...(endsAt ? { endsAt } : {}),
       ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
     });
+    let job = answer?.job ?? null;
+    // Letting a job act without a yes is its own step, which only a person takes. If it fails the job is there and asks first.
+    if (approval === "auto" && job?.id) {
+      try { job = (await invoke("change_job_settings", { standingWorkId: job.id, expectedVersion: job.version, approval: "auto" }))?.job ?? job; }
+      catch (err) { job = { ...job, stillAsks: String(err?.message ?? err) }; }
+    }
     await loadGoals(businessId, { force: true, after: true }).catch(() => {});
-    return answer?.job ?? null;
+    return job;
+  }
+
+  /** What the person changed on one job, against the version they opened. If someone saved it first nothing is saved:
+   * the error carries the job as it is now. */
+  async function saveJob(businessId, jobId, version, changes) {
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    let answer, failure = null;
+    try { answer = await invoke("change_job_settings", { standingWorkId: jobId, expectedVersion: version, ...changes }); }
+    catch (err) { failure = err; }
+    const [fresh] = await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => null),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    if (!failure) return answer?.job ?? null;
+    const moved = /changed elsewhere/i.test(String(failure?.message ?? failure)) ? fresh?.job : null;
+    throw Object.assign(new Error(String(failure?.message ?? failure)), moved ? { fresh: moved } : {});
   }
 
   /** Pause, resume, block, or complete: the version comes from a fresh read, never from a cached list. */
@@ -21189,6 +21217,7 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
     loadJob,
     saveGoal,
     createJob,
+    saveJob,
     setJobStatus,
     graduateJob,
     setJobSendTo, setJobPrivate,
@@ -22693,6 +22722,319 @@ function activityScreens(React, store, { openCoreReview } = {}) {
   return { ActivityView };
 }
 
+// ---- Black 4 Jobs: editing a job ----
+// Pure: what the form holds, what is wrong with it, and only what changed.
+
+const JOB_DAY_NAMES = Object.freeze(["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]);
+const JOB_EVERY = Object.freeze([5, 10, 15, 30, 60, 120, 240, 360, 720, 1440]);
+const JOB_ZONES = Object.freeze(["America/Los_Angeles", "America/Denver", "America/Phoenix", "America/Chicago", "America/New_York", "America/Anchorage", "Pacific/Honolulu", "Europe/London", "Europe/Paris", "Asia/Tokyo", "Australia/Sydney", "UTC"]);
+/** Platform Control's own default, for a schedule that names no time zone. */
+const JOB_DEFAULT_ZONE = "America/Los_Angeles";
+const JOB_LIMITS = Object.freeze({ name: 160, instructions: 8000, note: 4000, skills: 20, goals: 20, files: 30 });
+
+const jobOwnZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || JOB_DEFAULT_ZONE; } catch { return JOB_DEFAULT_ZONE; } };
+const jobList = (items) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+const jobSame = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const jobSameSet = (a, b) => jobSame([...a].sort(), [...b].sort());
+
+/** "16:30" as "4:30 PM". */
+function jobClock(time) {
+  const [hour, minute] = String(time).split(":").map(Number);
+  return `${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+}
+
+/** "8am, 4:30 pm and 17:15" as ["08:00", "16:30", "17:15"]. */
+export function jobTimes(text) {
+  const times = [];
+  for (const part of String(text ?? "").split(/,|;|\n|\band\b/i).map((value) => value.trim()).filter(Boolean)) {
+    const match = /^(\d{1,2})(?::([0-5]\d))?\s*([ap])?\.?(?:m\.?)?$/i.exec(part);
+    const half = match?.[3]?.toLowerCase(), hour = Number(match?.[1]), minute = match?.[2] ?? "00";
+    if (!match || (half ? hour < 1 || hour > 12 : hour > 23)) return { problem: `"${part}" isn't a time. Write it like 9:00 AM or 4:30 PM.` };
+    if (!half && !match[2]) return { problem: `Is ${part} in the morning or the evening? Write it like ${part}:00 AM.` };
+    times.push(`${String(half ? (hour % 12) + (half === "p" ? 12 : 0) : hour).padStart(2, "0")}:${minute}`);
+  }
+  const unique = [...new Set(times)].sort();
+  if (!unique.length) return { problem: "Add at least one time, like 9:00 AM." };
+  return unique.length > 24 ? { problem: "That's more than 24 times a day. Use every so often instead." } : { times: unique };
+}
+
+/** A job's schedule as the form holds it. */
+function jobScheduleDraft(schedule, endsAt = null, zone = jobOwnZone()) {
+  return {
+    way: !schedule ? "none" : schedule.everyMinutes ? "every" : "times",
+    times: (schedule?.times ?? ["09:00"]).map(jobClock).join(", "),
+    days: schedule?.days?.length ? [...schedule.days].sort() : schedule ? [0, 1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5],
+    zone: schedule ? schedule.timezone ?? JOB_DEFAULT_ZONE : zone,
+    every: schedule?.everyMinutes ?? 60,
+    ends: jobEndsDay(endsAt),
+  };
+}
+
+/** The schedule Platform Control saves, or what is wrong with it. */
+export function jobScheduleFrom(draft) {
+  if (draft.way === "none") return { schedule: null };
+  if (draft.way === "every") return { schedule: { everyMinutes: draft.every } };
+  const read = jobTimes(draft.times);
+  if (read.problem) return read;
+  if (!draft.days.length) return { problem: "Pick at least one day." };
+  return { schedule: { times: read.times, ...(draft.days.length < 7 ? { days: [...draft.days].sort() } : {}), timezone: draft.zone } };
+}
+
+/** The last day a job runs, in the viewer's own calendar, and back. */
+function jobEndsDay(endsAt) {
+  const at = endsAt ? new Date(endsAt) : null;
+  if (!at || Number.isNaN(at.getTime())) return "";
+  return `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+}
+const jobEndsAt = (day) => day ? new Date(`${day}T23:59:59`).toISOString() : null;
+
+function jobZoneName(zone) {
+  if (zone === "UTC") return "UTC";
+  try { return new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longGeneric" }).formatToParts(new Date()).find((part) => part.type === "timeZoneName")?.value ?? zone; }
+  catch { return zone; }
+}
+function jobEveryWords(minutes) {
+  if (minutes === 1440) return "Every 24 hours";
+  if (minutes % 60) return `Every ${minutes} minutes`;
+  return minutes === 60 ? "Every hour" : `Every ${minutes / 60} hours`;
+}
+
+/** A schedule as a person says it: "Weekdays at 9:00 AM". The zone shows when it isn't the viewer's. */
+export function jobScheduleSaid(schedule, own = jobOwnZone()) {
+  if (!schedule) return "Runs only when you or an agent asks.";
+  if (schedule.everyMinutes) return `${jobEveryWords(schedule.everyMinutes)}, day and night.`;
+  const days = schedule.days?.length ? schedule.days : [0, 1, 2, 3, 4, 5, 6];
+  const when = days.length === 7 ? "Every day" : jobSame(days, [1, 2, 3, 4, 5]) ? "Weekdays" : jobSame(days, [0, 6]) ? "Weekends"
+    : days.length === 1 ? `Every ${JOB_DAY_NAMES[days[0]]}` : jobList(days.map((day) => `${JOB_DAY_NAMES[day]}s`));
+  const zone = schedule.timezone ?? JOB_DEFAULT_ZONE;
+  return `${when} at ${jobList((schedule.times ?? []).map(jobClock))}${zone === own ? "" : `, ${jobZoneName(zone)}`}.`;
+}
+
+/** What the signed-in person may do with this business's jobs. `people`: they may read who works there. */
+export function jobsAccess(account, businessId) {
+  const staff = account?.kind === "staff", row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const has = (permission) => staff || row?.admin === true || (Array.isArray(row?.permissions) && row.permissions.includes(permission));
+  return { staff, manage: has("business:manage"), people: has("users:manage"), email: String(account?.email ?? "").trim().toLowerCase() };
+}
+
+/** Who may open the editor: Platform Control checks every save again. */
+export function jobMayEdit(job, businessId, access) {
+  if (!job || !access) return false;
+  // Someone's own job: only they change what it does.
+  if (job.personal) return !!access.email && String(job.owner ?? "").trim().toLowerCase() === access.email;
+  return access.staff || (access.manage && !job.allActive && !job.shared && (job.businessIds ?? [businessId]).every((id) => id === businessId));
+}
+
+/** A job as the form holds it, for the business on screen. */
+export function jobDraft(job, businessId) {
+  return {
+    name: job.name ?? "", instructions: job.instructions ?? "",
+    schedule: jobScheduleDraft(job.schedule ?? null, job.endsAt),
+    asks: job.approval !== "auto",
+    reviewer: job.businessAssignees?.[businessId]?.userId || job.assigneeUserId || "",
+    goals: [...(job.goalPaths ?? [])], skills: (job.skills ?? []).map((skill) => skill?.name ?? skill),
+    files: [...(job.contextPaths ?? [])], ownFiles: [...(job.businessContextPaths?.[businessId] ?? [])],
+    note: job.businessNotes?.[businessId] ?? "",
+  };
+}
+
+export function jobDraftProblem(draft, { recurring = true } = {}) {
+  const basics = workJobFormError(draft);
+  if (basics) return basics;
+  if (draft.instructions.length > JOB_LIMITS.instructions) return "Keep the instructions under 8,000 characters. Put the rest in a file the job reads.";
+  if (draft.note.length > JOB_LIMITS.note) return "Keep the note under 4,000 characters.";
+  return recurring ? jobScheduleFrom(draft.schedule).problem ?? "" : "";
+}
+
+/** Only what the person changed, as change_job_settings takes it. A job for several businesses keeps its reviewer,
+ * note and added files to the one on screen. */
+export function jobChanges(job, draft, businessId) {
+  const from = jobDraft(job, businessId), changes = {};
+  const several = !!job.allActive || (job.businessIds ?? []).length > 1;
+  if (draft.name.trim() !== from.name) changes.name = draft.name.trim();
+  if (draft.instructions.trim() !== from.instructions.trim()) changes.instructions = draft.instructions.trim();
+  if (draft.asks !== from.asks) changes.approval = draft.asks ? "review" : "auto";
+  if (!jobSameSet(draft.goals, from.goals)) changes.goalPaths = draft.goals;
+  if (!jobSameSet(draft.skills, from.skills)) changes.skills = draft.skills;
+  if (!jobSameSet(draft.files, from.files)) changes.contextPaths = draft.files;
+  if (!jobSameSet(draft.ownFiles, from.ownFiles)) changes.businessContextPaths = { [businessId]: draft.ownFiles };
+  if (draft.note.trim() !== from.note.trim()) changes.businessNotes = { [businessId]: draft.note.trim() };
+  if (draft.reviewer !== from.reviewer) {
+    const own = !!job.businessAssignees?.[businessId]?.userId;
+    if (own || several) changes.businessAssignees = { [businessId]: draft.reviewer };
+    if (!several && (!own || !draft.reviewer)) changes.assigneeUserId = draft.reviewer || null;
+  }
+  if (job.kind !== "project" && !jobSame(draft.schedule, from.schedule)) {
+    const { schedule } = jobScheduleFrom(draft.schedule);
+    const { ends, ...shape } = draft.schedule, { ends: hadEnds, ...hadShape } = from.schedule;
+    if (schedule !== undefined && !jobSame(shape, hadShape)) changes.schedule = schedule;
+    if (ends !== hadEnds) changes.endsAt = jobEndsAt(ends);
+  }
+  return changes;
+}
+
+const JOB_FIELD_WORDS = Object.freeze({ name: "the name", instructions: "the instructions", schedule: "the schedule", endsAt: "the last day", approval: "whether it asks first", goalPaths: "the goals", skills: "the skills",
+  contextPaths: "the files", businessContextPaths: "the files", businessNotes: "the note", assigneeUserId: "the reviewer", businessAssignees: "the reviewer" });
+
+/** Someone saved this job first. Saving again puts these changes over theirs, so name what both changed. */
+export function jobConflictWords(base, fresh, changes, businessId) {
+  const theirs = fresh ? jobChanges(base, jobDraft(fresh, businessId), businessId) : {};
+  const both = [...new Set(Object.keys(changes).filter((field) => field in theirs).map((field) => JOB_FIELD_WORDS[field] ?? field))];
+  return both.length ? `Someone else just changed this job, including ${jobList(both)}. Save again to replace theirs with yours.`
+    : "Someone else just changed this job. Your changes don't touch theirs, so you can save again.";
+}
+
+/** A new job set up like this one. It asks first, whatever the first one does, and a person starts it. */
+const jobCopyDraft = (job, businessId) => ({ ...jobDraft(job, businessId), name: `${job.name ?? "Job"} (copy)`.slice(0, JOB_LIMITS.name), asks: true });
+
+/** A draft as createJob takes it. */
+function jobNewFields(draft, businessId, { kind = "recurring" } = {}) {
+  const recurring = kind !== "project", files = [...new Set([...draft.files, ...draft.ownFiles])];
+  return { kind, name: draft.name, instructions: draft.instructions, goalPaths: draft.goals, approval: draft.asks ? "review" : "auto",
+    schedule: recurring ? jobScheduleFrom(draft.schedule).schedule ?? null : null,
+    ...(recurring && draft.schedule.ends ? { endsAt: jobEndsAt(draft.schedule.ends) } : {}),
+    ...(draft.skills.length ? { skills: draft.skills } : {}), ...(files.length ? { contextPaths: files } : {}),
+    ...(draft.reviewer ? { assigneeUserId: draft.reviewer } : {}),
+    ...(draft.note.trim() ? { businessNotes: { [businessId]: draft.note.trim() } } : {}) };
+}
+
+// ---- Black 4 Jobs: the form a person edits or copies a job with ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+/** `helpers`: contextStore (the files a job can read), peopleStore (who can review), access ({ staff, manage, email }). */
+function jobEditScreens(React, store, helpers = {}) {
+  const h = React.createElement, ui = buzzUi(React);
+  const context = helpers.contextStore ?? null, people = helpers.peopleStore ?? null, access = helpers.access ?? null;
+
+  function useStore(other) {
+    const [, tick] = React.useState(0);
+    React.useEffect(() => other?.subscribe?.(() => tick((n) => n + 1)), []);
+  }
+
+  /** When a job runs: set times on chosen days, every so often, or only when asked. */
+  function ScheduleFields({ value, onChange, disabled }) {
+    const set = (change) => onChange({ ...value, ...change });
+    const own = jobOwnZone(), read = jobScheduleFrom(value);
+    const zones = [...new Set([own, value.zone, ...JOB_ZONES])];
+    const every = [...new Set([...JOB_EVERY, value.every])].sort((a, b) => a - b);
+    const toggle = (day) => set({ days: value.days.includes(day) ? value.days.filter((other) => other !== day) : [...value.days, day].sort() });
+    return h(ui.Stack, { gap: 4 },
+      h(ui.SegmentedField, { label: "When it runs", value: value.way, disabled, onChange: (way) => set({ way }),
+        items: [{ value: "times", label: "Set times" }, { value: "every", label: "Every so often" }, { value: "none", label: "When asked" }] }),
+      value.way === "times" ? h(ui.TextField, { label: "Times", rows: 1, value: value.times, disabled, onChange: (times) => set({ times }), placeholder: "9:00 AM, 4:30 PM", description: "Put a comma between times." }) : null,
+      value.way === "times" ? h(ui.ChipRow, null, ...JOB_DAY_NAMES.map((name, day) =>
+        h(ui.Button, { key: name, size: "sm", variant: value.days.includes(day) ? "prominent" : "outline", disabled, "aria-label": name, "aria-pressed": value.days.includes(day), onClick: () => toggle(day) }, name.slice(0, 3)))) : null,
+      value.way === "none" ? null : h(ui.Group, null,
+        value.way === "every"
+          ? h(ui.Row, { title: "How often", trailing: h(ui.Pill, { label: "How often", value: String(value.every), disabled, onChange: (id) => set({ every: Number(id) }), options: every.map((minutes) => ({ id: String(minutes), label: jobEveryWords(minutes) })) }) })
+          : h(ui.Row, { title: "Time zone", trailing: h(ui.Pill, { label: "Time zone", value: value.zone, disabled, onChange: (zone) => set({ zone }), options: zones.map((zone) => ({ id: zone, label: jobZoneName(zone), detail: zone === own ? "Yours" : undefined })) }) }),
+        h(ui.Row, { title: "Last day", description: value.ends ? "It stops after this day." : "Leave empty to keep it going.",
+          trailing: h(ui.Input, { type: "date", controlSize: "sm", width: "10rem", value: value.ends, disabled, "aria-label": "Last day", onChange: (event) => set({ ends: event.target.value }) }) })),
+      read.problem ? ui.ErrorLine(read.problem) : ui.Line(jobScheduleSaid(read.schedule)));
+  }
+
+  /** The things a job names, each with a way off, and one way to add another. */
+  function Picked({ title, subtitle, empty, items, options, addLabel, full, disabled, onAdd, onRemove }) {
+    const left = options.filter((option) => !items.some((item) => item.id === option.id));
+    return h(ui.Stack, { gap: 2 },
+      h(ui.SectionTitle, { title, subtitle }),
+      items.length ? h(ui.Group, null, ...items.map((item) => h(ui.Row, { key: item.id, title: item.label, description: item.detail,
+        trailing: h(ui.IconButton, { label: `Remove ${item.label}`, glyph: "x", disabled, onClick: () => onRemove(item.id) }) }))) : ui.Line(empty),
+      left.length && !full ? h(ui.Actions, null, h(ui.Pill, { label: addLabel, placeholder: addLabel, value: "", disabled, options: left, onChange: onAdd })) : null);
+  }
+
+  /** `copy`: a new job that starts as this one. `done(job)` gets the saved job. */
+  function JobEditor({ businessId, job, copy = false, onDone, onCancel, onUnsaved }) {
+    useWorkStore(React, store);
+    useStore(context);
+    useStore(people);
+    const [base] = React.useState(job);
+    const [version, setVersion] = React.useState(job.version);
+    const [draft, setDraft] = React.useState(() => copy ? jobCopyDraft(job, businessId) : jobDraft(job, businessId));
+    const [typing, setTyping] = React.useState(false);
+    const [saving, setSaving] = React.useState(false), [error, setError] = React.useState("");
+    const set = (change) => setDraft((now) => ({ ...now, ...change }));
+    const recurring = base.kind !== "project", several = !copy && (!!base.allActive || (base.businessIds ?? []).length > 1);
+    const changes = copy ? null : jobChanges(base, draft, businessId), unread = recurring && !!jobScheduleFrom(draft.schedule).problem, changed = copy || unread || Object.keys(changes).length > 0;
+    useUnsavedText(React, onUnsaved, changed);
+    React.useEffect(() => {
+      void store.loadSkills(businessId).catch(() => {});
+      void context?.loadBusiness?.(businessId)?.catch?.(() => {});
+      if (access?.people) void people?.loadPeople?.(businessId);
+    }, [businessId]);
+
+    const goals = Array.isArray(store.goals(businessId).data?.goals) ? store.goals(businessId).data.goals : [];
+    const known = store.skills(businessId).data, skills = [...(known?.ownSkills ?? []), ...(known?.teamSkills ?? []), ...(known?.skills ?? [])];
+    const off = (name) => { const skill = skills.find((entry) => entry.name === name); return skill && skill.state !== "on" ? (skill.state === "waiting" ? "Waiting for a tool" : "Off for this business") : undefined; };
+    const documents = (context?.businessState?.(businessId)?.documents ?? []).filter((doc) => doc?.path && (access?.staff || !contextIsInternal(doc)));
+    const fileLabel = (path) => documents.find((doc) => doc.path === path)?.title || path;
+    const members = people?.stateOf?.(businessId)?.people?.memberships ?? [];
+    const team = members.filter((member) => member.status === "active" && !member.agent && member.workosUserId).map((member) => ({ id: member.workosUserId, label: member.name?.trim() || member.email, detail: member.name?.trim() ? member.email : undefined }));
+    const saved = base.businessAssignees?.[businessId] ?? (base.assigneeUserId ? { userId: base.assigneeUserId, name: base.assigneeName, email: base.assigneeEmail } : null);
+    const reviewers = [{ id: "", label: "Nobody in particular" }, ...team,
+      ...(saved?.userId && !team.some((person) => person.id === saved.userId) ? [{ id: saved.userId, label: saved.name || saved.email || "The person set now" }] : []),
+      ...(team.length ? [] : [{ id: "me", label: "Me" }]), { id: "?", label: "Someone else…" }];
+    const fileIds = [...new Set([...draft.files, ...draft.ownFiles])];
+    const mayLetGo = !base.personal && !!(access?.staff || access?.manage), letsGo = !draft.asks && (copy || base.approval !== "auto");
+    const problem = jobDraftProblem(draft, { recurring }) || (typing && !draft.reviewer.includes("@") ? "Enter the reviewer's email." : "");
+
+    const save = async (event) => {
+      event?.preventDefault?.();
+      if (saving) return;
+      if (problem) { setError(problem); return; }
+      if (!changed) { onCancel?.(); return; }
+      setSaving(true);
+      setError("");
+      try {
+        onDone?.(copy ? await store.createJob(businessId, jobNewFields(draft, businessId, { kind: base.kind })) : await store.saveJob(businessId, base.id, version, changes));
+      } catch (err) {
+        if (err?.fresh) { setVersion(err.fresh.version); setError(jobConflictWords(base, err.fresh, changes, businessId)); }
+        else setError(String(err?.message ?? err ?? "Black 4 couldn't save this job."));
+      } finally { setSaving(false); }
+    };
+
+    return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: h(ui.BackButton, { label: copy ? "Back to the job" : "Back without saving", onClick: onCancel }), hideTrailing: true }) },
+      h(ui.PanelBody, { narrow: true },
+        h(ui.Stack, { as: "form", gap: "section", onSubmit: save },
+          h(ui.Stack, { gap: 4 },
+            h(ui.TitleBlock, { title: copy ? "Copy this job" : "Edit job", subtitle: copy ? "A new job with the same setup. Change what's different." : undefined }),
+            several ? h(ui.Notice, { title: "This job runs for other businesses too" }, ui.Line("The reviewer, the note and files you add are for this business alone. Everything else changes for all of them.")) : null,
+            h(ui.TextField, { label: "Name", rows: 1, maxLength: JOB_LIMITS.name, value: draft.name, disabled: saving, onChange: (name) => set({ name }) }),
+            h(ui.TextField, { label: recurring ? "What should the agent do each time?" : "What needs to get done?", rows: 8, maxLength: JOB_LIMITS.instructions, value: draft.instructions, disabled: saving, onChange: (instructions) => set({ instructions }) })),
+          recurring ? h(ScheduleFields, { value: draft.schedule, disabled: saving, onChange: (schedule) => set({ schedule }) }) : null,
+          h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Who signs off" }),
+            h(ui.Group, null,
+              h(ui.Row, { title: "Reviewer", description: "Its Reviews go to them first.", trailing: h(ui.Pill, { label: "Reviewer", value: typing ? "?" : draft.reviewer, disabled: saving, options: reviewers,
+                onChange: (id) => { setTyping(id === "?"); set({ reviewer: id === "?" ? "" : id }); } }) }),
+              typing ? h(ui.Row, { title: "Their email", trailing: h(ui.Input, { controlSize: "sm", type: "email", value: draft.reviewer, disabled: saving, placeholder: "name@company.com", "aria-label": "Reviewer's email", onChange: (event) => set({ reviewer: event.target.value.trim() }) }) }) : null,
+              mayLetGo ? h(ui.SwitchRow, { label: "Ask before acting", checked: draft.asks, disabled: saving, onCheckedChange: (asks) => set({ asks }),
+                description: draft.asks ? "Nothing goes out until someone approves it in Reviews." : "It makes changes by itself. You can look back at them in Reviews." }) : null),
+            letsGo ? h(ui.Notice, { title: "It won't ask anyone first" }, ui.Line("Once you save, an agent running this job can publish and change things in your tools without a yes. You can turn asking back on at any time.")) : null),
+          h(ui.Stack, { gap: 2 },
+            h(ui.SectionTitle, { title: "Goals", subtitle: goals.length ? "Its results count toward these." : undefined }),
+            goals.length ? h(ui.ListGroup, null, ...goals.map((goal) => {
+              const on = draft.goals.includes(goal.path), flip = () => { if (!saving) set({ goals: on ? draft.goals.filter((path) => path !== goal.path) : [...draft.goals, goal.path] }); };
+              return h(ui.SelectRow, { key: goal.path, title: goal.title || goal.path, picked: on, pickLabel: `Work toward ${goal.title || goal.path}`, onPick: flip, onOpen: flip });
+            })) : ui.Line("There are no goals yet.")),
+          h(Picked, { title: "Skills", subtitle: "How-to guides the agent follows.", empty: "None. The agent works from the instructions alone.", addLabel: "Add a skill", disabled: saving, full: draft.skills.length >= JOB_LIMITS.skills,
+            items: draft.skills.map((name) => ({ id: name, label: name, detail: off(name) })), options: [...new Map(skills.map((skill) => [skill.name, { id: skill.name, label: skill.name, detail: off(skill.name) }])).values()].sort((a, b) => a.label.localeCompare(b.label)),
+            onAdd: (name) => set({ skills: [...draft.skills, name] }), onRemove: (name) => set({ skills: draft.skills.filter((other) => other !== name) }) }),
+          h(Picked, { title: "Files to read", subtitle: "From Context, read in full on every run.", empty: "None yet.", addLabel: "Add a file", disabled: saving, full: fileIds.length >= JOB_LIMITS.files,
+            items: fileIds.map((path) => ({ id: path, label: fileLabel(path), detail: fileLabel(path) === path ? undefined : path })), options: documents.map((doc) => ({ id: doc.path, label: doc.title || doc.path, detail: doc.title ? doc.path : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+            onAdd: (path) => set(several ? { ownFiles: [...draft.ownFiles, path] } : { files: [...draft.files, path] }),
+            onRemove: (path) => set({ files: draft.files.filter((other) => other !== path), ownFiles: draft.ownFiles.filter((other) => other !== path) }) }),
+          h(ui.TextField, { label: "Note for this business", optional: true, rows: 3, maxLength: JOB_LIMITS.note, value: draft.note, disabled: saving, onChange: (note) => set({ note }), description: "Anything the agent should know that isn't in the instructions." }),
+          h(ui.Stack, { gap: 2 },
+            error ? ui.ErrorLine(error) : null,
+            h(ui.Actions, null,
+              h(ui.Button, { variant: "prominent", loading: saving, disabled: !changed, onClick: save }, copy ? "Create job" : letsGo ? "Save and let it act" : "Save"),
+              h(ui.Button, { variant: "outline", disabled: saving, onClick: onCancel }, "Cancel"))))));
+  }
+
+  return { JobEditor, ScheduleFields };
+}
+
 // ---- Black 4 Jobs & Skills: Buzz UI kit screens ------------------------------
 // Ongoing and recurring jobs for the business (living brief, embedded live Buzz
 // threads, reviews, reports, pause/resume, and skill folders). Drawn strictly
@@ -23142,6 +23484,7 @@ function jobsScreens(React, store, helpers = {}) {
   const ReviewDock = typeof helpers.ReviewDock === "function" ? helpers.ReviewDock : null;
   const BrowserView = typeof helpers.BrowserView === "function" ? helpers.BrowserView : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
+  const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
   const agentAvatar = (agent) => agent ? h(ui.Avatar, { name: agent.name, picture: agent.picture, shape: "squircle", label: agent.name }) : null;
 
   function useActiveConversation() {
@@ -23279,6 +23622,7 @@ function jobsScreens(React, store, helpers = {}) {
     onClearLinkDraft,
     onUnsaved,
     onBack,
+    onCopied,
     fromGoal = null,
     onSkills,
     openTab,
@@ -23298,6 +23642,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     const [confirming, setConfirming] = React.useState(false);
     const [graduating, setGraduating] = React.useState(false);
+    const [editing, setEditing] = React.useState(null); // "edit" or "copy"
     const [gradCadence, setGradCadence] = React.useState("weekly");
     const [logging, setLogging] = React.useState(false);
     const [logKind, setLogKind] = React.useState("note");
@@ -23333,6 +23678,7 @@ function jobsScreens(React, store, helpers = {}) {
     React.useEffect(() => {
       setConfirming(false);
       setGraduating(false);
+      setEditing(null);
       setLogging(false);
       // Words meant for one job never turn up on another.
       setLogBody("");
@@ -23481,6 +23827,17 @@ function jobsScreens(React, store, helpers = {}) {
             ? h(ui.Failure, { message: fullState.error, retry: () => void store.loadJob(businessId, jobId, { force: true }).catch(() => {}) })
             : h(ui.EmptyState, { glyph: "search", title: "This job isn't here", description: "It may have been removed, or it belongs to another business.", frame: "none",
                 action: onBack || onShowList ? h(ui.Button, { size: "sm", variant: "outline", onClick: onBack ?? onShowList }, "Show all jobs") : undefined })));
+    }
+
+    // The editor takes the screen while it's open, and starts from the job as it was then.
+    if (editing && full) {
+      return h(JobEditor, { key: `${editing}:${jobId}`, businessId, job: full, copy: editing === "copy", onUnsaved, onCancel: () => setEditing(null),
+        onDone: (saved) => {
+          const copied = editing === "copy";
+          setEditing(null);
+          toast?.({ message: copied ? "Created the new job." : "Saved." });
+          if (copied && saved?.id) onCopied?.(saved);
+        } });
     }
 
     const paused = job.status === "paused";
@@ -23708,9 +24065,11 @@ function jobsScreens(React, store, helpers = {}) {
       ...(isProject && !done ? [{ label: blocked ? "No longer stuck" : "Mark as stuck", onSelect: () => change(blocked ? "active" : "blocked") }] : []),
       ...(isProject && !graduating ? [{ label: "Repeat on a schedule", onSelect: () => setGraduating(true) }] : []),
       ...(!isProject && !paused ? [{ label: "Pause", onSelect: () => setConfirming(true), tone: "danger" }] : []),
+      ...(full && helpers.access?.manage ? [{ label: "Copy this job", onSelect: () => setEditing("copy") }] : []),
       ...(openExternal ? [{ label: "Open on the web", onSelect: () => openExternal(workWebUrl(businessId, { jobId })) }] : []),
     ];
-    const jobActions = h(ui.Actions, null, mainAction, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null);
+    const mayEdit = jobMayEdit(full, businessId, helpers.access);
+    const jobActions = h(ui.Actions, null, mainAction, mayEdit ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => setEditing("edit") }, "Edit") : null, moreActions.length ? h(ui.Menu, { label: "More job actions", items: moreActions, variant: "ghost" }) : null);
     const header = h(ui.PanelHeader, {
       navigation: cameFrom && openTab
         ? back(() => openTab("home", { businessId, params: { goal: fromGoal } }), "Back to goal")
@@ -24278,7 +24637,7 @@ function jobsScreens(React, store, helpers = {}) {
     const [name, setName] = React.useState(initialThread?.title ? initialThread.title.slice(0, 120) : "");
     const [instructions, setInstructions] = React.useState("");
     const [goal, setGoal] = React.useState(goalPath ?? "");
-    const [cadence, setCadence] = React.useState("weekly");
+    const [schedule, setSchedule] = React.useState(() => ({ ...jobScheduleDraft(null), way: "times", days: [1] }));
     const [asks, setAsks] = React.useState(true);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
@@ -24287,7 +24646,7 @@ function jobsScreens(React, store, helpers = {}) {
 
     const save = async (event) => {
       event?.preventDefault?.();
-      const problem = workJobFormError({ name, instructions });
+      const problem = workJobFormError({ name, instructions }) || (kind === "recurring" ? jobScheduleFrom(schedule).problem : "");
       if (problem) { setError(problem); return; }
       setSaving(true);
       setError("");
@@ -24299,10 +24658,12 @@ function jobsScreens(React, store, helpers = {}) {
           summary: kind === "project" ? jobsNoteLine(instructions, 200).line : null,
           instructions,
           goalPaths: goal ? [goal] : [],
-          schedule: kind === "recurring" ? workSchedule(cadence) : null,
+          schedule: kind === "recurring" ? jobScheduleFrom(schedule).schedule : null,
+          ...(kind === "recurring" && schedule.way !== "none" && schedule.ends ? { endsAt: jobEndsAt(schedule.ends) } : {}),
           approval: asks ? "review" : "auto",
           sourceThreadUrl: initialThread?.url ?? null,
         });
+        if (job?.stillAsks) toast?.({ message: `The job is set up, but it still asks before acting. ${job.stillAsks}` });
         onDone?.(job);
       } catch (err) {
         setError(String(err?.message ?? err ?? "Black 4 couldn't create the job."));
@@ -24342,18 +24703,13 @@ function jobsScreens(React, store, helpers = {}) {
           initialThread?.url
             ? h(ui.QuietLine, { glyph: "message" }, `It starts with your conversation${initialThread.channelName ? ` in #${initialThread.channelName.replace(/^#/, "")}` : ""}.`)
             : null,
+          kind === "recurring" ? h(ScheduleFields, { value: schedule, disabled: saving, onChange: setSchedule }) : null,
           h(ui.Group, null,
             h(ui.Row, { title: "Goal", trailing: h(ui.Pill, {
               label: "Goal", value: goal, placeholder: "No goal", disabled: saving, onChange: setGoal,
               options: [{ id: "", label: "No goal" }, ...goals.map((entry) => ({ id: entry.path, label: entry.title || entry.path }))],
             }) }),
-            kind === "recurring"
-              ? h(ui.Row, { title: "How often", description: "At 9:00 in the morning, your time.", trailing: h(ui.Pill, {
-                  label: "How often", value: cadence, disabled: saving, onChange: setCadence,
-                  options: WORK_CADENCES.map((entry) => ({ id: entry.id, label: entry.label })),
-                }) })
-              : null,
-            kind === "recurring"
+            kind === "recurring" && helpers.access?.manage
               ? h(ui.SwitchRow, { label: "Ask before acting", description: asks ? "Nothing goes out until you approve it in Reviews." : "It makes changes by itself. You can look back at them in Reviews.", checked: asks, disabled: saving, onCheckedChange: setAsks })
               : null),
           error ? ui.ErrorLine(error) : null,
@@ -24722,7 +25078,7 @@ function jobsScreens(React, store, helpers = {}) {
           onBack: () => {
             selectJob(null);
             keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(null) }));
-          }, onSkills: () => { selectJob(null); setView("skills"); },
+          }, onCopied: (made) => selectJob(made.id), onSkills: () => { selectJob(null); setView("skills"); },
         });
       }
       if (view === "skills") {
@@ -24872,7 +25228,7 @@ function jobsScreens(React, store, helpers = {}) {
           openTab,
           openExternal,
           onBack: narrow ? () => selectJob(null) : undefined,
-          onSkills: () => { setCreating(null); setView("skills"); },
+          onCopied: (made) => selectJob(made.id), onSkills: () => { setCreating(null); setView("skills"); },
         });
       }
       return h(ui.PanelBody, { narrow: true },
@@ -34664,10 +35020,12 @@ export function workspaceCall(scope, current, invoke) {
       if (!scope.valid(current)) throw stale();
       return catalog;
     }
-    if (name === "update_standing_work" || name === "record_job_activity") {
+    if (name === "update_standing_work" || name === "change_job_settings" || name === "record_job_activity") {
       if (!jobs.has(args.standingWorkId)) throw stale();
+      // What is written for one business is written for the one on screen.
+      for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "create_standing_work") {
-      if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId) throw stale();
+      if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {
       const ownBiz = args.ownedBy === businessId && !args.team;
       const ownTeam = typeof args.team === "string" && knownTeams.has(args.team) && !args.ownedBy;
@@ -35098,7 +35456,7 @@ export function installWorkspace(ctx, options) {
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobsAccess(s.account, businessId), ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,

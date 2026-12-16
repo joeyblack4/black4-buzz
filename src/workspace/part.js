@@ -4,7 +4,7 @@ const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["roadmap", "Roadmap", "route"],
+  ["roadmap", "Roadmap", "route"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -137,8 +137,8 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-/** Navigation policy for a selected business. Membership opens every
- * destination. Future per-view rules can read the membership's permissions.
+/** Navigation policy for a selected business. Membership opens all seven
+ * destinations. Future per-view rules can read the membership's permissions.
  * The separate access-management screen needs an admin. The API authorizes
  * each read and write independently. */
 export function workspaceCanSee(account, businessId, view) {
@@ -235,8 +235,7 @@ export function workspaceSession({ ctx, account, listen, list }) {
   };
 }
 
-const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
-  "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources"]);
+const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
@@ -244,12 +243,6 @@ export function workspaceCall(scope, current, invoke) {
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
     if (name === "list_businesses") return { businesses: [current.current] };
-    // Black 4's own list of connectors: it belongs to no business and takes no input.
-    if (name === "list_integration_catalog") {
-      const catalog = await invoke(name, {});
-      if (!scope.valid(current)) throw stale();
-      return catalog;
-    }
     if (name === "update_standing_work" || name === "record_job_activity") {
       if (!jobs.has(args.standingWorkId)) throw stale();
     } else if (name === "create_standing_work") {
@@ -358,16 +351,7 @@ export function installWorkspace(ctx, options) {
   };
   const agents = workAgentDirectory(ctx);
   const nameOf = key => session()?.profiles?.snapshot?.().get(key);
-  const stores = new WeakMap(), signIns = new WeakMap(), signInsByPerson = new Map();
-  // A sign-in under way in the browser belongs to the person, not to one visit: it carries on when their session refreshes.
-  const pendingSignIns = s => {
-    if (!signIns.has(s)) {
-      const person = JSON.stringify([s.account?.kind, s.account?.email, s.origin]);
-      if (!signInsByPerson.has(person)) signInsByPerson.set(person, new Map());
-      signIns.set(s, signInsByPerson.get(person));
-    }
-    return signIns.get(s);
-  };
+  const stores = new WeakMap();
   function resources(s) {
     if (!stores.has(s)) {
       const invoke = workspaceCall(scope, s, call);
@@ -401,7 +385,7 @@ export function installWorkspace(ctx, options) {
       let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
         invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
-        context, team: teamTabStore(invoke), tools: toolsTabStore(invoke, { pending: pendingSignIns(s) }),
+        context, team: teamTabStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -628,7 +612,7 @@ export function installWorkspace(ctx, options) {
 
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, tools, sidebar } = resources(s);
+    const { work, context, reviews, reports, team, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -657,7 +641,6 @@ export function installWorkspace(ctx, options) {
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
-        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
     }, [s]);
@@ -705,7 +688,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
+      return ["home", "jobs", "roadmap"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
     }
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
@@ -755,7 +738,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

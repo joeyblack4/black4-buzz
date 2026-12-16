@@ -2728,6 +2728,12 @@ export function apply(ctx) {
 // working, and Platform Control's tools only grow, so an older Core still works.
 // The clock is kept on the device, by installed revision, so a restart neither
 // resets it nor forgives it.
+//
+// A Core on staging (src/updates/stock.js) gets a quieter notice: staging
+// builds land many times a day, so nothing turns overdue and nothing is kept
+// on the device. The notice shows on launch and when a build appears; once
+// closed it comes back only for a newer build, and no sooner than the usual
+// hour. The Settings row lists what changed.
 
 export const UPDATE_SEEN_KEY = "ai.black4.update-seen";
 /** How often the watch asks Buzz to look for a new release itself. */
@@ -2738,6 +2744,26 @@ export const UPDATE_OVERDUE_REMIND_MS = 15 * 60 * 1000;
 /** From the first sight of an update on this device to the more frequent reminders. */
 export const UPDATE_GRACE_MS = 24 * 60 * 60 * 1000;
 
+/** A staging candidate's "what's new" ({ changes, more }), or null. */
+function stagingOf(candidate) {
+  const staging = candidate?.staging;
+  if (!staging || !Array.isArray(staging.changes)) return null;
+  return { changes: staging.changes, more: Number.isSafeInteger(staging.more) && staging.more > 0 ? staging.more : 0 };
+}
+
+/** Buzz's notices take only text, so the notice counts the changes and
+ * Settings lists them, each linked to its pull request. */
+export function stagingNotice(label, staging) {
+  const count = staging.changes.length + staging.more;
+  return {
+    title: "Staging update ready",
+    description: count
+      ? `A newer staging build of ${label} is ready with ${count} ${count === 1 ? "change" : "changes"}. See what's new in Black 4 Settings.`
+      : `A newer staging build of ${label} is ready. Fixes and tidy-up.`,
+    actions: [{ id: "update", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
+  };
+}
+
 /**
  * The update watch for one activation. `updates` is Buzz's
  * pluginInstaller.updates for this plugin, `notices` its notices service;
@@ -2746,9 +2772,10 @@ export const UPDATE_GRACE_MS = 24 * 60 * 60 * 1000;
  */
 export function createUpdateWatch({ pluginId, updates, notices, storage, label = "Black 4 Core", deferInitialNotice = false, now = () => Date.now(), timers = globalThis, onChange = () => {} }) {
   const seenKey = pluginId === "ai.black4" ? UPDATE_SEEN_KEY : `${pluginId}.update-seen`;
-  let pending = null; // { token, installed, candidate, since }
+  let pending = null; // { token, installed, candidate, since, staging? }
   let showing = null; // AbortController of the notice on screen
   let closedAt = null;
+  let closedCandidate = null; // the revision the last closed notice offered
   let remindTimer = null;
   let graceTimer = null; // fires when the day is up, so the reminder turns urgent
   let checkTimer = null;
@@ -2762,7 +2789,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
   };
   const writeSeen = (value) => { try { storage?.setItem(seenKey, JSON.stringify(value)); } catch {} };
 
-  const overdue = () => Boolean(pending) && now() - pending.since >= UPDATE_GRACE_MS;
+  const overdue = () => Boolean(pending) && !pending.staging && now() - pending.since >= UPDATE_GRACE_MS;
 
   /** Reads Buzz's update snapshot. Only a candidate for this plugin counts:
    * its absence is not proof of being current, so the clock is kept. */
@@ -2774,13 +2801,21 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
       if (pending) { pending = null; hide(); disarmGrace(); onChange(); }
       return;
     }
-    const seen = readSeen();
-    // Out of date since the first update seen for this installed revision: a
-    // newer release on top of an ignored one does not restart the clock.
-    const since = seen && seen.installed === candidate.installedRevision ? seen.since : now();
-    if (!seen || seen.installed !== candidate.installedRevision) writeSeen({ installed: candidate.installedRevision, since });
-    const changed = !pending || pending.candidate !== candidate.candidateRevision || pending.token !== candidate.token;
-    pending = { token: candidate.token, installed: candidate.installedRevision, candidate: candidate.candidateRevision, since };
+    const staging = stagingOf(candidate);
+    let since;
+    if (staging) {
+      // Staging keeps no overdue clock, on the device or off it.
+      since = pending?.staging && pending.installed === candidate.installedRevision ? pending.since : now();
+    } else {
+      const seen = readSeen();
+      // Out of date since the first update seen for this installed revision: a
+      // newer release on top of an ignored one does not restart the clock.
+      since = seen && seen.installed === candidate.installedRevision ? seen.since : now();
+      if (!seen || seen.installed !== candidate.installedRevision) writeSeen({ installed: candidate.installedRevision, since });
+    }
+    const changed = !pending || pending.candidate !== candidate.candidateRevision || pending.token !== candidate.token
+      || Boolean(pending.staging) !== Boolean(staging) || (staging && pending.installed !== candidate.installedRevision);
+    pending = { token: candidate.token, installed: candidate.installedRevision, candidate: candidate.candidateRevision, since, ...(staging ? { staging } : {}) };
     if (changed) onChange();
     armGrace();
     schedule();
@@ -2792,7 +2827,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
   const disarmGrace = () => { if (graceTimer) { timers.clearTimeout(graceTimer); graceTimer = null; } };
   const armGrace = () => {
     disarmGrace();
-    if (stopped || !pending || overdue()) return;
+    if (stopped || !pending || pending.staging || overdue()) return;
     const wait = pending.since + UPDATE_GRACE_MS - now();
     graceTimer = timers.setTimeout(() => {
       graceTimer = null;
@@ -2822,8 +2857,9 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     const controller = new AbortController();
     showing = controller;
     let shown;
+    const offered = pending.candidate;
     try {
-      shown = notices.show({
+      shown = notices.show(pending.staging ? stagingNotice(label, pending.staging) : {
         title: `Update ${label}${late ? " now" : ""}`,
         description: `A new version of ${label} is ready. Update now so you and your team work on the same version. It takes a few seconds.`,
         actions: [{ id: "update", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
@@ -2833,6 +2869,7 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
       if (showing === controller) showing = null;
       if (controller.signal.aborted || stopped) return;
       closedAt = now();
+      closedCandidate = offered;
       if (picked === "update") void install();
       schedule();
     }, () => { if (showing === controller) showing = null; });
@@ -2843,6 +2880,8 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
     if (stopped || !pending) return;
     if (remindTimer) { timers.clearTimeout(remindTimer); remindTimer = null; }
     if (showing) return;
+    // A closed staging notice waits for a newer build.
+    if (pending.staging && closedAt !== null && closedCandidate === pending.candidate) return;
     const wait = closedAt === null
       ? (deferInitialNotice && !overdue() ? Math.max(0, pending.since + UPDATE_REMIND_MS - now()) : 0)
       : closedAt + (overdue() ? UPDATE_OVERDUE_REMIND_MS : UPDATE_REMIND_MS) - now();
@@ -2874,8 +2913,9 @@ export function createUpdateWatch({ pluginId, updates, notices, storage, label =
       disarmGrace();
       if (checkTimer) timers.clearInterval(checkTimer);
     },
-    /** null when current (or unknown); else the update and whether it is overdue. */
-    status: () => (pending ? { since: pending.since, overdue: overdue() } : null),
+    /** null when current (or unknown); else the update and whether it is
+     * overdue, with `staging` ({ changes, more }) for a staging build. */
+    status: () => (pending ? { since: pending.since, overdue: overdue(), ...(pending.staging ? { staging: pending.staging } : {}) } : null),
     install,
   };
 }

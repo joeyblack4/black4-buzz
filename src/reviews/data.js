@@ -758,6 +758,40 @@ function reviewReplaces(review) {
   return `Replaces “${title}”, which was rejected${why ? `: ${why}` : ""}`;
 }
 
+/** What its job has done since a waiting review was written, as Black 4 found it (`newerWork`): a few words, the whole
+ * line, its latest update's words, and the job to open. Null when nothing newer happened. `ago`: says how long ago. */
+function reviewNewerWork(review, ago) {
+  const newer = review?.newerWork;
+  const job = reviewJobOf({ job: newer?.job });
+  if (!job) return null;
+  const when = (at) => ago(at) ?? "since then";
+  const updates = Number.isInteger(newer.updates) && newer.updates > 0 ? newer.updates : 0;
+  const lines = [
+    newer.review?.publishedAt ? `${job.name} ran again and sent in another Review ${when(newer.review.publishedAt)}.` : null,
+    updates ? `${job.name} has ${updates === 1 ? "an update" : `${updates} updates`} since, ${updates === 1 ? "" : "the latest "}${when(newer.latest?.at)}.` : null,
+  ].filter(Boolean);
+  const short = updates ? `${updates === 1 ? "1 update" : `${updates} updates`} since this was written` : "Newer Review since this was written";
+  return lines.length ? { job, short, text: lines.join(" "), latest: updates ? plain(newer.latest?.text, 280) : "" } : null;
+}
+
+/** What a person needs before deciding, the same rows in the same order on every Review (Rocha, 2026-12-15). One the
+ * agent left out says so: a gap is worth knowing before you approve. */
+function reviewBeforeDeciding(item) {
+  const card = item?.card ?? {}, brief = item?.brief ?? {};
+  const say = (...values) => values.map((value) => (typeof value === "string" ? value.trim() : "")).find(Boolean);
+  const open = Number.isInteger(card.openQuestions) ? card.openQuestions : null;
+  const recommend = card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : null;
+  return [
+    ["Why now", say(card.whyNow, brief.why) ?? "The agent didn't say."],
+    ["What's at stake", [card.stake?.text, ...(card.facts ?? [])].filter(Boolean).join(" · ") || "The agent didn't say."],
+    ["If you approve", say(card.ifYes, brief.expectedResult, item?.action) ?? "The agent didn't say."],
+    ["If you ask for changes", "The agent revises this same Review and brings it back. Nothing runs."],
+    ["If you reject", say(card.ifNo) ?? "This Review closes. Nothing runs."],
+    ["Open questions", open ? `${open} on the page itself.` : "None listed."],
+    ...(recommend ? [["The agent recommends", recommend]] : []),
+  ];
+}
+
 /** An item's state in words, from its own decision fields: approval is never
  * shown as completion. */
 function reviewState(item, receipt) {

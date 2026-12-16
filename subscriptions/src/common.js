@@ -1306,7 +1306,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * the panel. The browser itself scrolls within the space between them. */
   const Article = ({ label, heading, details, fit = false, children }) =>
     h("article", { "aria-label": label, style: fit
-        ? { display: "grid", gridTemplateRows: "fit-content(25%) minmax(0, 1fr) fit-content(25%)", gap: "var(--space-3)", flex: 1, minHeight: 0 }
+        ? { display: "grid", gridTemplateRows: "fit-content(40%) minmax(0, 1fr) fit-content(40%)", gap: "var(--space-3)", flex: 1, minHeight: 0 }
         : { display: "flex", flexDirection: "column", gap: "var(--space-3)", flex: "1 0 auto", minHeight: "100%" } },
       fit ? h("div", { style: { overflow: "auto" } }, heading) : heading, ...each(children),
       fit ? h("div", { style: { overflow: "auto" } }, details) : details);

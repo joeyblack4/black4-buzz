@@ -565,6 +565,37 @@ test("the open review shows its whole question, stake and action; the bar keeps 
   assert.ok(a.label(plainBar).includes("Accept these notes."));
 });
 
+test("every Review has the same sections before you decide, and one the agent left out says so", async (t) => {
+  const SECTIONS = ["Why now", "What's at stake", "If you approve", "If you ask for changes", "If you reject", "Open questions"];
+  const a = await app(t);
+  const [hero, price] = a.reviews.review.items;
+  Object.assign(hero, { card: { question: "Publish the winter menu?", whyNow: "The menu starts Monday.", stake: { kind: "customers", text: "About 4,000 visitors a week" }, ifYes: "The new menu is live on Monday.", ifNo: "Last year's menu stays up.", openQuestions: 2 }, brief: { why: "A longer reason." } });
+  Object.assign(price, { card: null, brief: null, action: "Accept these notes." });
+  const rowsOf = (view) => { const all = a.label(view); return SECTIONS.map((name) => all.indexOf(name)); };
+  let view = await a.shown();
+  for (const words of ["The menu starts Monday.", "About 4,000 visitors a week", "The new menu is live on Monday.", "Last year's menu stays up.", "2 on the page itself."]) assert.ok(a.label(view).includes(words), words);
+  assert.deepEqual(rowsOf(view), [...rowsOf(view)].sort((x, y) => x - y)); assert.ok(!rowsOf(view).includes(-1));
+  view = await a.shown("https://app.black4.ai/r/rv_bakery?v=1&item=price");
+  assert.ok(!rowsOf(view).includes(-1), "the same sections");
+  assert.match(a.label(view), /Why now\s*The agent didn't say\.[\s\S]*If you approve\s*Accept these notes\.[\s\S]*Open questions\s*None listed\./);
+});
+
+test("a waiting Review says its job has moved on since it was written, and nothing when it hasn't", async (t) => {
+  const a = await app(t);
+  assert.doesNotMatch(a.label(await a.shown()), /since this was written/i);
+  const b = await app(t);
+  const hours = (n) => new Date(Date.now() - n * 3_600_000).toISOString();
+  b.reviews.review.newerWork = { job: { id: "sw_menu", name: "Winter menu launch" }, updates: 2, latest: { text: "Two prices changed.", at: hours(2) }, review: null };
+  assert.match(b.label(await b.shown()), /2 updates since this was written[\s\S]*Since this was written\s*Winter menu launch has 2 updates since, the latest 2 hours ago\. “Two prices changed\.”/);
+  const c = await app(t);
+  c.reviews.review.newerWork = { job: { id: "sw_menu", name: "Weekly menu check" }, updates: 0, latest: null, review: { assetId: "rv_next", publishedAt: hours(3) } };
+  assert.match(c.label(await c.shown()), /Newer Review since this was written[\s\S]*Weekly menu check ran again and sent in another Review 3 hours ago\./);
+  const d = await app(t);
+  Object.assign(d.reviews.review.items[0], { decidable: false, status: "decided", decision: { verdict: "approved", decidedAt: hours(1) } });
+  d.reviews.review.newerWork = b.reviews.review.newerWork;
+  assert.doesNotMatch(d.label(await d.shown()), /since this was written/i, "a decided Review is a record");
+});
+
 test("an open decision says what approving writes to and which of the review's decisions it is", async (t) => {
   const a = await app(t);
   const [hero, price] = a.reviews.review.items;

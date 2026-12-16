@@ -396,8 +396,8 @@ test("legacy Staff owns the old business card only while attached, compatible St
   assert.equal(cards.size, 0);
   old.dispose();
   assert.equal(cards.size, 1);
-  const current = service.attach({ hosts: [], workspaceVersion: 1 });
-  assert.equal(current.workspaceVersion, 1);
+  const current = service.attach({ hosts: [], workspaceVersion: 2 });
+  assert.equal(current.workspaceVersion, 2);
   assert.equal(cards.size, 1);
   current.dispose();
   assert.equal(cards.size, 1);

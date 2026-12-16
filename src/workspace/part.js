@@ -382,9 +382,9 @@ export function installWorkspace(ctx, options) {
         },
       };
       const work = workStore(invoke, { sync: scopedSync }), context = contextStore(invoke, { sync: scopedSync });
-      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
+      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
+        invoke, sidebar, work, reports: reportsStore(invoke, { sync: scopedSync }), reviews: reviewsTabStore(invoke, { sync: scopedSync }),
         context, team: teamTabStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
@@ -394,6 +394,9 @@ export function installWorkspace(ctx, options) {
           }
           return cachedContextLinkCard;
         },
+        contextCaptureDialog: () => (cachedCaptureDialog ??= contextScreens(React, context, {
+          Dialog: lookup?.("ui")?.Dialog ?? null,
+        }).ContextCaptureDialog),
       });
     }
     return stores.get(s);
@@ -842,6 +845,46 @@ export function installWorkspace(ctx, options) {
             subtitle: "Write a document or upload a file. You choose when to save.",
             onOpen: () => openCard(newContext, open), openLabel: "Open",
           }));
+      },
+    });
+    ctx.conversation.registerMessageAction?.({
+      id: "save-to-context",
+      title: "Save to Context",
+      matches: (message) => !options.legacySaveToContext?.()
+        && Boolean(message?.content && String(message.content).trim())
+        && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+      component: function SaveToContextAction({ message, session: msgSession, close }) {
+        const s = useScope();
+        if (!s.current || !scope.valid(s) || !workspaceCanSee(s.account, s.current.businessId, "context")) {
+          return h(ui.Stack, { gap: 4 },
+            ui.Paragraph(s.account
+              ? "Switch to a business community where you have Context access to save messages."
+              : "Sign in to Black 4 to save messages to business Context."),
+            h(ui.Actions, null, h(ui.Button, { variant: "outline", onClick: close }, "Close")));
+        }
+        const CaptureDialog = resources(s).contextCaptureDialog();
+        const hostUi = lookup?.("ui");
+        return h(CaptureDialog, {
+          message,
+          session: msgSession,
+          communityOrigin: s.origin,
+          staff: s.staff,
+          close,
+          onSaved: ({ businessId, path }) => {
+            try {
+              hostUi?.toast?.({
+                message: `Saved to ${path}`,
+                action: {
+                  label: "Open",
+                  onClick: () => {
+                    const url = contextUrlFor({ businessId, doc: path });
+                    void openCard(url, () => navigate(target("context", { business: businessId, path })));
+                  },
+                },
+              });
+            } catch {}
+          },
+        });
       },
     });
     // Desktop-plugin-local UI affordances only (ADR-023): shared saved-URL,

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createClientSync } from "../plugins/black4/plugin.js";
+import { createClientSync, installWorkspace } from "../plugins/black4/plugin.js";
+
+const mockReact = { createElement: () => null, Fragment: Symbol("Fragment") };
 
 test("createClientSync: sends If-None-Match, answers 304 from cache, updates on new ETag, and clears on reset", async () => {
   let now = 1_000_000;
@@ -83,4 +86,101 @@ test("createClientSync: retries once on 401 with forced token refresh and backs 
   mode = "ok";
   const backOnline = await sync.get("/api/v1/client/businesses/b1/context");
   assert.deepEqual(backOnline.data, { ok: true });
+});
+
+function loadWorkspaceDataStores() {
+  const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+  const src = [
+    "function panelUnwrap(x) { return x?.data ?? x; }",
+    read("src/workspace/reviews-tab-model.js"),
+    read("src/workspace/reviews-tab-data.js"),
+    read("src/workspace/reports-tab-model.js"),
+    read("src/workspace/reports-tab-data.js"),
+    "return { reviewsTabStore, reportsStore };",
+  ].join("\n\n");
+  return new Function(src)();
+}
+
+test("reviewsTabStore and reportsStore use Client Sync API with silent 304 and MCP fallback", async () => {
+  const { reviewsTabStore, reportsStore } = loadWorkspaceDataStores();
+
+  const mcpCalls = [];
+  const syncPaths = [];
+  let syncMode = "200";
+  const sync = async (path) => {
+    syncPaths.push(path);
+    if (syncMode === "null") return null;
+    if (syncMode === "304") return { data: null, notModified: true };
+    if (path.includes("kind=report")) {
+      return { data: { businessId: "b1", reviews: [{ id: "rep1", kind: "report", title: "Weekly" }] }, notModified: false };
+    }
+    return { data: { businessId: "b1", reviews: [{ id: "rev1", kind: "review", title: "Approve" }] }, notModified: false };
+  };
+  const call = async (name, args) => {
+    mcpCalls.push({ name, args });
+    return { businessId: args.businessId, reviews: [{ id: "mcp1", kind: args.kind, title: "From MCP" }] };
+  };
+
+  const reviews = reviewsTabStore(call, { sync });
+  let reviewEmits = 0;
+  reviews.subscribe(() => { reviewEmits += 1; });
+  await reviews.load("b1");
+  assert.equal(syncPaths[0], "/api/v1/client/businesses/b1/reviews?view=list&kind=review&limit=50");
+  assert.equal(reviews.stateOf("b1").reviews[0].id, "rev1");
+  assert.equal(mcpCalls.length, 0);
+
+  syncMode = "304";
+  const emitsBefore304 = reviewEmits;
+  await reviews.load("b1", { force: true, quiet: true });
+  assert.equal(reviewEmits, emitsBefore304, "quiet 304 skips subscriber re-render");
+
+  const reports = reportsStore(call, { sync });
+  let reportEmits = 0;
+  reports.subscribe(() => { reportEmits += 1; });
+  syncMode = "200";
+  await reports.load("b1", { who: "me" });
+  assert.equal(syncPaths[2], "/api/v1/client/businesses/b1/reviews?view=list&kind=report&limit=50&to=me");
+  assert.equal(reports.stateOf("b1", "me").reports[0].id, "rep1");
+  assert.equal(mcpCalls.length, 0);
+
+  syncMode = "304";
+  const reportEmitsBefore304 = reportEmits;
+  await reports.load("b1", { force: true, quiet: true, who: "me" });
+  assert.equal(reportEmits, reportEmitsBefore304, "quiet report 304 skips subscriber re-render");
+
+  syncMode = "null";
+  await reports.load("b1", { force: true, who: "all" });
+  assert.equal(mcpCalls.length, 1, "falls back to MCP list_reviews when sync returns null");
+  assert.equal(reports.stateOf("b1", "all").reports[0].id, "mcp1");
+});
+
+test("installWorkspace registers save-to-context and yields dynamically to legacy Staff (< workspaceVersion 2)", () => {
+  const actions = [];
+  let legacySaveToContext = false;
+  const ctx = {
+    react: mockReact,
+    effect: () => {},
+    relay: { snapshot: () => ({ origin: "https://relay.example.test", viewer: "a".repeat(64) }), subscribe: () => () => {} },
+    pages: { register: () => () => {} },
+    panels: { register: () => () => {} },
+    conversation: {
+      registerLink: () => () => {},
+      registerLinkPreview: () => () => {},
+      registerMessageAction: (action) => { actions.push(action); return () => {}; },
+    },
+  };
+  const ws = installWorkspace(ctx, {
+    sections: { registerCard: () => () => {} },
+    lookup: () => undefined,
+    listen: () => () => {},
+    account: () => ({ kind: "customer", email: "user@example.test" }),
+    call: async () => ({ businesses: [] }),
+    legacySaveToContext: () => legacySaveToContext,
+  });
+  const saveAction = actions.find((a) => a.id === "save-to-context");
+  assert.ok(saveAction, "Core registers save-to-context message action");
+  assert.equal(saveAction.matches({ content: "Key decision from chat", delivery: "seen" }), true);
+  legacySaveToContext = true;
+  assert.equal(saveAction.matches({ content: "Key decision from chat", delivery: "seen" }), false, "yields when legacy Staff owns save-to-context");
+  ws.dispose();
 });

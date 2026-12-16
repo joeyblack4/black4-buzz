@@ -5,11 +5,12 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange } from "../plugins/black4/plugin.js";
+import { drawn } from "./drawn.mjs";
+import { numbersPermissions, numbersSplit, numbersReads, numbersFrom, numbersText, numbersStanding, numbersMatch, numbersList, numbersWho, numbersRange, numbersProof, numbersPeriod, numbersMonths, numbersTyped } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "numbers-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { numbersStore };`);
-const { numbersStore } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { numbersStore, numbersScreens };`);
+const { numbersStore, numbersScreens } = await import(pathToFileURL(copy));
 
 const metric = (key, object = "order", over = {}) => ({ key, label: key, object, objects: [object], description: `${key} counted`, type: "simple", unit: "", format: "number", unbound_objects: [], unmapped_fields: [], verified_status: "needs_review", ...over });
 const semantics = (...metrics) => ({ result: { objects: [{ key: "order", plural: "Orders" }], metrics } });
@@ -120,4 +121,54 @@ test("a business with no warehouse is empty, not broken, and a failed read keeps
   fail = null; await store.load("larkfield", { force: true }); assert.equal(s.empty, false); assert.equal(s.model.metrics.length, 1);
   fail = new Error("Black 4 is offline."); await store.load("larkfield", { force: true });
   assert.equal(s.model.metrics.length, 1); assert.equal(s.error, "Black 4 is offline.");
+});
+
+const check = (over = {}) => ({ id: "check-1", report: "Finance report", period: "2026-10-01..2026-10-31", theirs: 412, ours: 412, matched: true, current: true, ...over });
+test("a comparison says both figures, and proves nothing once the count has changed", () => {
+  const proof = (over) => numbersProof(metric("a", "order", { certification: { certified: false, latestCheck: check(over) } }));
+  assert.equal(numbersProof(metric("a")), null);
+  assert.deepEqual(proof(), { tone: "good", title: "It matches your report", text: "Finance report says 412. Black 4 counts 412 for October 2026.", checkId: "check-1" });
+  assert.deepEqual([proof({ ours: 390, matched: false }).tone, proof({ ours: 390, matched: false }).checkId], ["bad", null]);
+  assert.deepEqual([proof({ current: false }).checkId, /compare it again/.test(proof({ current: false }).text)], [null, true]);
+  assert.equal(numbersPeriod("2026-10-05..2026-10-11"), "Oct 5 to Oct 11");
+  assert.deepEqual(numbersMonths(new Date(2026, 0, 31), 2), [{ id: "2025-12", label: "December 2025" }, { id: "2025-11", label: "November 2025" }], "only months that are over");
+});
+
+test("a figure is read the way a report prints it, and anything else is refused", () => {
+  const typed = (text, format = "number") => numbersTyped(text, { format });
+  assert.deepEqual([typed("$81,250.40", "currency"), typed(" 412 "), typed("(300)"), typed("-5"), typed("12.5%", "percent"), typed("12.5", "percent"), typed("7%")], [81250.4, 412, -300, -5, 0.125, 0.125, 0.07]);
+  for (const text of ["", "about 400", "4-5", "1.2.3", "$"]) assert.equal(typed(text), null, text);
+});
+
+function detail(over, permissions = { view: true, answer: true, dispute: true }, answers = {}) {
+  const held = metric("leads", "order", over), { store, named } = rig({ inspect_warehouse: semantics(held), get_glossary_questions: { questions: [] }, query_metric: answer({ leads: 7 }), confirm_warehouse_definition: {}, record_metric_check: {}, ...answers });
+  return { named, store, ...drawn((react) => numbersScreens(react, store, { permissions }).NumbersSection, { businessId: "larkfield", place: { section: "numbers", number: "leads" }, open() {}, onDraft() {}, openExternal() { throw new Error("opened the web"); } }) };
+}
+test("a person confirms a number in Buzz, with the comparison that proves it when there is one", async () => {
+  const plain = detail({});
+  await plain.click("Yes, we count it this way");
+  assert.deepEqual(plain.named("confirm_warehouse_definition"), [{ businessId: "larkfield", kind: "metric", key: "leads" }]);
+  assert.match(await plain.text(), /Leads is confirmed/);
+  const proven = detail({ verified_status: "business_confirmed", certification: { certified: false, latestCheck: check() } });
+  await proven.click("Yes, we count it this way");
+  assert.equal(proven.named("confirm_warehouse_definition")[0].checkId, "check-1", "already confirmed, now certified by the match");
+  const off = detail({ certification: { certified: false, latestCheck: check({ ours: 1, matched: false }) } });
+  await off.click("Yes, we count it this way");
+  assert.equal("checkId" in off.named("confirm_warehouse_definition")[0], false, "a figure that doesn't match proves nothing");
+  for (const [over, permissions] of [[{ verified_status: "business_confirmed" }], [{ verified_status: "disputed" }], [{}, { view: true, answer: true, dispute: false }]]) assert.doesNotMatch(await detail(over, permissions).text(), /Yes, we count it this way/);
+});
+
+test("comparing with a report sends the month and the figure, and confirms nothing", async () => {
+  const view = detail({ format: "percent" });
+  await view.click("Compare with our report");
+  await view.type("Which report?", " Finance report ");
+  await view.type("What does it say?", "about 12");
+  assert.match(await view.text(), /Type just the number/);
+  await assert.rejects(view.click("Compare"), /can be pressed/);
+  await view.type("What does it say?", "12.5%");
+  const [, second] = numbersMonths(); await view.choose("Month", second.label);
+  await view.click("Compare");
+  assert.deepEqual(view.named("record_metric_check"), [{ businessId: "larkfield", name: "leads", period: second.id, theirs: 0.125, report: "Finance report" }]);
+  assert.equal(view.named("confirm_warehouse_definition").length, 0);
+  assert.doesNotMatch(await detail({}, { view: true, answer: false, dispute: true }).text(), /Compare with our report/);
 });

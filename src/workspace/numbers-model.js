@@ -65,6 +65,33 @@ export function numbersStanding(metric) {
   return { tone: "unknown", label: "Not confirmed yet" };
 }
 
+/** The latest comparison with the business's own report, as it's said: both figures, and whether it still proves anything. */
+export function numbersProof(metric) {
+  const check = metric?.certification?.latestCheck;
+  if (!check) return null;
+  const when = numbersPeriod(check.period), both = `${check.report || "Your report"} says ${numbersText(check.theirs, metric)}. Black 4 counts ${numbersText(check.ours, metric)}${when ? ` for ${when}` : ""}.`;
+  if (!check.current) return { tone: "unknown", title: "Compared before this changed", text: `${both} How it's counted has changed since, so compare it again.`, checkId: null };
+  return check.matched ? { tone: "good", title: "It matches your report", text: both, checkId: check.id ?? null } : { tone: "bad", title: "It doesn't match your report", text: both, checkId: null };
+}
+/** "2026-10-01..2026-10-31" as "October 2026", other spans as their days. */
+export function numbersPeriod(period) {
+  const [from, to] = String(period ?? "").split(".."), month = /^(\d{4})-(\d\d)/.exec(from ?? "");
+  if (!month) return "";
+  const last = new Date(Date.UTC(+month[1], +month[2], 0)).toISOString().slice(0, 10);
+  return !to || (from.endsWith("-01") && to === last) ? new Date(`${month[0]}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" }) : numbersRange(from, to);
+}
+/** The months that are over, newest first: a report figure only compares with a closed period. */
+export function numbersMonths(now = new Date(), count = 12) {
+  return Array.from({ length: count }, (_, i) => new Date(Date.UTC(now.getFullYear(), now.getMonth() - 1 - i, 1)).toISOString().slice(0, 7)).map((id) => ({ id, label: numbersPeriod(id) }));
+}
+/** A figure typed the way a report prints it: "$81,250.40", "12.5%", "(300)". A percentage is kept as its fraction, as Black 4 counts it. Null when it isn't a number. */
+export function numbersTyped(text, metric) {
+  const raw = String(text ?? "").trim(), body = raw.replace(/^\((.*)\)$/, "-$1").replace(/[$,\s]/g, ""), percent = body.endsWith("%"), figure = percent ? body.slice(0, -1) : body;
+  if (!/^-?(\d+\.?\d*|\.\d+)$/.test(figure)) return null;
+  const value = Number(figure);
+  return percent || metric?.format === "percent" ? Number((value / 100).toPrecision(12)) : value;
+}
+
 export const numbersMatch = (metric, query) => { const wanted = String(query ?? "").trim().toLowerCase();
   return !wanted || [metric.label, metric.key, metric.description, ...(metric.synonyms ?? [])].some((word) => String(word ?? "").toLowerCase().includes(wanted)); };
 

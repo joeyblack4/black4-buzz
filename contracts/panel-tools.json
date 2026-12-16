@@ -52,6 +52,8 @@
     "get_glossary_questions": { "tabs": ["data"], "sends": ["businessId"] },
     "answer_glossary_question": { "tabs": ["data"], "sends": ["businessId", "object", "questionId", "answer", "agent", "model", "requestedBy"] },
     "set_warehouse_definition_status": { "tabs": ["data"], "sends": ["businessId", "kind", "key", "status", "note", "agent", "model"] },
+    "confirm_warehouse_definition": { "tabs": ["data"], "sends": ["businessId", "kind", "key", "checkId"] },
+    "record_metric_check": { "tabs": ["data"], "sends": ["businessId", "name", "period", "theirs", "report"] },
     "save_warehouse_connection": { "tabs": ["data"], "sends": ["businessId", "name", "engine", "settings", "newKey", "remove", "agent", "model"] },
     "whoami": { "tabs": ["you"], "sends": [] },
     "list_agent_owner_keys": { "tabs": ["you"], "sends": [] },

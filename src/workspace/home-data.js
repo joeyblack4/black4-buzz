@@ -180,7 +180,8 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
   }
 
   /** A new recurring or project job for this business; the lists re-read so it shows at once. */
-  async function createJob(businessId, { kind = "recurring", name, summary = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null } = {}) {
+  async function createJob(businessId, { kind = "recurring", name, summary = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null,
+    skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null } = {}) {
     const isProject = kind === "project";
     const answer = await invoke("create_standing_work", {
       ...(isProject ? { kind: "project" } : {}),
@@ -189,12 +190,39 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
       instructions: String(instructions ?? "").trim(),
       businessIds: [businessId],
       goalPaths,
-      approval,
+      ...(skills.length ? { skills } : {}),
+      ...(contextPaths.length ? { contextPaths } : {}),
+      ...(businessNotes ? { businessNotes } : {}),
+      ...(assigneeUserId ? { assigneeUserId } : {}),
+      approval: "review",
       ...(!isProject && schedule ? { schedule } : {}),
+      ...(endsAt ? { endsAt } : {}),
       ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
     });
+    let job = answer?.job ?? null;
+    // Letting a job act without a yes is its own step, which only a person takes. If it fails the job is there and asks first.
+    if (approval === "auto" && job?.id) {
+      try { job = (await invoke("change_job_settings", { standingWorkId: job.id, expectedVersion: job.version, approval: "auto" }))?.job ?? job; }
+      catch (err) { job = { ...job, stillAsks: String(err?.message ?? err) }; }
+    }
     await loadGoals(businessId, { force: true, after: true }).catch(() => {});
-    return answer?.job ?? null;
+    return job;
+  }
+
+  /** What the person changed on one job, against the version they opened. If someone saved it first nothing is saved:
+   * the error carries the job as it is now. */
+  async function saveJob(businessId, jobId, version, changes) {
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    let answer, failure = null;
+    try { answer = await invoke("change_job_settings", { standingWorkId: jobId, expectedVersion: version, ...changes }); }
+    catch (err) { failure = err; }
+    const [fresh] = await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => null),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    if (!failure) return answer?.job ?? null;
+    const moved = /changed elsewhere/i.test(String(failure?.message ?? failure)) ? fresh?.job : null;
+    throw Object.assign(new Error(String(failure?.message ?? failure)), moved ? { fresh: moved } : {});
   }
 
   /** Pause, resume, block, or complete: the version comes from a fresh read, never from a cached list. */
@@ -321,6 +349,7 @@ function workStore(call, { now = () => Date.now(), sync = null } = {}) {
     loadJob,
     saveGoal,
     createJob,
+    saveJob,
     setJobStatus,
     graduateJob,
     setJobSendTo, setJobPrivate,

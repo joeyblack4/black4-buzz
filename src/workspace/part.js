@@ -297,10 +297,12 @@ export function workspaceCall(scope, current, invoke) {
       if (!scope.valid(current)) throw stale();
       return catalog;
     }
-    if (name === "update_standing_work" || name === "record_job_activity") {
+    if (name === "update_standing_work" || name === "change_job_settings" || name === "record_job_activity") {
       if (!jobs.has(args.standingWorkId)) throw stale();
+      // What is written for one business is written for the one on screen.
+      for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "create_standing_work") {
-      if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId) throw stale();
+      if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
     } else if (name === "save_skill") {
       const ownBiz = args.ownedBy === businessId && !args.team;
       const ownTeam = typeof args.team === "string" && knownTeams.has(args.team) && !args.ownedBy;
@@ -731,7 +733,7 @@ export function installWorkspace(ctx, options) {
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobsAccess(s.account, businessId), ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
           workStore: work,

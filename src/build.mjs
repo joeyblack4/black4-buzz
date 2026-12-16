@@ -20,6 +20,8 @@ export const MODULES = [
     "src/workspace/activity-model.js",
     "src/workspace/activity-data.js",
     "src/workspace/activity-ui.js",
+    "src/workspace/job-edit-model.js",
+    "src/workspace/job-edit-ui.js",
     "src/workspace/jobs-ui.js",
     "src/workspace/context-model.js",
     "src/workspace/context-data.js",

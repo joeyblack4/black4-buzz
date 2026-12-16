@@ -112,17 +112,17 @@ function withinFieldText(el) {
 }
 
 /** Read label text a node at a time. A field's contents are its value, even inside a label. */
-function textOf(el, skip) {
+function textOf(el, skip, separator = "") {
   if (holdsFieldText(el)) return "";
   if (el.childNodes) {
     let out = "";
     for (const child of el.childNodes) {
       if (child.nodeType === 3) out += child.data ?? child.textContent ?? "";
-      else if (child.nodeType === 1 && !skip(child)) out += textOf(child, skip);
+      else if (child.nodeType === 1 && !skip(child)) out += separator + textOf(child, skip, separator);
     }
     return out;
   }
-  return [el.text ?? "", ...(el.children ?? []).filter((child) => !skip(child)).map((child) => textOf(child, skip))].join(" ");
+  return [el.text ?? "", ...(el.children ?? []).filter((child) => !skip(child)).map((child) => textOf(child, skip, separator))].join(separator);
 }
 
 function fieldLabels(el, doc, root, exclude) {
@@ -161,7 +161,7 @@ function fieldLabels(el, doc, root, exclude) {
 function nameOf(el, labels, exclude) {
   const name = el.getAttribute?.("aria-label") || labels.referenced || labels.tied
     || el.getAttribute?.("title") || el.getAttribute?.("alt") || el.getAttribute?.("placeholder");
-  return name?.trim() || textOf(el, exclude).replace(/\s+/g, " ").trim();
+  return name?.trim() || textOf(el, exclude, " ").replace(/\s+/g, " ").trim();
 }
 
 function isSecretField(el, labels) {

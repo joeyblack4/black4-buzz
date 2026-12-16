@@ -127,7 +127,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const relayEvents = [];
   const host = {
     navigation: { snapshot: () => ({ entry: { target: state.route }, status: state.status }), open: async (target) => { state.route = target; return { status: "opened" }; } },
-    relay: { snapshot: () => ({ viewer: state.viewer, scope: { viewer: state.viewer, communityOrigin: "relay.example" }, session: { channels: { list: () => ({ channels: state.channels }) } } }) },
+    relay: { snapshot: () => ({ viewer: state.viewer, scope: `wss://relay.example:${state.viewer}`, origin: "wss://relay.example", session: { channels: { list: () => ({ channels: state.channels }) } } }) },
     pages: { snapshot: () => [] }, panels: { snapshot: () => [] }, settingsCards: { snapshot: () => [] }, sidebarSections: { snapshot: () => [] },
     agents: { tools: () => [] }, pluginStatus: { isActive: () => true },
     resolveExecution, doc, setTimer, clearTimer, win: { addEventListener() {}, removeEventListener() {} }, con: { error() {}, warn() {} },

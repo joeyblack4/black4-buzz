@@ -211,8 +211,8 @@ function reviewScreens(React, store, bridge) {
   }
   /** What its job knows, before you decide: a problem nobody has sorted out, and the last thing said in the job's
    * other conversations. Quoted, never judged. `line`: the one thing that matters most, on one line, so a live page
-   * under it keeps its height; the rest is in Before you decide. */
-  function JobContext({ review, item, line = false }) {
+   * under it keeps its height; the rest is in Before you decide. `loud`: a problem keeps its whole card even so. */
+  function JobContext({ review, item, line = false, loud = false }) {
     const job = useJob(review, item), jobId = job?.id ?? null, { businessId } = review;
     const [, setTick] = React.useState(0);
     React.useEffect(() => {
@@ -232,7 +232,7 @@ function reviewScreens(React, store, bridge) {
     const open = (thread) => bridge.openTalk?.(thread, { businessId, assetId: review.assetId, itemKey: item.key }) ?? null;
     const [problem] = problems, where = problem?.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;
     const openProblem = (where && open(where)) || job?.open || undefined;
-    if (line) {
+    if (line && !(loud && problem)) {
       const short = (text) => (text.length > 76 ? `${text.slice(0, 75).trimEnd()}…` : text);
       const words = short(problem ? problem.text : `${talk[0].hasCustomTitle ? talk[0].title : talk[0].label}: ${jobsNoteLine(talk[0].live.text).line}`);
       const go = problem ? openProblem : open(talk[0]);
@@ -243,7 +243,7 @@ function reviewScreens(React, store, bridge) {
     return h(Stack, { gap: 2 },
       problem ? h(ui.Callout, { tone: "attention", eyebrow: problems.length > 1 ? `${problems.length} open problems on this job` : "Open problem on this job", title: problem.text,
         detail: [problem.by, workAgo(problem.at)].filter(Boolean).join(" · ") || undefined, onOpen: openProblem }) : null,
-      talk.length ? h(ListGroup, { label: "Also said on this job" }, ...talk.slice(0, REVIEW_TALK_SHOWN).map((thread) => h(SelectRow, { key: thread.key,
+      talk.length && !line ? h(ListGroup, { label: "Also said on this job" }, ...talk.slice(0, REVIEW_TALK_SHOWN).map((thread) => h(SelectRow, { key: thread.key,
         title: thread.hasCustomTitle ? thread.title : thread.label, meta: workAgo(thread.live.at) ?? undefined,
         subtitle: [thread.hasCustomTitle ? thread.label : null, `${thread.live.name ? `${thread.live.name}: ` : ""}${jobsNoteLine(thread.live.text).line}`].filter(Boolean).join(" · "),
         onOpen: open(thread) ?? undefined }))) : null);
@@ -714,13 +714,15 @@ function reviewScreens(React, store, bridge) {
     const itemAssignee = reviewAssigneeOf(review, item);
     const assigneeLabel = reviewAssigneeLabel({ assignedToMe: itemAssignee.assignedToMe, assigneeName: itemAssignee.name });
     const isPositiveState = isReport ? Boolean(review.report?.done) : Boolean(decision?.verdict === "approved" && decision?.executionStatus !== "blocked");
-    const expanded = manualExpanded !== null ? manualExpanded : !defaultCollapsed;
+    // The message links an earlier version: a newer message has likely asked again, so this one waits to be opened.
+    const revised = !isReport && !receipt && locator?.version && review.version > locator.version;
+    const expanded = manualExpanded !== null ? manualExpanded : !defaultCollapsed && !revised;
 
     if (!expanded) {
       const { maker } = reviewByline(review, item);
       const makerProfile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
       const makerName = makerProfile?.name || maker.name;
-      const contextLine = [review.businessName, makerName, assigneeLabel].filter(Boolean).join(" · ");
+      const contextLine = [revised ? `Changed since this message. Now version ${review.version}` : null, review.businessName, makerName, assigneeLabel].filter(Boolean).join(" · ");
       const pictureKind = store.pictureKind(review.businessId, review.assetId, item.key);
       const queuedEntry = reviewOrder(store.queue).find((entry) => entry.assetId === review.assetId && entry.key === item.key);
       const thumbnail = (queuedEntry ? store.queuePicture(queuedEntry) : null)
@@ -784,10 +786,13 @@ function reviewScreens(React, store, bridge) {
         replaced ? Caption(replaced) : null,
         among,
         Title(headline),
+        !isReport ? h(OtherVersion, { review, item }) : null,
         !isReport ? h(NewerWork, { review }) : null,
+        // Approve is right here, so what could change the answer is too.
+        !isReport && item.decidable ? h(JobContext, { key: `context-${id}`, review, item, line: true, loud: true }) : null,
         metaChips.length ? h(ChipRow, null, ...metaChips) : null),
       h(InlineWork, { review, item, open: onOpenFull }),
-      !isReport ? h(BeforeDeciding, { review, item }) : null,
+      !isReport ? h(BeforeDeciding, { review, item, context: item.decidable }) : null,
       h(Details, { review, item }));
   }
 

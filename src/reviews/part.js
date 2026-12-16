@@ -45,6 +45,17 @@ function reviewCardLinksIn(text) {
   return out;
 }
 
+/** One link for each decision. A review sent twice, or its old version beside the new, is one thing to decide: the newest
+ * link stands where the first one was. `idOf`: the decision a link opens, once it is known. */
+function reviewOncePerDecision(urls, idOf = () => null) {
+  const kept = new Map();
+  for (const url of urls) {
+    const { assetId, itemKey, version = 0 } = reviewLocator(url) ?? {}, id = idOf(url) ?? `${assetId}|${itemKey ?? ""}`, held = kept.get(id);
+    if (!held || version > held.version) kept.set(id, { url, version });
+  }
+  return [...kept.values()].map((entry) => entry.url);
+}
+
 /** Where the next and previous item are, in queue order, from `entry`. */
 function reviewStep(order, entry, remembered = 0) {
   const at = order.findIndex((candidate) => candidate.assetId === entry?.assetId && (!entry?.itemKey || candidate.key === entry.itemKey)
@@ -634,20 +645,22 @@ function reviewsPart(ctx, bridge, services = {}) {
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    const visibleUrls = urls.filter((url) => {
-      const locator = reviewLocator(url);
+    const known = (url) => { const locator = reviewLocator(url), cached = locator?.assetId ? store.peek(locator) : null, item = cached ? reviewInlineItem(cached, locator.itemKey) : null;
+      return { locator, cached, item, id: item ? reviewItemId(cached.businessId, cached.assetId, item.key) : null }; };
+    const visibleUrls = reviewOncePerDecision(urls.filter((url) => {
+      const { locator, cached, item, id } = known(url);
       if (!locator?.assetId) return false;
-      const cached = store.peek(locator);
-      if (!cached) return true;
-      const item = reviewInlineItem(cached, locator.itemKey);
       if (!item) return true;
-      const receipt = store.receipt(reviewItemId(cached.businessId, cached.assetId, item.key));
+      const receipt = store.receipt(id);
       if (receipt?.state === "saved") return false;
       if (receipt) return true;
       return !reviewItemGone(cached, item);
-    });
+    }), (url) => known(url).id);
+    // How they start is settled once they have all loaded: deciding one never opens the rest and moves the chat.
+    const asked = React.useRef({ for: null, collapsed: false }), all = urls.join(" ");
+    if (asked.current.for !== all && urls.every((url) => known(url).item)) asked.current = { for: all, collapsed: visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD };
     if (!visibleUrls.length) return null;
-    const defaultCollapsed = visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
+    const defaultCollapsed = asked.current.for === all ? asked.current.collapsed : visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
     const decisionUrls = visibleUrls.filter((url) => {
       const locator = reviewLocator(url);
       const cached = locator?.assetId ? store.peek(locator) : null;

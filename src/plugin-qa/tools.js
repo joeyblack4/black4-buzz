@@ -92,7 +92,9 @@ const TEXT_BLOCK = "div,span,dd,dt,td,small,strong,em,blockquote,pre";
 /** A plain block's own text, when it is not inside a control or a landmark already read, and holds text directly. */
 function ownText(el, root) {
   for (let up = el.parentElement ?? el.parent ?? null; up && up !== root; up = up.parentElement ?? up.parent ?? null) {
-    if (up.matches?.(INTERACTIVE) || up.matches?.(LANDMARK)) return "";
+    // A list item's name is only a short summary, so it does not count as having read what is inside it
+    // (a chat message is an li, and its review card's body would otherwise never be read).
+    if (up.matches?.(INTERACTIVE) || (up.matches?.(LANDMARK) && String(up.tagName ?? "").toUpperCase() !== "LI")) return "";
   }
   let text = "";
   for (const child of el.childNodes ?? []) if (child.nodeType === 3) text += child.data ?? child.textContent ?? "";
@@ -217,7 +219,8 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
   }
   for (const el of [root, ...root.querySelectorAll("*")].slice(0, 2000)) {
     if (exclude(el)) continue;
-    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+    // A 1x1 visually hidden label (screen-reader text) always "overflows"; it is not cut-off text anyone sees.
+    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 1) {
       const style = doc.defaultView?.getComputedStyle?.(el);
       if (!style || style.overflowX === "hidden" || style.overflowX === "visible" || el === root) {
         diagnostics.overflow.push({ ref: nodes[elements.indexOf(el)]?.ref ?? null, tag: el.tagName.toLowerCase(), by: el.scrollWidth - el.clientWidth });
@@ -300,6 +303,49 @@ export function createQaTools(policy, host) {
     const route = scopeOfRoute(current());
     const active = policy.session();
     if (!active || active.sessionId !== sessionId) return { denied: "no_session" };
+    // Elevated "*" runs may read a side panel (Jobs, Reviews beside a chat) or the topmost dialog (a thread
+    // drawer, a pop-up), which Buzz draws outside the main workspace. QA's own surfaces stay out, and so does
+    // Settings. panelsShown reports how many side panels are open at once, so stacked panels are a finding.
+    if (scope === "panel" || scope === "dialog") {
+      if (active.targetPluginIds !== "*") return { denied: "scope_unavailable" };
+      if (active.mode === "chat") return { denied: "mode_forbids_ui" };
+      if (route.kind === "settings") return { denied: "scope_unavailable" };
+      // The same gates as any other read: a settled screen, and beside a conversation only the run's own QA channel, never a DM.
+      const settled = (() => { try { return navigation?.snapshot?.()?.status ?? null; } catch { return null; } })();
+      if (["failed", "waiting", "pending", "loading", "opening"].includes(settled)) return { denied: "not_settled" };
+      if (route.channelId) {
+        if (active.mode === "ui") return { denied: "mode_forbids_chat" };
+        if (route.channelId !== active.channelId) return { denied: "channel_outside_session" };
+        if (channelKind(route.channelId) !== "channel") return { denied: "dm_blocked" };
+      }
+      const hiddenEl = (el) => {
+        if (el.hasAttribute?.("hidden") || el.hasAttribute?.("inert") || el.getAttribute?.("aria-hidden") === "true") return true;
+        const style = doc?.defaultView?.getComputedStyle?.(el);
+        return style?.display === "none" || style?.visibility === "hidden";
+      };
+      const isSelf = (el) => qaId(el.getAttribute?.("data-plugin-id")) === QA_SELF_ID;
+      // A panel retained under a hidden ancestor (Buzz keeps inactive surfaces mounted) is not on screen.
+      const visible = (selector) => [...(doc?.querySelectorAll?.(selector) ?? [])].filter((el) => !concealedUp(el) && !isSelf(el) && !el.closest?.(`[data-plugin-id="${QA_SELF_ID}"]`));
+      const dialogs = visible("[role=dialog],[role=alertdialog]");
+      const panelsShown = visible("[data-panel-workspace]");
+      const root = scope === "dialog" ? dialogs.at(-1) : panelsShown.at(-1);
+      if (!root) return { denied: scope === "dialog" ? "no_dialog" : "no_panel" };
+      if (scope === "panel" && dialogs.length) return { denied: "covered" };
+      if (scope === "dialog") {
+        // A dialog over any route can be Settings, identity, a key, leaving a community or QA itself: those stay out.
+        const labelledBy = root.getAttribute?.("aria-labelledby");
+        const heading = root.querySelectorAll?.("h1,h2,h3,[role=heading]")?.[0];
+        const names = [root.getAttribute?.("aria-label"), labelledBy ? doc?.getElementById?.(labelledBy)?.textContent : null, heading?.textContent]
+          .filter((value) => typeof value === "string" && value.trim()).map((value) => value.replace(/\s+/g, " ").trim());
+        if (names.some((name) => qaIsHardDenied({ label: name }) || /\bsettings\b/i.test(name))) return { denied: "hard_denied" };
+        if ((root.querySelectorAll?.(`[data-plugin-id="${QA_SELF_ID}"]`) ?? []).length) return { denied: "hard_denied" };
+      }
+      const exclude = (el) => {
+        for (let up = el; up && up !== root; up = up.parentElement ?? up.parent ?? null) if (hiddenEl(up) || isSelf(up)) return true;
+        return false;
+      };
+      return { root, route, owner: null, exclude, surface: scope, panelsShown: panelsShown.length };
+    }
     const wantChannel = scope === "channel" || (scope === "auto" && route.channelId);
     if (wantChannel) {
       if (active.mode === "ui") return { denied: "mode_forbids_chat" };
@@ -553,7 +599,7 @@ export function createQaTools(policy, host) {
       name: "b4qa_snapshot",
       description: "Black 4 Plugin QA: what is on screen in your test run. Returns interactive elements and headings with refs (e1, e2...), secret values redacted, the theme, and usability problems (overflow, zero-size targets, unnamed controls, visible errors). Refs last until the next open or snapshot.",
       inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
-        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxNodes: { type: "integer", minimum: 10, maximum: 400 },
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel", "panel", "dialog"], description: "panel (a side panel) and dialog (the topmost pop-up or thread drawer) need an Elevated \"*\" run." }, maxNodes: { type: "integer", minimum: 10, maximum: 400 },
       } },
       async call(client, _context, args = {}) {
         const allowed = policy.authorize(client, options());
@@ -576,7 +622,7 @@ export function createQaTools(policy, host) {
         // Only an alert inside a host-marked target container is the target's.
         if (place.owner) for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert, place.owner);
         const theme = doc?.documentElement?.getAttribute?.("data-color-mode") ?? null;
-        return json({ ok: true, route: place.route, scope: place.owner ? "host_container" : "all_surfaces", theme, nodes: shot.nodes, truncated: shot.truncated, diagnostics: shot.diagnostics });
+        return json({ ok: true, route: place.route, scope: place.owner ? "host_container" : (place.surface ?? "all_surfaces"), ...(place.surface === "panel" ? { panelsShown: place.panelsShown } : {}), theme, nodes: shot.nodes, truncated: shot.truncated, diagnostics: shot.diagnostics });
       },
     },
     {

@@ -233,6 +233,7 @@ export function workspaceSession({ ctx, account, listen, list }) {
 }
 
 const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
+  "connect_context_sharepoint", "sync_context_source",
   "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
   "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
   "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
@@ -695,7 +696,14 @@ export function installWorkspace(ctx, options) {
       return {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
-        context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
+        context: contextScreens(React, context, {
+          ...hostUi,
+          workStore: work,
+          staff: s.staff,
+          businessName: business.name,
+          openCoreReview,
+          sourcePermissions: contextSourcePermissions(s.account, businessId),
+        }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId) }).ToolsView,
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
@@ -735,7 +743,8 @@ export function installWorkspace(ctx, options) {
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
-      initialPath: args.path, initialDocRef: args.doc, initialMode: args.mode,
+      initialPath: args.path, initialDocRef: args.doc,
+      initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
       // On a mapped customer's full page the original board owns its tabs,
       // including the public roadmap. The compact reader stays business-specific.
       workspaceBusiness: tab === "roadmap" && !compact && !s.staff && !s.choices.length ? null : business };

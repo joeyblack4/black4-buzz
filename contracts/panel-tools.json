@@ -13,6 +13,8 @@
     "get_business_context": { "tabs": ["context"], "sends": ["businessId", "bodies"] },
     "get_context_defaults": { "tabs": ["context"], "sends": ["businessId"] },
     "get_context_source": { "tabs": ["context"], "sends": ["businessId"] },
+    "connect_context_sharepoint": { "tabs": ["context"], "sends": ["businessId", "tenantId", "siteUrl", "folderPath", "agent", "model", "requestedBy"] },
+    "sync_context_source": { "tabs": ["context"], "sends": ["businessId", "agent", "model", "requestedBy"] },
     "get_context_document": { "tabs": ["context"], "sends": ["businessId", "path"] },
     "get_context_history": { "tabs": ["context"], "sends": ["businessId", "path"] },
     "get_context_references": { "tabs": ["context"], "sends": ["businessId"] },

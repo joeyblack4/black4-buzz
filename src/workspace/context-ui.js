@@ -5,6 +5,9 @@
 function contextScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
+  const ContextSourceView = typeof contextSourceScreens === "function"
+    ? contextSourceScreens(React, store, helpers).ContextSourceView
+    : null;
   const HostMarkdown = helpers.Markdown ?? null;
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
   const HostDialog = helpers.Dialog ?? null;
@@ -740,6 +743,7 @@ function contextScreens(React, store, helpers = {}) {
     onStartFoundation,
     onCreateNew,
     onUploadNew,
+    onOpenSource,
     openTab,
     showRecent,
     openExternal,
@@ -831,8 +835,19 @@ function contextScreens(React, store, helpers = {}) {
               ...(helpers.staff ? [{ value: "customer", label: "Shared" }, { value: "internal", label: "Staff" }] : []),
             ],
           }) : null,
-      isSharePoint ? h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
-        openExternal ? h(ui.Button, { size: "text", variant: "link", onClick: () => openExternal(contextPlatformUrl(businessId, { source: true })) }, "Settings") : null) : null);
+      (() => {
+        const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
+        if (isSharePoint) {
+          const line = standing?.failure ? `SharePoint: ${standing.word}` : "Synced with SharePoint";
+          return h(ui.QuietLine, { glyph: "link" }, line,
+            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "Settings") : null);
+        }
+        if (sourceInfo?.switch && ["awaiting_decision", "approved", "in_progress", "blocked"].includes(sourceInfo.switch.state)) {
+          return h(ui.QuietLine, { glyph: "link" }, standing?.word || "SharePoint switch",
+            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "View") : null);
+        }
+        return null;
+      })());
 
     let listNavigation = null;
     let listContent;
@@ -1056,6 +1071,7 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
     const [creating, setCreating] = React.useState(initialMode === "new" ? {} : null);
+    const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     React.useEffect(() => {
       if (lastSave && (creating || lastSave.path !== selectedPath)) setLastSave(null);
     }, [lastSave, creating, selectedPath]);
@@ -1074,11 +1090,12 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setCreating(null); }
+      if (initialPath) { setSelectedPath(initialPath); setCreating(null); setSourceOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "new") setCreating({});
+      if (initialMode === "new") { setCreating({}); setSourceOpen(false); }
+      else if (initialMode === "source") { setSourceOpen(true); setCreating(null); }
     }, [initialMode]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -1114,6 +1131,12 @@ function contextScreens(React, store, helpers = {}) {
       store.rememberBusiness(nextId);
       setSelectedPath(null);
       setCreating(null);
+      setSourceOpen(false);
+    };
+
+    const openSource = () => {
+      setCreating(null);
+      setSourceOpen(true);
     };
 
     const refreshAll = () => {
@@ -1169,12 +1192,13 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setCreating(null); setSelectedPath(docPath); },
-      onStartFoundation: startFoundation,
-      onCreateNew: setCreating,
-      onUploadNew: setCreating,
+      onSelectDoc: (docPath) => { setCreating(null); setSourceOpen(false); setSelectedPath(docPath); },
+      onStartFoundation: (topic) => { setSourceOpen(false); startFoundation(topic); },
+      onCreateNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onUploadNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onOpenSource: openSource,
       openTab,
-      showRecent: !creating && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !creating && !sourceOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -1202,7 +1226,19 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Failure, { message: linkState === "failed" ? "Couldn’t load Context." : "This document is no longer available to you.", retry: retryLink }),
       h(ui.Button, { variant: "outline", onClick: () => setLinkState(null) }, "Browse Context"));
 
-    const detailNode = creating
+    const detailNode = sourceOpen && ContextSourceView
+      ? h(ContextSourceView, {
+          key: `source:${businessId}`,
+          businessId,
+          businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+          permissions: helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff), sync: Boolean(helpers.staff) },
+          compact,
+          onBack: () => setSourceOpen(false),
+          onOpenReview: helpers.openCoreReview,
+          openExternal,
+          onCopyLink,
+        })
+      : creating
       ? h(ContextDocEditor, {
           key: `create:${businessId}:${creating.path ?? (creating.upload ? "upload" : "blank")}`,
           businessId,
@@ -1251,16 +1287,16 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Upload", onSelect: upload },
         { label: "Refresh", onSelect: refreshAll },
+        { label: "Where Context lives", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [
           { label: "Open Context on web", onSelect: () => openExternal(contextPlatformUrl(businessId)) },
           { label: "Brand Kit", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
-          { label: "Source settings", onSelect: () => openExternal(contextPlatformUrl(businessId, { source: true })) },
         ] : []),
       ] }));
     if (compact) {
-      if (creating || selectedPath) return detailNode;
+      if (sourceOpen || creating || selectedPath) return detailNode;
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -1283,7 +1319,7 @@ function contextScreens(React, store, helpers = {}) {
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · N new · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(creating || selectedPath),
+      showing: Boolean(sourceOpen || creating || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed

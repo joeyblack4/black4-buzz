@@ -68,6 +68,9 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
         documents: [],
         defaults: null,
         source: null,
+        sourceLoading: false,
+        sourceError: null,
+        sourceLoadedAt: 0,
         references: null,
         deliveries: null,
         loadedAt: 0,
@@ -158,7 +161,11 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
           : Array.isArray(pack?.documents) ? pack.documents : [];
         entry.documents = docs;
         if (defaults) entry.defaults = defaults;
-        if (source) entry.source = source;
+        if (source) {
+          entry.source = source;
+          entry.sourceError = null;
+          entry.sourceLoadedAt = now();
+        }
         entry.loadedAt = now();
         entry.error = null;
         return entry;
@@ -267,6 +274,58 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
         emit();
       }
     });
+  }
+
+  async function loadSource(businessId, { force = false } = {}) {
+    if (!businessId) return null;
+    const entry = ensureBiz(businessId);
+    if (!force && entry.source && entry.sourceLoadedAt && (now() - entry.sourceLoadedAt) < CONTEXT_INDEX_TTL_MS && !entry.sourceError) {
+      return entry.source;
+    }
+    return dedup(`source:${businessId}`, async () => {
+      entry.sourceLoading = true;
+      entry.sourceError = null;
+      emit();
+      try {
+        const data = await invoke("get_context_source", { businessId });
+        entry.source = data;
+        entry.sourceLoadedAt = now();
+        entry.sourceError = null;
+        return data;
+      } catch (error) {
+        entry.sourceError = contextErrorText(error);
+        throw error;
+      } finally {
+        entry.sourceLoading = false;
+        emit();
+      }
+    });
+  }
+
+  async function syncSource(businessId) {
+    if (!businessId) return null;
+    const result = await invoke("sync_context_source", { businessId });
+    await Promise.all([
+      loadSource(businessId, { force: true }).catch(() => null),
+      loadBusiness(businessId, { force: true }).catch(() => null),
+    ]);
+    return result;
+  }
+
+  async function connectSharePoint(businessId, input = {}) {
+    if (!businessId) return null;
+    const args = { businessId };
+    if (input.tenantId) args.tenantId = String(input.tenantId).trim();
+    if (input.siteUrl) args.siteUrl = String(input.siteUrl).trim();
+    if (input.folderPath) args.folderPath = String(input.folderPath).trim();
+    const result = await invoke("connect_context_sharepoint", args);
+    if (result?.step === "connected" || result?.step === "review") {
+      await Promise.all([
+        loadSource(businessId, { force: true }).catch(() => null),
+        loadBusiness(businessId, { force: true }).catch(() => null),
+      ]);
+    }
+    return result;
   }
 
   async function recall(businessId, query) {
@@ -398,6 +457,7 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     businessesLoadedAt = 0;
     for (const entry of byBusiness.values()) {
       entry.loadedAt = 0;
+      entry.sourceLoadedAt = 0;
       entry.references = null;
       entry.deliveries = null;
     }
@@ -423,6 +483,9 @@ function contextStore(call, { now = () => Date.now(), sync = null } = {}) {
     loadHistory,
     loadReferences,
     loadDeliveries,
+    loadSource,
+    syncSource,
+    connectSharePoint,
     recall,
     saveDocument,
     uploadDocument,

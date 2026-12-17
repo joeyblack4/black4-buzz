@@ -6188,6 +6188,19 @@ for line in sys.stdin:
         self.assertEqual(calls[2]["scope"], "shared")
         self.assertEqual(calls[2]["onlyBusinessId"], "biz-meadowlark")
 
+    def test_job_ids_in_a_heartbeat_prompt_are_read_however_the_list_is_written(self):
+        """An agent told to run only these jobs is never woken for others, and an id ending in "-" stays whole."""
+        ids = ["sw_HmBR1ScsyFb-", "sw_1E4_BMi4dFSb", "sw_A-rLpvDywJDh"]
+        for listed in ('standingWorkIds ["sw_HmBR1ScsyFb-", "sw_1E4_BMi4dFSb", "sw_A-rLpvDywJDh"]',
+                       "these exact standingWorkIds: sw_HmBR1ScsyFb-, sw_1E4_BMi4dFSb, sw_A-rLpvDywJDh. Use find_tools",
+                       "standingWorkIds `sw_HmBR1ScsyFb-`, `sw_1E4_BMi4dFSb`, and `sw_A-rLpvDywJDh`",
+                       "standingWorkIds sw_HmBR1ScsyFb-, sw_1E4_BMi4dFSb and sw_A-rLpvDywJDh only"):
+            spec = self.a.parse_heartbeat_standing_spec(f"Call start_next_standing_run with {listed}. Leave sw_someoneElse alone.")
+            self.assertEqual((spec["passes"], spec["specialist"]), ([{"standingWorkIds": ids}], True), listed)
+        # Words about the filter that name no job leave the check unfiltered, as before.
+        spec = self.a.parse_heartbeat_standing_spec("Call start_next_standing_run without standingWorkIds. Never run sw_someoneElse.")
+        self.assertEqual((spec["passes"], spec["specialist"]), ([{}], False))
+
     def test_specialist_standing_work_prompt_converts_to_zero_token_and_respects_always_run(self):
         self.sign_in()
         calls_file = self.install_fake_mcp({

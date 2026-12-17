@@ -2440,8 +2440,9 @@ HB_MIGRATE_TRIED = {}              # pubkey -> last heartbeat-mode migration att
 SCHEDULE_WAKE_MODES = ("auto", "on", "off")
 SCHEDULE_SCOPES = ("all", "private", "shared")
 
-STANDING_IDS_RE = re.compile(r'standingWorkIds["\']?\s*[:=]?\s*\[([^\]]+)\]', re.I)
-STANDING_ID_TOKEN_RE = re.compile(r'\bsw_[A-Za-z0-9_-]{4,}\b')
+# An id may end in "-", so \b can't mark where one stops. People write the list both as ["sw_a", "sw_b"] and as sw_a, sw_b and sw_c.
+STANDING_ID_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9_-])sw_[A-Za-z0-9_-]{4,}')
+STANDING_IDS_RE = re.compile(r'standingWorkIds["\'`]?\s*[:=]?\s*(\[[^\]]+\]|["\'`]?sw_[A-Za-z0-9_-]{4,}["\'`]?(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)["\'`]?sw_[A-Za-z0-9_-]{4,}["\'`]?)*)', re.I)
 LABEL_ID_RE = re.compile(r'labelId["\']?\s*[:=]?\s*["\'](jl_[A-Za-z0-9_-]{4,})["\']', re.I)
 ONLY_BIZ_RE = re.compile(r'onlyBusinessId["\']?\s*[:=]?\s*["\']([a-z0-9][a-z0-9_-]{2,})["\']', re.I)
 ALWAYS_RUN_PROMPT_RE = re.compile(r'\beven when no job is due\b', re.I)

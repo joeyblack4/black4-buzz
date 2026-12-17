@@ -2958,6 +2958,15 @@ def run_schedule_pass(d, now=None):
                     or (runner().get("businessId") if customer_vm_runner() else None))
         state = schedule_state(d)
 
+        # Even a check-only request reads business data and records a check-in.
+        problem = seated_problem(d, s) if access_of(s) == "platform" else None
+        if not problem and customer_vm_runner():
+            problem = customer_vm_principal_problem(d, s)
+        if problem:
+            next_state = {**state, "tried": now, "error": str(problem)[:200]}
+            write_private(d / "schedule.json", json.dumps(next_state))
+            return next_state
+
         due_jobs = []
         seen_jobs = set()
         actionable_reviews = 0
@@ -3014,15 +3023,6 @@ def run_schedule_pass(d, now=None):
         due_sig = schedule_due_signature(due_jobs, actionable_reviews, review_businesses)
         if state.get("lastWakeSig") == due_sig and now < (state.get("sameSigCooldownUntil") or 0):
             next_state = {**state, "tried": now, "checkedAt": now, "due": True, "nextSlotAt": next_slot, "cooldown": True}
-            write_private(d / "schedule.json", json.dumps(next_state))
-            return next_state
-
-        # Who the agent acts as is confirmed before every wake, as before every
-        # start, but not on each minute's check: nothing runs unless work is due.
-        problem = seated_problem(d, s) if access_of(s) == "platform" else None
-        if not problem and customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK): problem = customer_vm_principal_problem(d, s)
-        if problem:
-            next_state = {**state, "tried": now, "due": True, "nextSlotAt": next_slot, "error": str(problem)[:200]}
             write_private(d / "schedule.json", json.dumps(next_state))
             return next_state
 

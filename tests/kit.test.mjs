@@ -211,3 +211,14 @@ test("kit: a panel's body opens where its place says, waits for work that draws 
   assert.equal(body(undefined, plain).onScroll, undefined);
   assert.equal(plain.scrollTop, 70, "without a place the box is left alone");
 });
+
+test("kit: a run that went well is a Black 4 blue brick, a failed one isn't the alarm red, and one still going doesn't look finished", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
+  const strip = ui.RunStrip({ label: "Last 5 runs", items: ["good", "bad", "moving", "attention", "off"].map((tone) => ({ id: tone, tone, label: tone })) });
+  const [good, bad, moving, attention, off] = strip.props.children[0].props.children.map((brick) => brick.props.children[0].props.style);
+  assert.equal(good.background, "#2f6fd0");
+  assert.match(bad.background, /^color-mix\(.*--border-danger.*--surface-panel/);
+  assert.ok(moving.background !== good.background && moving.boxShadow, "running is an outline");
+  assert.equal(new Set([good, bad, moving, attention, off].map((style) => style.background)).size, 5, "five looks");
+});

@@ -37,7 +37,7 @@ export function goalLook(goal) {
 }
 
 const JOB_RUN_TONES = Object.freeze({ ok: "good", working: "moving", warning: "attention", down: "bad" });
-/** The runs Black 4 sent, oldest first, as bars: { id, tone, label, busy }. */
+/** The runs Black 4 sent, oldest first, as bars: { id, tone, label, busy }. The kit draws these as bricks: blue went well, not green. */
 export function jobRunBars(runs, businessId, nowMs = Date.now(), { timeZone } = {}) {
   return (Array.isArray(runs) ? runs : []).map((run) => {
     const outcome = jobsRunOutcome(run, businessId), when = jobsFormatLocalTime(run?.finishedAt ?? run?.startedAt, nowMs, { timeZone });

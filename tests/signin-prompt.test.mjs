@@ -946,3 +946,40 @@ test("Git-installed Core defers our initial notice so it does not duplicate Buzz
   assert.equal(shown.length, 0, "no duplicate notice on top of Buzz's Git toast at t=0");
   assert.match(texts(app.settings()).join(" "), /Update ready/);
 });
+
+test("Settings: the production update row reads exactly as before", async (t) => {
+  deviceStorage(t);
+  const updates = fakeUpdates(candidate);
+  const app = await harness(t, { signedIn: true, services: { pluginInstaller: { updates }, notices: { show: () => new Promise(() => {}) } } });
+  await app.connected();
+  const settings = texts(app.settings()).join(" ");
+  assert.match(settings, /Update ready A new version of Black 4 is ready\. Update so you and your team work on the same version\. Update now/);
+  assert.doesNotMatch(settings, /staging|What's new|tidy-up/i);
+});
+
+test("Settings on a staging build: a newer staging build, each change linked to its pull request, and Update now opens Buzz's review", async (t) => {
+  deviceStorage(t);
+  const pull = (number, notice) => ({ number, url: `https://github.com/joeyblack4/black4-buzz/pull/${number}`, notice });
+  const updates = fakeUpdates({ ...candidate, staging: { changes: [pull(330, "Faster Reviews"), pull(328, "Tidier <b>Settings</b>")], more: 3 } });
+  const shown = [];
+  const app = await harness(t, { signedIn: true, services: { pluginInstaller: { updates }, notices: { show: (content) => { shown.push(content); return new Promise(() => {}); } } } });
+  await app.connected();
+  assert.equal(shown[0]?.title, "Staging update ready");
+  const view = app.settings();
+  const settings = texts(view).join(" ");
+  assert.match(settings, /Staging update ready A newer staging build of Black 4 is ready\./);
+  assert.match(settings, /and 3 more/);
+  assert.doesNotMatch(settings, /Update ready A new version/);
+  const link = find(view, (n) => n.type === "a" && texts(n).join("") === "Tidier <b>Settings</b>");
+  assert.ok(link, "the notice is drawn as plain text inside a link");
+  assert.equal(link.props.href, "https://github.com/joeyblack4/black4-buzz/pull/328");
+  assert.equal(find(view, (n) => n.type === "a" && texts(n).join("") === "Faster Reviews").props.href, "https://github.com/joeyblack4/black4-buzz/pull/330");
+  app.click("Update now");
+  await settle();
+  assert.deepEqual(updates.queued, [["tok-1"]]);
+
+  const quiet = fakeUpdates({ ...candidate, staging: { changes: [], more: 0 } });
+  const app2 = await harness(t, { signedIn: true, services: { pluginInstaller: { updates: quiet }, notices: { show: () => new Promise(() => {}) } } });
+  await app2.connected();
+  assert.match(texts(app2.settings()).join(" "), /A newer staging build of Black 4 is ready\. Fixes and tidy-up\./);
+});

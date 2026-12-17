@@ -62,6 +62,11 @@ On stock Buzz 1.0.14 and later, a browser link in the form
 Use the versioned release asset URL and its exact digest. Existing URL
 installs can use a new pinned link to open the update review. The stock Core
 download also checks for stable releases and offers that review from Buzz.
+A Core whose SHA-256 is a staging build in the staging feed
+(`/api/v1/agent-hosts/buzz/plugins/staging`), and not the production build,
+is offered the newest staging build instead, with the pull requests merged
+since its own build listed in Black 4 Settings. Production installs never
+match, so customers see only the production prompt.
 For copies installed before the reminder shipped, open the install page once
 to update Core. Managed policy handles automatic updates on builds configured
 to trust its signer.

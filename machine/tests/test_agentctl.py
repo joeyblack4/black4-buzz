@@ -6034,6 +6034,30 @@ print(json.dumps({response_payload!r}))
         "actionableReviews": 0, "reviewBusinessIds": [], "nextSlotAt": None,
     }}}}
 
+    def test_who_the_agent_acts_as_is_confirmed_before_a_wake_and_not_on_every_check(self):
+        self.sign_in()
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        self.a.RUNNER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-meadowlark"}))
+        asked = []
+        problem = "This agent on a customer cloud VM would act as staff."
+        self.a.customer_vm_principal_problem = lambda d, s: asked.append(d.name) or problem
+        nothing = {"ok": True, "result": {"structuredContent": {"data": {"due": False, "dueJobs": [], "actionableReviews": 0}}}}
+        self.install_fake_mcp(nothing)
+        self.assertFalse(self.a.run_schedule_pass(d)["due"])
+        self.assertEqual(asked, [], "nothing due: one call, not two")
+        # Work is due, but the agent would act as someone it may not: it never wakes, and the reason is kept.
+        self.install_fake_mcp(self.DUE)
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual((asked, state["due"], state["error"]), ([d.name], True, problem))
+        self.assertFalse((self.home / "acp-trace.json").exists())
+        # Once that is put right, the same work wakes it: the refusal claimed nothing.
+        problem = None
+        self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+        self.assertTrue((self.home / "acp-trace.json").exists())
+
     def test_a_reply_written_together_with_an_update_is_heard_at_once(self):
         """claude-agent-acp sends an update and then the reply, often in one
         write. The reply must not wait in a buffer until the turn's time is up."""

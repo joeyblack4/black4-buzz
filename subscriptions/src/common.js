@@ -2795,6 +2795,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         busy ? icon(ICON.loader, 10, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph === "circleCheck" ? "check" : look.glyph], 10)));
   };
 
+  // Runs are the website's bricks: Black 4 blue (#2F6FD0, its brand guide) when one went well, a soft red when it failed,
+  // so a bad week reads as a note and not an alarm. One still going is a blue outline, not laid yet.
+  const BRICK = {
+    good: { background: "#2f6fd0" },
+    bad: { background: "color-mix(in srgb, var(--border-danger) 42%, var(--surface-panel))" },
+    moving: { background: "color-mix(in srgb, #2f6fd0 16%, var(--surface-panel))", boxShadow: "inset 0 0 0 1.5px #2f6fd0" },
+  };
   /** A repeating thing's history as bars, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a short bar. */
   const RunStrip = ({ label, items = [], value, onChange }) => {
     if (items.length < 2) return null;
@@ -2803,7 +2810,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         const on = item.id === value, look = signal(item.tone);
         return h("button", { key: item.id, type: "button", title: item.label, "aria-label": item.label, "aria-pressed": on, onClick: () => onChange?.(item.id),
             style: { flex: "1 1 0", minWidth: 0, maxWidth: "2rem", height: "100%", padding: 0, border: 0, background: "transparent", display: "flex", alignItems: "flex-end", cursor: "pointer" } },
-          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: item.tone === "off" ? "35%" : "100%", borderRadius: "4px", background: look.fill ?? look.mark, opacity: value && !on ? 0.45 : 1 } }));
+          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: item.tone === "off" ? "35%" : "100%", borderRadius: "4px", background: look.fill ?? look.mark, ...BRICK[item.tone], opacity: value && !on ? 0.45 : 1 } }));
       })),
       h("p", { className: "m-0 text-caption text-subtle" }, label));
   };

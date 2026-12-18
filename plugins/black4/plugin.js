@@ -5013,19 +5013,30 @@ export function loopbackFor(platform) {
 }
 const SIGNIN_OFFER_S = 3 * 86400; // the Renew button shows this long before a grant ends
 const SIGNIN_RENEW_S = 2 * 86400; // and the stored session renews it this long before
+const SIGNIN_ENDING_S = 5 * 86400; // the person's own sign-in is renewed this long before it ends (SIGNIN_HEADSUP in agentctl)
 export const SIGNIN_RENEW_EVERY_MS = 60 * 60 * 1000;
 /** A machine's refusal that means the session itself is no good. */
 const SESSION_REFUSED = /\[(invalid_request|session_required|session_expired|invalid_session)\]/;
 
 const base64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
+/** When the owner's own Builderlab sign-in, which the machine renews this
+ * agent with, ends (Unix seconds), from five days before; else null. After it
+ * nothing renews, and the agent goes quiet when its last grant ends. */
+export function signinEnding(signin, now = Date.now() / 1000) {
+  if (!signin || signin.required !== true || signin.renews !== true || !signin.sessionEndsAt) return null;
+  const ends = Number(signin.sessionEndsAt);
+  return Number.isFinite(ends) && ends < now + SIGNIN_ENDING_S ? ends : null;
+}
+
 /** What an agent's sign-in row offers: null (nothing to do), "connect" (no
- * grant, or it ended) or "renew" (it ends within three days). */
+ * grant, or it ended) or "renew" (it ends within three days, or the owner's
+ * own sign-in behind it within five). */
 export function signinNeed(signin, now = Date.now() / 1000) {
   if (!signin || signin.required !== true) return null;
   const expires = Number(signin.expiresAt);
   if (!signin.expiresAt || !Number.isFinite(expires) || expires <= now) return "connect";
-  return expires < now + SIGNIN_OFFER_S ? "renew" : null;
+  return expires < now + SIGNIN_OFFER_S || signinEnding(signin, now) ? "renew" : null;
 }
 
 const loopbackPage = (status, text) => {
@@ -5093,15 +5104,16 @@ export async function builderlabLogin({ spawn, request, open, signal,
     open(start.toString());
 
     let abort;
+    let waiting;
     const raw = await Promise.race([
       received,
       listener.exited.then(() => { throw new Error("The Builderlab sign-in stopped before it finished. Try again."); }),
       new Promise((_, reject) => {
-        later(() => reject(new Error("The Builderlab sign-in was not finished in 10 minutes. Try again.")), waitMs);
+        waiting = later(() => reject(new Error("The Builderlab sign-in was not finished in 10 minutes. Try again.")), waitMs);
         abort = () => reject(new DOMException("Cancelled.", "AbortError"));
         signal?.addEventListener?.("abort", abort, { once: true });
       }),
-    ]).finally(() => signal?.removeEventListener?.("abort", abort));
+    ]).finally(() => { clearTimeout(waiting); signal?.removeEventListener?.("abort", abort); });
 
     const line = String(raw).split(/\r?\n/, 1)[0];
     const asked = /^GET (\/\S*) HTTP\/1\.[01]$/.exec(line);
@@ -5167,17 +5179,26 @@ export async function enrollAgent(ask, { machine, pubkey, session, sessions, app
   }
 }
 
+/** The session kept on this computer that a connect can use: while `ending`,
+ * only one that outlasts the sign-in it is to replace. */
+function usableSession(sessions, me, ending = false, now = Date.now() / 1000) {
+  const kept = me ? sessions?.get(me) : null;
+  return kept && (!ending || kept.expiresAt > now + SIGNIN_ENDING_S) ? kept : null;
+}
+
 /** What creating an agent in a sign-in community says when it could not be connected. */
 export const NEEDS_SIGNIN_TEXT = "This community admits agents only with your Builderlab sign-in. Choose Finish setup to connect it, or connect it in the agent's Settings (Builderlab sign-in); Black 4 keeps it renewed.";
 
 /**
  * Connects one agent's Builderlab sign-in: with the session kept on this
  * computer when there is one, else through the browser (`login`), whose
- * session is then kept. Returns signin.grant's reply. The Settings row's
- * Connect and creating an agent both use it.
+ * session is then kept. `ending` renews a sign-in that is about to end: a
+ * kept session about to end too is no use, so the browser gives a new one.
+ * Returns signin.grant's reply. The Settings row's Connect and creating an
+ * agent both use it.
  */
-export async function connectSignin({ ask, machine, pubkey, me, sessions, login, hosts = MACHINES, approve = true, signal, onNote = () => {} }) {
-  const kept = me ? sessions?.get(me) : null;
+export async function connectSignin({ ask, machine, pubkey, me, sessions, login, ending = false, hosts = MACHINES, approve = true, signal, onNote = () => {} }) {
+  const kept = usableSession(sessions, me, ending);
   if (kept) {
     try { return await enrollAgent(ask, { machine, pubkey, session: kept, sessions, approve, hosts, signal }); }
     catch (error) { if (signal?.aborted || !SESSION_REFUSED.test(String(error?.message ?? error))) throw error; }
@@ -5280,6 +5301,8 @@ export function agentDirectory(ask, hosts = MACHINES) {
   };
 }
 
+const shortDay = (seconds) => new Date(seconds * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
 /** One short line under the agent's name: "Claude Code · Commerce Mac". */
 export function summaryOf(agent, directory, hosts = MACHINES, home = null) {
   const seen = directory?.peek?.(agent?.pubkey);
@@ -5289,7 +5312,9 @@ export function summaryOf(agent, directory, hosts = MACHINES, home = null) {
   const harness = harnessLabel(agent?.config?.harness ?? seen?.harness);
   const line = harness ? `${harness} · ${machine.label}` : machine.label;
   if (!seen && directory?.unheard?.() === "approval") return `${line} · Approve your Black 4 sign-in (Settings → Black 4)`;
-  return signinNeed(seen?.signin) === "connect" ? `${line} · Needs Builderlab sign-in` : line;
+  if (signinNeed(seen?.signin) === "connect") return `${line} · Needs Builderlab sign-in`;
+  const ending = signinEnding(seen?.signin);
+  return ending ? `${line} · Builderlab sign-in ends ${shortDay(ending)}` : line;
 }
 
 /** The hosted steps Buzz calls, in terms of `askMachine`. Each is safe to repeat.
@@ -19951,7 +19976,8 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     if (!signin || signin.required !== true) return null;
     const need = signinNeed(signin);
     const day = (seconds) => Number(seconds) > 0 ? new Date(Number(seconds) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
-    const ends = day(signin.expiresAt);
+    const ending = signinEnding(signin);
+    const ends = day(ending ?? signin.expiresAt);
     // The machine renews it with the owner's kept Builderlab sign-in until that ends.
     const boxRenews = signin.renews === true && day(signin.sessionEndsAt)
       ? `Its machine renews it until ${day(signin.sessionEndsAt)}; then sign in again.` : null;
@@ -19964,10 +19990,11 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       const signal = (controller.current = new AbortController()).signal;
       setFlow({ step: "working", note: "Connecting…" });
       try {
-        const reply = await connectSignin({ ask, machine, pubkey, me, sessions, login: signinLogin, hosts: activeHosts, signal,
+        const reply = await connectSignin({ ask, machine, pubkey, me, sessions, login: signinLogin, ending: !!ending, hosts: activeHosts, signal,
           onNote: (note) => setFlow({ step: "working", note }) });
-        const until = Number(reply?.expiresAt) > 0 ? new Date(Number(reply.expiresAt) * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
-        setFlow({ step: "done", note: until ? `Connected until ${until}.` : "Connected." });
+        const until = day(reply?.expiresAt);
+        const renewed = ending && reply?.renews === true ? day(sessions.get(me)?.expiresAt) : null;
+        setFlow({ step: "done", note: renewed ? `Renewed until ${renewed}, for all your agents on this machine.` : until ? `Connected until ${until}.` : "Connected." });
         onDone?.();
       } catch (error) {
         if (!signal.aborted) setFlow({ step: "idle", error: plain(error?.message ?? error, 300) });
@@ -19976,11 +20003,12 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     if (flow.step === "done") return h(Row, { title, description: flow.note, trailing: Value("Connected") });
     const working = flow.step === "working";
     // With a session kept here no browser is needed, so nothing is missing.
-    const missing = me && sessions.get(me) ? null : loopbackMissing;
+    const missing = usableSession(sessions, me, !!ending) ? null : loopbackMissing;
     const description = flow.error ? Alert(flow.error)
       : working ? flow.note
       : missing ? Alert(missing)
       : need === "connect" ? (signin.expiresAt ? "Its sign-in ended. This community admits agents only with your Builderlab sign-in." : "This community admits agents only with your Builderlab sign-in. Connect it once; Black 4 renews it.")
+      : ending ? `Your Builderlab sign-in ends ${ends}. Renew it before then, or your agents on this machine go quiet. Once covers them all.`
       : boxRenews ? `Ends ${ends}. ${boxRenews}`
       : `Ends ${ends}. Black 4 renews it while Buzz is open; renew now if it stays closed.`;
     return h(Row, { title, description, trailing: h(React.Fragment, null,

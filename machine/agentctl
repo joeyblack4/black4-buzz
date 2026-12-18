@@ -696,6 +696,105 @@ def renew_signin(d, now=None):
         log_line("supervisor", f"renewing {d.name[:8]} failed [{reply['code']}]; trying again within the hour")
 
 
+# ---- the heads-up before an owner's sign-in ends
+# The kept session lasts about a month; once it ends nothing renews and, over
+# the next days, every agent of that owner goes quiet. A few days before, one
+# of those agents tells the owner, once, in a direct message (the plugin shows
+# Renew from the same day). Connecting again keeps a session with a later end,
+# which starts this over.
+SIGNIN_HEADSUP = 5 * 86400   # how long before the kept session ends (SIGNIN_ENDING_S in the plugin)
+SIGNIN_HEADSUP_EVERY = 3600  # seconds between looks while nobody could send it
+SIGNIN_HEADSUP_TRIES = 3     # sends tried: one that timed out may have been posted
+
+
+def headsup_file(owner):
+    return ROOT / "signins" / "headsup" / f"{owner}.json"
+
+
+def headsup_state(owner, ends_at):
+    """What was done about the session that ends at `ends_at`; {} for a new one."""
+    state = read_json(headsup_file(owner), None)
+    return state if isinstance(state, dict) and state.get("endsAt") == ends_at else {}
+
+
+def save_headsup(owner, ends_at, **change):
+    private_dir(ROOT / "signins")
+    private_dir(ROOT / "signins" / "headsup")
+    write_private(headsup_file(owner), json.dumps({**headsup_state(owner, ends_at), "endsAt": ends_at, **change}))
+
+
+def headsup_due(now):
+    """The owners to tell now that their kept session is about to end."""
+    due = []
+    for path in sorted((ROOT / "signins" / "builderlab").glob("*.json")):
+        kept = kept_session(path.stem, now)
+        if not kept or kept["expiresAt"] >= now + SIGNIN_HEADSUP: continue
+        state = headsup_state(path.stem, kept["expiresAt"])
+        if state.get("sent") or state.get("tries", 0) >= SIGNIN_HEADSUP_TRIES or now < state.get("next", 0): continue
+        due.append(path.stem)
+    return due
+
+
+def spawn_headsup(owner, now):
+    """Out of band (`agentctl signin-ending <owner>`), like spawn_renew."""
+    kept = kept_session(owner, now)
+    if not kept: return
+    save_headsup(owner, kept["expiresAt"], next=int(now + SIGNIN_HEADSUP_EVERY))
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "signin-ending", owner], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def headsup_text(names, ends_at):
+    """What the owner reads: the date, whom it silences, and where to click."""
+    day = time.strftime("%B ", time.gmtime(ends_at)) + str(time.gmtime(ends_at).tm_mday)
+    if len(names) == 1:
+        who, where, covers = f"I ({names[0]}) will go quiet", "Open my Settings", ""
+    else:
+        listed = names[:15] + ([f"{len(names) - 15} more"] if len(names) > 15 else [])
+        who = f"your {len(names)} agents will go quiet: {', '.join(listed[:-1])} and {listed[-1]}"
+        where, covers = "Open the Settings of any one of them", " Doing it once covers them all."
+    return (f"Your Builderlab sign-in ends on {day}. If it isn't renewed by then, in the days after {who}.\n\n"
+            f"{where} in Buzz on your computer and choose Renew next to Builderlab sign-in.{covers} "
+            "If you don't see Renew there, update Black 4 Core first.")
+
+
+def tell_signin_ending(owner, now=None):
+    """One direct message to the owner, from the first of their running agents
+    that can open one."""
+    now = time.time() if now is None else now
+    kept = kept_session(owner, now)
+    if not kept: return
+    ends = kept["expiresAt"]
+    if headsup_state(owner, ends).get("sent"): return
+    mine = []
+    for d in agent_dirs():
+        s = read_settings(d)
+        if not s.get("auth") or owner_of(s) != owner or renew_state(d).get("stopped"): continue
+        if requires_signin(s.get("community") or "", now) is True: mine.append((d, s))
+    names = sorted((str(s.get("name") or d.name[:8]) for d, s in mine), key=str.lower)
+    for d, s in mine:
+        if not running(d) or grant_rejected(d, now): continue
+        opened = runner_buzz(d, s, ["dms", "open", "--pubkey", owner])
+        channel = opened.get("dm_id") if isinstance(opened, dict) and opened.get("accepted") is not False else None
+        if not isinstance(channel, str) or not channel: continue
+        # Counted before it is sent, and no other agent tries after it: a send
+        # that posts and then times out is repeated at most twice, an hour apart.
+        save_headsup(owner, ends, tries=headsup_state(owner, ends).get("tries", 0) + 1)
+        sent = runner_buzz(d, s, ["messages", "send", "--channel", channel, "--content", headsup_text(names, ends)])
+        if sent is None or (isinstance(sent, dict) and sent.get("accepted") is False):
+            log_line("supervisor", f"{d.name[:8]} could not tell owner {owner[:8]} that their sign-in is ending")
+            return
+        save_headsup(owner, ends, sent=int(now))
+        log_line("supervisor", f"{d.name[:8]} told owner {owner[:8]} that their sign-in ends {time.strftime('%Y-%m-%d', time.gmtime(ends))}")
+        return
+    if mine: log_line("supervisor", f"no agent could tell owner {owner[:8]} that their sign-in is ending; trying again within the hour")
+
+
 def _running_ungated(d):
     return bool(running(d)) and gate_port(d) is None
 
@@ -5654,6 +5753,7 @@ def supervise_pass(now=None):
     that has stayed up 5 minutes since its last restart starts over at 5 s."""
     reap()
     now = now or time.time()
+    for owner in headsup_due(now): spawn_headsup(owner, now)
     for d in agent_dirs():
         cap_log(d / "agent.log", AGENT_LOG_CAP)
         cap_log(d / "agent.raw.log", AGENT_LOG_CAP)
@@ -7606,6 +7706,8 @@ def main(argv=None):
         return refresh_audience(AGENTS / argv[1]) and None
     if argv[:1] == ["renew-signin"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return renew_signin(AGENTS / argv[1])
+    if argv[:1] == ["signin-ending"] and len(argv) == 2 and HEX64.match(argv[1]):
+        return tell_signin_ending(argv[1])
     if argv[:1] == ["profile"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         d = AGENTS / argv[1]
         as_agent(d)

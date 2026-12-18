@@ -12,5 +12,6 @@ machine/staff.json
 machine/platform-user.sh
 bridge/black4-agent-mcp/black4-agent-mcp.mjs
 bridge/black4-agent-mcp/fi-gate.mjs
+bridge/black4-agent-mcp/private-turn.mjs
 bridge/black4-agent-mcp/package.json
 bridge/black4-agent-mcp/package-lock.json

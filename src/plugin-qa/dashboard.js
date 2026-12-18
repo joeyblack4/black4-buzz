@@ -39,7 +39,7 @@ export function qaAuditLine(entry) {
   return parts.filter(Boolean).join(" · ");
 }
 
-export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null } = {}) {
+export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null, jobResult = () => null } = {}) {
   const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Button, Badge, Tabs, EmptyState, Note } = ui;
   const h = React.createElement;
   return function PluginQaPage() {
@@ -50,6 +50,7 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
     const elevation = policy.elevation();
     const last = coverage();
     const seen = usability();
+    const lastJob = jobResult();
     const entries = qaFilterAudit(policy.audit(), filter).slice(0, 100);
     const stop = session ? h(Button, { variant: "destructive", size: "sm", onClick: () => policy.stop("stopped") }, "Stop & Restore") : null;
     return h(Page, { label: "Plugin QA", header: h(PanelHeader, { title: "Plugin QA", glyph: "radar", actions: stop }) },
@@ -60,16 +61,21 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
             session
               ? h(Group, null,
                   h(Row, { title: "Testing", description: session.targetPluginIds === "*" ? "Every plugin and Buzz screen except QA" : [].concat(session.targetPluginIds ?? session.targetPluginId).join(", "),
-                    trailing: h(Badge, { tone: session.elevated ? "neutral" : "success" }, session.elevated ? "Staff Elevated" : "Standard") }),
+                    trailing: h(Badge, { tone: session.elevated ? "neutral" : "success" }, session.elevated ? "Elevated" : "Standard") }),
+                  session.job ? h(Row, { title: "Job", description: `${session.job.title ?? session.job.id}: ${session.checkTotals.pass} pass, ${session.checkTotals.fail} fail, ${session.checkTotals.not_checked} not checked` }) : null,
                   h(Row, { title: "Mode", description: session.channelId ? `${session.mode} in ${session.channelId}` : session.mode }),
                   h(Row, { title: "Left", description: `${budgets.actionsRemaining} actions, ${budgets.chatTriggersRemaining} chat sends, ${budgets.dailyChatTriggersRemaining} sends today` }),
                   h(Row, { title: "Ends", description: clock(session.expiresAt) }),
                   h(Row, { title: "Stop", description: "Ends the run now and puts Buzz back where you were.", trailing: stop }))
-              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Staff Elevated Mode is on until ${clock(elevation.until)}.` : "An allowed agent starts a run with b4qa_session_start." })),
+              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Elevated Mode is on until ${clock(elevation.until)}. Clicking unclassified screens is ${elevation.unclassifiedActions ? "on" : "off"}.` : "An allowed agent starts a run with b4qa_session_start." })),
           last ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),
               trailing: h(Badge, { tone: value === "ran" ? "success" : "neutral" }, value.replace(/_/g, " ")) })))) : null,
+          lastJob?.job ? h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Job checks", subtitle: `${lastJob.job.title ?? lastJob.job.id}: ${lastJob.checkTotals?.pass ?? 0} pass, ${lastJob.checkTotals?.fail ?? 0} fail, ${lastJob.checkTotals?.not_checked ?? 0} not checked` }),
+            h(Group, null, ...lastJob.checks.map((check) => h(Row, { key: check.id, title: check.expect, description: check.evidence ?? undefined,
+              trailing: h(Badge, { tone: check.result === "pass" ? "success" : "neutral" }, check.result.replace(/_/g, " ")) })))) : null,
           seen ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Usability", subtitle: `Last snapshot of ${seen.route?.pluginId ?? seen.route?.channelId ?? "the screen"} at ${clock(seen.at)}` }),
             h(Group, null,

@@ -20,7 +20,21 @@ const CONTEXT_GROUPS_ORDER = Object.freeze([
   "Marketing", "Sales", "Operations", "Finance", "Context", "Internal", "Sources", "General",
 ]);
 
-const CONTEXT_UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
+const CONTEXT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+// Buzz refuses a request over 1 MiB, and a file grows by a third inside one. So only a small file goes
+// with the save itself; the rest goes first, in the pieces Black 4 expects (its CONTEXT_FILE_PART_BYTES).
+const CONTEXT_INLINE_FILE_BYTES = 256 * 1024;
+const CONTEXT_FILE_PART_BYTES = 720 * 1024;
+
+function contextFileBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+async function contextFileSha256(bytes) {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 const CONTEXT_GROUP_DEFS = Object.freeze([
   { id: "Business & goals", label: "Business & goals", folder: "context", description: "Business identity, goals, agreements, people, brand narrative and shared language." },
@@ -304,6 +318,12 @@ function contextAuthorLabel(value) {
   return !text || /[@|:]|^[a-f0-9]{64}$|^npub1/i.test(text) ? "" : text;
 }
 
+/** Who saved a revision themselves: their name, or the address Black 4 recorded for them. */
+function contextPersonLabel(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return contextAuthorLabel(text) || (/^[^\s@|:]+@[^\s@|:]+$/.test(text) ? text : "");
+}
+
 function contextManualAuthor(name, staff) {
   const author = contextAuthorLabel(name);
   const team = staff ? "Black 4" : "Business team";
@@ -321,8 +341,7 @@ function contextRevisionByline(rev) {
   }
   const name = contextAuthorLabel(rev.changedBy);
   const requester = contextAuthorLabel(rev.requestedBy);
-  // The MCP transport records manual Buzz saves as agent operations too.
-  // Older revisions have the person's name but no team affiliation.
+  // Until Black 4 could tell a person's save from an agent's, a manual save was recorded as an agent operation.
   if (rev.agent === "Black 4 in Buzz" && rev.model === "Manual edit (no AI)") {
     return { actor: requester || "Signed-in Buzz user", badge: "Manual edit", detail: "" };
   }
@@ -335,7 +354,7 @@ function contextRevisionByline(rev) {
     };
   }
   const customer = rev.changeSource === "customer";
-  return { actor: name || (customer ? "Business team" : "Black 4 staff"), badge: customer ? "Customer" : "Staff", detail: "" };
+  return { actor: contextPersonLabel(rev.changedBy) || (customer ? "Business team" : "Black 4 staff"), badge: customer ? "Customer" : "Staff", detail: "" };
 }
 
 function contextDocAuthor(doc, history) {
@@ -496,4 +515,106 @@ function contextAppendMarkdown(existingBody, addition) {
   if (!base) return `${extra}\n`;
   if (!extra) return `${base}\n`;
   return `${base}\n\n${extra}\n`;
+}
+
+/** Normalize existing contextMetadata into a clean v1 object preserving groups, links and about tags. */
+function contextNormalizeMetadata(existing) {
+  const groups = Array.isArray(existing?.groups)
+    ? [...new Set(existing.groups.map((g) => String(g ?? "").trim()).filter(Boolean))].slice(0, 20)
+    : [];
+  const rawLinks = Array.isArray(existing?.links) ? existing.links : [];
+  const seenIds = new Set();
+  const links = [];
+  for (const l of rawLinks) {
+    if (!l?.targetDocumentId) continue;
+    const id = String(l.id || `lnk_${l.targetDocumentId}`).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 160);
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+    links.push({
+      id,
+      targetDocumentId: String(l.targetDocumentId),
+      mode: l.mode === "reference" ? "reference" : "read_with",
+    });
+  }
+  const rawAbout = Array.isArray(existing?.about) ? existing.about : [];
+  const seenAbout = new Set();
+  const about = [];
+  for (const a of rawAbout) {
+    if (!a || !a.kind) continue;
+    if ((a.kind === "object" || a.kind === "metric") && typeof a.key === "string" && /^[a-z][a-z0-9_]{0,79}$/.test(a.key)) {
+      const k = `${a.kind}:${a.key}`;
+      if (seenAbout.has(k)) continue;
+      seenAbout.add(k);
+      about.push({ kind: a.kind, key: a.key });
+    } else if (a.kind === "board_box" && a.boardId && a.boxId) {
+      const k = `board_box:${a.boardId}:${a.boxId}`;
+      if (seenAbout.has(k)) continue;
+      seenAbout.add(k);
+      about.push({ kind: "board_box", boardId: String(a.boardId), boxId: String(a.boxId) });
+    }
+  }
+  return { version: 1, groups, links, ...(about.length ? { about } : {}) };
+}
+
+/** Replace the document's presentation group while preserving authored links and about tags. */
+function contextWithGroup(existing, group) {
+  const base = contextNormalizeMetadata(existing);
+  const g = String(group ?? "").trim();
+  return { ...base, groups: g ? [g] : [] };
+}
+
+/** Add or update a document link ("read_with" or "reference") in contextMetadata. */
+function contextUpsertLink(existing, targetDocumentId, mode = "read_with") {
+  const base = contextNormalizeMetadata(existing);
+  const target = String(targetDocumentId ?? "").trim();
+  if (!target) return base;
+  const nextMode = mode === "reference" ? "reference" : "read_with";
+  const found = base.links.find((l) => l.targetDocumentId === target);
+  if (found) {
+    return {
+      ...base,
+      links: base.links.map((l) => (l.targetDocumentId === target ? { ...l, mode: nextMode } : l)),
+    };
+  }
+  let id = `lnk_${target.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 160);
+  const used = new Set(base.links.map((l) => l.id));
+  let n = 2;
+  while (used.has(id)) id = `lnk_${target.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 140)}_${n++}`;
+  return { ...base, links: [...base.links, { id, targetDocumentId: target, mode: nextMode }] };
+}
+
+/** Remove an authored link by link id or targetDocumentId. */
+function contextRemoveLink(existing, idOrTarget) {
+  const base = contextNormalizeMetadata(existing);
+  return {
+    ...base,
+    links: base.links.filter((l) => l.id !== idOrTarget && l.targetDocumentId !== idOrTarget),
+  };
+}
+
+/** Validate a glossary semantic key (lowercase snake_case). */
+function contextAboutKeyProblem(key) {
+  const trimmed = String(key ?? "").trim();
+  if (!trimmed) return "Enter a glossary key like orders or net_revenue.";
+  if (!/^[a-z][a-z0-9_]{0,79}$/.test(trimmed)) return "Use lowercase letters, digits and underscores, starting with a letter.";
+  return "";
+}
+
+/** Add a glossary object or metric tag to contextMetadata.about. */
+function contextAddAbout(existing, kind, key) {
+  const base = contextNormalizeMetadata(existing);
+  const k = String(key ?? "").trim();
+  if ((kind !== "object" && kind !== "metric") || contextAboutKeyProblem(k)) return base;
+  const prev = base.about ?? [];
+  if (prev.some((a) => a.kind === kind && a.key === k)) return base;
+  return { ...base, about: [...prev, { kind, key: k }] };
+}
+
+/** Remove a glossary object or metric tag from contextMetadata.about. */
+function contextRemoveAbout(existing, kind, key) {
+  const base = contextNormalizeMetadata(existing);
+  const next = (base.about ?? []).filter((a) => !(a.kind === kind && a.key === key));
+  const out = { version: 1, groups: base.groups, links: base.links };
+  if (next.length) out.about = next;
+  return out;
 }

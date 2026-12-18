@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 // The Black 4 MCP tools, Reviews and the connection lifecycle, over fake
 // AuthKit and MCP servers behind host.request: no process, no network.
 import assert from "node:assert/strict";
@@ -33,7 +34,7 @@ async function harness(t, options = {}) {
     },
   });
   const net = https({ authkit, mcp, offline: options.offline ?? new Set() });
-  const request = async (input) => { await options.beforeRequest?.(input); return net.request(input); };
+  const request = async (input) => { await options.beforeRequest?.(input); return options.client && new URL(input.url).pathname.startsWith("/api/v1/client/") ? options.client(new URL(input.url).pathname, input) : net.request(input); };
   if (options.signedIn !== false) await signInStore.save(authkit.issue().refresh_token);
   let cleanup;
   let card;
@@ -46,10 +47,11 @@ async function harness(t, options = {}) {
   const ctx = {
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class {} },
     agents: {
-      snapshot: () => ({ running: [{ key: "agent", relay: "wss://example.test" }] }),
+      snapshot: () => ({ running: options.running ?? [{ key: "agent", relay: "wss://example.test" }] }),
       addTool: (tool) => { registered.set(tool.name, tool); return () => registered.delete(tool.name); },
       register: () => {},
     },
+    relay: options.relay,
     settingsCards: { register: (value) => { card = value; } },
     pages: { register: (value) => { if (value.id === "reviews") page = value; } },
     panels: { register: (value) => { panel = value; } },
@@ -349,13 +351,13 @@ test("large catalogs register only direct entry tools plus black4_find_tools and
   // call_tool invokes deferred tools (with or without prefix) and preserves guardrails + defaults
   const res = await h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "black4_search_shopify_products", arguments: { query: "tree" } });
   assert.equal(res, "readable result");
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "search_shopify_products", arguments: { query: "tree" } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "search_shopify_products", arguments: { query: "tree" }, _meta: { "ai.black4/buzz-action": "agent" } });
 
   await h.registered.get("black4_call_tool").call({ key: "agent" }, { channel: "ch-1", root: "thread-1" }, { name: "start_review", arguments: { title: "Check" } });
   assert.deepEqual(h.mcp.calls.at(-1).params, {
     name: "start_review",
     arguments: { title: "Check", threadId: "thread-1" },
-    _meta: { "ai.black4/buzz-place": { channel: "ch-1", root: "thread-1" } },
+    _meta: { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": { channel: "ch-1", root: "thread-1" } },
   });
 
   await assert.rejects(
@@ -397,7 +399,7 @@ test("black4_find_tools also asks the server's find_tools for tools outside the 
   const found = JSON.parse(await h.registered.get("black4_find_tools").call({ key: "agent" }, {}, { query: "photos" }));
   assert.deepEqual(found.tools.map((tool) => tool.name), ["search_assets"], "the server's match counts with no keyword hit; hardware stays out");
   assert.equal(found.tools[0].readOnly, true);
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "find_tools", arguments: { query: "photos", limit: 15 } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "find_tools", arguments: { query: "photos", limit: 15 }, _meta: { "ai.black4/buzz-action": "agent" } });
 
   const both = JSON.parse(await h.registered.get("black4_find_tools").call({ key: "agent" }, {}, { query: "skill assets" }));
   assert.deepEqual(both.tools.map((tool) => tool.name).sort(), ["get_skill_file", "search_assets"]);
@@ -408,7 +410,7 @@ test("black4_find_tools also asks the server's find_tools for tools outside the 
 
   const res = await h.registered.get("black4_call_tool").call({ key: "agent" }, {}, { name: "search_assets", arguments: { query: "tree" } });
   assert.equal(res, "readable result");
-  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "call_tool", arguments: { name: "search_assets", arguments: { query: "tree" } } });
+  assert.deepEqual(h.mcp.calls.at(-1).params, { name: "call_tool", arguments: { name: "search_assets", arguments: { query: "tree" } }, _meta: { "ai.black4/buzz-action": "agent" } });
 });
 
 test("tool disposers clear registered tools on reconnect/account switch, idle, and sign-out", async (t) => {
@@ -508,11 +510,88 @@ test("non-read-only Black 4 tools carry ai.black4/buzz-place metadata from the B
 
   const toolCalls = calls(app.mcp, "tools/call").filter((call) => call.params?.name !== "review_queue");
   const byName = (n) => toolCalls.find((call) => call.params?.name === n);
-  assert.deepEqual(byName("create_standing_work").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
-  assert.deepEqual(byName("record_job_activity").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
-  assert.deepEqual(byName("save_context_document").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
-  assert.deepEqual(byName("call_tool").params._meta, { "ai.black4/buzz-place": { channel, root, agent } });
-  assert.equal(byName("list_standing_work").params._meta, undefined);
+  assert.deepEqual(byName("create_standing_work").params._meta, { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": { channel, root, agent } });
+  assert.deepEqual(byName("record_job_activity").params._meta, { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": { channel, root, agent } });
+  assert.deepEqual(byName("save_context_document").params._meta, { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": { channel, root, agent } });
+  assert.deepEqual(byName("call_tool").params._meta, { "ai.black4/buzz-action": "agent", "ai.black4/buzz-place": { channel, root, agent } });
+  const noPlace = { "ai.black4/buzz-action": "agent" };
+  assert.deepEqual(byName("list_standing_work").params._meta, noPlace);
   const lastWhoami = toolCalls.filter((call) => call.params?.name === "whoami").at(-1);
-  assert.equal(lastWhoami.params._meta, undefined);
+  assert.deepEqual(lastWhoami.params._meta, noPlace);
+});
+
+test("an agent's call is always marked an agent's, whatever it passes", async (t) => {
+  const app = await harness(t, { tools: ["whoami", "save_goal", "call_tool"].map((name) => ({ name, description: name, inputSchema: { type: "object" } })) });
+  await settle();
+  const claim = { _meta: { "ai.black4/buzz-action": "person" } };
+  await app.registered.get("black4_save_goal").call({}, {}, claim);
+  await app.registered.get("black4_call_tool").call({}, {}, { name: "save_goal", arguments: {}, ...claim });
+  const sent = calls(app.mcp, "tools/call").filter((call) => ["save_goal", "call_tool"].includes(call.params?.name));
+  assert.equal(sent.length, 2);
+  for (const call of sent) assert.deepEqual(call.params._meta, { "ai.black4/buzz-action": "agent" });
+});
+
+test("every call from a screen is marked the person's", async () => {
+  const source = await readFile(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
+  // The sites that call Black 4 without saying a person did: the plugin's own background reads, sign-in renewal, this
+  // device's report, and the one door agents use, which says "agent". A new screen goes through screenCall instead.
+  const unmarked = [...source.matchAll(/request\(\s*"tools\/call",\s*(?!screenCall\()\{([^\n]*)/g)].map((match) => match[1].trim());
+  assert.deepEqual(unmarked, [
+    "",
+    'name: "review_queue", arguments: QUEUE_ARGS }, { timeoutMs: QUEUE_TIMEOUT_MS }),',
+    "name, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });",
+    'name: "whoami", arguments: {} }));',
+    'name: "list_businesses", arguments: {} }, { timeoutMs: LINK_TIMEOUT_MS })',
+    "name: RENEW_TOOL, arguments: args }, { timeoutMs: LINK_TIMEOUT_MS });",
+    'name: "whoami", arguments: {} }, { timeoutMs: LINK_TIMEOUT_MS }); return true; } catch {}',
+    "name, arguments: args }, { timeoutMs: CALL_TIMEOUT_MS });",
+  ]);
+});
+
+/** The screen reads (`/api/v1/client/*`): a bootstrap, and a queue that answers 304 once it has been read. */
+const clientReads = ({ oldest, seen = [] } = {}) => (path, input) => {
+  seen.push(input);
+  const reply = (status, body, etag) => ({ status, headers: { "content-type": "application/json", ...(etag ? { etag } : {}) }, body: body ? JSON.stringify(body) : "" });
+  if (path === "/api/v1/client/bootstrap") return reply(200, { viewer: { data: { kind: "staff", email: "operator@example.test" } }, businesses: { businesses: [] }, reviewQueue: null, ...(oldest === undefined ? {} : { plugin: { oldest } }) });
+  if (path === "/api/v1/client/queue") return input.headers["If-None-Match"] ? reply(304, null, "one") : reply(200, { kind: "black4_review_queue", reviews: [], total: 0 }, "one");
+  return reply(404, { error: "no" });
+};
+
+test("an unchanged queue still checks for decisions an agent is waiting on", async (t) => {
+  const real = globalThis.setTimeout, minute = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms === 60_000 ? (minute.push(fn), 0) : real(fn, ms, ...rest));
+  t.after(() => { globalThis.setTimeout = real; });
+  const viewer = "1".repeat(64);
+  const session = { readRemote: async () => [] };
+  const relay = { snapshot: () => ({ status: "ready", viewer, origin: "https://example.test", session }), subscribe: () => () => {} };
+  const running = [{ key: "agent", pubkey: "2".repeat(64), owner: viewer, relay: "wss://example.test" }];
+  const seen = [];
+  const app = await harness(t, { client: clientReads({ seen }), relay, running });
+  await settle();
+  const asked = () => calls(app.mcp, "tools/call").filter((call) => JSON.stringify(call.params).includes("review_decision_feed")).length;
+  const before = asked();
+  assert.ok(before > 0, "read with the first queue");
+  minute.splice(0).forEach((fn) => fn()); await settle();
+  assert.ok(seen.some(request => new URL(request.url).pathname.endsWith("/queue") && request.headers["If-None-Match"] === "one"));
+  assert.equal(asked(), before + 1, "and again when the next poll answers 304");
+});
+
+test("every request says which Core is asking, to Black 4 only", async (t) => {
+  const seen = [], app = await harness(t, { client: clientReads({ seen }) });
+  await settle();
+  const said = [...seen, ...app.net.requests.filter((request) => request.origin === MCP && request.path === "/mcp")].map((request) => request.headers["black4-plugin"]);
+  assert.ok(said.length > 3); assert.ok(said.every((value) => value === "core/1 unknown"), said.join());
+  assert.ok(app.net.requests.filter((request) => request.origin !== MCP).every((request) => !("black4-plugin" in request.headers)), "the sign-in server isn't told");
+});
+
+test("the plugin header carries a build and nothing that could break a header", async () => {
+  const { pluginHeader } = await freshPlugin();
+  assert.deepEqual(pluginHeader("b15745633a54a969a989c87c5c11"), { "black4-plugin": "core/1 b15745633a54" });
+  assert.deepEqual(pluginHeader("a\r\nx: y"), { "black4-plugin": "core/1 axy" }); assert.deepEqual(pluginHeader(null), { "black4-plugin": "core/1 unknown" });
+});
+
+test("a Core that Black 4 has moved past is told to update, not that the account can't", async () => {
+  const { coreOutdated, featureMissing, CORE_CONTRACT } = await freshPlugin();
+  assert.deepEqual([undefined, {}, { oldest: "x" }, { oldest: CORE_CONTRACT }, { oldest: CORE_CONTRACT + 1 }].map(coreOutdated), [false, false, false, false, true]);
+  assert.match(featureMissing(true), /Update it in Buzz/); assert.match(featureMissing(false), /your account/);
 });

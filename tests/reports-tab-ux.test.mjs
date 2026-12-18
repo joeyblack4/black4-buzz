@@ -5,12 +5,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { drawn } from "./drawn.mjs";
 
 const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 
 function loadReportsModules() {
   const source = [
     read("kit/buzz-ui.js"),
+    read("src/workspace/home-data.js").replace(/^export /gm, ""),
     read("src/workspace/reports-tab-model.js"),
     read("src/workspace/reports-tab-data.js"),
     read("src/workspace/reports-tab-ui.js"),
@@ -1435,4 +1437,20 @@ test("Done or All reports from a job-filtered report clears the job filter and s
   await new Promise((r) => setImmediate(r));
   tree2 = render2();
   assert.match(textOf(tree2), /Inventory watch/, "clicking See all reports clears job filter and shows all reports");
+});
+
+test("a report's Details keep the agent's own note closed until someone opens it", async () => {
+  const report = mkReport("r1", { title: "Morning pulse", takeaway: "Sales are up 4%.", latestNote: "v14: fixed the narrow layout and re-ran all the checks.", updatedAt: "2026-12-14T18:00:00Z" });
+  const call = async (name, args) => name === "list_reviews" ? ok({ businessId: "business-crumb", reviews: [report], truncated: false })
+    : name === "open_review" ? ok({ kind: "black4_review", businessId: "business-crumb", assetId: args.assetId, focusItemKey: "k", items: [{ key: "k", version: 1, brief: { after: "Body" } }] })
+    : ok({ businessId: "business-crumb", reviewId: args.reviewId, read: true, done: false });
+  const store = reportsStore(call);
+  await store.load("business-crumb", { who: "me" });
+  const view = drawn((react) => reportsScreens(react, store, { openExternal: () => {} }).ReportsView, { businessId: "business-crumb", params: { reportId: "r1" } });
+  const item = (await view.settle()).filter((n) => n.props?.role === "menuitem")[0];
+  item.props.onClick({ stopPropagation() {}, preventDefault() {} });
+  const closed = await view.text();
+  assert.match(closed, /Takeaway \| Sales are up 4%\./); assert.doesNotMatch(closed, /narrow layout/);
+  await view.expand("What the agent noted about this version");
+  assert.match(await view.text(), /fixed the narrow layout/);
 });

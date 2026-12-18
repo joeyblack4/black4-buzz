@@ -1,8 +1,5 @@
 #!/bin/sh
-# Black 4 in Buzz. Nothing here is needed to use the plugin: install it from
-# Buzz (Settings > Plugins > install from GitHub, joeyblack4/black4-buzz,
-# ref stable, path plugins/black4), or open
-#   buzz://plugin-install?repository=joeyblack4%2Fblack4-buzz&ref=stable&path=plugins%2Fblack4
+# Black 4 Core for Buzz. Open the production install page and review in Buzz.
 #
 #   install.sh                          opens that link: Buzz's install review
 #   install.sh --hardware <user>@<address>
@@ -19,8 +16,6 @@
 # repository.
 set -eu
 
-REPOSITORY="${BLACK4_BUZZ_REPOSITORY:-joeyblack4/black4-buzz}"
-REF="${BLACK4_BUZZ_REF:-stable}"
 SSH_DIR="${BLACK4_SSH_DIR:-$HOME/.ssh}"
 ALIAS=commerce                       # the SSH alias for the Commerce Mac (legacy admin access)
 KEY="$SSH_DIR/black4_hardware"
@@ -28,8 +23,8 @@ BEGIN="# >>> black4-hardware (install.sh; edits inside are replaced) >>>"
 END="# <<< black4-hardware <<<"
 
 open_review() {
-  link="buzz://plugin-install?repository=$(printf %s "$REPOSITORY" | sed 's|/|%2F|g')&ref=$REF&path=plugins%2F$1"
-  echo "Opening Buzz to review and install the plugin:"
+  link="https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/core"
+  echo "Opening the Black 4 Core production page. Choose Open Buzz to review the plugin."
   echo "  $link"
   if [ -n "${BLACK4_NO_OPEN:-}" ]; then return 0; fi
   if command -v open >/dev/null 2>&1; then open "$link" 2>/dev/null && return 0; fi
@@ -113,6 +108,6 @@ if [ -n "${1:-}" ]; then
   exit 2
 fi
 
-open_review black4
+open_review
 echo "After you choose Install, turn Black 4 on, then Settings > Black 4 > Sign in."
 echo "Black 4 staff: then Agents > New agent > Black 4 hardware."

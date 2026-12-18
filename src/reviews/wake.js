@@ -62,7 +62,7 @@ function reviewWakePlace(message) {
 function reviewWakeAgent(running, pubkey, viewer, origin) {
   const host = (url) => communityHost(url);
   const here = host(origin);
-  if (!viewer || !here) return null;
+  if (!REVIEW_WAKE_HEX.test(pubkey) || !viewer || !here) return null;
   const match = (running ?? []).find((agent) => agent?.pubkey === pubkey && typeof agent.key === "string" && agent.key
     && agent.owner === viewer && host(agent.relay) === here);
   return match?.key ?? null;

@@ -1,0 +1,362 @@
+// Tools in the workspace: what a business's connections say, and sign-ins that finish in the browser.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, workspaceCall } from "../plugins/black4/plugin.js";
+
+// The store and the screens are the workspace's own, so a copy of the plugin hands them over.
+const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { toolsTabStore };`);
+const { toolsTabStore } = await import(pathToFileURL(copy));
+
+const conn = (id, over = {}) => ({ id, catalogId: `catalog-${id}`, connectorName: id, displayName: id, status: "active", connectedAccountLabel: "Larkfield",
+  access: { reads: true, writes: true, updatedAt: "2026-12-01T00:00:00Z" }, lastVerifiedAt: null, authFailure: null, ...over });
+const refuse = (serverCode, message = serverCode) => Object.assign(new Error(message), { serverCode });
+/** A store on a fake server, with timers the test runs by hand. */
+function rig(answers, options = {}) {
+  const calls = [], timers = [];
+  const store = toolsTabStore(async (name, args) => { calls.push([name, args]); const answer = answers[name]; const value = typeof answer === "function" ? await answer(args) : answer;
+    if (value instanceof Error) throw value; return value; },
+  { wait: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return () => { timer.live = false; }; }, ...options });
+  const run = async () => { for (const timer of timers.splice(0)) if (timer.live) timer.fn(); await new Promise((done) => setImmediate(done)); await new Promise((done) => setImmediate(done)); };
+  return { store, calls, timers, run, named: (name) => calls.filter(([called]) => called === name).map(([, args]) => args) };
+}
+const started = { connectLink: "https://connect.example/one", externalConnectionId: "ext-1", expiresAt: new Date(Date.now() + 6e5).toISOString() };
+
+test("a person sees and changes tools by their own permissions at this business", () => {
+  const account = { kind: "customer", businesses: [{ businessId: "larkfield", permissions: ["connections:view"] }, { businessId: "other", admin: true }] };
+  assert.deepEqual(toolsPermissions(account, "larkfield"), { view: true, manage: false, people: false });
+  assert.deepEqual(toolsPermissions(account, "other"), { view: true, manage: true, people: true });
+  assert.deepEqual(toolsPermissions(account, "elsewhere"), { view: false, manage: false, people: false });
+  assert.deepEqual(toolsPermissions(null, "larkfield"), { view: false, manage: false, people: false });
+  assert.equal(toolsPermissions({ kind: "staff" }, "larkfield").manage, true);
+});
+
+test("tools read as products, with what needs a person first", () => {
+  assert.equal(toolsName("Klaviyo (MCP)"), "Klaviyo");
+  assert.equal(toolsName("Meta Ads REST"), "Meta Ads");
+  assert.equal(toolsName("Intercom (REST API)"), "Intercom");
+  assert.equal(toolsName("Facebook + Instagram Organic"), "Facebook + Instagram");
+  assert.equal(toolsName("X Organic Social"), "X");
+  assert.equal(toolsAccessWords(null), "Paused");
+  assert.equal(toolsAccessWords({ reads: true, writes: false }), "Read only");
+  assert.equal(toolsStatus(conn("a", { authFailure: { detectedAt: "x", detail: "expired" } })), "attention", "a failed sign-in shows even while marked active");
+  const marketing = conn("g", { connectorName: "google-marketing", transport: "treg" });
+  const groups = toolsGroups([conn("zoho"), conn("ahrefs"), conn("shopify", { status: "warning" }), conn("old", { status: "disconnected" }), conn("x", { status: "archived" }), marketing], { google: [] });
+  assert.deepEqual(Object.values(groups).map((list) => list.map((c) => c.id)), [["shopify"], ["ahrefs", "zoho"], ["old"]]);
+  assert.equal(toolsGroups([marketing], { google: null }).active.length, 1, "with no Google sign-ins to show, the connection still does");
+});
+
+test("each Google product says what it uses, or what it needs", () => {
+  const login = (provider, over) => ({ provider, health: "ok", connectionId: 1, pinned: [], ...over });
+  const cards = Object.fromEntries(toolsGoogleCards([
+    login("google-search-console", { pinned: [{ id: "sc-domain:larkfield.example", name: null, tools: [] }] }),
+    login("google-analytics", { health: "needs_reconnect", pinned: [{ id: "properties/1", name: "Store", tools: [] }] }),
+    login("google-tag-manager", {})]).map((card) => [card.provider, card]));
+  assert.equal(cards["google-search-console"].summary, "1 site: larkfield.example");
+  assert.equal(cards["google-analytics"].status, "attention");
+  assert.equal(cards["google-tag-manager"].problem, "Choose which account to use");
+  assert.equal(cards["google-ads"].status, "none");
+});
+
+test("only tools that can be connected are offered, and keys are never typed into Buzz", () => {
+  const entry = (id, over = {}) => ({ catalogId: `catalog-${id}`, name: id, displayName: id, category: "crm", authType: "oauth2", status: "active", providerConfigured: true, credentialEntry: false, ...over });
+  const offered = toolsAddable([entry("hubspot"), entry("shopify"), entry("figma", { providerConfigured: false }), entry("later", { status: "planned" }),
+    entry("google-marketing"), entry("sharepoint", { authType: "service-account" }), entry("posthog", { authType: "api_key", credentialEntry: true }), entry("salesforce")],
+  [conn("shopify"), conn("salesforce"), conn("hubspot", { status: "disconnected" })]);
+  assert.deepEqual(offered.map((tool) => [tool.name, tool.way, tool.another]), [["hubspot", "signin", false], ["posthog", "key", false], ["salesforce", "signin", true]]);
+  assert.equal(toolsConnectWay({ catalogId: "catalog-ahrefs", authType: "api_key" }), "key");
+  assert.equal(toolsWebUrl("lark field", "catalog-posthog"), "https://app.black4.ai/integrations?businessId=lark+field&connect=catalog-posthog");
+});
+
+test("who can use a tool is the most their own setting or a group gives them", () => {
+  const member = (id, over = {}) => ({ workosUserId: id, email: `${id}@larkfield.example`, name: null, status: "active", ...over });
+  const people = toolsPeople({ memberships: [member("all"), member("none"), member("group"), member("reports"), member("gone", { status: "inactive" }), member("bot", { agent: {} })],
+    toolAccess: { people: [{ workosUserId: "none", all: false, allowed: [] }, { workosUserId: "group", all: false, allowed: [] }, { workosUserId: "reports", all: true, allowed: [], warehouseOnly: ["shopify"] }],
+      groups: [{ members: ["group"], all: false, allowed: ["shopify"], readOnly: ["shopify"] }] } }, "shopify");
+  assert.deepEqual(people.map((p) => [p.id, p.words]), [["all", "Read and edit"], ["group", "Read only"], ["reports", "Reports only"], ["none", "No access"]]);
+  assert.equal(toolsPeople({ memberships: [] }, "shopify"), null, "unreadable access is never shown as no access");
+});
+
+test("a sign-in is checked until it is done, and only 'not yet' is asked again by itself", async () => {
+  let answer = refuse("connect_session_pending");
+  const { store, run, named } = rig({ start_connection: started, finalize_connection: () => answer, get_business_connections: { connections: [conn("shopify")] } });
+  const opened = await store.connect("larkfield", { catalogId: "catalog-shopify", connectionId: "shopify", label: "Shopify" });
+  assert.equal(opened.value, "https://connect.example/one");
+  assert.deepEqual(named("start_connection"), [{ businessId: "larkfield", catalogId: "catalog-shopify" }], "only account-bound tools name the connection");
+  await run(); await run();
+  assert.equal(named("finalize_connection").length, 2);
+  assert.ok(store.stateOf("larkfield").signIn);
+  answer = { connection: { id: "shopify" } };
+  await run();
+  assert.equal(store.stateOf("larkfield").signIn, null);
+  assert.equal(store.stateOf("larkfield").notice.text, "Shopify is connected.");
+  await run();
+  assert.equal(named("finalize_connection").length, 3, "a finished sign-in is never finalized again");
+});
+
+test("an unclear answer waits for the person instead of repeating the change", async () => {
+  const { store, run, named } = rig({ start_connection: started, finalize_connection: Object.assign(new Error("gone"), { code: "offline" }), get_business_connections: { connections: [] } });
+  await store.connect("larkfield", { catalogId: "catalog-hubspot", label: "HubSpot" });
+  await run(); await run(); await run();
+  assert.equal(named("finalize_connection").length, 1);
+  assert.match(store.stateOf("larkfield").signIn.problem, /couldn't confirm/);
+  await store.check("larkfield");
+  assert.equal(named("finalize_connection").length, 2, "Check now asks again");
+});
+
+test("cancelling or an expired link ends the wait", async () => {
+  let clock = 0;
+  const { store, run, named } = rig({ start_connection: { ...started, expiresAt: new Date(1000).toISOString() }, finalize_connection: refuse("connect_session_pending"), get_business_connections: { connections: [] } }, { now: () => clock });
+  await store.connect("larkfield", { catalogId: "catalog-hubspot", label: "HubSpot" });
+  store.cancelSignIn("larkfield");
+  await run();
+  assert.equal(named("finalize_connection").length, 0);
+  await store.connect("larkfield", { catalogId: "catalog-hubspot", label: "HubSpot" });
+  clock = 2000;
+  await run();
+  assert.equal(named("finalize_connection").length, 0);
+  assert.match(store.stateOf("larkfield").notice.text, /expired/);
+});
+
+test("a sign-in under way carries on after the session refreshes", async () => {
+  const pending = new Map(), answers = { start_connection: started, finalize_connection: { connection: { id: "hubspot" } }, get_business_connections: { connections: [] }, list_treg_resources: refuse("treg_not_enabled") };
+  const first = rig(answers, { pending });
+  await first.store.connect("larkfield", { catalogId: "catalog-hubspot", label: "HubSpot" });
+  const next = rig(answers, { pending });
+  await next.store.load("larkfield", { manage: true });
+  await next.run(); await first.run();
+  assert.deepEqual([first, next].map((r) => r.named("finalize_connection").length), [0, 1], "one store finishes it, once");
+  assert.equal(next.store.stateOf("larkfield").googleOff, true, "Google sign-ins being off is not an error");
+  assert.equal(pending.size, 0);
+});
+
+test("access changes name the version read, and one change runs at a time", async () => {
+  let release;
+  const { store, named } = rig({ set_connection_access: () => new Promise((done) => { release = done; }), disable_connection: {}, get_business_connections: { connections: [conn("shopify", { access: { reads: true, writes: false, updatedAt: "later" } })] } });
+  const change = store.setAccess("larkfield", conn("shopify"), { reads: true, writes: false });
+  assert.equal((await store.disconnect("larkfield", conn("shopify"))).ok, false);
+  await new Promise((done) => setImmediate(done));
+  release({});
+  await change;
+  assert.deepEqual(named("set_connection_access"), [{ businessId: "larkfield", connectionId: "shopify", reads: true, writes: false, expectedUpdatedAt: "2026-12-01T00:00:00Z" }]);
+  assert.equal(named("disable_connection").length, 0);
+  assert.equal(store.stateOf("larkfield").connections[0].access.writes, false, "the screen shows what was saved");
+});
+
+test("a page that isn't secure is never opened", async () => {
+  const { store } = rig({ start_connection: { ...started, connectLink: "javascript:alert(1)" } });
+  const result = await store.connect("larkfield", { catalogId: "catalog-hubspot", label: "HubSpot" });
+  assert.equal(result.ok, false);
+  assert.equal(store.stateOf("larkfield").signIn, null);
+});
+
+test("tool changes stay on this business and say a person made them", async () => {
+  const calls = [], current = { current: { businessId: "larkfield" }, account: { name: "Pat Doe" }, staff: false };
+  const call = workspaceCall({ valid: () => true }, current, async (name, args) => { calls.push([name, args]); return { connectors: [] }; });
+  await assert.rejects(call("disable_connection", { businessId: "other", connectionId: "c" }), /Business changed/);
+  await call("disable_connection", { businessId: "larkfield", connectionId: "c" });
+  assert.deepEqual(calls[0][1], { businessId: "larkfield", connectionId: "c", agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: "Pat Doe" });
+  await call("list_integration_catalog", { anything: 1 });
+  assert.deepEqual(calls[1], ["list_integration_catalog", {}]);
+  assert.match(toolsProblem(refuse("connection_access_denied")), /Ask an admin/);
+});
+
+test("Jira, Prismic and Salesforce ask their one question before the sign-in opens", () => {
+  assert.equal(toolsConnectWay({ catalogId: "catalog-jira", authType: "oauth2" }), "signin");
+  assert.equal(toolsConnectWay({ catalogId: "catalog-prismic-mcp", authType: "oauth2", credentialEntry: true }), "signin");
+  assert.equal(toolsConnectWay({ catalogId: "catalog-x-social", authType: "oauth2" }), "signin");
+  assert.equal(toolsQuestion("catalog-hubspot"), null);
+  const jira = (text) => toolsAnswer("catalog-jira", text).value;
+  for (const typed of ["larkfield", " Larkfield.atlassian.net ", "https://larkfield.atlassian.net/jira/projects?x=1"]) assert.equal(jira(typed), "https://larkfield.atlassian.net", typed);
+  for (const wrong of ["larkfield.example", "https://larkfield.atlassian.net.example", "http://larkfield.atlassian.net", "two words"]) assert.equal(jira(wrong), null, wrong);
+  const prismic = (text) => toolsAnswer("catalog-prismic-mcp", text).value;
+  for (const typed of ["larkfield-store", "https://larkfield-store.prismic.io/builder", "larkfield-store.cdn.prismic.io"]) assert.equal(prismic(typed), "larkfield-store", typed);
+  assert.equal(prismic("larkfield.example"), null);
+  assert.equal(toolsAnswer("catalog-salesforce", "sandbox").value, "sandbox");
+  assert.equal(toolsAnswer("catalog-salesforce", "staging").value, null);
+  assert.deepEqual(toolsAnswer("catalog-jira", "  "), { value: null, problem: null }, "nothing typed yet is not a mistake");
+  assert.match(toolsAnswer("catalog-jira", "larkfield.example").problem, /atlassian\.net/);
+});
+
+test("the answer goes with the call that takes it, and is still there after Buzz makes a new store", async () => {
+  const pending = new Map();
+  const answers = { start_connection: started, finalize_connection: refuse("connect_session_pending"), get_business_connections: { connections: [] }, list_treg_resources: { logins: [] } };
+  const first = rig(answers, { pending });
+  await first.store.connect("larkfield", { catalogId: "catalog-jira", label: "Jira", answer: "https://larkfield.atlassian.net" });
+  assert.deepEqual(first.named("start_connection"), [{ businessId: "larkfield", catalogId: "catalog-jira" }]);
+  first.store.dispose();
+  const second = rig({ ...answers, finalize_connection: { connection: { id: "c1" } } }, { pending });
+  await second.store.load("larkfield", { manage: true });
+  await second.run();
+  assert.deepEqual(second.named("finalize_connection"), [{ businessId: "larkfield", catalogId: "catalog-jira", externalConnectionId: "ext-1", jiraSiteUrl: "https://larkfield.atlassian.net" }]);
+
+  const force = rig({ ...answers, finalize_connection: { connection: { id: "c2" } } });
+  await force.store.connect("larkfield", { catalogId: "catalog-salesforce", label: "Salesforce", answer: "sandbox" });
+  await force.run();
+  assert.equal(force.named("start_connection")[0].salesforceEnvironment, "sandbox");
+  assert.equal("salesforceEnvironment" in force.named("finalize_connection")[0], false);
+  assert.equal("salesforceAuthFlow" in force.named("start_connection")[0], false, "not said unless it was asked");
+  const app = rig(answers);
+  await app.store.connect("larkfield", { catalogId: "catalog-salesforce", label: "Salesforce", answer: "production", worksAs: "client_credentials" });
+  assert.deepEqual(app.named("start_connection"), [{ businessId: "larkfield", catalogId: "catalog-salesforce", salesforceEnvironment: "production", salesforceAuthFlow: "client_credentials" }]);
+  const { setup } = toolsQuestion("catalog-salesforce");
+  assert.match(setup("client_credentials").steps.join(" "), /Client Credentials Flow.*Run As/);
+  assert.match(setup("browser").steps.join(" "), /refresh_token/);
+  const again = rig(answers);
+  await again.store.connect("larkfield", { catalogId: "catalog-jira", connectionId: "c1", label: "Jira" });
+  await again.run();
+  assert.equal("jiraSiteUrl" in again.named("finalize_connection")[0], false, "a reconnect keeps its own site");
+});
+
+// ---- A key typed here ----
+// Short on purpose: a made-up value no secret scan can read as a credential.
+const KEY = "tok-fake1";
+const form = { fields: [{ key: "apiKey", label: "API key", secret: true }] };
+const working = { connection: { id: "c1", status: "active" } };
+const keyRig = (toolKey, answers = {}) => rig({ get_business_connections: { connections: [] }, ...answers }, { toolKey });
+/** Everything the store holds for a business, as text, so a test can look for a key in it. */
+const held = (state) => JSON.stringify(state, (_, value) => value instanceof Map ? [...value] : value instanceof Error ? value.message : value);
+
+test("a key goes to the one call that takes it, and is in no tool call and no state", async () => {
+  const asked = [];
+  const { store, calls } = keyRig(async (businessId, catalogId, input) => { asked.push([businessId, catalogId, input]); return input.values ? working : form; });
+  await store.loadKeyForm("larkfield", "catalog-posthog");
+  assert.deepEqual(store.keyForm("larkfield", "catalog-posthog").fields, form.fields);
+  assert.deepEqual(await store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog" }, { apiKey: KEY }), { ok: true, connectionId: "c1" });
+  assert.deepEqual(asked.at(-1), ["larkfield", "catalog-posthog", { connectionId: undefined, values: { apiKey: KEY } }]);
+  assert.equal(store.stateOf("larkfield").notice.text, "PostHog is connected.");
+  assert.equal(JSON.stringify(calls).includes(KEY), false);
+  assert.equal(held(store.stateOf("larkfield")).includes(KEY), false);
+  assert.equal(store.keyForm("larkfield", "catalog-posthog"), null, "the next key asks for its form again");
+});
+
+test("a key that didn't work says so, with the fix the tool's setup names, and never reads as connected", async () => {
+  const setup = { errorHints: [{ match: "invalid_client", fix: "Add a new secret." }] };
+  const refused = keyRig(async () => { throw refuse("key_not_saved", "The tool refused it (invalid_client)."); });
+  assert.deepEqual(await refused.store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog", setup }, { apiKey: KEY }), { ok: false, problem: "The tool refused it (invalid_client). Add a new secret." });
+  const warned = keyRig(async () => ({ connection: { id: "c1", status: "warning" } }));
+  const answer = await warned.store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog" }, { apiKey: KEY });
+  assert.equal(answer.ok, false);
+  assert.match(answer.problem, /didn't accept this/);
+  assert.equal(warned.store.stateOf("larkfield").notice, null);
+  assert.equal(warned.named("get_business_connections").length, 1, "the tool it left behind shows in the list");
+  const odd = keyRig(async () => ({}));
+  assert.equal((await odd.store.saveKey("larkfield", { catalogId: "catalog-posthog", label: "PostHog" }, { apiKey: KEY })).ok, false, "an answer without a connection is not a success");
+});
+
+test("an older Black 4 that has no form sends the person to its web page", async () => {
+  const { store } = keyRig(async () => { throw Object.assign(new Error("Add this one in your browser for now."), { code: "unavailable" }); });
+  await store.loadKeyForm("larkfield", "catalog-posthog");
+  assert.equal(store.keyForm("larkfield", "catalog-posthog").browser, true);
+  assert.equal(toolsTabStore(async () => ({})).canTakeKeys, false);
+});
+
+test("the page where a key is made opens only once its address is known", () => {
+  assert.equal(toolsKeyPage({ createUrl: "https://app.example.com/keys" }), "https://app.example.com/keys");
+  const site = { createUrl: "https://{siteBaseUrl}/wp-admin/profile.php" };
+  assert.equal(toolsKeyPage(site, {}), null);
+  assert.equal(toolsKeyPage(site, { siteBaseUrl: "https://larkfield.example/" }), "https://larkfield.example/wp-admin/profile.php");
+  for (const wrong of ["larkfield.example/x", "a b", "evil.example@larkfield.example", "javascript:alert(1)"]) assert.equal(toolsKeyPage(site, { siteBaseUrl: wrong }), null, wrong);
+  assert.equal(toolsKeyPage({ createUrl: "http://app.example.com" }), null);
+  assert.equal(toolsKeyPage(undefined), null);
+  assert.equal(toolsKeyProblem(undefined, " No. "), "No.");
+});
+
+// ---- A tool's own settings ----
+const meta = (over = {}) => ({ businessId: "larkfield", connectionId: "meta", canChange: true, websites: null, gitlab: null,
+  social: { version: "v1", oneAccount: false, canTurnBackOn: false, actions: [{ action: "publish", label: "Publish", mode: "automatic", locked: null }], accounts: [] }, ...over });
+
+test("only social tools, Ahrefs and GitLab have settings of their own", () => {
+  assert.deepEqual(["meta-social", "x-ads", "ahrefs", "gitlab", "shopify"].map((connectorName) => toolsSettingsKind({ connectorName })), ["social", "social", "websites", "groups", null]);
+  assert.equal(toolsActionName({ action: "brand_new", label: "Pin posts" }), "Pin posts", "a kind of act this build doesn't know still has a name");
+  assert.deepEqual(toolsModeCounts([{ mode: "automatic" }, { mode: "disabled" }, { mode: "automatic" }]).map((m) => [m.label, m.count]), [["Allowed", 2], ["Never", 1]]);
+});
+
+test("a website is taken as typed, pasted or repeated", () => {
+  const held = [{ url: "https://www.larkfield.example" }];
+  assert.equal(toolsWebsite(" Shop.Larkfield.example/about?x=1 ", held).value, "https://shop.larkfield.example");
+  assert.match(toolsWebsite("http://larkfield.example/", held).problem, /already here/);
+  assert.match(toolsWebsite("our shop", held).problem, /web address/);
+  assert.deepEqual(toolsWebsite("  ", held), { value: null, problem: null });
+});
+
+test("a saved setting shows what Black 4 answered; a refused one shows what is true now, beside it", async () => {
+  let reads = 0, refusal = null;
+  const { store, named } = rig({ get_tool_settings: () => { reads += 1; return meta({ social: { ...meta().social, version: `read-${reads}` } }); },
+    save_tool_settings: () => refusal ?? meta({ social: { ...meta().social, version: "saved" } }) });
+  const state = store.stateOf("larkfield"), connection = conn("meta", { connectorName: "meta-social" }), change = { social: { version: "read-1", actions: [{ action: "publish", mode: "approval_required" }] } };
+  await store.loadSettings("larkfield", "meta"); await store.loadSettings("larkfield", "meta");
+  assert.equal(reads, 1, "read once until something changes");
+  assert.deepEqual(await store.saveSettings("larkfield", connection, change, "publish"), { ok: true });
+  assert.deepEqual(named("save_tool_settings"), [{ businessId: "larkfield", connectionId: "meta", ...change }]);
+  assert.equal(state.settings.get("meta").value.social.version, "saved");
+  refusal = refuse("stale_social_configuration", "Social configuration changed since it was loaded.");
+  const refused = await store.saveSettings("larkfield", connection, change, "publish");
+  assert.match(refused.problem, /Someone changed this/);
+  assert.equal(state.settings.get("meta").value.social.version, "read-2");
+  assert.equal(state.notice, null);
+  refusal = refuse("stale_tracked_sites", "Someone else changed these websites just now.");
+  assert.match((await store.saveSettings("larkfield", connection, { websites: [{ url: "https://a.example" }], websitesSeen: [] }, "add")).problem, /Someone changed this/);
+  refusal = {};
+  assert.equal((await store.saveSettings("larkfield", connection, change, "publish")).ok, false, "an answer that isn't the settings is not a save");
+});
+
+test("checking a connection reads its settings again, since a check finds accounts", async () => {
+  let reads = 0;
+  const { store } = rig({ get_tool_settings: () => { reads += 1; return meta(); }, verify_connection: { status: "active" }, get_business_connections: { connections: [conn("meta")] } });
+  await store.verify("larkfield", conn("meta")); assert.equal(reads, 0, "not for a tool nobody opened");
+  await store.loadSettings("larkfield", "meta"); await store.verify("larkfield", conn("meta")); assert.equal(reads, 2);
+});
+
+test("a new social account says agents can already use it; a reconnect or a read-only one doesn't", async () => {
+  const added = (access, connectorName = "x-social") => ({ connection: conn("x1", { connectorName, access }) });
+  const finish = async (answer, connectionId) => {
+    const { store, run, named } = rig({ start_connection: started, finalize_connection: answer, get_business_connections: { connections: [] } });
+    await store.connect("larkfield", { catalogId: "catalog-x-social", connectionId, label: "X" }); await run();
+    return { choose: store.stateOf("larkfield").notice.choose, started: named("start_connection")[0] };
+  };
+  const writes = { reads: true, writes: true };
+  const fresh = await finish(added(writes));
+  assert.equal(fresh.choose, true);
+  assert.deepEqual(fresh.started, { businessId: "larkfield", catalogId: "catalog-x-social" }, "a new account names no connection");
+  const again = await finish(added(writes), "x1");
+  assert.equal(again.choose, false); assert.equal(again.started.connectionId, "x1");
+  assert.equal((await finish(added({ reads: true, writes: false }))).choose, false);
+  assert.equal((await finish(added(writes, "shopify"))).choose, false);
+});
+
+test("draft-capable tools default to draftsWithoutReview on, save toggle flips, and inspect actions live", async () => {
+  const hs = conn("hs-1", { connectorName: "hubspot", displayName: "HubSpot" });
+  const ahrefs = conn("ah-1", { connectorName: "ahrefs", displayName: "Ahrefs", access: { reads: true, writes: false, updatedAt: "2026-12-01T00:00:00Z" } });
+  assert.equal(toolsDraftCapability(hs)?.supported, true);
+  assert.equal(toolsDraftsWithoutReview(hs), true);
+  assert.equal(toolsDraftsWithoutReview({ ...hs, access: { ...hs.access, draftsWithoutReview: false } }), false);
+  assert.equal(toolsDraftCapability(ahrefs), null);
+  assert.equal(toolsDraftsWithoutReview(ahrefs), false);
+
+  const inspection = {
+    connectionId: "hs-1", businessId: "larkfield", connectorName: "hubspot", displayName: "HubSpot",
+    supported: true, writesEnabled: true, draftsWithoutReview: false, active: false,
+    summary: "OFF workflows, email drafts, and CMS page or blog drafts",
+    publishNote: "Publishing stays Review-gated.", whyTooltip: "Creates drafts only.",
+    verifiedDraftActions: [{ id: "hs-flow", label: "Create OFF workflow", kind: "rest", method: "POST", target: "/automation/v4/flows", constraint: "isEnabled: false" }],
+    inspectedSource: "connector_hub_policy", inspectedAt: "2026-12-18T00:00:00Z", liveProbeAttempted: false,
+    candidateDraftActions: [], liveWriteActions: [], readOnlyActionsCount: 2,
+  };
+  const { store, named } = rig({
+    set_connection_access: {},
+    get_business_connections: { connections: [{ ...hs, access: { reads: true, writes: true, draftsWithoutReview: false, updatedAt: "later" } }] },
+    inspect_connection_drafts: { inspection },
+  });
+  await store.setAccess("larkfield", hs, { reads: true, writes: true, draftsWithoutReview: false });
+  assert.deepEqual(named("set_connection_access"), [{
+    businessId: "larkfield", connectionId: "hs-1", reads: true, writes: true, draftsWithoutReview: false, expectedUpdatedAt: "2026-12-01T00:00:00Z",
+  }]);
+  await store.inspectDrafts("larkfield", "hs-1");
+  assert.deepEqual(named("inspect_connection_drafts"), [{ businessId: "larkfield", connectionId: "hs-1", live: true }]);
+  assert.equal(store.stateOf("larkfield").drafts.get("hs-1")?.value?.verifiedDraftActions?.length, 1);
+});

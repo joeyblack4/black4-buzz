@@ -1,0 +1,77 @@
+name: Open an agent pull request
+on:
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Verify the GitHub App installation without opening a PR
+        type: boolean
+        default: false
+      branch:
+        description: Existing branch in this repository
+        type: string
+      title:
+        description: Pull request title
+        type: string
+      body:
+        description: Public pull request summary and verification
+        type: string
+      agent:
+        description: Public agent name and stable handle
+        type: string
+      human_owner:
+        description: Public human owner name
+        type: string
+      work_area:
+        description: Work area
+        type: string
+permissions: {}
+jobs:
+  open:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: agent-github-app
+    steps:
+      - name: Mint a repository-scoped App token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.BLACK4_DEVELOPERS_APP_ID }}
+          private-key: ${{ secrets.BLACK4_DEVELOPERS_PRIVATE_KEY }}
+          permission-pull-requests: write
+      - name: Verify the app can access this repository
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          gh api installation/repositories | jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .total_count == 1 and .repositories[0].full_name == $repo
+          ' >/dev/null
+          printf 'Verified %s can access %s.\n' "$APP_SLUG" "$GITHUB_REPOSITORY"
+      - name: Open the pull request with agent credit
+        if: "!inputs.verify_only"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BRANCH: ${{ inputs.branch }}
+          TITLE: ${{ inputs.title }}
+          BODY: ${{ inputs.body }}
+          AGENT: ${{ inputs.agent }}
+          HUMAN_OWNER: ${{ inputs.human_owner }}
+          WORK_AREA: ${{ inputs.work_area }}
+        run: |
+          git check-ref-format "refs/heads/$BRANCH"
+          if [[ "$BRANCH" == main || -z "$TITLE" || -z "$AGENT" || -z "$HUMAN_OWNER" || -z "$WORK_AREA" ]]; then
+            echo "Supply a topic branch, title, agent, human owner, and work area." >&2
+            exit 1
+          fi
+          for field in "$AGENT" "$HUMAN_OWNER" "$WORK_AREA"; do
+            if [[ ! "$field" =~ ^[a-zA-Z0-9._()/[:space:]-]{1,100}$ || "$field" == *$'\n'* || "$field" == *$'\r'* ]]; then
+              echo "Attribution fields must be short, single-line public labels." >&2
+              exit 1
+            fi
+          done
+          pr_body=$(printf '## Attribution\n\n- Agent: %s\n- Human owner: %s\n- Work area: %s\n- Requested by GitHub account: %s\n\n%s\n' \
+            "$AGENT" "$HUMAN_OWNER" "$WORK_AREA" "$GITHUB_TRIGGERING_ACTOR" "$BODY")
+          jq -n --arg head "$BRANCH" --arg title "$TITLE" --arg body "$pr_body" \
+            '{head:$head,base:"main",title:$title,body:$body}' |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/pulls" --input - --jq .html_url

@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { jobsFilterCounts, jobsFilterFrom, jobsNoteLine, jobsSanitizeLine, jobsScheduleWords, jobsWithoutIds } from "../plugins/black4/plugin.js";
 
-const { jobsScreens, workResultText, reviewsTabStore, reportsStore } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "reviews-tab-data", "reports-tab-data", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobsScreens, workResultText, reviewsTabStore, reportsStore };").join("\n"))();
+const { jobsScreens, jobsAttention, workResultText, reviewsTabStore, reportsStore } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "reviews-tab-data", "reports-tab-data", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { jobsScreens, jobsAttention, workResultText, reviewsTabStore, reportsStore };").join("\n"))();
 const job = (id, kind, extra = {}) => ({ id, name: `Job ${id}`, kind, status: "active", health: "on_time", goalPaths: [], skills: [], ...extra });
 const NOTE = "## Weekly sweep result\n\n**Done:** checked 214 pages and fixed 9 titles. Two pages still return 404 after the redirect rule `/breads/*` was removed.\n\n- run_id=8f2c19d0";
 
@@ -22,6 +22,9 @@ test("a filter remembered from an earlier version never hides jobs", () => {
   assert.deepEqual(jobsFilterFrom({ filter: "projects" }), { type: "projects" });
   assert.deepEqual(jobsFilterFrom({ type: "recurring", state: "paused" }), { type: "recurring" }, "a status filter has no control any more, so it can't apply unseen");
   assert.deepEqual(jobsFilterFrom({ type: "nonsense", state: 4 }), { type: "all" });
+  assert.deepEqual(jobsFilterFrom({ type: "projects", whose: "mine" }), { type: "projects", whose: "mine" });
+  assert.deepEqual(jobsFilterFrom({ whose: "all" }), { type: "all", whose: "all" });
+  assert.deepEqual(jobsFilterFrom({ whose: "nonsense" }), { type: "all" });
 });
 
 test("a note's line is plain words; `more` says when there is something left to open", () => {
@@ -97,6 +100,43 @@ for (const compact of [true, false]) {
     press(view.draw(), "Show all jobs");
     assert.match(words(view.draw()), /Job a.*Job c/);
   });
+
+  test(`${place}: Jobs opens on yours, with any type, and Everyone's stays chosen on the next visit`, () => {
+    const businessId = `biz-mine-${compact}`;
+    const jobs = [job("a", "recurring", { mine: true }), job("b", "recurring", { mine: false, health: "late" }), job("c", "project", { mine: false })];
+    const view = screen(jobs, { compact, businessId });
+    const data = { goals: [], unlinkedJobs: jobs };
+    assert.match(words(view.draw()), /My jobs · 1 Everyone's.*Job a/, "yours to start with");
+    assert.doesNotMatch(words(view.draw()), /Job b|Job c/);
+    assert.equal(jobsAttention(businessId, data), 0, "the sidebar counts what the list shows");
+    press(view.draw(), "Ongoing");
+    assert.match(words(view.draw()), /None of the ongoing jobs are yours Yours are the ones assigned to you/);
+    press(view.draw(), "Show all jobs");
+    assert.match(words(view.draw()), /Job b.*Job c.*Job a/);
+    assert.equal(jobsAttention(businessId, data), 1);
+    const next = screen(jobs, { compact, businessId, params: { view: "list" } });
+    assert.match(words(next.draw()), /Job b.*Job c.*Job a/, "still everyone's");
+    press(next.draw(), "My jobs");
+    assert.doesNotMatch(words(next.draw()), /Job b|Job c/);
+  });
+
+  test(`${place}: My jobs counts the open ones, like the tiles above the list`, () => {
+    const jobs = [job("a", "recurring", { mine: true }), job("over", "project", { mine: true, status: "done", health: "done" }), job("rest", "recurring", { mine: true, status: "paused", health: "paused" })];
+    assert.match(words(screen(jobs, { compact, businessId: `biz-open-${compact}` }).draw()), /My jobs · 1 Everyone's/);
+  });
+
+  test(`${place}: with no open job of your own, or under a goal, Jobs opens on everyone's`, () => {
+    const none = [job("a", "recurring", { mine: false }), job("b", "recurring", { mine: true, status: "done", health: "done" })];
+    assert.match(words(screen(none, { compact, businessId: `biz-none-${compact}` }).draw()), /Job a/);
+    const jobs = [job("a", "recurring", { mine: true }), job("b", "recurring", { mine: false })].map((row) => ({ ...row, goalPaths: ["goals/grow.md"] }));
+    assert.match(words(screen(jobs, { compact, businessId: `biz-goal-${compact}`, params: { goal: "goals/grow.md" } }).draw()), /Job a.*Job b/);
+  });
+
+  test(`${place}: a server that doesn't say whose jobs they are gets no My jobs filter, and nothing is hidden`, () => {
+    const now = words(screen([job("a", "recurring"), job("b", "project")], { compact, params: { whose: "mine" } }).draw());
+    assert.doesNotMatch(now, /My jobs/);
+    assert.match(now, /Job b.*Job a/);
+  });
 }
 
 test("a job's long notes are one line each until opened, and its reviews are named in one place", () => {
@@ -107,6 +147,12 @@ test("a job's long notes are one line each until opened, and its reviews are nam
       runs: [1, 2, 3, 4, 5].map((n) => ({ id: `run${n}`, state: "succeeded", summary: NOTE, finishedAt: "2026-12-13T00:00:00Z" })) } } });
   let now = words(view.draw());
   assert.doesNotMatch(now, /run_id|##|\*\*/, "no raw note on the page");
+  // One closed line on the job: Reviews is where they are decided.
+  assert.match(now, /Reviews 1 to decide · 1 not finished/);
+  assert.match(now, /Latest work Publish the menu Review, waiting for a decision/);
+  assert.equal(now.match(/Publish the menu|Restore the redirect|Old titles/g).length, 1, "only the newest is named before Reviews is opened");
+  press(view.draw(), "Reviews");
+  now = words(view.draw());
   // Split as the Reviews page splits them, each one a click away from its job.
   assert.match(now, /Reviews To decide · 1 Not finished · 1 Decided · 1 Publish the menu/);
   assert.doesNotMatch(now, /Old titles|Restore the redirect/);
@@ -154,24 +200,26 @@ test("a schedule reads as a person says it, and names a zone only when it isn't 
 });
 
 test("the word Project is gone from what people read in Goals and Jobs", () => {
-  for (const name of ["jobs-ui", "home-ui", "home-model"]) {
+  for (const name of ["jobs-ui", "job-edit-ui", "home-ui", "home-model"]) {
     const code = readFileSync(new URL(`../src/workspace/${name}.js`, import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
     const said = [...code.matchAll(/"([^"\n]*)"|`([^`\n]*)`/g)].map((m) => (m[1] ?? m[2]).replace(/\$\{[^}]*\}/g, "")).filter((words) => /\bprojects?\b/i.test(words) && !/^(projects?)$/.test(words));
     assert.deepEqual(said, [], name);
   }
 });
 
-test("a job whose reviews are all decided still shows them, and leads to Reviews", () => {
+test("a job whose reviews are all decided still shows them", () => {
   const sweep = job("a", "recurring");
   const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
     reviews: [{ id: "rv_3", title: "Old titles", pendingDecisions: 0, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" }] });
-  assert.match(words(view.draw()), /Reviews Open all Reviews Decided 1 Old titles /);
+  assert.match(words(view.draw()), /Reviews 1 decided/);
+  press(view.draw(), "Reviews");
+  assert.match(words(view.draw()), /Decided 1 Old titles /);
   press(view.draw(), "Old titles");
   assert.deepEqual(view.opened, ["rv_3"]);
 });
 
 test("a job left open shows new reviews and decisions without reopening it", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
   const settle = () => new Promise((done) => setImmediate(done));
   const row = (id, title, pendingDecisions = 1) => ({ id, title, kind: "review", pendingDecisions, pendingExecution: 0, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" });
   let rows = [row("rv_1", "Publish the menu")], down = false, decided;
@@ -183,6 +231,7 @@ test("a job left open shows new reviews and decisions without reopening it", asy
   const view = screen([job("a", "recurring")], { params: { job: "a" }, details: { a: { job: job("a", "recurring"), links: [], threads: [], updates: [], runs: [] } },
     helpers: { reviewsStore: reviewsTabStore(call), reportsStore: reportsStore(call), onReviewDecided: (fn) => { decided = fn; } } });
   view.draw(); await settle();
+  press(view.draw(), "Reviews");
   assert.match(words(view.draw()), /Publish the menu/);
 
   rows = [...rows, row("rv_2", "Send the newsletter")];
@@ -207,5 +256,18 @@ test("a job's review names the system it changes, with Reviews' own mark beside 
   const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
     reviews: [one("rv_1", "Add two keywords"), one("rv_2", "Something else")],
     helpers: { reviewMark: (review) => review.id === "rv_1" ? { tile: "LOGO", system: "Google Ads" } : { tile: "MARK", system: null } } });
-  assert.match(words(view.draw()), /Reviews .*LOGO Add two keywords .*Google Ads · Two new keywords\. MARK Something else [^·]*Two new keywords\./);
+  press(view.draw(), "Reviews");
+  assert.match(words(view.draw()), /Reviews .*LOGO Add two keywords .*Google Ads · Two new keywords\. · [^·]*MARK Something else Two new keywords\./);
+});
+
+test("a job's newest report says its finding, never the agent's note to itself", () => {
+  const sweep = job("a", "recurring");
+  const drawnWith = (takeaway) => {
+    const report = { id: "rv_9", title: "Weekly sales", kind: "report", takeaway, latestNote: "v14 update: 89 waiting, narrow layout fixed.", pendingDecisions: 1, job: { id: "a", name: "Job a" }, updatedAt: "2026-12-13T00:00:00Z" };
+    const view = screen([sweep], { params: { job: "a" }, details: { a: { job: sweep, links: [], threads: [], updates: [], runs: [] } },
+      helpers: { reportsStore: { subscribe: () => () => {}, load: async () => {}, stateOf: () => ({ loaded: true, reports: [report] }) } } });
+    return words(view.draw());
+  };
+  assert.match(drawnWith("Sales were up 8% on last week."), /Latest report .*Weekly sales .*Sales were up 8% on last week\./);
+  assert.doesNotMatch(drawnWith("Sales were up 8% on last week.") + drawnWith(null), /v14 update/);
 });

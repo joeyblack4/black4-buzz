@@ -778,6 +778,59 @@ export function workJobThreads(detail, businessId, session, jobId) {
   ];
 }
 
+/** The agent that last worked on a job and when: its last run, or the newest note an agent filed. */
+export function jobWorkedBy(job, full, updates = []) {
+  const run = full?.lastRun?.agent ? { name: full.lastRun.agent, at: full.lastRun.finishedAt ?? full.lastRun.startedAt ?? full.lastRun.at ?? null }
+    : job?.lastResult?.agent ? { name: job.lastResult.agent, at: job.lastResult.at ?? null } : null;
+  const note = updates.filter((update) => update?.agent && update.createdAt).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  const filed = note ? { name: note.agent, at: note.createdAt } : null;
+  const when = (entry) => Date.parse(entry?.at ?? "") || 0;
+  const last = run && filed ? (when(filed) > when(run) ? filed : run) : run ?? filed;
+  // An id is not a name anyone knows.
+  return last && !/^(?:act|usr|agent)_[a-zA-Z0-9]{4,}$/.test(last.name) ? last : null;
+}
+
+/** What a person gets from a job, always a line: the written words, else who may write them is asked to. */
+export function jobDeliversFact({ summary = "", write } = {}) {
+  return summary ? { label: "Delivers", value: summary }
+    : { label: "Delivers", value: write ? "Say what this job delivers" : "Nobody wrote down what it delivers", onOpen: write };
+}
+
+/** Why a job exists, as facts: the written reason and who asked, else the message it started from in its own words,
+ * else that nobody wrote it down, which opens the editor for someone who may. */
+export function jobWhyFacts({ why = "", asked = null, words = "", place = "", askedAgo = "", madeAgo = "", open, write } = {}) {
+  const who = asked?.name ?? "";
+  if (why) {
+    const from = who ? [who, askedAgo].filter(Boolean).join(", ") : place;
+    return [{ label: "Why", value: why }, ...(from ? [{ label: who ? "Asked by" : "Started in", value: from, onOpen: open }] : [])];
+  }
+  if (who) return [{ label: "Why", value: [who, "asked", askedAgo].filter(Boolean).join(" "), quote: words || undefined, onOpen: open }];
+  if (place) return [{ label: "Why", value: `Started in ${place}`, onOpen: open }];
+  return [{ label: "Why", value: write ? "Say why this job exists" : "Nobody wrote down why", note: madeAgo ? `Set up ${madeAgo}` : undefined, onOpen: write }];
+}
+
+/** The newest thing a job made, to open in one click: its latest report, a review it sent, or a code change it linked.
+ * Other links may be what the job reads, not what it made, so they count only once marked shipped. Null: none yet. */
+export function jobLatestWork({ report = null, reviews = [], links = [] } = {}) {
+  const at = (iso) => Date.parse(iso ?? "") || 0;
+  const of = (review) => (Number(review.pendingDecisions ?? 0) > 0 ? "Review, waiting for a decision" : Number(review.pendingExecution ?? 0) > 0 ? "Review, approved and not finished" : "Review");
+  const code = (link) => ["pr", "mr"].includes(link.kind) && link.status !== "closed";
+  const made = [
+    report ? { kind: "report", item: report, title: report.title || "Untitled report", what: "Report", at: at(report.updatedAt) } : null,
+    ...reviews.filter((review) => review?.id && review.kind !== "report").map((review) => ({ kind: "review", item: review, title: review.title || "Untitled review", what: of(review), at: at(review.updatedAt) })),
+    ...links.filter((link) => /^https?:/.test(link?.url ?? "") && link.label && (code(link) || link.status === "shipped"))
+      .map((link) => ({ kind: "link", item: link, title: link.label, what: code(link) ? "Code change" : "Shipped", at: at(link.updatedAt) })),
+  ].filter(Boolean);
+  return made.sort((a, b) => b.at - a.at)[0] ?? null;
+}
+
+/** The person who answers for a job: its reviewer, else whoever set it up. */
+export function jobOwnerName(job, reviewer, viewerEmail = null) {
+  const email = String(reviewer?.email ?? (reviewer ? "" : job?.owner) ?? "").trim();
+  const name = String(reviewer?.name ?? "").trim() || email;
+  return email && viewerEmail && email.toLowerCase() === String(viewerEmail).toLowerCase() ? `${name === email ? "You" : `${name} (you)`}` : name;
+}
+
 function workFindJobForThread(data, jobDetailLookup, channelId, messageId, businessId = data?.businessId, session = null) {
   if (!channelId) return null;
   const jobs = workAllJobs(data);

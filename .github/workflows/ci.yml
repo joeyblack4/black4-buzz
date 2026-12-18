@@ -2,7 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, stable]
+    branches: [main, stable, machine-stable, "hotfix/**"]
 permissions:
   contents: read
 jobs:
@@ -70,3 +70,18 @@ jobs:
               printf '%s\n' "$workflows" | sed 's/^/- `/' | sed 's/$/`/'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+  stage:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'joeyblack4/black4-buzz'
+    needs: [check, check-windows]
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/promote-stable.yml
+  stage-machine:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'joeyblack4/black4-buzz'
+    needs: [check, check-windows]
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: write
+    uses: ./.github/workflows/promote-machine.yml

@@ -7,7 +7,9 @@
 // drawn to a canvas. Where the webview refuses to export that canvas, the
 // tool says so instead of pretending.
 
-const QA_OPAQUE = new Set(["IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "IFRAME", "OBJECT", "EMBED", "SVG", "IMAGE"]);
+const QA_OPAQUE = new Set(["IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "IFRAME", "OBJECT", "EMBED", "WEBVIEW", "SVG", "IMAGE"]);
+/** Live pages drawn by another browser view: a screenshot can only show them as grey, never their content. */
+const QA_EMBEDDED = new Set(["IFRAME", "OBJECT", "EMBED", "WEBVIEW"]);
 const QA_DROP = new Set(["SCRIPT", "LINK", "STYLE", "SOURCE", "TRACK", "META", "NOSCRIPT", "TEMPLATE"]);
 const QA_CAPTURE_NODES = 4000;
 const QA_PLACEHOLDER = "#9ca3af";
@@ -34,7 +36,7 @@ function qaInlineStyle(style) {
  * styles inlined without any url(). `report` counts what was removed.
  */
 export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis.document, exclude = () => false, inlineStyles = true } = {}) {
-  const report = { excluded: 0, media: 0, secrets: 0, nodes: 0, truncated: false };
+  const report = { excluded: 0, media: 0, embeddedViews: 0, secrets: 0, nodes: 0, truncated: false };
   const view = doc?.defaultView;
   const copyOf = (orig) => {
     report.nodes += 1;
@@ -50,10 +52,13 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
     if (QA_DROP.has(tag)) return null;
     const box = orig.getBoundingClientRect?.() ?? { width: 0, height: 0 };
     const imageInput = tag === "INPUT" && String(orig.getAttribute?.("type") ?? "").toLowerCase() === "image";
-    if (QA_OPAQUE.has(tag) || imageInput) {
+    // Buzz draws live pages (review and report previews) as a div with data-browser-session under a native view.
+    const browserView = orig.getAttribute?.("data-browser-session") != null;
+    if (QA_OPAQUE.has(tag) || imageInput || browserView) {
       report.media += 1;
+      if (QA_EMBEDDED.has(tag) || browserView) report.embeddedViews += 1;
       const stand = doc.createElement("div");
-      stand.setAttribute("data-qa-placeholder", tag.toLowerCase());
+      stand.setAttribute("data-qa-placeholder", browserView ? "live-page" : tag.toLowerCase());
       // Keep where the media sat (position, flex, grid), so the grey box covers the same spot.
       const computed = view?.getComputedStyle?.(orig);
       const kept = inlineStyles ? qaInlineStyle(computed).css : "";
@@ -72,13 +77,13 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       if (style.css) copy.setAttribute("style", style.css);
     }
     // A text box built from contenteditable or role=textbox is scrubbed like an input.
-    if (isTextField(orig) && isSecretField(orig, doc)) {
+    if (isTextField(orig) && isSecretField(orig, fieldLabels(orig, doc, root, exclude))) {
       report.secrets += 1;
       copy.appendChild(doc.createTextNode("[REDACTED]"));
       return copy;
     }
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      const secret = isSecretField(orig, doc);
+      const secret = isSecretField(orig, fieldLabels(orig, doc, root, exclude));
       const raw = String(orig.value ?? "");
       const scrubbed = qaScrub(raw);
       if (secret || scrubbed !== raw) report.secrets += 1;
@@ -87,10 +92,26 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       else copy.setAttribute("value", value);
       return copy;
     }
+    // foreignObject draws a scrolled box from its top: shift its content by the scroll so the picture matches the screen.
+    const scrolled = (orig.scrollTop ?? 0) > 0 || (orig.scrollLeft ?? 0) > 0;
+    let target = copy;
+    if (scrolled) {
+      target = doc.createElement("div");
+      target.setAttribute("data-qa-scroll", "");
+      // Keep the box's own layout (flex, grid, gaps) on the shifted wrapper, so its children lay out as on screen.
+      const computed = view?.getComputedStyle?.(orig);
+      const layout = inlineStyles && computed ? ["display", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-content", "gap", "row-gap", "column-gap",
+        "grid-template-columns", "grid-template-rows", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows"]
+        .map((name) => [name, computed.getPropertyValue?.(name)]).filter(([, value]) => value && value !== "normal" && !/url\(/i.test(value))
+        .map(([name, value]) => `${name}:${value}`).join(";") : "";
+      target.setAttribute("style", `${layout}${layout ? ";" : ""}min-width:100%;transform:translate(${-Math.round(orig.scrollLeft ?? 0)}px,${-Math.round(orig.scrollTop ?? 0)}px)`);
+      copy.setAttribute("style", `${copy.getAttribute?.("style") ?? ""};overflow:hidden`);
+      copy.appendChild(target);
+    }
     for (const child of [...(orig.childNodes ?? orig.children ?? [])]) {
       if (child.nodeType === 1 && (exclude(child) || child.getAttribute?.("aria-hidden") === "true" || child.hasAttribute?.("hidden"))) { report.excluded += 1; continue; }
       const next = copyOf(child);
-      if (next) copy.appendChild(next);
+      if (next) target.appendChild(next);
       if (report.truncated) break;
     }
     return copy;

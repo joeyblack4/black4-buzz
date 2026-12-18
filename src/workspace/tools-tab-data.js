@@ -1,0 +1,302 @@
+// ---- Black 4 Tools: a business's connections and the sign-ins under way ------
+// Every read and change is Platform Control's, under the signed-in person. A sign-in opens in the
+// browser; this asks Platform Control until it is done, and never sees a credential.
+
+const TOOLS_POLL_MS = 4000, TOOLS_PROVIDER_DOWN_MS = 15_000, TOOLS_SIGNIN_MS = 30 * 60_000;
+
+/** `pending` outlives this store: Buzz makes a new one whenever the sign-in or community refreshes, often while
+ * the person is away in their browser finishing one of these. */
+function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => Date.now(), wait = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
+  let revision = 0, stopped = false;
+  const listeners = new Set(), businesses = new Map(), age = screenAge(now);
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) {
+      businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
+        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
+    }
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+  const inflight = new Map();
+  /** One read at a time of each kind. A read forced by a change waits for an older one, whose answer may predate it. */
+  const once = async (key, force, read) => {
+    const running = inflight.get(key);
+    if (running && !force) return running;
+    const job = (async () => { await running?.catch(() => {}); return read(); })();
+    inflight.set(key, job);
+    try { return await job; } finally { if (inflight.get(key) === job) inflight.delete(key); emit(); }
+  };
+
+  const loadConnections = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.connections && !force && age.current(`connections:${businessId}`)) return Promise.resolve();
+    return once(`connections:${businessId}`, force, async () => {
+      s.loading = true; emit();
+      try {
+        const data = await ask("get_business_connections", { businessId });
+        if (!Array.isArray(data?.connections)) throw new Error("Black 4 couldn't read this business's tools.");
+        s.connections = data.connections; s.error = null; age.seen(`connections:${businessId}`);
+      } catch (error) { s.error = toolsProblem(error); }
+      finally { s.loading = false; }
+    });
+  };
+  const loadGoogle = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if ((s.google || s.googleOff) && !force && age.current(`google:${businessId}`)) return Promise.resolve();
+    return once(`google:${businessId}`, force, async () => {
+      try {
+        const data = await ask("list_treg_resources", { businessId });
+        if (!Array.isArray(data?.logins)) throw new Error("Black 4 couldn't read the Google sign-ins.");
+        s.google = data.logins; s.googleOff = false; s.googleError = null; age.seen(`google:${businessId}`);
+      } catch (error) {
+        // Off is an answer, not a failure: the business simply has no Google sign-ins here.
+        if ((error?.serverCode ?? error?.code) === "treg_not_enabled") { s.google = null; s.googleOff = true; s.googleError = null; age.seen(`google:${businessId}`); }
+        else s.googleError = toolsProblem(error);
+      }
+    });
+  };
+  const load = (businessId, { manage = false, force = false } = {}) => {
+    const s = stateOf(businessId), left = pending.get(businessId);
+    if (manage && left && !s.signIn) { s.signIn = { ...left, checking: false, problem: null }; pending.set(businessId, s.signIn); follow(businessId, s.signIn, 0); }
+    return Promise.all([loadConnections(businessId, { force }), manage ? loadGoogle(businessId, { force }) : null]);
+  };
+
+  const loadCatalog = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.catalog && !force) return Promise.resolve();
+    return once(`catalog:${businessId}`, force, async () => {
+      s.catalogError = null; emit();
+      try {
+        // The catalog is Black 4's own and belongs to no business, so the call names none.
+        const data = await ask("list_integration_catalog", {});
+        if (!Array.isArray(data?.connectors)) throw new Error("Black 4 couldn't read the list of tools.");
+        s.catalog = data.connectors;
+      } catch (error) { s.catalogError = toolsProblem(error); }
+    });
+  };
+  const loadPeople = (businessId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    if (s.people && !force && age.current(`people:${businessId}`)) return Promise.resolve();
+    return once(`people:${businessId}`, force, async () => {
+      s.peopleError = null;
+      try { s.people = await ask("list_customer_access", { businessId }); age.seen(`people:${businessId}`); }
+      catch (error) { s.peopleError = toolsProblem(error); }
+    });
+  };
+  const loadResources = (businessId, login, { force = false } = {}) => {
+    const s = stateOf(businessId), held = s.resources.get(login);
+    if (held?.list && !force) return Promise.resolve();
+    return once(`resources:${businessId}:${login}`, force, async () => {
+      s.resources.set(login, { list: null, error: null }); emit();
+      try {
+        const data = await ask("list_treg_resources", { businessId, connectionId: login });
+        if (!Array.isArray(data?.resources?.resources)) throw new Error("Google didn't list anything for this sign-in. Try again.");
+        s.resources.set(login, { list: data.resources.resources, error: null });
+      } catch (error) { s.resources.set(login, { list: null, error: toolsProblem(error) }); }
+    });
+  };
+
+  /** What agents may do with one tool beyond reading and editing: its accounts, groups or websites. */
+  const loadSettings = (businessId, connectionId, { force = false } = {}) => {
+    const s = stateOf(businessId);
+    const key = `settings:${businessId}:${connectionId}`;
+    if (s.settings.get(connectionId)?.value && !force && age.current(key)) return Promise.resolve();
+    return once(key, force, async () => {
+      // What was read stays on screen while it is read again.
+      const held = { value: s.settings.get(connectionId)?.value ?? null, error: null };
+      s.settings.set(connectionId, held); emit();
+      // A change saved meanwhile is newer than this answer.
+      const keep = (next) => { const now = s.settings.get(connectionId); if (!now || now === held) s.settings.set(connectionId, next); };
+      try {
+        const value = await ask("get_tool_settings", { businessId, connectionId });
+        if (typeof value?.canChange !== "boolean") throw new Error("Black 4 couldn't read this tool's settings.");
+        keep({ value, error: null }); age.seen(key);
+      } catch (error) { keep({ value: null, error: toolsProblem(error) }); }
+    });
+  };
+
+  const keyId = (catalogId, connectionId) => `${catalogId}:${connectionId ?? ""}`;
+  /** The form a tool's key is typed into, as Black 4 describes it. `browser` says an older Black 4 only takes it on its web page. */
+  const loadKeyForm = (businessId, catalogId, connectionId, { force = false } = {}) => {
+    const s = stateOf(businessId), id = keyId(catalogId, connectionId), held = s.keyForms.get(id);
+    if (held?.fields && !force) return Promise.resolve();
+    return once(`key:${businessId}:${id}`, force, async () => {
+      s.keyForms.set(id, { fields: null, error: null, browser: false }); emit();
+      try {
+        const form = await toolKey(businessId, catalogId, { connectionId });
+        if (!Array.isArray(form?.fields) || !form.fields.length) throw new Error("Black 4 couldn't read what this tool needs.");
+        s.keyForms.set(id, { fields: form.fields, error: null, browser: false });
+      } catch (error) { s.keyForms.set(id, { fields: null, error: toolsProblem(error), browser: error?.code === "unavailable" }); }
+    });
+  };
+
+  /** One change at a time per business. `busy` names it, so its button shows progress and the others wait. */
+  const change = async (businessId, key, run) => {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; emit();
+    try { return { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: toolsProblem(error) ?? "Finish the sign-in in your browser first." }; return { ok: false, error }; }
+    finally { s.busy = null; emit(); }
+  };
+
+  const endSignIn = (s, signIn, notice = null) => {
+    if (s.signIn !== signIn) return;
+    signIn.cancel?.(); s.signIn = null;
+    if (pending.get(signIn.businessId) === signIn) pending.delete(signIn.businessId);
+    if (notice) s.notice = notice;
+    emit();
+  };
+  const follow = (businessId, signIn, ms = TOOLS_POLL_MS) => { signIn.cancel?.(); signIn.cancel = wait(() => { void check(businessId, signIn); }, ms); };
+  /** Asks once whether a sign-in finished. Only "not yet" is asked again by itself: after any other
+   * answer the person sees what happened, because asking again could repeat a change already made. */
+  async function check(businessId, signIn = stateOf(businessId).signIn) {
+    const s = stateOf(businessId);
+    if (stopped || !signIn || s.signIn !== signIn || signIn.checking) return;
+    if (now() >= signIn.until) return endSignIn(s, signIn, { tone: "problem", text: `The sign-in link for ${signIn.label} expired. Connect it again to get a new one.` });
+    signIn.checking = true; emit();
+    try {
+      if (signIn.provider) {
+        const data = await ask("list_treg_resources", { businessId, state: signIn.state });
+        if (s.signIn !== signIn) return;
+        const status = data?.signIn?.status;
+        if (status === "error") return endSignIn(s, signIn, { tone: "problem", text: data.signIn.detail || `Google didn't finish the sign-in for ${signIn.label}. Try again.` });
+        if (status !== "done") return follow(businessId, signIn);
+        if (Array.isArray(data.logins)) s.google = data.logins;
+        endSignIn(s, signIn, { tone: "done", text: `Signed in to ${signIn.label}. Choose what to use below.`, login: data.signIn.connectionId, provider: signIn.provider });
+        void loadGoogle(businessId, { force: true });
+        return;
+      }
+      const data = await ask("finalize_connection", { businessId, catalogId: signIn.catalogId, externalConnectionId: signIn.externalConnectionId,
+        ...(signIn.connectionId ? { connectionId: signIn.connectionId } : {}), ...signIn.finish });
+      if (s.signIn !== signIn) return;
+      endSignIn(s, signIn, { tone: "done", text: `${signIn.label} is connected.`, connectionId: data?.connection?.id,
+        // A new social or ads account starts with everything allowed, so whoever connected it hears that now.
+        choose: !signIn.connectionId && toolsSettingsKind(data?.connection) === "social" && data.connection.access?.writes === true });
+      s.settings.clear();
+      await loadConnections(businessId, { force: true });
+    } catch (error) {
+      if (s.signIn !== signIn) return;
+      const code = error?.serverCode ?? error?.code;
+      if (code === "connect_session_pending") return follow(businessId, signIn);
+      if (code === "provider_signin_unavailable" || (signIn.provider && code === "offline")) return follow(businessId, signIn, TOOLS_PROVIDER_DOWN_MS);
+      signIn.problem = code === "offline" ? "Black 4 couldn't confirm the sign-in. Check again when you're back online." : toolsProblem(error);
+      void loadConnections(businessId, { force: true });
+    } finally { signIn.checking = false; emit(); }
+  }
+  const begin = (businessId, signIn) => {
+    const s = stateOf(businessId);
+    s.signIn?.cancel?.(); s.signIn = signIn;
+    signIn.businessId = businessId; pending.set(businessId, signIn);
+    follow(businessId, signIn);
+    emit();
+    return signIn.link;
+  };
+  const until = (at) => { const parsed = Date.parse(at ?? ""); return Number.isFinite(parsed) ? parsed : now() + TOOLS_SIGNIN_MS; };
+  const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
+
+  return {
+    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
+    canTakeKeys: typeof toolKey === "function",
+    keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
+    /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.
+     * Answers { ok } or { problem }, which the form shows beside what was typed. */
+    saveKey: async (businessId, { catalogId, connectionId, label, setup }, values) => {
+      let problem = "Finish the other change first.";
+      const result = await change(businessId, `key:${catalogId}`, async (s) => {
+        let saved;
+        try { saved = await toolKey(businessId, catalogId, { connectionId, values }); }
+        catch (error) {
+          problem = toolsKeyProblem(setup, toolsProblem(error));
+          if (error?.code === "offline") void loadConnections(businessId, { force: true });
+          return false;
+        }
+        // The next key for this tool may need a different form: its website is known now.
+        for (const id of [...s.keyForms.keys()]) if (id.startsWith(`${catalogId}:`)) s.keyForms.delete(id);
+        await loadConnections(businessId, { force: true });
+        if (saved?.connection?.status !== "active") {
+          problem = toolsKeyProblem(setup, `${label} didn't accept this, so agents can't use it yet. Check each field and save again.`);
+          return false;
+        }
+        s.notice = { tone: "done", text: `${label} is connected.`, connectionId: saved.connection.id };
+        return saved.connection.id;
+      });
+      return result.ok && result.value ? { ok: true, connectionId: result.value } : { ok: false, problem };
+    },
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
+    connect: (businessId, { catalogId, connectionId, label, answer = null, worksAs = null }) => change(businessId, `connect:${catalogId}`, async () => {
+      const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
+      // A reconnect keeps the site, repository or org it already has, so it carries no answer.
+      const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer, ...(question.ways && worksAs ? { [question.ways.key]: worksAs } : {}) } : {};
+      const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
+      return begin(businessId, { label, catalogId, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
+    }),
+    connectGoogle: (businessId, { provider, label }) => change(businessId, `google:${provider}`, async () => {
+      const started = await ask("start_treg_connection", { businessId, provider });
+      return begin(businessId, { label, provider, state: started.state, link: secure(started.consentUrl), until: until(started.expiresAt) });
+    }),
+    cancelSignIn(businessId) { const s = stateOf(businessId); if (s.signIn) endSignIn(s, s.signIn); },
+    dismiss(businessId) { stateOf(businessId).notice = null; emit(); },
+    verify: (businessId, connection) => change(businessId, `verify:${connection.id}`, async (s) => {
+      const result = await ask("verify_connection", { businessId, connectionId: connection.id });
+      // A check is also what finds new accounts and lets an ad account spend.
+      await Promise.all([loadConnections(businessId, { force: true }), s.settings.has(connection.id) ? loadSettings(businessId, connection.id, { force: true }) : null]);
+      const name = toolsName(connection.displayName), missing = result?.scopeStatus && result.scopeStatus.status !== "complete";
+      s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
+        : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
+    }),
+    setAccess: (businessId, connection, { reads, writes, draftsWithoutReview }) => change(businessId, `access:${connection.id}`, async () => {
+      try {
+        await ask("set_connection_access", { businessId, connectionId: connection.id, reads, writes,
+          ...(typeof draftsWithoutReview === "boolean" ? { draftsWithoutReview } : {}),
+          ...(connection.access?.updatedAt ? { expectedUpdatedAt: connection.access.updatedAt } : {}) });
+      } finally { await loadConnections(businessId, { force: true }); }
+    }),
+    /** Live inspection of which actions on one connection allow native draft staging vs. require Review. */
+    inspectDrafts: (businessId, connectionId, { force = false } = {}) => {
+      const s = stateOf(businessId), held = s.drafts.get(connectionId);
+      if (held?.value && !force) return Promise.resolve();
+      return once(`drafts:${businessId}:${connectionId}`, force, async () => {
+        s.drafts.set(connectionId, { value: held?.value ?? null, loading: true, error: null }); emit();
+        try {
+          const data = await ask("inspect_connection_drafts", { businessId, connectionId, live: true });
+          if (!data?.inspection) throw new Error("Black 4 couldn't inspect this tool's draft actions.");
+          s.drafts.set(connectionId, { value: data.inspection, loading: false, error: null });
+        } catch (error) { s.drafts.set(connectionId, { value: null, loading: false, error: toolsProblem(error) }); }
+      });
+    },
+    /** Saves one kind of setting: { social }, { websites } or { gitlabGroups }. What comes back is what is true now. */
+    saveSettings: async (businessId, connection, settings, part = "") => {
+      let problem = "Finish the other change first.";
+      const result = await change(businessId, `settings:${connection.id}:${part}`, async (s) => {
+        try {
+          const value = await ask("save_tool_settings", { businessId, connectionId: connection.id, ...settings });
+          if (typeof value?.canChange !== "boolean") throw new Error("Black 4 didn't confirm this change.");
+          s.settings.set(connection.id, { value, error: null });
+          return true;
+        } catch (error) {
+          problem = toolsProblem(error);
+          // Refused, or never heard back: either way show what Black 4 has now, not what was clicked.
+          await loadSettings(businessId, connection.id, { force: true });
+          return false;
+        }
+      });
+      // Said beside the setting, which can be far below where the screen's own messages are.
+      return result.ok && result.value ? { ok: true } : { ok: false, problem };
+    },
+    disconnect: (businessId, connection) => change(businessId, `disconnect:${connection.id}`, async (s) => {
+      try { await ask("disable_connection", { businessId, connectionId: connection.id }); }
+      finally { await loadConnections(businessId, { force: true }); }
+      s.notice = { tone: "done", text: `${toolsName(connection.displayName)} is disconnected. Agents can't use it.` };
+    }),
+    chooseGoogle: (businessId, login, resourceIds) => change(businessId, `resources:${login}`, async (s) => {
+      await ask("set_treg_resources", { businessId, connectionId: login, resourceIds });
+      await Promise.all([loadGoogle(businessId, { force: true }), loadConnections(businessId, { force: true })]);
+      s.notice = { tone: "done", text: "Saved. Agents use only what you chose." };
+    }),
+    dispose() { stopped = true; for (const s of businesses.values()) s.signIn?.cancel?.(); listeners.clear(); },
+  };
+}

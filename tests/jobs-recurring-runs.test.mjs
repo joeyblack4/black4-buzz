@@ -12,7 +12,7 @@ const mod = new Function(
   "panelUrlFor",
   [
     "kit/buzz-ui.js",
-    ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`),
+    ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "context-model", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`),
   ]
     .map((path) => read(path).replace(/^import .*$/gm, "").replace(/^export /gm, ""))
     .concat("return { jobsScreens, jobsSanitizeLine, jobsFormatLocalTime, jobsRunOutcome, jobsListSubtitle, jobsRecurringStatus, jobsRunRowInfo };")
@@ -33,7 +33,7 @@ const NOW = Date.parse("2026-12-14T18:00:00Z");
 
 test("src/workspace/jobs-ui.js strictly obeys Buzz UI kit rules (no homemade UI)", () => {
   const homemade = /\bclassName\s*:|\bstyle\s*:|\b(?:h|createElement)\(\s*["'](?:button|input|select|textarea|style)["']/g;
-  const matches = read("src/workspace/jobs-ui.js").match(homemade) ?? [];
+  const matches = (read("src/workspace/jobs-ui.js") + read("src/workspace/job-edit-ui.js")).match(homemade) ?? [];
   assert.deepEqual(matches, [], "jobs-ui.js must draw strictly with kit/buzz-ui.js");
 });
 
@@ -404,7 +404,7 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
       finishedAt: "2026-12-14T13:00:00Z" }));
     fullDetail.job.lastRun = failures[0];
     fullDetail.runs = [...failures.slice(0, 12), { ...savedRuns[0], summary: "Older successful run" }];
-    assert.match(words(draw()), /Last finished 9 hours ago/);
+    assert.match(words(draw()), /Last finished [^.]{4,20} 9 hours ago/);
     fullDetail.runs = failures;
     assert.match(words(draw()), /No completed run in the last 20 runs/);
     fullDetail.runs = savedRuns;

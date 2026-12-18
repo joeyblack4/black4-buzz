@@ -15,7 +15,9 @@ function reviewsTabFormatAge(iso) {
   if (hr < 24) return said(hr, "hour");
   const day = Math.floor(hr / 24);
   if (day < 30) return said(day, "day");
-  return new Date(ms).toISOString().slice(0, 10);
+  // Past a month, a date as people say it: "Sep 10", and the year only when it isn't this one.
+  const at = new Date(ms);
+  return at.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(at.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
 }
 
 function reviewsTabIsReport(review) {

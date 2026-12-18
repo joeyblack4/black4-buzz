@@ -1,0 +1,244 @@
+// ---- Black 4 Tools: what a business's connections say, in a person's words ----
+// Zero React, zero network. Platform Control decides who may read or change a
+// connection; this only chooses what to show and which sign-ins start in Buzz.
+
+const TOOLS_GOOGLE = Object.freeze([
+  { provider: "google-analytics", label: "Google Analytics", what: "Website traffic, pages, events and purchases.", unit: "property", units: "properties" },
+  { provider: "google-search-console", label: "Search Console", what: "How your sites show up in Google Search.", unit: "site", units: "sites" },
+  { provider: "google-tag-manager", label: "Tag Manager", what: "The tags that measure your websites.", unit: "account", units: "accounts" },
+  { provider: "google-ads", label: "Google Ads", what: "Campaigns, spend and results.", unit: "account", units: "accounts" },
+]);
+// Reconnecting one of these names the exact account; any other tool has one per business.
+const TOOLS_BY_ACCOUNT = new Set(["catalog-linkedin-member", "catalog-linkedin-social", "catalog-x-social", "catalog-salesforce"]);
+// One key for each website, so a business can add another.
+const TOOLS_BY_SITE = new Set(["catalog-wordpress", "catalog-woocommerce"]);
+// These take a key or a sign-in, and the sign-in is the easier one.
+const TOOLS_SIGNIN_TOO = new Set(["catalog-prismic-mcp"]);
+// One thing to know before the sign-in opens. `at` is the call that carries the answer.
+const TOOLS_QUESTIONS = Object.freeze({
+  "catalog-jira": { key: "jiraSiteUrl", at: "finish", label: "Your Jira address", placeholder: "yourcompany.atlassian.net", why: "Agents can read only this site.",
+    wrong: "Enter your Jira Cloud address, such as yourcompany.atlassian.net.",
+    read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9-]+)(?:\.atlassian\.net(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? `https://${name.toLowerCase()}.atlassian.net` : null; } },
+  "catalog-prismic-mcp": { key: "prismicRepository", at: "finish", label: "Your Prismic repository", placeholder: "your-repository", why: "Agents can use only this repository.",
+    wrong: "Enter the repository's name, the first part of its prismic.io address.",
+    read: (text) => { const name = /^(?:https:\/\/)?([a-z0-9][a-z0-9-]{0,62})(?:(?:\.cdn)?\.prismic\.io(?:[/?#].*)?)?$/i.exec(text)?.[1]; return name ? name.toLowerCase() : null; } },
+  "catalog-salesforce": { key: "salesforceEnvironment", at: "start", label: "Which Salesforce is it?", choices: [
+    { id: "production", title: "Live", description: "The org your company works in." },
+    { id: "sandbox", title: "Sandbox", description: "A test copy of your org." }],
+    // Either way goes through an app in the company's own Salesforce, so its admin has something to do first.
+    ways: { key: "salesforceAuthFlow", label: "Who should agents work as?", choices: [
+      { id: "browser", title: "Whoever signs in", description: "Someone signs in to Salesforce on the next page." },
+      { id: "client_credentials", title: "A user your admin picks", description: "Nobody signs in. The app itself is trusted." }] },
+    setup: (way) => ({ whoCanCreate: "A Salesforce admin, once.", steps: [
+      "In Salesforce Setup, open External Client App Manager and make an app named Black 4. Set Distribution State to Local.",
+      way === "client_credentials"
+        ? "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scope api. Turn on Client Credentials Flow, then under Policies set Run As to the user agents should work as. Give that user only the access agents need."
+        : "Turn on OAuth with the callback URL https://api.nango.dev/oauth/callback and the scopes api, id, openid and refresh_token. Require the secret for the Web Server and Refresh Token flows.",
+      "Connect below. On the page that opens, enter the app's Consumer Key as Client ID, its Consumer Secret as Client Secret, and your Salesforce address as Hostname, such as yourcompany.my.salesforce.com. A new app can take 30 minutes to start working."] }) },
+});
+/** What a new sign-in to this tool has to know first, or null. */
+export const toolsQuestion = (catalogId) => TOOLS_QUESTIONS[catalogId] ?? null;
+/** A typed or pasted answer as the server takes it: { value } or { problem }. */
+export function toolsAnswer(catalogId, text) {
+  const question = toolsQuestion(catalogId), given = String(text ?? "").trim();
+  if (!question) return { value: null, problem: null };
+  const value = question.choices ? (question.choices.some((choice) => choice.id === given) ? given : null) : given ? question.read(given) : null;
+  return { value, problem: value || !given ? null : question.wrong ?? "Choose one to continue." };
+}
+// Which tools have more to set than reading and editing, by what it is.
+const TOOLS_SETTINGS = Object.freeze({ ahrefs: "websites", gitlab: "groups", ...Object.fromEntries(
+  ["x-social", "meta-social", "linkedin-social", "linkedin-member", "linkedin-ads", "x-ads", "meta-ads", "meta-ads-mcp", "reddit-ads", "youtube"].map((name) => [name, "social"])) });
+export const toolsSettingsKind = (connection) => TOOLS_SETTINGS[connection?.connectorName] ?? null;
+// Each kind of act in a person's words; Black 4's own label stands in for one that is new.
+const TOOLS_ACTIONS = Object.freeze({ read: "See posts and results", publish: "Publish posts", edit_delete: "Edit or delete posts", engage: "Reply and react", moderate: "Moderate comments",
+  lists: "Manage lists", profile: "Change the profile", direct_message: "Send direct messages", ads_read: "See ads and results", ads_mutate: "Change ads or spend" });
+export const toolsActionName = (row) => TOOLS_ACTIONS[row?.action] ?? row?.label ?? "Something else";
+const TOOLS_ACCOUNTS = Object.freeze({ facebook_page: "Facebook page", instagram_business_account: "Instagram account", linkedin_organization: "Company page", linkedin_member: "Personal profile",
+  x_account: "X account", youtube_channel: "YouTube channel", meta_ad_account: "Ad account", linkedin_ad_account: "Ad account", reddit_ad_account: "Ad account", x_ad_account: "Ad account" });
+/** What an account is, since a page and an Instagram account often share a name. */
+export const toolsAccountKind = (row) => TOOLS_ACCOUNTS[row?.type] ?? null;
+const TOOLS_MODES = Object.freeze([{ id: "automatic", label: "Allowed", tone: "good" }, { id: "approval_required", label: "Ask first", tone: "attention" }, { id: "disabled", label: "Never", tone: "off" }]);
+/** How many acts are allowed, asked about first and never done, leaving out what there is none of. */
+export function toolsModeCounts(actions) {
+  return TOOLS_MODES.map((mode) => ({ ...mode, count: (actions ?? []).filter((row) => row.mode === mode.id).length })).filter((mode) => mode.count);
+}
+/** A typed website as Black 4 takes it: { value } or { problem }. */
+export function toolsWebsite(text, held = []) {
+  const given = String(text ?? "").trim();
+  if (!given) return { value: null, problem: null };
+  const host = /^(?:https?:\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/?#].*)?$/i.exec(given)?.[1]?.toLowerCase();
+  if (!host) return { value: null, problem: "Enter a web address, such as example.com." };
+  const bare = (name) => toolsResourceName(name).toLowerCase().replace(/^www\./, "").replace(/\/.*$/, "");
+  if (held.some((site) => bare(site.url) === bare(host))) return { value: null, problem: "That website is already here." };
+  return { value: `https://${host}`, problem: null };
+}
+const TOOLS_CATEGORIES = Object.freeze({ ads: "Marketing", marketing: "Marketing", social: "Social", ecommerce: "Online store", crm: "Customers and sales", cms: "Website",
+  productivity: "Work", workspace: "Work", "knowledge-base": "Work", engineering: "Engineering", creative: "Creative", erp: "Operations", finance: "Operations",
+  communication: "Messaging", channels: "Messaging", analytics: "Analytics" });
+const toolsPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/** What this person may do with the business's tools. Staff may do both; a customer, what their sign-in lists. */
+export function toolsPermissions(account, businessId) {
+  if (account?.kind === "staff") return { view: true, manage: true, people: true };
+  const row = Array.isArray(account?.businesses) ? account.businesses.find((b) => b?.businessId === businessId) : null;
+  const held = Array.isArray(row?.permissions) ? row.permissions : [];
+  const has = (permission) => row?.admin === true || held.includes(permission);
+  return { view: has("connections:view") || has("connections:manage"), manage: has("connections:manage"), people: has("users:manage") };
+}
+
+/** "Klaviyo (MCP)" and "Meta Ads REST" name our plumbing; people know the product. */
+export function toolsName(name) {
+  return String(name ?? "").replace(/\s*\((?:remote )?(?:mcp|rest api|direct rest)\)\s*$/i, "").replace(/\s+(?:mcp|rest|api)$/i, "").replace(/\s+organic(?: social)?$/i, "").trim() || "Tool";
+}
+
+export function toolsAccessWords(access) {
+  if (!access?.reads && !access?.writes) return "Paused";
+  return access.writes ? "Read and edit" : "Read only";
+}
+
+const TOOLS_DRAFT_TOOLTIP =
+  "Agents create native drafts or OFF items only — nothing goes live. Your Review shows the real draft, and approving it publishes from draft to live.";
+
+const TOOLS_DRAFT_FALLBACK = Object.freeze({
+  hubspot: { summary: "OFF workflows, email drafts, and CMS page or blog drafts", publishNote: "Activating workflows, sending emails, or publishing live pages always requires an approved Review." },
+  wordpress: { summary: "Draft posts, pages, and WooCommerce products", publishNote: "Publishing or editing live posts, pages, products, or site options always requires an approved Review." },
+  woocommerce: { summary: "Draft products", publishNote: "Publishing or editing live products, coupons, or orders always requires an approved Review." },
+  "prismic-mcp": { summary: "Unpublished releases, draft documents, and media assets", publishNote: "Publishing a release live always requires an approved Review." },
+  "prismic-cms": { summary: "Unpublished migration release documents and media assets", publishNote: "Publishing live documents always requires an approved Review." },
+  "google-marketing": { summary: "Unpublished Tag Manager workspaces and versions", publishNote: "Publishing a Tag Manager version or changing live Google Ads/Analytics always requires an approved Review." },
+  "google-workspace": { summary: "Unsent Gmail drafts", publishNote: "Sending emails or changing other live Workspace items always requires an approved Review." },
+  webflow: { summary: "Unpublished CMS collection item drafts", publishNote: "Publishing live items or editing published content always requires an approved Review." },
+});
+
+/** Draft-staging capability for a connection, from Platform Control or the known fallback list. */
+export function toolsDraftCapability(connection) {
+  if (connection?.draftCapability?.supported) {
+    return {
+      supported: true,
+      summary: connection.draftCapability.summary,
+      publishNote: connection.draftCapability.publishNote,
+      whyTooltip: connection.draftCapability.whyTooltip || TOOLS_DRAFT_TOOLTIP,
+    };
+  }
+  const key = String(connection?.connectorName ?? "").trim().toLowerCase();
+  const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
+  return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;
+}
+
+/** Allowed by default (true) on every draft-capable tool unless explicitly turned off. */
+export function toolsDraftsWithoutReview(connection) {
+  return toolsDraftCapability(connection) ? connection?.access?.draftsWithoutReview !== false : false;
+}
+
+/** active, attention or off. A connection nobody can use until it is signed in again needs attention. */
+export function toolsStatus(connection) {
+  if (connection?.status === "disconnected") return "off";
+  return connection?.authFailure || connection?.status !== "active" ? "attention" : "active";
+}
+
+/** A business's connections in reading order: what needs a person, what works, what is off.
+ * Google's four products sign in separately, so the connection that carries them is not a tool of its own. */
+export function toolsGroups(connections, { google = null } = {}) {
+  const groups = { attention: [], active: [], off: [] };
+  for (const connection of Array.isArray(connections) ? connections : []) {
+    if (!connection?.id || ["planned", "archived"].includes(connection.status)) continue;
+    if (connection.connectorName === "google-marketing" && connection.transport === "treg" && google) continue;
+    groups[toolsStatus(connection)].push(connection);
+  }
+  const order = (a, b) => toolsName(a.displayName).localeCompare(toolsName(b.displayName)) || String(a.connectedAccountLabel ?? "").localeCompare(String(b.connectedAccountLabel ?? ""));
+  for (const list of Object.values(groups)) list.sort(order);
+  return groups;
+}
+
+/** A property or site as a person names it, without Google's own prefixes. */
+export const toolsResourceName = (name) => String(name ?? "").replace(/^sc-domain:/, "").replace(/^https?:\/\//, "").replace(/\/$/, "");
+const toolsLoginWorks = (login) => login.health === "ok" || login.health === "unknown";
+
+/** The Google products: which are signed in, and what the business picked in each. */
+export function toolsGoogleCards(logins) {
+  return TOOLS_GOOGLE.map((product) => {
+    const mine = (Array.isArray(logins) ? logins : []).filter((login) => login?.provider === product.provider)
+      .sort((a, b) => Number(toolsLoginWorks(b)) - Number(toolsLoginWorks(a)));
+    const chosen = new Map();
+    for (const login of mine) for (const pin of Array.isArray(login.pinned) ? login.pinned : []) chosen.set(pin.id, toolsResourceName(pin.name || pin.id));
+    const names = [...chosen.values()], broken = mine.filter((login) => !toolsLoginWorks(login));
+    const problem = !mine.length ? null : broken.length === mine.length ? "Google sign-in stopped working"
+      : broken.length ? "One of its sign-ins stopped working" : !names.length ? `Choose which ${product.unit} to use` : null;
+    return { ...product, logins: mine, chosen: [...chosen].map(([id, name]) => ({ id, name })), problem,
+      status: !mine.length ? "none" : problem ? "attention" : "active",
+      summary: problem ?? (names.length ? `${toolsPlural(names.length, product.unit, product.units)}: ${names.join(", ")}` : null) };
+  });
+}
+
+/** Whether a tool can be connected with a key someone types. */
+export const toolsTakesKey = (connector) => !!connector && (connector.credentialEntry === true || /^(?:api_key|basic)$/.test(connector.authType ?? ""));
+/** How a tool is connected: signed in from Buzz, with a key typed here, or on the web page. */
+export function toolsConnectWay(connector) {
+  if (TOOLS_SIGNIN_TOO.has(connector.catalogId)) return "signin";
+  if (toolsTakesKey(connector)) return "key";
+  return /^oauth/.test(connector.authType ?? "") ? "signin" : "web";
+}
+
+/** Where the key is made, once the address it needs has been typed. Null when that isn't known. */
+export function toolsKeyPage(setup, values = {}) {
+  let known = true;
+  const url = String(setup?.createUrl ?? "").replace(/\{(\w+)\}/g, (_, name) => {
+    const value = String(values[name] ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    if (!/^[a-z0-9][a-z0-9.-]*$/i.test(value)) known = false;
+    return value;
+  });
+  return known && /^https:\/\/[a-z0-9.-]+(?:[/?#]|$)/i.test(url) ? url : null;
+}
+/** A failed key in the person's words, with the fix for that answer when the tool's setup names one. */
+export function toolsKeyProblem(setup, text) {
+  const said = String(text ?? "").trim(), hint = (Array.isArray(setup?.errorHints) ? setup.errorHints : []).find((h) => h?.match && said.includes(h.match));
+  return hint?.fix ? `${said} ${hint.fix}` : said;
+}
+
+/** The tools this business can add. Ones Black 4 can't connect yet are left out, not shown broken. */
+export function toolsAddable(catalog, connections = []) {
+  const active = new Set((connections ?? []).filter((c) => ["active", "warning"].includes(c.status)).map((c) => c.catalogId));
+  return (Array.isArray(catalog) ? catalog : [])
+    // A tool that takes a key can be ready before anyone has connected it, so Black 4 answers for those when asked.
+    .filter((c) => c?.catalogId && c.status !== "planned" && (c.credentialEntry || (c.providerConfigured && !c.connectUnavailableReason))
+      && c.catalogId !== "catalog-google-marketing" && /^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? ""))
+    .filter((c) => !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId))
+    .map((c) => ({ ...c, label: toolsName(c.displayName), group: TOOLS_CATEGORIES[c.category] ?? "More", way: toolsConnectWay(c), another: active.has(c.catalogId) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/** The web page for one tool, for what only it can do (a key to paste, an extra account). */
+export function toolsWebUrl(businessId, catalogId = null, connectionId = null) {
+  const query = new URLSearchParams({ businessId, ...(catalogId ? { connect: catalogId } : {}), ...(connectionId ? { connection: connectionId } : {}) });
+  return `${BLACK4_PANEL_ORIGIN}/integrations?${query}`;
+}
+
+const toolsLevel = (selection, id) => {
+  if (!selection) return 0;
+  if ((selection.warehouseOnly ?? []).includes(id)) return 1;
+  if ((selection.readOnly ?? []).includes(id)) return 2;
+  return selection.all || (selection.allowed ?? []).includes(id) ? 3 : 0;
+};
+/** Who at the company can use one tool, from their own setting and their groups'. A person with no setting has every tool. */
+export function toolsPeople(access, connectionId) {
+  const saved = access?.toolAccess;
+  if (!saved) return null;
+  return (access.memberships ?? []).filter((m) => m.status === "active" && !m.agent).map((m) => {
+    const own = (saved.people ?? []).find((p) => p.workosUserId === m.workosUserId) ?? { all: true };
+    const groups = (saved.groups ?? []).filter((g) => (g.members ?? []).includes(m.workosUserId));
+    const level = Math.max(toolsLevel(own, connectionId), ...groups.map((g) => toolsLevel(g, connectionId)));
+    const name = m.name?.trim() || m.email;
+    return { id: m.workosUserId, name, email: m.email, level, words: ["No access", "Reports only", "Read only", "Read and edit"][level] };
+  }).sort((a, b) => b.level - a.level || a.name.localeCompare(b.name));
+}
+
+/** A failed call as one sentence a person can act on. */
+export function toolsProblem(error) {
+  const code = error?.serverCode ?? error?.code;
+  if (code === "connect_session_pending") return null;
+  if (code === "treg_not_enabled") return "Google sign-ins aren't turned on for this business yet. Ask Black 4 to turn them on.";
+  if (code === "stale_social_configuration" || code === "stale_tracked_sites") return "Someone changed this a moment ago, so yours wasn't saved. This is how it is now.";
+  if (code === "x_ads_not_ready") return "Check the connection for this ad account before agents can change ads or spend.";
+  if (code === "connection_access_denied" || code === "customer_admin_required") return "Your role doesn't include changing this tool. Ask an admin at your company.";
+  return String(error?.message ?? "").trim() || "Black 4 couldn't do that. Try again.";
+}

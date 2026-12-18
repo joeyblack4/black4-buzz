@@ -6,7 +6,7 @@ import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
 const { reviewData, reviewReplaces, reviewLocator, reviewLink, reviewOrder, reviewGroups, reviewState, wordDiff, REVIEW_UNDO_MS,
-  reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy } = await freshPlugin();
+  reviewGoalChoices, reviewGoalNow, reviewShown, REVIEW_ALL_GOALS, REVIEW_NO_GOAL, reviewBusinessCounts, reviewHeadline, reviewDestination, reviewScreens, reviewStalledWhy , reviewChecks } = await freshPlugin();
 
 const token = (n) => `b4rd_${String(n).padEnd(43, "x")}`;
 const tool = (data, meta) => ({ structuredContent: { data }, content: [{ type: "text", text: JSON.stringify({ data }) }], ...(meta ? { _meta: { "ai.black4/review-card": meta } } : {}) });
@@ -288,6 +288,10 @@ test("captures: the page's picture (and its before) from _meta, through get_revi
   assert.equal(await store.image(review.businessId, review.assetId, "hero", "capture"), CAPTURE, "not a review file: shown from its own exact-file link");
   assert.equal(await store.image(review.businessId, review.assetId, "hero", "beforeCapture"), "data:image/jpeg;base64,aGk=", "a review file: read through the MCP");
   assert.deepEqual(calls.filter((call) => call.name === "get_review_file").map((call) => call.args.path), ["_captures/hero-1440.jpg", "before.jpg"]);
+  // A chat's card asks for the phone-size picture; one that was never taken is null, so the desktop one stands in.
+  assert.equal(store.phoneKind(review.businessId, review.assetId, "hero", "after"), "phoneCapture");
+  assert.equal(store.phoneKind(review.businessId, review.assetId, "hero", "before"), null);
+  assert.equal(await store.image(review.businessId, review.assetId, "hero", "phoneCapture"), "https://content.example.test/v/g/p.jpg");
   // The queue's own capture link, when the platform sends one.
   const entry = { businessId: "business-crumb", assetId: "rv_bakery", version: 1, capture: { url: CAPTURE, contentType: "image/jpeg" } };
   assert.equal(store.queuePicture(entry), null, "asked for, not yet read");
@@ -311,6 +315,21 @@ test("the queue's picture is read once per version's file, though each queue rea
   assert.equal(store.queuePicture(entry("g3", 2)), null);
   await settle();
   assert.equal(calls.filter(({ name }) => name === "get_review_file").length, 2);
+});
+
+test("a long queue keeps every small picture, so a fresh set of links reads none of them again", async () => {
+  const { store, calls } = data({ get_review_file: () => imagePart });
+  const rows = (grant) => Array.from({ length: 45 }, (_, n) => ({ businessId: "business-crumb", assetId: `rv_${n}`, version: 1,
+    capture: { url: `https://content.example.test/v/${grant}/_captures/${n}.jpg?e=${grant}`, contentType: "image/jpeg" } }));
+  rows("g1").forEach(store.queuePicture);
+  for (let n = 0; n < 60; n += 1) await settle();
+  const read = () => calls.filter(({ name }) => name === "get_review_file").length;
+  assert.equal(read(), 45);
+  for (const grant of ["g2", "g3"]) {
+    assert.equal(rows(grant).filter((row) => store.queuePicture(row)).length, 45, "all still showing");
+    await settle();
+  }
+  assert.equal(read(), 45);
 });
 
 test("a 25-row queue uses one thumbnail slot and foreground reads go before the next row", async () => {
@@ -517,6 +536,14 @@ test("what approving writes to is named from the pinned request only, as Platfor
   assert.match(wp.logo, /^data:image\/svg\+xml;base64,/);
 
   // Multi-tool targets preserve every logo.
+  // A connection named after the customer still shows its system, by name and logo.
+  const named = reviewDestination({ workType: "paid_media", targets: [{ key: "acme-bakery-google-ads-company", name: "acme-bakery-google-ads-company" }] });
+  assert.equal(named.name, "Updates Google Ads");
+  assert.equal(named.logo, reviewDestination({ targets: [{ key: "google-ads", name: "Google Ads" }] }).logo);
+  assert.ok(named.logo);
+  const unknown = reviewDestination({ targets: [{ key: "acme-metadata-tool", name: "acme-metadata-tool" }] });
+  assert.deepEqual([unknown.system, unknown.logo], ["acme-metadata-tool", null], "only a whole word names a system");
+  assert.equal(reviewDestination({ targets: [{ key: "acme-google-ads", name: "Acme ads" }] }).system, "Acme ads", "a name Platform Control gave stays");
   const multi = reviewDestination({ workType: "crm", targets: [{ key: "hubspot", name: "HubSpot" }, { key: "google-tag-manager", name: "Google Tag Manager" }] });
   assert.equal(multi.name, "Updates HubSpot + Google Tag Manager");
   assert.equal(multi.logos.length, 2);
@@ -805,4 +832,32 @@ test("a page is shown live wherever Buzz's web view draws: a Mac, and the Window
   assert.equal(on("Win32", undefined), null, "Buzz in a web browser has no such view");
   assert.equal(pageView(undefined, { navigator: { platform: "Win32" }, desktop: true }), null);
   assert.equal(pageView({ available: true }), null);
+});
+
+test("a page's search result is its own view, live or as a picture, and never the work itself", async () => {
+  const page = (name, contentType = "text/html") => ({ url: `https://content.example.test/v/1/${name}`, contentType });
+  const at = ["business-crumb", "rv_bakery", "hero"];
+  const { store } = data({ open_review: () => tool(bakery(), { decisionTokens: {}, previews: { hero: page("after.html") }, searchPreviews: { hero: page("search.html") },
+    searchCaptures: { hero: { desktop: page("search.jpg", "image/jpeg") } } }) });
+  await store.open({ businessId: "business-crumb", assetId: "rv_bakery" });
+  assert.equal(store.preview(...at), page("after.html").url);
+  assert.equal(store.searchPreview(...at), page("search.html").url);
+  assert.equal(store.beforePreview(...at), null);
+  assert.equal(store.hasSearchCapture(...at), true);
+  const without = data();
+  await without.store.open({ businessId: "business-crumb", assetId: "rv_bakery" });
+  assert.equal(without.store.searchPreview(...at), null);
+  assert.equal(without.store.hasSearchCapture(...at), false);
+});
+
+test("the checks on a review's work: this item's and the whole page's, what needs a look first", () => {
+  const checks = { findings: [
+    { id: "a", severity: "note", message: "The page is long." },
+    { id: "b", severity: "warning", itemKey: "hero", message: "A placeholder is still on the page.", fix: "Use the real photo." },
+    { id: "c", severity: "warning", itemKey: "price", message: "Another decision's." },
+    { id: "d", severity: "warning", message: " " }] };
+  assert.deepEqual(reviewChecks({ checks }, { key: "hero" }), { warnings: 1, findings: [
+    { message: "A placeholder is still on the page.", fix: "Use the real photo.", warning: true }, { message: "The page is long.", fix: "", warning: false }] });
+  assert.equal(reviewChecks({}, { key: "hero" }), null, "a customer's view carries none");
+  assert.deepEqual(reviewChecks({ checks: { findings: [] } }, { key: "hero" }), { warnings: 0, findings: [] });
 });

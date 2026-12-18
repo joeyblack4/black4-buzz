@@ -5,6 +5,9 @@
 function contextScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
+  const ContextSourceView = typeof contextSourceScreens === "function"
+    ? contextSourceScreens(React, store, helpers).ContextSourceView
+    : null;
   const HostMarkdown = helpers.Markdown ?? null;
   const HostDocumentEditor = helpers.DocumentEditor ?? null;
   const HostDialog = helpers.Dialog ?? null;
@@ -69,8 +72,11 @@ function contextScreens(React, store, helpers = {}) {
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
     const [conflict, setConflict] = React.useState(false);
+    const [sent, setSent] = React.useState(null); // how much of a large file has gone, 0 to 1
 
+    const initialGroup = initial.group ?? (existingDoc ? contextDocGroup(existingDoc) : initial.upload ? "Sources & evidence" : "Additional context");
     useUnsavedText(React, onUnsaved, !!pickedFile || !!summary.trim()
+      || group !== initialGroup
       || title !== (initial.title ?? existingDoc?.title ?? "")
       || body !== (initial.body ?? existingDoc?.body ?? "")
       || path !== (initial.path ?? existingDoc?.path ?? "")
@@ -96,9 +102,9 @@ function contextScreens(React, store, helpers = {}) {
     );
     const effectiveAudience = pathLockedInternal ? "internal" : audience;
 
-    const metadata = { version: 1, groups: [group], links: [] };
+    const metadata = contextWithGroup(existingDoc?.contextMetadata, group);
     const destination = [helpers.businessName, group, helpers.staff ? (effectiveAudience === "internal" ? "Staff only" : "Shared with business") : null].filter(Boolean).join(" · ");
-    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || existingDoc?.file);
+    const valid = isCreate && createMode === "upload" ? !!pickedFile : !!(body.trim() || existingDoc?.file || pickedFile);
     const ready = valid && !!effectivePath && (!isCreate || !!title.trim() || pathEdited);
     const changeBody = next => { setBody(next); setError(""); };
     const handleFilePick = async (rawFile) => {
@@ -108,7 +114,7 @@ function contextScreens(React, store, helpers = {}) {
       const sizeBytes = Number(rawFile.size ?? 0);
       if (!sizeBytes) { setFileError("Choose a nonempty file."); return; }
       if (sizeBytes > CONTEXT_UPLOAD_MAX_BYTES) {
-        setFileError(`File is ${contextFormatBytes(sizeBytes)} — max upload size is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB.`);
+        setFileError(`File is ${contextFormatBytes(sizeBytes)} — the largest is ${Math.round(CONTEXT_UPLOAD_MAX_BYTES / (1024 * 1024))} MB.`);
         return;
       }
       try {
@@ -159,33 +165,53 @@ function contextScreens(React, store, helpers = {}) {
             note: note.trim() || `Uploaded ${pickedFile.name} in Buzz`,
             contextMetadata: metadata,
             file: pickedFile,
+            onProgress: setSent,
           });
           onSaved?.(saved);
         } catch (err) {
           setError(String(err?.message ?? err ?? "Could not upload document."));
         } finally {
           setSaving(false);
+          setSent(null);
         }
         return;
       }
-      if (!body.trim() && !existingDoc?.file) { setError("Write document content before saving."); return; }
-      const trimmedNote = note.trim() || (isCreate ? `Created ${effectivePath} in Buzz` : `Updated ${effectivePath} in Buzz`);
+      if (!body.trim() && !existingDoc?.file && !pickedFile) { setError("Write document content before saving."); return; }
+      const trimmedNote = note.trim() || (isCreate ? `Created ${effectivePath} in Buzz` : pickedFile ? `Attached ${pickedFile.name} in Buzz` : `Updated ${effectivePath} in Buzz`);
       setSaving(true);
       setError("");
       setConflict(false);
       try {
-        const payload = {
-          businessId,
-          path: existingDoc ? existingDoc.path : effectivePath,
-          body,
-          note: trimmedNote,
-          ...(title.trim() ? { title: title.trim() } : {}),
-          audience: effectiveAudience,
-          ...(isCreate && group ? { contextMetadata: metadata } : {}),
-          ...(existingDoc ? { expectedRevision: existingDoc.revision } : {}),
-          ...(existingDoc && effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
-        };
-        const saved = await store.saveDocument(payload);
+        let saved;
+        if (!isCreate && pickedFile) {
+          const bodyChanged = body !== (existingDoc?.body ?? "");
+          saved = await store.uploadDocument({
+            businessId,
+            path: existingDoc.path,
+            expectedRevision: existingDoc.revision,
+            ...(effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+            ...(title.trim() ? { title: title.trim() } : {}),
+            ...(bodyChanged ? { body } : {}),
+            audience: effectiveAudience,
+            contextMetadata: metadata,
+            note: trimmedNote,
+            file: pickedFile,
+            onProgress: setSent,
+          });
+        } else {
+          const payload = {
+            businessId,
+            path: existingDoc ? existingDoc.path : effectivePath,
+            body,
+            note: trimmedNote,
+            ...(title.trim() ? { title: title.trim() } : {}),
+            audience: effectiveAudience,
+            ...(group && (isCreate || group !== initialGroup) ? { contextMetadata: metadata } : {}),
+            ...(existingDoc ? { expectedRevision: existingDoc.revision } : {}),
+            ...(existingDoc && effectivePath !== existingDoc.path ? { newPath: effectivePath } : {}),
+          };
+          saved = await store.saveDocument(payload);
+        }
         onSaved?.(saved);
       } catch (err) {
         const msg = String(err?.message ?? err ?? "Could not save document.");
@@ -193,6 +219,7 @@ function contextScreens(React, store, helpers = {}) {
         setConflict(contextIsRevisionConflict(err));
       } finally {
         setSaving(false);
+        setSent(null);
       }
     };
 
@@ -234,7 +261,7 @@ function contextScreens(React, store, helpers = {}) {
         isCreate && createMode === "upload"
           ? h(ui.FileDropZone, {
               label: "Drop a file or click to browse",
-              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 2 MiB). Black 4 extracts text when available. Scanned pages may need a text copy.",
+              description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB). Black 4 extracts text when available. Scanned pages may need a text copy.",
               file: pickedFile,
               disabled: saving,
               error: fileError,
@@ -251,19 +278,17 @@ function contextScreens(React, store, helpers = {}) {
           disabled: saving,
           onChange: next => { setTitle(next); setError(""); },
         }),
-        isCreate
-          ? h(ui.Group, null,
-              h(ui.Row, {
-                title: "Save in",
-                trailing: h(ui.Pill, {
-                  label: "Save in",
-                  value: group,
-                  options: groupOptions,
-                  disabled: saving,
-                  onChange: next => { setGroup(next); setPickedGroup(true); setError(""); },
-                }),
-              }))
-          : null,
+        h(ui.Group, null,
+          h(ui.Row, {
+            title: isCreate ? "Save in" : "Group",
+            trailing: h(ui.Pill, {
+              label: isCreate ? "Save in" : "Group",
+              value: groupOptions.some((o) => o.id === group) ? group : groupOptions[0]?.id ?? "",
+              options: groupOptions.some((o) => o.id === group) ? groupOptions : [{ id: group, label: group }, ...groupOptions],
+              disabled: saving,
+              onChange: next => { setGroup(next); setPickedGroup(true); setError(""); },
+            }),
+          })),
         h(ui.Stack, { gap: 2 },
           helpers.staff ? ui.Strong("Visibility") : null,
           helpers.staff && h(ui.ChoiceCards, {
@@ -324,6 +349,18 @@ function contextScreens(React, store, helpers = {}) {
                   placeholder: "Write or paste your document…",
                   onChange: changeBody,
                 })),
+        !isCreate
+          ? h(ui.Disclosure, { title: existingDoc?.file ? `Replace attached file (${existingDoc.file.name})` : "Attach original file", defaultOpen: false },
+              h(ui.FileDropZone, {
+                label: existingDoc?.file ? "Drop a new file to replace the current attachment" : "Drop a file or click to browse",
+                description: "PDF, Word (.docx), Markdown, CSV, JSON, or text (up to 20 MB).",
+                file: pickedFile,
+                disabled: saving,
+                error: fileError,
+                onPick: handleFilePick,
+                onClear: () => { setPickedFile(null); setFileError(""); },
+              }))
+          : null,
         h(ui.Disclosure, { title: "File path and change note", defaultOpen: false },
           h(ui.Stack, { gap: 3 },
             h(ui.TextField, {
@@ -349,7 +386,7 @@ function contextScreens(React, store, helpers = {}) {
 
     const footer = h(ui.DecisionBar, {
       status: saving
-        ? ui.Status(createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
+        ? ui.Status(sent !== null && sent < 1 ? `Sending the file · ${Math.round(sent * 100)}%` : createMode === "upload" ? "Uploading to Black 4 Context" : "Saving to Black 4 Context")
         : ui.Caption(destination),
       stacked: compact,
     },
@@ -357,6 +394,22 @@ function contextScreens(React, store, helpers = {}) {
         isCreate ? (createMode === "upload" ? "Upload document" : "Create document") : "Save changes"));
 
     return h(ui.Subview, { header, footer }, formBody);
+  }
+
+  /** The person's browser saves the file; Buzz has no way for a plugin to. */
+  function DownloadOriginal({ businessId, doc, openExternal }) {
+    const [state, setState] = React.useState({ busy: false, error: "" });
+    const download = async () => {
+      setState({ busy: true, error: "" });
+      try {
+        openExternal(await store.fileLink(businessId, doc.id));
+        setState({ busy: false, error: "" });
+      } catch (error) { setState({ busy: false, error: contextErrorText(error) }); }
+    };
+    return h(ui.Stack, { gap: 2 },
+      h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", loading: state.busy, disabled: state.busy, onClick: download },
+        `Download ${doc.file.name} · ${contextFormatBytes(doc.file.sizeBytes)}`)),
+      state.error ? ui.ErrorLine(state.error) : null);
   }
 
   // ---- Document Reader + History + Links & Receipts ---------------------------
@@ -392,18 +445,26 @@ function contextScreens(React, store, helpers = {}) {
     const [archiveNote, setArchiveNote] = React.useState("");
     const [archiveBusy, setArchiveBusy] = React.useState(false);
     const [archiveError, setArchiveError] = React.useState("");
+    const [metaBusy, setMetaBusy] = React.useState(false);
+    const [metaError, setMetaError] = React.useState("");
+    const [linkTargetId, setLinkTargetId] = React.useState("");
+    const [linkMode, setLinkMode] = React.useState("read_with");
+    const [aboutKind, setAboutKind] = React.useState("object");
+    const [aboutKey, setAboutKey] = React.useState("");
     useUnsavedText(React, onUnsaved, archiving && !!archiveNote.trim());
 
     const docState = store.docState(businessId, path);
     const doc = docState?.doc ?? null;
     const bizState = store.businessState(businessId);
     const histState = store.historyState(businessId, doc?.path ?? path);
+    const bundleState = store.bundleState?.(businessId, doc?.id ?? doc?.path ?? path) ?? null;
 
     React.useEffect(() => {
       setTab("document");
       setEditing(false);
       setArchiving(false);
       setArchiveError("");
+      setMetaError("");
       if (businessId && path) void store.loadDocument(businessId, path).catch(() => {});
     }, [businessId, path]);
 
@@ -418,7 +479,10 @@ function contextScreens(React, store, helpers = {}) {
         void store.loadReferences(businessId).catch(() => {});
         void store.loadDeliveries(businessId).catch(() => {});
       }
-    }, [businessId, doc?.path, doc?.revision, tab]);
+      if (tab === "preview") {
+        void store.loadBundle?.(businessId, { documentId: doc.id, path: doc.path })?.catch?.(() => {});
+      }
+    }, [businessId, doc?.id, doc?.path, doc?.revision, tab]);
 
     if (editing && doc) {
       return h(ContextDocEditor, {
@@ -471,10 +535,30 @@ function contextScreens(React, store, helpers = {}) {
       }
     };
 
+    const saveMetadata = async (nextMeta, changeNote) => {
+      if (!doc || metaBusy) return;
+      setMetaBusy(true);
+      setMetaError("");
+      try {
+        await store.saveDocument({
+          businessId,
+          path: doc.path,
+          expectedRevision: doc.revision,
+          contextMetadata: nextMeta,
+          note: changeNote,
+        });
+      } catch (err) {
+        setMetaError(String(err?.message ?? err ?? "Could not update document links."));
+      } finally {
+        setMetaBusy(false);
+      }
+    };
+
     const menuItems = [
       ...(doc ? [
         { label: "History", onSelect: () => setTab("history") },
         { label: "Links", onSelect: () => setTab("links") },
+        { label: "Agent preview", onSelect: () => setTab("preview") },
       ] : []),
       { label: "Copy link", onSelect: handleCopy },
       ...(compact && onOpenFull ? [{ label: "Open full workspace", onSelect: () => onOpenFull(doc?.path ?? path) }] : []),
@@ -493,7 +577,7 @@ function contextScreens(React, store, helpers = {}) {
       navigation: reading
         ? onBack && h(ui.BackButton, { label: "All documents", onClick: onBack })
         : h(ui.BackButton, { label: "Document", onClick: () => setTab("document") }),
-      title: reading ? undefined : tab === "history" ? "History" : "Links",
+      title: reading ? undefined : tab === "history" ? "History" : tab === "preview" ? "Agent preview" : "Links",
       actions: reading && !archiving ? h(ui.Actions, null,
         doc ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { setEditing(true); onEditRequested?.(); } }, compact ? "Edit" : "Edit document") : null,
         h(ui.Menu, { label: "Document actions", items: menuItems })) : null,
@@ -520,9 +604,14 @@ function contextScreens(React, store, helpers = {}) {
     const edited = [doc.updatedAt && "Edited " + contextFormatAge(doc.updatedAt), author && "by " + author].filter(Boolean).join(" ");
     const fileLabel = doc.file?.name || (doc.origin ? "SharePoint" : null);
 
-    const readWithLinks = (doc.contextMetadata?.links ?? []).filter(l => (l.mode ?? l.kind) === "read_with");
+    const authoredLinks = Array.isArray(doc.contextMetadata?.links) ? doc.contextMetadata.links : [];
+    const readWithLinks = authoredLinks.filter(l => (l.mode ?? l.kind) === "read_with");
     const relatedDocs = Array.isArray(doc.relatedDocuments) ? doc.relatedDocuments : [];
     const aboutTargets = Array.isArray(doc.contextMetadata?.about) ? doc.contextMetadata.about : [];
+    const linkableDocs = (bizState?.documents ?? [])
+      .filter((d) => d?.id && d.id !== doc.id && !authoredLinks.some((l) => l.targetDocumentId === d.id))
+      .sort((a, b) => String(a.title || a.path).localeCompare(String(b.title || b.path)));
+    const aboutProblem = aboutKey.trim() ? contextAboutKeyProblem(aboutKey) : "";
 
     // References from get_context_references
     const refData = bizState?.references;
@@ -594,11 +683,7 @@ function contextScreens(React, store, helpers = {}) {
           doc.file && !cleanBody.trim()
             ? h(ui.EmptyState, { title: "Original file saved", description: "No readable text was found. Edit the document to add text for your agents.", frame: "none" })
             : h(ContextMarkdown, { content: cleanBody, session })),
-        doc.file && openExternal
-          ? h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link",
-              onClick: () => openExternal(contextPlatformUrl(businessId, { docId: doc.id })) },
-              "View original on web · " + contextFormatBytes(doc.file.sizeBytes)))
-          : null,
+        doc.file && openExternal ? h(DownloadOriginal, { key: doc.id, businessId, doc, openExternal }) : null,
         relatedDocs.length
           ? h(ui.ListGroup, { label: "Read together", count: relatedDocs.length },
               ...relatedDocs.map((rel) => h(ui.SelectRow, {
@@ -621,59 +706,239 @@ function contextScreens(React, store, helpers = {}) {
               ? h(ui.ListGroup, { label: "Revisions", count: revisions.length },
                   ...revisions.map((rev) => {
                     const by = contextRevisionByline(rev);
-                    const sub = [by.detail, rev.changeNote].filter(Boolean).join(" — ");
+                    const size = Number.isFinite(rev.bodyBytes) ? contextFormatBytes(rev.bodyBytes) : null;
+                    const sub = [by.detail, size, rev.changeNote].filter(Boolean).join(" · ");
                     return h(ui.SelectRow, {
                       key: rev.revision,
-                      title: `${by.actor} · v${rev.revision}`,
+                      title: `${by.actor} · v${rev.revision}${rev.archived ? " (archived)" : ""}`,
                       subtitle: sub || undefined,
                       meta: contextFormatAge(rev.changedAt),
-                      chips: [{ label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" }],
+                      chips: [
+                        { label: by.badge, tone: by.badge === "Agent" ? "green" : "neutral" },
+                        ...(rev.audience === "internal" ? [{ label: "Staff only" }] : []),
+                      ],
                     });
                   }))
               : h(ui.Group, null,
                   ...revisions.map((rev) => {
                     const by = contextRevisionByline(rev);
-                    const descParts = [by.detail, rev.changeNote].filter(Boolean);
+                    const size = Number.isFinite(rev.bodyBytes) ? contextFormatBytes(rev.bodyBytes) : null;
+                    const descParts = [by.detail, size, rev.origin?.provider ? `Synced (${rev.origin.provider})` : null, rev.changeNote].filter(Boolean);
                     return h(ui.Row, {
                       key: rev.revision,
-                      title: `${by.actor} · v${rev.revision}`,
-                      description: descParts.join(" — "),
+                      title: `${by.actor} · v${rev.revision}${rev.archived ? " (archived)" : ""}`,
+                      description: descParts.join(" · "),
                       trailing: h(ui.ChipRow, null,
                         h(ui.Badge, { tone: by.badge === "Agent" ? "success" : "neutral" }, by.badge),
+                        rev.audience === "internal" ? h(ui.Chip, { label: "Staff only" }) : null,
                         ui.Caption(contextFormatAge(rev.changedAt))),
                     });
                   }));
+    } else if (tab === "preview") {
+      const bundle = bundleState?.data ?? null;
+      const deliveredDocs = Array.isArray(bundle?.documents) ? bundle.documents : [];
+      const unavailable = Array.isArray(bundle?.unavailable) ? bundle.unavailable : [];
+      const budget = bundle?.budget;
+      const pct = budget && budget.maxBytes > 0 ? Math.min(100, Math.round((budget.usedBytes / budget.maxBytes) * 100)) : 0;
+      tabBody = h(ui.Stack, { gap: 4 },
+        bundleState?.loading && !bundle ? h(ui.Skeleton, { layout: "list" }) : null,
+        bundleState?.error && !bundle
+          ? h(ui.Failure, { message: bundleState.error, retry: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}) })
+          : null,
+        bundle
+          ? h(ui.Stack, { gap: 4 },
+              h(ui.StatusHeader, {
+                mark: h(ui.GlyphTile, { glyph: "robot", tone: bundle.status === "complete" ? "green" : "amber", label: "Agent bundle" }),
+                title: `${deliveredDocs.length} document${deliveredDocs.length === 1 ? "" : "s"} delivered`,
+                status: h(ui.SignalPill, { tone: bundle.status === "complete" ? "good" : "attention" }, bundle.status === "complete" ? "Complete" : "Incomplete"),
+                detail: bundle.status === "complete"
+                  ? "Every selected document and Read-with dependency fits in one agent bundle."
+                  : "Some dependencies were unavailable or exceeded the byte budget.",
+                action: h(ui.Button, {
+                  size: "sm",
+                  variant: "outline",
+                  loading: Boolean(bundleState?.loading),
+                  onClick: () => void store.loadBundle(businessId, { documentId: doc.id, path: doc.path, force: true }).catch(() => {}),
+                }, "Refresh"),
+              }),
+              budget ? h(ui.LeftMeter, {
+                percent: pct,
+                text: `${contextFormatBytes(budget.usedBytes)} of ${contextFormatBytes(budget.maxBytes)}`,
+                detail: `${pct}% of agent bundle budget · max ${budget.maxDocuments} docs`,
+                label: "Bundle byte budget",
+              }) : null,
+              unavailable.length
+                ? h(ui.Callout, {
+                    tone: "attention",
+                    eyebrow: "Not delivered",
+                    title: `${unavailable.length} unavailable in this bundle`,
+                    detail: unavailable.map((u) => `${u.path || u.documentId || "Document"} (${u.reason})`).join(", "),
+                  })
+                : null,
+              deliveredDocs.length
+                ? h(ui.Stack, { gap: 2 },
+                    h(ui.SectionTitle, { title: `Documents delivered to agents (${deliveredDocs.length})` }),
+                    ...deliveredDocs.map((d) => {
+                      const isPrimary = (d.reasons ?? []).some((r) => r.kind === "selected");
+                      return h(ui.Disclosure, {
+                        key: d.id || d.path,
+                        title: `${d.title || d.path} · v${d.revision} (${contextFormatBytes(d.bodyBytes ?? 0)}) — ${isPrimary ? "Selected" : "Read with"}`,
+                        defaultOpen: isPrimary,
+                      }, h(ContextMarkdown, { content: d.body || "", session }));
+                    }))
+                : null)
+          : null);
     } else {
       const loadingMeta = bizState?.referencesLoading || bizState?.deliveriesLoading;
       tabBody = h(ui.Stack, { gap: 4 },
+        h(ui.Actions, null,
+          h(ui.Button, { size: "sm", variant: "outline", onClick: () => setTab("preview") }, "Preview what agents receive")),
+        metaError ? h(ui.Failure, { message: metaError }) : null,
         loadingMeta && !refData && !bizState?.deliveries ? ui.Status("Loading references and delivery receipts") : null,
         deliveries.latest ? h(ui.Disclosure, { title: "Delivery history", defaultOpen: false },
           h(ui.Stack, { gap: 2 },
             deliveries.latest.status !== "unchanged" ? ui.Note("This document changed after the last delivery.") : null,
             ...deliveries.recent.slice(0, 5).map(hit => h(ui.QuietLine, { key: hit.id, glyph: hit.purpose === "mcp" ? "robot" : "clock" },
               `${hit.purpose === "mcp" ? "Agents" : hit.purpose} received version ${hit.deliveredRevision} ${contextFormatAge(hit.createdAt)}`)))) : null,
-        aboutTargets.length
-          ? h(ui.ContextBox, { label: "Terms and measures", trailing: aboutTargets.length },
-              h(ui.ChipRow, null, ...aboutTargets.map((t, i) => h(ui.Chip, {
-                key: `${t.kind}:${t.key}:${i}`,
-                label: `${t.kind}: ${t.key}`,
-                glyph: "bulb",
-                tone: "blue",
-              }))))
-          : null,
-        readWithLinks.length
-          ? h(ui.ListGroup, { label: "Read together", count: readWithLinks.length },
-              ...readWithLinks.map((link, idx) => {
-                const targetDoc = (bizState?.documents ?? []).find((d) => d.id === link.targetDocumentId || d.path === link.targetPath);
-                const targetPath = targetDoc?.path ?? link.targetPath ?? link.targetDocumentId;
-                return h(ui.SelectRow, {
+
+        // Authored links editor ("Read with this" / "Reference")
+        h(ui.Stack, { gap: 2 },
+          h(ui.SectionTitle, {
+            title: `Connected documents (${authoredLinks.length})`,
+            subtitle: "Read with this loads both documents together for agents. Reference records a relationship without auto-loading.",
+          }),
+          authoredLinks.length
+            ? h(ui.Group, null, ...authoredLinks.map((link, idx) => {
+                const targetDoc = (bizState?.documents ?? []).find((d) => d.id === link.targetDocumentId);
+                const targetPath = targetDoc?.path ?? link.targetDocumentId;
+                return h(ui.Row, {
                   key: link.id || `${targetPath}-${idx}`,
                   title: targetDoc?.title || targetPath,
-                  subtitle: link.reason || targetPath,
-                  onOpen: targetPath ? () => onOpenDoc?.(targetPath) : undefined,
+                  description: targetPath,
+                  trailing: h(ui.Actions, null,
+                    h(ui.Pill, {
+                      label: `Link mode for ${targetDoc?.title || targetPath}`,
+                      value: link.mode === "reference" ? "reference" : "read_with",
+                      disabled: metaBusy,
+                      options: [
+                        { id: "read_with", label: "Read with" },
+                        { id: "reference", label: "Reference" },
+                      ],
+                      onChange: (nextMode) => {
+                        const nextMeta = contextUpsertLink(doc.contextMetadata, link.targetDocumentId, nextMode);
+                        void saveMetadata(nextMeta, `Updated link mode for ${targetPath} to ${nextMode} in Buzz`);
+                      },
+                    }),
+                    h(ui.Button, {
+                      size: "sm",
+                      variant: "ghost",
+                      disabled: metaBusy,
+                      onClick: () => {
+                        const nextMeta = contextRemoveLink(doc.contextMetadata, link.id || link.targetDocumentId);
+                        void saveMetadata(nextMeta, `Removed link to ${targetPath} in Buzz`);
+                      },
+                    }, "Remove")),
                 });
               }))
-          : null,
+            : ui.Line("No authored document links yet."),
+          linkableDocs.length
+            ? h(ui.Group, null,
+                h(ui.Row, {
+                  title: "Connect a document",
+                  trailing: h(ui.Actions, null,
+                    h(ui.Pill, {
+                      label: "Target document",
+                      value: linkableDocs.some((d) => d.id === linkTargetId) ? linkTargetId : "",
+                      placeholder: "Pick a document",
+                      disabled: metaBusy,
+                      options: linkableDocs.map((d) => ({ id: d.id, label: d.title || d.path })),
+                      onChange: setLinkTargetId,
+                    }),
+                    h(ui.Pill, {
+                      label: "Link type",
+                      value: linkMode,
+                      disabled: metaBusy,
+                      options: [
+                        { id: "read_with", label: "Read with" },
+                        { id: "reference", label: "Reference" },
+                      ],
+                      onChange: setLinkMode,
+                    }),
+                    h(ui.Button, {
+                      size: "sm",
+                      variant: "prominent",
+                      loading: metaBusy,
+                      disabled: metaBusy || !linkTargetId,
+                      onClick: async () => {
+                        const picked = linkableDocs.find((d) => d.id === linkTargetId);
+                        if (!picked) return;
+                        const nextMeta = contextUpsertLink(doc.contextMetadata, picked.id, linkMode);
+                        await saveMetadata(nextMeta, `Connected ${picked.path} (${linkMode}) in Buzz`);
+                        setLinkTargetId("");
+                      },
+                    }, "Connect")),
+                }))
+            : null),
+
+        // Glossary about tags editor
+        h(ui.Stack, { gap: 2 },
+          h(ui.SectionTitle, {
+            title: `About glossary terms & measures (${aboutTargets.length})`,
+            subtitle: "Tag the semantic objects or metrics this document explains.",
+          }),
+          aboutTargets.length
+            ? h(ui.Group, null, ...aboutTargets.map((t, i) => h(ui.Row, {
+                key: `${t.kind}:${t.key || t.boxId}:${i}`,
+                title: t.kind === "board_box" ? `${t.boardId}/${t.boxId}` : t.key,
+                description: t.kind === "metric" ? "Metric" : t.kind === "object" ? "Object" : "Board box",
+                trailing: (t.kind === "object" || t.kind === "metric")
+                  ? h(ui.Button, {
+                      size: "sm",
+                      variant: "ghost",
+                      disabled: metaBusy,
+                      onClick: () => {
+                        const nextMeta = contextRemoveAbout(doc.contextMetadata, t.kind, t.key);
+                        void saveMetadata(nextMeta, `Removed ${t.kind}:${t.key} tag in Buzz`);
+                      },
+                    }, "Remove")
+                  : undefined,
+              })))
+            : ui.Line("No glossary tags yet."),
+          h(ui.Group, null,
+            h(ui.Row, {
+              title: "Add glossary tag",
+              trailing: h(ui.Actions, null,
+                h(ui.Pill, {
+                  label: "Tag kind",
+                  value: aboutKind,
+                  disabled: metaBusy,
+                  options: [
+                    { id: "object", label: "Object" },
+                    { id: "metric", label: "Metric" },
+                  ],
+                  onChange: setAboutKind,
+                }),
+                h(ui.Input, {
+                  value: aboutKey,
+                  placeholder: "net_revenue",
+                  maxLength: 80,
+                  disabled: metaBusy,
+                  onChange: (e) => setAboutKey(e.target.value),
+                }),
+                h(ui.Button, {
+                  size: "sm",
+                  variant: "outline",
+                  loading: metaBusy,
+                  disabled: metaBusy || !aboutKey.trim() || Boolean(aboutProblem),
+                  onClick: async () => {
+                    const clean = aboutKey.trim();
+                    const nextMeta = contextAddAbout(doc.contextMetadata, aboutKind, clean);
+                    await saveMetadata(nextMeta, `Tagged ${aboutKind}:${clean} in Buzz`);
+                    setAboutKey("");
+                  },
+                }, "Add")),
+            })),
+          aboutProblem ? ui.ErrorLine(aboutProblem) : null),
         h(ui.ListGroup, { label: "Links to this document", count: incomingRefs.length },
           ...(incomingRefs.length
             ? incomingRefs.map((ref, idx) => {
@@ -740,6 +1005,7 @@ function contextScreens(React, store, helpers = {}) {
     onStartFoundation,
     onCreateNew,
     onUploadNew,
+    onOpenSource,
     openTab,
     showRecent,
     openExternal,
@@ -831,8 +1097,31 @@ function contextScreens(React, store, helpers = {}) {
               ...(helpers.staff ? [{ value: "customer", label: "Shared" }, { value: "internal", label: "Staff" }] : []),
             ],
           }) : null,
-      isSharePoint ? h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
-        openExternal ? h(ui.Button, { size: "text", variant: "link", onClick: () => openExternal(contextPlatformUrl(businessId, { source: true })) }, "Settings") : null) : null);
+      (() => {
+        const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
+        if (isSharePoint) {
+          if (standing?.failure) {
+            return h(ui.Callout, {
+              tone: "attention",
+              eyebrow: "SharePoint sync",
+              title: standing.word || "Sync needs attention",
+              detail: "Open source settings to check permissions or re-sync.",
+              onOpen: onOpenSource || undefined,
+            });
+          }
+          return h(ui.QuietLine, { glyph: "link" }, "Synced with SharePoint",
+            onOpenSource ? h(ui.Button, { size: "text", variant: "link", onClick: onOpenSource }, "Settings") : null);
+        }
+        if (sourceInfo?.switch && ["awaiting_decision", "approved", "in_progress", "blocked"].includes(sourceInfo.switch.state)) {
+          return h(ui.Callout, {
+            tone: sourceInfo.switch.state === "blocked" ? "attention" : "moving",
+            eyebrow: "Context source",
+            title: standing?.word || "SharePoint switch",
+            onOpen: onOpenSource || undefined,
+          });
+        }
+        return null;
+      })());
 
     let listNavigation = null;
     let listContent;
@@ -879,6 +1168,17 @@ function contextScreens(React, store, helpers = {}) {
       const flatDocs = organized.groups.flatMap((g) => g.documents.map((doc) => ({ doc, groupName: g.name })));
       const isSearching = Boolean(search.trim());
       const useTopicsHome = !isSearching && (organized.groups.length >= 2 || flatDocs.length > 8);
+
+      const topicTone = (name) => {
+        const lower = String(name ?? "").toLowerCase();
+        if (lower.includes("foundation") || lower.includes("business")) return "blue";
+        if (lower.includes("operation") || lower.includes("rule")) return "purple";
+        if (lower.includes("customer") || lower.includes("market")) return "green";
+        if (lower.includes("note") || lower.includes("decision")) return "blue";
+        if (lower.includes("meeting")) return "amber";
+        if (lower.includes("source") || lower.includes("evidence")) return "purple";
+        return "blue";
+      };
 
       const topicGlyph = (name) => {
         const lower = String(name ?? "").toLowerCase();
@@ -972,7 +1272,25 @@ function contextScreens(React, store, helpers = {}) {
       } else if (useTopicsHome) {
         // Put the latest edits in view before the folders, including newly uploaded files.
         const foundationPresent = organized.foundations.filter((f) => f.coverageState !== "missing").length;
+        const foundationMissing = organized.missingFoundationsCount;
         listContent = h(ui.Stack, { gap: 4 },
+          h(ui.SignalSummary, {
+            label: "Context coverage",
+            items: [
+              { tone: "attention", label: "Missing foundations", count: foundationMissing },
+              { tone: "good", label: "Foundations ready", count: foundationPresent },
+              { tone: "moving", label: "Documents", count: organized.totalCount },
+            ],
+          }),
+          foundationMissing > 0
+            ? h(ui.Callout, {
+                tone: "attention",
+                eyebrow: "Foundations",
+                title: `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`,
+                detail: "Fill in your profile, goals, and rules so every agent starts with accurate business context.",
+                onOpen: () => setSelectedSection("__foundations__"),
+              })
+            : null,
           recentDocs.length
             ? h(ui.ListGroup, { label: "Recently edited documents" },
                 ...recentDocs.map((doc) => renderDocRow(doc, { showTopic: contextDocGroup(doc) })))
@@ -984,18 +1302,19 @@ function contextScreens(React, store, helpers = {}) {
             organized.foundations.length
               ? h(ui.SelectRow, {
                   key: "__foundations__",
-                  avatar: h(ui.GlyphTile, { glyph: "bulb", tone: organized.missingFoundationsCount > 0 ? "amber" : "blue" }),
+                  avatar: h(ui.Marked, { tone: foundationMissing > 0 ? "attention" : "good", label: foundationMissing > 0 ? "Needs foundations" : "Complete" },
+                    h(ui.GlyphTile, { glyph: "bulb", tone: foundationMissing > 0 ? "amber" : "green" })),
                   title: "Foundations",
-                  subtitle: organized.missingFoundationsCount > 0
-                    ? `${organized.missingFoundationsCount} core topic${organized.missingFoundationsCount === 1 ? "" : "s"} missing`
+                  subtitle: foundationMissing > 0
+                    ? `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`
                     : "Profile, goals, rules and notes",
-                  meta: `${foundationPresent}/${organized.foundations.length}`,
+                  meta: h(ui.SignalPill, { tone: foundationMissing > 0 ? "attention" : "good" }, `${foundationPresent}/${organized.foundations.length}`),
                   onOpen: () => setSelectedSection("__foundations__"),
                 })
               : null,
             ...organized.groups.map((group) => h(ui.SelectRow, {
               key: group.name,
-              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name) }),
+              avatar: h(ui.GlyphTile, { glyph: topicGlyph(group.name), tone: topicTone(group.name) }),
               title: group.name,
               subtitle: compact ? undefined : contextGroupDescription(group.name, biz?.defaults) || undefined,
               meta: group.documents.length === 1 ? "1 doc" : group.documents.length + " docs",
@@ -1056,6 +1375,7 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
     const [creating, setCreating] = React.useState(initialMode === "new" ? {} : null);
+    const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     React.useEffect(() => {
       if (lastSave && (creating || lastSave.path !== selectedPath)) setLastSave(null);
     }, [lastSave, creating, selectedPath]);
@@ -1074,11 +1394,12 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setCreating(null); }
+      if (initialPath) { setSelectedPath(initialPath); setCreating(null); setSourceOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "new") setCreating({});
+      if (initialMode === "new") { setCreating({}); setSourceOpen(false); }
+      else if (initialMode === "source") { setSourceOpen(true); setCreating(null); }
     }, [initialMode]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -1109,11 +1430,33 @@ function contextScreens(React, store, helpers = {}) {
       return () => { active = false; };
     }, [businessId, initialDocRef, linkAttempt]);
 
+    // Agents write Context while a person has it open. The list follows along, and so does the document on
+    // screen, except one being edited: saving that says so when someone else saved first.
+    const openDoc = React.useRef(null);
+    openDoc.current = { path: selectedPath, editing: editingDoc };
+    useWorkRefresh(React, () => {
+      // The first read is the effect above.
+      if (!businessId || !store.businessState(businessId)?.loadedAt) return undefined;
+      return store.loadBusiness(businessId, { force: true, quiet: true }).then((index) => {
+        const { path, editing } = openDoc.current;
+        const shown = path && !editing ? store.docState(businessId, path)?.doc : null;
+        const latest = shown && index?.documents?.find((doc) => doc.id === shown.id);
+        if (latest && latest.revision > shown.revision) return store.loadDocument(businessId, shown.path, { force: true });
+        return undefined;
+      });
+    }, [businessId], () => store.changed?.(businessId));
+
     const switchBusiness = (nextId) => {
       setSelectedBusinessId(nextId);
       store.rememberBusiness(nextId);
       setSelectedPath(null);
       setCreating(null);
+      setSourceOpen(false);
+    };
+
+    const openSource = () => {
+      setCreating(null);
+      setSourceOpen(true);
     };
 
     const refreshAll = () => {
@@ -1169,12 +1512,13 @@ function contextScreens(React, store, helpers = {}) {
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setCreating(null); setSelectedPath(docPath); },
-      onStartFoundation: startFoundation,
-      onCreateNew: setCreating,
-      onUploadNew: setCreating,
+      onSelectDoc: (docPath) => { setCreating(null); setSourceOpen(false); setSelectedPath(docPath); },
+      onStartFoundation: (topic) => { setSourceOpen(false); startFoundation(topic); },
+      onCreateNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onUploadNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onOpenSource: openSource,
       openTab,
-      showRecent: !creating && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !creating && !sourceOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -1202,7 +1546,19 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Failure, { message: linkState === "failed" ? "Couldn’t load Context." : "This document is no longer available to you.", retry: retryLink }),
       h(ui.Button, { variant: "outline", onClick: () => setLinkState(null) }, "Browse Context"));
 
-    const detailNode = creating
+    const detailNode = sourceOpen && ContextSourceView
+      ? h(ContextSourceView, {
+          key: `source:${businessId}`,
+          businessId,
+          businessName: workspaceBusiness?.name || activeBusiness?.name || helpers.businessName || "this business",
+          permissions: helpers.sourcePermissions ?? { view: true, connect: Boolean(helpers.staff), sync: Boolean(helpers.staff) },
+          compact,
+          onBack: () => setSourceOpen(false),
+          onOpenReview: helpers.openCoreReview,
+          openExternal,
+          onCopyLink,
+        })
+      : creating
       ? h(ContextDocEditor, {
           key: `create:${businessId}:${creating.path ?? (creating.upload ? "upload" : "blank")}`,
           businessId,
@@ -1251,16 +1607,16 @@ function contextScreens(React, store, helpers = {}) {
       h(ui.Menu, { label: "Context actions", items: [
         { label: "Upload", onSelect: upload },
         { label: "Refresh", onSelect: refreshAll },
+        { label: "Where Context lives", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
         ...(!compact ? [{ label: listCollapsed ? "Show document list" : "Hide document list", onSelect: () => setListCollapsed(v => !v) }] : []),
         ...(openExternal ? [
           { label: "Open Context on web", onSelect: () => openExternal(contextPlatformUrl(businessId)) },
           { label: "Brand Kit", onSelect: () => openExternal(contextPlatformUrl(businessId, { brand: true })) },
-          { label: "Source settings", onSelect: () => openExternal(contextPlatformUrl(businessId, { source: true })) },
         ] : []),
       ] }));
     if (compact) {
-      if (creating || selectedPath) return detailNode;
+      if (sourceOpen || creating || selectedPath) return detailNode;
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -1283,7 +1639,7 @@ function contextScreens(React, store, helpers = {}) {
       list: listContent,
       listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · N new · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(creating || selectedPath),
+      showing: Boolean(sourceOpen || creating || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed
@@ -1294,7 +1650,7 @@ function contextScreens(React, store, helpers = {}) {
   }
 
   // ---- Save Message to Context Dialog (Message Action) ------------------------
-  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved }) {
+  function ContextCaptureDialog({ message, session, communityOrigin, close, onSaved, staff = true }) {
     useStoreTick();
     const ch = session?.channels?.get?.(message?.channelId);
     const isPublic = !!ch && ch.visibility === "public" && !ch.private && !ch.hidden && !ch.huddle;
@@ -1371,7 +1727,7 @@ function contextScreens(React, store, helpers = {}) {
             path: pathToSave,
             title: title.trim() || initialDraft.title,
             body,
-            audience: /^internal\//i.test(pathToSave) ? "internal" : audience,
+            ...(staff ? { audience: /^internal\//i.test(pathToSave) ? "internal" : audience } : {}),
             note: note.trim() || initialDraft.note,
           });
         }
@@ -1430,7 +1786,7 @@ function contextScreens(React, store, helpers = {}) {
                   title: "Title",
                   trailing: h(ui.Input, { "aria-label": "Title", value: title, disabled: saving, width: "16rem", onChange: (e) => setTitle(e.target.value) }),
                 }),
-                h(ui.SegmentedField, {
+                staff ? h(ui.SegmentedField, {
                   label: "Visibility",
                   value: /^internal\//i.test(newPath.trim()) ? "internal" : audience,
                   disabled: /^internal\//i.test(newPath.trim()),
@@ -1439,7 +1795,7 @@ function contextScreens(React, store, helpers = {}) {
                     { value: "internal", label: "Staff" },
                   ],
                   onChange: setAudience,
-                })),
+                }) : null),
           h(ui.Row, {
             title: "Change note",
             trailing: h(ui.Input, { "aria-label": "Change note", value: note, disabled: saving, width: "16rem", onChange: (e) => setNote(e.target.value) }),

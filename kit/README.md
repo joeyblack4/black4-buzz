@@ -68,7 +68,7 @@ is.
 | `SearchField` | `SearchField` (`InputGroup`) | Search icon, native search input and clear button. |
 | `BoardWorkspace`, `BoardColumns`, `BoardColumn`, `BoardCard` | Buzz's inset/panel surfaces and `NavigationCard` | A four-column Kanban board beside a card inspector, with raised cards and column counts. |
 | `EmptyState`, `Failure`, `Notice` | `EmptyState`, relay-staff's failure, `.notice` | Nothing here; something broke (with Retry); something needs a person. |
-| `Tabs`, `Disclosure` | `Tabs` (panel), `Accordion` (form) | Pick one of a few items; a section that opens. |
+| `Tabs`, `Disclosure` | `Tabs` (panel), `Accordion` (form) | Pick one of a few items (`fit`: each as wide as its words, for four in a narrow list); a section that opens. |
 | `OneTimeCode`, `CodeColumn` | Pairing's code | A code to confirm elsewhere, with its Copy button. |
 | `LinkChip` | `InlineChip` (link) | A link renderer's chip in a message. |
 | `Chip`, `ChipRow`, `Glyph` | `ValueChip` | A short read-only value (a stake, a fact), with an optional 12px mark; one icon alone. |
@@ -90,6 +90,11 @@ is.
 | `Accordion` | `Accordion` (form) items in a `SettingsGroup` | Several questions in one card, any open. |
 | `RosterTable` | Diffs' card, as `ChangeTable` | Column heads in the caption role, a row per entry, each cell a kit part (an agent with its portrait, chips, an action). |
 | `InfoCard` (`number`, `lead`, `tone`), `Chip` (`tone`) | Diffs' card; `ValueChip` on Buzz's categorical pairs (`--surface-categorical-*`, `--text-categorical-*`) | A numbered step with a tinted glyph tile; a tinted chip where colour carries meaning. |
+| `SignalPill`, `SignalSummary`, `SplitBar`, `Callout` | Buzz's categorical pairs | A state in a word; a list's states as big counts over one split bar, or the bar alone in a card; the thing that needs this person. Tones: `good`, `attention`, `moving`, `ready`, `bad`, `off`. |
+| `CardGrid`, `StatusCard`, `StatusHeader` | Buzz's container radius and panel surface | Cards side by side (two beside a conversation); one thing with its logo, state and action; the same across the top of its page. |
+| `Marked`, `RunStrip` | Buzz's avatar status; Buzz has no charts | A picture with its state in the corner; a repeating job's runs as bars to pick from, what didn't happen drawn short. |
+| `BarList` | None: Buzz has no charts | One figure split by what it's made of, biggest first, one colour, each with its value in words. |
+| `StatTile`, `Figure`, `TrendChart` | None: Buzz has no charts | A number as a card; the one number a page is about; that number by day, with a pointer, arrow keys and a table. A missing day is a gap, never a zero. |
 
 A part takes only variants Buzz styles (`VARIANTS` in the kit). Anything else
 draws the default, never an unstyled control.

@@ -1,0 +1,142 @@
+name: Core production hotfix
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Preview (prerelease Buzz link) or publish straight to production
+        type: choice
+        options: [production, preview]
+        default: production
+        required: true
+      ref:
+        description: Full 40-char green commit SHA on a hotfix/* branch off stable
+        type: string
+        required: true
+permissions:
+  contents: write
+  actions: read
+  pull-requests: write
+concurrency:
+  group: plugin-release
+  cancel-in-progress: false
+jobs:
+  hotfix:
+    if: github.ref == 'refs/heads/main' && github.repository == 'joeyblack4/black4-buzz'
+    runs-on: ubuntu-latest
+    env:
+      BUZZ_APP_REF: 0920b7b29addbaefa1a961c2d3220c69a4dd80e1
+      ACTION: ${{ inputs.action }}
+      TARGET_SHA: ${{ inputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify green CI and hotfix ancestry
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Supply the full 40-character hotfix commit SHA."; exit 1; }
+          if ! git cat-file -e "$TARGET_SHA^{commit}" 2>/dev/null; then
+            git fetch origin "$TARGET_SHA"
+          fi
+          ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=20" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" and (.event == "push" or .event == "pull_request"))] | length')
+          [ "${ok:-0}" -gt 0 ] || { echo "Green CI (ci.yml) required for $TARGET_SHA."; exit 1; }
+          check_channel=$([ "$ACTION" = preview ] && echo hotfix-preview || echo hotfix-stable)
+          previous=$(bash scripts/check-plugin-promotion.sh "$check_channel" "$TARGET_SHA")
+          if [ "$ACTION" = production ] && [ "$previous" = "$TARGET_SHA" ]; then
+            echo "Already in production."
+            exit 0
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          if ! git diff --quiet origin/stable "$TARGET_SHA" -- plugins/black4 plugins/subscriptions; then
+            echo "stock=true" >> "$GITHUB_OUTPUT"
+            if ! gh release view "hotfix-$TARGET_SHA" >/dev/null 2>&1; then
+              echo "pack=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Core and Local Subscriptions match production. Keep the existing downloads." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.resolve.outputs.pack == 'true'
+        with:
+          node-version: 22
+      - name: Restore cached buzzodz packer
+        id: buzzodz-cache
+        if: steps.resolve.outputs.pack == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/buzzodz-bin
+          key: buzzodz-v1-linux-${{ env.BUZZ_APP_REF }}
+      - uses: actions/checkout@v4
+        if: steps.resolve.outputs.pack == 'true' && steps.buzzodz-cache.outputs.cache-hit != 'true'
+        with:
+          repository: block/buzz-app
+          ref: ${{ env.BUZZ_APP_REF }}
+          path: buzz-app
+          persist-credentials: false
+      - name: Build buzzodz packer (cache miss)
+        if: steps.resolve.outputs.pack == 'true' && steps.buzzodz-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo build --locked --manifest-path buzz-app/Cargo.toml -p buzzodz-plugins --bin buzzodz
+          mkdir -p "$RUNNER_TEMP/buzzodz-bin"
+          cp buzz-app/target/debug/buzzodz "$RUNNER_TEMP/buzzodz-bin/buzzodz"
+          chmod +x "$RUNNER_TEMP/buzzodz-bin/buzzodz"
+      - name: Pack the hotfix downloads
+        if: steps.resolve.outputs.pack == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "black4-core.json") | .digest | ltrimstr("sha256:")')
+          mkdir "$RUNNER_TEMP/source"
+          git archive "$TARGET_SHA" plugins/black4 plugins/subscriptions | tar -x -C "$RUNNER_TEMP/source"
+          npm install --prefix "$RUNNER_TEMP/esbuild" --no-fund --no-audit esbuild@0.25.5
+          cd "$RUNNER_TEMP/source"
+          ESBUILD_BIN="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
+      - name: Publish and verify the hotfix downloads
+        if: steps.resolve.outputs.stock == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-stock-plugins.sh "hotfix-$ACTION" "$TARGET_SHA" "$RUNNER_TEMP/stock"
+      - name: Advance production stable branch
+        if: steps.resolve.outputs.publish == 'true' && env.ACTION == 'production'
+        run: |
+          set -euo pipefail
+          bash scripts/check-plugin-promotion.sh hotfix-stable "$TARGET_SHA" >/dev/null
+          git push origin "$TARGET_SHA:refs/heads/stable"
+          echo "Production stable hotfix shipped at $TARGET_SHA." >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare back-merge of stable into main
+        if: steps.resolve.outputs.publish == 'true' && env.ACTION == 'production'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          short=${TARGET_SHA:0:7}
+          backmerge="backmerge/stable-$short"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$backmerge" origin/main
+          if git merge --no-ff --no-edit "$TARGET_SHA"; then
+            git push -f origin "HEAD:refs/heads/$backmerge"
+            pr_url=$(gh pr create --base main --head "$backmerge" \
+              --title "Back-merge production hotfix ($short) into main" \
+              --body "Merges production hotfix \`$TARGET_SHA\` from \`stable\` back into \`main\` so future \`staging -> stable\` promotions fast-forward cleanly and keep this fix. **Merge with a merge commit (\`--merge\`), never squash.**" 2>/dev/null || true)
+            {
+              printf '\n### Back-merge into main (required before next staging promotion)\n\n'
+              if [ -n "$pr_url" ]; then
+                printf -- '- Back-merge PR: %s — **merge with a merge commit (`--merge`), never squash**.\n' "$pr_url"
+              else
+                printf -- '- Branch `%s` pushed. Open and merge with a **merge commit** (never squash): https://github.com/%s/compare/main...%s?expand=1\n' "$backmerge" "$GITHUB_REPOSITORY" "$backmerge"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            git merge --abort || true
+            {
+              printf '\n### Manual back-merge required (conflict with main)\n\n'
+              printf 'Hotfix `%s` is live in production, but conflicted with `main`. Resolve locally and merge into `main` with a **merge commit** (never squash) so `stable` stays an ancestor of `main`:\n\n' "$TARGET_SHA"
+              printf '```sh\ngit fetch origin\ngit checkout -b %s origin/main\ngit merge --no-ff %s\n```\n' "$backmerge" "$TARGET_SHA"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

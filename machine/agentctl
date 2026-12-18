@@ -343,6 +343,34 @@ def write_settings(d, settings):
 PROC = Path("/proc")  # Linux only; a Mac has none
 
 
+class PipeLines:
+    """Reads a child's output line by line with a wait. It keeps its own buffer
+    on purpose: select() sees only the pipe, so a line that readline() had
+    already pulled into Python's buffer, behind the one it returned, looked
+    like silence until the child wrote again. Nothing else may read `stream`."""
+
+    def __init__(self, stream):
+        self.fd, self.held, self.ended = stream.fileno(), b"", False
+
+    def next(self, wait):
+        """The next line as bytes, b"" once the child closed its output, or
+        None when nothing whole arrived within `wait` seconds."""
+        until = time.monotonic() + max(0.0, wait)
+        while True:
+            line, newline, rest = self.held.partition(b"\n")
+            if newline:
+                self.held = rest
+                return line + newline
+            if self.ended:
+                self.held = b""
+                return line
+            ready, _, _ = select.select([self.fd], [], [], max(0.0, until - time.monotonic()))
+            if not ready: return None
+            chunk = os.read(self.fd, 65536)
+            self.held += chunk
+            self.ended = not chunk
+
+
 def process_command(pid):
     """The command line of a live process, or "" (gone, or a zombie). Read from
     /proc where there is one (Linux): starting `ps` costs far more, and the
@@ -666,6 +694,105 @@ def renew_signin(d, now=None):
             drop_rejected_grant(d, reply["code"], now)
     else:
         log_line("supervisor", f"renewing {d.name[:8]} failed [{reply['code']}]; trying again within the hour")
+
+
+# ---- the heads-up before an owner's sign-in ends
+# The kept session lasts about a month; once it ends nothing renews and, over
+# the next days, every agent of that owner goes quiet. A few days before, one
+# of those agents tells the owner, once, in a direct message (the plugin shows
+# Renew from the same day). Connecting again keeps a session with a later end,
+# which starts this over.
+SIGNIN_HEADSUP = 5 * 86400   # how long before the kept session ends (SIGNIN_ENDING_S in the plugin)
+SIGNIN_HEADSUP_EVERY = 3600  # seconds between looks while nobody could send it
+SIGNIN_HEADSUP_TRIES = 3     # sends tried: one that timed out may have been posted
+
+
+def headsup_file(owner):
+    return ROOT / "signins" / "headsup" / f"{owner}.json"
+
+
+def headsup_state(owner, ends_at):
+    """What was done about the session that ends at `ends_at`; {} for a new one."""
+    state = read_json(headsup_file(owner), None)
+    return state if isinstance(state, dict) and state.get("endsAt") == ends_at else {}
+
+
+def save_headsup(owner, ends_at, **change):
+    private_dir(ROOT / "signins")
+    private_dir(ROOT / "signins" / "headsup")
+    write_private(headsup_file(owner), json.dumps({**headsup_state(owner, ends_at), "endsAt": ends_at, **change}))
+
+
+def headsup_due(now):
+    """The owners to tell now that their kept session is about to end."""
+    due = []
+    for path in sorted((ROOT / "signins" / "builderlab").glob("*.json")):
+        kept = kept_session(path.stem, now)
+        if not kept or kept["expiresAt"] >= now + SIGNIN_HEADSUP: continue
+        state = headsup_state(path.stem, kept["expiresAt"])
+        if state.get("sent") or state.get("tries", 0) >= SIGNIN_HEADSUP_TRIES or now < state.get("next", 0): continue
+        due.append(path.stem)
+    return due
+
+
+def spawn_headsup(owner, now):
+    """Out of band (`agentctl signin-ending <owner>`), like spawn_renew."""
+    kept = kept_session(owner, now)
+    if not kept: return
+    save_headsup(owner, kept["expiresAt"], next=int(now + SIGNIN_HEADSUP_EVERY))
+    env = {**base_env(), **root_env()}
+    if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
+    try:
+        subprocess.Popen([PYTHON, str(SELF), "signin-ending", owner], env=env, cwd=str(private_dir(RUN)),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def headsup_text(names, ends_at):
+    """What the owner reads: the date, whom it silences, and where to click."""
+    day = time.strftime("%B ", time.gmtime(ends_at)) + str(time.gmtime(ends_at).tm_mday)
+    if len(names) == 1:
+        who, where, covers = f"I ({names[0]}) will go quiet", "Open my Settings", ""
+    else:
+        listed = names[:15] + ([f"{len(names) - 15} more"] if len(names) > 15 else [])
+        who = f"your {len(names)} agents will go quiet: {', '.join(listed[:-1])} and {listed[-1]}"
+        where, covers = "Open the Settings of any one of them", " Doing it once covers them all."
+    return (f"Your Builderlab sign-in ends on {day}. If it isn't renewed by then, in the days after {who}.\n\n"
+            f"{where} in Buzz on your computer and choose Renew next to Builderlab sign-in.{covers} "
+            "If you don't see Renew there, update Black 4 Core first.")
+
+
+def tell_signin_ending(owner, now=None):
+    """One direct message to the owner, from the first of their running agents
+    that can open one."""
+    now = time.time() if now is None else now
+    kept = kept_session(owner, now)
+    if not kept: return
+    ends = kept["expiresAt"]
+    if headsup_state(owner, ends).get("sent"): return
+    mine = []
+    for d in agent_dirs():
+        s = read_settings(d)
+        if not s.get("auth") or owner_of(s) != owner or renew_state(d).get("stopped"): continue
+        if requires_signin(s.get("community") or "", now) is True: mine.append((d, s))
+    names = sorted((str(s.get("name") or d.name[:8]) for d, s in mine), key=str.lower)
+    for d, s in mine:
+        if not running(d) or grant_rejected(d, now): continue
+        opened = runner_buzz(d, s, ["dms", "open", "--pubkey", owner])
+        channel = opened.get("dm_id") if isinstance(opened, dict) and opened.get("accepted") is not False else None
+        if not isinstance(channel, str) or not channel: continue
+        # Counted before it is sent, and no other agent tries after it: a send
+        # that posts and then times out is repeated at most twice, an hour apart.
+        save_headsup(owner, ends, tries=headsup_state(owner, ends).get("tries", 0) + 1)
+        sent = runner_buzz(d, s, ["messages", "send", "--channel", channel, "--content", headsup_text(names, ends)])
+        if sent is None or (isinstance(sent, dict) and sent.get("accepted") is False):
+            log_line("supervisor", f"{d.name[:8]} could not tell owner {owner[:8]} that their sign-in is ending")
+            return
+        save_headsup(owner, ends, sent=int(now))
+        log_line("supervisor", f"{d.name[:8]} told owner {owner[:8]} that their sign-in ends {time.strftime('%Y-%m-%d', time.gmtime(ends))}")
+        return
+    if mine: log_line("supervisor", f"no agent could tell owner {owner[:8]} that their sign-in is ending; trying again within the hour")
 
 
 def _running_ungated(d):
@@ -1014,15 +1141,14 @@ def call_codex_account(read_quota=False):
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     except OSError:
         return None, None
-    import select
+    lines = PipeLines(proc.stdout)
     deadline = time.time() + (10 if read_quota else 45)
 
     def call(i, method, params):
         proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
         while time.time() < deadline:
-            r, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if not r: continue
-            line = proc.stdout.readline()
+            line = lines.next(0.5)
+            if line is None: continue
             if not line: return None
             try: msg = json.loads(line)
             except ValueError: continue
@@ -1571,15 +1697,13 @@ def grok_quota():
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
     except OSError:
         return None
-    import select
+    lines = PipeLines(proc.stdout)
     deadline = time.time() + 20
 
     def call(i, method, params):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
         while time.time() < deadline:
-            ready, _, _ = select.select([proc.stdout], [], [], max(0.1, deadline - time.time()))
-            if not ready: break
-            line = proc.stdout.readline()
+            line = lines.next(max(0.1, deadline - time.time()))
             if not line: break
             try: message = json.loads(line)
             except ValueError: continue
@@ -2405,6 +2529,7 @@ def heartbeat_view(s, d=None):
 SCHEDULE_EVERY = 60                # seconds between zero-token checks per agent
 SCHEDULE_LOG_CAP = 1 << 20         # schedule.log rolls at 1 MB
 SCHEDULE_TURN_TIMEOUT = 1800       # 30-minute default cap for one scheduled wake
+SCHEDULE_SETUP_TIMEOUT = 120       # the most one setup step (before the prompt) may take
 SCHEDULE_CLAIM_TTL = 600           # VM-level dedup window so two agents never double-wake a slot
 SCHEDULE_SAME_SIG_COOLDOWN = 300   # wait 5m before re-waking on the exact same due signature
 SCHEDULE_FAIL_BACKOFF_BASE = 120   # exponential backoff on failed wakes (2m..30m)
@@ -2414,8 +2539,9 @@ HB_MIGRATE_TRIED = {}              # pubkey -> last heartbeat-mode migration att
 SCHEDULE_WAKE_MODES = ("auto", "on", "off")
 SCHEDULE_SCOPES = ("all", "private", "shared")
 
-STANDING_IDS_RE = re.compile(r'standingWorkIds["\']?\s*[:=]?\s*\[([^\]]+)\]', re.I)
-STANDING_ID_TOKEN_RE = re.compile(r'\bsw_[A-Za-z0-9_-]{4,}\b')
+# An id may end in "-", so \b can't mark where one stops. People write the list both as ["sw_a", "sw_b"] and as sw_a, sw_b and sw_c.
+STANDING_ID_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9_-])sw_[A-Za-z0-9_-]{4,}')
+STANDING_IDS_RE = re.compile(r'standingWorkIds["\'`]?\s*[:=]?\s*(\[[^\]]+\]|["\'`]?sw_[A-Za-z0-9_-]{4,}["\'`]?(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)["\'`]?sw_[A-Za-z0-9_-]{4,}["\'`]?)*)', re.I)
 LABEL_ID_RE = re.compile(r'labelId["\']?\s*[:=]?\s*["\'](jl_[A-Za-z0-9_-]{4,})["\']', re.I)
 ONLY_BIZ_RE = re.compile(r'onlyBusinessId["\']?\s*[:=]?\s*["\']([a-z0-9][a-z0-9_-]{2,})["\']', re.I)
 ALWAYS_RUN_PROMPT_RE = re.compile(r'\beven when no job is due\b', re.I)
@@ -2818,26 +2944,29 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
             start_new_session=True,
         )
         next_id = 1
+        lines = PipeLines(proc.stdout)
 
         def send_msg(obj):
             proc.stdin.write((json.dumps(obj) + "\n").encode())
             proc.stdin.flush()
 
-        def rpc(method, params):
+        def rpc(method, params, limit=None):
+            """One call. `limit` ends a setup step early, so a step that gets no
+            answer cannot use up the turn's own time."""
             nonlocal next_id
+            until = min(deadline, time.time() + limit) if limit else deadline
             req_id = next_id
             next_id += 1
             send_msg({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             while True:
-                remaining = deadline - time.time()
+                remaining = until - time.time()
                 if remaining <= 0:
-                    raise TimeoutError(f"ACP {method} timed out after {timeout}s")
-                ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 2.0))
-                if not ready:
+                    raise TimeoutError(f"ACP {method} timed out after {limit or timeout}s")
+                raw = lines.next(min(remaining, 2.0))
+                if raw is None:
                     if proc.poll() is not None:
                         raise RuntimeError(f"ACP adapter exited ({proc.returncode}) during {method}")
                     continue
-                raw = proc.stdout.readline()
                 if not raw:
                     raise RuntimeError(f"ACP adapter closed stdout during {method}")
                 try: msg = json.loads(raw.decode("utf-8", errors="replace"))
@@ -2862,18 +2991,18 @@ def run_acp_oneshot(d, s, picked, prompt_text, timeout=None):
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
             "clientInfo": {"name": "black4-agentctl", "version": "1.0.0"},
-        })
-        created = rpc("session/new", {"cwd": str(d / "work"), "mcpServers": mcp_servers})
+        }, SCHEDULE_SETUP_TIMEOUT)
+        created = rpc("session/new", {"cwd": str(d / "work"), "mcpServers": mcp_servers}, SCHEDULE_SETUP_TIMEOUT)
         session_id = created.get("sessionId")
         if not session_id: raise RuntimeError("ACP session/new returned no sessionId")
         available_modes = [m.get("id") for m in ((created.get("modes") or {}).get("availableModes") or []) if isinstance(m, dict)]
         if permission_mode and permission_mode in available_modes:
-            try: rpc("session/set_mode", {"sessionId": session_id, "modeId": permission_mode})
+            try: rpc("session/set_mode", {"sessionId": session_id, "modeId": permission_mode}, SCHEDULE_SETUP_TIMEOUT)
             except Exception: pass
         if model_env.get("BUZZ_ACP_MODEL"):
-            try: rpc("session/set_model", {"sessionId": session_id, "modelId": model_env["BUZZ_ACP_MODEL"]})
+            try: rpc("session/set_model", {"sessionId": session_id, "modelId": model_env["BUZZ_ACP_MODEL"]}, SCHEDULE_SETUP_TIMEOUT)
             except Exception:
-                try: rpc("session/set_config_option", {"sessionId": session_id, "configId": "model", "value": model_env["BUZZ_ACP_MODEL"]})
+                try: rpc("session/set_config_option", {"sessionId": session_id, "configId": "model", "value": model_env["BUZZ_ACP_MODEL"]}, SCHEDULE_SETUP_TIMEOUT)
                 except Exception: pass
         prompt_res = rpc("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]})
         stop_reason = prompt_res.get("stopReason") if isinstance(prompt_res, dict) else None
@@ -2910,8 +3039,6 @@ def run_schedule_pass(d, now=None):
     as_agent(d, s)
     harness, pays = s.get("harness") or "claude", pays_of(s)
     if known_bad(slot_of(harness, pays)): return None
-    if access_of(s) == "platform" and seated_problem(d, s): return None
-    if customer_vm_runner() and os.access(BLACK4_MCP, os.X_OK) and customer_vm_principal_problem(d, s): return None
     lock = open(d / "schedule.lock", "a")
     try:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2929,6 +3056,15 @@ def run_schedule_pass(d, now=None):
                     or (s.get("businessId") if respond_to(s) == "business" else None)
                     or (runner().get("businessId") if customer_vm_runner() else None))
         state = schedule_state(d)
+
+        # Even a check-only request reads business data and records a check-in.
+        problem = seated_problem(d, s) if access_of(s) == "platform" else None
+        if not problem and customer_vm_runner():
+            problem = customer_vm_principal_problem(d, s)
+        if problem:
+            next_state = {**state, "tried": now, "error": str(problem)[:200]}
+            write_private(d / "schedule.json", json.dumps(next_state))
+            return next_state
 
         due_jobs = []
         seen_jobs = set()
@@ -3289,6 +3425,35 @@ def refresh_audience(d, restart=True):
                 log_line("supervisor", f"audience of {d.name[:8]} changed; restarting it once no turn is in flight")
                 defer_apply(d, audience=True)
     return state
+
+
+def private_turn_env(d, s, gate, env):
+    """Machine-only opt-in. Do not add an audience member or change who can DM.
+    A stale mapping after a move between businesses/communities must do nothing."""
+    policy_file = ROOT / "private-turns" / (d.name + ".json")
+    if not policy_file.is_file(): return
+    try: policy = json.loads(policy_file.read_text())
+    except (OSError, ValueError): return
+    if not isinstance(policy, dict) or set(policy) != {"businessId", "community", "person", "channel", "relay"}: return
+    if not all(isinstance(v, str) and v for v in policy.values()): return
+    if (s.get("harness") != "claude" or respond_to(s) != "business" or
+            policy["businessId"] != s.get("businessId") or policy["community"] != s.get("community") or
+            gate["respondTo"] != "allowlist" or policy["person"] not in gate["keys"] or
+            not all(re.fullmatch("[0-9a-f]{64}", policy[k]) for k in ("person", "relay")) or
+            not re.fullmatch("person-created|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", policy["channel"]) or
+            env.get("BUZZ_ACP_MCP_COMMAND") != str(BLACK4_MCP)): return
+    wrapper = VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+    if not os.access(wrapper, os.X_OK): return
+    env["BUZZ_ACP_AGENT_COMMAND"] = str(wrapper)
+    env["BLACK4_PRIVATE_ADAPTER"] = str(BIN / "claude-agent-acp")
+    env["BLACK4_PRIVATE_TURN_POLICY"] = json.dumps({"agent": d.name, **{k: policy[k] for k in ("person", "channel", "relay")}})
+    # Each top-level request gets its own thread. Replies retain context,
+    # but cannot reuse the first message's proof.
+    env["BUZZ_ACP_SESSION_POLICY"] = "thread"
+    env["BUZZ_ACP_MULTIPLE_EVENT_HANDLING"] = "queue"
+    env["BUZZ_ASKER_STRIP_MODEL_META"] = "1"
+    for name in ("BUZZ_ASKER_EVENT", "BUZZ_ASKER_EVENT_FILE", "BUZZ_ASKER_TURN_URL"):
+        env.pop(name, None)
 
 
 def audience_launch(s, state=None):
@@ -4113,15 +4278,14 @@ def refresh_codex_models():
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except OSError:
             return False
-        import select
+        lines = PipeLines(proc.stdout)
         deadline = time.time() + 15
 
         def call(i, method, params):
             proc.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n"); proc.stdin.flush()
             while time.time() < deadline:
-                r, _, _ = select.select([proc.stdout], [], [], 0.5)
-                if not r: continue
-                line = proc.stdout.readline()
+                line = lines.next(0.5)
+                if line is None: continue
                 if not line: return None
                 try: msg = json.loads(line)
                 except ValueError: continue
@@ -4683,6 +4847,7 @@ def _start(d):
     if respond_to(s) in AUDIENCE_MODES and time.time() - (audience.get("tried") or 0) >= AUDIENCE_FRESH:
         audience = refresh_audience(d, restart=False)
     gate = audience_launch(s, audience)
+    private_turn_env(d, s, gate, env)
     env["BUZZ_ACP_RESPOND_TO"] = gate["respondTo"]
     if gate["keys"]: env["BUZZ_ACP_RESPOND_TO_ALLOWLIST"] = ",".join(gate["keys"])
     dm_mode = dm_respond_to(s)
@@ -5588,6 +5753,7 @@ def supervise_pass(now=None):
     that has stayed up 5 minutes since its last restart starts over at 5 s."""
     reap()
     now = now or time.time()
+    for owner in headsup_due(now): spawn_headsup(owner, now)
     for d in agent_dirs():
         cap_log(d / "agent.log", AGENT_LOG_CAP)
         cap_log(d / "agent.raw.log", AGENT_LOG_CAP)
@@ -5990,15 +6156,16 @@ def member_helper(login_id, d, info):
         try: os.killpg(proc.pid, signal.SIGKILL)
         except OSError: pass
 
+    lines = PipeLines(proc.stdout)
+
     def next_line(deadline):
         """The next JSON object the script prints, or None (nothing by the deadline, cancelled, or it exited)."""
         while time.time() < deadline:
             if not d.exists(): return None
-            r, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if not r:
+            line = lines.next(0.5)
+            if line is None:
                 if proc.poll() is not None: return None
                 continue
-            line = proc.stdout.readline()
             if not line: return None
             try: msg = json.loads(line)
             except ValueError: continue
@@ -6540,12 +6707,20 @@ def customer_vm_allowed_businesses():
     return allowed
 
 
+def staff_agents_allowed():
+    """Whether this host is Black 4's own: runner.json `"staffAgents": true`,
+    set by hand on a host that serves no customer. It lets an agent that acts
+    as Black 4 staff start here; every other customer-VM rule still holds."""
+    return runner().get("staffAgents") is True
+
+
 def customer_vm_principal_problem(d, s):
     """Why an agent on a dedicated customer cloud VM may not start, or None.
     Customer VMs run full-capability agents (`access: "full"`), so they must
     never start an agent whose Black 4 MCP identity resolves to Black 4 staff
     or reaches any business outside this host's declared `allowedBusinessIds`
-    in runner.json (including for `owner-only` agents)."""
+    in runner.json (including for `owner-only` agents). Black 4's own host is
+    the one exception (staff_agents_allowed)."""
     business = s.get("businessId")
     # A VM provisioned before allowedBusinessIds existed has only {"profile":"customer-vm"}: it falls back to the
     # agent's own business rather than refusing every agent (the staff check below still applies).
@@ -6558,6 +6733,7 @@ def customer_vm_principal_problem(d, s):
     data = _whoami_data(result)
     kind = data.get("kind")
     businesses = _whoami_business_ids(data)
+    if kind == "staff" and staff_agents_allowed(): return None
     if kind != "customer":
         target = business or (allowed[0] if allowed else "its business")
         return (f"This agent on a customer cloud VM would act as {kind or 'unknown'} (cross-business access), not a customer. "
@@ -7274,14 +7450,15 @@ def adopt_signins(who):
 # A machine keeps its own install current. The door (machine/door.mjs, always
 # up on a main runner) starts `agentctl self-update --detach` about every 10
 # minutes. That asks GitHub which commit the machine's release channel is at
-# (the black4-buzz branches `stable` or `staging`, which only the
-# promote-stable workflow moves) and, when it is not the installed one, takes
-# that exact commit's tarball, unpacks only the machine files the release
-# lists (machine/release-files.txt, the same list deploy.sh copies), and runs
-# its setup.sh as deploy.sh does. The commit is recorded only once setup.sh
-# succeeds; a release whose setup failed is tried again after 1, 4, then every
-# 12 hours, and a newer release at once. Running agents keep running, as with
-# deploy.sh: what applies at start reaches each agent at its next restart.
+# (the black4-buzz branches `machine-stable` or `machine-staging`, moved by
+# promote-machine.yml independently of desktop plugin staging) and, when it is
+# not the installed one, takes that exact commit's tarball, unpacks only the
+# machine files the release lists (machine/release-files.txt, the same list
+# deploy.sh copies), and runs its setup.sh as deploy.sh does. The commit is
+# recorded only once setup.sh succeeds; a release whose setup failed is tried
+# again after 1, 4, then every 12 hours, and a newer release at once. Running
+# agents keep running, as with deploy.sh: what applies at start reaches each
+# agent at its next restart.
 #
 # <root>/release.json holds it all: channel ("stable" for ~/workforce,
 # "staging" for any other root; "off" stops it), installed (the commit, or
@@ -7291,6 +7468,10 @@ def adopt_signins(who):
 
 RELEASE_REPO = "joeyblack4/black4-buzz"
 RELEASE_LIST = "machine/release-files.txt"
+RELEASE_BRANCHES = {
+    "stable": "machine-stable",
+    "staging": "machine-staging",
+}
 RELEASE_CHECK_EVERY = 5 * 60          # a check this soon after the last one does nothing
 RELEASE_MAX_BYTES = 32 << 20          # a release tarball is about 1 MB
 RELEASE_SETUP_TIMEOUT = 30 * 60
@@ -7326,19 +7507,32 @@ def release_view():
     return {k: st.get(k) for k in ("channel", "installed", "lastCheck", "lastError")}
 
 
+def release_branch(channel):
+    return RELEASE_BRANCHES.get(channel, channel)
+
+
 def fetch_channel_head(channel, etag=None):
     """The commit the channel's branch is at: (commit, etag), (None, etag)
     when unchanged since `etag` (GitHub answers 304, which costs no rate
     limit). Raises OSError when GitHub cannot say."""
     import urllib.error, urllib.request
-    headers = {"Accept": "application/vnd.github.sha", "User-Agent": "black4-agentctl"}
-    if etag: headers["If-None-Match"] = etag
-    req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/commits/{channel}", headers=headers)
-    try:
+    def _ask(branch, tag):
+        headers = {"Accept": "application/vnd.github.sha", "User-Agent": "black4-agentctl"}
+        if tag: headers["If-None-Match"] = tag
+        req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/commits/{branch}", headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.read(200).decode().strip(), r.headers.get("ETag")
+    branch = release_branch(channel)
+    try:
+        return _ask(branch, etag)
     except urllib.error.HTTPError as e:
         if e.code == 304: return None, etag
+        if e.code == 404 and branch != channel:
+            try: return _ask(channel, None)
+            except urllib.error.HTTPError as fallback_err:
+                raise OSError(f"GitHub answered {fallback_err.code}")
+            except ValueError as fallback_err:
+                raise OSError(str(fallback_err))
         raise OSError(f"GitHub answered {e.code}")
     except ValueError as e:
         raise OSError(str(e))
@@ -7418,8 +7612,10 @@ def self_update(now=None, force=False):
         if st["channel"] == "off": return {"ok": True, "skipped": "self-update is off"}
         if not force and now - (st.get("lastCheck") or 0) < RELEASE_CHECK_EVERY: return {"ok": True, "skipped": "checked recently"}
         st["lastCheck"] = now
+        branch = release_branch(st["channel"])
+        prev_etag = st.get("etag") if st.get("head") and st.get("branch") == branch else None
         try:
-            head, etag = fetch_channel_head(st["channel"], st.get("etag") if st.get("head") else None)
+            head, etag = fetch_channel_head(st["channel"], prev_etag)
         except OSError as e:
             st["lastError"] = f"could not ask GitHub for {st['channel']}: {str(e)[:200]}"
             save_release(st)
@@ -7431,7 +7627,7 @@ def self_update(now=None, force=False):
             st.pop("etag", None)
             save_release(st)
             return {"ok": False, "error": st["lastError"]}
-        st["head"], st["etag"] = head, etag
+        st["branch"], st["head"], st["etag"] = branch, head, etag
         if head == st.get("installed"):
             st["lastError"] = None
             save_release(st)
@@ -7484,6 +7680,7 @@ def note_manual(label):
         try: held, _ = fetch_channel_head(st["channel"])
         except OSError as e: log_line("self-update", f"hand deploy {label}: could not ask GitHub: {str(e)[:200]}")
     st.update({"installed": f"manual {label}", "installedAt": int(time.time()), "lastError": None,
+               "branch": release_branch(st["channel"]) if st["channel"] != "off" else None,
                "heldAt": held if isinstance(held, str) and COMMIT_RE.match(held) else None})
     st.pop("failed", None)
     save_release(st)
@@ -7530,6 +7727,8 @@ def main(argv=None):
         return refresh_audience(AGENTS / argv[1]) and None
     if argv[:1] == ["renew-signin"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         return renew_signin(AGENTS / argv[1])
+    if argv[:1] == ["signin-ending"] and len(argv) == 2 and HEX64.match(argv[1]):
+        return tell_signin_ending(argv[1])
     if argv[:1] == ["profile"] and len(argv) == 2 and HEX64.match(argv[1]) and (AGENTS / argv[1]).is_dir():
         d = AGENTS / argv[1]
         as_agent(d)

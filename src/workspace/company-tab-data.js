@@ -1,0 +1,170 @@
+// ---- Black 4 Company: the people, who asked to join, and one change at a time ----
+// Every read and change is Platform Control's, under the signed-in person.
+
+/** `onChange(businessId)` runs after people change, for other screens that show who can do what. */
+function companyTabStore(call, { onChange = () => {} } = {}) {
+  let revision = 0;
+  const listeners = new Set(), businesses = new Map();
+  const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  const stateOf = (businessId) => {
+    if (!businesses.has(businessId)) businesses.set(businessId, { access: null, error: null, requests: null, requestsError: null, bindings: null, bindingsError: null, dataAccess: null, dataError: null, lastCancelledInvite: null, reading: 0, readingData: 0, busy: null, notice: null });
+    return businesses.get(businessId);
+  };
+  const ask = async (name, args) => panelUnwrap(await call(name, args));
+
+  /** Reads everything again. Only the newest read counts: an older one may have been answered before a change. */
+  async function load(businessId) {
+    const s = stateOf(businessId), read = ++s.reading;
+    emit();
+    const [access, asked, bound] = await Promise.allSettled([
+      ask("list_customer_access", { businessId }),
+      ask("list_access_requests", { businessId }),
+      ask("list_agent_bindings", { businessId }),
+    ]);
+    if (read !== s.reading) return;
+    if (access.status === "fulfilled" && Array.isArray(access.value?.memberships) && Array.isArray(access.value?.invitations)) { s.access = access.value; s.error = null; }
+    else {
+      const offline = (access.reason?.serverCode ?? access.reason?.code) === "offline";
+      s.error = access.reason && !offline ? companyProblem(access.reason) : "Black 4 couldn't read who is at this company. Try again.";
+    }
+    if (asked.status === "fulfilled" && Array.isArray(asked.value?.requests)) { s.requests = asked.value.requests; s.requestsError = null; }
+    else s.requestsError = "Black 4 couldn't check who asked to join.";
+    if (bound.status === "fulfilled" && Array.isArray(bound.value?.bindings)) { s.bindings = bound.value.bindings; s.bindingsError = null; }
+    else s.bindingsError = null;
+    emit();
+  }
+
+  /** Which data areas there are and who is limited to some. Only the screen that changes them reads this. */
+  async function loadDataAccess(businessId, { force = false } = {}) {
+    const s = stateOf(businessId);
+    if (s.dataAccess && !force) return;
+    const read = ++s.readingData;
+    s.dataError = null; emit();
+    try { const value = await ask("get_data_access", { businessId }); if (read === s.readingData) s.dataAccess = value; }
+    catch (error) { if (read === s.readingData) s.dataError = companyProblem(error) || "Black 4 couldn't read data access. Try again."; }
+    emit();
+  }
+
+  /** One change at a time. However it ends, the list is read again, so the screen shows what is true. */
+  async function change(businessId, key, run) {
+    const s = stateOf(businessId);
+    if (s.busy) return { ok: false };
+    s.busy = key; s.notice = null; s.lastCancelledInvite = null; emit();
+    let outcome;
+    try { outcome = { ok: true, value: await run(s) }; }
+    catch (error) { s.notice = { tone: "problem", text: companyProblem(error) }; outcome = { ok: false, error }; }
+    await load(businessId);
+    s.busy = null; emit();
+    try { onChange(businessId); } catch {}
+    return outcome;
+  }
+
+  return {
+    stateOf, load, loadDataAccess,
+    get revision() { return revision; },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    dismiss(businessId) { const s = stateOf(businessId); s.notice = null; s.lastCancelledInvite = null; emit(); },
+    /** Sends each invitation in turn and reports the ones that didn't go. Losing the connection stops the rest,
+     * and an address that then shows as invited did go: the answer was lost, not the invitation. */
+    async invite(businessId, { emails, role, tools, jobTitle = "", request = null }) {
+      const failed = [], lost = [];
+      const s = stateOf(businessId);
+      const result = await change(businessId, "invite", async () => {
+        for (const [at, email] of emails.entries()) {
+          const answers = request && companyEmail(request.email) === email;
+          // Someone who was invited and then asked to join gets the email again, with the role chosen now.
+          const again = answers && (s.access?.invitations ?? []).some((i) => companyEmail(i.email) === email && ["pending", "expired"].includes(i.status));
+          try {
+            await ask("invite_customer_admin", { businessId, email, role, tools, ...(jobTitle.trim() ? { jobTitle: jobTitle.trim() } : {}),
+              ...(answers ? { accessRequestId: request.id } : {}), ...(again ? { resend: true } : {}) });
+          } catch (error) {
+            if ((error?.serverCode ?? error?.code) === "offline") { lost.push({ email, again }); failed.push(...emails.slice(at + 1).map((left) => ({ email: left, text: "Not sent yet." }))); break; }
+            failed.push({ email, text: companyProblem(error) });
+          }
+        }
+      });
+      if (!result.ok) return { ok: false, failed: [] };
+      for (const { email, again } of lost) {
+        // One that was already on the list proves nothing about this send.
+        if (again || !s.access?.invitations.some((i) => companyEmail(i.email) === email && i.status === "pending")) failed.unshift({ email, text: "Black 4 couldn't confirm this one. Check the list before you send it again." });
+      }
+      const sent = emails.filter((email) => !failed.some((f) => f.email === email));
+      s.notice = failed.length ? { tone: "problem", text: failed.map((f) => `${f.email}: ${f.text}`).join(" ") }
+        : { tone: "done", text: sent.length === 1 ? `Invited ${sent[0]} as ${companyRole(role).a}.` : `Invited ${sent.length} people as ${companyRoleName(role)}s.` };
+      emit();
+      return { ok: !failed.length, failed };
+    },
+    resend: (businessId, invitation) => change(businessId, `resend:${invitation.id}`, async (s) => {
+      await ask("invite_customer_admin", { businessId, email: invitation.email, resend: true });
+      s.notice = { tone: "done", text: `Sent ${invitation.email} their invitation again.` };
+    }),
+    cancelInvitation: (businessId, invitation) => change(businessId, `cancel:${invitation.id}`, async (s) => {
+      await ask("revoke_customer_access", { businessId, invitationId: invitation.id });
+      s.lastCancelledInvite = { email: invitation.email, role: invitation.role, tools: invitation.tools, jobTitle: invitation.jobTitle };
+      s.notice = { tone: "done", text: `Cancelled ${invitation.email}'s invitation. Their link no longer works.` };
+    }),
+    undoCancelInvitation: (businessId) => {
+      const saved = stateOf(businessId).lastCancelledInvite;
+      if (!saved) return Promise.resolve({ ok: false });
+      return change(businessId, "undo-cancel", async (s) => {
+        await ask("invite_customer_admin", {
+          businessId,
+          email: saved.email,
+          role: saved.role,
+          ...(saved.tools ? { tools: saved.tools } : {}),
+          ...(saved.jobTitle ? { jobTitle: saved.jobTitle } : {}),
+        });
+        s.notice = { tone: "done", text: `Sent ${saved.email} a fresh invitation.` };
+      });
+    },
+    decline: (businessId, request) => change(businessId, `decline:${request.id}`, async (s) => {
+      await ask("decline_access_request", { businessId, requestId: request.id });
+      s.notice = { tone: "done", text: `Declined ${request.email}'s request.` };
+    }),
+    setRole: (businessId, person, role) => change(businessId, `role:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, role });
+      s.notice = { tone: "done", text: `${person.name} is now ${companyRole(role).a}.` };
+    }),
+    setBuildAgents: (businessId, person, buildAgents) => change(businessId, `build-agents:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, buildAgents });
+      s.notice = { tone: "done", text: buildAgents ? `${person.name} can now build agents.` : `${person.name} can no longer build agents.` };
+    }),
+    setAgentTools: (businessId, agent, tools) => change(businessId, `agent-tools:${agent.agentKey}`, async (s) => {
+      const cap = tools?.all
+        ? { all: true }
+        : { all: false, allowed: Array.isArray(tools?.allowed) ? tools.allowed : [], readOnly: Array.isArray(tools?.readOnly) ? tools.readOnly : [] };
+      await ask("set_agent_binding", {
+        agentKey: agent.agentKey,
+        worksFor: agent.worksFor,
+        businessId,
+        ...(agent.worksFor === "person" && agent.principalEmail ? { personEmail: agent.principalEmail } : {}),
+        ...(agent.label ? { label: agent.label } : {}),
+        tools: cap,
+      });
+      s.notice = { tone: "done", text: `Saved tools for ${agent.label}.` };
+    }),
+    unseatAgent: (businessId, agent) => change(businessId, `unseat:${agent.agentKey}`, async (s) => {
+      await ask("unseat_agent", { businessId, agentKey: agent.agentKey });
+      s.notice = { tone: "done", text: `Removed ${agent.label}'s seat.` };
+    }),
+    setJobTitle: (businessId, person, title) => change(businessId, `title:${person.id}`, async (s) => {
+      await ask("set_customer_role", { businessId, membershipId: person.id, jobTitle: title.trim() || null });
+      s.notice = { tone: "done", text: title.trim() ? `${person.name} is now listed as ${title.trim()}.` : `${person.name}'s job title is cleared.` };
+    }),
+    /** Tools go as the whole choice, data areas with them or alone, and never with a role: Platform Control takes them that way. */
+    setAccess: (businessId, person, { tools, dataAccess }) => change(businessId, `access:${person.id}`, async (s) => {
+      try { await ask("set_customer_role", { businessId, membershipId: person.id, ...(tools ? { tools } : {}), ...(dataAccess ? { dataAccess } : {}) }); }
+      finally { if (dataAccess) await loadDataAccess(businessId, { force: true }); }
+      s.notice = { tone: "done", text: `Saved what ${person.you ? "you" : person.name} can use.` };
+    }),
+    remove: (businessId, person) => change(businessId, `remove:${person.id}`, async (s) => {
+      const done = await ask("revoke_customer_access", { businessId, membershipId: person.id });
+      const jobs = (done?.offboarding?.jobsTheyOwn ?? []).map((job) => job.name).filter(Boolean);
+      s.notice = { tone: "done", text: `${person.name} no longer has access.${jobs.length ? ` ${jobs.length === 1 ? "A job" : "Jobs"} they set up will keep running: ${jobs.join(", ")}. Pause any you don't want in Jobs.` : ""}` };
+    }),
+    setUp: (businessId) => change(businessId, "setup", async (s) => {
+      await ask("setup_customer_access", { businessId });
+      s.notice = { tone: "done", text: "Company sign-in is ready. Invite its first Admin." };
+    }),
+  };
+}

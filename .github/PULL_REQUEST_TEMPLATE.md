@@ -1,6 +1,22 @@
-## Summary
+## What you'll notice
 
-<!-- What problem does this solve, and how does it work? -->
+<!-- One plain sentence for people using Buzz: what looks or works differently after this update. It becomes the "what's new" line in the staging plugin update prompt, which links back to this PR. No file names or code terms. Write "Nothing you'll notice" for tests, CI, tooling and internal changes. -->
+
+## What changed and why
+
+<!-- Written for a teammate who isn't a developer, in a few sentences: what you built or changed, and the problem it solves. -->
+
+## How to try it
+
+<!-- The steps a person follows in Buzz on the staging build to see the change, and what they should see. If a screen changed, add a screenshot when you check staging. -->
+
+## Attribution
+
+<!-- Complete for agent-authored changes. Use public names and a stable agent handle. -->
+
+- Agent:
+- Human owner:
+- Work area:
 
 ## Affected plugin(s)
 
@@ -21,4 +37,7 @@
 
 - [ ] `npm run check` passed
 - [ ] `npm run test:subscriptions` passed
-- [ ] Tested live in Buzz (describe what you verified):
+- [ ] Core staging check after merge (describe the action and expected result, then record the active digest and result)
+- [ ] Other affected plugins tested live in Buzz (describe what you verified)
+
+<!-- Add public release or verification evidence after shipping, when available. -->

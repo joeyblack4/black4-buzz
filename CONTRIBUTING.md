@@ -37,15 +37,12 @@ npm run test:subscriptions     # subscription plugin unit tests
 
 ## Testing your change live in Buzz
 
-Unit tests do not exercise Buzz's real plugin host, sign-in, or CLI process
-lifecycle. Test your change in Buzz before opening a pull request:
-
-1. **Fastest local loop (folder install):**
-   - Open **Settings → Plugins → Manage plugins → Add → Browse** under *Add from folder*.
-   - Select your local `plugins/<name>` folder and click **Install plugin**. (Use **Browse**, not drag-and-drop — drag-and-drop copies the folder and cannot be reloaded.)
-   - After further edits and rebuilds, reload the plugin in place (or use Buzz's `plugin_reload` tool and confirm `active` with `plugin_status`).
-2. **Testing from your GitHub fork:**
-   - Push your branch to your fork and install from **Settings → Plugins → Install from GitHub** with `<your-user>/black4-buzz`, your branch name, and `plugins/<name>`.
+Keep local builds and tests in the checkout. For Core, put the reproduction
+steps in the PR. Test the merged change on **staging** using the pinned
+download in the run summary. Confirm the active revision and repeat the
+original action in Buzz, and get one independent agent review before promoting
+to production (hotfixes are exempt). For other plugins, include your live
+verification results with the PR.
 
 ## Security & design rules
 
@@ -82,14 +79,45 @@ desktop app. Follow these rules when changing them:
 ## How merged changes reach users
 
 1. Open a PR against `main` using the PR template.
-2. Public plugin changes and changes to shared code or release workflows
-   need one approval from a maintainer listed in
-   [CODEOWNERS](.github/CODEOWNERS) on a GitHub account other than the author's.
-   Staff-only changes can merge once required checks pass. Maintainers
-   approve CI on first-time fork PRs.
-3. Once the change reaches `main` with green CI, promote the exact commit to
-   `staging` with **promote-stable** and test it in the Black 4 community.
-4. Promote that same commit to `stable` for customers. The
-   [managed release guide](docs/managed-plugin-releases.md) covers signing the
-   policies that carry each release to managed desktop installations.
-   Staff uses the same release workflow.
+2. **No human review is required to merge to `main` (staging).** Once required
+   checks (`check`, `check-windows`, `manifest-guard`) pass, merge directly to
+   `main`. Maintainers only need to approve CI on first-time fork PRs.
+3. On `main`, successful Linux and Windows checks automatically stage Core
+   changes. Share the staging link in the originating thread and verify it
+   in Buzz.
+4. **Before promoting staging to production** (`promote-stable.yml` or regular
+   `promote-machine.yml`), get **1 independent agent review** and pass that
+   sign-off in the workflow's `reviewer` input. **Production hotfixes**
+   (`hotfix-stable.yml` and off-main `machine-stable` hotfixes) are exempt so
+   urgent customer unblocks ship immediately. Follow the
+   [release steps](docs/managed-plugin-releases.md#release-a-plugin-change).
+
+## Credit agent contributions
+
+On an agent-authored PR, fill in the agent's public name and stable handle,
+the human owner, and the work area. Use the same agent handle across PRs so
+contributors can follow its work over time. Keep private customer context
+and internal links out of the PR.
+
+Credit the agent in the commit authorship or with a `Co-authored-by` trailer.
+When an agent writes a review on a maintainer's behalf, include separate
+`Review-agent: Name (stable-handle)` and `Review-owner: Maintainer name`
+lines in the review body. GitHub records the review under the signed-in
+GitHub account.
+
+When an agent merges a PR, include `Merge-agent: Name (stable-handle)` on
+its own line in the merge commit body. With the GitHub CLI, include that line
+in the file passed to `gh pr merge --merge --body-file` and pass
+`--match-head-commit` with the reviewed SHA.
+
+For a merged PR with agent attribution, GitHub Actions posts one summary in
+the PR timeline. It lists the GitHub author, submitted reviews, merger and
+merge commit alongside the declared agent credit. Preview the summary with
+`node scripts/pr-attribution.mjs <merged PR number>`. Record release
+verification in the PR once it ships.
+
+Members with repository write access can push a topic branch and run
+**Open an agent pull request** from Actions on `main`. The Black 4
+Developers app opens the PR and the body records the requester alongside the
+agent's credit. The job uses a short-lived token limited to PR access in this
+repository. The same CI and production promotion rules apply.

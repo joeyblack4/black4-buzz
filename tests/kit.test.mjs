@@ -55,12 +55,12 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     useState: (v) => [v, () => {}], useRef: (current) => ({ current }), useId: () => "id", useEffect() {}, useLayoutEffect() {} };
   const ui = loadKit()(React);
   assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Dot", "EmptyState",
-    "ErrorLine", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
+    "ErrorLine", "BarList", "Callout", "CardGrid", "Figure", "Marked", "RunStrip", "SplitBar", "SignalPill", "SignalSummary", "StatTile", "StatusCard", "StatusHeader", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
     "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "Section", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
     "Glyph", "HeaderTab", "InfoCard", "Menu", "NameActions", "NameInput", "Picture", "glyphImage",
-    "DocCanvas", "FileDropZone", "GlyphTile", "ItemCard", "SegmentedField", "TitleBlock",
+    "DocCanvas", "FactList", "FileDropZone", "GlyphTile", "ItemCard", "SegmentedField", "TitleBlock",
     // How Agents Work
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
@@ -144,4 +144,81 @@ test("kit: AgentPortrait and Backdrop stay static poster images at rest (no idle
   const card = ui.AgentCard({ name: "Scout", picture: pack.url });
   const tree = JSON.stringify(card);
   assert.ok(!tree.includes('"type":"video"'), "AgentCard backdrop and portrait spawn zero <video> elements at rest");
+});
+
+test("kit: a page's capture on a card keeps every line of the page and drops only the blank end", () => {
+  let state = null;
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: () => [state, (next) => { state = typeof next === "function" ? next(state) : next; }] });
+  // A white page 40 wide and 1000 tall; `ink` says how dark each pixel is.
+  const node = (ink, { blocked = false } = {}) => ({ complete: true, naturalWidth: 40, naturalHeight: 1000, ownerDocument: { createElement: () => {
+    let from = 0;
+    return { getContext: () => ({ drawImage: (_, x, top) => { from = top; }, getImageData: (x, y, width, rows) => {
+      if (blocked) throw new Error("tainted");
+      const data = new Uint8ClampedArray(width * rows * 4).fill(255);
+      for (let row = 0; row < rows; row += 1) for (let col = 0; col < width; col += 1) data.fill(255 - ink(from + row, col), (row * width + col) * 4, (row * width + col) * 4 + 3);
+      return { data };
+    } }) };
+  } } });
+  const shown = (ink, options) => {
+    state = null;
+    const draw = () => ui.CanvasImage({ src: "data:image/jpeg;base64,aGk=", alt: "The work", natural: true });
+    draw().props.ref(node(ink, options));
+    return draw().props.style.aspectRatio;
+  };
+  assert.equal(shown((row) => (row < 300 ? 200 : 0)), "40 / 323", "cut just under the last line, with a little room");
+  assert.equal(shown((row, col) => (row < 300 ? 200 : row === 610 && col === 7 ? 40 : 0)), "40 / 634", "one pale dot far below still counts");
+  assert.equal(shown((row) => (row < 300 ? 200 : row % 2 ? 6 : 0)), "40 / 323", "a JPEG's own noise doesn't");
+  assert.equal(shown((row) => (row < 300 ? 200 : 0), { blocked: true }), "40 / 1000", "a picture that can't be read is shown whole");
+});
+
+test("kit: a panel's body opens where its place says, waits for work that draws late, and lets the person's own scroll win", (t) => {
+  const refs = []; let at = 0;
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useState: (v) => [v, () => {}], useEffect() {}, useRef: (v) => (refs[at++] ??= { current: v }) });
+  const frames = [];
+  globalThis.requestAnimationFrame = (run) => frames.push(run);
+  t.after(() => { delete globalThis.requestAnimationFrame; });
+  const frame = () => frames.splice(0).forEach((run) => run());
+  /** A box that scrolls no further than its content, as a real one does. */
+  const box = (room) => { let top = 0; return { room, get scrollTop() { return Math.min(top, this.room); }, set scrollTop(next) { top = Math.min(next, this.room); } }; };
+  const body = (place, node) => { at = 0; const drawn = ui.PanelBody({ place, children: [] }); drawn.props.ref(node); return drawn.props; };
+  const scroll = (props, node, top) => { node.scrollTop = top; props.onScroll({ target: node, currentTarget: node }); };
+
+  const first = { top: 0 }, node = box(1000);
+  scroll(body(first, node), node, 260);
+  assert.equal(first.top, 260, "how far it was read is kept");
+  body(first, node);
+  assert.equal(node.scrollTop, 260, "drawing again moves nothing");
+  body({ top: 0 }, node);
+  assert.equal(node.scrollTop, 0, "another place in the same box opens at its own top");
+
+  refs.length = 0;
+  const late = box(40), props = body(first, late);
+  props.onScroll({ target: late, currentTarget: late });
+  assert.equal(first.top, 260, "half-drawn work doesn't overwrite the place");
+  late.room = 1000; frame();
+  assert.equal(late.scrollTop, 260, "it gets there once the work has drawn");
+  assert.equal(frames.length, 0, "and stops trying");
+
+  refs.length = 0;
+  const own = box(40), mine = body(first, own);
+  mine.onWheel(); own.room = 1000; frame();
+  assert.equal(own.scrollTop, 40, "a person who scrolls is not pulled back");
+
+  refs.length = 0;
+  const plain = box(1000); plain.scrollTop = 70;
+  assert.equal(body(undefined, plain).onScroll, undefined);
+  assert.equal(plain.scrollTop, 70, "without a place the box is left alone");
+});
+
+test("kit: a run that went well is a Black 4 blue brick, a failed one isn't the alarm red, and one still going doesn't look finished", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
+  const strip = ui.RunStrip({ label: "Last 5 runs", items: ["good", "bad", "moving", "attention", "off"].map((tone) => ({ id: tone, tone, label: tone })) });
+  const [good, bad, moving, attention, off] = strip.props.children[0].props.children.map((brick) => brick.props.children[0].props.style);
+  assert.equal(good.background, "#2f6fd0");
+  assert.match(bad.background, /^color-mix\(.*--border-danger.*--surface-panel/);
+  assert.ok(moving.background !== good.background && moving.boxShadow, "running is an outline");
+  assert.equal(new Set([good, bad, moving, attention, off].map((style) => style.background)).size, 5, "five looks");
 });

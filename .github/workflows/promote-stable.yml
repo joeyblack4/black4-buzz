@@ -1,151 +1,130 @@
-name: promote-stable
+name: Core staging and production
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel (staging, stable, or staging-and-stable to promote both in one run)
+        description: Publish to
         type: choice
-        options: [staging, stable, staging-and-stable]
+        options: [staging, production]
         default: staging
         required: true
       ref:
-        description: Exact 40-character commit on main (use the tested staging SHA for stable)
+        description: Full reviewed staging commit for production (leave empty to stage current main)
         type: string
-        required: true
-      create_release:
-        description: Create a GitHub Release for a stable promotion
-        type: boolean
-        default: true
+      reviewer:
+        description: 1 agent review sign-off before production (agent name + Buzz/PR link; required for production, exempt for hotfixes via hotfix-stable.yml)
+        type: string
 permissions:
   contents: write
-  checks: read
+  actions: read
 concurrency:
   group: plugin-release
   cancel-in-progress: false
 jobs:
   promote:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'joeyblack4/black4-buzz'
     runs-on: ubuntu-latest
     env:
-      # Pinned block/buzz-app commit (v1.0.14) used to build the buzzodz packer.
       BUZZ_APP_REF: 0920b7b29addbaefa1a961c2d3220c69a4dd80e1
+      CHANNEL: ${{ inputs.channel || 'staging' }}
+      TARGET_SHA: ${{ inputs.ref || (inputs.channel != 'production' && github.sha) || '' }}
+      REVIEWER: ${{ inputs.reviewer || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Resolve and validate the channel promotion
+      - name: Require green main CI and the exact staging commit for production
         id: resolve
         env:
-          CHANNEL: ${{ inputs.channel }}
-          TARGET_SHA: ${{ inputs.ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$CHANNEL" = "staging-and-stable" ]; then
-            previous_staging=$(bash scripts/check-plugin-promotion.sh staging "$TARGET_SHA")
-            previous_stable=$(git rev-parse refs/remotes/origin/stable)
-            if [ "$previous_stable" = "$TARGET_SHA" ] && [ "$previous_staging" = "$TARGET_SHA" ]; then
-              echo "::notice::staging and stable are already at $TARGET_SHA"
-              echo "noop=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          case "$CHANNEL" in
+            staging) branch=staging ;;
+            production) branch=stable ;;
+            *) exit 1 ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            # Called only after both CI jobs. Ignore late runs and unrelated changes.
+            test "$branch" = staging && test "$TARGET_SHA" = "$GITHUB_SHA" || exit 1
+            if git merge-base --is-ancestor "$TARGET_SHA" origin/staging ||
+               git diff --quiet origin/staging "$TARGET_SHA" -- plugins/black4 plugins/subscriptions; then
               exit 0
             fi
-            echo "previous_staging=$previous_staging" >> "$GITHUB_OUTPUT"
-            echo "previous_sha=$previous_stable" >> "$GITHUB_OUTPUT"
           else
-            previous_sha=$(bash scripts/check-plugin-promotion.sh "$CHANNEL" "$TARGET_SHA")
-            if [ "$previous_sha" = "$TARGET_SHA" ]; then
-              echo "::notice::$CHANNEL is already at $TARGET_SHA"
-              echo "noop=true" >> "$GITHUB_OUTPUT"
-              exit 0
+            [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Supply the full reviewed SHA."; exit 1; }
+            if [ "$CHANNEL" = production ]; then
+              trimmed=$(printf '%s' "$REVIEWER" | tr -d '[:space:]')
+              [ -n "$trimmed" ] || { echo "1 agent review is required before promoting staging to production (pass reviewer input). Hotfixes use hotfix-stable.yml."; exit 1; }
             fi
-            echo "previous_sha=$previous_sha" >> "$GITHUB_OUTPUT"
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$TARGET_SHA&per_page=1" --jq '.workflow_runs[0].conclusion')
+            [ "$result" = success ] || { echo "Green main CI required for $TARGET_SHA."; exit 1; }
           fi
-
-          # Skip re-running the full test suite when GitHub CI already passed on this exact commit.
-          ci_verified=false
-          ok_count=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}/check-runs?per_page=100" \
-            --jq '[.check_runs[] | select(.status == "completed" and .conclusion == "success" and (.name == "check" or .name == "check-windows")) | .name] | unique | length' \
-            2>/dev/null || echo 0)
-          if [ "$ok_count" = "2" ]; then
-            ci_verified=true
-            echo "::notice::Exact commit $TARGET_SHA already passed CI (check + check-windows); running fast parity check only."
+          previous=$(bash scripts/check-plugin-promotion.sh "$branch" "$TARGET_SHA")
+          if [ "$branch" = stable ] && [ "$previous" = "$TARGET_SHA" ]; then
+            echo "Already in production."
+            exit 0
           fi
-          echo "ci_verified=$ci_verified" >> "$GITHUB_OUTPUT"
-          git checkout --detach "$TARGET_SHA"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          if ! git diff --quiet origin/stable "$TARGET_SHA" -- plugins/black4 plugins/subscriptions; then
+            echo "stock=true" >> "$GITHUB_OUTPUT"
+            if [ "$branch" = staging ] && ! gh release view "staging-$TARGET_SHA" >/dev/null 2>&1; then
+              echo "pack=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Core and Local Subscriptions match production. Keep the existing downloads." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/setup-node@v4
-        if: steps.resolve.outputs.noop != 'true'
+        if: steps.resolve.outputs.pack == 'true'
         with:
           node-version: 22
-      - name: Fast bundle parity check
-        if: steps.resolve.outputs.noop != 'true' && steps.resolve.outputs.ci_verified == 'true'
-        run: |
-          node scripts/check-build-folder.mjs
-          node kit/build.mjs --check
-          node src/build.mjs --check
-          node subscriptions/build.mjs --check
-      - name: Verify the candidate
-        if: steps.resolve.outputs.noop != 'true' && steps.resolve.outputs.ci_verified != 'true'
-        run: |
-          npm run setup
-          npm run check
-          npm run test:subscriptions
       - name: Restore cached buzzodz packer
         id: buzzodz-cache
-        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release
+        if: steps.resolve.outputs.pack == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/buzzodz-bin
           key: buzzodz-v1-linux-${{ env.BUZZ_APP_REF }}
       - uses: actions/checkout@v4
-        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release && steps.buzzodz-cache.outputs.cache-hit != 'true'
+        if: steps.resolve.outputs.pack == 'true' && steps.buzzodz-cache.outputs.cache-hit != 'true'
         with:
           repository: block/buzz-app
           ref: ${{ env.BUZZ_APP_REF }}
           path: buzz-app
           persist-credentials: false
       - name: Build buzzodz packer (cache miss)
-        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release && steps.buzzodz-cache.outputs.cache-hit != 'true'
+        if: steps.resolve.outputs.pack == 'true' && steps.buzzodz-cache.outputs.cache-hit != 'true'
         run: |
           cargo build --locked --manifest-path buzz-app/Cargo.toml -p buzzodz-plugins --bin buzzodz
           mkdir -p "$RUNNER_TEMP/buzzodz-bin"
           cp buzz-app/target/debug/buzzodz "$RUNNER_TEMP/buzzodz-bin/buzzodz"
           chmod +x "$RUNNER_TEMP/buzzodz-bin/buzzodz"
-      - name: Pack checksum-pinned Buzz plugins
-        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release
-        run: |
-          git show "$GITHUB_SHA:scripts/pack-stock-plugins.mjs" > "$RUNNER_TEMP/pack-stock-plugins.mjs"
-          node "$RUNNER_TEMP/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock-buzz" "$RUNNER_TEMP/buzzodz-bin/buzzodz"
-      - name: Fast-forward the release channel
-        if: steps.resolve.outputs.noop != 'true'
-        env:
-          CHANNEL: ${{ inputs.channel }}
-          TARGET_SHA: ${{ inputs.ref }}
-          PREVIOUS_SHA: ${{ steps.resolve.outputs.previous_sha }}
-          PREVIOUS_STAGING: ${{ steps.resolve.outputs.previous_staging }}
-        run: |
-          if [ "$CHANNEL" = "staging-and-stable" ]; then
-            if [ "$PREVIOUS_STAGING" != "$TARGET_SHA" ]; then
-              git push origin "$TARGET_SHA:refs/heads/staging"
-            fi
-            bash scripts/check-plugin-promotion.sh stable "$TARGET_SHA" >/dev/null
-            git push origin "$TARGET_SHA:refs/heads/stable"
-            {
-              printf '### Plugin release to staging + stable\n\n'
-              printf -- '- Previous stable: %s\n- Now: %s\n' "${PREVIOUS_SHA:-new channel}" "$TARGET_SHA"
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            git push origin "$TARGET_SHA:refs/heads/$CHANNEL"
-            {
-              printf '### Plugin release to %s\n\n' "$CHANNEL"
-              printf -- '- Previous: %s\n- Now: %s\n' "${PREVIOUS_SHA:-new channel}" "$TARGET_SHA"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Create GitHub Release
-        if: steps.resolve.outputs.noop != 'true' && (inputs.channel == 'stable' || inputs.channel == 'staging-and-stable') && inputs.create_release
+      - name: Build the staging downloads once
+        if: steps.resolve.outputs.pack == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_SHA: ${{ inputs.ref }}
         run: |
-          tag="stable-$(date -u +%Y-%m-%d)-${TARGET_SHA:0:7}"
-          gh release create "$tag" --target "$TARGET_SHA" --title "Stable ${tag#stable-}" --generate-notes \
-            "$RUNNER_TEMP/stock-buzz/black4-core.json" \
-            "$RUNNER_TEMP/stock-buzz/black4-local-subscriptions.json"
+          set -euo pipefail
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "black4-core.json") | .digest | ltrimstr("sha256:")')
+          mkdir "$RUNNER_TEMP/source"
+          git archive "$TARGET_SHA" plugins/black4 plugins/subscriptions | tar -x -C "$RUNNER_TEMP/source"
+          npm install --prefix "$RUNNER_TEMP/esbuild" --no-fund --no-audit esbuild@0.25.5
+          cd "$RUNNER_TEMP/source"
+          ESBUILD_BIN="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
+      - name: Publish and verify the two pinned downloads
+        if: steps.resolve.outputs.stock == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-stock-plugins.sh "$CHANNEL" "$TARGET_SHA" "$RUNNER_TEMP/stock"
+      - name: Advance the verified channel
+        if: steps.resolve.outputs.branch != ''
+        env:
+          BRANCH: ${{ steps.resolve.outputs.branch }}
+        run: |
+          bash scripts/check-plugin-promotion.sh "$BRANCH" "$TARGET_SHA" >/dev/null
+          git push origin "$TARGET_SHA:refs/heads/$BRANCH"
+          echo "$CHANNEL is at $TARGET_SHA." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CHANNEL" = production ] && [ -n "$REVIEWER" ]; then
+            echo "Agent review: $REVIEWER" >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -308,7 +308,13 @@ test("a decision made here wakes once: saved locally, then heard from the feed (
 });
 
 test("with none of the viewer's agents running here, the feed is never read and nothing wakes", async () => {
-  for (const [label, running] of [["no agent", []], ["someone else's agent", [{ key: OTHER, pubkey: OTHER, owner: OTHER, relay: "wss://crumb.communities.example" }]]]) {
+  const agent = { key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" };
+  for (const [label, running] of [
+    ["no agent", []],
+    ["missing public key", [{ ...agent, pubkey: undefined }]],
+    ["another community", [{ ...agent, relay: "wss://elsewhere.example" }]],
+    ["someone else's agent", [{ ...agent, owner: OTHER }]],
+  ]) {
     const { wakes, reader, feedCalls, cursor } = rig({ running, feed: () => page([heard(9)], { latestSeq: 9 }) });
     await reader.poll();
     assert.equal(feedCalls.length, 0, `${label}: no read`);

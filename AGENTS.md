@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-11-29
+Updated: 2026-12-16
 
 Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. They
 cover what each plugin does, how builds and releases work, and the rules this
@@ -42,7 +42,7 @@ repository keeps.
   `ctx.agents.addInstructions` strictly for desktop-plugin-local tools or
   UI-only affordances (enforced by `tests/agent-parity.test.mjs`).
 
-## Verification before opening a PR
+## Verification and delivery
 
 1. Run the full local verification suite:
    ```sh
@@ -50,9 +50,28 @@ repository keeps.
    npm run check
    npm run test:subscriptions
    ```
-2. Verify the changed plugin live in Buzz by installing its `plugins/<name>`
-   folder via **Settings → Plugins → Manage plugins → Add → Browse** (not
-   drag-and-drop), then reloading with `plugin_reload` and confirming `active`
-   with `plugin_status`.
-3. Fill out `.github/PULL_REQUEST_TEMPLATE.md` clearly, calling out any
-   `manifest.json` changes and how you tested live in Buzz.
+2. Fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md).
+   For Core, record the live check to run on staging after merge. For other
+   plugins, report the live Buzz checks performed before opening the PR.
+   Write its **What you'll notice** line for the people using Buzz, not
+   developers: one sentence on what looks or works differently after the
+   update, with no file names or code terms. Write "Nothing you'll notice"
+   when nothing visible changes. These lines become the "what's new" summary
+   in the staging plugin update prompt, which links each line to its PR.
+   Write the rest of the PR so a teammate who isn't a developer can open it
+   and quickly see what changed, why, and how to try it. If a screen changed,
+   add a screenshot when you check staging.
+3. Core has two destinations, **staging** and **production**. Use only the
+   [release workflow](docs/managed-plugin-releases.md#release-a-plugin-change)
+   (or the [rapid hotfix / machine-stable lanes](docs/managed-plugin-releases.md#rapid-production-unblocks-without-shipping-staging)
+   when unblocking production while staging is held).
+   Keep code and tests in the checkout. Never install it as a separate Core.
+4. **No human PR review is required to merge to `main` (staging).** Merge once
+   required CI checks pass, then share the staging link in the originating
+   thread. Confirm `plugin_status` shows active `ai.black4` with the staged
+   SHA-256 and reproduce the original action in Buzz.
+5. **1 independent agent review is required before promoting to production**
+   (pass the review reference in the workflow's `reviewer` input). Production
+   hotfixes (`hotfix-stable.yml` and off-main `machine-stable` hotfixes) are
+   exempt so urgent customer unblocks ship immediately. Confirm production
+   availability separately from installation.

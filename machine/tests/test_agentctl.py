@@ -6179,29 +6179,49 @@ print(json.dumps({response_payload!r}))
         "actionableReviews": 0, "reviewBusinessIds": [], "nextSlotAt": None,
     }}}}
 
-    def test_who_the_agent_acts_as_is_confirmed_before_a_wake_and_not_on_every_check(self):
+    def test_schedule_skips_business_checks_when_identity_is_unavailable(self):
         self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        d = self.make_agent()
+        business = "biz-meadowlark"
+        settings = {**self.a.read_settings(d), "businessId": business, "scheduleWake": "on"}
+        self.a.RUNNER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        for profile, access in (("platform", "platform"), ("customer-vm", "full")):
+            with self.subTest(profile=profile):
+                self.a.RUNNER_FILE.write_text(json.dumps({"profile": profile, "businessId": business}))
+                self.a.write_settings(d, {**settings, "access": access})
+                with mock.patch.object(self.a, "ask_black4", return_value=("failed", "unavailable")) as ask:
+                    state = self.a.run_schedule_pass(d)
+                    ask.assert_called_once_with(d, self.a.read_settings(d), "whoami")
+                self.assertIn("unavailable", state["error"])
+                self.assertNotIn("checkedAt", state)
+                self.assertNotIn("due", state)
+                self.assertFalse((self.home / "acp-trace.json").exists())
+
+    def test_customer_vm_rechecks_identity_during_schedule_cooldown(self):
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
         write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
         d = self.make_agent()
-        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        business = "biz-meadowlark"
         self.a.RUNNER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-meadowlark"}))
-        asked = []
-        problem = "This agent on a customer cloud VM would act as staff."
-        self.a.customer_vm_principal_problem = lambda d, s: asked.append(d.name) or problem
-        nothing = {"ok": True, "result": {"structuredContent": {"data": {"due": False, "dueJobs": [], "actionableReviews": 0}}}}
-        self.install_fake_mcp(nothing)
-        self.assertFalse(self.a.run_schedule_pass(d)["due"])
-        self.assertEqual(asked, [], "nothing due: one call, not two")
-        # Work is due, but the agent would act as someone it may not: it never wakes, and the reason is kept.
-        self.install_fake_mcp(self.DUE)
-        state = self.a.run_schedule_pass(d)
-        self.assertEqual((asked, state["due"], state["error"]), ([d.name], True, problem))
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": business}))
+        self.a.write_settings(d, {**self.a.read_settings(d), "businessId": business, "scheduleWake": "on"})
+        customer = {"kind": "customer", "businesses": [business]}
+        whoami = {"content": [{"type": "text", "text": json.dumps(customer)}]}
+        with mock.patch.object(self.a, "ask_black4", side_effect=[
+            ("ok", whoami), ("ok", self.DUE["result"]),
+        ]) as ask:
+            self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+            self.assertEqual([call.args[2] for call in ask.call_args_list], ["whoami", "start_next_standing_run"])
+
+        # A previous successful wake and its cooldown cannot authorize the next poll.
+        (self.home / "acp-trace.json").unlink()
+        staff = {"content": [{"type": "text", "text": json.dumps({"kind": "staff"})}]}
+        with mock.patch.object(self.a, "ask_black4", return_value=("ok", staff)) as ask:
+            self.assertIn("would act as staff", self.a.run_schedule_pass(d)["error"])
+            ask.assert_called_once_with(d, self.a.read_settings(d), "whoami")
         self.assertFalse((self.home / "acp-trace.json").exists())
-        # Once that is put right, the same work wakes it: the refusal claimed nothing.
-        problem = None
-        self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
-        self.assertTrue((self.home / "acp-trace.json").exists())
 
     def test_a_reply_written_together_with_an_update_is_heard_at_once(self):
         """claude-agent-acp sends an update and then the reply, often in one

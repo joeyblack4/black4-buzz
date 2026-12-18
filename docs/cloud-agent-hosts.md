@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-01
+Updated: 2026-12-18
 
 Each customer on Black 4 Cloud runs on its own isolated GCP Linux VM inside Platform Control's private VPC (`pc-production`). Buzz reaches the host exclusively through `https://api.black4.ai/v1/agent-hosts/:hostId/agentctl` — no public Tailscale Funnel, no SSH keys on customer computers, and no `manifest.host` edits when adding customers.
 
@@ -82,20 +82,23 @@ the linked user, the tool policy and the person's approval on each request.
 
 ### Verify without reading mail
 
-Have the assigned person create a new private stream, add only the assistant
-and send a fresh top-level mention asking it to check connection status without
-opening any mail. Keep the channel private for its entire lifetime, including
+Have the assigned person approve the assistant under **My profile → AI apps**.
+It is listed there as soon as they accept it. Then have them create a new
+private stream, add only the assistant and mention it, asking it to check
+connection status without opening any mail. Keep the channel private for its entire lifetime, including
 after the test. If the community prevents adding the assistant, stop and check
 the agent's invitation policy. Do not add other people to work around it.
-If prompted, the person can review the app under **My profile → AI apps** and
-start a new top-level mention. Check that an unapproved app stays pending and
-a different sender and a three-member test stream get no personal tools.
+Reply in the same thread and check that it still works. Check that an unapproved
+app stays pending and a different sender and a three-member test stream get no
+personal tools.
 
-Only the first, unambiguous, directly addressed message in a fresh thread can
-supply proof. The connector checks the signed message, channel and roster with
-a strong relay read for each tool call. Edits, replies, merged requests, an
-unreachable relay, requests older than five minutes and changed membership
-supply no proof. The check cannot withdraw a call already sent or control
+Each unambiguous, directly addressed message from the person can supply proof,
+at the top level or as a reply. The connector checks the signed message, channel
+and roster with a strong relay read for each tool call. Edits, merged requests,
+an unreachable relay, requests older than five minutes and changed membership
+supply no proof. A message without proof, a canceled or failed turn, or a message
+sent while the assistant is still working on another closes that thread to proof:
+the person starts a new thread to continue. The check cannot withdraw a call already sent or control
 later invitations, saved outputs or the destination of a manually shared reply.
 Never log message bodies, credential headers or the session reference URL.
 Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.

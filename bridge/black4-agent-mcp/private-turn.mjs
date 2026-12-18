@@ -18,25 +18,42 @@ const only = (event, key, value) => {
   return matches.length === 1 && matches[0][1] === value;
 };
 
+// The thread a message belongs to: its own id at the top level, the root its
+// `e` tags name in a reply, null when those tags are anything else.
+function threadRoot(event) {
+  const refs = tags(event, "e");
+  if (!refs.length) return event.id;
+  if (!refs.every(t => hex.test(t[1]) && t[1] !== event.id)) return null;
+  const [root, reply] = ["root", "reply"].map(mark => refs.filter(t => t[3] === mark));
+  if (refs.length === 1 && reply.length === 1) return reply[0][1];
+  return refs.length === 2 && root.length === 1 && reply.length === 1 ? root[0][1] : null;
+}
+
 export function trigger(blocks, policy) {
-  if (!Array.isArray(blocks) || blocks.length !== 2 ||
+  if (!Array.isArray(blocks) || blocks.length < 2 || blocks.length > 3 ||
       !blocks.every(b => b?.type === "text" && typeof b.text === "string")) return null;
-  const [context, event] = blocks.map(b => b.text);
+  const texts = blocks.map(b => b.text), context = texts[0], event = texts.at(-1);
+  // A reply carries the thread so far in a block of its own. It is never read.
+  const history = texts.length === 3 ? texts[1] : null;
+  if (history !== null && !(history.startsWith("<thread-context ") && history.endsWith("\n</thread-context>"))) return null;
   if (event.length > 65536) return null;
   const route = /^<context>\nScope: thread\nSession scope: thread\nChannel: ([^\n]+)\n/.exec(context);
   const match = /^<buzz-event type="@mention">\nEvent ID: ([0-9a-f]{64})\nChannel: ([^\n]+)\nKind: 9\nFrom: [^\n]+hex: ([0-9a-f]{64})\)\nTime: ([^\n]+)\nContent: ([\s\S]*)\nTags: (\[[^\n]+\])(?:\nParsed: [^\n]*)?\n<\/buzz-event>$/.exec(event);
   if (!match || !route || !context.endsWith("\n</context>")) return null;
   const [, id, channel, author, time, content, rawTags] = match;
+  const root = /\nThread root: ([0-9a-f]{64})\n/.exec(context)?.[1];
   const channelId = /\(#([a-f0-9-]+)\)$/.exec(channel)?.[1] ?? channel;
   if (channel !== route[1] || !uuid.test(channelId) ||
       (policy.channel !== "person-created" && channelId !== policy.channel) ||
-      !context.includes("\nThread root: " + id + "\n") ||
-      author !== policy.person || !context.includes("--reply-to " + id + "`") ||
+      !root || (history !== null && root === id) ||
+      author !== policy.person || !context.includes("--reply-to " + root + "`") ||
       !content.trim()) return null;
   // Bind every byte of the rendered request to the event recovered from
-  // the relay. Edits, batches, thread replies and merged turns get no proof.
+  // the relay. Edits, batches and merged turns get no proof.
   try {
-    return hash(JSON.stringify([0, author, Date.parse(time) / 1000, 9, JSON.parse(rawTags), content])) === id ? { id, channel: channelId } : null;
+    const tags = JSON.parse(rawTags);
+    return hash(JSON.stringify([0, author, Date.parse(time) / 1000, 9, tags, content])) === id &&
+      threadRoot({ id, tags }) === root ? { id, channel: channelId, root } : null;
   } catch { return null; }
 }
 
@@ -51,7 +68,7 @@ export function verifiedRequest(rows, ref, agent, now) {
   if (!event || !meta || !roster || event.id !== ref.id || event.pubkey !== ref.person ||
       event.created_at > now + 30 || now - event.created_at > 300 ||
       !only(event, "h", ref.channel) || !only(event, "p", agent) ||
-      ["e", "auth", "relayed_from", "delegation"].some(key => tags(event, key).length)) return null;
+      !threadRoot(event) || ["auth", "relayed_from", "delegation"].some(key => tags(event, key).length)) return null;
   if (![meta, roster].every(e => e.pubkey === ref.relay && only(e, "d", ref.channel)) ||
       tags(meta, "t")[0]?.[1] !== "stream" || !only(meta, "P", ref.person) ||
       !only(meta, "private", undefined) || !only(meta, "closed", undefined) ||
@@ -82,12 +99,18 @@ export async function resolveTurn(endpoint, agent, query, now = Date.now) {
 }
 
 // Separate random capability per session, even when a worker serves multiple
-// sessions. Only the first prompt in a fresh session is eligible. A late call
-// from a completed session can never acquire a subsequent turn's identity.
+// sessions. A session serves one thread, and each of its prompts needs its own
+// proof. The first prompt that has none, names another thread, overlaps a
+// running one or fails closes the session to proof for good, so a late call
+// can only ever meet a later request by the same person in the same thread.
 export function broker(policy, origin, command) {
   const pending = new Map(), sessions = new Map(), active = new Map(), prompts = new Map();
   function revoke(session) {
     if (session) active.delete(session.token);
+  }
+  function close(session) {
+    revoke(session);
+    if (session && sessions.get(session.sid) === session) sessions.delete(session.sid);
   }
   return {
     lookup: token => active.get(token) ?? null,
@@ -108,36 +131,33 @@ export function broker(policy, origin, command) {
       const session = sessions.get(params.sessionId);
       if (!session) return;
       if (method === "session/prompt") {
-        revoke(session);
-        if (session.used || id == null) return;
-        session.used = true;
-        sessions.delete(session.sid);
-        const event = trigger(params.prompt, policy);
-        if (event) {
-          sessions.set(session.sid, session);
-          active.set(session.token, { ...policy, ...event, turn: nonce() });
-          prompts.set(id, session);
-        }
+        const event = id == null || session.running ? null : trigger(params.prompt, policy);
+        if (!event || (session.root && session.root !== event.root)) return close(session);
+        session.root = event.root;
+        session.running = true;
+        const { root, ...request } = event;
+        active.set(session.token, { ...policy, ...request, turn: nonce() });
+        prompts.set(id, session);
       } else if (/steer|cancel|close|delete|load|resume/i.test(method)) {
-        revoke(session);
-        session.used = true;
-        sessions.delete(params.sessionId);
+        close(session);
       }
     },
-    response({ id, method, result }) {
+    response({ id, method, result, error }) {
       if (method || id == null) return;
       if (pending.has(id)) {
         const sid = result?.sessionId;
         if (typeof sid === "string" && sid) {
-          revoke(sessions.get(sid));
+          close(sessions.get(sid));
           sessions.set(sid, { ...pending.get(id), sid });
         }
         pending.delete(id);
       }
       const session = prompts.get(id);
-      revoke(session);
-      if (session && sessions.get(session.sid) === session) sessions.delete(session.sid);
+      if (!session) return;
       prompts.delete(id);
+      session.running = false;
+      if (error || result?.stopReason === "cancelled") close(session);
+      else revoke(session);
     },
     clear() { pending.clear(); sessions.clear(); active.clear(); prompts.clear(); },
   };

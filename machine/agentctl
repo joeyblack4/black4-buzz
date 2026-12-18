@@ -187,9 +187,10 @@ def use_account(who):
 
 
 def effective_account(settings):
-    """The credential folder an agent bills against: the shared company pool
-    when explicitly configured (`billingAccount: "business-pool"`), otherwise
-    its creator (`createdBy`). Existing agents keep `createdBy` untouched."""
+    """Billing is independent of the creator and the agent's Buzz identity."""
+    if settings.get("billingProfile"):
+        profile = settings["billingProfile"]
+        return profile if dedicated_profile(profile) else None
     billing = settings.get("billingAccount")
     if isinstance(billing, str) and billing.strip() == BUSINESS_POOL_ACCOUNT:
         return BUSINESS_POOL_ACCOUNT
@@ -1740,7 +1741,7 @@ def read_subscription_quota(req):
     if not isinstance(owner, str) or not ACCOUNT_NAME.fullmatch(owner) or provider not in ("codex", "claude", "antigravity", "grok"):
         fail("Unknown subscription sign-in")
     settings = [read_settings(d) for d in agent_dirs()]
-    if not any(s.get("createdBy") == owner and s.get("harness") == provider and pays_of(s) == "subscription" for s in settings):
+    if not any(effective_account(s) == owner and s.get("harness") == provider and pays_of(s) == "subscription" for s in settings):
         if any(row.get("createdBy") == owner and row.get("harness") == provider and row.get("pays") == "subscription"
                for row in platform_rows("list")):
             return forward(req)
@@ -4578,7 +4579,11 @@ def choice(harness, settings, models=False):
         out["model"] = entry["id"]
         if entry["id"] != tries[0]: out["note"] = f"{tries[0]} is not offered here; {entry['id']} runs instead."
     if effort:
-        if effort not in entry["efforts"]:
+        # An API model list can omit thinking levels for a new key. Keep only
+        # this agent's previously running level for this exact listed model.
+        carried = (not entry["efforts"] and harness in ("codex", "grok") and pays_of(settings) == "key"
+                   and settings.get("billingThinking") == [model, effort] and effort in EFFORT_ORDER)
+        if effort not in entry["efforts"] and not carried:
             return {**out, "problem": f"{entry['label']} does not take the effort {effort}. Choose another effort for this agent."}
     elif default_effort is None:  # a harness with no effort lever: nothing to say
         out["effort"] = None
@@ -4660,7 +4665,7 @@ def models_reply():
     return {"ok": True, "harnesses": rows, "controls": controls_schema()}
 
 
-def checked_choice(harness, model, effort, pays="subscription"):
+def checked_choice(harness, model, effort, pays="subscription", carried=None):
     """Refuses a model or effort this harness does not offer here on the way
     the agent pays (when the machine can tell); returns the cleaned pair, ""
     meaning the default."""
@@ -4670,7 +4675,7 @@ def checked_choice(harness, model, effort, pays="subscription"):
     if effort and not EFFORT_ID.match(effort): fail("effort is not an effort level")
     if (model or effort) and harness not in DEFAULTS:
         fail(f"{LABEL.get(harness, harness)} takes its model from the machine; it has no model or effort to choose.")
-    picked = choice(harness, {"model": model, "effort": effort, "pays": pays})
+    picked = choice(harness, {"model": model, "effort": effort, "pays": pays, "billingThinking": carried})
     if picked.get("problem"): fail(picked["problem"])
     return model, effort
 
@@ -4905,6 +4910,7 @@ def restart_harness_agents(harness, pays=None):
     """Restart activated agents on this harness (after a sign-in), or only
     those paying the way that was signed in. A new Claude sign-in also goes
     to the customer-facing runner, for this person's agents there."""
+    if dedicated_profile(ACCOUNT): return  # staged sign-in, never restart from a helper
     for d, s in harness_agents(harness, pays):
         if s.get("auth"):
             try: start(d)
@@ -5758,6 +5764,11 @@ def supervise_pass(now=None):
         cap_log(d / "agent.log", AGENT_LOG_CAP)
         cap_log(d / "agent.raw.log", AGENT_LOG_CAP)
         s = read_settings(d)
+        draft = read_json(d / "billing-draft.json")
+        if draft and draft["expires"] < now:
+            with agent_lock(d):
+                if (read_json(d / "billing-draft.json") or {}).get("expires", now) < now:
+                    discard_billing_draft(d)
         if not s.get("auth"): continue
         # What its gate dropped: asked about, and answered, out of band.
         if running(d) and watch_drops(d, now) and now - DROPS_SPAWNED.get(d.name, 0) >= DROP_EVERY:
@@ -5999,6 +6010,8 @@ def key_finish(d, harness, key):
 def spawn_restart(harness, pays):
     """Starts `agentctl restart-agents <harness> <pays>` detached, so a
     sign-in's reply does not wait for each agent to come up."""
+    # A new, single-agent credential is staged until a separate billing change.
+    if dedicated_profile(ACCOUNT): return
     env = {**base_env(), **root_env()}
     if os.environ.get("AGENTCTL_NO_CRON"): env["AGENTCTL_NO_CRON"] = "1"
     try:
@@ -6940,10 +6953,153 @@ def may_change(settings, op):
     if op == "remove" and CALLER and creator != CALLER:
         fail(f"This agent belongs to {creator or 'the machine owner'}. Only they or a Black 4 admin can remove it.")
 
+
+def dedicated_profile(name):
+    return isinstance(name, str) and re.fullmatch(r"billing-[0-9a-f]{64}-[0-9a-f]{32}", name)
+
+
+def billing_admin(s):
+    return bool(CALLER and CALLER_ROLE == "admin" and customer_vm_runner() and access_of(s) != "platform")
+
+
+def billing_view(s):
+    # This is the configured source. It makes no assertion about provider invoices.
+    profile = s.get("billingProfile")
+    source = "dedicated" if profile else "pool" if s.get("billingAccount") == BUSINESS_POOL_ACCOUNT else "creator"
+    revision = hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest()
+    return {"source": source, "label": s.get("billingLabel") if profile else None,
+            "revision": revision, "canChange": billing_admin(s),
+            "methods": [m for m, providers in (("subscription", SIGN_IN), ("key", KEYS)) if s.get("harness") in providers]}
+
+
+def erase_profile(d, name):
+    # Never delete a creator, shared account, or another agent's directory.
+    if dedicated_profile(name) and name.startswith(f"billing-{d.name}-"):
+        shutil.rmtree(account_root(name), ignore_errors=True)
+
+
+def discard_billing_draft(d):
+    # Caller holds agent_lock. A crash after commit can leave a marker for the live account.
+    path = d / "billing-draft.json"
+    profile = (read_json(path) or {}).get("profile")
+    if profile != read_settings(d).get("billingProfile"):
+        erase_profile(d, profile)
+    path.unlink(missing_ok=True)
+
+
+def billing_login(req):
+    """Only the signed admin can stage a NEW per-agent sign-in. No caller-supplied
+    account paths. Old hosts reject login.start because it omits harness."""
+    d = folder(req["billingFor"])
+    if not d.is_dir(): fail("Unknown cloud agent.")
+    with agent_lock(d):
+        s = read_settings(d)
+        if not billing_admin(s): fail("Only a cloud administrator can set up agent billing.")
+        path = d / "billing-draft.json"
+        draft = read_json(path) or {}
+        if req["op"] == "login.start":
+            if draft.get("caller") != CALLER and draft.get("expires", 0) > time.time():
+                fail("Another administrator is setting up billing. Try again later.")
+            discard_billing_draft(d)
+            profile = f"billing-{d.name}-{secrets.token_hex(16)}"
+            use_account(profile)
+            pays = checked_pays(s["harness"], req.get("pays"))
+            draft = {"profile": profile, "caller": CALLER, "expires": time.time() + LOGIN_TTL,
+                     "pays": pays, "revision": billing_view(s)["revision"]}
+            write_private(path, json.dumps(draft))
+            result = login_start(s["harness"], req.get("flows"), pays)
+            draft["loginId"] = result["loginId"]
+            write_private(path, json.dumps(draft))
+            return result
+        if (not draft.get("loginId") or draft["loginId"] != req.get("loginId") or draft.get("caller") != CALLER
+                or draft["expires"] < time.time() or draft.get("profile") == s.get("billingProfile")):
+            fail("Billing sign-in expired or cancelled. Start again.")
+        use_account(draft["profile"])
+        if req["op"] == "login.cancel":
+            login = login_dir(draft["loginId"])
+            if login.exists(): kill_login(login)
+            discard_billing_draft(d)
+            return {"ok": True}
+        result = login_finish(draft["loginId"], req.get("code"))
+        if result.get("signedIn") is True:
+            draft["ready"] = True
+            write_private(path, json.dumps(draft))
+            return {**result, "billingId": draft["loginId"]}
+        return result
+
+
+def change_billing(d, change):
+    """Switch one idle agent under its lock, preserving the running model and thinking level."""
+    with agent_lock(d):
+        old = read_settings(d)
+        if not billing_admin(old): fail("Only a cloud administrator can change billing.")
+        view = billing_view(old)
+        if not isinstance(change, dict) or change.get("revision") != view["revision"]:
+            fail("Settings changed elsewhere. Refresh and try again.")
+        source, pays = change.get("source"), change.get("pays")
+        if pays not in view["methods"]: fail("This agent does not support that payment method.")
+        s = {**old, "pays": pays}
+        for k in ("billingProfile", "billingLabel", "billingAccount"): s.pop(k, None)
+        if source == "dedicated":
+            draft = read_json(d / "billing-draft.json") or {}
+            if (not draft.get("ready") or draft["caller"] != CALLER or draft["expires"] < time.time()
+                    or draft["revision"] != view["revision"] or draft["pays"] != pays or draft["loginId"] != change.get("billingId")):
+                fail("Set up this agent’s new sign-in again.")
+            label = change.get("label")
+            if (not isinstance(label, str) or not label.strip() or len(label) > 80 or not label.isprintable()
+                    or re.search(r"sk-|AIza|[A-Za-z0-9_-]{32,}", label)):
+                fail("Enter a short payer name only.")
+            s.update(billingProfile=draft["profile"], billingLabel=label.strip())
+        elif source == "pool" and pays == "key":
+            s["billingAccount"] = BUSINESS_POOL_ACCOUNT
+        elif source != "creator" or not old.get("createdBy"):
+            fail("Choose the creator, a company API key or a new sign-in.")
+        if effective_account(old) == effective_account(s) and pays == pays_of(old):
+            fail("This agent already uses that account.")
+        as_agent(d, old)
+        model = model_fields(old, d=d)
+        harness = old["harness"]
+        as_agent(d, s)
+        slot = slot_of(harness, pays)
+        valid, _ = signed_in(slot)
+        if valid is None: fail("Still checking this account. Try again shortly.")
+        if not valid: fail("That account has no working sign-in for this method. Connect a new account or choose another.")
+        if not model.get("model"): fail("The current model is unknown. Select a model first.")
+        if slot == "codex" and codex_cache_stale(): refresh_codex_models()
+        if offered(slot) is None:
+            fail("The new account’s models are still being checked. Try again shortly.")
+        s.pop("billingThinking", None)
+        if pays == "key" and harness in ("codex", "grok") and model.get("effort"):
+            s["billingThinking"] = [model["model"], model["effort"]]
+        s["model"], s["effort"] = checked_choice(harness, model["model"], model.get("effort"), pays, s.get("billingThinking"))
+        active = bool(running(d))
+        if active and turns_in_flight(d):
+            fail("This agent is busy. Apply the change again after this turn.")
+        write_settings(d, s)
+        try:
+            if active: _start(d)
+        except Exception:
+            write_settings(d, old)
+            as_agent(d, old)
+            try: _start(d)
+            except Exception:
+                log_line("billing", f"{CALLER} {d.name} rollback restart failed")
+                fail("Previous billing restored, but the agent could not restart. Check its status.")
+            log_line("billing", f"{CALLER} {d.name} rolled back")
+            fail("The agent could not start with this account. Previous billing restored.")
+        if source == "dedicated": (d / "billing-draft.json").unlink(missing_ok=True)
+        erase_profile(d, old.get("billingProfile"))
+        log_line("billing", f"{CALLER} {d.name} {effective_account(old)}/{pays_of(old)} -> {effective_account(s)}/{pays}")
+        return {"ok": True, "billing": billing_view(s), "pays": pays, "running": bool(running(d))}
+
+
 def handle(req):
     if not isinstance(req, dict): fail("request must be a JSON object")
     op = req.get("op")
     private_dir(AGENTS)
+    if "billingFor" in req:
+        if op not in ("login.start", "login.cancel", "login.finish"): fail("Invalid billing operation.")
+        return billing_login(req)
     # Sign-ins, the machine's status and its models are the caller's own,
     # unless explicitly targeting the shared company model pool.
     explicit_account = req.get("account")
@@ -7088,6 +7244,8 @@ def handle(req):
 
     d = folder(req.get("pubkey"))
     if op in CHANGES and d.exists(): may_change(read_settings(d), op)
+    if op == "settings.set" and "billingChange" in req and d.exists():
+        return change_billing(d, req["billingChange"])
     # The agent itself asking (from its shell): its restart waits for its turn.
     me = CALLER is None and op in SELF_APPLY and d.exists() and inside_agent(d)
     later = {"applies": "after this turn"} if me else {}
@@ -7095,7 +7253,10 @@ def handle(req):
     if op in ("start", "activate", "instructions.set", "settings.set", "definition.apply") and d.exists(): (d / "restarts.json").unlink(missing_ok=True)
     if op == "remove":
         if d.exists():
-            with agent_lock(d): stop(d)
+            with agent_lock(d):
+                stop(d)
+                discard_billing_draft(d)
+                erase_profile(d, read_settings(d).get("billingProfile"))
             shutil.rmtree(d)
         drop_persistence()
         return {"ok": True}
@@ -7116,6 +7277,8 @@ def handle(req):
         for key in ("harness", "model", "effort", "instructions", "heartbeat", "pays", "compactAt"):
             if (req.get("config") or {}).get(key) is not None: s[key] = req["config"][key]
         config = req.get("config") or {}
+        if s.get("billingProfile") and any(k in config for k in ("billingAccount", "pays", "harness")):
+            fail("Use Cloud agent billing to change this agent’s account.")
         if "billingAccount" in config and config["billingAccount"] is not None:
             billing_account = checked_billing_account(config["billingAccount"])
             if billing_account: s["billingAccount"] = billing_account
@@ -7223,7 +7386,7 @@ def handle(req):
             profile = any(k in fields and fields[k] != s.get(k) for k in ("name", "picture"))
             if "model" in fields or "effort" in fields:
                 s["model"], s["effort"] = checked_choice(s.get("harness") or "claude", fields.get("model", s.get("model")),
-                                                         fields.get("effort", s.get("effort")), pays_of(s))
+                                                         fields.get("effort", s.get("effort")), pays_of(s), s.get("billingThinking"))
             for k in ("name", "picture", "instructions"):
                 if k in fields: s[k] = fields[k]
             s["definition"] = wanted
@@ -7278,6 +7441,8 @@ def handle(req):
             fail("A customer-facing agent pays with its creator's Claude subscription.")
         with agent_lock(d):
             s = read_settings(d)
+            if s.get("billingProfile") and ("billingAccount" in req or req.get("pays", pays_of(s)) != pays_of(s)):
+                fail("Use Cloud agent billing to change this agent’s account.")
             if "billingAccount" in req:
                 if next_billing: s["billingAccount"] = next_billing
                 else: s.pop("billingAccount", None)
@@ -7290,7 +7455,8 @@ def handle(req):
             changed = pays != pays_of(s) or ("billingAccount" in req and next_billing != (current.get("billingAccount") or ""))
             model = req["model"] if "model" in req else ("" if changed else s.get("model"))
             effort = req["effort"] if "effort" in req else ("" if changed else s.get("effort"))
-            s["model"], s["effort"] = checked_choice(harness, model, effort, pays)
+            s["model"], s["effort"] = checked_choice(harness, model, effort, pays, s.get("billingThinking") if not changed else None)
+            if changed: s.pop("billingThinking", None)
             s["pays"] = pays
             if "compactAt" in req: s["compactAt"] = checked_compact(harness, req["compactAt"], s["model"] or choice(harness, s).get("model"))
             for name in CONTROLS:
@@ -7397,7 +7563,7 @@ def handle(req):
 
     if op == "status":
         r = restarts(d)
-        return {"ok": True, "running": bool(running(d)), "activated": bool(s.get("auth")),
+        return {"ok": True, **({"billing": billing_view(s)} if customer_vm_runner() else {}), "running": bool(running(d)), "activated": bool(s.get("auth")),
                 "name": s.get("name"), "harness": s.get("harness"), "pays": pays_of(s), "respondTo": respond_to(s), "dmRespondTo": dm_respond_to(s),
                 "billingAccount": s.get("billingAccount") or "", "managers": s.get("managers") or [],
                 **({"assignedBy": s["assignedBy"]} if s.get("assignedBy") else {}),

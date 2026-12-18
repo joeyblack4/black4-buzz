@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   askMachine, hardwareProvider, hardwareDefaults, HEARTBEAT_MINUTES, HEARTBEAT_CHOICES, heartbeatChoices, beatFrom, heartbeatRemote, MACHINES, machineOf, statusReader, harnessOptions, signInState, readyToCreate, takesKey, defaultPays, PAYS,
-  createLogin, agentDirectory, summaryOf, signInOf, doorTransport, cloudTransport, fetchAgentHosts, normalizeAgentHost, bodySha256, createSession, createMcp, readAnswer, memoryStore,
+  cloudBillingViews, createLogin, agentDirectory, summaryOf, signInOf, doorTransport, cloudTransport, fetchAgentHosts, normalizeAgentHost, bodySha256, createSession, createMcp, readAnswer, memoryStore,
   modelsReader, modelChoices, applyPick, setModel, applyHardware, hardwareSlot, COMPACT_OPTIONS, buzzUi, CONVERSATION_ROWS, controlOptions, controlValue, BLACK4_MARK,
   audienceValue, audienceSettings, audienceOptions, businessesOf, unheardText, BUILDERLAB, LOOPBACK_READY,
 } from "../plugins/black4/plugin.js";
@@ -2584,5 +2584,68 @@ test("Team Agents offers Business tools only to staff and admins of the selected
       buttons[0]?.click();
       assert.deepEqual(clicks, allowed ? ["brook"] : []);
     } finally { unmount(); }
+  }
+});
+
+test("Cloud billing picks one host and agent, stages a separate key, and reads the saved source back", async () => {
+  const { React, settle, unmount } = testReact();
+  const hosts = ["first", "second"].map(id => ({ id, label: id, kind: "cloud" }));
+  let current = { ok: true, harness: "claude", createdBy: "alex@example.com", model: "claude-fable-5-2", effort: "high",
+    running: true, pays: "subscription", billing: { canChange: true, methods: ["key", "subscription"], revision: "one", source: "creator" } };
+  const box = machine(request => {
+    if (request.op === "list") return { ok: true, agents: [{ pubkey: PUBKEY, name: "Assistant" }] };
+    if (request.op === "status") return current;
+    if (request.op === "login.start") return { ok: true, loginId: "test", url: "https://example.com/keys", flow: "key" };
+    if (request.op === "login.finish") return { ok: true, signedIn: true, billingId: "test" };
+    if (request.op === "settings.set") {
+      current = { ...current, pays: "key", billing: { ...current.billing, source: "dedicated", label: "Meadowlark", revision: "two" } };
+      return current;
+    }
+    return UNKNOWN;
+  });
+  const { CloudBilling } = cloudBillingViews(React, box.ask);
+  const element = React.createElement(CloudBilling, { hosts });
+  let tree = await settle(element);
+  assert.equal(box.seen.length, 0);
+  pillsIn(tree)[0].pick("second");
+  tree = await settle(element);
+  pillsIn(tree)[1].pick(PUBKEY);
+  tree = await settle(element);
+  assert.match(textIn(tree), /alex@example.com/);
+  const click = label => buttonsIn(tree).find(b => b.label === label).click();
+  click("Change billing");
+  tree = await settle(element);
+  assert.deepEqual(pillsIn(tree).find(row => row.title === "Who pays").options, ["dedicated", "creator", "pool"]);
+  assert.ok(buttonsIn(tree).find(b => b.label === "Apply billing").disabled);
+  find(tree, node => node.props["aria-label"] === "Payer name").props.onChange({ target: { value: "Meadowlark" } });
+  click("Add key");
+  tree = await settle(element);
+  find(tree, node => node.props.type === "password").props.onChange({ target: { value: CODE } });
+  tree = await settle(element);
+  click("Check key");
+  tree = await settle(element);
+  assert.deepEqual(box.ops(), ["list", "status", "login.start", "login.finish"]);
+  assert.ok(box.seen.slice(2).every(({ request }) => request.billingFor === PUBKEY && !request.harness && !request.account));
+  assert.doesNotMatch(textIn(tree), new RegExp(CODE));
+  click("Apply billing");
+  tree = await settle(element);
+  assert.deepEqual(box.seen[4].request, { op: "settings.set", pubkey: PUBKEY,
+    billingChange: { revision: "one", source: "dedicated", label: "Meadowlark", pays: "key", billingId: "test" } });
+  assert.equal(box.ops().at(-1), "status");
+  assert.ok(box.seen.every(entry => entry.id === "second"));
+  assert.match(textIn(tree), /Meadowlark · API key/);
+  assert.match(textIn(tree), /Running on the selected account/);
+  unmount();
+});
+
+test("Cloud billing requires host support and admin authorization", async () => {
+  for (const billing of [undefined, { canChange: false, methods: ["key"] }]) {
+    const { React, settle } = testReact();
+    const box = machine(() => ({ ok: true, pays: "subscription", billing }));
+    const { BillingEditor } = cloudBillingViews(React, box.ask);
+    const tree = await settle(React.createElement(BillingEditor, { machine: { id: "host", label: "Cloud" }, pubkey: PUBKEY }));
+    assert.match(textIn(tree), /Billing unavailable/);
+    assert.doesNotMatch(textIn(tree), /Change billing/);
+    assert.deepEqual(box.ops(), ["status"]);
   }
 });

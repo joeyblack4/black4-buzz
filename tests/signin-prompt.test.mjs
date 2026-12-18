@@ -970,10 +970,15 @@ test("Settings on a staging build: a newer staging build, each change linked to 
   assert.match(settings, /Staging update ready A newer staging build of Black 4 is ready\./);
   assert.match(settings, /and 3 more/);
   assert.doesNotMatch(settings, /Update ready A new version/);
-  const link = find(view, (n) => n.type === "a" && texts(n).join("") === "Tidier <b>Settings</b>");
-  assert.ok(link, "the notice is drawn as plain text inside a link");
+  // The notice is the row's plain text (so a long one wraps), its pull request a link beside it.
+  assert.match(settings, /Tidier <b>Settings<\/b> #328/);
+  assert.match(settings, /Faster Reviews #330/);
+  assert.equal(find(view, (n) => n.type === "b"), null, "the notice is plain text, never markup");
+  const link = find(view, (n) => n.type === "a" && texts(n).join("") === "#328");
+  assert.ok(link, "each change links to its pull request");
   assert.equal(link.props.href, "https://github.com/joeyblack4/black4-buzz/pull/328");
-  assert.equal(find(view, (n) => n.type === "a" && texts(n).join("") === "Faster Reviews").props.href, "https://github.com/joeyblack4/black4-buzz/pull/330");
+  assert.equal(link.props["aria-label"], "Pull request #328: Tidier <b>Settings</b>");
+  assert.equal(find(view, (n) => n.type === "a" && texts(n).join("") === "#330").props.href, "https://github.com/joeyblack4/black4-buzz/pull/330");
   app.click("Update now");
   await settle();
   assert.deepEqual(updates.queued, [["tok-1"]]);

@@ -5310,6 +5310,35 @@ class SignInEnrollment(Base):
     def grant_ending(self, d, at):
         (d / "fi-grant.json").write_text(json.dumps({"grant": "g", "issuer": "https://issuer.example.org", "expiresAt": at}))
 
+    def test_connect_and_renew_hold_the_agent_lock_during_the_exchange(self):
+        import fcntl
+        d = self.make_agent()
+        ends = int(time.time()) + 30 * 86400
+        exchange = self.a.run_enroll
+        def checked(target, session):
+            with (target / "lock").open("a") as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return exchange(target, session)
+        with mock.patch.object(self.a, "run_enroll", side_effect=checked) as calls:
+            self.assertTrue(self.req(op="signin.grant", pubkey=d.name, session=SESSION, sessionExpiresAt=ends)["ok"])
+            self.a.renew_signin(d)
+        self.assertEqual(calls.call_count, 2)
+
+    def test_failed_renewal_preserves_a_new_owner_session_saved_by_a_sibling(self):
+        d = self.make_agent()
+        owner = self.a.owner_of(self.a.read_settings(d))
+        ends = int(time.time()) + 30 * 86400
+        self.a.keep_session(owner, SESSION, ends)
+        replacement = SESSION + "x"
+        def sibling_reconnects(target, session):
+            self.assertEqual(session, SESSION)
+            self.a.keep_session(owner, replacement, ends)
+            return {"ok": False, "code": "session_expired"}
+        with mock.patch.object(self.a, "run_enroll", side_effect=sibling_reconnects):
+            self.a.renew_signin(d)
+        self.assertEqual(self.a.kept_session(owner)["session"], replacement)
+
     def test_a_connect_keeps_the_session_for_renewals_and_says_so_and_only_there(self):
         d = self.make_agent()
         self.a.fetch_requires_signin = lambda host: True

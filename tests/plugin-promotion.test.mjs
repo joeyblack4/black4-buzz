@@ -88,10 +88,19 @@ test("hotfix lane fast-forwards stable without staging, blocks staging commits, 
   assert.match(check("hotfix-stable", staged).stderr, /includes unpromoted staging/);
   assert.match(check("hotfix-preview", staged).stderr, /includes unpromoted staging/);
 
+  git("branch", "hotfix/old-stage", staged);
+  git("switch", "main");
+  git("commit", "--allow-empty", "-m", "next staged change");
+  git("push", "origin", "main", "HEAD:staging", "hotfix/old-stage");
+  assert.match(check("hotfix-stable", staged).stderr, /includes unpromoted staging/);
+
   // A hotfix branched directly off stable passes preview and production checks.
   git("switch", "-c", "hotfix/urgent-fix", prod);
   git("commit", "--allow-empty", "-m", "urgent prod fix");
   const hotfix = git("rev-parse", "HEAD");
+  git("push", "origin", `${hotfix}:refs/heads/topic/urgent-fix`);
+  assert.match(check("hotfix-stable", hotfix).stderr, /published hotfix/);
+  git("push", "origin", "hotfix/urgent-fix");
   const preview = check("hotfix-preview", hotfix);
   assert.equal(preview.status, 0, preview.stderr);
   assert.equal(preview.stdout.trim(), prod);
@@ -101,7 +110,7 @@ test("hotfix lane fast-forwards stable without staging, blocks staging commits, 
   git("push", "origin", `${hotfix}:refs/heads/stable`);
 
   // Before back-merging stable into main, normal staging promotion is blocked so the hotfix isn't lost.
-  assert.match(check("stable", staged).stderr, /contain the current stable commit/);
+  assert.match(check("stable", git("rev-parse", "origin/staging")).stderr, /contain the current stable commit/);
 
   // After back-merging stable into main with a merge commit and staging that commit, normal promotion fast-forwards cleanly.
   git("switch", "main");

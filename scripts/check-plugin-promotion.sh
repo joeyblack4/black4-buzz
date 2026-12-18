@@ -25,11 +25,7 @@ if [[ "$channel" == hotfix-preview || "$channel" == hotfix-stable ]]; then
     echo "Hotfix candidate must fast-forward stable." >&2
     exit 1
   fi
-  if [[ -n "$staging" && "$staging" != "$stable" ]] &&
-     git merge-base --is-ancestor "$staging" "$target"; then
-    echo "Hotfix candidate includes unpromoted staging changes; use normal staging -> production promotion instead." >&2
-    exit 1
-  fi
+  bash "$(dirname "$0")/check-hotfix-source.sh" "$stable" "$target" main staging
   echo "$stable"
   exit 0
 fi

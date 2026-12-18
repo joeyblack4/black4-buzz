@@ -64,12 +64,8 @@ jobs:
             ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=20" \
               --jq '[.workflow_runs[] | select(.conclusion == "success" and (.event == "push" or .event == "pull_request"))] | length')
             [ "${ok:-0}" -gt 0 ] || { echo "Green CI (ci.yml) required for $TARGET_SHA."; exit 1; }
-            if [ "$branch" = machine-stable ] && git rev-list --first-parent origin/main | grep -Fx "$TARGET_SHA" >/dev/null; then
-              trimmed=$(printf '%s' "$REVIEWER" | tr -d '[:space:]')
-              [ -n "$trimmed" ] || { echo "1 agent review is required before promoting main to machine-stable (pass reviewer input). Off-main hotfixes are exempt."; exit 1; }
-            fi
           fi
-          previous=$(bash scripts/check-machine-promotion.sh "$branch" "$TARGET_SHA")
+          previous=$(bash scripts/check-machine-promotion.sh "$branch" "$TARGET_SHA" "$REVIEWER")
           if [ "$previous" = "$TARGET_SHA" ]; then
             echo "$branch is already at $TARGET_SHA."
             exit 0
@@ -82,7 +78,7 @@ jobs:
           BRANCH: ${{ steps.resolve.outputs.branch }}
         run: |
           set -euo pipefail
-          bash scripts/check-machine-promotion.sh "$BRANCH" "$TARGET_SHA" >/dev/null
+          bash scripts/check-machine-promotion.sh "$BRANCH" "$TARGET_SHA" "$REVIEWER" >/dev/null
           git push origin "$TARGET_SHA:refs/heads/$BRANCH"
           {
             printf '### Machine release updated\n\n'

@@ -7342,14 +7342,15 @@ def adopt_signins(who):
 # A machine keeps its own install current. The door (machine/door.mjs, always
 # up on a main runner) starts `agentctl self-update --detach` about every 10
 # minutes. That asks GitHub which commit the machine's release channel is at
-# (the black4-buzz branches `stable` or `staging`, which only the
-# promote-stable workflow moves) and, when it is not the installed one, takes
-# that exact commit's tarball, unpacks only the machine files the release
-# lists (machine/release-files.txt, the same list deploy.sh copies), and runs
-# its setup.sh as deploy.sh does. The commit is recorded only once setup.sh
-# succeeds; a release whose setup failed is tried again after 1, 4, then every
-# 12 hours, and a newer release at once. Running agents keep running, as with
-# deploy.sh: what applies at start reaches each agent at its next restart.
+# (the black4-buzz branches `machine-stable` or `machine-staging`, moved by
+# promote-machine.yml independently of desktop plugin staging) and, when it is
+# not the installed one, takes that exact commit's tarball, unpacks only the
+# machine files the release lists (machine/release-files.txt, the same list
+# deploy.sh copies), and runs its setup.sh as deploy.sh does. The commit is
+# recorded only once setup.sh succeeds; a release whose setup failed is tried
+# again after 1, 4, then every 12 hours, and a newer release at once. Running
+# agents keep running, as with deploy.sh: what applies at start reaches each
+# agent at its next restart.
 #
 # <root>/release.json holds it all: channel ("stable" for ~/workforce,
 # "staging" for any other root; "off" stops it), installed (the commit, or
@@ -7359,6 +7360,10 @@ def adopt_signins(who):
 
 RELEASE_REPO = "joeyblack4/black4-buzz"
 RELEASE_LIST = "machine/release-files.txt"
+RELEASE_BRANCHES = {
+    "stable": "machine-stable",
+    "staging": "machine-staging",
+}
 RELEASE_CHECK_EVERY = 5 * 60          # a check this soon after the last one does nothing
 RELEASE_MAX_BYTES = 32 << 20          # a release tarball is about 1 MB
 RELEASE_SETUP_TIMEOUT = 30 * 60
@@ -7394,19 +7399,32 @@ def release_view():
     return {k: st.get(k) for k in ("channel", "installed", "lastCheck", "lastError")}
 
 
+def release_branch(channel):
+    return RELEASE_BRANCHES.get(channel, channel)
+
+
 def fetch_channel_head(channel, etag=None):
     """The commit the channel's branch is at: (commit, etag), (None, etag)
     when unchanged since `etag` (GitHub answers 304, which costs no rate
     limit). Raises OSError when GitHub cannot say."""
     import urllib.error, urllib.request
-    headers = {"Accept": "application/vnd.github.sha", "User-Agent": "black4-agentctl"}
-    if etag: headers["If-None-Match"] = etag
-    req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/commits/{channel}", headers=headers)
-    try:
+    def _ask(branch, tag):
+        headers = {"Accept": "application/vnd.github.sha", "User-Agent": "black4-agentctl"}
+        if tag: headers["If-None-Match"] = tag
+        req = urllib.request.Request(f"https://api.github.com/repos/{RELEASE_REPO}/commits/{branch}", headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.read(200).decode().strip(), r.headers.get("ETag")
+    branch = release_branch(channel)
+    try:
+        return _ask(branch, etag)
     except urllib.error.HTTPError as e:
         if e.code == 304: return None, etag
+        if e.code == 404 and branch != channel:
+            try: return _ask(channel, None)
+            except urllib.error.HTTPError as fallback_err:
+                raise OSError(f"GitHub answered {fallback_err.code}")
+            except ValueError as fallback_err:
+                raise OSError(str(fallback_err))
         raise OSError(f"GitHub answered {e.code}")
     except ValueError as e:
         raise OSError(str(e))
@@ -7486,8 +7504,10 @@ def self_update(now=None, force=False):
         if st["channel"] == "off": return {"ok": True, "skipped": "self-update is off"}
         if not force and now - (st.get("lastCheck") or 0) < RELEASE_CHECK_EVERY: return {"ok": True, "skipped": "checked recently"}
         st["lastCheck"] = now
+        branch = release_branch(st["channel"])
+        prev_etag = st.get("etag") if st.get("head") and st.get("branch") == branch else None
         try:
-            head, etag = fetch_channel_head(st["channel"], st.get("etag") if st.get("head") else None)
+            head, etag = fetch_channel_head(st["channel"], prev_etag)
         except OSError as e:
             st["lastError"] = f"could not ask GitHub for {st['channel']}: {str(e)[:200]}"
             save_release(st)
@@ -7499,7 +7519,7 @@ def self_update(now=None, force=False):
             st.pop("etag", None)
             save_release(st)
             return {"ok": False, "error": st["lastError"]}
-        st["head"], st["etag"] = head, etag
+        st["branch"], st["head"], st["etag"] = branch, head, etag
         if head == st.get("installed"):
             st["lastError"] = None
             save_release(st)
@@ -7552,6 +7572,7 @@ def note_manual(label):
         try: held, _ = fetch_channel_head(st["channel"])
         except OSError as e: log_line("self-update", f"hand deploy {label}: could not ask GitHub: {str(e)[:200]}")
     st.update({"installed": f"manual {label}", "installedAt": int(time.time()), "lastError": None,
+               "branch": release_branch(st["channel"]) if st["channel"] != "off" else None,
                "heldAt": held if isinstance(held, str) and COMMIT_RE.match(held) else None})
     st.pop("failed", None)
     save_release(st)

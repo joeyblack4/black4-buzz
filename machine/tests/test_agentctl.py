@@ -4504,6 +4504,11 @@ with open(os.path.join(home, "buzz-calls.txt"), "a") as f:
 if sys.argv[1:3] == ["messages", "get"]:
     path = os.path.join(home, "messages.json")
     print(open(path).read() if os.path.exists(path) else "[]")
+elif sys.argv[1:3] == ["dms", "open"]:
+    if os.path.exists(os.path.join(home, "refuse-dm")): sys.exit(1)
+    print(json.dumps({{"event_id": "e" * 64, "accepted": True, "dm_id": "6f1c7c1e-1d5b-4c55-9d43-0c1f0b6a2f10"}}))
+elif sys.argv[1:3] == ["messages", "send"] and os.path.exists(os.path.join(home, "refuse-send")):
+    sys.exit(1)
 elif sys.argv[1:3] == ["messages", "send"]:
     print(json.dumps({{"event_id": "f" * 64, "accepted": True}}))
 elif sys.argv[1:3] == ["users", "set-profile"] and os.path.exists(os.path.join(home, "refuse-profile")):
@@ -5380,6 +5385,95 @@ class SignInEnrollment(Base):
         self.a.start = lambda d: 4242
         self.a.supervise_pass(now=now)
         self.assertEqual(spawned, [d.name])
+
+    # ---- the heads-up before the owner's kept session ends
+
+    def ending(self, names=("Larkspur", "Juniper"), days=4):
+        """Running agents of one owner whose kept session ends in `days`."""
+        self.a.fetch_requires_signin = lambda host: True
+        write_exe(self.a.BIN / "buzz", FAKE_BUZZ_CLI)
+        now = time.time()
+        made = []
+        for name in names:
+            d = self.make_agent()
+            s = self.a.read_settings(d); s["name"] = name; self.a.write_settings(d, s)
+            self.grant_ending(d, int(now) + 7 * 86400)
+            made.append(d)
+        self.a.running = lambda d: 4242
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, int(now) + days * 86400, now=now))
+        return now, made
+
+    def told(self):
+        return [c["argv"] for c in self.buzz_calls() if c["argv"][:2] == ["messages", "send"]]
+
+    def test_the_owner_is_told_once_by_one_agent_before_their_signin_ends(self):
+        now, _ = self.ending()
+        self.assertEqual(self.a.headsup_due(now), ["a" * 64])
+        self.a.tell_signin_ending("a" * 64, now)
+        opened = [c["argv"] for c in self.buzz_calls() if c["argv"][:2] == ["dms", "open"]]
+        self.assertEqual(opened, [["dms", "open", "--pubkey", "a" * 64]], "to the owner only, from one agent")
+        (sent,) = self.told()
+        self.assertEqual(sent[2:4], ["--channel", "6f1c7c1e-1d5b-4c55-9d43-0c1f0b6a2f10"])
+        ends = time.gmtime(int(now) + 4 * 86400)
+        self.assertIn(f"ends on {time.strftime('%B', ends)} {ends.tm_mday}.", sent[5])
+        self.assertIn("your 2 agents will go quiet: Juniper and Larkspur.", sent[5])
+        self.assertIn("choose Renew next to Builderlab sign-in. Doing it once covers them all.", sent[5])
+        self.assertEqual(self.a.headsup_due(now + 2 * 86400), [], "once")
+        self.a.tell_signin_ending("a" * 64, now + 7200)
+        self.assertEqual(len(self.told()), 1)
+        # Renewed: a later end, told again only when that one comes near.
+        self.a.keep_session("a" * 64, SESSION, int(now) + 34 * 86400, now=now)
+        self.assertEqual(self.a.headsup_due(now), [])
+        self.assertEqual(self.a.headsup_due(now + 30 * 86400), ["a" * 64])
+        for path in (self.a.ROOT / "signins" / "headsup").iterdir(): self.assertNotIn(SESSION, path.read_text())
+
+    def test_the_heads_up_waits_for_the_last_five_days(self):
+        now, _ = self.ending(days=6)
+        self.assertEqual(self.a.headsup_due(now), [])
+        self.assertEqual(self.a.headsup_due(now + 86400 + 1), ["a" * 64])
+        self.assertEqual(self.a.headsup_due(now + 6 * 86400), [], "ended: nothing left to warn of")
+
+    def test_the_supervisor_sends_the_heads_up_out_of_band_at_most_hourly(self):
+        now, _ = self.ending()
+        with mock.patch.object(self.a.subprocess, "Popen") as popen:
+            self.a.supervise_pass(now=now)
+            self.a.supervise_pass(now=now + 5)
+            calls = [c for c in popen.call_args_list if "signin-ending" in c[0][0]]
+            self.assertEqual([c[0][0][-2:] for c in calls], [["signin-ending", "a" * 64]])
+            self.assertNotIn(SESSION, json.dumps(calls[0][0][0]) + json.dumps(calls[0][1].get("env")))
+        self.assertEqual(self.a.headsup_due(now + 3601), ["a" * 64], "not sent yet: looked at again")
+
+    def test_a_heads_up_nobody_could_send_is_tried_again_and_a_failed_send_three_times(self):
+        now, made = self.ending()
+        (self.home / "refuse-dm").write_text("")
+        self.a.tell_signin_ending("a" * 64, now)
+        self.assertEqual((self.told(), self.a.headsup_due(now)), ([], ["a" * 64]))
+        (self.home / "refuse-dm").unlink()
+        (self.home / "refuse-send").write_text("")
+        for n in (1, 2, 3):
+            self.assertEqual(self.a.headsup_due(now), ["a" * 64])
+            self.a.tell_signin_ending("a" * 64, now)
+            self.assertEqual(len(self.told()), n, "one agent per try")
+        self.assertEqual(self.a.headsup_due(now), [], "it may have been posted: no more")
+
+    def test_agents_the_ending_does_not_silence_are_not_named_and_do_not_send(self):
+        now, (first, second) = self.ending()
+        self.a.fetch_requires_signin = lambda host: False
+        (self.a.RUN / "signin-required.json").unlink(missing_ok=True)
+        self.a.tell_signin_ending("a" * 64, now)
+        self.assertEqual(self.buzz_calls(), [], "a community that asks for no sign-in")
+        self.a.fetch_requires_signin = lambda host: True
+        (self.a.RUN / "signin-required.json").unlink(missing_ok=True)
+        (first / "fi-renew.json").write_text(json.dumps({"stopped": "invalid_grant"}))
+        other = self.make_agent()
+        s = self.a.read_settings(other); s["auth"][1] = "b" * 64; s["name"] = "Someone else's"; self.a.write_settings(other, s)
+        self.a.running = lambda d: 4242 if d != second else None
+        self.a.tell_signin_ending("a" * 64, now)
+        self.assertEqual(self.told(), [], "a stopped agent cannot send")
+        self.a.running = lambda d: 4242
+        self.a.tell_signin_ending("a" * 64, now)
+        (sent,) = self.told()
+        self.assertIn(f"I ({self.a.read_settings(second)['name']}) will go quiet.", sent[5])
 
     def test_renewing_saves_the_new_grant_and_handles_each_refusal(self):
         d = self.make_agent()

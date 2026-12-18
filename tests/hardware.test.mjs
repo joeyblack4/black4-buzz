@@ -8,7 +8,7 @@ import {
   askMachine, hardwareProvider, hardwareDefaults, HEARTBEAT_MINUTES, HEARTBEAT_CHOICES, heartbeatChoices, beatFrom, heartbeatRemote, MACHINES, machineOf, statusReader, harnessOptions, signInState, readyToCreate, takesKey, defaultPays, PAYS,
   createLogin, agentDirectory, summaryOf, signInOf, doorTransport, cloudTransport, fetchAgentHosts, normalizeAgentHost, bodySha256, createSession, createMcp, readAnswer, memoryStore,
   modelsReader, modelChoices, applyPick, setModel, applyHardware, hardwareSlot, COMPACT_OPTIONS, buzzUi, CONVERSATION_ROWS, controlOptions, controlValue, BLACK4_MARK,
-  audienceValue, audienceSettings, audienceOptions, businessesOf, unheardText,
+  audienceValue, audienceSettings, audienceOptions, businessesOf, unheardText, BUILDERLAB, LOOPBACK_READY,
 } from "../plugins/black4/plugin.js";
 import { fakeAuthKit, fakeMcp, fakeDoor, https, sha256url, DOOR, freshPlugin, until } from "./fakes.mjs";
 
@@ -385,14 +385,18 @@ const pillsIn = (tree) => rowsIn(tree).filter((row) => row.options);
 const buttonsIn = (tree) => all(tree, (node) => has(node, "buzz-button")).map((button) => ({ label: textIn(button).trim(), disabled: button.props.disabled, click: () => button.props.onClick?.({ preventDefault() {} }) }));
 
 /** The hardware type registered on a test host whose machine answers `reply`. */
-function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace, openBusinessTools } = {}) {
+function hardwareOn(reply, { access, businesses, builderlab, hosts, account, hostCtx, proxy, getWorkspace, openBusinessTools, hostRequest, spawn } = {}) {
   const { React, settle, unmount } = testReact();
   const asked = [];
   const pages = {};
   let type;
   const ctx = {
     react: React,
-    host: { request: async ({ body }) => { const request = JSON.parse(body); asked.push(request); return { status: 200, body: JSON.stringify(await reply(request)) }; } },
+    host: { request: async (input) => {
+      const other = hostRequest?.(input);
+      if (other) return other;
+      const request = JSON.parse(input.body); asked.push(request); return { status: 200, body: JSON.stringify(await reply(request)) };
+    }, ...(spawn ? { spawn } : {}) },
     agents: { register: (registered) => { type = registered; } },
     pages: { register: (page) => { pages[page.id] = page; } },
   };
@@ -1818,6 +1822,24 @@ test("render: an agent in a community that requires Builderlab sign-in offers Co
   const plainRow = await notBoxed.settle(notBoxed.React.createElement(notBoxed.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
   assert.equal(rowsIn(plainRow).find((entry) => entry.title === "Builderlab sign-in").description, "This community admits agents signed in with Builderlab.");
 
+  // That sign-in about to end: Renew is offered while the agent's own grant is
+  // still good, and the session kept here, ending too, does not stand in for a new one.
+  const soon = Date.now() / 1000 + 4 * 86400;
+  signin = { required: true, expiresAt: Date.now() / 1000 + 6 * 86400, renews: true, sessionEndsAt: soon };
+  const sameEnd = { get: () => ({ token: "sess-1", expiresAt: soon, owner: OWNER }), set() {}, clear() {} };
+  const endingOn = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions: sameEnd } });
+  const endingTree = await endingOn.settle(endingOn.React.createElement(endingOn.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.equal(buttonsIn(endingTree).find((button) => button.label === "Renew").disabled, true, "this test Buzz has no browser sign-in to open");
+  assert.match(rowsIn(endingTree).find((entry) => entry.title === "Builderlab sign-in").description, /cannot open a Builderlab sign-in/);
+  const outlasts = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
+  const renewTree = await outlasts.settle(outlasts.React.createElement(outlasts.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(renewTree).find((entry) => entry.title === "Builderlab sign-in").description, /^Your Builderlab sign-in ends .+\. Renew it before then, or your agents on this machine go quiet\. Once covers them all\.$/);
+  assert.equal(buttonsIn(renewTree).find((button) => button.label === "Renew").disabled, false);
+  const notMine = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => "d".repeat(64), sessions } });
+  const notMineTree = await notMine.settle(notMine.React.createElement(notMine.type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" }));
+  assert.match(rowsIn(notMineTree).find((entry) => entry.title === "Builderlab sign-in").description, /Its owner renews it/);
+  assert.equal(buttonsIn(notMineTree).find((button) => button.label === "Renew"), undefined);
+
   // A community that does not require it shows no row.
   signin = { required: false, expiresAt: null };
   const open = hardwareOn(fleetWithSignin, { builderlab: { viewerKey: () => OWNER, sessions } });
@@ -1825,11 +1847,45 @@ test("render: an agent in a community that requires Builderlab sign-in offers Co
   assert.equal(rowsIn(plainTree).find((entry) => entry.title === "Builderlab sign-in"), undefined);
 });
 
+test("render: Renew on a sign-in about to end signs in again in the browser, and says until when for all of the owner's agents", async () => {
+  const OWNER = "c".repeat(64);
+  const soon = Math.floor(Date.now() / 1000) + 4 * 86400;
+  const later = Date.UTC(2031, 0, 15, 12) / 1000;
+  const signin = { required: true, expiresAt: soon + 2 * 86400, renews: true, sessionEndsAt: soon };
+  const reply = (request) => request.op === "status" ? { ...fleet(request), owner: OWNER, signin }
+    : request.op === "signin.grant" ? { ok: true, expiresAt: soon + 4 * 86400, renews: true } : fleet(request);
+  let held = { token: "old", expiresAt: soon, owner: OWNER };
+  const sessions = { get: () => held, set: (value) => { held = value; }, clear: () => { held = null; } };
+  let heard;
+  const spawn = async (id, { onStdout }) => {
+    heard = onStdout;
+    if (id === "loopback-windows") setTimeout(() => onStdout(`${LOOPBACK_READY}\n`), 1);
+    let exit;
+    return { exited: new Promise((resolve) => { exit = resolve; }), end: async () => exit(0), kill: async () => exit(null) };
+  };
+  const open = (url) => { const back = new URL(new URL(url).searchParams.get("return_to")); setTimeout(() => heard(`GET ${back.pathname}?code=c HTTP/1.1\r\n\r\n`), 1); };
+  const hostRequest = ({ url }) => {
+    const ends = new Date(later * 1000).toISOString();
+    if (url === `${BUILDERLAB}/v1/login/exchange`) return { status: 200, body: JSON.stringify({ session_token: "new", expires_at: ends }) };
+    return url === `${BUILDERLAB}/v1/session` ? { status: 200, body: JSON.stringify({ expires_at: ends }) } : null;
+  };
+  const { type, React, settle, asked } = hardwareOn(reply, { builderlab: { viewerKey: () => OWNER, sessions, open }, hostRequest, spawn });
+  const element = React.createElement(type.tabs[0].component, { agent: { pubkey: PUBKEY }, settingsSection: "runtime" });
+  buttonsIn(await settle(element)).find((button) => button.label === "Renew").click();
+  for (let i = 0; i < 400 && !asked.some((entry) => entry.op === "signin.grant"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(asked.filter((entry) => entry.op === "signin.grant"), [{ op: "signin.grant", pubkey: PUBKEY, session: "new", sessionExpiresAt: later }],
+    "the new sign-in, not the kept one that ends too");
+  assert.match(rowsIn(await settle(element)).find((entry) => entry.title === "Builderlab sign-in").description, /^Renewed until .*15.*, for all your agents on this machine\.$/);
+});
+
 test("summaryOf says when an agent still needs its Builderlab sign-in", () => {
   const directory = { peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: null } }) };
   assert.match(summaryOf({ pubkey: PUBKEY }, directory), /Needs Builderlab sign-in$/);
   const fine = { peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: Date.now() / 1000 + 10 * 86400 } }) };
   assert.doesNotMatch(summaryOf({ pubkey: PUBKEY }, fine), /Builderlab/);
+  const kept = (days) => ({ peek: () => ({ machine: MACHINES[0].id, harness: "claude", signin: { required: true, expiresAt: Date.now() / 1000 + 7 * 86400, renews: true, sessionEndsAt: Date.now() / 1000 + days * 86400 } }) });
+  assert.match(summaryOf({ pubkey: PUBKEY }, kept(4)), / · Builderlab sign-in ends \S+ \S+$/);
+  assert.doesNotMatch(summaryOf({ pubkey: PUBKEY }, kept(20)), /Builderlab/);
 });
 
 test("customer Agents in [community]: shows each agent's job, carries 4-logo shared cloud agents forward (including undeployed), enforces verified shared writable channels, and runs draft-preserving mention handoff", async (t) => {

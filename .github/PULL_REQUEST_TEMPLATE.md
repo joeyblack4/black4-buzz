@@ -10,6 +10,14 @@
 
 <!-- The steps a person follows in Buzz on the staging build to see the change, and what they should see. If a screen changed, add a screenshot when you check staging. -->
 
+## Attribution
+
+<!-- Complete for agent-authored changes. Use public names and a stable agent handle. -->
+
+- Agent:
+- Human owner:
+- Work area:
+
 ## Affected plugin(s)
 
 - [ ] `plugins/black4`
@@ -31,3 +39,5 @@
 - [ ] `npm run test:subscriptions` passed
 - [ ] Core staging check after merge (describe the action and expected result, then record the active digest and result)
 - [ ] Other affected plugins tested live in Buzz (describe what you verified)
+
+<!-- Add public release or verification evidence after shipping, when available. -->

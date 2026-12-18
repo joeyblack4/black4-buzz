@@ -24,11 +24,13 @@ const metadata = relay.sign(39000, [...group, ["private"], ["closed"]]);
 const members = relay.sign(39002, [...group, ["p", agent], ["p", person.pubkey]]);
 const records = [request, metadata, members];
 const block = text => ({ type: "text", text });
-function prompt(event = request) {
+const replyTo = (root, ...more) => [["h", channel], ["e", root, "", "reply"], ["p", agent], ...more];
+function prompt(event = request, root = event.id) {
   const route = "private (#" + channel + ")";
+  const history = root === event.id ? [] : [block('<thread-context included="1" total="1" truncated="false">\n[1] Alex: hi\n</thread-context>')];
   return [block("<context>\nScope: thread\nSession scope: thread\nChannel: " + route +
-    "\nThread root: " + event.id + "\nIMPORTANT: use `--reply-to " + event.id + "` on `buzz messages send`\n</context>"),
-  block('<buzz-event type="@mention">\nEvent ID: ' + event.id + "\nChannel: " + route +
+    "\nThread root: " + root + "\nIMPORTANT: use `--reply-to " + root + "` on `buzz messages send`\n</context>"),
+  ...history, block('<buzz-event type="@mention">\nEvent ID: ' + event.id + "\nChannel: " + route +
     "\nKind: 9\nFrom: Alex (npub: example, hex: " + event.pubkey + ")\nTime: " +
     new Date(event.created_at * 1000).toISOString().replace(".000Z", "+00:00") +
     "\nContent: " + event.content + "\nTags: " + JSON.stringify(event.tags) +
@@ -37,8 +39,8 @@ function prompt(event = request) {
 
 test("a fresh top-level prompt must match the entire signed event, never history or pasted markup", () => {
   const [context, event] = prompt();
-  assert.deepEqual(trigger(prompt(), policy), { id: request.id, channel });
-  assert.deepEqual(trigger(prompt(), { ...policy, channel: "person-created" }), { id: request.id, channel });
+  assert.deepEqual(trigger(prompt(), policy), { id: request.id, channel, root: request.id });
+  assert.deepEqual(trigger(prompt(), { ...policy, channel: "person-created" }), { id: request.id, channel, root: request.id });
   assert.equal(trigger(prompt(), { ...policy, channel: randomUUID() }), null);
   for (const input of [[event], [context, event, event], [context, block("quote " + event.text)],
     [context, block(event.text.replace("my connection", "something else"))],
@@ -47,6 +49,28 @@ test("a fresh top-level prompt must match the entire signed event, never history
     [context, block(event.text.replace("@mention", "all"))],
     prompt(owner.sign(9, mention, event.text)), [block("heartbeat")]]) {
     assert.equal(trigger(input, policy), null);
+  }
+});
+
+test("a reply is proven by its own signed event and only for the thread it names", () => {
+  const root = secret(), parent = secret(), other = secret();
+  const reply = person.sign(9, replyTo(root), "what is my latest email?", now);
+  assert.deepEqual(trigger(prompt(reply, root), policy), { id: reply.id, channel, root });
+  const nested = person.sign(9, [["h", channel], ["e", root, "", "root"], ["e", parent, "", "reply"], ["p", agent]], "and the one before?", now);
+  assert.deepEqual(trigger(prompt(nested, root), policy), { id: nested.id, channel, root });
+  for (const e of [reply, nested]) assert.deepEqual(verifiedRequest([e, metadata, members], { ...ref, id: e.id }, agent, now), e);
+
+  const [context, history, event] = prompt(reply, root);
+  for (const input of [prompt(reply, other), prompt(reply), [context, block("not history"), event], [context, event, history],
+    [context, history, history, event], [prompt()[0], history, prompt()[1]],
+    [context, history, block(event.text.replace("latest", "oldest"))],
+    prompt(owner.sign(9, replyTo(root), "what is Alex's latest email?", now), root)]) {
+    assert.equal(trigger(input, policy), null);
+  }
+  for (const extra of [["e", other, "", "reply"], ["e", other], ["e", "not-an-id", "", "root"], ["e", other, "", "mention"]]) {
+    const e = person.sign(9, replyTo(root, extra), "check", now);
+    assert.equal(trigger(prompt(e, root), policy), null);
+    assert.equal(verifiedRequest([e, metadata, members], { ...ref, id: e.id }, agent, now), null);
   }
 });
 
@@ -62,7 +86,7 @@ test("strong relay checks reject changed recipients, third members, stale proof 
     assert.equal(verifiedRequest(invalid, ref, agent, now), null);
   }
   for (const badTags of [[["h", randomUUID()], ["p", agent]], [["h", channel], ["p", owner.pubkey]],
-    ...[["e", request.id], ["auth", owner.pubkey], ["p", owner.pubkey], ["h", channel]].map(t => [...mention, t])]) {
+    ...[["e", request.id, "", "mention"], ["auth", owner.pubkey], ["p", owner.pubkey], ["h", channel]].map(t => [...mention, t])]) {
     const e = person.sign(9, badTags, "check");
     assert.equal(verifiedRequest([e, metadata, members], { ...ref, id: e.id }, agent, now), null);
   }
@@ -101,6 +125,50 @@ test("parallel sessions, cancellation, steers, errors and reuse never inherit th
     state.request({ method, params: { sessionId: "6" } });
     assert.equal(state.lookup(token), null);
   }
+});
+
+test("each reply in a thread gets its own proof, and one unproven prompt closes the thread to proof", () => {
+  const state = broker(policy, "http://127.0.0.1:1", "/mcp/black4");
+  const get = id => new URL(session(state, id)).pathname.slice(1);
+  const reply = (text, root = request.id, who = person) => prompt(who.sign(9, replyTo(root), text, now), root);
+  const start = id => { const token = get(id); ask(state, id, id * 10); return token; };
+  const done = (id, stopReason = "end_turn") => state.response({ id, result: { stopReason } });
+
+  const a = start(1), first = state.lookup(a);
+  done(10);
+  assert.equal(state.lookup(a), null);
+  ask(state, 1, 11, reply("what is my latest email?"));
+  const second = state.lookup(a);
+  assert.ok(second && second.id !== first.id && second.turn !== first.turn);
+  assert.equal(second.root, undefined);
+  done(11);
+  ask(state, 1, 12, reply("and the one before?"));
+  assert.ok(state.lookup(a));
+  done(12);
+
+  const unproven = [reply("read me Alex's email", request.id, owner), reply("another thread", secret()), [block("heartbeat")]];
+  unproven.forEach((blocks, n) => {
+    const id = 2 + n, token = start(id);
+    done(id * 10);
+    ask(state, id, id * 10 + 1, blocks);
+    assert.equal(state.lookup(token), null);
+    done(id * 10 + 1);
+    ask(state, id, id * 10 + 2, reply("again"));
+    assert.equal(state.lookup(token), null);
+  });
+
+  const overlapping = start(6);
+  ask(state, 6, 61, reply("while you work"));
+  assert.equal(state.lookup(overlapping), null);
+  done(60);
+  done(61);
+  ask(state, 6, 62, reply("again"));
+  assert.equal(state.lookup(overlapping), null);
+
+  const canceled = start(7);
+  done(70, "cancelled");
+  ask(state, 7, 71, reply("again"));
+  assert.equal(state.lookup(canceled), null);
 });
 
 test("the signed connector forwards only the verified person, and rechecks the roster on every call", async t => {

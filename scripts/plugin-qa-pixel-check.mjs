@@ -20,6 +20,7 @@ writeFileSync(join(dir, "index.html"), `<!doctype html><meta charset="utf-8">
   <div id="marker" style="position:absolute;left:10px;top:10px;width:80px;height:80px;background:rgb(0,200,0)"></div>
   <img id="secret-image" src="${red}" style="position:absolute;left:110px;top:10px;width:80px;height:80px">
   <div id="secret-bg" style="position:absolute;left:210px;top:10px;width:80px;height:80px;background-image:url('${red}');background-size:cover"></div>
+  <div id="scroller" style="position:absolute;left:10px;top:100px;width:80px;height:15px;overflow:auto;display:flex;flex-direction:column;gap:5px"><div style="flex:0 0 15px;background:rgb(255,255,255)"></div><div style="flex:0 0 15px;background:rgb(0,0,255)"></div></div>
   <svg id="secret-vector" style="position:absolute;left:310px;top:10px" width="80" height="80"><rect width="80" height="80" fill="rgb(255,0,0)"/></svg>
 </div>
 <pre id="out">pending</pre>
@@ -28,6 +29,7 @@ writeFileSync(join(dir, "index.html"), `<!doctype html><meta charset="utf-8">
   const out = document.getElementById("out");
   try {
     const root = document.getElementById("root");
+    document.getElementById("scroller").scrollTop = 20;
     await new Promise((r) => setTimeout(r, 200));
     const { clone, report } = qaPrepareCapture(root, { doc: document });
     const box = root.getBoundingClientRect();
@@ -37,13 +39,14 @@ writeFileSync(join(dir, "index.html"), `<!doctype html><meta charset="utf-8">
     const c = document.createElement("canvas"); c.width = img.width; c.height = img.height;
     const g = c.getContext("2d"); g.drawImage(img, 0, 0);
     const px = g.getImageData(0, 0, c.width, c.height).data;
-    let redCount = 0, green = 0, grey = 0;
+    let redCount = 0, green = 0, grey = 0, blue = 0;
     for (let i = 0; i < px.length; i += 4) {
       if (px[i] > 200 && px[i + 1] < 60 && px[i + 2] < 60) redCount++;
       if (px[i] < 60 && px[i + 1] > 150 && px[i + 2] < 60) green++;
+      if (px[i] < 40 && px[i + 1] < 40 && px[i + 2] > 200) blue++;
       if (Math.abs(px[i] - 156) < 8 && Math.abs(px[i + 1] - 163) < 8 && Math.abs(px[i + 2] - 175) < 8) grey++;
     }
-    out.textContent = JSON.stringify({ ok: true, width: c.width, height: c.height, red: redCount, green, grey, report });
+    out.textContent = JSON.stringify({ ok: true, width: c.width, height: c.height, red: redCount, green, grey, blue, report });
   } catch (e) { out.textContent = JSON.stringify({ ok: false, error: String(e && e.message || e) }); }
 </script>`);
 const server = createServer((req, res) => {
@@ -63,8 +66,8 @@ const server = createServer((req, res) => {
       const result = raw ? JSON.parse(raw.replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")) : { ok: false, error: String(error?.message ?? "no output") };
       console.log(JSON.stringify(result));
       // Three placeholders of 80x80 in the spots the media held, beside an intact marker.
-      const pass = result.ok && result.red === 0 && result.green > 5000 && result.grey > 3 * 5000;
-      console.log(pass ? "PASS: red media gone, placeholders in place, green marker visible" : "FAIL");
+      const pass = result.ok && result.red === 0 && result.green > 5000 && result.grey > 3 * 5000 && result.blue > 600;
+      console.log(pass ? "PASS: red media gone, placeholders in place, green marker visible, scrolled content drawn" : "FAIL");
       process.exit(pass ? 0 : 1);
     });
 });

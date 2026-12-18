@@ -9,7 +9,7 @@ import { spawn as spawnChild, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import { BUILDERLAB, LOOPBACK_READY, NEEDS_SIGNIN_TEXT, builderlabLogin, builderlabSessions, connectSignin, enrollAgent, hardwareProvider, loopbackFor, signinRenewer, signinNeed, MACHINES } from "../plugins/black4/plugin.js";
+import { BUILDERLAB, LOOPBACK_READY, NEEDS_SIGNIN_TEXT, builderlabLogin, builderlabSessions, connectSignin, enrollAgent, hardwareProvider, loopbackFor, signinEnding, signinRenewer, signinNeed, MACHINES } from "../plugins/black4/plugin.js";
 
 const ENDS = "2027-01-02T00:00:00Z";
 const b64url = (buffer) => Buffer.from(buffer).toString("base64url");
@@ -103,6 +103,16 @@ test("signinNeed: nothing where sign-in is not required or the grant is good; co
   assert.equal(signinNeed({ required: true, expiresAt: t - 1 }, t), "connect", "ended");
   assert.equal(signinNeed({ required: true, expiresAt: t + 2 * 86400 }, t), "renew");
   assert.equal(signinNeed({ required: true, expiresAt: t + 4 * 86400 }, t), null);
+});
+
+test("signinEnding: from five days before the owner's own sign-in ends, while the machine renews with it; the row then offers Renew", () => {
+  const t = 1_000_000;
+  const good = { required: true, expiresAt: t + 7 * 86400, renews: true, sessionEndsAt: t + 4 * 86400 };
+  assert.equal(signinEnding(good, t), t + 4 * 86400);
+  assert.equal(signinNeed(good, t), "renew", "though the agent's own grant is good for a week");
+  const early = { ...good, sessionEndsAt: t + 6 * 86400 };
+  assert.deepEqual([signinEnding(early, t), signinNeed(early, t)], [null, null]);
+  for (const none of [null, { ...good, required: false }, { ...good, renews: false }, { ...good, sessionEndsAt: null }]) assert.equal(signinEnding(none, t), null);
 });
 
 test("the stored session belongs to the Buzz identity that signed in, and ends when it ends", () => {
@@ -313,4 +323,24 @@ test("connectSignin uses the kept session, falls back to the browser when it is 
   assert.deepEqual([sent, logins.length, held.token, held.owner], [["old", "new"], 1, "new", ME]);
   held = null;
   await assert.rejects(connectSignin({ ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions }), /cannot open a Builderlab sign-in/);
+});
+
+test("connectSignin renewing a sign-in about to end: a kept session ending too is passed over for the browser; one that outlasts it is used", async () => {
+  const ME = "a".repeat(64);
+  const soon = Math.floor(Date.now() / 1000) + 3 * 86400;
+  const later = soon + 27 * 86400;
+  const sent = [];
+  const ask = async (machine, request) => { sent.push([request.session, request.sessionExpiresAt]); return { ok: true, expiresAt: 2e9, renews: true }; };
+  let held = { token: "old", expiresAt: soon, owner: ME };
+  const sessions = { get: () => held, set: (value) => { held = value; }, clear: () => { held = null; } };
+  const logins = [];
+  const login = async () => { logins.push(1); return { token: "new", expiresAt: later }; };
+  const options = { ask, machine: MACHINES[0], pubkey: "p", me: ME, sessions, login };
+  await connectSignin({ ...options, ending: true });
+  assert.deepEqual([sent, logins.length, held.token], [[["new", later]], 1, "new"]);
+  await connectSignin({ ...options, ending: true });
+  assert.deepEqual([sent.length, logins.length], [2, 1], "the new one needs no second sign-in");
+  held = { token: "old", expiresAt: soon, owner: ME };
+  await assert.rejects(connectSignin({ ...options, ending: true, login: async () => { throw new Error("Cancelled."); } }), /Cancelled/);
+  assert.equal(held.token, "old", "a sign-in given up on loses nothing");
 });

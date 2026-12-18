@@ -40,8 +40,9 @@ npm run test:subscriptions     # subscription plugin unit tests
 Keep local builds and tests in the checkout. For Core, put the reproduction
 steps in the PR. Test the merged change on **staging** using the pinned
 download in the run summary. Confirm the active revision and repeat the
-original action in Buzz before requesting production approval. For other
-plugins, include your live verification results with the PR.
+original action in Buzz, and get one independent agent review before promoting
+to production (hotfixes are exempt). For other plugins, include your live
+verification results with the PR.
 
 ## Security & design rules
 
@@ -78,15 +79,18 @@ desktop app. Follow these rules when changing them:
 ## How merged changes reach users
 
 1. Open a PR against `main` using the PR template.
-2. Public plugin changes and changes to shared code or release workflows
-   need one approval from a maintainer listed in
-   [CODEOWNERS](.github/CODEOWNERS) on a GitHub account other than the author's.
-   Staff-only changes can merge once required checks pass. Maintainers
-   approve CI on first-time fork PRs.
+2. **No human review is required to merge to `main` (staging).** Once required
+   checks (`check`, `check-windows`, `manifest-guard`) pass, merge directly to
+   `main`. Maintainers only need to approve CI on first-time fork PRs.
 3. On `main`, successful Linux and Windows checks automatically stage Core
    changes. Share the staging link in the originating thread and verify it
-   in Buzz. Follow the [release steps](docs/managed-plugin-releases.md#release-a-plugin-change)
-   for production approval and promotion of the tested files.
+   in Buzz.
+4. **Before promoting staging to production** (`promote-stable.yml` or regular
+   `promote-machine.yml`), get **1 independent agent review** and pass that
+   sign-off in the workflow's `reviewer` input. **Production hotfixes**
+   (`hotfix-stable.yml` and off-main `machine-stable` hotfixes) are exempt so
+   urgent customer unblocks ship immediately. Follow the
+   [release steps](docs/managed-plugin-releases.md#release-a-plugin-change).
 
 ## Credit agent contributions
 
@@ -98,8 +102,8 @@ and internal links out of the PR.
 Credit the agent in the commit authorship or with a `Co-authored-by` trailer.
 When an agent writes a review on a maintainer's behalf, include separate
 `Review-agent: Name (stable-handle)` and `Review-owner: Maintainer name`
-lines in the review body. GitHub applies the code-owner rule to the
-signed-in GitHub account.
+lines in the review body. GitHub records the review under the signed-in
+GitHub account.
 
 When an agent merges a PR, include `Merge-agent: Name (stable-handle)` on
 its own line in the merge commit body. With the GitHub CLI, include that line
@@ -116,4 +120,4 @@ Members with repository write access can push a topic branch and run
 **Open an agent pull request** from Actions on `main`. The Black 4
 Developers app opens the PR and the body records the requester alongside the
 agent's credit. The job uses a short-lived token limited to PR access in this
-repository. The same code-owner review and promotion rules apply.
+repository. The same CI and production promotion rules apply.

@@ -1,0 +1,344 @@
+// ---- Black 4 Company: people, who asked to join, and what each role can do ----
+// Drawn only with the Buzz UI kit: zero className, zero style, zero raw controls.
+
+/** What every part of Company asks and says the same way. `state` holds the change under way and its notice. */
+function companyParts(React) {
+  const h = React.createElement, ui = buzzUi(React);
+  const small = (label, onClick, props = {}) => h(ui.Button, { size: "sm", variant: "outline", ...props, onClick }, label);
+  /** A change that reaches people or their agents, said back before it happens. If it fails, it stays open and says why. */
+  const Confirm = ({ title, lines = [], yes, no = "Cancel", danger = false, state, loading, onYes, onNo }) => {
+    const busy = !!state.busy;
+    return h(ui.Notice, { title }, h(ui.Stack, { gap: 2 }, ...lines.filter(Boolean).map((line, i) => h(React.Fragment, { key: i }, ui.Line(line))),
+      h(Problem, { state }),
+      h(ui.Actions, null, small(yes, onYes, { variant: danger ? "destructive" : "prominent", disabled: busy, loading }), small(no, onNo, { variant: "ghost", disabled: busy }))));
+  };
+  const Problem = ({ state }) => state.notice?.tone === "problem" ? h(ui.Failure, { message: state.notice.text }) : null;
+  return { small, Confirm, Problem };
+}
+
+/** `parts`: the sections that aren't people. Each has `View`, `head(place)` for the places inside it,
+ * `load(businessId, place)` and `dismiss(businessId)`. */
+function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+  const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
+  const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
+  const ToolPicker = companyToolPicker(React), PersonAccess = companyPersonAccess(React, store, { staff, viewerEmail });
+  // No badge on these: it would cover the one letter they hold.
+  const face = (name) => h(ui.Avatar, { name, size: "small" });
+
+  const roleChip = (slug, label) => {
+    const tone = slug === "business-admin" ? "purple" : slug === "business-reviewer" ? "blue" : slug === "business-teammate" ? "green" : undefined;
+    return h(ui.Chip, { label, tone });
+  };
+
+  function Waiting({ businessId, state, open }) {
+    const requests = companyPending(state.requests);
+    if (state.requestsError) return h(ui.Failure, { message: state.requestsError, retry: () => store.load(businessId) });
+    if (!requests.length) return null;
+    return h(ui.Stack, { gap: 2 },
+      ...requests.map((r) => h(ui.Callout, {
+        key: r.id,
+        tone: "attention",
+        mark: face(r.email),
+        eyebrow: `Asked to join · ${reviewsTabFormatAge(r.askedAt)}`,
+        title: r.email,
+        detail: r.note?.trim() ? `“${r.note.trim()}”` : "Invite or decline this access request.",
+        onOpen: () => open({ request: r.id }),
+      })));
+  }
+
+  function PeopleList({ businessId, state, list, open }) {
+    const [query, setQuery] = React.useState("");
+    const [filter, setFilter] = React.useState("all");
+    const wanted = query.trim().toLowerCase();
+    const match = (...words) => !wanted || words.some((word) => String(word ?? "").toLowerCase().includes(wanted));
+    const agents = companyAgents(state.access, state.bindings);
+    const pendingRequests = companyPending(state.requests);
+    const people = list.people.filter((p) => (filter === "all" || (filter === "admins" && p.role === "business-admin")) && match(p.name, p.email, p.roleName, p.jobTitle));
+    const invited = (filter === "all" || filter === "invited") ? list.invited.filter((i) => match(i.email, i.roleName, i.jobTitle)) : [];
+    const shownAgents = (filter === "all" || filter === "agents") ? agents.filter((a) => match(a.label, a.principalEmail, a.worksFor, a.agentKey)) : [];
+    if (!list.people.length && !list.invited.length && !agents.length) {
+      return h(ui.Stack, { gap: 4 }, h(Waiting, { businessId, state, open }),
+        h(ui.EmptyState, { glyph: "people", title: "Nobody from the company is here yet", frame: "none", description: "Invite its first Admin. They can invite everyone else.",
+          action: h(ui.Button, { variant: "prominent", onClick: () => open({ view: "invite" }) }, "Invite someone") }));
+    }
+    const showFilters = list.people.length + list.invited.length + agents.length > 0;
+    const filterItems = [
+      { value: "all", label: "All" },
+      { value: "admins", label: `Admins (${list.people.filter((p) => p.role === "business-admin").length})` },
+      ...(list.invited.length ? [{ value: "invited", label: `Invited (${list.invited.length})` }] : []),
+      ...(agents.length ? [{ value: "agents", label: `Agents (${agents.length})` }] : []),
+    ];
+    return h(ui.Stack, { gap: 4 },
+      // With only people here, the list's own count says it.
+      !wanted && pendingRequests.length + list.invited.length + agents.length ? h(ui.SignalSummary, {
+        label: "Company directory",
+        items: [
+          { tone: "attention", label: "Asked to join", count: pendingRequests.length },
+          { tone: "good", label: "People", count: list.people.length },
+          { tone: "moving", label: "Invited", count: list.invited.length },
+          { tone: "ready", label: "Agents", count: agents.length },
+        ],
+      }) : null,
+      h(Waiting, { businessId, state, open }),
+      showFilters && filterItems.length > 2
+        ? h(ui.SegmentedField, { label: "Show", value: filterItems.some((item) => item.value === filter) ? filter : "all", items: filterItems, onChange: setFilter })
+        : null,
+      list.people.length + list.invited.length + agents.length > 8 ? h(ui.SearchField, { label: "Find a person", placeholder: "Find a person or agent", value: query, onChange: setQuery }) : null,
+      people.length ? h(ui.ListGroup, { label: filter === "admins" ? "Admins" : "People", count: people.length }, ...people.map((p) => h(ui.SelectRow, { key: p.id,
+        avatar: face(p.name),
+        title: p.you ? `${p.name} (you)` : p.name,
+        subtitle: [p.jobTitle, p.leaving ? p.roleName : p.seen].filter(Boolean).join(" · "), meta: p.leaving ? h(ui.SignalPill, { tone: "attention" }, "Being removed") : roleChip(p.role, p.roleName), quiet: p.leaving, onOpen: () => open({ person: p.id }) }))) : null,
+      invited.length ? h(ui.ListGroup, { label: "Invited", count: invited.length }, ...invited.map((i) => h(ui.SelectRow, { key: i.id,
+        avatar: face(i.email),
+        title: i.email, subtitle: i.status === "expired" ? `${i.roleName} · Send it again for a new link` : i.words,
+        meta: i.status === "expired" ? h(ui.SignalPill, { tone: "attention" }, "Expired") : roleChip(i.role, i.roleName),
+        onOpen: () => open({ invitation: i.id }) }))) : null,
+      shownAgents.length ? h(ui.ListGroup, { label: "Agents", count: shownAgents.length }, ...shownAgents.map((a) => h(ui.SelectRow, { key: a.agentKey,
+        avatar: h(ui.Marked, { tone: a.inEffect ? "ready" : "off", label: a.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: a.label })),
+        title: a.label, subtitle: [a.worksFor === "team" ? "Team seat" : a.principalEmail ? `Works for ${a.principalEmail}` : "Agent", a.lastUsedAt ? `Active ${reviewsTabFormatAge(a.lastUsedAt)}` : null].filter(Boolean).join(" · "),
+        meta: h(ui.Chip, { label: companyToolWords(a.tools, companyTools(state.access)), tone: a.tools?.all ? "blue" : undefined }),
+        onOpen: () => open({ agent: a.agentKey }) }))) : null,
+      wanted && !people.length && !invited.length && !shownAgents.length ? ui.Caption(`Nobody matches “${query.trim()}”.`) : null,
+      !wanted && filter !== "all" && !people.length && !invited.length && !shownAgents.length ? ui.Caption("Nothing in this view.") : null,
+      ui.Line("Black 4's own team runs the account with you and always has access."));
+  }
+
+  function Invite({ businessId, state, list, request, open, onDraft }) {
+    const [text, setText] = React.useState(request?.email ?? ""), [jobTitle, setJobTitle] = React.useState("");
+    const [role, setRole] = React.useState(list.hasAdmin ? null : "business-admin"), [tools, setTools] = React.useState({ all: false, allowed: [], readOnly: [], warehouseOnly: [] });
+    const [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy, known = companyTools(state.access);
+    const emails = request ? { valid: [companyEmail(request.email)], invalid: [] } : companyEmails(text);
+    const problem = companyInviteProblem(list, emails, request?.email);
+    const draft = request ? !!role || !!jobTitle.trim() : !!text.trim() || !!jobTitle.trim();
+    React.useEffect(() => { onDraft(draft); return () => onDraft(false); }, [draft]);
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const change = (set) => (value) => { setAsking(null); set(value); };
+    const decline = async () => { if ((await store.decline(businessId, request)).ok) open({}, { keepNotice: true }); };
+    const send = async () => {
+      const result = await store.invite(businessId, { emails: emails.valid, role, tools, jobTitle, request });
+      if (result.ok) return open({}, { keepNotice: true });
+      setAsking(null);
+      // Only the ones that didn't go stay in the form, so sending again never repeats one that did.
+      if (!request && result.failed.length) setText(result.failed.map((f) => f.email).join("\n"));
+    };
+    const who = emails.valid.join(", "), chosen = companyRole(role);
+    return h(ui.Stack, { gap: 4 },
+      request ? h(ui.Group, null, h(ui.Row, { icon: face(request.email), title: request.email, description: request.note?.trim() ? `“${request.note.trim()}”` : `Asked to join ${reviewsTabFormatAge(request.askedAt)}` }))
+        : h(ui.TextField, { label: "Email", rows: 2, value: text, disabled: busy, placeholder: "name@company.com", autoFocus: true, onChange: change(setText),
+            description: "Add several by putting a comma between them.", error: asking || !/[\s,;]$|\.[a-z]{2,}$/i.test(text) ? undefined : problem ?? undefined }),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role", subtitle: list.hasAdmin ? undefined : "The first person at a company should be an Admin." }),
+        h(ui.ChoiceCards, { label: "Role", value: role, disabled: busy, onChange: change(setRole), options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })) })),
+      h(ToolPicker, { tools: known, value: tools, onChange: change(setTools), disabled: busy, mine: companyMyLevels(state.access, viewerEmail, staff), unread: "Black 4 couldn't read your tools just now. You can give them tools after they join." }),
+      h(ui.TextField, { label: "Job title", optional: true, rows: 1, maxLength: 120, value: jobTitle, disabled: busy, placeholder: "Store manager", onChange: change(setJobTitle), description: "Helps agents pitch their answers. It never changes what they can do." }),
+      asking === "decline"
+        ? h(Confirm, { title: `Decline ${request.email}?`, lines: ["They won't be told. They can ask again."], yes: "Decline", no: "Go back", state, loading: state.busy === `decline:${request.id}`, onYes: decline, onNo: () => ask(null) })
+        : asking && chosen && !problem
+        ? h(Confirm, { title: emails.valid.length === 1 ? `Invite ${who} as ${chosen.a}?` : `Invite ${emails.valid.length} people as ${chosen.name}s?`,
+            lines: [emails.valid.length === 1 ? null : `${who}.`, chosen.summary, `Tools: ${companyToolWords(tools, known)}.`, `Black 4 emails ${emails.valid.length === 1 ? "them" : "each of them"} an invitation to ${businessName}. It works for 7 days.`],
+            yes: emails.valid.length === 1 ? "Send invitation" : "Send invitations", no: "Go back", state, loading: state.busy === "invite", onYes: send, onNo: () => ask(null) })
+        : h(ui.Stack, { gap: 2 }, h(Problem, { state }), h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy || !chosen || !emails.valid.length || !!problem, onClick: () => ask("invite") }, "Continue"),
+            request ? h(ui.Button, { variant: "ghost", disabled: busy, onClick: () => ask("decline") }, "Decline") : null,
+            !chosen && emails.valid.length ? ui.Caption("Choose a role first.") : null)));
+  }
+
+  function JobTitle({ businessId, state, person, onDraft }) {
+    const [title, setTitle] = React.useState(person.jobTitle ?? ""), busy = !!state.busy, changed = title.trim() !== (person.jobTitle ?? "");
+    React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
+    return h(ui.Stack, { gap: 2 },
+      h(ui.TextField, { label: "Job title", optional: true, rows: 1, maxLength: 120, value: title, disabled: busy, placeholder: "Store manager", onChange: setTitle, description: "Helps agents pitch their answers. It never changes what they can do." }),
+      changed ? h(ui.Actions, null, small("Save job title", () => { void store.setJobTitle(businessId, person, title); }, { disabled: busy, loading: state.busy === `title:${person.id}` }), small("Undo", () => setTitle(person.jobTitle ?? ""), { variant: "ghost", disabled: busy })) : null);
+  }
+
+  function Person({ businessId, state, person, open, onDraft }) {
+    const [role, setRole] = React.useState(null), [removing, setRemoving] = React.useState(false);
+    const busy = !!state.busy, next = role && role !== person.role ? companyRole(role) : null;
+    const tools = companyMemberTools(state.access, person.userId);
+    const remove = async () => { const result = await store.remove(businessId, person); if (result.ok) open({}, { keepNotice: true }); };
+    const fresh = (nextRole, nextRemoving) => { store.dismiss(businessId); setRole(nextRole); setRemoving(nextRemoving); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.StatusHeader, {
+        mark: face(person.name),
+        title: person.name === person.email ? person.email : `${person.name}${person.you ? " (you)" : ""}`,
+        status: roleChip(person.role, person.roleName),
+        detail: [person.name === person.email ? null : person.email, person.jobTitle, person.seen].filter(Boolean).join(" · "),
+      }),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "Role" }),
+        !person.editable || person.onlyAdmin
+          ? ui.Paragraph(`${person.roleName}. ${companyRole(person.role)?.summary ?? ""} ${person.you ? "You can't change your own role. Another Admin can." : person.onlyAdmin ? "They're the only Admin, so make someone else an Admin first." : ""}`.trim())
+          : h(ui.ChoiceCards, { label: `${person.name}'s role`, value: role ?? person.role, disabled: busy, options: COMPANY_ROLES.map((r) => ({ id: r.id, title: r.name, description: r.summary })),
+              onChange: (id) => fresh(id, false) }),
+        next ? h(Confirm, { title: `Make ${person.name} ${next.a}?`, lines: [`They're ${companyRole(person.role)?.a ?? "without a role"} now.`, `They can: ${next.can}`, next.cannot ? `They can't: ${next.cannot}` : null],
+          yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
+      !person.editable ? null : h(JobTitle, { key: person.jobTitle ?? "", businessId, state, person, onDraft }),
+      person.leaving ? null : h(ui.Group, null,
+        h(ui.SwitchRow, {
+          label: "Can build agents",
+          description: person.role === "business-admin"
+            ? "Admins can always set up their own assistant in Buzz."
+            : "Lets them set up their own assistant in Buzz. Setting one up for the team still needs an Admin.",
+          checked: person.role === "business-admin" || !!person.buildAgents,
+          disabled: busy || !person.editable || person.role === "business-admin",
+          onCheckedChange: (checked) => { void store.setBuildAgents(businessId, person, checked); },
+        })),
+      person.leaving ? null : h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: person.you ? "Tools you can use" : "Tools they can use", subtitle: person.you ? "Your agents get the same access you do." : "Their agents get the same access they do." }),
+        !tools ? ui.Line("Black 4 couldn't read these tools just now.") : !tools.total ? ui.Line("No tools are connected yet.") : !tools.given.length ? ui.Line("No tools yet.")
+          : h(ui.Group, null, ...tools.given.map((tool) => h(ui.Row, { key: tool.id, title: tool.label, trailing: ui.Value(tool.words) }))),
+        h(ui.Actions, null, small("Change tools and data", () => open({ person: person.id, view: "tools" })))),
+      !person.editable || person.onlyAdmin ? null : removing
+        ? h(Confirm, { title: `Remove ${person.name} from ${businessName}?`, lines: [`${person.name === person.email ? "They" : `${person.email}`} and their agents lose access right away. Jobs they set up keep running.`], yes: "Remove", no: "Keep them", danger: true, state,
+            loading: state.busy === `remove:${person.id}`, onYes: remove, onNo: () => fresh(null, false) })
+        : h(ui.Actions, null, small("Remove from company", () => fresh(null, true), { variant: "ghost", disabled: busy })));
+  }
+
+  function Invitation({ businessId, state, invitation, open }) {
+    const [asking, setAsking] = React.useState(null);
+    const busy = !!state.busy;
+    const ask = (next) => { store.dismiss(businessId); setAsking(next); };
+    const finish = async (work) => { const result = await work; if (result.ok) open({}, { keepNotice: true }); };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.StatusHeader, {
+        mark: face(invitation.email),
+        title: invitation.email,
+        status: h(ui.SignalPill, { tone: invitation.status === "expired" ? "attention" : "moving" }, invitation.status === "expired" ? "Expired" : "Invited"),
+        detail: [invitation.jobTitle, invitation.words].filter(Boolean).join(" · "),
+      }),
+      h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "When they join" }),
+        h(ui.Group, null, h(ui.Row, { title: "Role", description: companyRole(invitation.role)?.summary, trailing: ui.Value(invitation.roleName) }),
+          h(ui.Row, { title: "Tools", description: companyToolWords(invitation.tools, companyTools(state.access)) }))),
+      asking === "resend" ? h(Confirm, { title: `Send ${invitation.email} their invitation again?`, lines: [`They'll join as ${companyRole(invitation.role)?.a ?? "a member"}.`], yes: "Send again", state, loading: state.busy === `resend:${invitation.id}`,
+          onYes: () => finish(store.resend(businessId, invitation)), onNo: () => ask(null) })
+        : asking === "cancel" ? h(Confirm, { title: `Cancel ${invitation.email}'s invitation?`, lines: ["The link in their email stops working. You can invite them again."], yes: "Cancel invitation", no: "Keep it", danger: true, state, loading: state.busy === `cancel:${invitation.id}`,
+          onYes: () => finish(store.cancelInvitation(businessId, invitation)), onNo: () => ask(null) })
+        : h(ui.Actions, null, invitation.canResend ? small("Send again", () => ask("resend"), { disabled: busy }) : null, small("Cancel invitation", () => ask("cancel"), { variant: "ghost", disabled: busy })));
+  }
+
+  function AgentDetail({ businessId, state, agent, open, onDraft }) {
+    const tools = companyTools(state.access);
+    const saved = companyToolSelection(agent.tools, tools);
+    const [toolDraft, setTools] = React.useState(null);
+    const [removing, setRemoving] = React.useState(false);
+    const chosen = toolDraft ?? saved;
+    const changed = !companySameTools(chosen, saved);
+    const busy = !!state.busy;
+    const mine = companyMyLevels(state.access, viewerEmail, staff);
+    React.useEffect(() => { onDraft(changed); return () => onDraft(false); }, [changed]);
+    const save = async () => {
+      const result = await store.setAgentTools(businessId, agent, chosen);
+      if (result.ok) setTools(null);
+    };
+    const removeSeat = async () => {
+      const result = await store.unseatAgent(businessId, agent);
+      if (result.ok) open({}, { keepNotice: true });
+    };
+    return h(ui.Stack, { gap: 4 },
+      h(ui.StatusHeader, {
+        mark: h(ui.Marked, { tone: agent.inEffect ? "ready" : "off", label: agent.inEffect ? "Active agent" : "Pending" }, h(ui.GlyphTile, { glyph: "sparkles", tone: "purple", label: agent.label })),
+        title: agent.label,
+        status: h(ui.SignalPill, { tone: agent.inEffect ? "ready" : "off" }, agent.worksFor === "team" ? "Team seat" : "Person agent"),
+        detail: [agent.worksFor === "team" ? "Dedicated team seat" : agent.principalEmail ? `Works for ${agent.principalEmail}` : "Agent", agent.lastUsedAt ? `Active ${reviewsTabFormatAge(agent.lastUsedAt)}` : null].filter(Boolean).join(" · "),
+      }),
+      h(ToolPicker, { title: "Tools this agent can use", subtitle: "Changes take effect on its next request.", tools, value: chosen, onChange: setTools, disabled: busy, mine, allowReports: false }),
+      h(Problem, { state }),
+      changed ? h(ui.Actions, null,
+        h(ui.Button, { variant: "prominent", disabled: busy, loading: state.busy === `agent-tools:${agent.agentKey}`, onClick: save }, "Save tools"),
+        small("Cancel", () => setTools(null), { variant: "ghost", disabled: busy })) : null,
+      agent.seated ? (removing
+        ? h(Confirm, { title: `Remove ${agent.label}'s seat?`, lines: ["Its next request will be refused and its seat account removed."], yes: "Remove seat", no: "Keep it", danger: true, state,
+            loading: state.busy === `unseat:${agent.agentKey}`, onYes: removeSeat, onNo: () => { store.dismiss(businessId); setRemoving(false); } })
+        : h(ui.Actions, null, small("Remove seat", () => { store.dismiss(businessId); setRemoving(true); }, { variant: "ghost", disabled: busy }))) : null);
+  }
+
+  function Roles({ list }) {
+    const ROLE_LOOK = {
+      "business-admin": { glyph: "lock", tone: "purple", accent: "purple" },
+      "business-reviewer": { glyph: "circleCheck", tone: "blue", accent: "blue" },
+      "business-teammate": { glyph: "people", tone: "green", accent: "green" },
+      "business-viewer": { glyph: "search", tone: undefined, accent: undefined },
+    };
+    return h(ui.Stack, { gap: 4 },
+      ui.Paragraph("Everyone at the company has one role. Their agents can never do more than they can."),
+      h(ui.CardGrid, { label: "Company roles", min: "16rem", fit: true },
+        ...COMPANY_ROLES.map((role) => {
+          const count = list?.people.filter((p) => p.role === role.id).length;
+          const look = ROLE_LOOK[role.id] ?? {};
+          return h(ui.InfoCard, {
+            key: role.id,
+            glyph: look.glyph,
+            tone: look.tone,
+            accent: look.accent,
+            title: role.name,
+            lead: role.summary,
+            badge: count ? h(ui.Chip, { label: toolsPlural(count, "person", "people"), tone: look.tone }) : undefined,
+          },
+            ui.Line(`Can: ${role.can}`), role.cannot ? ui.Line(`Can't: ${role.cannot}`) : null);
+        })),
+      ui.Line("Which tools someone can use is set for each person, whatever their role."));
+  }
+
+  function People({ businessId, state, place, open, openExternal, onDraft }) {
+    const list = companyPeople(state.access, viewerEmail);
+    if (!list) return state.error ? null : h(ui.Skeleton, { layout: "list" });
+    if (!state.access.binding) {
+      return h(ui.EmptyState, { glyph: "people", title: "Company sign-in isn't set up yet", frame: "none",
+        description: staff ? `Set it up, then invite ${businessName}'s first Admin. Nobody is emailed yet.` : "Ask Black 4 to turn it on, then you can invite people.",
+        action: staff ? h(ui.Button, { variant: "prominent", disabled: !!state.busy, loading: state.busy === "setup", onClick: () => store.setUp(businessId) }, "Set up company sign-in") : undefined });
+    }
+    const shared = { businessId, state, list, open, openExternal };
+    const gone = (title) => h(ui.EmptyState, { title, frame: "none", action: small("All people", () => open({})) });
+    if (place.view === "invite") return h(Invite, { ...shared, request: null, onDraft });
+    if (place.request) {
+      const request = companyPending(state.requests).find((r) => r.id === place.request);
+      return request ? h(Invite, { key: request.id, ...shared, request, onDraft }) : !state.requests && !state.requestsError ? h(ui.Skeleton, { layout: "list" }) : gone("This request has been answered");
+    }
+    if (place.person) {
+      // Tools names people by their account, everything here by their seat at the company.
+      const person = list.people.find((p) => p.id === place.person || p.userId === place.person);
+      return person ? h(place.view === "tools" && !person.leaving ? PersonAccess : Person, { key: person.id, ...shared, person, onDraft }) : gone("This person isn't in the company any more");
+    }
+    if (place.invitation) {
+      const invitation = list.invited.find((i) => i.id === place.invitation);
+      return invitation ? h(Invitation, { key: invitation.id, ...shared, invitation }) : gone("This invitation isn't open any more");
+    }
+    if (place.agent) {
+      const agent = companyAgents(state.access, state.bindings).find((a) => a.agentKey === place.agent);
+      return agent ? h(AgentDetail, { key: agent.agentKey, ...shared, agent, onDraft }) : gone("This agent isn't in the company any more");
+    }
+    return h(PeopleList, shared);
+  }
+
+  function CompanyView({ businessId, params = {}, openExternal, openTab, copyText, registerCommands }) {
+    useStore();
+    const state = store.stateOf(businessId);
+    const [place, setPlace] = React.useState(() => companyPlace(params, manage));
+    const [draft, setDraft] = React.useState(false);
+    const section = place.section ?? "people", part = parts[section];
+    React.useEffect(() => { if (manage) void store.load(businessId); }, [businessId]);
+    React.useEffect(() => { void part?.load(businessId, place); }, [businessId, section, place.brand]);
+    React.useEffect(() => {
+      if (!registerCommands) return undefined;
+      registerCommands({ editing: draft, getParams: () => place });
+      return () => registerCommands(null);
+    }, [registerCommands, place, draft]);
+    const open = (next, { keepNotice = false } = {}) => { if (!keepNotice) (part ?? store).dismiss(businessId); setPlace(next); };
+    const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent
+      ? { title: place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite", ...(place.person && place.view === "tools" ? { back: "Person", to: { person: place.person } } : { back: "People", to: {} }) } : null;
+    const ready = !!state.access?.binding, notice = state.notice;
+    // Someone who can't manage people gets no empty People tab.
+    const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
+    return h(React.Fragment, null,
+      h(ui.PanelHeader, inside ? { title: inside.title, hideTrailing: draft, navigation: h(ui.BackButton, { label: inside.back, onClick: () => open(inside.to) }) }
+        : { title: "Company", glyph: "people", actions: manage && ready && section === "people" ? small("Invite", () => open({ view: "invite" })) : undefined }),
+      inside || tabs.length < 2 ? null : h(ui.Toolbar, { flush: true }, h(ui.Tabs, { label: "Company", value: section, items: tabs.map((s) => ({ value: s.id, label: s.label })),
+        onChange: (id) => open(id === "people" ? {} : { section: id }) })),
+      // Each place starts at its top, where what just happened is said. A failure inside one is said beside its button.
+      h(ui.PanelBody, { key: JSON.stringify(place), narrow: true }, part ? h(part.View, { businessId, place, open, openTab, openExternal, copyText, onDraft: setDraft }) : h(ui.Stack, { gap: 4 },
+        !notice || (inside && notice.tone === "problem") ? null : notice.tone === "problem" ? h(ui.Failure, { message: notice.text, retry: () => store.dismiss(businessId), retryLabel: "Dismiss" })
+          : state.lastCancelledInvite ? h(ui.Actions, null, ui.Line(notice.text, { role: "status" }), small("Undo", () => { void store.undoCancelInvitation(businessId); }, { loading: state.busy === "undo-cancel", disabled: !!state.busy }))
+          : ui.Line(notice.text, { role: "status" }),
+        section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
+        manage ? null : ui.Line("Admins at your company invite people and change their roles."),
+        section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
+  }
+  return { CompanyView };
+}

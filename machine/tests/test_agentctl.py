@@ -385,7 +385,8 @@ def write_exe(path, text):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # A process that is still stopping can write here while the folder is removed; that fails no test.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         self.saved_env = dict(os.environ)
         os.environ.update({"HOME": str(self.home), "AGENTCTL_NO_CRON": "1"})
@@ -478,12 +479,14 @@ class Base(unittest.TestCase):
     def sign_in(self):
         self.a.save_claude_token(FAKE_TOKEN, None)
 
-    def wait_env(self, d):
-        for _ in range(30):
-            if (d / "work" / "env.json").exists(): break
-            time.sleep(0.1)
-        time.sleep(0.1)
-        return json.loads((d / "work" / "env.json").read_text())
+    def wait_env(self, d, seconds=10):
+        """What the stand-in agent was started with. It writes this once it runs, which on a busy computer is after start has answered."""
+        deadline = time.time() + seconds
+        while True:
+            try: return json.loads((d / "work" / "env.json").read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                if time.time() > deadline: raise
+                time.sleep(0.05)
 
     def wait_running(self, d, seconds=15):
         """A sign-in's helper restarts the agents after login.finish has replied."""
@@ -787,10 +790,7 @@ class Start(Base):
         r = self.req(op="start", pubkey=d.name)
         self.assertTrue(r["ok"], r)
         self.assertNotIn(FAKE_TOKEN, json.dumps(r))
-        for _ in range(30):
-            if (d / "work" / "env.json").exists(): break
-            time.sleep(0.1)
-        env = json.loads((d / "work" / "env.json").read_text())
+        env = self.wait_env(d)
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], FAKE_TOKEN)
         self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "claude-agent-acp")
         self.assertTrue(env["PATH"].startswith(str(self.a.BIN)))
@@ -871,13 +871,6 @@ class Start(Base):
         self.assertTrue(self.req(op="start", pubkey=d.name)["ok"])
         env = self.wait_env(d)
         self.assertEqual(env["BUZZ_ACP_DISPLAY_NAME"], self.a.read_settings(d)["name"])
-
-    def wait_env(self, d):
-        for _ in range(30):
-            if (d / "work" / "env.json").exists(): break
-            time.sleep(0.1)
-        time.sleep(0.1)
-        return json.loads((d / "work" / "env.json").read_text())
 
 
 class Identity(Base):
@@ -1094,7 +1087,7 @@ class SelfChange(Base):
         (self.home / "turn.txt").write_text("x")  # buzz-acp with a turn in flight
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         pid = self.a.running(agent)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env.get("RUST_LOG"), self.a.TURN_LOG["RUST_LOG"], "started so buzz-acp logs its turns' end")
         self.as_agent(pid)
         self.a.spawn_apply = lambda d: None
@@ -1112,7 +1105,7 @@ class SelfChange(Base):
         waiter.join(30)
         new = self.a.running(agent)
         self.assertTrue(new and new != pid, "restarted once the turn ended")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], str(45 * 60), "on the saved setting")
         self.assertFalse(self.a.applying(agent))
         self.assertIn("applied", (self.a.RUN / "supervisor.log").read_text())
@@ -1271,7 +1264,7 @@ class SelfChange(Base):
         waiter.join(30)
         new = self.a.running(agent)
         self.assertTrue(new and new != pid, "restarted once the turn ended")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_DISPLAY_NAME"], "Renamed Helper")
         self.assertEqual(env["BUZZ_ACP_HEARTBEAT_INTERVAL"], str(30 * 60))
         (self.home / "turn.txt").unlink()
@@ -1318,16 +1311,16 @@ class SelfChange(Base):
         self.sign_in()
         agent = self.make_agent("claude")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "a first start hears from now")
         before = time.time()
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertLessEqual(abs(int(env["BUZZ_ACP_REPLAY_FLOOR"]) - before), 3, "a restart hears again from the moment it stopped")
         self.assertIn("hears again what came since", (self.a.RUN / "supervisor.log").read_text())
         self.a.stop(agent)
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_REPLAY_FLOOR", env, "after a deliberate stop it does not")
 
     def test_every_harness_home_tells_the_agent_what_it_is_and_how_to_change_itself(self):
@@ -1364,7 +1357,7 @@ class SelfChange(Base):
         agent = self.make_agent("claude")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
         try:
-            env = json.loads((agent / "work" / "env.json").read_text())
+            env = self.wait_env(agent)
             self.assertEqual(env.get("BLACK4_WORKFORCE_ROOT"), str(self.a.ROOT))
         finally:
             self.a.stop(agent)
@@ -1509,7 +1502,7 @@ class DeviceBase(Base):
 
     def env_after_start(self, agent):
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        return json.loads((agent / "work" / "env.json").read_text())
+        return self.wait_env(agent)
 
     def approve(self, answer="ok"):
         (self.home / "approve.txt").write_text(answer)
@@ -1563,7 +1556,7 @@ class DeviceLogin(DeviceBase):
                 self.assertEqual(stat.S_IMODE((self.a.HOMES / harness).stat().st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(self.a.HOMES.stat().st_mode), 0o700)
                 self.assertTrue(self.wait_running(agent))
-                env = json.loads((agent / "work" / "env.json").read_text())
+                env = self.wait_env(agent)
                 home_env = "CODEX_HOME" if harness == "codex" else "GROK_HOME"
                 self.assertEqual(env[home_env], str(self.a.HOMES / harness))
                 for key in env:  # the subscription pays: no API key reaches the agent
@@ -1789,7 +1782,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("grok")
         agent = self.make_agent("grok")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "grok")
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "agent,--model,grok-4.7,--reasoning-effort,high,--always-approve,stdio")
         self.assertEqual(env["GROK_HOME"], str(self.a.HOMES / "grok"))
@@ -1797,7 +1790,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("codex")
         agent = self.make_agent("codex")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["CODEX_HOME"], str(self.a.HOMES / "codex"))
         self.assertEqual(env["NO_BROWSER"], "1")
         self.assertIn('cli_auth_credentials_store = "file"', (self.a.HOMES / "codex" / "config.toml").read_text())
@@ -1806,7 +1799,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("codex")
         agent = self.make_agent("codex")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["INITIAL_AGENT_MODE"], "agent-full-access")
         self.assertNotIn("sandbox", (self.a.HOMES / "codex" / "config.toml").read_text(), "the mode decides, not config.toml")
 
@@ -1814,7 +1807,7 @@ class DeviceStatusAndStart(DeviceBase):
         self.sign_in_device("grok")
         agent = self.make_agent("grok")
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertIn("--always-approve", env["BUZZ_ACP_AGENT_ARGS"].split(","))
         self.assertEqual(env["GROK_SANDBOX"], "off")
 
@@ -1869,7 +1862,7 @@ class KeyLogin(DeviceBase):
         self.assertFalse(rows["qwen"]["signedIn"], "the membership is another sign-in")
         self.assertTrue(self.wait_running(agent))
         self.assertIsNone(self.a.running(other), "a key sign-in restarts only the agents paying by key")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], "qwen")
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "--acp,--approval-mode,yolo,--auth-type,openai")
         self.assertEqual(env["OPENAI_API_KEY"], FAKE_QWEN_KEY)
@@ -2038,7 +2031,7 @@ class MemberLogin(DeviceBase):
         self.assertFalse(rows["qwen"]["key"]["signedIn"])
         self.assertTrue(self.wait_running(agent))
         self.assertIsNone(self.a.running(key_agent), "the key agents wait for a key")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "--acp,--approval-mode,yolo,--auth-type,qwen-subscription,-m,qwen4-max")
         self.assertEqual(env["QWEN_HOME"], str(self.a.HOMES / "qwen"))
         self.assertNotIn("OPENAI_API_KEY", env)
@@ -2173,7 +2166,7 @@ class Pays(DeviceBase):
                       "the membership does not list it")
         done = self.req(op="settings.set", pubkey=agent.name, pays="key", model="qwen3.7-plus")
         self.assertEqual((done["pays"], done["model"]), ("key", "qwen3.7-plus"))
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual((env["OPENAI_MODEL"], env["QWEN_HOME"]), ("qwen3.7-plus", str(self.a.HOMES / "qwen-key")))
         back = self.req(op="settings.set", pubkey=agent.name, pays="subscription")
         self.assertEqual((back["pays"], back["model"], back["modelChosen"]), ("subscription", "qwen4-max", False), "a new way of paying drops a model not sent with it")
@@ -2364,10 +2357,10 @@ class CompactAt(DeviceBase):
         self.assertEqual(self.req(op="settings.set", pubkey=agent.name, compactAt="lots")["error"], "compactAt is a number of tokens, or null for the harness's default")
         done = self.req(op="settings.set", pubkey=agent.name, compactAt=250000)
         self.assertEqual((done["compactAt"], done["model"]), (250000, "claude-fable-5-2"))
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "250000")
+        self.assertEqual(self.wait_env(agent)["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "250000")
         done = self.req(op="settings.set", pubkey=agent.name, compactAt=None)
         self.assertIsNone(done["compactAt"])
-        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", json.loads((agent / "work" / "env.json").read_text()), "the harness's own default again")
+        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", self.wait_env(agent), "the harness's own default again")
         qwen_agent = self.make_agent("qwen")
         self.env_after_start(qwen_agent)
         (qwen_agent / "work" / ".qwen" / "settings.json").write_text(json.dumps({"context": {"autoCompactThreshold": 0.15}, "ui": {"theme": "dark"}}))
@@ -2388,13 +2381,13 @@ class CompactAt(DeviceBase):
         # anyone is an explicit choice here, and its gate is buzz-acp's anyone; allow is kept but never used.
         done = self.req(op="settings.set", pubkey=agent.name, respondTo="anyone", allow=["f" * 64, "e" * 64, "f" * 64])
         self.assertEqual((done["respondTo"], done["allow"]), ("anyone", ["f" * 64, "e" * 64]))
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_RESPOND_TO"], "anyone", "applied at the restart")
         self.assertNotIn("BUZZ_ACP_RESPOND_TO_ALLOWLIST", env, "no key outside an audience list")
         status = self.req(op="status", pubkey=agent.name)
         self.assertEqual((status["respondTo"], status["audience"]["gate"]), ("anyone", "anyone"))
         self.req(op="settings.set", pubkey=agent.name, respondTo="owner-only", allow=[])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_RESPOND_TO"], "owner-only")
         self.assertNotIn("BUZZ_ACP_RESPOND_TO_ALLOWLIST", env)
         self.assertEqual(self.req(op="settings.set", pubkey=agent.name, model="")["respondTo"], "owner-only", "left out: unchanged")
@@ -2410,7 +2403,7 @@ class CompactAt(DeviceBase):
         activated = self.req(op="activate", pubkey=agent.name, auth=["auth", "a" * 64, "", "b" * 128],
                              community="wss://relay.example.com", config={"heartbeat": 15})
         self.assertTrue(activated["ok"], activated)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual((env["BUZZ_ACP_AGENTS"], env["BUZZ_ACP_SESSION_POLICY"]), ("3", "thread"))
         self.assertEqual(self.a.heartbeat_minutes(self.a.read_settings(agent)), 15, "activate takes the heartbeat from the form")
 
@@ -2424,7 +2417,7 @@ class CompactAt(DeviceBase):
         self.assertTrue(activated["ok"], activated)
         view = self.req(op="heartbeat.get", pubkey=agent.name)
         self.assertEqual((view["heartbeat"], view["custom"], view["prompt"]), (30, True, "Check the Paid media board for every business."))
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(Path(env["BUZZ_ACP_HEARTBEAT_PROMPT_FILE"]).read_text().strip(), "Check the Paid media board for every business.")
         other = self.make_agent("claude", activate=False)
         self.assertTrue(self.req(op="activate", pubkey=other.name, auth=auth, community="wss://relay.example.com", config={"heartbeat": 30, "heartbeatPrompt": ""})["ok"])
@@ -2438,20 +2431,20 @@ class CompactAt(DeviceBase):
                         maxTurnsPerSession=40, maxTurnDuration=900, contextMessageLimit=0)
         self.assertEqual(done["controls"], {"memory": None, "agents": 3, "sessionPolicy": "thread", "multipleEventHandling": "queue",
                                             "maxTurnsPerSession": 40, "maxTurnDuration": 900, "contextMessageLimit": 0})
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual([env[k] for k in ("BUZZ_ACP_AGENTS", "BUZZ_ACP_SESSION_POLICY", "BUZZ_ACP_MULTIPLE_EVENT_HANDLING", "BUZZ_ACP_MAX_TURNS_PER_SESSION", "BUZZ_ACP_MAX_TURN_DURATION", "BUZZ_ACP_CONTEXT_MESSAGE_LIMIT")],
                          ["3", "thread", "queue", "40", "900", "0"])
         self.req(op="settings.set", pubkey=agent.name, agents=None, maxTurnDuration="")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_AGENTS", env, "buzz-acp's default again")
         self.assertNotIn("BUZZ_ACP_MAX_TURN_DURATION", env)
         self.assertEqual(self.req(op="status", pubkey=agent.name)["controls"]["agents"], None)
         self.req(op="heartbeat.set", pubkey=agent.name, minutes=15)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["BUZZ_ACP_AGENTS"], "2", "a heartbeat agent keeps two")
+        self.assertEqual(self.wait_env(agent)["BUZZ_ACP_AGENTS"], "2", "a heartbeat agent keeps two")
         self.req(op="settings.set", pubkey=agent.name, agents=4)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["BUZZ_ACP_AGENTS"], "4")
+        self.assertEqual(self.wait_env(agent)["BUZZ_ACP_AGENTS"], "4")
         self.req(op="settings.set", pubkey=agent.name, agents=1)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["BUZZ_ACP_AGENTS"], "2", "never below two while it has a heartbeat")
+        self.assertEqual(self.wait_env(agent)["BUZZ_ACP_AGENTS"], "2", "never below two while it has a heartbeat")
         schema = self.req(op="models")["controls"]
         self.assertEqual(schema["memory"], {"type": "boolean", "default": True})
         self.assertEqual(schema["multipleEventHandling"], {"values": ["steer", "queue", "interrupt", "owner-interrupt"], "default": "steer"})
@@ -2469,7 +2462,7 @@ class CompactAt(DeviceBase):
         activated = self.req(op="activate", pubkey=agent.name, auth=["auth", "a" * 64, "", "b" * 128],
                              community="wss://relay.example.com")
         self.assertTrue(activated["ok"], activated)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_NO_MEMORY"], "true")
         self.assertEqual(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
         self.assertNotIn("BUZZ_ACP_MEMORY", env)
@@ -2479,14 +2472,14 @@ class CompactAt(DeviceBase):
         re_enabled = self.req(op="settings.set", pubkey=agent.name, memory=None)
         self.assertTrue(re_enabled["ok"], re_enabled)
         self.assertIsNone(re_enabled["controls"]["memory"])
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_NO_MEMORY", env)
         self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
 
         explicit_on = self.req(op="settings.set", pubkey=agent.name, memory=True)
         self.assertTrue(explicit_on["ok"], explicit_on)
         self.assertIs(explicit_on["controls"]["memory"], True)
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertNotIn("BUZZ_ACP_NO_MEMORY", env)
         self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
 
@@ -3674,7 +3667,7 @@ class ModelAndEffort(DeviceBase):
 
     def env_of(self, agent):
         self.assertTrue(self.req(op="start", pubkey=agent.name)["ok"])
-        return json.loads((agent / "work" / "env.json").read_text())
+        return self.wait_env(agent)
 
     def test_each_harness_offers_what_its_own_listing_says(self):
         r = self.req(op="models")
@@ -3780,7 +3773,7 @@ class ModelAndEffort(DeviceBase):
         self.assertTrue(r["ok"], r)
         self.assertEqual((r["model"], r["effort"]), ("grok-4.5", "low"))
         self.assertNotEqual(self.a.running(agent), old, "restarted on the change")
-        env = json.loads((agent / "work" / "env.json").read_text())
+        env = self.wait_env(agent)
         self.assertEqual(env["BUZZ_ACP_AGENT_ARGS"], "agent,--model,grok-4.5,--reasoning-effort,low,--always-approve,stdio")
         r = self.req(op="settings.set", pubkey=agent.name, effort="")
         self.assertEqual((r["model"], r["effort"]), ("grok-4.5", "medium"), "Grok 4.5 has no high: the highest below it")
@@ -3874,7 +3867,7 @@ class ModelAndEffort(DeviceBase):
         self.listed()
         self.a.supervise_pass()
         self.assertNotEqual(self.a.running(agent), old)
-        self.assertEqual(json.loads((agent / "work" / "env.json").read_text())["ANTHROPIC_MODEL"], "fable")
+        self.assertEqual(self.wait_env(agent)["ANTHROPIC_MODEL"], "fable")
         self.assertTrue(self.req(op="status", pubkey=agent.name)["modelChecked"])
         # Its own choice, not offered: stopped and said, not left failing every turn.
         other = self.make_agent("claude")
@@ -4047,6 +4040,38 @@ class Audience(Base):
                          {"respondTo": "staff", "gate": "allowlist", "keys": 2, "source": "platform", "asOf": "2026-11-17T20:00:00Z"})
         self.started(d)
         self.assertEqual(len(self.calls()), 1, "a start right after an answer does not ask again")
+
+    def test_private_turn_needs_explicit_machine_policy_matching_the_business_and_audience(self):
+        d = self.make_agent()
+        s = dict(self.a.read_settings(d), respondTo="business", businessId="biz_a")
+        policy = {"person": CUSTOMER_A, "channel": "ca438191-1910-4672-af27-a246a463b973",
+                  "relay": "e" * 64, "businessId": "biz_a", "community": s["community"]}
+        wrapper = self.a.VENDOR / "black4-agent-mcp" / "claude-agent-acp"
+        wrapper.parent.mkdir(parents=True)
+        write_exe(wrapper, "#!/bin/sh\nexit 0\n")
+        gate = {"respondTo": "allowlist", "keys": [CUSTOMER_A]}
+        base = {"BUZZ_ACP_MCP_COMMAND": str(self.a.BLACK4_MCP), "BUZZ_ACP_AGENT_COMMAND": "claude-agent-acp"}
+        def launch(settings=s, audience=gate):
+            env = dict(base)
+            self.a.private_turn_env(d, settings, audience, env)
+            return env
+        self.assertEqual(launch(), base)
+        file = self.a.ROOT / "private-turns" / (d.name + ".json")
+        file.parent.mkdir()
+        for bad in [None, {}, dict(policy, channel="bad"), dict(policy, person=CUSTOMER_B),
+                    dict(policy, businessId="biz_b"), dict(policy, community="wss://other.example.com")]:
+            file.write_text(json.dumps(bad))
+            self.assertEqual(launch(), base)
+        file.write_text(json.dumps(policy))
+        self.assertEqual(launch(dict(s, harness="codex")), base)
+        self.assertEqual(launch(dict(s, respondTo="staff")), base)
+        self.assertEqual(launch(audience={"respondTo": "owner-only", "keys": []}), base)
+        env = launch()
+        self.assertEqual(env["BUZZ_ACP_AGENT_COMMAND"], str(wrapper))
+        self.assertEqual(env["BUZZ_ACP_SESSION_POLICY"], "thread")
+        self.assertEqual(env["BUZZ_ACP_MULTIPLE_EVENT_HANDLING"], "queue")
+        self.assertEqual(json.loads(env["BLACK4_PRIVATE_TURN_POLICY"])["agent"], d.name)
+        self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env)
 
     def test_business_agent_answers_staff_and_its_own_business_only(self):
         self.answer(platform_answer((CUSTOMER_A, "biz_a"), (CUSTOMER_B, "biz_b")))
@@ -4354,6 +4379,32 @@ class Platform(Base):
             self.a.ask_black4 = orig
         self.assertEqual(captured, [("get_buzz_audience", {"businessId": "biz_a"})])
 
+    def test_a_staff_agent_starts_only_on_a_host_marked_for_staff_agents(self):
+        def whoami(kind, businesses): (self.home / "whoami-reply.json").write_text(json.dumps(whoami_answer(kind, businesses)))
+        def mark(**more): self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz_a", **more}))
+        mark()
+        made = self.req(op="provision", name="Ops", community="wss://relay.example.com",
+                        config={"access": "full", "respondTo": "business", "businessId": "biz_a", "pays": "subscription"})
+        self.assertTrue(made.get("ok"), made)
+        d = self.a.AGENTS / made["pubkey"]
+        s = {**json.loads((d / "agent.json").read_text()), "auth": ["auth", "a" * 64, "", "b" * 128]}
+        problem = lambda: self.a.customer_vm_principal_problem(d, s)
+        whoami("staff", ["biz_a", "biz_b"])
+        self.assertIn("would act as staff", problem(), "a customer's host")
+        for value in (False, "true", 1):
+            mark(staffAgents=value)
+            self.assertIn("would act as staff", problem(), f"only true itself counts, not {value!r}")
+        mark(staffAgents=True)
+        self.assertIsNone(problem(), "Black 4's own host")
+        # Everything else still holds there.
+        whoami("customer", ["biz_b"])
+        self.assertIn("outside this customer VM", problem())
+        whoami("other", ["biz_a"])
+        self.assertIn("would act as other", problem())
+        (self.home / "whoami-reply.json").unlink()
+        self.assertIn("could not confirm", problem())
+        self.assertIn("customer cloud VM", self.req(op="settings.set", pubkey=d.name, respondTo="staff")["error"])
+
     def test_customer_vm_runner_refuses_unseated_staff_and_wrong_business_agents(self):
         (self.home / "audience-reply.json").write_text(json.dumps(platform_answer((CUSTOMER_A, "biz_a"))))
         self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm"}))
@@ -4453,6 +4504,11 @@ with open(os.path.join(home, "buzz-calls.txt"), "a") as f:
 if sys.argv[1:3] == ["messages", "get"]:
     path = os.path.join(home, "messages.json")
     print(open(path).read() if os.path.exists(path) else "[]")
+elif sys.argv[1:3] == ["dms", "open"]:
+    if os.path.exists(os.path.join(home, "refuse-dm")): sys.exit(1)
+    print(json.dumps({{"event_id": "e" * 64, "accepted": True, "dm_id": "6f1c7c1e-1d5b-4c55-9d43-0c1f0b6a2f10"}}))
+elif sys.argv[1:3] == ["messages", "send"] and os.path.exists(os.path.join(home, "refuse-send")):
+    sys.exit(1)
 elif sys.argv[1:3] == ["messages", "send"]:
     print(json.dumps({{"event_id": "f" * 64, "accepted": True}}))
 elif sys.argv[1:3] == ["users", "set-profile"] and os.path.exists(os.path.join(home, "refuse-profile")):
@@ -5330,6 +5386,95 @@ class SignInEnrollment(Base):
         self.a.supervise_pass(now=now)
         self.assertEqual(spawned, [d.name])
 
+    # ---- the heads-up before the owner's kept session ends
+
+    def ending(self, names=("Larkspur", "Juniper"), days=4):
+        """Running agents of one owner whose kept session ends in `days`."""
+        self.a.fetch_requires_signin = lambda host: True
+        write_exe(self.a.BIN / "buzz", FAKE_BUZZ_CLI)
+        now = time.time()
+        made = []
+        for name in names:
+            d = self.make_agent()
+            s = self.a.read_settings(d); s["name"] = name; self.a.write_settings(d, s)
+            self.grant_ending(d, int(now) + 7 * 86400)
+            made.append(d)
+        self.a.running = lambda d: 4242
+        self.assertTrue(self.a.keep_session("a" * 64, SESSION, int(now) + days * 86400, now=now))
+        return now, made
+
+    def told(self):
+        return [c["argv"] for c in self.buzz_calls() if c["argv"][:2] == ["messages", "send"]]
+
+    def test_the_owner_is_told_once_by_one_agent_before_their_signin_ends(self):
+        now, _ = self.ending()
+        self.assertEqual(self.a.headsup_due(now), ["a" * 64])
+        self.a.tell_signin_ending("a" * 64, now)
+        opened = [c["argv"] for c in self.buzz_calls() if c["argv"][:2] == ["dms", "open"]]
+        self.assertEqual(opened, [["dms", "open", "--pubkey", "a" * 64]], "to the owner only, from one agent")
+        (sent,) = self.told()
+        self.assertEqual(sent[2:4], ["--channel", "6f1c7c1e-1d5b-4c55-9d43-0c1f0b6a2f10"])
+        ends = time.gmtime(int(now) + 4 * 86400)
+        self.assertIn(f"ends on {time.strftime('%B', ends)} {ends.tm_mday}.", sent[5])
+        self.assertIn("your 2 agents will go quiet: Juniper and Larkspur.", sent[5])
+        self.assertIn("choose Renew next to Builderlab sign-in. Doing it once covers them all.", sent[5])
+        self.assertEqual(self.a.headsup_due(now + 2 * 86400), [], "once")
+        self.a.tell_signin_ending("a" * 64, now + 7200)
+        self.assertEqual(len(self.told()), 1)
+        # Renewed: a later end, told again only when that one comes near.
+        self.a.keep_session("a" * 64, SESSION, int(now) + 34 * 86400, now=now)
+        self.assertEqual(self.a.headsup_due(now), [])
+        self.assertEqual(self.a.headsup_due(now + 30 * 86400), ["a" * 64])
+        for path in (self.a.ROOT / "signins" / "headsup").iterdir(): self.assertNotIn(SESSION, path.read_text())
+
+    def test_the_heads_up_waits_for_the_last_five_days(self):
+        now, _ = self.ending(days=6)
+        self.assertEqual(self.a.headsup_due(now), [])
+        self.assertEqual(self.a.headsup_due(now + 86400 + 1), ["a" * 64])
+        self.assertEqual(self.a.headsup_due(now + 6 * 86400), [], "ended: nothing left to warn of")
+
+    def test_the_supervisor_sends_the_heads_up_out_of_band_at_most_hourly(self):
+        now, _ = self.ending()
+        with mock.patch.object(self.a.subprocess, "Popen") as popen:
+            self.a.supervise_pass(now=now)
+            self.a.supervise_pass(now=now + 5)
+            calls = [c for c in popen.call_args_list if "signin-ending" in c[0][0]]
+            self.assertEqual([c[0][0][-2:] for c in calls], [["signin-ending", "a" * 64]])
+            self.assertNotIn(SESSION, json.dumps(calls[0][0][0]) + json.dumps(calls[0][1].get("env")))
+        self.assertEqual(self.a.headsup_due(now + 3601), ["a" * 64], "not sent yet: looked at again")
+
+    def test_a_heads_up_nobody_could_send_is_tried_again_and_a_failed_send_three_times(self):
+        now, made = self.ending()
+        (self.home / "refuse-dm").write_text("")
+        self.a.tell_signin_ending("a" * 64, now)
+        self.assertEqual((self.told(), self.a.headsup_due(now)), ([], ["a" * 64]))
+        (self.home / "refuse-dm").unlink()
+        (self.home / "refuse-send").write_text("")
+        for n in (1, 2, 3):
+            self.assertEqual(self.a.headsup_due(now), ["a" * 64])
+            self.a.tell_signin_ending("a" * 64, now)
+            self.assertEqual(len(self.told()), n, "one agent per try")
+        self.assertEqual(self.a.headsup_due(now), [], "it may have been posted: no more")
+
+    def test_agents_the_ending_does_not_silence_are_not_named_and_do_not_send(self):
+        now, (first, second) = self.ending()
+        self.a.fetch_requires_signin = lambda host: False
+        (self.a.RUN / "signin-required.json").unlink(missing_ok=True)
+        self.a.tell_signin_ending("a" * 64, now)
+        self.assertEqual(self.buzz_calls(), [], "a community that asks for no sign-in")
+        self.a.fetch_requires_signin = lambda host: True
+        (self.a.RUN / "signin-required.json").unlink(missing_ok=True)
+        (first / "fi-renew.json").write_text(json.dumps({"stopped": "invalid_grant"}))
+        other = self.make_agent()
+        s = self.a.read_settings(other); s["auth"][1] = "b" * 64; s["name"] = "Someone else's"; self.a.write_settings(other, s)
+        self.a.running = lambda d: 4242 if d != second else None
+        self.a.tell_signin_ending("a" * 64, now)
+        self.assertEqual(self.told(), [], "a stopped agent cannot send")
+        self.a.running = lambda d: 4242
+        self.a.tell_signin_ending("a" * 64, now)
+        (sent,) = self.told()
+        self.assertIn(f"I ({self.a.read_settings(second)['name']}) will go quiet.", sent[5])
+
     def test_renewing_saves_the_new_grant_and_handles_each_refusal(self):
         d = self.make_agent()
         now = time.time()
@@ -5658,6 +5803,57 @@ class SelfUpdate(Base):
         self.assertEqual(self.req(op="list")["release"]["installed"], HEAD_A)
         self.assertEqual(self.req(op="machine.status")["release"]["channel"], "stable")
 
+    def test_channel_maps_to_dedicated_machine_branch_and_drops_stale_etag(self):
+        self.assertEqual(self.a.release_branch("stable"), "machine-stable")
+        self.assertEqual(self.a.release_branch("staging"), "machine-staging")
+        # Legacy state from before the branch split carries an ETag from `stable` without a `branch` field.
+        self.a.save_release({"channel": "stable", "installed": HEAD_A, "head": HEAD_A, "etag": '"old-stable-etag"'})
+        self.head = HEAD_B
+        self.blobs[HEAD_B] = release_tarball(HEAD_B, self.ok_setup)
+        r = self.a.self_update(now=2000)
+        self.assertEqual((r["ok"], r["changed"], r["installed"]), (True, True, HEAD_B), r)
+        self.assertEqual(self.etag_seen[-1], ("stable", None), "drops stale ETag when switching to machine-stable")
+        self.assertEqual(self.state()["branch"], "machine-stable")
+
+    def test_fetch_channel_head_queries_machine_branch_with_legacy_404_fallback(self):
+        import io as _io, urllib.error, urllib.request
+        from unittest import mock
+        # Restore the real fetch_channel_head for URL verification.
+        loader = importlib.machinery.SourceFileLoader("agentctl_fetch", str(AGENTCTL))
+        spec = importlib.util.spec_from_loader("agentctl_fetch", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        seen = []
+        class _Resp:
+            def __init__(self, body, etag):
+                self._body = body.encode()
+                self.headers = {"ETag": etag}
+            def read(self, _n=-1): return self._body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def fake_open(req, timeout=15):
+            seen.append((req.full_url, req.get_header("If-none-match")))
+            if req.full_url.endswith("/commits/machine-stable"):
+                return _Resp(HEAD_A + "\n", '"m1"')
+            raise AssertionError(f"unexpected url: {req.full_url}")
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+            self.assertEqual(mod.fetch_channel_head("stable", '"prev"'), (HEAD_A, '"m1"'))
+        self.assertEqual(seen, [(f"https://api.github.com/repos/{mod.RELEASE_REPO}/commits/machine-stable", '"prev"')])
+
+        # Before machine-stable exists on GitHub (404), fall back cleanly to `stable` without the old ETag.
+        seen.clear()
+        def fallback_open(req, timeout=15):
+            seen.append((req.full_url, req.get_header("If-none-match")))
+            if req.full_url.endswith("/commits/machine-stable"):
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, _io.BytesIO())
+            return _Resp(HEAD_B + "\n", '"legacy"')
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fallback_open):
+            self.assertEqual(mod.fetch_channel_head("stable", '"prev"'), (HEAD_B, '"legacy"'))
+        self.assertEqual(seen, [
+            (f"https://api.github.com/repos/{mod.RELEASE_REPO}/commits/machine-stable", '"prev"'),
+            (f"https://api.github.com/repos/{mod.RELEASE_REPO}/commits/stable", None),
+        ])
+
 
 class ReleaseFiles(unittest.TestCase):
     """deploy.sh and self-update copy the same machine files: the list in
@@ -5754,7 +5950,7 @@ class CloudAgentGovernance(Base):
             community="wss://meadowlark.communities.buzz.xyz",
         )
         self.assertTrue(act["ok"], act)
-        env = json.loads((self.a.AGENTS / pubkey / "work" / "env.json").read_text())
+        env = self.wait_env(self.a.AGENTS / pubkey)
         self.assertEqual(env.get("ANTHROPIC_API_KEY"), "sk-ant-company-pool-key")
         self.assertNotIn("BUZZ_ACP_DM_RESPOND_TO", env, "owner-only default omits BUZZ_ACP_DM_RESPOND_TO")
 
@@ -5851,7 +6047,7 @@ class CloudAgentGovernance(Base):
             community="wss://meadowlark.communities.buzz.xyz",
         )
         self.assertTrue(act["ok"], act)
-        env = json.loads((d / "work" / "env.json").read_text())
+        env = self.wait_env(d)
         self.assertEqual(env.get("BUZZ_ACP_RESPOND_TO"), "allowlist")
         self.assertEqual(env.get("BUZZ_ACP_DM_RESPOND_TO"), "allowlist")
 
@@ -5859,7 +6055,7 @@ class CloudAgentGovernance(Base):
         upd = self.req(op="settings.set", pubkey=pk, dmRespondTo="nobody")
         self.assertTrue(upd["ok"], upd)
         self.assertEqual(upd["dmRespondTo"], "nobody")
-        env2 = json.loads((d / "work" / "env.json").read_text())
+        env2 = self.wait_env(d)
         self.assertEqual(env2.get("BUZZ_ACP_DM_RESPOND_TO"), "nobody")
 
 
@@ -5977,6 +6173,89 @@ print(json.dumps({response_payload!r}))
         self.assertIn("review_inbox", prompt_text)
         self.assertIn("start_next_standing_run", prompt_text)
 
+    DUE = {"ok": True, "result": {"structuredContent": {"data": {
+        "due": True,
+        "dueJobs": [{"id": "sw_demo", "name": "Morning orders", "slotAt": "2026-12-15T14:40:00.000Z", "businessIds": ["biz-meadowlark"], "private": False}],
+        "actionableReviews": 0, "reviewBusinessIds": [], "nextSlotAt": None,
+    }}}}
+
+    def test_who_the_agent_acts_as_is_confirmed_before_a_wake_and_not_on_every_check(self):
+        self.sign_in()
+        write_exe(self.a.BIN / "claude-agent-acp", FAKE_ACP_SERVER)
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        self.a.RUNNER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.a.RUNNER_FILE.write_text(json.dumps({"profile": "customer-vm", "businessId": "biz-meadowlark"}))
+        asked = []
+        problem = "This agent on a customer cloud VM would act as staff."
+        self.a.customer_vm_principal_problem = lambda d, s: asked.append(d.name) or problem
+        nothing = {"ok": True, "result": {"structuredContent": {"data": {"due": False, "dueJobs": [], "actionableReviews": 0}}}}
+        self.install_fake_mcp(nothing)
+        self.assertFalse(self.a.run_schedule_pass(d)["due"])
+        self.assertEqual(asked, [], "nothing due: one call, not two")
+        # Work is due, but the agent would act as someone it may not: it never wakes, and the reason is kept.
+        self.install_fake_mcp(self.DUE)
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual((asked, state["due"], state["error"]), ([d.name], True, problem))
+        self.assertFalse((self.home / "acp-trace.json").exists())
+        # Once that is put right, the same work wakes it: the refusal claimed nothing.
+        problem = None
+        self.assertEqual(self.a.run_schedule_pass(d)["lastOutcome"], "ok")
+        self.assertTrue((self.home / "acp-trace.json").exists())
+
+    def test_a_reply_written_together_with_an_update_is_heard_at_once(self):
+        """claude-agent-acp sends an update and then the reply, often in one
+        write. The reply must not wait in a buffer until the turn's time is up."""
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        write_exe(self.a.BIN / "claude-agent-acp", f"""#!{PY}
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    result = {{"initialize": {{"protocolVersion": 1}}, "session/new": {{"sessionId": "s1", "modes": {{"availableModes": [{{"id": "bypassPermissions"}}]}}}},
+              "session/prompt": {{"stopReason": "end_turn"}}}}.get(m["method"], {{}})
+    update = json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s1"}}}})
+    sys.stdout.write(update + "\\n" + json.dumps({{"jsonrpc": "2.0", "id": m["id"], "result": result}}) + "\\n")
+    sys.stdout.flush()
+""")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        self.a.SCHEDULE_TURN_TIMEOUT = 20
+        started = time.time()
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["lastOutcome"], "ok", state)
+        self.assertLess(time.time() - started, 10)
+
+    def test_a_setup_step_without_an_answer_leaves_the_turn_its_time(self):
+        self.sign_in()
+        self.install_fake_mcp(self.DUE)
+        write_exe(self.a.BIN / "claude-agent-acp", f"""#!{PY}
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["method"] == "session/set_mode": continue
+    result = {{"initialize": {{"protocolVersion": 1}}, "session/new": {{"sessionId": "s1", "modes": {{"availableModes": [{{"id": "bypassPermissions"}}]}}}},
+              "session/prompt": {{"stopReason": "end_turn"}}}}.get(m["method"], {{}})
+    print(json.dumps({{"jsonrpc": "2.0", "id": m["id"], "result": result}}), flush=True)
+""")
+        d = self.make_agent()
+        self.assertTrue(self.req(op="settings.set", pubkey=d.name, scheduleWake="on")["ok"])
+        self.a.SCHEDULE_TURN_TIMEOUT, self.a.SCHEDULE_SETUP_TIMEOUT = 20, 1
+        state = self.a.run_schedule_pass(d)
+        self.assertEqual(state["lastOutcome"], "ok", state)
+
+    def test_pipe_lines_joins_split_lines_and_reports_the_end(self):
+        read, write = os.pipe()
+        with os.fdopen(read, "rb") as stream:
+            lines = self.a.PipeLines(stream)
+            self.assertIsNone(lines.next(0.05))
+            os.write(write, b"one\ntwo\nthr")
+            self.assertEqual([lines.next(1), lines.next(1)], [b"one\n", b"two\n"])
+            self.assertIsNone(lines.next(0.05), "half a line is not a line yet")
+            os.write(write, b"ee\nlast")
+            os.close(write)
+            self.assertEqual([lines.next(1), lines.next(1), lines.next(1)], [b"three\n", b"last", b""])
+
     def test_zero_token_wake_keeps_buzz_acp_lazy_and_preserves_custom_heartbeat(self):
         self.sign_in()
         self.install_fake_mcp({"ok": True, "result": {"structuredContent": {"data": {"due": False}}}})
@@ -6053,6 +6332,19 @@ print(json.dumps({response_payload!r}))
         self.assertEqual(calls[1]["onlyBusinessId"], "biz-meadowlark")
         self.assertEqual(calls[2]["scope"], "shared")
         self.assertEqual(calls[2]["onlyBusinessId"], "biz-meadowlark")
+
+    def test_job_ids_in_a_heartbeat_prompt_are_read_however_the_list_is_written(self):
+        """An agent told to run only these jobs is never woken for others, and an id ending in "-" stays whole."""
+        ids = ["sw_HmBR1ScsyFb-", "sw_1E4_BMi4dFSb", "sw_A-rLpvDywJDh"]
+        for listed in ('standingWorkIds ["sw_HmBR1ScsyFb-", "sw_1E4_BMi4dFSb", "sw_A-rLpvDywJDh"]',
+                       "these exact standingWorkIds: sw_HmBR1ScsyFb-, sw_1E4_BMi4dFSb, sw_A-rLpvDywJDh. Use find_tools",
+                       "standingWorkIds `sw_HmBR1ScsyFb-`, `sw_1E4_BMi4dFSb`, and `sw_A-rLpvDywJDh`",
+                       "standingWorkIds sw_HmBR1ScsyFb-, sw_1E4_BMi4dFSb and sw_A-rLpvDywJDh only"):
+            spec = self.a.parse_heartbeat_standing_spec(f"Call start_next_standing_run with {listed}. Leave sw_someoneElse alone.")
+            self.assertEqual((spec["passes"], spec["specialist"]), ([{"standingWorkIds": ids}], True), listed)
+        # Words about the filter that name no job leave the check unfiltered, as before.
+        spec = self.a.parse_heartbeat_standing_spec("Call start_next_standing_run without standingWorkIds. Never run sw_someoneElse.")
+        self.assertEqual((spec["passes"], spec["specialist"]), ([{}], False))
 
     def test_specialist_standing_work_prompt_converts_to_zero_token_and_respects_always_run(self):
         self.sign_in()

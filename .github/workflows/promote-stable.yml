@@ -12,6 +12,9 @@ on:
       ref:
         description: Full reviewed staging commit for production (leave empty to stage current main)
         type: string
+      reviewer:
+        description: 1 agent review sign-off before production (agent name + Buzz/PR link; required for production, exempt for hotfixes via hotfix-stable.yml)
+        type: string
 permissions:
   contents: write
   actions: read
@@ -26,6 +29,7 @@ jobs:
       BUZZ_APP_REF: 0920b7b29addbaefa1a961c2d3220c69a4dd80e1
       CHANNEL: ${{ inputs.channel || 'staging' }}
       TARGET_SHA: ${{ inputs.ref || (inputs.channel != 'production' && github.sha) || '' }}
+      REVIEWER: ${{ inputs.reviewer || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,6 +54,10 @@ jobs:
             fi
           else
             [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Supply the full reviewed SHA."; exit 1; }
+            if [ "$CHANNEL" = production ]; then
+              trimmed=$(printf '%s' "$REVIEWER" | tr -d '[:space:]')
+              [ -n "$trimmed" ] || { echo "1 agent review is required before promoting staging to production (pass reviewer input). Hotfixes use hotfix-stable.yml."; exit 1; }
+            fi
             result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$TARGET_SHA&per_page=1" --jq '.workflow_runs[0].conclusion')
             [ "$result" = success ] || { echo "Green main CI required for $TARGET_SHA."; exit 1; }
           fi
@@ -101,8 +109,9 @@ jobs:
           previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "black4-core.json") | .digest | ltrimstr("sha256:")')
           mkdir "$RUNNER_TEMP/source"
           git archive "$TARGET_SHA" plugins/black4 plugins/subscriptions | tar -x -C "$RUNNER_TEMP/source"
+          npm install --prefix "$RUNNER_TEMP/esbuild" --no-fund --no-audit esbuild@0.25.5
           cd "$RUNNER_TEMP/source"
-          node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
+          ESBUILD_BIN="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" node "$GITHUB_WORKSPACE/scripts/pack-stock-plugins.mjs" "$RUNNER_TEMP/stock" "$RUNNER_TEMP/buzzodz-bin/buzzodz" "$previous"
       - name: Publish and verify the two pinned downloads
         if: steps.resolve.outputs.stock == 'true'
         env:
@@ -116,3 +125,6 @@ jobs:
           bash scripts/check-plugin-promotion.sh "$BRANCH" "$TARGET_SHA" >/dev/null
           git push origin "$TARGET_SHA:refs/heads/$BRANCH"
           echo "$CHANNEL is at $TARGET_SHA." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CHANNEL" = production ] && [ -n "$REVIEWER" ]; then
+            echo "Agent review: $REVIEWER" >> "$GITHUB_STEP_SUMMARY"
+          fi

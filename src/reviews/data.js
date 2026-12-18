@@ -35,7 +35,7 @@ const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejecte
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
 
 /** A review link as a locator, never an authority: `{ kind: "queue",
- * businessId? }` or `{ kind: "review", assetId, businessId?, itemKey?,
+ * businessId?, only? }` (`only`: just these reviews, as a message with several opens them) or `{ kind: "review", assetId, businessId?, itemKey?,
  * version? }`, or null for anything but the Black 4 review surface. */
 function reviewLocator(target) {
   const safe = reviewUrl(target);
@@ -43,12 +43,18 @@ function reviewLocator(target) {
   const url = new URL(safe);
   const businessId = url.searchParams.get("business") || undefined;
   const assetId = url.pathname.match(/^\/r\/([a-zA-Z0-9_-]+)/)?.[1];
-  if (!assetId) return { kind: "queue", ...(businessId ? { businessId } : {}) };
+  if (!assetId) {
+    const only = [...new Set((url.searchParams.get("only") ?? "").split(",").filter((id) => /^[a-zA-Z0-9_-]{1,100}$/.test(id)))].slice(0, 50);
+    return { kind: "queue", ...(businessId ? { businessId } : {}), ...(only.length ? { only } : {}) };
+  }
   const version = Number(url.searchParams.get("v"));
   return { kind: "review", assetId, ...(businessId ? { businessId } : {}),
     ...(url.searchParams.get("item") ? { itemKey: url.searchParams.get("item") } : {}),
     ...(Number.isInteger(version) && version > 0 ? { version } : {}) };
 }
+
+/** The address of a panel listing just these reviews. The web's Reviews ignores `only`. */
+const reviewSetLink = (assetIds) => `${REVIEWS_HOME}?only=${[...new Set(assetIds)].slice(0, 50).map(encodeURIComponent).join(",")}`;
 
 /** The link for one item, with its business so it opens without a lookup. */
 function reviewLink({ assetId, businessId, itemKey, version } = {}) {
@@ -173,21 +179,21 @@ function reviewMatchesAssignee(entry, assignee = REVIEW_ASSIGNEE_ALL) {
   return whose.assignedToMe === true || (whose.assignedToMe === null && !whose.userId && !whose.name);
 }
 
-/** Whose decisions Reviews shows: mine unless the person chose everyone's, remembered on this computer. The page, the
- * side panel, the sidebar's count and the dock's badge all read this one choice, so they always agree. */
+/** Whose decisions Reviews shows: starts on yours ("Assigned to me") each Buzz session so it never stays stuck on
+ * "All" across reloads or restarts (matching Jobs and Reports). The page, the side panel, the sidebar's count and
+ * the dock's badge all read this one choice, so they always agree. */
 const REVIEW_ASSIGNEE_KEY = "black4.reviews.assignee.v1";
 function reviewAssigneeChoice(storage) {
-  const disk = () => { try { return (typeof storage === "function" ? storage() : storage) ?? null; } catch { return null; } };
+  // Drop any legacy persisted "all" value from earlier builds so existing users start on "Assigned to me".
+  try { (typeof storage === "function" ? storage() : storage)?.removeItem?.(REVIEW_ASSIGNEE_KEY); } catch {}
   const listeners = new Set();
   let value = REVIEW_ASSIGNEE_MINE;
-  try { if (disk()?.getItem(REVIEW_ASSIGNEE_KEY) === REVIEW_ASSIGNEE_ALL) value = REVIEW_ASSIGNEE_ALL; } catch {}
   return {
     get: () => value,
     set(next) {
       const chosen = next === REVIEW_ASSIGNEE_ALL ? REVIEW_ASSIGNEE_ALL : REVIEW_ASSIGNEE_MINE;
       if (chosen === value) return;
       value = chosen;
-      try { disk()?.setItem(REVIEW_ASSIGNEE_KEY, chosen); } catch {}
       for (const listener of [...listeners]) listener();
     },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -449,6 +455,14 @@ function reviewLogoFor(key, name = "") {
     ?? (name.startsWith("Google ") ? "google" : name.startsWith("Microsoft ") ? "microsoft" : name.startsWith("Zoho ") ? "zoho" : null);
   return logoKey ? REVIEW_PROVIDER_LOGOS[logoKey] : null;
 }
+/** The system a connection's own name holds, wherever it sits ("acme-bakery-google-ads-company": Google Ads), or null.
+ * The longest name wins, so Google Ads beats Google. */
+function reviewProviderWithin(slug) {
+  const words = `-${String(slug ?? "").toLowerCase().trim().replace(/[\s_:]+/g, "-")}-`;
+  return Object.keys(REVIEW_PROVIDER_NAMES)
+    .filter((key) => key !== "black4" && key !== "x" && words.includes(`-${key}-`))
+    .sort((a, b) => b.length - a.length)[0] ?? null;
+}
 function reviewTargetFromSlug(raw) {
   const normalize = (value) => String(value).toLowerCase().trim().replace(/[\s_]+/g, "-");
   if (String(raw).startsWith("black4:")) {
@@ -483,9 +497,14 @@ function reviewDestinationFromTargets(targets) {
   const seen = new Set();
   for (const target of targets) {
     if (!target || typeof target !== "object") continue;
-    const key = String(target.key ?? "").trim().toLowerCase();
-    const rawName = String(target.name ?? "").trim();
+    let key = String(target.key ?? "").trim().toLowerCase();
+    let rawName = String(target.name ?? "").trim();
     if (!key && !rawName) continue;
+    // A connection named after the customer, with no name of its own: call it by its system.
+    if (key && (!rawName || rawName.toLowerCase() === key) && !REVIEW_PROVIDER_NAMES[key]) {
+      const provider = reviewProviderWithin(key);
+      if (provider) { key = provider; rawName = REVIEW_PROVIDER_NAMES[provider]; }
+    }
     const systemObject = Boolean(target.systemObject || key === "black4");
     const detail = typeof target.detail === "string" && target.detail.trim() ? plain(target.detail, 60) : null;
     const label = systemObject ? (detail ? `Black 4 · ${detail}` : "Black 4") : plain(rawName || REVIEW_PROVIDER_NAMES[key] || key, 60);
@@ -728,6 +747,16 @@ function reviewByline(review, item) {
   return { maker, origin };
 }
 
+/** What Black 4 found in the work when it was published, for this item: what to look at first, then notes.
+ * Null when the server sent no checks (a customer's view, an older server). */
+function reviewChecks(review, item) {
+  const found = review?.checks?.findings;
+  if (!Array.isArray(found)) return null;
+  const here = found.filter((entry) => typeof entry?.message === "string" && entry.message.trim() && (!entry.itemKey || entry.itemKey === item?.key))
+    .map((entry) => ({ message: entry.message.trim(), fix: typeof entry.fix === "string" ? entry.fix.trim() : "", warning: entry.severity === "warning" }));
+  return { findings: [...here.filter((entry) => entry.warning), ...here.filter((entry) => !entry.warning)], warnings: here.filter((entry) => entry.warning).length };
+}
+
 /** What a redo replaces, in words: Platform Control's `supersedes` on a
  * review (Reject is final, so redone work comes back as a new review naming
  * the rejected one). Null when it replaces nothing. */
@@ -737,6 +766,45 @@ function reviewReplaces(review) {
   const title = plain(prior.title, 120) || "an earlier review";
   const why = plain(prior.rejectedFeedback, 240);
   return `Replaces “${title}”, which was rejected${why ? `: ${why}` : ""}`;
+}
+
+/** What its job has done since a waiting review was written, as Black 4 found it (`newerWork`): a few words, the whole
+ * line, its latest update's words, and the job to open. Null when nothing newer happened. `ago`: says how long ago. */
+function reviewNewerWork(review, ago) {
+  const newer = review?.newerWork;
+  const job = reviewJobOf({ job: newer?.job });
+  if (!job) return null;
+  const when = (at) => ago(at) ?? "since then";
+  const updates = Number.isInteger(newer.updates) && newer.updates > 0 ? newer.updates : 0;
+  const lines = [
+    newer.review?.publishedAt ? `${job.name} ran again and sent in another Review ${when(newer.review.publishedAt)}.` : null,
+    updates ? `${job.name} has ${updates === 1 ? "an update" : `${updates} updates`} since, ${updates === 1 ? "" : "the latest "}${when(newer.latest?.at)}.` : null,
+  ].filter(Boolean);
+  const short = updates ? `${updates === 1 ? "1 update" : `${updates} updates`} since this was written` : "Newer Review since this was written";
+  return lines.length ? { job, short, text: lines.join(" "), latest: updates ? plain(newer.latest?.text, 280) : "" } : null;
+}
+
+const capital = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : text);
+
+/** What a person needs before deciding, the same rows in the same order on every Review (Rocha, 2026-12-15). One the
+ * agent left out says so: a gap is worth knowing before you approve. */
+function reviewBeforeDeciding(item) {
+  const card = item?.card ?? {}, brief = item?.brief ?? {};
+  const say = (...values) => values.map((value) => (typeof value === "string" ? value.trim() : "")).find(Boolean);
+  const open = Number.isInteger(card.openQuestions) ? card.openQuestions : null;
+  const recommend = card.recommend?.answer ? `${capital(String(card.recommend.answer))}${card.recommend.why ? `: ${card.recommend.why}` : ""}` : null;
+  // Only approving this, and nothing beyond it, is allowed: said in full even when the card has friendlier words.
+  const result = say(card.ifYes, brief.expectedResult, item?.action), action = say(item?.action);
+  return [
+    ["Why now", say(card.whyNow, brief.why) ?? "The agent didn't say."],
+    ["What's at stake", [card.stake?.text, ...(card.facts ?? [])].filter(Boolean).join(" · ") || "The agent didn't say."],
+    ["If you approve", result ?? "The agent didn't say."],
+    ...(action && action !== result ? [["What approving allows", action]] : []),
+    ["If you ask for changes", "The agent revises this same Review and brings it back. Nothing runs."],
+    ["If you reject", say(card.ifNo) ?? "This Review closes. Nothing runs."],
+    ["Open questions", open ? `${open} on the page itself.` : "None listed."],
+    ...(recommend ? [["The agent recommends", recommend]] : []),
+  ];
 }
 
 /** An item's state in words, from its own decision fields: approval is never
@@ -751,7 +819,7 @@ function reviewState(item, receipt) {
     if (!item || item.status === "awaiting_decision" || item.decidable) return { tone: "waiting", text: "Waiting for you" };
     const not = { decided: "Decided", newer_version: "A newer version is coming", customer_approver: "The customer's approver decides",
       another_approver: "Another approver decides", administrator_only: "An administrator decides", view_only: "View only" };
-    return { tone: "quiet", text: not[item.status] ?? "Not yours to decide" };
+    return { tone: "quiet", text: item.withdrawn ? "Taken back by its agent" : not[item.status] ?? "Not yours to decide" };
   }
   const by = decision.reviewer ? ` by ${plain(decision.reviewer, 80)}` : "";
   if (decision.verdict === "changes_requested") return { tone: "done", text: `Changes asked${by}` };
@@ -761,11 +829,27 @@ function reviewState(item, receipt) {
   return { tone: decision.executionStatus === "completed" ? "done" : "approved", text: `Approved${by} · ${run}` };
 }
 
+/** Whether a review opened from `open_review` is a read-only report (marked
+ * Read / Done via `mark_report`) rather than a decision waiting for approval. */
+function reviewIsReport(review, item = null) {
+  if (!review) return false;
+  if (review.reviewKind === "report") return true;
+  if (review.reviewKind === "review") return false;
+  const isReportItem = (entry) => Boolean(entry) && (entry.reviewType === "report"
+    || (entry.workType === "document_feedback"
+      && (entry.brief?.reviewType === "report" || (!entry.brief?.reviewType && !String(entry.card?.question ?? "").trim()))));
+  const live = Array.isArray(review.items) ? review.items.filter((entry) => entry && entry.withdrawn !== true) : [];
+  if (live.length) return live.every(isReportItem);
+  return isReportItem(item);
+}
+
 /** Whether a review item has no pending decision left (already approved,
- * rejected, asked for changes, shelved, or superseded by a newer version).
+ * rejected, asked for changes, shelved, or superseded by a newer version), or
+ * a report already marked Done by this reader.
  * Settled items do not draw inline cards on the chat surface. */
 function reviewItemGone(review, item) {
   if (!review || !item) return false;
+  if (reviewIsReport(review, item) && review.report?.done === true) return true;
   return Boolean(item.decision || review.shelved || item.status === "decided" || item.status === "newer_version");
 }
 
@@ -812,11 +896,32 @@ async function retryReviewRead(run, current, { now = Date.now, setTimer = setTim
   }
 }
 
+/** A small copy of the top of a picture, for a list row: the whole page at full size costs about 16 MB of memory each.
+ * The picture itself where there is no way to draw one. */
+async function reviewThumbnail(src, { width = 960, height = 480 } = {}) {
+  if (typeof document === "undefined" || typeof Image !== "function") return src;
+  try {
+    const picture = new Image();
+    picture.src = src;
+    await picture.decode();
+    const scale = Math.min(1, width / picture.naturalWidth), canvas = document.createElement("canvas");
+    canvas.width = Math.round(picture.naturalWidth * scale);
+    canvas.height = Math.min(height, Math.round(picture.naturalHeight * scale));
+    const draw = canvas.getContext("2d");
+    draw.fillStyle = "#fff"; // a see-through picture would turn black
+    draw.fillRect(0, 0, canvas.width, canvas.height);
+    draw.drawImage(picture, 0, 0, canvas.width, picture.naturalHeight * scale);
+    const small = canvas.toDataURL("image/jpeg", 0.82);
+    canvas.width = canvas.height = 0;
+    return small.startsWith("data:image/jpeg") ? small : src;
+  } catch { return src; }
+}
+
 /** The Reviews data: reads, the decision tokens and every decision's receipt.
  * `call(name, args, { timeoutMs })` answers the raw MCP tools/call result. */
 function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   undoMs = REVIEW_UNDO_MS, timeoutMs = REVIEW_DECIDE_TIMEOUT_MS } = {}) {
-  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 80, pictures: 40 };
+  const REVIEW_CACHE_LIMITS = { reviews: 100, previews: 60, captures: 60, images: 40, pictures: 40, thumbs: 400 };
   const setBounded = (map, key, value, max) => {
     if (map.has(key)) map.delete(key);
     map.set(key, value);
@@ -829,8 +934,13 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const tokens = new Map(); // item id -> { token, version, expiresAt }: this closure only
   const voidTokens = new Map(); // asset key -> { token, expiresAt }: this closure only
   const shelfStates = new Map(); // asset key -> { state, action, message }
+  const assignStates = new Map(); // asset key -> { state, message }
+  const reviewers = new Map(); // business id -> the people a review there can be given to
+  const reportStates = new Map(); // asset key -> { state, as, message }
+  const shelfListeners = new Set(); // hear each shelve and unshelve saved here, so the Shelved list follows
+  const reportListeners = new Set(); // notified on saved mark_report so Reports tab stays in sync
   const previews = new Map(); // item id -> { after, before }: { url, contentType }
-  const captures = new Map(); // item id -> { capture?, beforeCapture? }: the platform's pictures of the page (desktop size)
+  const captures = new Map(); // item id -> { capture?, beforeCapture?, searchCapture?, phoneCapture?, beforePhoneCapture? }: the platform's pictures of the page (desktop size, and phone size for a narrow card)
   const reviews = new Map(); // asset key -> { data, readAt }
   const flights = new Map(); // asset key -> a read in flight
   const businesses = new Map(); // assetId -> businessId (locators only)
@@ -947,14 +1057,14 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     for (const known of scoped.values()) readScoped(known.scope).catch(() => {});
   };
   /** One way to write each narrowing: nothing chosen is left out. */
-  const scopeOf = ({ businessId, goal, job, label } = {}) => ({ ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
+  const scopeOf = ({ businessId, goal, job, label, only } = {}) => ({ ...(only?.length ? { only } : {}), ...(businessId ? { businessId } : {}), ...(goal && goal !== REVIEW_ALL_GOALS ? { goal } : {}),
     ...(job && job !== REVIEW_ANY ? { job } : {}), ...(label && label !== REVIEW_ANY ? { label } : {}) });
   const WHOLE = "{}";
   const scopeKey = (scope) => JSON.stringify(scopeOf(scope));
   /** One read of the queue, as the badge asks for it (QUEUE_ARGS): yours come first, so none of them fall off the end of
    * the capped list and "Assigned to me" never says there are none. */
-  const listed = async (scope) => reviewQueueOf(await read("review_queue", { ...scope, ...QUEUE_ARGS }));
-  /** Reads the queue for one business, goal, job and/or job label (the server filters
+  const listed = async ({ only, ...scope }) => reviewQueueOf(await read("review_queue", { ...scope, ...(only ? { order: only, only: true } : {}), ...QUEUE_ARGS }));
+  /** Reads the queue for one business, goal, job and/or job label, or for named reviews (`only`) (the server filters
    * and counts: the queue is capped). None: the whole queue. */
   const readScoped = (asked) => {
     const scope = scopeOf(asked);
@@ -968,7 +1078,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         const data = await listed(scope);
         if (data?.kind !== "black4_review_queue") throw new Error("Black 4 answered with something Reviews cannot show.");
         // The answer says what it was narrowed to: one that doesn't is the whole queue, never a job's or a label's.
-        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null)) throw new Error("Black 4 didn't narrow the decisions.");
+        if ((scope.job ?? null) !== (data.job ?? null) || (scope.label ?? null) !== (data.label ?? null) || (!!scope.only && data.only !== true)) throw new Error("Black 4 didn't narrow the decisions.");
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
@@ -1000,6 +1110,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (data.decideIn === "card" && !data.voided && typeof mintedVoid?.token === "string") {
       voidTokens.set(key, { token: mintedVoid.token, expiresAt: Date.parse(mintedVoid.expiresAt) || now() + 15 * 60 * 1000 });
     } else voidTokens.delete(key);
+    if (Array.isArray(meta?.assignableReviewers)) reviewers.set(data.businessId, meta.assignableReviewers.filter((person) => typeof person?.userId === "string" && person.userId));
     for (const item of data.items ?? []) {
       const id = reviewItemId(data.businessId, data.assetId, item.key);
       const minted = meta?.decisionTokens?.[item.key];
@@ -1008,12 +1119,15 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       } else tokens.delete(id);
       const after = meta?.previews?.[item.key];
       const before = meta?.beforePreviews?.[item.key];
-      if (after || before) setBounded(previews, id, { after, before }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
-      // Captures of the item's page (and of its before page), desktop width.
-      const shot = (entry) => { const link = entry?.desktop ?? entry?.phone; return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
+      const search = meta?.searchPreviews?.[item.key];
+      if (after || before || search) setBounded(previews, id, { after, before, search }, REVIEW_CACHE_LIMITS.previews); else previews.delete(id);
+      // Captures of the item's page (and of its before and search pages), desktop width.
+      const shot = (entry, link = entry?.desktop ?? entry?.phone) => { return typeof link?.url === "string" && /^https:\/\//.test(link.url) ? { url: link.url, contentType: link.contentType ?? "image/jpeg" } : null; };
       const capture = shot(meta?.captures?.[item.key]);
       const beforeCapture = shot(meta?.beforeCaptures?.[item.key]);
-      if (capture || beforeCapture) setBounded(captures, id, { capture, beforeCapture }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
+      const searchCapture = shot(meta?.searchCaptures?.[item.key]);
+      const phones = { phoneCapture: shot(null, meta?.captures?.[item.key]?.phone), beforePhoneCapture: shot(null, meta?.beforeCaptures?.[item.key]?.phone) };
+      if (capture || beforeCapture || searchCapture) setBounded(captures, id, { capture, beforeCapture, searchCapture, ...phones }, REVIEW_CACHE_LIMITS.captures); else captures.delete(id);
       // A decision the server now shows replaces a receipt still unsure of it.
       const receipt = receipts.get(id);
       // A newer version is new work: the old version's receipt no longer speaks for it.
@@ -1084,11 +1198,104 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   const cachedReview = (businessId, assetId) => reviews.get(reviewAssetKey(businessId, assetId))?.data ?? null;
   /** A review already read for this locator, its business found from what is known. */
   const peek = (locator) => { const businessId = locator?.assetId ? businessOf(locator) : null; return businessId ? cachedReview(businessId, locator.assetId) : null; };
-  const canDecide = (review, item) => !!review && !!item && review.decideIn === "card" && item.decidable === true
+  const canDecide = (review, item) => !!review && !!item && !reviewIsReport(review, item) && review.decideIn === "card" && item.decidable === true
     && tokens.has(reviewItemId(review.businessId, review.assetId, item.key));
   const canShelve = (review) => !!review && review.decideIn === "card" && !review.voided
     && voidTokens.has(reviewAssetKey(review.businessId, review.assetId));
   const shelfStatus = (review) => review ? shelfStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+  const reportStatus = (review) => review ? reportStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null;
+
+  /** Marks a read-only report as "read", "done", or "new" via `mark_report`.
+   * Never records a decision and never triggers an approval wake in chat. */
+  const markReport = async (review, as) => {
+    if (disposed || !review?.businessId || !review?.assetId || !["read", "done", "new"].includes(as)) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (reportStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    const cached = reviews.get(key);
+    const prevReport = cached?.data?.report ? { ...cached.data.report } : (review.report ? { ...review.report } : { read: false, done: false });
+    const nextReport = as === "new" ? { read: false, done: false } : { read: true, done: as === "done" ? true : Boolean(prevReport.done) };
+    if (cached) cached.data = { ...cached.data, report: nextReport };
+    reportStates.set(key, { state: "saving", as, message: "" });
+    changed();
+    try {
+      const { data } = answer(await call("mark_report", { businessId: review.businessId, reviewId: review.assetId, as }, { timeoutMs }));
+      if (stale()) return null;
+      const confirmed = {
+        read: typeof data?.read === "boolean" ? data.read : nextReport.read,
+        done: typeof data?.done === "boolean" ? data.done : nextReport.done,
+      };
+      const current = reviews.get(key);
+      if (current) current.data = { ...current.data, report: confirmed };
+      reportStates.delete(key);
+      changed();
+      for (const listener of [...reportListeners]) { try { listener({ businessId: review.businessId, assetId: review.assetId, as, report: confirmed }); } catch {} }
+      return { ok: true, report: confirmed };
+    } catch (error) {
+      if (stale()) return null;
+      const current = reviews.get(key);
+      if (current) current.data = { ...current.data, report: prevReport };
+      reportStates.set(key, {
+        state: "failed",
+        as,
+        message: plain(error?.message ?? error, 200) || "Couldn't save that. Try again.",
+      });
+      changed();
+      return { ok: false, error };
+    }
+  };
+
+  /** Who reviews it can be changed while something waits for a decision, by someone Black 4 lets. */
+  const canAssign = (review) => !!review && review.decideIn === "card" && review.canAssign === true && !review.voided
+    && (review.items ?? []).some((item) => item.decidable && !reviewItemGone(review, item));
+  const assignStatus = (review) => (review ? assignStates.get(reviewAssetKey(review.businessId, review.assetId)) ?? null : null);
+  /** The menu: nobody, then the business's people, then Black 4's. Whoever has it now is always in it. */
+  const assignableReviewers = (review) => {
+    const options = [{ id: "", label: "Unassigned" }];
+    for (const person of reviewers.get(review?.businessId) ?? []) {
+      if (options.some((option) => option.id === person.userId)) continue;
+      const label = String(person.name ?? "").trim() || String(person.email ?? "").trim() || "Someone without a name";
+      const detail = person.isStaff ? "Black 4" : String(person.detail ?? "").trim();
+      options.push({ id: person.userId, label, ...(detail && detail !== label ? { detail } : {}) });
+    }
+    const now = reviewAssigneeOf(review, null);
+    if (now.userId && !options.some((option) => option.id === now.userId)) options.push({ id: now.userId, label: now.name || "Someone no longer on the list" });
+    return options;
+  };
+  /** Gives a review to someone, or to nobody: a person's own choice, never an agent's. What is held changes at once,
+   * then the queue is read again for its counts and order. */
+  const assign = async (review, userId) => {
+    if (disposed || !review?.businessId || !review?.assetId) return null;
+    const key = reviewAssetKey(review.businessId, review.assetId);
+    if (assignStates.get(key)?.state === "saving") return null;
+    const mine = epoch;
+    const stale = () => mine !== epoch || disposed;
+    assignStates.set(key, { state: "saving", message: "" });
+    changed();
+    try {
+      const { data } = answer(await call("assign_review", { businessId: review.businessId, assetId: review.assetId, assigneeUserId: userId || null }, { timeoutMs }));
+      if (stale()) return null;
+      const saved = data?.review;
+      if (!saved || saved.assetId !== review.assetId || (saved.assigneeUserId ?? null) !== (userId || null)) throw new Error("Black 4 didn't confirm who reviews this. Check again before relying on it.");
+      const whose = { assigneeUserId: saved.assigneeUserId ?? null, assigneeName: saved.assigneeName ?? null, assigneeEmail: saved.assigneeEmail ?? null, assignedToMe: saved.assignedToMe === true };
+      const cached = reviews.get(key);
+      if (cached) cached.data = { ...cached.data, ...whose };
+      const given = (value) => (value?.reviews ? { ...value, reviews: value.reviews.map((entry) => (entry.assetId === review.assetId && entry.businessId === review.businessId ? { ...entry, ...whose } : entry)) } : value);
+      queue = given(queue);
+      for (const known of scoped.values()) known.queue = given(known.queue);
+      assignStates.delete(key);
+      changed();
+      // One already on its way may have left before this was saved.
+      Promise.resolve(queueFlight).catch(() => {}).then(() => { if (!stale()) return readQueue(); }).catch(() => {});
+      return { ok: true };
+    } catch (error) {
+      if (stale()) return null;
+      assignStates.set(key, { state: "failed", message: plain(error?.message ?? error, 200) || "Couldn't change who reviews this." });
+      changed();
+      return { ok: false };
+    }
+  };
 
   /** Shelves or unshelves a review through the app-only tool using its
    * single-use voidToken. A shelved review leaves the queue with no verdict. */
@@ -1144,6 +1351,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         for (const known of scoped.values()) known.queue = withoutReview(known.queue);
       }
       shelfStates.delete(key);
+      for (const listener of [...shelfListeners]) { try { listener({ businessId: review.businessId, assetId: review.assetId, shelved: !unshelve }); } catch {} }
       changed();
       open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});
       return { ok: true, shelved: !unshelve, next: data?.next ?? "" };
@@ -1165,24 +1373,26 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   /** A picture behind a link the server shared: read through get_review_file
    * (the MCP origin; an image part) when its path is a review file; a capture,
    * which may not be, is shown from its own exact-file link if that read fails. */
-  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false, thumbnail = false } = {}) => {
+  const readPicture = async (businessId, assetId, version, link, { direct = false, thumbnail = false } = {}) => {
+    const at = epoch;
+    if (!link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
+    const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
+    if (match) {
+      const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
+      try {
+        const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
+        if (!isCurrent(at)) return null;
+        const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
+        if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
+      } catch {}
+    }
+    return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
+  };
+  const pictureFrom = (businessId, assetId, version, link, cacheKey, { direct = false } = {}) => {
     if (images.has(cacheKey)) return images.get(cacheKey);
     if (imageFlights.has(cacheKey)) return imageFlights.get(cacheKey);
     const at = epoch;
-    const pending = (async () => {
-      if (!isCurrent(at) || !link?.url || !/^image\//.test(String(link.contentType ?? ""))) return null;
-      const match = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/(.+)$/);
-      if (match) {
-        const path = match[1].split(/[?#]/)[0].split("/").map((part) => { try { return decodeURIComponent(part); } catch { return part; } }).join("/");
-        try {
-          const result = await read("get_review_file", { businessId, assetId, path, ...(version ? { version } : {}) }, thumbnail);
-          if (!isCurrent(at)) return null;
-          const part = !result?.isError && (result?.content ?? []).find((entry) => entry?.type === "image" && typeof entry.data === "string");
-          if (part && /^image\/(png|jpeg|gif|webp|avif)$/.test(String(part.mimeType))) return `data:${part.mimeType};base64,${part.data}`;
-        } catch {}
-      }
-      return isCurrent(at) && direct && /^https:\/\//.test(link.url) ? link.url : null;
-    })().catch(() => null);
+    const pending = Promise.resolve().then(() => (isCurrent(at) ? readPicture(businessId, assetId, version, link, { direct }) : null)).catch(() => null);
     imageFlights.set(cacheKey, pending);
     pending.then((src) => {
       if (!isCurrent(at)) return;
@@ -1195,11 +1405,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     return pending;
   };
   /** An image of the item's work as a data URL (or a capture's own link):
-   * `which` is "after" (the preview), "before", "capture" or "beforeCapture". */
+   * `which` is "after" (the preview), "before", or a capture of the page (REVIEW_SHOTS). */
+  const REVIEW_SHOTS = ["capture", "beforeCapture", "searchCapture", "phoneCapture", "beforePhoneCapture"];
   /** The link the server gave now for one of the item's pictures. */
   const mediaLink = (id, which) => {
     const shots = captures.get(id);
-    return which === "capture" ? shots?.capture : which === "beforeCapture" ? shots?.beforeCapture : previews.get(id)?.[which];
+    return REVIEW_SHOTS.includes(which) ? shots?.[which] : previews.get(id)?.[which];
   };
   /** Pictures are kept by the exact link they were read from, so a new
    * version's work never shows an older version's picture, even one whose
@@ -1209,31 +1420,39 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const id = reviewItemId(businessId, assetId, key);
     const link = mediaLink(id, which);
     const version = cachedReview(businessId, assetId)?.items?.find((entry) => entry.key === key)?.version;
-    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: which === "capture" || which === "beforeCapture" });
+    return pictureFrom(businessId, assetId, version, link, mediaKey(id, which, link), { direct: REVIEW_SHOTS.includes(which) });
   };
-  /** The capture the queue lists for a review (a later platform slice), once read. */
-  const queuePicture = (entry) => {
+  // The list's pictures are kept small and apart from the full ones: a hundred rows of whole-page pictures is gigabytes
+  // of memory, and a cache shorter than the list reads every picture again at every refresh.
+  const thumbs = new Map(), thumbFlights = new Set();
+  const thumbOf = (entry) => {
     const link = entry?.capture?.desktop ?? entry?.capture?.phone ?? entry?.capture;
     if (typeof link?.url !== "string") return null;
-    // The queue signs a fresh link on every read (the badge reads it each minute), but the file behind it is
-    // the same: a picture read through get_review_file is kept by the version's file, so it is read once, not
-    // once a minute. A picture shown from its own link stays keyed by that link, which expires.
+    // The queue signs a fresh link on every read, but the file behind it is the same: kept by the version's file.
     const file = String(link.url).match(/^https:\/\/[^/]+\/v\/[^/]+\/([^?#]+)/)?.[1];
-    const fileKey = file && Number.isInteger(entry.version) ? `${entry.businessId}/${entry.assetId}/${entry.version}/queue-file/${file}` : null;
-    const kept = fileKey ? pictures.get(fileKey) : null;
-    if (kept) return kept;
-    const cacheKey = `${entry.businessId}/${entry.assetId}/queue-capture/${link.url}`;
-    const ready = pictures.get(cacheKey);
-    if (!ready) {
-      const at = epoch;
-      void pictureFrom(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, cacheKey, { direct: true, thumbnail: true })
-        .then((src) => {
-          if (!fileKey || !isCurrent(at) || typeof src !== "string" || !src.startsWith("data:")) return;
-          setBounded(pictures, fileKey, src, REVIEW_CACHE_LIMITS.pictures);
-        });
-    }
-    return ready ?? null;
+    return { link, key: `${entry.businessId}/${entry.assetId}/${file && Number.isInteger(entry.version) ? `${entry.version}/${file}` : link.url}` };
   };
+  /** The capture the queue lists for a review, as a small picture of its top, once read. One that can't be read
+   * through Black 4 is shown from its own link, always the newest: those expire. */
+  const queuePicture = (entry) => {
+    const thumb = thumbOf(entry);
+    if (!thumb) return null;
+    const { key, link } = thumb, kept = thumbs.get(key);
+    if (kept) return kept.src ?? (kept.linked ? link.url : null);
+    if (thumbFlights.has(key)) return null;
+    const at = epoch;
+    thumbFlights.add(key);
+    void readPicture(entry.businessId, entry.assetId, entry.version, { url: link.url, contentType: link.contentType ?? "image/jpeg" }, { direct: true, thumbnail: true })
+      .then(async (src) => (src?.startsWith("data:") ? { src: await reviewThumbnail(src) } : { src: null, linked: !!src })).catch(() => ({ src: null })).then((found) => {
+        if (!isCurrent(at)) return;
+        thumbFlights.delete(key);
+        setBounded(thumbs, key, found, REVIEW_CACHE_LIMITS.thumbs);
+        changed(); // no picture: the row gives its room back
+      });
+    return null;
+  };
+  /** Whether the queue's picture of this row is still being read: the row keeps its room until then. */
+  const queuePictureComing = (entry) => { const thumb = thumbOf(entry); return !!thumb && !queuePicture(entry) && thumbFlights.has(thumb.key); };
 
   // ---- deciding ----------------------------------------------------------------
   const setReceipt = (id, receipt) => {
@@ -1458,7 +1677,13 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     },
     hasBefore: (businessId, assetId, key) => /^image\//.test(String(previews.get(reviewItemId(businessId, assetId, key))?.before?.contentType ?? "")),
     hasBeforeCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.beforeCapture,
-    queuePicture,
+    /** The phone-size picture's name for a view ("after" or "before"), or null when only the desktop one was taken. */
+    phoneKind: (businessId, assetId, key, shown) => {
+      const kind = shown === "before" ? "beforePhoneCapture" : "phoneCapture";
+      return captures.get(reviewItemId(businessId, assetId, key))?.[kind] ? kind : null;
+    },
+    hasSearchCapture: (businessId, assetId, key) => !!captures.get(reviewItemId(businessId, assetId, key))?.searchCapture,
+    queuePicture, queuePictureComing,
     /** The work's own preview link (a page or file the server shared for
      * showing the work), or null. Never a decision token. */
     preview: (businessId, assetId, key) => {
@@ -1471,6 +1696,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       const link = previews.get(reviewItemId(businessId, assetId, key))?.before;
       return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
     },
+    /** How the page would look in search results, when the review carries that; null without one. */
+    searchPreview: (businessId, assetId, key) => {
+      const link = previews.get(reviewItemId(businessId, assetId, key))?.search;
+      return typeof link?.url === "string" && /^https:\/\//.test(link.url) && !/^image\//.test(String(link.contentType ?? "")) ? link.url : null;
+    },
     receipt: (id) => receipts.get(id) ?? null,
     /** Forgets everything of the last connection: cancels any decision still in
      * its Undo window (nothing is sent) and drops tokens, reviews and receipts. */
@@ -1480,7 +1710,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       waiting.length = 0;
       for (const thumbnail of thumbnails.splice(0)) thumbnail.resolve(null);
       foregroundReads = 0;
-      for (const map of [tokens, voidTokens, shelfStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, scoped]) map.clear();
+      for (const map of [tokens, voidTokens, shelfStates, assignStates, reviewers, reportStates, previews, captures, reviews, flights, businesses, receipts, imageFlights, images, pictures, thumbs, thumbFlights, scoped]) map.clear();
       queue = null;
       queueFlight = null;
       serverNeedsBusiness = false;
@@ -1488,7 +1718,10 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       changed();
     },
     receipts: () => [...receipts.values()],
-    canShelve, shelfStatus, shelve,
+    canShelve, shelfStatus, shelve, canAssign, assignStatus, assignableReviewers, assign,
+    onShelf(listener) { shelfListeners.add(listener); return () => shelfListeners.delete(listener); },
+    reportStatus, markReport,
+    onReportMarked(listener) { reportListeners.add(listener); return () => reportListeners.delete(listener); },
     propose, undo, retry, recheck, clear,
     dispose() {
       disposed = true;
@@ -1498,8 +1731,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       tokens.clear();
       voidTokens.clear();
       shelfStates.clear();
+      assignStates.clear();
+      reviewers.clear();
+      reportStates.clear();
       listeners.clear();
       decisionListeners.clear();
+      reportListeners.clear();
     },
   };
 }

@@ -10,22 +10,25 @@ const review = (assetId, assignedToMe, keys, business = "business-crumb") => ({ 
   assignedToMe, ...(assignedToMe ? { assigneeUserId: "user_me", assigneeName: "Pat" } : {}), items: keys.map(item) });
 const queueOf = (reviews, more = {}) => ({ kind: "black4_review_queue", total: reviews.flatMap((r) => r.items).length, listed: reviews.flatMap((r) => r.items).length, reviews, assignedToMeCount: 1, unassignedCount: 1, ...more });
 
-test("the choice starts on yours, is remembered on this computer, and tells everyone who shows a count", () => {
-  const disk = new Map();
-  const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value) };
+test("the choice always starts on yours each session, clears stale storage, and tells everyone who shows a count", () => {
+  const disk = new Map([["black4.reviews.assignee.v1", "all"]]);
+  const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value), removeItem: (key) => disk.delete(key) };
   const choice = reviewAssigneeChoice(storage);
-  assert.equal(choice.get(), "mine");
+  assert.equal(choice.get(), "mine", "stale 'all' from earlier builds is ignored");
+  assert.equal(disk.has("black4.reviews.assignee.v1"), false, "stale 'all' key is cleaned up");
   let told = 0;
   const off = choice.subscribe(() => { told += 1; });
   choice.set("all");
   choice.set("all");
+  assert.equal(choice.get(), "all");
   assert.equal(told, 1);
-  assert.equal(reviewAssigneeChoice(() => storage).get(), "all", "the next start keeps it");
+  assert.equal(reviewAssigneeChoice(() => storage).get(), "mine", "a fresh session starts back on yours");
   off(); choice.set("mine");
   assert.equal(told, 1);
-  assert.equal(reviewAssigneeChoice(storage).get(), "mine");
-  // Nowhere to keep it: it still works for the session.
+  assert.equal(choice.get(), "mine");
+  // Storage errors never break the session choice.
   const blocked = reviewAssigneeChoice(() => { throw new Error("blocked"); });
+  assert.equal(blocked.get(), "mine");
   blocked.set("all");
   assert.equal(blocked.get(), "all");
 });
@@ -76,6 +79,16 @@ test("with none of yours waiting, the list says how many wait for the team and o
   assert.deepEqual(chosen, ["all"]);
   assert.match(drawn({ queue: queueOf([review("rv_b", false, ["three"])]), assignee: "all", onAssignee() {} }).text, /Change three/);
   assert.match(drawn({ queue: queueOf([]), assignee: "mine", onAssignee() {} }).text, /Nothing to decide/, "nothing anywhere isn't called not yours");
+});
+
+test("a list the server cut short counts the team's with the server's number, and never says yours are missing", () => {
+  const cut = (reviews, props = {}) => drawn({ queue: queueOf(reviews, { total: 107, listed: 2, truncated: true }), assignee: "mine", onAssignee() {}, exact: true, ...props }).text;
+  const theirs = [review("rv_b", false, ["three", "four"])];
+  assert.match(cut(theirs), /107 waiting for the team\./); assert.doesNotMatch(cut(theirs), /Showing/);
+  assert.match(cut(theirs, { exact: false }), /2 or more waiting for the team\./, "a count that isn't for this list isn't used");
+  assert.match(cut(theirs, { assignee: "all" }), /Showing 2 of 107\. Decide some to see the rest\./);
+  assert.doesNotMatch(cut([review("rv_a", true, ["one"]), review("rv_b", false, ["two"])]), /Showing/, "one of yours, and it is here");
+  assert.match(cut([review("rv_a", true, ["one", "two"])]), /Showing 2 of 107/, "all it listed are yours, so more may be");
 });
 
 test("the business menu is there only when there is another business to switch to", () => {

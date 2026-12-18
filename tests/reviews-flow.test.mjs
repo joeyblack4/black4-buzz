@@ -117,7 +117,7 @@ async function app(t, options = {}) {
   const label = (node) => text(node).replace(/\s+/g, " ").trim();
   const panel = (target = LINK) => expand(registered.panel.component({ target }));
   const page = () => expand({ type: registered.page.component, props: {}, children: [] });
-  const button = (view, words) => find(view, (node) => node.type === "button" && label(node) === words);
+  const button = (view, words) => find(view, (node) => node.type === "button" && (label(node) === words || node.props["aria-label"] === words));
   /** The panel once its review is read (the first render asks; the next shows it). */
   const shown = async (target) => { panel(target); await settle(); return panel(target); };
   return { reviews, mcp, tools, registered, panel, page, shown, button, find, all, label, text, expand };
@@ -140,6 +140,35 @@ test("a live artifact fits the panel body above the separate decision bar", asyn
   assert.ok(a.button(bar, "Approve"));
   assert.ok(a.button(bar, "Ask for changes"));
   assert.ok(a.button(bar, "Reject"));
+});
+
+test("over a live page the bar is only its buttons, and everything it said is one click away in full", async (t) => {
+  const a = await app(t, { stateful: true,
+    reviews: { preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" } },
+    browser: { available: true, View: () => ({ type: "browser-view" }) },
+  });
+  const stake = "About 900 visitors a day land here, and the winter prices stay up until it is replaced.";
+  const action = "Publish the spring menu at /menu/spring and send /menu/winter there. Nothing else on the site changes.";
+  const [hero] = a.reviews.review.items;
+  Object.assign(hero, { action, goals: [{ path: "goals/lunches.md", title: "Grow weekday lunches" }],
+    producer: { agent: "Wren", agentKey: null, model: "gpt-6", effort: null, app: "agent", person: "ops@example.test", verified: { person: true, agentKey: false } }, card: { ...hero.card, stake: { kind: "customers", text: stake }, ifYes: "Customers see the spring menu." } });
+  let view = await a.shown();
+  const bar = a.find(view, (node) => node.props?.["aria-label"] === "Decision");
+  assert.equal(a.find(bar, (node) => node.props?.["aria-live"] === "polite"), null, "no words beside the buttons");
+  for (const verdict of ["Approve", "Ask for changes", "Reject"]) assert.ok(a.button(bar, verdict), verdict);
+  assert.doesNotMatch(a.label(view), /Grow weekday lunches|gpt-6/, "the goal and the app are in Details");
+  // Closed, it still says what approving does.
+  const opener = a.find(view, (node) => node.type === "button" && /^Before you decide/.test(a.label(node)));
+  assert.match(a.label(opener), /If you approve: Customers see the spring menu\./);
+  opener.props.onClick();
+  a.find(view, (node) => node.type === "button" && a.label(node) === "Details").props.onClick();
+  view = a.panel();
+  const words = a.label(view);
+  assert.ok(words.includes(stake), "the whole stake");
+  assert.match(words, /If you approve\s*Customers see the spring menu\.\s*What approving allows/);
+  assert.ok(words.includes(action), "the whole action, though the card has friendlier words for the result");
+  assert.match(words, /Goal\s*Grow weekday lunches/);
+  assert.match(words, /Made with\s*gpt-6 · for ops@example\.test/, "the app and the person, and no app called agent");
 });
 
 test("initialize declares the MCP Apps extension, so Black 4 may issue decision tokens", async (t) => {
@@ -308,6 +337,7 @@ test("Review links render inline decision cards by default, respect card=0 opt-o
 test("the message card: 1-2 review links start expanded with inline Approve, Undo, Collapse, Full view, and deduplicated status", async (t) => {
   const SPRING = { path: "goals/spring-orders.md", title: "More spring orders" };
   const a = await app(t, {
+    stateful: true,
     reviews: {
       goals: { hero: [SPRING], price: [] },
       preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" },
@@ -319,17 +349,15 @@ test("the message card: 1-2 review links start expanded with inline Approve, Und
   const opened = [];
   const message = { content: `Two for you: ${LINK} and https://app.black4.ai/r/rv_bakery?v=1&item=price, with ${LINK}&card=0 for reference.` };
   const renderCard = () => a.expand(a.registered.accessory.component({ message, open: (url) => { opened.push(url); return true; } }));
-  renderCard();
-  await settle();
-  await settle();
+  for (let i = 0; i < 6; i += 1) { renderCard(); await settle(); }
   let card = renderCard();
   const words = a.label(card);
   assert.match(words, /Crumb & Co/, "business name in header");
-  assert.match(words, /Goal: More spring orders/, "goal chip in header");
+  assert.doesNotMatch(words, /More spring orders/, "the goal is in Details");
   assert.match(words, /copy-bot · Mira/, "maker byline in header");
   assert.match(words, /Asked by Weekly refresh/, "origin in header");
   assert.match(words, /Updates Shopify/, "destination chip under the title");
-  assert.match(words, /Waiting for you/, "live state badge in header");
+  assert.doesNotMatch(words, /Waiting for you/, "only waiting reviews show in chat, so a card doesn't repeat it");
   assert.match(words, /Change the hero\?/, "first review headline");
   assert.match(words, /Change the price\?/, "second review headline");
   assert.ok(a.find(card, (node) => node.type === "h2" && a.label(node) === "Change the hero?"), "bold h2 headline");
@@ -402,7 +430,7 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   assert.match(a.label(view), /Crumb & Co · copy-bot · Mira/, "quiet context line in collapsed strip");
   assert.match(a.label(view), /Updates Shopify/, "underlying tool chip in collapsed strip");
   assert.ok(a.all(view, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml")).length >= 2, "collapsed strip renders the underlying tool logo tile and chip mark");
-  assert.match(a.label(view), /Waiting for you/, "status badge in collapsed strip");
+  assert.doesNotMatch(a.label(view), /Waiting for you/, "only waiting reviews show in chat, so a strip doesn't repeat it");
 
   // Full view navigates to the Reviews dock page directly for this review (without opening the side panel).
   a.button(view, "Full view").props.onClick();
@@ -437,12 +465,17 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   view = renderThree();
   assert.equal(a.button(view, "Approve"), null, "back to collapsed strip after Collapse");
 
-  // Clicking the collapsed row body itself also expands it inline.
-  const rowButton = a.find(view, (node) => node.type === "button" && node.props?.["aria-label"] === "Expand Change the hero?");
-  assert.ok(rowButton, "collapsed row body is clickable to expand");
+  // Clicking the collapsed row itself opens that review beside the chat, as the job and document cards do.
+  const rowButton = a.find(view, (node) => node.type === "button" && node.props?.["aria-label"] === "Open Change the hero? beside the chat");
+  assert.equal(rowButton.props["aria-expanded"], undefined, "it opens something, it doesn't expand");
+  openedFallback.length = 0;
   rowButton.props.onClick();
-  view = renderThree();
-  assert.ok(a.button(view, "Approve"), "row click expands inline");
+  assert.deepEqual(openedFallback, [LINK]);
+  assert.equal(navCalls.length, 2, "and never the full page");
+  assert.equal(a.button(renderThree(), "Approve"), null, "the card in the chat stays as it was");
+  // Several in one message open together.
+  a.button(view, "Open together").props.onClick();
+  assert.deepEqual(openedFallback.slice(1), ["https://app.black4.ai/reviews?only=rv_bakery"]);
 
   // Already-approved (waiting to run or done), rejected, changes-requested, or shelved reviews never draw inline cards in chat.
   const b = await app(t, { stateful: true });
@@ -481,18 +514,19 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
     content: `Status: ${LINK} https://app.black4.ai/r/rv_bakery?v=1&item=price https://app.black4.ai/r/rv_bakery?v=1&item=footer`,
   };
   const renderMixed = () => c.expand(c.registered.accessory.component({ message: mixedMessage, open: () => true }));
-  renderMixed();
-  await settle();
-  await settle();
+  for (let i = 0; i < 3; i += 1) { renderMixed(); await settle(); }
   const mixedView = renderMixed();
   assert.match(c.label(mixedView), /Change the price\?/, "the one pending review still renders");
   assert.doesNotMatch(c.label(mixedView), /Change the hero\?/, "approved review is omitted from chat");
   assert.doesNotMatch(c.label(mixedView), /Change the footer\?/, "rejected review is omitted from chat");
+  assert.equal(c.button(mixedView, "Open together"), null, "one decision left: nothing to open together");
+  assert.ok(c.button(mixedView, "Open beside the chat"), "an open card can be read beside the chat too");
   assert.ok(c.button(mixedView, "Approve"), "single pending review starts expanded even when paired with 2 decided links");
 
   // A review-level link (no item param) targets the remaining pending item, then disappears once that last item is approved.
   const reviewLevel = { content: "Review: https://app.black4.ai/r/rv_bakery?v=1" };
   const renderReviewLevel = () => c.expand(c.registered.accessory.component({ message: reviewLevel, open: () => true }));
+  for (let i = 0; i < 4; i += 1) { renderReviewLevel(); await settle(); }
   const levelView = renderReviewLevel();
   assert.match(c.label(levelView), /Change the price\?/, "review-level link skips already-decided hero and shows pending price");
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
@@ -509,6 +543,59 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   await settle();
   await settle();
   assert.equal(renderShelved(), null, "shelved review renders no inline card in chat");
+});
+
+/** A message's cards, drawn until their reads land. */
+async function cards(a, content) {
+  const draw = () => a.expand(a.registered.accessory.component({ message: { content }, open: () => true }));
+  for (let i = 0; i < 4; i += 1) { draw(); await settle(); }
+  return draw;
+}
+
+test("a card in chat says what is wrong on the job before Approve, as the Reviews page does", async (t) => {
+  const job = { jobId: "sw_1", jobName: "Menu refresh" }, problem = "The payment provider refuses saved cards.";
+  const standing = { job: { id: "sw_1" }, threads: [], updates: [{ id: "b", kind: "blocker", body: problem, createdAt: "2026-12-15T00:00:00Z" }] };
+  const tool = (message) => (message.params?.name === "get_standing_work" ? { result: { content: [{ type: "text", text: JSON.stringify({ data: standing }) }] } } : undefined);
+  const a = await app(t, { stateful: true, tool });
+  for (const item of a.reviews.review.items) item.job = job;
+  const card = (await cards(a, LINK))(), words = a.label(card);
+  assert.ok(a.button(card, "Approve"));
+  assert.match(words, /Open problem on this job/);
+  assert.ok(words.indexOf(problem) >= 0 && words.indexOf(problem) < words.indexOf("Before you decide"), "in sight, not folded away");
+});
+
+test("a card in chat appears whole, and a job that doesn't answer never holds it for long", async (t) => {
+  const a = await app(t, { stateful: true, tool: (message) => (message.params?.name === "get_standing_work" ? new Promise(() => {}) : undefined) });
+  for (const item of a.reviews.review.items) item.job = { jobId: "sw_1", jobName: "Menu refresh" };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const draw = await cards(a, LINK);
+  assert.match(a.label(draw()), /Change the hero\?/); assert.equal(a.button(draw(), "Approve"), null, "nothing to press before its problems can show");
+  t.mock.timers.tick(1500); assert.ok(a.button(draw(), "Approve"));
+});
+
+test("one decision is one card, however many links a message has to it", async (t) => {
+  const a = await app(t, { stateful: true });
+  a.reviews.review.version = 2;
+  const count = (view) => a.all(view, (node) => node.type === "button" && a.label(node) === "Approve").length;
+  const twice = (await cards(a, `First https://app.black4.ai/r/rv_bakery?v=1&item=hero then https://app.black4.ai/r/rv_bakery?v=2&item=hero and https://app.black4.ai/r/rv_bakery?v=2`))();
+  assert.equal(count(twice), 1, "the old version, the new one and the whole review all ask the same thing");
+  assert.equal(a.button(twice, "Open together"), null);
+  // Alone in an earlier message, an old version waits folded and says why.
+  const old = (await cards(a, LINK))();
+  assert.equal(count(old), 0); assert.match(a.label(old), /Changed since this message. Now version 2/); assert.ok(a.button(old, "Expand"));
+});
+
+test("deciding one of several cards leaves the others folded", async (t) => {
+  const a = await app(t, { stateful: true }), [hero] = a.reviews.review.items;
+  a.reviews.review.items.push({ ...hero, key: "footer", title: "Change footer", card: { ...hero.card, question: "Change the footer?" } });
+  const draw = await cards(a, ["hero", "price", "footer"].map((key) => `https://app.black4.ai/r/rv_bakery?v=1&item=${key}`).join(" "));
+  a.button(draw(), "Expand").props.onClick();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(draw(), "Approve").props.onClick(); t.mock.timers.tick(8100); await settle(); await settle(); t.mock.timers.reset();
+  const after = draw();
+  assert.equal(decided(a).length, 1); assert.doesNotMatch(a.label(after), /Change the hero\?/);
+  assert.equal(a.all(after, (node) => node.type === "button" && a.label(node) === "Expand").length, 2);
+  assert.equal(a.button(after, "Approve"), null, "nothing opened by itself");
 });
 
 test("the queue the badge polls carries each review's capture into the queue rows, from _meta", async (t) => {
@@ -548,14 +635,46 @@ test("the open review shows its whole question, stake and action; the bar keeps 
   const status = a.find(bar, (node) => node.props?.["aria-live"] === "polite");
   assert.equal(status.props.style.overflowY, "auto");
   assert.ok(status.props.style.maxBlockSize);
-  // The byline names no "agent" app, and Details does not repeat the raw madeBy.
-  assert.match(a.label(view), /gpt-6 · for ops@example\.test/);
+  // The app and the person are in Details, which names no "agent" app and does not repeat the raw madeBy.
+  assert.doesNotMatch(a.label(view), /gpt-6/);
+  assert.doesNotMatch(a.label(view), /via agent|nostr:/);
   assert.doesNotMatch(a.label(view), /via agent|nostr:/);
   // An item with no stake and no facts gets no stake line, not the business name.
   const plain = await a.shown("https://app.black4.ai/r/rv_bakery?v=1&item=price");
   const plainBar = a.find(plain, (node) => node.props?.["aria-label"] === "Decision");
   assert.doesNotMatch(a.label(plainBar), /Crumb/);
   assert.ok(a.label(plainBar).includes("Accept these notes."));
+});
+
+test("every Review has the same sections before you decide, and one the agent left out says so", async (t) => {
+  const SECTIONS = ["Why now", "What's at stake", "If you approve", "If you ask for changes", "If you reject", "Open questions"];
+  const a = await app(t);
+  const [hero, price] = a.reviews.review.items;
+  Object.assign(hero, { card: { question: "Publish the winter menu?", whyNow: "The menu starts Monday.", stake: { kind: "customers", text: "About 4,000 visitors a week" }, ifYes: "The new menu is live on Monday.", ifNo: "Last year's menu stays up.", openQuestions: 2, recommend: { answer: "yes", why: "The photos are ready." } }, brief: { why: "A longer reason." } });
+  Object.assign(price, { card: null, brief: null, action: "Accept these notes." });
+  const rowsOf = (view) => { const all = a.label(view); return SECTIONS.map((name) => all.indexOf(name)); };
+  let view = await a.shown();
+  for (const words of ["The menu starts Monday.", "About 4,000 visitors a week", "The new menu is live on Monday.", "Last year's menu stays up.", "2 on the page itself.", "The agent recommends", "Yes: The photos are ready."]) assert.ok(a.label(view).includes(words), words);
+  assert.deepEqual(rowsOf(view), [...rowsOf(view)].sort((x, y) => x - y)); assert.ok(!rowsOf(view).includes(-1));
+  view = await a.shown("https://app.black4.ai/r/rv_bakery?v=1&item=price");
+  assert.ok(!rowsOf(view).includes(-1), "the same sections");
+  assert.match(a.label(view), /Why now\s*The agent didn't say\.[\s\S]*If you approve\s*Accept these notes\.[\s\S]*Open questions\s*None listed\./);
+});
+
+test("a waiting Review says its job has moved on since it was written, and nothing when it hasn't", async (t) => {
+  const a = await app(t);
+  assert.doesNotMatch(a.label(await a.shown()), /since this was written/i);
+  const b = await app(t);
+  const hours = (n) => new Date(Date.now() - n * 3_600_000).toISOString();
+  b.reviews.review.newerWork = { job: { id: "sw_menu", name: "Winter menu launch" }, updates: 2, latest: { text: "Two prices changed.", at: hours(2) }, review: null };
+  assert.match(b.label(await b.shown()), /2 updates since this was written[\s\S]*Since this was written\s*Winter menu launch has 2 updates since, the latest 2 hours ago\. “Two prices changed\.”/);
+  const c = await app(t);
+  c.reviews.review.newerWork = { job: { id: "sw_menu", name: "Weekly menu check" }, updates: 0, latest: null, review: { assetId: "rv_next", publishedAt: hours(3) } };
+  assert.match(c.label(await c.shown()), /Newer Review since this was written[\s\S]*Weekly menu check ran again and sent in another Review 3 hours ago\./);
+  const d = await app(t);
+  Object.assign(d.reviews.review.items[0], { decidable: false, status: "decided", decision: { verdict: "approved", decidedAt: hours(1) } });
+  d.reviews.review.newerWork = b.reviews.review.newerWork;
+  assert.doesNotMatch(d.label(await d.shown()), /since this was written/i, "a decided Review is a record");
 });
 
 test("an open decision says what approving writes to and which of the review's decisions it is", async (t) => {
@@ -625,7 +744,7 @@ test("the page: its title drawn as Buzz's pages draw theirs, and the Customer an
   assert.deepEqual(menus(scrolling), [], "and only once");
 });
 
-test("every Reviews header names the account and signs out in one click, as Settings does", async (t) => {
+test("every Reviews header can sign out, and the side panel has a close button", async (t) => {
   const a = await app(t);
   await settle();
   let view = a.page();
@@ -634,9 +753,12 @@ test("every Reviews header names the account and signs out in one click, as Sett
   assert.ok(signOut, "Sign out sits in the page header");
   assert.match(signOut.props.title, /operator@example\.test/);
   // The side panel's queue has it too (no room for the address there).
-  assert.ok(a.button(a.panel("https://app.black4.ai/reviews"), "Sign out"), "Sign out sits in the side panel's header");
+  const inMenu = (view) => a.button(view, "More") && a.find(view, (node) => node.props?.role === "menuitem" && /Sign out of operator@example\.test/.test(a.label(node)));
+  assert.ok(inMenu(a.panel("https://app.black4.ai/reviews")), "Sign out is in the side panel's More menu");
   // A review opened straight into the side panel keeps it in its own header.
-  assert.ok(a.button(await a.shown(), "Sign out"), "Sign out sits in a side-panel review's header");
+  assert.ok(inMenu(await a.shown()), "and in a side-panel review's");
+  // Buzz draws a "side" panel under whatever is already open and gives it no close button.
+  assert.equal(a.registered.panel.channelPlacement, "tab");
   signOut.props.onClick();
   await settle(); await settle();
   view = a.page();
@@ -829,6 +951,37 @@ test("only finished work: All caught up, and no Follow-up tab", async (t) => {
   assert.match(a.label(view), /All caught up/);
 });
 
+test("the next decision opens at its top, and coming back to a decision opens it where it was read", async (t) => {
+  const a = await app(t, { stateful: true });
+  await settle();
+  a.page(); await settle(); a.page(); await settle();
+  const title = (view) => a.label(a.find(view, (n) => n.type === "button" && n.props["aria-current"])) || a.label(view);
+  /** The open decision's own scrolling box, as the browser would attach it. */
+  const reader = (view, node) => {
+    const body = a.all(view, (n) => n.props?.onWheel && n.props.onScroll).at(-1);
+    assert.ok(body, "the open decision keeps its place");
+    body.props.ref(node);
+    return { node, to(top) { node.scrollTop = top; body.props.onScroll({ target: node, currentTarget: node }); } };
+  };
+  const box = { scrollTop: 0 };
+  let view = a.page();
+  const before = title(view);
+  reader(view, box).to(300);
+  reader(a.page(), box);
+  assert.equal(box.scrollTop, 300, "drawing again moves nothing");
+  // Back from a job or a conversation: Reviews is drawn afresh.
+  const fresh = () => a.expand({ type: a.registered.page.component, props: { key: "again" }, children: [] });
+  fresh(); await settle(); fresh(); await settle();
+  const again = reader(fresh(), { scrollTop: 0 });
+  assert.equal(again.node.scrollTop, 300, "back where it was read");
+  a.button(a.page(), "Next decision (J)").props.onClick();
+  await settle(); a.page(); await settle();
+  view = a.page();
+  assert.notEqual(title(view), before, "another decision is open");
+  reader(view, box);
+  assert.equal(box.scrollTop, 0, "it opens at its top");
+});
+
 test("looking at Follow-up keeps the open decision, its Undo and the count", async (t) => {
   const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, blocked: followUps(2), blockedTotal: 44 }) });
   await settle();
@@ -859,6 +1012,9 @@ test("an approved item that couldn't finish explains itself in a sentence; the a
   assert.match(words, /Approved by Sam Rivera · couldn't finish/);
   assert.match(words, /The agent couldn't make this change, so it isn't live\. Your team's approval is saved, so there's nothing to decide here\. Waiting on Menu agent\./);
   assert.equal(a.button(view, "Approve"), null);
+  // Nothing is left to decide: the reasons stay, closed, without the answers nobody gave.
+  assert.doesNotMatch(words, /Before you decide|If you reject|If you ask for changes/);
+  assert.equal(a.find(view, (node) => node.type === "button" && a.label(node) === "Why this came up").props["aria-expanded"], false);
   const report = a.find(view, (node) => node.type === "button" && a.label(node) === "What the agent reported");
   assert.ok(report);
   assert.equal(report.props["aria-expanded"], false, "closed until asked for");
@@ -1020,4 +1176,257 @@ test("with nothing waiting at all there is no Label menu to choose from", async 
   const a = await app(t, { stateful: true, queue: (value) => ({ ...value, reviews: [], total: 0, listed: 0, labels: [{ id: "jl_ads", name: "Google Ads", reviews: 0, mine: 0 }] }) });
   a.panel("https://app.black4.ai/reviews"); await settle(); await settle();
   assert.doesNotMatch(a.label(a.panel("https://app.black4.ai/reviews")), /All labels/);
+});
+
+test("a message's reviews open together in the side panel: just those, all of them picked at once, then approved", async (t) => {
+  let narrowed = true;
+  const a = await app(t, { stateful: true, queue: (value, args) => {
+    const [own] = value.reviews, [item] = own.items;
+    const all = { reviews: [...value.reviews, { ...own, assetId: "rv_other", items: [{ ...item, key: "other", title: "Other decision" }] }], total: 3, listed: 3 };
+    if (!args.only) return { ...value, ...all };
+    return { ...value, ...(narrowed ? { only: true } : all) };
+  } });
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews?only=rv_bakery,%3Cbad%3E" }, children: [] });
+  narrowed = false;
+  panel(); for (let n = 0; n < 4; n++) await settle();
+  assert.match(a.label(panel()), /Could not load decisions\./, "a whole queue is never shown as one message's");
+  narrowed = true;
+  a.button(panel(), "Try again").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  const asked = a.reviews.calls.filter((call) => call.name === "review_queue").at(-1).args;
+  assert.deepEqual([asked.order, asked.only, asked.kind], [["rv_bakery"], true, "review"]);
+  let view = panel();
+  assert.match(a.label(view), /From this message/);
+  assert.match(a.label(view), /Change hero/);
+  assert.doesNotMatch(a.label(view), /Other decision|All jobs|Assigned to me/, "nothing else, and no menus over a list this short");
+  a.button(view, "Select all").props.onClick();
+  view = panel();
+  assert.equal(a.button(view, "Select all"), null);
+  assert.ok(a.button(view, "Approve 2"));
+  a.button(view, "Show every review").props.onClick();
+  view = panel();
+  assert.equal(a.button(view, "Approve 2"), null, "what was picked belonged to the other list");
+  assert.doesNotMatch(a.label(view), /From this message/);
+});
+
+test("inline chat report cards show Mark read / Done instead of Approve / Reject, clear on Done, and never wake chat", async (t) => {
+  const reportMarks = [];
+  const relayPosts = [];
+  const reportState = { read: false, done: false };
+  const a = await app(t, {
+    stateful: true,
+    relay: {
+      subscribe: () => () => {},
+      snapshot: () => ({}),
+      sendMessage: async (event) => { relayPosts.push(event); return { ok: true }; },
+      publish: async (event) => { relayPosts.push(event); return { ok: true }; },
+    },
+    tool: (message) => {
+      const name = message.params?.name;
+      const args = message.params?.arguments ?? {};
+      if (name === "mark_report") {
+        reportMarks.push(args);
+        if (args.as === "new") { reportState.read = false; reportState.done = false; }
+        else { reportState.read = true; if (args.as === "done") reportState.done = true; }
+        return { result: { structuredContent: { data: { ok: true, businessId: args.businessId, reviewId: args.reviewId, ...reportState } },
+          content: [{ type: "text", text: JSON.stringify({ ok: true, ...reportState }) }] } };
+      }
+      return { result: {} };
+    },
+  });
+  // Configure the fake review as a read-only report (matching live open_review with reviewKind: "report").
+  a.reviews.review = {
+    ...a.reviews.review,
+    assetId: "rv_report1",
+    title: "Weekly Sales Summary",
+    reviewKind: "report",
+    report: { read: false, done: false },
+    focusItemKey: "document-feedback",
+    items: [{
+      ...a.reviews.review.items[0],
+      key: "document-feedback",
+      title: "Weekly Sales Summary",
+      workType: "document_feedback",
+      reviewType: "report",
+      action: "Accept this document as feedback only.",
+      brief: { reviewType: "report", why: "Weekly recap", expectedResult: "Read only", before: "Prior week", after: "Revenue up 12%." },
+      card: null,
+      decidable: true, // even when open_review still sets decidable: true for legacy callers
+      reviewUrl: "https://app.black4.ai/r/rv_report1?v=1&item=document-feedback",
+    }],
+  };
+  const reportUrl = "https://app.black4.ai/r/rv_report1?v=1";
+  const renderCard = () => a.expand({
+    type: a.registered.accessory.component,
+    props: { message: { id: "m_rep", content: `Here is the weekly report:\n${reportUrl}`, authorId: "agent_pub", channelId: "ch1" }, open: () => true },
+    children: [],
+  });
+  renderCard();
+  for (let n = 0; n < 5; n++) await settle();
+  let view = renderCard();
+  const text = a.label(view);
+  assert.match(text, /Weekly Sales Summary/);
+  assert.match(text, /A report: nothing to approve/);
+  assert.equal(a.button(view, "Approve"), null, "reports must never render Approve");
+  assert.equal(a.button(view, "Ask for changes"), null, "reports must never render Ask for changes");
+  assert.equal(a.button(view, "Reject"), null, "reports must never render Reject");
+  assert.doesNotMatch(text, /If you approve/, "reports must never show BeforeDeciding approval copy");
+  assert.ok(a.button(view, "Mark read"), "unread report offers Mark read");
+  assert.ok(a.button(view, "Done"), "unread report offers Done");
+
+  // Mark read updates badge to Read without clearing the card or waking chat.
+  a.button(view, "Mark read").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  assert.deepEqual(reportMarks, [{ businessId: "business-crumb", reviewId: "rv_report1", as: "read" }]);
+  view = renderCard();
+  assert.equal(a.button(view, "Mark read"), null, "already-read report hides Mark read");
+  assert.match(a.label(view), /Read · A report: nothing to approve/);
+  assert.ok(a.button(view, "Done"));
+
+  // Side panel (ReviewItem) on the same report link also shows Done, never Approve.
+  const panelView = () => a.expand({ type: a.registered.panel.component, props: { target: reportUrl }, children: [] });
+  panelView();
+  for (let n = 0; n < 4; n++) await settle();
+  const side = panelView();
+  assert.equal(a.button(side, "Approve"), null, "side panel for a report must never render Approve");
+  assert.ok(a.button(side, "Done"), "side panel for a report renders Done");
+
+  // Clicking Done on the inline card calls mark_report("done"), clears the inline card from chat, and triggers zero decisions or wakes.
+  a.button(view, "Done").props.onClick();
+  for (let n = 0; n < 4; n++) await settle();
+  assert.deepEqual(reportMarks.at(-1), { businessId: "business-crumb", reviewId: "rv_report1", as: "done" });
+  assert.equal(renderCard(), null, "a report marked Done clears from chat");
+  assert.equal(decided(a).length, 0, "marking a report Read/Done must never call decide_review_item");
+  assert.equal(relayPosts.length, 0, "marking a report Read/Done must never trigger an approval wake ping in chat");
+});
+
+test("inline chat report cards still detect reports on older servers without reviewKind", async (t) => {
+  const a = await app(t, { stateful: true });
+  a.reviews.review = {
+    ...a.reviews.review,
+    assetId: "rv_legacy_rep",
+    title: "Legacy Report",
+    focusItemKey: "document-feedback",
+    items: [{
+      ...a.reviews.review.items[0],
+      key: "document-feedback",
+      title: "Legacy Report",
+      workType: "document_feedback",
+      action: "Accept this document as feedback only.",
+      brief: { why: "Summary", expectedResult: "Read only", before: "", after: "Details" },
+      card: null,
+      decidable: true,
+      reviewUrl: "https://app.black4.ai/r/rv_legacy_rep?v=1&item=document-feedback",
+    }],
+  };
+  const url = "https://app.black4.ai/r/rv_legacy_rep?v=1";
+  const renderCard = () => a.expand({
+    type: a.registered.accessory.component,
+    props: { message: { id: "m_leg", content: url }, open: () => true },
+    children: [],
+  });
+  renderCard();
+  for (let n = 0; n < 5; n++) await settle();
+  const view = renderCard();
+  assert.equal(a.button(view, "Approve"), null, "legacy report without reviewKind still never shows Approve");
+  assert.ok(a.button(view, "Done"), "legacy report without reviewKind still shows Done");
+});
+
+// ---- Decided and Shelved: what was decided, and what was set aside -------------
+const pastTool = (answers, seen = []) => (message) => {
+  const { name, arguments: args } = message.params ?? {};
+  if (name !== "review_decision_history" && name !== "shelved_reviews") return undefined;
+  seen.push({ name, args });
+  const value = answers[name](args);
+  return { result: { structuredContent: { data: value }, content: [{ type: "text", text: JSON.stringify({ data: value }) }] } };
+};
+const madeDecision = (extra = {}) => ({ id: "dec_1", assetId: "rv_bakery", itemKey: "hero", version: 1, title: "Change the hero", reviewTitle: "Winter menu", workType: "storefront_content", verdict: "approved",
+  feedback: null, reviewer: "Sam Rivera", decidedAt: new Date().toISOString(), status: "blocked", outcome: null, note: null, evidence: [], completedAt: null, waitingOn: "Menu agent", withdrawn: false, superseded: false, test: false, ...extra });
+
+test("one business's Reviews lists what was decided and what was shelved, narrows it, and opens the work", async (t) => {
+  const seen = [];
+  const a = await app(t, { stateful: true, tool: pastTool({
+    review_decision_history: () => ({ businessId: "business-crumb", decisions: [madeDecision()], next: null }),
+    shelved_reviews: () => ({ businessId: "business-crumb", reviews: [{ assetId: "rv_bakery", title: "Summer idea", version: 1, takeaway: null, items: 1, job: null, shelved: { at: new Date().toISOString(), by: "Sam Rivera", note: "Wait for the budget" } }], next: null }),
+  }, seen) });
+  let commands;
+  const props = { workspaceBusiness: { businessId: "business-crumb" }, registerCommands: (next) => { commands = next; } };
+  const page = () => a.expand({ type: a.registered.page.component, props, children: [] });
+  await settle(); page(); await settle(); page(); await settle();
+  assert.deepEqual(lanes(a, page()), ["To decide · 2", "Decided", "Shelved"], "no Not finished while nothing is");
+  assert.equal(seen.length, 0, "neither is read until it is opened");
+
+  lane(a, page(), "Decided").props.onClick();
+  page(); await settle();
+  let view = page();
+  assert.deepEqual(seen[0], { name: "review_decision_history", args: { businessId: "business-crumb", period: "30" } });
+  assert.match(a.label(view), /Today/); assert.match(a.label(view), /Change the hero/); assert.match(a.label(view), /Couldn't finish/); assert.match(a.label(view), /Waiting on Menu agent/);
+  const row = a.find(view, (node) => node.type === "button" && a.label(node).includes("Couldn't finish"));
+  row.props.onClick();
+  page(); await settle(); page();
+  assert.deepEqual(commands.getParams(), { lane: "decided", asset: "rv_bakery", item: "hero" }, "the panel and the page open on the same decision");
+  assert.equal(decided(a).length, 0);
+
+  lane(a, page(), "Shelved").props.onClick();
+  page(); await settle();
+  view = page();
+  assert.equal(seen.at(-1).name, "shelved_reviews");
+  assert.match(a.label(view), /Summer idea/); assert.match(a.label(view), /“Wait for the budget”/);
+  // Beside a conversation it opens on the same list.
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { ...props, params: { lane: "shelved" }, target: "https://app.black4.ai/reviews?business=business-crumb" }, children: [] });
+  panel(); await settle(); panel(); await settle();
+  assert.match(a.label(panel()), /Summer idea/);
+});
+
+test("with every customer's decisions on screen there is no past list to open: both are one business's", async (t) => {
+  const a = await app(t, { stateful: true });
+  await settle(); a.page(); await settle(); a.page(); await settle();
+  assert.deepEqual(lanes(a, a.page()), []);
+});
+
+test("a decision made here reaches an open Decided list", async (t) => {
+  const seen = [];
+  const a = await app(t, { stateful: true, tool: pastTool({ review_decision_history: () => ({ businessId: "business-crumb", decisions: [], next: null }) }, seen) });
+  const page = () => a.expand({ type: a.registered.page.component, props: { workspaceBusiness: { businessId: "business-crumb" } }, children: [] });
+  await settle(); page(); await settle(); page(); await settle(); page(); await settle();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(page(), "Approve").props.onClick();
+  lane(a, page(), "Decided").props.onClick();
+  page(); await settle(); page();
+  const before = seen.length;
+  t.mock.timers.tick(8100); await settle(); await settle();
+  assert.equal(decided(a).length, 1);
+  page(); await settle();
+  assert.equal(seen.length, before + 1, "read again once it is saved");
+});
+
+for (const where of ["page", "panel"]) test(`the Reviews ${where} with none of yours says how many the server counts for the team`, async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, total: 107, listed: 50, truncated: true,
+    reviews: queue.reviews.map((review) => ({ ...review, assignedToMe: false, assigneeUserId: null, assigneeName: null })) }) });
+  const view = () => a.expand({ type: a.registered[where].component, props: where === "panel" ? { target: "https://app.black4.ai/reviews" } : {}, children: [] });
+  await settle(); view(); await settle();
+  const said = a.label(view());
+  assert.match(said, /Nothing assigned to you/);
+  assert.match(said, /107 waiting for the team\./);
+  assert.doesNotMatch(said, /Decide some to see the rest/);
+});
+
+test("what approving allows gets its own line beside the buttons before it gets narrow; a short status doesn't", async (t) => {
+  const a = await app(t);
+  await settle(); a.page(); await settle();
+  const bar = (view) => a.find(view, (node) => node.props?.["aria-label"] === "Decision").children.find((node) => node?.props?.["aria-live"]);
+  const asks = await a.shown();
+  assert.match(a.label(bar(asks)), /Update the bakery's menu page\./, "the whole of what is approved, beside the choice");
+  assert.equal(bar(asks).props.style.flex, "1 1 22rem");
+  a.button(asks, "Approve").props.onClick();
+  assert.equal(bar(a.panel()).props.style.flex, "1 1 8rem");
+  a.button(a.panel(), "Undo").props.onClick();
+});
+
+test("an open decision is counted out of as many as the tab says, though the server lists only the first", async (t) => {
+  const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, total: 107, listed: 50, truncated: true }) });
+  await settle(); a.page(); await settle(); a.page(); await settle();
+  a.button(a.page(), "All").props.onClick(); await settle();
+  const said = a.label(a.page());
+  assert.match(said, /107 waiting/); assert.match(said, /\b1 of 107\b/);
 });

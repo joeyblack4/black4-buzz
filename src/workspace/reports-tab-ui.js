@@ -179,7 +179,7 @@ function reportsScreens(React, store, helpers = {}) {
                 })))
             : null,
           report.latestNote
-            ? h(ui.ContextBox, { label: "Version note" }, ui.Paragraph(report.latestNote))
+            ? h(ui.Disclosure, { title: "What the agent noted about this version" }, ui.Paragraph(report.latestNote))
             : null,
           byline ? h(ui.QuietLine, { glyph: "robot" }, byline) : null)));
   }
@@ -209,10 +209,15 @@ function reportsScreens(React, store, helpers = {}) {
     }, [businessId, params?.job, params?.reportId, params.who]);
 
     const audience = jobId ? "all" : who;
-    const load = (force = false) => store.load(businessId, { who: audience, job: jobId, force }).catch(() => {});
-    React.useEffect(() => {
-      if (businessId) void load(true);
-    }, [businessId, audience, jobId]);
+    const load = (force = false, quiet = false) => store.load(businessId, { who: audience, job: jobId, force, quiet }).catch(() => {});
+    // Reads at once, then again when a report arrives while this is open.
+    const opened = React.useRef(null);
+    useWorkRefresh(React, () => {
+      if (!businessId) return undefined;
+      const list = JSON.stringify([businessId, audience, jobId]), again = opened.current === list;
+      opened.current = list;
+      return load(true, again);
+    }, [businessId, audience, jobId], () => store.changed?.(businessId));
 
     const [, setWorkRevision] = React.useState(0);
     React.useEffect(() => { const off = workStore?.subscribe?.(() => setWorkRevision((n) => n + 1)); setWorkRevision((n) => n + 1); return off; }, []);

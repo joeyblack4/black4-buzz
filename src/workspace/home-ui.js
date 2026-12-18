@@ -9,7 +9,7 @@ function homeScreens(React, store, helpers = {}) {
 
   function useGoals(businessId) {
     useWorkStore(React, store);
-    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId]);
+    useWorkRefresh(React, () => store.loadGoals(businessId, { quiet: true }), [businessId], () => store.changed?.(businessId));
     return store.goals(businessId);
   }
 
@@ -62,15 +62,13 @@ function homeScreens(React, store, helpers = {}) {
   }
 
   function jobRow(job, onOpen) {
-    const health = workHealth(job);
-    const isProject = workIsProject(job);
+    const look = jobLook(job), isProject = workIsProject(job);
     return h(ui.SelectRow, {
       key: job.id,
-      avatar: h(ui.GlyphTile, { glyph: isProject ? "sparkles" : "clock", tone: isProject ? "blue" : undefined }),
+      avatar: h(ui.Marked, look, h(ui.GlyphTile, { glyph: isProject ? "sparkles" : "clock", tone: isProject ? "blue" : undefined })),
       title: job.name,
       subtitle: jobsListSubtitle(job, now()),
-      meta: workQuietHealth(job) ? jobsListWhen(job, now()) : health.word,
-      chips: workMissingSkills(job).length ? [{ label: "A skill it needs is off", tone: "amber", glyph: "alert" }] : undefined,
+      meta: workQuietHealth(job) ? jobsListWhen(job, now()) : h(ui.SignalPill, { tone: look.tone }, look.label),
       onOpen: () => onOpen(job),
     });
   }
@@ -94,9 +92,10 @@ function homeScreens(React, store, helpers = {}) {
     });
     return h(ui.Subview, { header },
       h(ui.PanelBody, { narrow: true },
-        h(ui.TitleBlock, { title: goal.title || goal.path }),
+        h(ui.StatusHeader, { mark: h(ui.GlyphTile, { glyph: "radar", tone: "green" }), title: goal.title || goal.path }),
         goal.description ? ui.Paragraph(goal.description)
           : h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", onClick: onEdit }, "Say how you'll know it worked")),
+        jobs.length > 1 ? h(ui.SignalSummary, { label: "How its jobs are going", items: jobsStanding(jobs) }) : null,
         jobs.length
           ? h(ui.Stack, { gap: 2 },
               h(ui.ListGroup, { label: "Jobs working on it" }, ...shown.map((job) => jobRow(job, (picked) => openTab?.("jobs", { params: { job: picked.id, from: goal.id || goal.path } })))),
@@ -168,25 +167,50 @@ function homeScreens(React, store, helpers = {}) {
     const body = h(ui.PanelBody, null,
       state.error ? h(ui.Failure, { message: state.error, retry: () => void store.loadGoals(businessId, { force: true }).catch(() => {}) }) : null,
       goals.length
-        ? h(ui.ListGroup, null,
+        ? h(ui.CardGrid, { label: "Goals", min: "16rem", fit: true },
             ...goals.map((entry) => {
-              const attention = (Array.isArray(entry.jobs) ? entry.jobs : []).some(workNeedsAttention);
-              return h(ui.SelectRow, {
+              const look = goalLook(entry);
+              return h(ui.StatusCard, {
                 key: entry.id || entry.path,
-                avatar: h(ui.GlyphTile, { glyph: "radar", tone: attention ? "amber" : entry.jobs?.length ? "green" : undefined }),
+                mark: h(ui.GlyphTile, { glyph: "radar", tone: entry.jobs?.length ? "green" : undefined }),
                 title: entry.title || entry.path,
-                subtitle: entry.description || undefined,
-                chips: [{ label: workGoalSummary(entry), tone: attention ? "amber" : undefined }],
+                detail: entry.description || undefined,
+                status: h(ui.SignalPill, { tone: look.tone }, look.label),
+                split: look.split.some((item) => item.count) ? look.split : undefined,
                 onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
               });
             }))
-        : h(ui.EmptyState, {
-            glyph: "radar",
-            title: "What are you working toward?",
-            description: "Write it down once. Every agent reads your goals before it starts work.",
-            frame: "none",
-            action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
-          }),
+        : h(ui.Stack, { gap: 4 },
+            h(ui.EmptyState, {
+              glyph: "radar",
+              title: "What are you working toward?",
+              description: "Write it down once. Every agent reads your goals before it starts work.",
+              frame: "none",
+              action: h(ui.Button, { variant: "prominent", onClick: () => setView({ kind: "new" }) }, "Add a goal"),
+            }),
+            openTab
+              ? h(ui.Stack, { gap: 2 },
+                  h(ui.SectionTitle, { title: "Get set up in Buzz", subtitle: "Everything your team and agents need lives right here." }),
+                  h(ui.ListGroup, null,
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "key", tone: "blue" }),
+                      title: "Connect your tools",
+                      subtitle: "Link your store, ads, email, or CRM so agents work with real data.",
+                      onOpen: () => openTab("tools", { params: { view: "add" } }),
+                    }),
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "bulb" }),
+                      title: "Add business context",
+                      subtitle: "Upload company docs or connect SharePoint so agents know how you operate.",
+                      onOpen: () => openTab("context"),
+                    }),
+                    h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "user" }),
+                      title: "Set up your profile and agents",
+                      subtitle: "Connect personal accounts, link Buzz keys, and check your local or cloud agents.",
+                      onOpen: () => openTab("you"),
+                    })))
+              : null),
 );
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Goals", glyph: "radar", actions: goals.length ? newGoal : null }) }, body);
   }

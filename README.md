@@ -277,6 +277,11 @@ it on Windows yet.
    - `b4qa_console`: read errors from the run.
    - `b4qa_act`: click and type on screen.
    - `b4qa_chat_send` and `b4qa_chat_read`: send a test message and read the test agents' replies.
+   - `b4qa_check`: mark a job check pass, fail or not checked.
+4. **Test staging builds.** Staff test against the staging Core build (customers get production). `b4qa_audit_plugin` reports where each plugin was installed from (a release link, a Git branch or a local folder), so a run can confirm it is testing the build you meant. Elevated Mode is part of Plugin QA, not the Black 4 Staff plugin, which this work does not need.
+5. **To test against a job**, name the Black 4 job, for example "test Core against the Reviews UX job". The driver reads the job's goals, instructions, decisions and linked PRs with Black 4's own tools and turns them into checks. It passes those to `b4qa_session_start`, marks each one as it goes, and posts the scorecard to the job with `record_job_activity`.
+   - Every run still checks whether the plugin breaks (errors, failed screens, layout problems, broken tools). The job adds a second section: does the plugin do what the job says.
+   - The plugin never contacts Black 4 itself, so this adds no permissions.
 
 **What is always true:**
 - QA is off until a person turns it on.
@@ -286,7 +291,7 @@ it on Windows yet.
 - **Stop & Restore** on the Plugin QA page or the sidebar card ends a run at once and puts Buzz back where it was.
 - The audit log on the Plugin QA page records every call.
 
-**Staff Elevated Mode** is a 30-minute switch only a person can turn on. While it is on, one run may cover several plugins and Buzz screens, and may read screens Buzz has not labelled.
+**Elevated Mode** is a 30-minute switch only a person can turn on. While it is on, one run may cover several plugins and Buzz screens, and may read screens Buzz has not labelled.
 
 **Clicking and typing on unclassified screens** is a separate switch, also off by default, that only works while Elevated is on. Actions it allows run with the signed-in person's own access. They are logged as `staff_viewer_session_unclassified`, apart from writes verified under an agent's own connection (`agent_connection_verified`).
 
@@ -389,10 +394,13 @@ offers everything these plugins use; red on the release means do not update
 Buzz yet.
 
 Core has two destinations. **Staging** is where the team tries a change in Buzz.
-**Production** is what customers use. When a Core change lands on `main`, Linux
-and Windows checks run, then the [workflow](.github/workflows/promote-stable.yml)
-publishes a staging link in the run summary. After live verification and
-approval, promote that same download to production. See the
+**Production** is what customers use. When a Core change lands on `main` (no human
+PR review required), Linux and Windows checks run, then the
+[workflow](.github/workflows/promote-stable.yml) publishes a staging link in the
+run summary. After live verification and 1 independent agent review, promote that
+same download to production (urgent hotfixes ship directly via
+[hotfix-stable.yml](.github/workflows/hotfix-stable.yml) without waiting on
+staging or pre-promotion review). See the
 [release steps](docs/managed-plugin-releases.md#release-a-plugin-change).
 
 ### Legacy: direct SSH to a machine's agentctl

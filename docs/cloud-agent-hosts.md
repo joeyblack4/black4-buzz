@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-01
+Updated: 2026-12-18
 
 Each customer on Black 4 Cloud runs on its own isolated GCP Linux VM inside Platform Control's private VPC (`pc-production`). Buzz reaches the host exclusively through `https://api.black4.ai/v1/agent-hosts/:hostId/agentctl` — no public Tailscale Funnel, no SSH keys on customer computers, and no `manifest.host` edits when adding customers.
 
@@ -34,8 +34,71 @@ Then register the host in Platform Control (`POST /api/v1/agent-hosts`) with `la
 ## Day-2 Fleet Management
 
 - **`runner.json` backfill (pins the host allowlist):** `agentctl` falls back to each agent's own business when a `customer-vm` host's `~/workforce/runner.json` lacks `businessId`/`allowedBusinessIds`, so old VMs keep running. To pin the host allowlist on an existing customer VM that was provisioned with only `{"profile":"customer-vm"}`, atomically stamp `~/workforce/runner.json` (mode `0600`) with `{"profile":"customer-vm","businessId":"<businessId>","allowedBusinessIds":["<businessId>"]}` and read it back over IAP SSH to confirm before restarting agents.
+- **Black 4's own host:** a `customer-vm` host refuses to start an agent that acts as Black 4 staff. On a host that serves no customer, add `"staffAgents": true` to `~/workforce/runner.json` to allow it; only staff may have access to that host's business. Never set it on a customer's host. Re-running the provision script rewrites `runner.json`, so add it again afterwards.
 - **Runtime upgrades:** Re-run `machine/provision-gcp-cloud-host.sh <slug> --business-id <businessId>` (or pipe `machine/deploy.sh` over IAP SSH). Roll to a staging/canary host first, confirm `/health`, `agentctl doctor`, and clean restarts, then roll to production customer VMs.
 - **OS patching:** Ubuntu `unattended-upgrades` applies security patches automatically without unscheduled reboots. Kernel reboots run in a maintenance window; `loginctl enable-linger` and `@reboot` cron restore `door.mjs` and all activated agents within 60 seconds.
 - **Health checks & capacity:** Probe `POST /api/v1/agent-hosts/:hostId/health` from Platform Control. Each host ships with a 4 GB swapfile (`vm.swappiness=10`), metrics-only `google-cloud-ops-agent`, and `BUZZ_ACP_IDLE_POOL_SLEEP=1800` (non-heartbeat agents release idle child processes after 30 minutes). `machine/autoscale-gcp-cloud-hosts.py` (run every 15 minutes as the `agent-host-autoscale` Cloud Run Job) automatically resizes disks online (+25 GB, capped at 200 GB) above 80% usage and steps up machine type (`e2-medium` → `e2-standard-2` → `e2-standard-4` → `e2-standard-8`) above 80% sustained 30-minute RAM.
 - **API keys & spend caps:** Shared customer agents run on metered API keys (`pays: "key"`) with hard monthly provider caps (managed by Black 4 or customer BYOK).
 - **Backup & offboarding:** Daily 7-day snapshots support <5-minute disk recovery. To offboard or emergency-stop a customer host, set `status: "paused"` or `"retired"` via `PATCH /api/v1/agent-hosts/:hostId` (blocks proxy immediately and removes the host from Buzz), revoke provider keys, stop the VM, and delete disks after the retention window.
+
+## Private requests to a delegated Claude agent
+
+This machine option is off by default. It lets the person who accepted a delegated
+agent use a private stream to request access to their own connections. The agent's
+Buzz manager keeps the same DM permissions. Black 4 still checks the binding,
+the linked user, the tool policy and the person's approval on each request.
+
+### Enable one agent
+
+1. On a canary first, check the business, active assignment, recipient's linked
+   Buzz public key, and the agent's existing business audience. Use a trusted
+   host. Anyone controlling the runner, the agent's signing account or the
+   adapter is inside the trust boundary. This does not isolate a full-access
+   shell, transcripts or workspace from other processes running as the same OS user.
+2. Verify the community's NIP-11 `self` signing key over HTTPS. On the runner,
+   create a private directory `$ROOT/private-turns` (0700) and an operator-managed
+   `<agent-hex-pubkey>.json` file (0600) with these five fields. Keep it outside
+   the checkout. Use the exact community URL in the agent settings.
+
+   ```json
+   {
+     "businessId": "business-example",
+     "community": "https://example.communities.buzz.xyz",
+     "person": "<linked person's 64 lowercase hex characters>",
+     "relay": "<relay's 64 lowercase hex characters>",
+     "channel": "person-created"
+   }
+   ```
+
+   Use a specific stream UUID to restrict use to one channel. The explicit
+   `person-created` option allows the recipient to create a private stream after
+   setup. Both modes require that person to be the creator and the only member
+   other than this agent. Missing or invalid configuration leaves the adapter off.
+3. Restart only the configured agent when idle. The option uses one session per
+   thread and queues new messages during a turn. Existing DMs, other agents,
+   scheduled jobs and the business audience receive no new personal permission.
+   To roll back, remove the policy and restart that agent. Revoke the app
+   separately in My profile if needed.
+
+### Verify without reading mail
+
+Have the assigned person approve the assistant under **My profile → AI apps**.
+It is listed there as soon as they accept it. Then have them create a new
+private stream, add only the assistant and mention it, asking it to check
+connection status without opening any mail. Keep the channel private for its entire lifetime, including
+after the test. If the community prevents adding the assistant, stop and check
+the agent's invitation policy. Do not add other people to work around it.
+Reply in the same thread and check that it still works. Check that an unapproved
+app stays pending and a different sender and a three-member test stream get no
+personal tools.
+
+Each unambiguous, directly addressed message from the person can supply proof,
+at the top level or as a reply. The connector checks the signed message, channel
+and roster with a strong relay read for each tool call. Edits, merged requests,
+an unreachable relay, requests older than five minutes and changed membership
+supply no proof. A message without proof, a canceled or failed turn, or a message
+sent while the assistant is still working on another closes that thread to proof:
+the person starts a new thread to continue. The check cannot withdraw a call already sent or control
+later invitations, saved outputs or the destination of a manually shared reply.
+Never log message bodies, credential headers or the session reference URL.
+Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.

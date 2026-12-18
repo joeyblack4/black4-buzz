@@ -62,6 +62,11 @@ On stock Buzz 1.0.14 and later, a browser link in the form
 Use the versioned release asset URL and its exact digest. Existing URL
 installs can use a new pinned link to open the update review. The stock Core
 download also checks for stable releases and offers that review from Buzz.
+A Core whose SHA-256 is a staging build in the staging feed
+(`/api/v1/agent-hosts/buzz/plugins/staging`), and not the production build,
+is offered the newest staging build instead, with the pull requests merged
+since its own build listed in Black 4 Settings. Production installs never
+match, so customers see only the production prompt.
 For copies installed before the reminder shipped, open the install page once
 to update Core. Managed policy handles automatic updates on builds configured
 to trust its signer.
@@ -75,13 +80,15 @@ to trust its signer.
    or a machine-only promotion, run **Core staging and production** on
    `main`, select **staging** and supply the full green commit if needed.
    When both plugins match production, the existing downloads stay in place.
-2. **Verify.** Open the staging link in Buzz, review the update and confirm
-   `plugin_status` shows active `ai.black4` at the printed Core SHA-256.
-   Exercise the original action. Record the result and commit, then obtain
-   explicit production approval. If staging advances, verify the new version
-   and get approval for it. A missing download or digest mismatch stops release.
+2. **Verify and agent-review.** Open the staging link in Buzz, review the
+   update and confirm `plugin_status` shows active `ai.black4` at the printed
+   Core SHA-256. Exercise the original action. No human PR review is required;
+   obtain **1 independent agent review** of that tested staging commit before
+   promoting to production. If staging advances, review the new commit. A
+   missing download or digest mismatch stops release.
 3. **Production.** Run **Core staging and production** on `main`, select
-   **production** and paste the full reviewed staging commit. Verify the
+   **production**, paste the full reviewed staging commit, and fill in
+   `reviewer` with the agent review sign-off. Verify the
    [customer download](https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/core)
    resolves to the staged checksum after the feed refreshes. Share the
    pinned production link from the run summary. Customers accept the update.
@@ -90,9 +97,36 @@ to trust its signer.
    before production. Production also checks the managed bundles byte for
    byte against the signed staging policy's bundles.
 
+## Rapid production unblocks (without shipping staging)
+
+Staging can stay open for larger desktop iterations while urgent fixes reach
+production cleanly through two dedicated lanes:
+
+- **Cloud hosts and MCP bridge (`machine/` and `bridge/black4-agent-mcp/`):**
+  Cloud hosts follow the dedicated `machine-stable` branch (and `machine-staging`
+  for `~/workforce-dev` canaries), independent of desktop plugin `staging`/`stable`.
+  Run **Machine staging and production** (`.github/workflows/promote-machine.yml`)
+  with `channel: production` and any green commit on `main` (with 1 agent review
+  in `reviewer`) or on a `hotfix/*` branch off `machine-stable` (exempt from
+  pre-promotion review). Hosts pick it up via `agentctl self-update` within ~10
+  minutes without touching desktop plugins.
+- **Urgent desktop plugin hotfix (`hotfix/* -> stable`, exempt from pre-promotion review):**
+  1. Branch directly off `origin/stable`: `git checkout -b hotfix/<name> origin/stable`.
+  2. Apply the fix, rebuild `plugins/black4/plugin.js` if `src/` or `kit/` changed,
+     push `hotfix/<name>` (CI runs automatically on `hotfix/**` and PRs).
+  3. Run **Core production hotfix** (`.github/workflows/hotfix-stable.yml`) on
+     `main` with `ref: <40-char-sha>` and `action: preview` (optional 1-click
+     Buzz install link) or `action: production` (publishes
+     `stable-YYYY-MM-DD-<shortsha>` as `latest`, fast-forwards `stable`, and
+     prepares a `backmerge/stable-<shortsha>` branch into `main`).
+  4. Merge the `backmerge/stable-<shortsha>` PR into `main` using a **merge
+     commit** (`--merge`, never squash) so `stable` remains an ancestor of
+     `main` and future `staging -> stable` promotions fast-forward cleanly.
+
 `main` holds source. The existing `stable` branch and release tag prefix are
-production addresses for deployed clients and machines. The workflow keeps
-those addresses compatible.
+production addresses for deployed desktop clients; `machine-stable` is the
+production address for cloud/machine runners. The workflows keep those
+addresses compatible.
 
 The existing Git-installed clients still get Buzz's normal update prompt
 when `stable` advances. The production policy can take over an existing

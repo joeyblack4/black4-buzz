@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accessWords, accessAsked, accessRequest, ACCESS_REQUESTS_URL } from "../plugins/black4/plugin.js";
-import { fakeAuthKit, fakeMcp, https, freshPlugin } from "./fakes.mjs";
+import { accessWords, accessAsked, accessRequest, ACCESS_REQUESTS_URL, buzzStartRequest, BUZZ_START_URL } from "../plugins/black4/plugin.js";
+import { fakeAuthKit, fakeMcp, https, freshPlugin, settle } from "./fakes.mjs";
+import { drawn } from "./drawn.mjs";
 const { createSession, createMcp, memoryStore } = await freshPlugin();
 
 test("no access: the MCP's no_black4_access is its own code, not a sign-in error", async () => {
@@ -65,4 +66,55 @@ test("finish setup: a saved invite becomes Buzz's join link, and the community c
   assert.equal(inCommunity("wss://Fictional.communities.buzz.xyz/", "relay:wss://fictional.communities.buzz.xyz/"), true);
   assert.equal(inCommunity("wss://other.example/", "relay:wss://fictional.communities.buzz.xyz/"), false);
   assert.equal(inCommunity("", "relay:wss://fictional.communities.buzz.xyz/"), false);
+});
+
+test("in-Buzz start: reads start state, creates a business, withdraws requests, and surfaces errors", async () => {
+  const calls = [];
+  const request = async (input) => {
+    calls.push(input);
+    return { status: 200, headers: {}, body: JSON.stringify({ allowed: true, businessId: "biz_1" }) };
+  };
+  await buzzStartRequest({ request, token: "t", action: "read" });
+  await buzzStartRequest({ request, token: "t", action: "create", body: { name: "Alex", businessName: "Larkfield Goods", website: "larkfield.example" } });
+  await buzzStartRequest({ request, token: "t", action: "withdraw" });
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.body && JSON.parse(c.body), c.headers.authorization]), [
+    ["GET", BUZZ_START_URL, undefined, "Bearer t"],
+    ["POST", `${BUZZ_START_URL}/business`, { name: "Alex", businessName: "Larkfield Goods", website: "larkfield.example" }, "Bearer t"],
+    ["POST", `${BUZZ_START_URL}/withdraw`, undefined, "Bearer t"],
+  ]);
+  const refused = async () => ({ status: 403, headers: {}, body: JSON.stringify({ error: "Black 4 isn't taking sign-ups here yet.", code: "self_serve_signup_closed" }) });
+  await assert.rejects(buzzStartRequest({ request: refused, token: "t", action: "create", body: {} }), /isn't taking sign-ups/);
+});
+
+test("a new person signs in once, starts a business in Buzz, and it opens without a second sign-in", async (t) => {
+  const { apply, signInStore } = await freshPlugin();
+  const authkit = fakeAuthKit(), made = [];
+  const mcp = fakeMcp(authkit, { answer: (message) => message.method === "tools/list" ? { result: { tools: [{ name: "whoami", inputSchema: {} }] } }
+    : { result: { structuredContent: { data: { kind: "customer", email: "alex@example.test", businesses: [{ businessId: "larkfield", name: "Larkfield Goods" }] } }, content: [] } } });
+  mcp.noAccess = true;
+  mcp.start = ({ create, body, json }) => {
+    if (!create) return json(200, { allowed: true, email: "alex@example.test", started: null, waitingFor: [] });
+    made.push(body); mcp.noAccess = false;
+    return json(201, { created: true, businessId: "larkfield", organizationId: "org_1" });
+  };
+  await signInStore.save(authkit.issue().refresh_token);
+  const net = https({ authkit, mcp }), ended = []; let card;
+  const page = drawn((react) => {
+    react.Component = class { constructor(props) { this.props = props; } };
+    apply({ pluginOwner: { id: "ai.black4" }, provide() {}, reflect: { get() {} }, react, agents: { snapshot: () => ({ running: [] }), addTool: () => () => {}, register() {} },
+      settingsCards: { register: (value) => { card = value; } }, pages: { register() {} }, panels: { register() {} }, browser: { available: false },
+      conversation: { registerLink() {}, registerLinkPreview() {}, registerIdentityMark() {} }, host: { request: net.request },
+      relay: { snapshot: () => ({ status: "ready", viewer: "a".repeat(64), origin: "", session: {} }), subscribe: () => () => {} },
+      effect: (run) => { const off = run(); if (off) ended.push(off); } });
+    return card.component;
+  }, {});
+  t.after(() => ended.reverse().forEach((off) => off()));
+  await settle();
+  assert.match(await page.text(), /Start your business/);
+  await page.type("Your name", "Alex Roe"); await page.type("Business name", "Larkfield Goods");
+  await page.click("Start my business");
+  for (let i = 0; i < 100 && !/Connected/.test(await page.text()); i += 1) await settle();
+  assert.match(await page.text(), /Connected/);
+  assert.deepEqual(made, [{ name: "Alex Roe", businessName: "Larkfield Goods" }]);
+  assert.ok(!authkit.calls.some((call) => call.path === "/oauth2/device_authorization"), "the browser is never opened again");
 });

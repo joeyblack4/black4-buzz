@@ -4,7 +4,7 @@ const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["roadmap", "Roadmap", "route"],
+  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -137,18 +137,15 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-/** Navigation policy for a selected business. Membership opens all seven
- * destinations. Future per-view rules can read the membership's permissions.
- * The separate access-management screen needs an admin. The API authorizes
- * each read and write independently. */
-export function workspaceCanSee(account, businessId, view) {
+/** Navigation policy for a selected business. Membership opens every
+ * destination; a screen says who can help with what a role leaves out.
+ * The API authorizes each read and write independently. */
+export function workspaceCanSee(account, businessId) {
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
   const membership = account.businesses.find(row => row?.businessId === businessId);
-  if (!membership || membership.status === "retired") return false;
-  if (view === "team") return !!bindingViewerOf(account, businessId)?.admin;
-  return true;
+  return !!membership && membership.status !== "retired";
 }
 
 /** A retired or unauthorized match must never turn into another company's workspace.
@@ -179,7 +176,11 @@ export function workspaceBusinesses(rows, account, origin) {
   return { current: null, choices };
 }
 
-export function workspaceSession({ ctx, account, listen, list }) {
+/** How long a business made a moment ago may take to reach this person's sign-in, and how often to look. */
+const WORKSPACE_NEW_FOR_MS = 120_000, WORKSPACE_NEW_EVERY_MS = 5_000;
+
+/** `renew` reads the person's sign-in again, with every business they can open now. `busy` says they are typing something. */
+export function workspaceSession({ ctx, account, listen, list, renew = () => {}, busy = () => false }) {
   let reader;
   try { reader = ctx.reflect?.get?.("communityReader"); } catch {}
   // Buzz stores a membership key (sometimes an alias), but focus and
@@ -194,9 +195,21 @@ export function workspaceSession({ ctx, account, listen, list }) {
     } catch { /* No retained session for this membership. */ }
     return selected;
   };
-  let state = {}, epoch = 0, stopped = false;
+  let state = {}, epoch = 0, stopped = false, opening = null;
   const subscribers = new Set();
   const emit = () => { for (const fn of subscribers) fn(); };
+  const settle = found => { const ending = opening; opening = null; clearTimeout(ending?.timer); ending?.done(found); };
+  const later = () => { if (!opening) return; clearTimeout(opening.timer); opening.timer = setTimeout(look, WORKSPACE_NEW_EVERY_MS); };
+  /** Black 4's servers learn of a new business one by one, so this asks quietly and renews the sign-in only once it's there. */
+  async function look() {
+    const mine = opening;
+    if (!mine) return;
+    if (Date.now() > mine.until) return settle(false);
+    const rows = await Promise.resolve().then(list).catch(() => null);
+    if (stopped || mine !== opening) return;
+    if (mine.origin !== origin() || busy()) return settle(false);
+    if (Array.isArray(rows) && rows.some(b => b?.businessId === mine.id)) renew(); else later();
+  }
   function sync(force = false) {
     const person = account(), selected = origin();
     if (stopped || (!force && state.account === person && state.origin === selected)) return;
@@ -210,8 +223,12 @@ export function workspaceSession({ ctx, account, listen, list }) {
       if (id !== epoch || stopped) return;
       if (!Array.isArray(rows)) throw new Error("Business list unavailable");
       const selection = workspaceBusinesses(rows, person, selected);
+      if (opening && opening.origin !== selected) settle(false);
+      const made = opening && [selection.current, ...selection.choices].find(b => b?.businessId === opening.id);
+      if (made) selection.current = made;
       state = { ...state, ...selection, loading: false };
       emit();
+      if (made) settle(true); else later();
     }).catch(() => {
       if (id !== epoch || stopped) return;
       state = { ...state, loading: false, error: true };
@@ -227,31 +244,108 @@ export function workspaceSession({ ctx, account, listen, list }) {
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
     choose(s, business) {
       if (stopped || s !== state || account() !== s.account || origin() !== s.origin || s.current === business || !s.choices.includes(business)) return;
+      settle(false);
       state = { ...state, current: business, id: ++epoch };
       emit();
     },
+    /** Opens a business this person just made, as soon as their sign-in includes it. False when it didn't show up in time. */
+    openNew(s, businessId) {
+      if (stopped || s !== state) return Promise.resolve(false);
+      settle(false);
+      return new Promise(done => {
+        opening = { id: businessId, origin: s.origin, until: Date.now() + WORKSPACE_NEW_FOR_MS, done };
+        void look();
+      });
+    },
     reload: () => sync(true),
-    dispose() { stopped = true; ++epoch; offs.forEach(off => off?.()); subscribers.clear(); },
+    dispose() { stopped = true; ++epoch; settle(false); offs.forEach(off => off?.()); subscribers.clear(); },
   };
 }
 
-const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills"]);
+const WORKSPACE_ATTRIBUTED = new Set(["save_goal", "save_context_document", "archive_context_document", "set_business_skills",
+  "connect_context_sharepoint", "sync_context_source",
+  "get_skill", "get_skill_file", "save_skill_note", "save_skill", "archive_skill",
+  "start_connection", "finalize_connection", "verify_connection", "set_connection_access", "disable_connection", "start_treg_connection", "set_treg_resources",
+  "start_warehouse_loading", "save_warehouse_connection", "answer_glossary_question", "set_warehouse_definition_status",
+  "invite_customer_admin", "set_customer_role", "revoke_customer_access", "decline_access_request", "setup_customer_access",
+  "set_agent_binding", "unseat_agent",
+  "set_access_group", "set_data_access_default", "set_reporting_timezone",
+  "save_brand_kit", "import_brand_from_website", "apply_brand_import", "save_business_brand", "set_billing_contact"]);
+// What the You screen asks for belongs to the person, not to a business.
+const WORKSPACE_PERSONAL = new Set(["whoami", "get_my_profile", "change_my_profile", "list_agent_owner_keys", "revoke_agent_access", "revoke_agent_binding", "set_agent_binding"]);
 export function workspaceCall(scope, current, invoke) {
   const businessId = current.current.businessId;
   const jobs = new Set();
+  const knownTeams = new Set();
+  const knownOwnedSkills = new Set();
   const stale = () => new Error("Business changed. Reopen the workspace.");
+  // Black 4 lets an Admin or staff change other people's keys and agents too. This
+  // screen is only ever about the person signed in, so a change must name something
+  // Black 4 just listed as theirs.
+  const email = String(current.account?.email ?? "").trim().toLowerCase();
+  const own = { links: new Set(), linkAgents: new Set(), agents: new Set(), apps: new Set() };
+  const personal = async (name, args) => {
+    const fields = Object.keys(args), only = (...allowed) => fields.every((field) => allowed.includes(field));
+    const ok = !!email && ({
+      list_agent_bindings: () => only("personEmail", "includeRevoked") && String(args.personEmail ?? "").trim().toLowerCase() === email,
+      revoke_agent_access: () => fields.length === 1 && (own.links.has(args.linkId) || own.linkAgents.has(args.agentKey)),
+      revoke_agent_binding: () => only("agentKey") && own.agents.has(args.agentKey),
+      set_agent_binding: () => only("agentKey", "worksFor", "accept", "revision") && own.agents.has(args.agentKey)
+        && args.worksFor === "person" && args.accept === true && Number.isInteger(args.revision),
+      // Allowing an app opens the person's own mail to it, so it must be one Black 4 just showed them.
+      change_my_profile: () => ({
+        start: () => only("action", "provider", "email", "requestWrites"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
+        disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
+        app: () => only("action", "clientId", "allow") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
+      })[args.action]?.() === true,
+    }[name] ?? (() => !fields.length))();
+    if (!ok) throw new Error("That isn't yours to change here.");
+    const result = await invoke(name, name === "set_agent_binding" ? { ...args, agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: current.account.name || "Signed-in Buzz user" } : args);
+    if (!scope.valid(current)) throw stale();
+    const data = contextUnwrap(result);
+    if (name === "list_agent_owner_keys") {
+      const links = (Array.isArray(data?.links) ? data.links : []).filter((link) => String(link?.email ?? "").trim().toLowerCase() === email);
+      own.links = new Set(links.map((link) => link.linkId));
+      own.linkAgents = new Set(links.flatMap((link) => (link.agents ?? []).map((agent) => agent.agentKey)));
+      return { ...data, links };
+    }
+    if (name === "get_my_profile") own.apps = new Set((Array.isArray(data?.apps) ? data.apps : []).map((app) => app.clientId));
+    if (name === "list_agent_bindings") {
+      const bindings = (Array.isArray(data?.bindings) ? data.bindings : []).filter((b) => b?.worksFor !== "team" && String(b?.principal?.email ?? "").trim().toLowerCase() === email);
+      own.agents = new Set(bindings.map((binding) => binding.agentKey));
+      return { ...data, bindings };
+    }
+    return result;
+  };
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
+    if ((WORKSPACE_PERSONAL.has(name) && !(name === "set_agent_binding" && args.businessId !== undefined)) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
-    if (name === "update_standing_work" || name === "record_job_activity") {
+    // Black 4's own list of connectors: it belongs to no business and takes no input.
+    if (name === "list_integration_catalog") {
+      const catalog = await invoke(name, {});
+      if (!scope.valid(current)) throw stale();
+      return catalog;
+    }
+    if (name === "update_standing_work" || name === "change_job_settings" || name === "record_job_activity") {
       if (!jobs.has(args.standingWorkId)) throw stale();
+      // What is written for one business is written for the one on screen.
+      for (const map of [args.businessNotes, args.businessContextPaths, args.businessAssignees]) if (map && Object.keys(map).some((id) => id !== businessId)) throw stale();
     } else if (name === "create_standing_work") {
-      if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId) throw stale();
+      if (args.businessIds?.length !== 1 || args.businessIds[0] !== businessId || Object.keys(args.businessNotes ?? {}).some((id) => id !== businessId)) throw stale();
+    } else if (name === "save_skill") {
+      const ownBiz = args.ownedBy === businessId && !args.team;
+      const ownTeam = typeof args.team === "string" && knownTeams.has(args.team) && !args.ownedBy;
+      if (args.folder || (!ownBiz && !ownTeam)) throw stale();
+    } else if (name === "archive_skill") {
+      if (!knownOwnedSkills.has(args.name)) throw stale();
     } else if (args.businessId !== businessId) throw stale();
     const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
         : current.account.name || "Signed-in Buzz user" } : args;
+    // The warehouse, brand, timezone and skill-read tools record who is signed in by themselves and take no name.
+    if (/warehouse|brand/.test(name) || name === "get_skill" || name === "get_skill_file" || name === "set_reporting_timezone") delete input.requestedBy;
     // Platform Control derives customer visibility from the path. Even an
     // explicit "customer" audience is a staff-only field on create and edit.
     if (!current.staff && name === "save_context_document") {
@@ -266,6 +360,9 @@ export function workspaceCall(scope, current, invoke) {
     if (!scope.valid(current)) throw stale();
     const data = contextUnwrap(result);
     if (data?.businessId && data.businessId !== businessId) throw stale();
+    // Black 4 records a person by the address they sign in with; to themselves they are their name.
+    if (name === "get_context_history" && current.account.name && Array.isArray(data?.revisions)) return { ...data, revisions: data.revisions.map((rev) =>
+      email && String(rev?.changedBy ?? "").trim().toLowerCase() === email ? { ...rev, changedBy: current.account.name } : rev) };
     if (!current.staff && name === "get_context_document" && contextIsInternal(data)) throw stale();
     if (!current.staff && (name === "get_business_context" || name === "recall_context")) {
       const visible = row => row && !contextIsInternal(row) && (!row.businessId || row.businessId === businessId);
@@ -280,6 +377,13 @@ export function workspaceCall(scope, current, invoke) {
       for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
     }
     if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
+    if (name === "get_business_skills" || name === "set_business_skills") {
+      knownTeams.clear();
+      for (const t of Array.isArray(data?.teams) ? data.teams : []) if (t?.slug && t.canChange) knownTeams.add(t.slug);
+      for (const s of Array.isArray(data?.ownSkills) ? data.ownSkills : []) if (s?.name) knownOwnedSkills.add(s.name);
+      for (const s of Array.isArray(data?.teamSkills) ? data.teamSkills : []) if (s?.name && knownTeams.has(s.team)) knownOwnedSkills.add(s.name);
+    }
+    if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;
   };
 }
@@ -310,7 +414,8 @@ export function placeWorkspaceCardFirst(scope, storage = () => globalThis.localS
 export function installWorkspace(ctx, options) {
   const { sections, listen, account, call, lookup } = options;
   const React = ctx.react, h = React.createElement, ui = buzzUi(React);
-  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses });
+  const scope = workspaceSession({ ctx, account, listen, list: async () => contextUnwrap(await call("list_businesses", {}))?.businesses, renew: options.reconnect,
+    busy: () => { const s = scope.snapshot(); return !!s.current && resources(s).sidebar.drafting(); } });
   const workspaceTitle = "Black 4";
   // Signed out, connecting or in an unrelated community: the same rows, so the
   // card never empties or reshuffles. They open pages that say what to do, and
@@ -351,10 +456,26 @@ export function installWorkspace(ctx, options) {
   };
   const agents = workAgentDirectory(ctx);
   const nameOf = key => session()?.profiles?.snapshot?.().get(key);
-  const stores = new WeakMap();
+  const stores = new WeakMap(), signIns = new WeakMap(), signInsByPerson = new Map();
+  // A sign-in under way in the browser belongs to the person, not to one visit: it carries on when their session refreshes.
+  const pendingSignIns = s => {
+    if (!signIns.has(s)) {
+      const person = JSON.stringify([s.account?.kind, s.account?.email, s.origin]);
+      if (!signInsByPerson.has(person)) signInsByPerson.set(person, new Map());
+      signIns.set(s, signInsByPerson.get(person));
+    }
+    return signIns.get(s);
+  };
   function resources(s) {
     if (!stores.has(s)) {
       const invoke = workspaceCall(scope, s, call);
+      const scopedSync = typeof options.sync === "function"
+        ? async (path, opts) => {
+          if (!scope.valid(s)) return null;
+          const res = await options.sync(path, opts);
+          return scope.valid(s) ? res : null;
+        }
+        : null;
       const listeners = new Set(), visits = new Map(), editors = new Set();
       const emit = () => { for (const notify of listeners) notify(); };
       let blocked = false;
@@ -366,6 +487,7 @@ export function installWorkspace(ctx, options) {
           if (editing) editors.add(owner);
           else if (editors.delete(owner) && blocked) { blocked = false; emit(); }
         },
+        drafting: () => editors.size > 0,
         warn: owner => blocked && editors.has(owner),
         protectDraft() {
           if (!editors.size) return false;
@@ -374,11 +496,25 @@ export function installWorkspace(ctx, options) {
           return true;
         },
       };
-      const work = workStore(invoke), context = contextStore(invoke);
-      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null;
+      const changes = changeMarks(scopedSync);
+      const work = workStore(invoke, { sync: scopedSync, changes }), context = contextStore(invoke, { sync: scopedSync, changes });
+      // A key goes to the business on screen only, the same as every other change here.
+      const toolKey = typeof options.toolKey !== "function" ? null : async (businessId, ...rest) => {
+        const here = () => { if (!scope.valid(s) || s.current?.businessId !== businessId) throw new Error("Business changed. Reopen the workspace."); };
+        here();
+        const answer = await options.toolKey(businessId, ...rest);
+        here();
+        return answer;
+      };
+      const tools = toolsTabStore(invoke, { pending: pendingSignIns(s), toolKey });
+      // Tools lists who can use each one, so it reads people again once they change here.
+      const company = companyTabStore(invoke, { onChange: (id) => { if (tools.stateOf(id).people) void tools.loadPeople(id, { force: true }); if (companyAccess.stateOf(id).access) void companyAccess.load(id, { force: true }); } });
+      const companyAccess = companyAccessStore(invoke, { companyStore: company });
+      let cachedWorkLinkCard = null, cachedContextLinkCard = null, cachedContextLinkName = null, cachedCaptureDialog = null;
       stores.set(s, {
-        invoke, sidebar, work, reports: reportsStore(invoke), reviews: reviewsTabStore(invoke),
-        context, team: teamTabStore(invoke),
+        invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
+        context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
+        you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -387,6 +523,9 @@ export function installWorkspace(ctx, options) {
           }
           return cachedContextLinkCard;
         },
+        contextCaptureDialog: () => (cachedCaptureDialog ??= contextScreens(React, context, {
+          Dialog: lookup?.("ui")?.Dialog ?? null,
+        }).ContextCaptureDialog),
       });
     }
     return stores.get(s);
@@ -424,6 +563,33 @@ export function installWorkspace(ctx, options) {
   const offFocus = focusService?.subscribe?.(remember);
   const offSession = scope.subscribe(remember);
   remember();
+  let besideSeq = 0, disposed = false;
+  const waitBeside = options.wait ?? ((ms) => new Promise((done) => { const timer = setTimeout(done, ms); timer.unref?.(); }));
+  const isPanelShown = (want) => (options.panelShown ? options.panelShown(want) : panelShown(want));
+  // Buzz can drop the companion panel on the first navigation back to a channel
+  // (e.g. from Settings right after a plugin install, or when returning to a thread).
+  // Re-open it once the channel settles unless the panel appeared or the user moved on.
+  async function restoreBeside(attempt, channelId, target, expectedTab) {
+    for (const ms of [250, 500]) {
+      await waitBeside(ms);
+      if (disposed || attempt !== besideSeq) return;
+      if (isPanelShown(expectedTab)) return;
+      const t = nav?.snapshot?.()?.entry?.target;
+      if (t?.kind !== "conversation" || t.channelId !== channelId) return;
+      const liveRoot = t.inline || t.threadRootId || undefined;
+      const liveCross = !!(t.inline && t.inlineChannel && t.inlineChannel !== t.channelId);
+      const detailChannel = liveCross ? t.inlineChannel : t.channelId;
+      const detail = { target, ...(liveRoot ? { rootId: liveRoot } : {}), ...(liveCross ? { channelId: t.inlineChannel } : {}) };
+      try {
+        if (t.detail?.target === target) {
+          ctx.panels?.requestOpen?.({ channelId: detailChannel, ...(liveRoot ? { rootId: liveRoot } : {}), target });
+        } else {
+          const openedPanel = !liveRoot && ctx.panels?.requestOpen?.({ channelId: detailChannel, target }) === true;
+          if (!openedPanel) await nav.open({ ...t, detail }, { replace: true, focus: "preserve", sidebar: "preserve" });
+        }
+      } catch { return; }
+    }
+  }
   function beside(source, params, link) {
     remember();
     const screen = nav?.snapshot?.()?.entry?.target;
@@ -440,13 +606,22 @@ export function installWorkspace(ctx, options) {
     // Preserve the original URL so a different business still needs an explicit switch.
     const target = link ?? BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams(params);
     try {
-      if (live && !inline && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) return true;
+      if (live && !inline && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) {
+        besideSeq += 1;
+        return true;
+      }
       if (!nav?.open) return false;
+      const attempt = ++besideSeq;
+      const expectedTab = params?.tab ?? parsePanel(target)?.tab ?? null;
       const visit = nav.open({ version: 1, kind: "conversation", channelId,
         scope: location ?? { viewer: relay?.viewer, communityOrigin: origin },
         ...(inline ? { inline } : {}), ...(inlineMessage ? { inlineMessage } : {}), ...(cross ? { inlineChannel } : {}),
         detail: { target, ...(rootId ? { rootId } : {}), ...(cross ? { channelId: inlineChannel } : {}) } });
-      return Promise.resolve(visit).then(r => r === true || ["opened", "superseded"].includes(r?.status), () => false);
+      return Promise.resolve(visit).then(r => {
+        const ok = r === true || ["opened", "superseded"].includes(r?.status);
+        if ((r === true || r?.status === "opened") && expectedTab) void restoreBeside(attempt, channelId, target, expectedTab);
+        return ok;
+      }, () => false);
     } catch { return false; }
   }
   function editing(s) {
@@ -485,16 +660,16 @@ export function installWorkspace(ctx, options) {
         // business's list. Opening another business's link still asks first.
         const next = scope.snapshot();
         if (visit?.kind === "conversation" && linked && linked.business === s.current?.businessId &&
-            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id, linked.tab)) {
+            next !== s && next.current?.businessId === id && workspaceCanSee(next.account, id)) {
           void launch(next, linked.tab, visit);
         }
       } });
   }
   function BusinessRows({ s, Row, conversation, open }) {
-    const { businessId } = s.current, { work, reports } = resources(s);
+    const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-      const offs = [work.subscribe(tick), reports.subscribe(tick)];
+      const offs = [work.subscribe(tick), reports.subscribe(tick), tools.subscribe(tick), dataStore.subscribe(tick), jobsWhoseSubscribe(tick)];
       tick(); // a read another screen made may have landed between the draw and this
       void work.loadGoals(businessId).catch(() => {});
       void reports.load(businessId).catch(() => {});
@@ -504,11 +679,21 @@ export function installWorkspace(ctx, options) {
       () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
-    const counts = { jobs: data && workCounts(data).attention,
-      reports: reports.unreadCount(businessId) };
+    const toolsState = tools.stateOf(businessId);
+    const toolsAttention = toolsState?.connections
+      ? toolsGroups(toolsState.connections, { google: toolsState.google }).attention.length
+      : 0;
+    const dataState = dataStore.stateOf(businessId);
+    const dataAttention = Array.isArray(dataState?.loading?.sources)
+      ? dataState.loading.sources.filter((src) => src?.state === "attention" || src?.state === "error" || src?.needsHuman).length
+      : 0;
+    const counts = { jobs: data && jobsAttention(businessId, data),
+      reports: reports.unreadCount(businessId),
+      tools: toolsAttention || undefined,
+      data: dataAttention || undefined };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
-      ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+      ...WORKSPACE_ROWS.map(([id, label, glyph]) => {
         const count = id === "reviews" ? waiting : counts[id];
         const trailing = count ? String(count) : undefined;
         const title = id === "reports" && reportState?.truncated
@@ -541,7 +726,7 @@ export function installWorkspace(ctx, options) {
     const s = useScope();
     const rosterReady = () => {
       if (!s.account || (!s.current && !limited(s))) return false;
-      if (s.current && !workspaceCanSee(s.account, s.current.businessId, "agents")) return false;
+      if (s.current && !workspaceCanSee(s.account, s.current.businessId)) return false;
       // Customer hosts are bound to the relay. Never offer the old community's
       // directory while Buzz is switching between relay sessions.
       if (!s.staff && (!s.origin ||
@@ -564,9 +749,14 @@ export function installWorkspace(ctx, options) {
       pageRow("guide", "How it works", "list"));
   }
 
+  /** The queue is read once a minute for the badge. With Reviews open, a new or decided review shows within seconds. */
+  function LiveQueue({ businessId, reviews }) {
+    useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
+    return null;
+  }
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
-    const { work, context, reviews, reports, team, sidebar } = resources(s);
+    const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
     const openTab = async (tab, opts = {}) => {
       if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
@@ -574,7 +764,7 @@ export function installWorkspace(ctx, options) {
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
     const views = React.useMemo(() => {
-      const hostUi = ctx.conversation?.ui ?? {};
+      const hostUi = ctx.conversation?.ui ?? {}, may = companyPermissions(s.account, businessId);
       const threads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown });
       const openReportChannel = ({ channelId, messageId }, request = {}) => {
         if (request.businessId !== businessId) return { ok: false };
@@ -592,10 +782,28 @@ export function installWorkspace(ctx, options) {
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work).HomeView,
-        jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
-        context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
+        jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobsAccess(s.account, businessId), ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
+        context: contextScreens(React, context, {
+          ...hostUi,
+          workStore: work,
+          staff: s.staff,
+          businessName: business.name,
+          openCoreReview,
+          sourcePermissions: contextSourcePermissions(s.account, businessId),
+        }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
-        team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
+        tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
+          apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
+        data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
+          numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
+          explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
+        you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
+          openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
+        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
+          ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
+          details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
+          brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
+          billing: billingScreens(React, billing, { view: may.billing, manage: may.billingManage, staff: s.staff }) } }).CompanyView,
       };
     }, [s]);
     const tab = params.tab ?? "jobs";
@@ -626,7 +834,8 @@ export function installWorkspace(ctx, options) {
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
-      initialPath: args.path, initialDocRef: args.doc, initialMode: args.mode,
+      initialPath: args.path, initialDocRef: args.doc,
+      initialMode: args.mode ?? (args.source === "1" || args.view === "source" ? "source" : undefined),
       // On a mapped customer's full page the original board owns its tabs,
       // including the public roadmap. The compact reader stays business-specific.
       workspaceBusiness: tab === "roadmap" && !compact && !s.staff && !s.choices.length ? null : business };
@@ -639,27 +848,30 @@ export function installWorkspace(ctx, options) {
     // different address and must not be replayed on the way out.
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
     const screen = h(Component, { ...shared, key: JSON.stringify([args, list ? visit : 0]) });
+    const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat }, screen, notice)
-        : h(ui.Subview, { header: bar(besideChat) }, screen, notice);
+      return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
+        : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
+    const whose = s.choices.length > 1 ? workspaceHeading(s) : null;
     const expand = h(ui.IconButton, { label: "Open as a full page", glyph: "expand", onClick: moveWorkspace });
-    return h(ui.PanelFrame, { header: bar(expand), trailing: expand }, screen, notice, h(PanelMark));
+    return h(ui.PanelFrame, { header: bar(expand), trailing: expand, whose }, screen, notice, h(PanelMark, { tab }), live);
   }
   // Which side panels a person can see now: mounted, laid out and not put away.
-  const marks = new Set();
-  const panelShown = () => [...marks].some(node => node.isConnected && node.getClientRects().length > 0
+  const marks = new Map();
+  const panelShown = (want) => [...marks.entries()].some(([node, shownTab]) => (!want || shownTab === want)
+    && node.isConnected && node.getClientRects().length > 0
     && !node.closest?.('[inert], [hidden], [aria-hidden="true"]'));
-  function PanelMark() {
+  function PanelMark({ tab }) {
     const own = React.useRef(null);
     React.useEffect(() => {
       const node = own.current;
       if (!node) return undefined;
-      marks.add(node);
+      marks.set(node, tab);
       return () => marks.delete(node);
-    }, []);
+    }, [tab]);
     return h("span", { ref: own });
   }
   function Workspace({ route, navigation, compact = false, linked = false }) {
@@ -668,16 +880,35 @@ export function installWorkspace(ctx, options) {
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
-      return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
+      return choice && workspaceCanSee(s.account, choice.businessId)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => scope.choose(s, choice) }, "Switch to " + choice.name) })
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (!workspaceCanSee(s.account, s.current.businessId, params.tab ?? "jobs")) {
-        return h(ui.EmptyState, { title: "Only a business admin can manage access", frame: "none" });
-      }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
+    }
+    const bridgeStatus = options.bridgeStatus?.();
+    if (!s.loading && !s.error && !s.choices.length) {
+      if (bridgeStatus === "no-access" && options.NoAccess) {
+        return h(ui.Page, { label: "Black 4", header: h(ui.PanelHeader, { title: "Welcome to Black 4" }) },
+          h(ui.PanelBody, null, h(options.NoAccess)));
+      }
+      if (!s.account && options.SignInPrompt) {
+        return h(ui.Page, { label: "Black 4", header: h(ui.PanelHeader, { title: "Black 4" }) },
+          h(ui.PanelBody, null,
+            h(ui.Column, null,
+              h(ui.SectionTitle, { title: "Sign in or create an account" }),
+              h(ui.Group, null,
+                h(ui.Row, {
+                  title: "Your whole Black 4 workspace in Buzz",
+                  description: "Sign in with Google, Microsoft, or email to open your business or start a new one right here.",
+                })),
+              h(options.SignInPrompt, { focus: true }),
+              h(ui.Actions, null, ...[["board","Public Roadmap"],["how-agents-work","How Black 4 Works"]]
+                .map(([pageId,label]) => h(ui.Button, { key: pageId, size: "sm", variant: "outline",
+                  onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label))))));
+      }
     }
     return h(ui.Page, { label: workspaceHeading(s), header: h(ui.PanelHeader, { title: workspaceHeading(s) }) },
       h(ui.PanelBody, null, s.loading ? h(ui.Skeleton, { layout: "list" })
@@ -691,7 +922,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["tools","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.
@@ -753,7 +984,7 @@ export function installWorkspace(ctx, options) {
         const valid = () => {
           const relay = ctx.relay?.snapshot?.();
           return scope.valid(s) && viewer === relay?.viewer && workspaceHost(relay.origin) === workspaceHost(s.origin)
-            && s.choices.includes(choice) && workspaceCanSee(s.account, ref.business, ref.tab);
+            && s.choices.includes(choice) && workspaceCanSee(s.account, ref.business);
         };
         let active = true, observer;
         async function load() {
@@ -808,12 +1039,12 @@ export function installWorkspace(ctx, options) {
       const s = useScope(), ref = workspaceChatTarget(url);
       if (!ref) return null;
       const visit = () => openCard(url, open);
-      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business, ref.tab)) {
+      if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
         return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab });
       }
       const choice = s.choices.find(b => b.businessId === ref.business);
       const viewer = ctx.relay?.snapshot?.()?.viewer;
-      const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business, ref.tab);
+      const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
         title: allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab], loading: s.loading,
         subtitle: choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open"),
@@ -835,6 +1066,46 @@ export function installWorkspace(ctx, options) {
             subtitle: "Write a document or upload a file. You choose when to save.",
             onOpen: () => openCard(newContext, open), openLabel: "Open",
           }));
+      },
+    });
+    ctx.conversation.registerMessageAction?.({
+      id: "save-to-context",
+      title: "Save to Context",
+      matches: (message) => !options.legacySaveToContext?.()
+        && Boolean(message?.content && String(message.content).trim())
+        && (!message.delivery || ["accepted", "seen"].includes(message.delivery)),
+      component: function SaveToContextAction({ message, session: msgSession, close }) {
+        const s = useScope();
+        if (!s.current || !scope.valid(s) || !workspaceCanSee(s.account, s.current.businessId)) {
+          return h(ui.Stack, { gap: 4 },
+            ui.Paragraph(s.account
+              ? "Switch to a business community where you have Context access to save messages."
+              : "Sign in to Black 4 to save messages to business Context."),
+            h(ui.Actions, null, h(ui.Button, { variant: "outline", onClick: close }, "Close")));
+        }
+        const CaptureDialog = resources(s).contextCaptureDialog();
+        const hostUi = lookup?.("ui");
+        return h(CaptureDialog, {
+          message,
+          session: msgSession,
+          communityOrigin: s.origin,
+          staff: s.staff,
+          close,
+          onSaved: ({ businessId, path }) => {
+            try {
+              hostUi?.toast?.({
+                message: `Saved to ${path}`,
+                action: {
+                  label: "Open",
+                  onClick: () => {
+                    const url = contextUrlFor({ businessId, doc: path });
+                    void openCard(url, () => navigate(target("context", { business: businessId, path })));
+                  },
+                },
+              });
+            } catch {}
+          },
+        });
       },
     });
     // Desktop-plugin-local UI affordances only (ADR-023): shared saved-URL,
@@ -870,20 +1141,31 @@ export function installWorkspace(ctx, options) {
   // Buzz keeps one order per community and account, known once it has connected there.
   function placeCard() { if (card) placeWorkspaceCardFirst(ctx.relay?.snapshot?.()?.scope); }
   const off = scope.subscribe(syncCard), offPlace = ctx.relay?.subscribe?.(placeCard);
-  const dispose = () => { off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
+  const dispose = () => { disposed = true; besideSeq += 1; off(); offPlace?.(); offNavigation?.(); offFocus?.(); offSession(); offQueue?.(); queueSubscribers.clear(); scope.dispose(); card?.(); };
   try { syncCard(); } catch (error) { dispose(); throw error; }
   ctx.effect(() => dispose);
   /** What opens a job of this business, or null where this person has no Jobs to open here. Beside the
    * conversation on screen when there is one, so a reader never loses the chat; otherwise its page. */
   function jobOpener(businessId, jobId) {
     const s = scope.snapshot();
-    if (!jobId || !nav || !s.current || s.current.businessId !== businessId || !scope.valid(s) || !workspaceCanSee(s.account, businessId, "jobs")) return null;
+    if (!jobId || !nav || !scope.valid(s) || !workspaceCanSee(s.account, businessId)) return null;
+    const here = s.current?.businessId === businessId;
+    // Reviews list every business; the job is in its own. Offered only where this community can show that business.
+    const other = here ? null : s.choices?.find((b) => b.businessId === businessId);
+    if (!here && !other) return null;
     return async () => {
       if (!scope.valid(s) || editing(s)) return;
+      if (other) { scope.choose(s, other); void navigate(target("jobs", { job: jobId, business: businessId })); return; }
       const dest = target("jobs", { job: jobId, business: businessId });
       const screen = nav.snapshot?.()?.entry?.target;
       if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
   }
-  return { ...scope, dispose, syncCard, jobOpener, Launcher };
+  /** Opens a link in Buzz's right column, beside the conversation it was clicked in; `open` is the host's own opener,
+   * for when there is no conversation to put it beside. */
+  async function openBeside(url, open) {
+    if (editing(scope.snapshot())) return;
+    if (!await beside(null, null, url)) open?.();
+  }
+  return { ...scope, dispose, syncCard, jobOpener, openBeside, Launcher };
 }

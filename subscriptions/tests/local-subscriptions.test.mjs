@@ -17,15 +17,24 @@ test("one subscription plugin registers the available providers and names each i
     const types = [];
     const cleanups = [];
     const settings = [];
+    const notices = [];
     apply({
       react: { createElement() {} },
       host: { spawn() { throw new Error("Registration must not launch a CLI"); }, serveMcp() {} },
       agents: { harness: {}, register: (type) => types.push(type) },
       effect: (start) => cleanups.push(start()),
       settingsCards: { register: (card) => settings.push(card) },
+      reflect: {
+        get: (name) => name === "notices"
+          ? { show: (notice) => { notices.push(notice); return new Promise(() => {}); } }
+          : name === "pluginInstaller"
+            ? { updates: { getSnapshot: () => ({ candidates: [{ id: "ai.black4.subscriptions", token: "t1", installedRevision: "old", candidateRevision: "new" }] }), subscribe: () => () => {}, refresh: async () => {} } }
+            : undefined,
+      },
     });
     assert.deepEqual(types.map((type) => type.id).sort(), expected);
-    assert.equal(cleanups.length, expected.length + 1);
+    assert.equal(cleanups.length, expected.length);
+    assert.equal(notices.length, 0, "Local Subscriptions must not pop up floating update notices");
     assert.deepEqual(settings.map(({ title }) => title), ["Black 4 Local Subscriptions"]);
     cleanups.forEach((dispose) => dispose());
   }

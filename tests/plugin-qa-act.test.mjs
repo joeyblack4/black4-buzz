@@ -49,6 +49,8 @@ class El {
       if (role) return this.attrs.role === role[1];
       if (simple === "[contenteditable=true]") return this.attrs.contenteditable === "true";
       if (simple === "a[href]") return this.tagName === "A" && "href" in this.attrs;
+      const present = /^\[([a-z-]+)\]$/.exec(simple);
+      if (present) return present[1] in this.attrs;
       if (simple.startsWith("[")) return false;
       return /^[a-z0-9]+$/.test(simple) && this.tagName === simple.toUpperCase();
     });
@@ -96,7 +98,9 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const form = new El("form", {}, [composer, sendButton]);
   const conversation = new El("div", { "data-conversation": "" }, [form]);
   const workspace = new El("div", { "data-main-workspace": "" }, [route.kind === "conversation" ? conversation : surface]);
-  const html = new El("html", { "data-color-mode": "light" }, [workspace]);
+  const panelWrites = { count: 0 };
+  const sidePanel = new El("div", { "data-panel-workspace": "" }, [new El("button", { "aria-label": "Approve in panel" }, [], { on: (event) => { if (event.type === "click") panelWrites.count += 1; } })]);
+  const html = new El("html", { "data-color-mode": "light" }, [workspace, sidePanel]);
   const dialogs = [];
   const valueSets = [];
   const proto = {};
@@ -108,7 +112,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
     getElementById: () => null,
     querySelector: (selector) => (selector === "[data-main-workspace]" ? workspace : null),
     querySelectorAll: (selector) => (selector === "[role=dialog],[role=alertdialog]" ? dialogs : html.querySelectorAll(selector)),
-    defaultView: { getComputedStyle: () => ({ overflowX: "visible", display: "block", visibility: "visible" }), HTMLInputElement: { prototype: proto }, HTMLTextAreaElement: { prototype: proto }, HTMLSelectElement: { prototype: proto } },
+    defaultView: { getComputedStyle: (el) => ({ overflowX: "visible", overflowY: el?.attrs?.overflowY ?? "visible", display: "block", visibility: "visible" }), HTMLInputElement: { prototype: proto }, HTMLTextAreaElement: { prototype: proto }, HTMLSelectElement: { prototype: proto } },
   };
   for (const el of [html, ...html.all()]) el.ownerDocument = doc;
   // Elements read their value through the recording prototype setter.
@@ -127,7 +131,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
   const relayEvents = [];
   const host = {
     navigation: { snapshot: () => ({ entry: { target: state.route }, status: state.status }), open: async (target) => { state.route = target; return { status: "opened" }; } },
-    relay: { snapshot: () => ({ viewer: state.viewer, scope: { viewer: state.viewer, communityOrigin: "relay.example" }, session: { channels: { list: () => ({ channels: state.channels }) } } }) },
+    relay: { snapshot: () => ({ viewer: state.viewer, scope: `wss://relay.example:${state.viewer}`, origin: state.origin ?? "wss://relay.example", session: { channels: { list: () => ({ channels: state.channels }) } } }) },
     pages: { snapshot: () => [] }, panels: { snapshot: () => [] }, settingsCards: { snapshot: () => [] }, sidebarSections: { snapshot: () => [] },
     agents: { tools: () => [] }, pluginStatus: { isActive: () => true },
     resolveExecution, doc, setTimer, clearTimer, win: { addEventListener() {}, removeEventListener() {} }, con: { error() {}, warn() {} },
@@ -150,7 +154,7 @@ function world({ route = { kind: "page", pluginId: "example.plugin", pageId: "ho
     return JSON.parse(await promise);
   };
   const refOf = (shot, name) => shot.nodes.find((node) => node.name === name)?.ref;
-  return { policy, qa, hostRef, call, advance, state, dialogs, writes, published, relayEvents, valueSets, refOf, els: { input, create, toggle, select, list, manage, surface, composer, sendButton, workspace, token } };
+  return { policy, qa, hostRef, call, advance, state, dialogs, writes, panelWrites, published, relayEvents, valueSets, refOf, els: { input, create, toggle, select, list, manage, surface, composer, sendButton, workspace, token } };
 }
 
 async function uiRun(w, start = { targetPluginId: "example.plugin" }) {
@@ -284,6 +288,7 @@ test("the Buzz composer posts as the signed-in person, so QA never submits it", 
   w.els.composer.value = "hello test agents";
   assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Enter" })).denied, "use_b4qa_chat_send");
   assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Send"), action: "click" })).denied, "use_b4qa_chat_send");
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "key", value: "Meta+Enter" })).denied, "use_b4qa_chat_send", "a chord that sends is still a send");
   assert.deepEqual(w.policy.budgets(), before, "a refused send spends nothing");
   assert.equal(w.els.composer.events.length + w.els.sendButton.events.length, 0);
   assert.equal((await w.call("b4qa_act", { sessionId, ref: box, action: "type", value: "draft only" })).ok, true, "typing a draft is fine");
@@ -487,6 +492,16 @@ test("act never echoes a secret field's value", async () => {
   assert.equal(result.after.value, "[REDACTED]");
 });
 
+test("act checks the field's current label and surface before returning its value", async () => {
+  const w = world();
+  const { sessionId, shot } = await uiRun(w);
+  const args = { sessionId, ref: w.refOf(shot, "Task name"), action: "type", value: "sample task" };
+  w.els.input.on = () => { w.els.input.attrs["aria-labelledby"] = "pending-label"; };
+  assert.equal((await w.call("b4qa_act", args)).after.value, "[REDACTED]");
+  w.els.input.on = () => { w.state.status = "loading"; };
+  assert.equal((await w.call("b4qa_act", args)).after.value, undefined);
+});
+
 test("chat_send needs a guarded publish, refuses a cached roster, and rechecks the allowlist right before signing", async () => {
   const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
   const { sessionId } = await chatRun(w);
@@ -587,15 +602,16 @@ test("screenshot: a webview that will not export the canvas is reported, not fak
 test("screenshot: contenteditable and label-named secret fields are redacted, and text scrubs are counted", async () => {
   const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
   const w = world();
-  const editable = new El("div", { contenteditable: "true", "aria-label": "API token" }, [], { text: "tok-live-123" });
+  const nestedText = new El("p", {}, [], { text: "fictional field contents" });
+  const editable = new El("div", { contenteditable: "true", "aria-label": "API token" }, [nestedText], { text: "tok-live-123" });
+  const notice = new El("div", { role: "alert" }, [editable], { text: "Form ready" });
   const roleBox = new El("div", { role: "textbox", "aria-labelledby": "lbl" }, [], { text: "seed words here" });
   const label = new El("label", { for: "plain" }, [], { text: "Secret key" });
   const plain = new El("input", { id: "plain" }, [], { value: "hidden-by-label" });
-  for (const el of [editable, roleBox, label, plain]) { w.els.surface.appendChild(el); el.ownerDocument = w.hostRef().doc; }
+  for (const el of [notice, roleBox, label, plain]) { w.els.surface.appendChild(el); el.ownerDocument = w.hostRef().doc; }
   const doc = w.hostRef().doc;
   doc.getElementById = (id) => (id === "lbl" ? { textContent: "Recovery seed" } : null);
-  const origQuery = doc.querySelector;
-  doc.querySelector = (selector) => (selector === 'label[for="plain"]' ? label : origQuery(selector));
+  plain.labels = [label];
   const drawn = [];
   const tools = make(w.policy, { ...w.hostRef(), rasterize: async (clone) => { drawn.push(clone); return "iVBORw0KGgo="; } });
   const call = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
@@ -606,7 +622,11 @@ test("screenshot: contenteditable and label-named secret fields are redacted, an
   const meta = JSON.parse(reply.text);
   assert.ok(meta.removed.secrets >= 4, `secrets counted: ${meta.removed.secrets}`);
   const shot = await call("b4qa_snapshot", { sessionId });
-  assert.equal(shot.nodes.find((node) => node.ref && node.value === "hidden-by-label"), undefined, "snapshot redacts label-named secrets too");
+  assert.deepEqual(shot.diagnostics.alerts, ["Form ready"]);
+  assert.equal(shot.nodes.find((node) => node.name === "Secret key" && node.role === "input").value, "[REDACTED]");
+  for (const value of ["fictional field contents", "tok-live-123", "seed words here", "hidden-by-label"]) {
+    assert.equal(JSON.stringify(shot).includes(value), false);
+  }
 });
 
 test("screenshot: an empty surface costs nothing, and a refusal after drawing keeps its real reason in the audit", async () => {
@@ -630,4 +650,102 @@ test("screenshot: an empty surface costs nothing, and a refusal after drawing ke
   const result = JSON.parse(await pending);
   assert.equal(result.denied, "covered", "the real reason, not session_ended");
   assert.ok(w.policy.audit().some((entry) => entry.tool === "screenshot" && entry.outcome === "denied" && entry.reason === "covered"));
+});
+
+test("a side panel's controls are unclassified: clicking needs the staff toggle and is logged as the person's session", async () => {
+  const w = world({ resolveExecution: null });
+  w.policy.elevate();
+  const { sessionId } = await uiRun(w, { targetPluginIds: "*" });
+  const shot = await w.call("b4qa_snapshot", { sessionId, scope: "panel" });
+  const ref = w.refOf(shot, "Approve in panel");
+  assert.ok(ref);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).denied, "scope_unavailable", "toggle off: nothing fires");
+  assert.equal(w.panelWrites.count, 0);
+  w.policy.allowUnclassifiedActions(true);
+  const done = await w.call("b4qa_act", { sessionId, ref, action: "click" });
+  assert.equal(done.ok, true);
+  assert.equal(done.executionAttribution, "staff_viewer_session_unclassified");
+  assert.equal(w.panelWrites.count, 1);
+});
+
+for (const [heading, action] of [
+  ["Leave Moon Harbor?", "Leave community"],
+  ["Couldn’t leave Moon Harbor", "Remove from this device"],
+]) {
+  test(`the community confirmation “${heading}” blocks dialog reads, captures and retained refs`, async () => {
+    const w = world({ resolveExecution: null });
+    w.policy.elevate();
+    w.policy.allowUnclassifiedActions(true);
+    const { sessionId } = await uiRun(w, { targetPluginIds: "*" });
+    const title = new El("h2", { id: "fixture-title" }, [], { text: "Leave a note?" });
+    const label = new El("span", {}, [], { text: "Continue" });
+    const button = new El("button", {}, [label]);
+    w.dialogs.push(new El("div", { role: "alertdialog", "aria-labelledby": title.id }, [title, button]));
+    const scope = { sessionId, scope: "dialog" };
+    const shot = await w.call("b4qa_snapshot", scope);
+    assert.equal(shot.ok, true);
+    const ref = w.refOf(shot, "Continue");
+    assert.ok(ref);
+    assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).ok, true);
+
+    title.textContent = heading;
+    label.textContent = action;
+    const eventsBefore = [...button.events];
+    const budgetsBefore = w.policy.budgets();
+    assert.equal((await w.call("b4qa_act", { sessionId, ref, action: "click" })).denied, "hard_denied");
+    assert.deepEqual(button.events, eventsBefore);
+    assert.equal((await w.call("b4qa_screenshot", scope)).denied, "hard_denied");
+    assert.deepEqual(await w.call("b4qa_snapshot", scope), { ok: false, denied: "hard_denied" });
+    assert.deepEqual(w.policy.budgets(), budgetsBefore);
+  });
+}
+
+test("scroll moves the nearest scrolling container and reports how far; key sends modifier chords", async () => {
+  const w = world({ resolveExecution: null });
+  w.policy.elevate();
+  w.policy.allowUnclassifiedActions(true);
+  const { sessionId, shot } = await uiRun(w, { targetPluginIds: "*" });
+  // Make the plugin surface the scroller; the "Tasks list" row inside it does not scroll itself.
+  Object.assign(w.els.surface, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0, scrollBy({ top }) { this.scrollTop += top; } });
+  w.els.surface.attrs.overflowY = "auto";
+  const moved = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Tasks list"), action: "scroll", value: "300" });
+  assert.equal(moved.ok, true);
+  assert.deepEqual(moved.effect, { scrolled: true, before: 0, after: 300 });
+  // A scroll that moves nothing is reported as no scroll.
+  Object.assign(w.els.surface, { scrollBy() {} });
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Tasks list"), action: "scroll", value: "300" })).effect.scrolled, false);
+  const seen = [];
+  w.els.input.on = (event) => seen.push(event);
+  const keyed = await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Task name"), action: "key", value: "Meta+[" });
+  assert.equal(keyed.effect.key, "[");
+  assert.equal(keyed.effect.metaKey, true);
+  assert.equal(seen.every((event) => event.key === "[" && event.metaKey === true), true);
+  assert.equal((await w.call("b4qa_act", { sessionId, ref: w.refOf(shot, "Task name"), action: "key", value: "Shift++" })).effect.key, "+");
+});
+
+test("chat send and read stop with community_changed when Buzz switches communities mid-run", async () => {
+  const w = world({ route: { kind: "conversation", channelId: QA_CHANNEL } });
+  const { sessionId } = await chatRun(w);
+  w.state.origin = "wss://other.example";
+  assert.equal((await w.call("b4qa_chat_send", { sessionId, text: "hi", mentions: [TARGET_A] })).denied, "community_changed");
+  assert.equal((await w.call("b4qa_chat_read", { sessionId })).denied, "community_changed");
+  assert.equal(w.published.length, 0);
+  w.state.origin = undefined;
+  assert.equal((await w.call("b4qa_chat_read", { sessionId })).ok, true);
+});
+
+test("screenshot: a Buzz live page (data-browser-session) is a grey placeholder and gets the embedded-view note", async () => {
+  const drawn = [];
+  const { createQaTools: make } = await import("../plugins/plugin-qa/plugin.js");
+  const w2 = world();
+  const live = new El("div", { "data-browser-session": "s1" }, [], { box: { x: 0, y: 0, width: 200, height: 100 } });
+  live.parent = w2.els.surface;
+  live.ownerDocument = w2.els.surface.ownerDocument;
+  w2.els.surface.children.push(live);
+  const tools = make(w2.policy, { ...w2.hostRef(), rasterize: async (clone) => { drawn.push(clone); return "iVBORw0KGgo="; } });
+  const run = async (name, args) => { const reply = await tools.tools.find((tool) => tool.name === name).call({ ...driver }, {}, args); return typeof reply === "string" ? JSON.parse(reply) : reply; };
+  const { sessionId } = await run("b4qa_session_start", { targetPluginId: "example.plugin" });
+  const meta = JSON.parse((await run("b4qa_screenshot", { sessionId })).text);
+  assert.equal(meta.removed.embeddedViews, 1);
+  assert.match(meta.note, /grey/);
 });

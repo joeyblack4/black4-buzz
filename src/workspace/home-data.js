@@ -21,7 +21,7 @@ function workStoreFor(call) {
   return store;
 }
 
-function workStore(call, { now = () => Date.now() } = {}) {
+function workStore(call, { now = () => Date.now(), sync = null, changes = null } = {}) {
   const listeners = new Set();
   let revision = 0;
   const emit = () => {
@@ -54,17 +54,22 @@ function workStore(call, { now = () => Date.now() } = {}) {
   };
 
   // Reads into `map[key]`; a failed refresh keeps the last good answer beside its error.
+  const ahead = new Set(); // reads nobody is showing yet
   // `quiet`: a refresh nobody asked for. What is on screen stays as it is until
   // the answer differs, and a passing failure says nothing.
   // `after`: start only once any read already under way has ended (it may predate a write).
-  const read = (map, kind, key, name, args, { force = false, quiet = false, after = false } = {}) => {
+  const read = (map, kind, key, name, args, { force = false, quiet = false, after = false, unseen = false } = {}) => {
     const state = entry(map, key);
     const flight = `${kind}:${key}`;
     if (after && inflight.has(flight)) {
       return inflight.get(flight).catch(() => {}).then(() => read(map, kind, key, name, args, { force: true, quiet }));
     }
     if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
-    const silent = quiet && Boolean(state.data);
+    // `unseen`: read ahead for a screen that isn't showing it, so nothing is drawn again for it.
+    const silent = unseen || (quiet && Boolean(state.data));
+    // A screen that opens onto a read already under way must still be told when it lands.
+    if (!unseen && ahead.has(flight) && inflight.has(flight)) return inflight.get(flight).finally(emit);
+    if (unseen && !inflight.has(flight)) ahead.add(flight);
     return dedup(flight, async () => {
       if (!silent) {
         state.loading = true;
@@ -74,7 +79,72 @@ function workStore(call, { now = () => Date.now() } = {}) {
       let changed = !silent;
       try {
         const data = (await invoke(name, args)) ?? null;
-        if (state.error || JSON.stringify(data) !== JSON.stringify(state.data)) {
+        if (state.error || workDiffers(data, state.data)) {
+          state.data = data;
+          changed = true;
+        }
+        state.error = null;
+        state.loadedAt = now();
+        return state.data;
+      } catch (error) {
+        if (!silent) state.error = workErrorText(error);
+        throw error;
+      } finally {
+        if (!silent) state.loading = false;
+        ahead.delete(flight);
+        if (changed && !unseen) emit();
+      }
+    });
+  };
+
+  const loadGoals = (businessId, options = {}) => {
+    if (!businessId) return Promise.resolve(null);
+    if (typeof sync !== "function") return read(goals, "goals", businessId, "get_goals_and_jobs", { businessId }, options);
+    const { force = false, quiet = false, after = false } = options;
+    const state = entry(goals, businessId);
+    const flight = `goals:${businessId}`;
+    if (after && inflight.has(flight)) {
+      return inflight.get(flight).catch(() => {}).then(() => loadGoals(businessId, { force: true, quiet }));
+    }
+    if (!force && !quiet && state.data && !state.error && (now() - state.loadedAt) < WORK_TTL_MS) return Promise.resolve(state.data);
+    const silent = quiet && Boolean(state.data);
+    return dedup(flight, async () => {
+      if (!silent) { state.loading = true; state.error = null; emit(); }
+      let changed = !silent;
+      try {
+        const synced = await sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/workspace`).catch((err) => {
+          if (err?.status === 403 || err?.status === 404 || err?.status === 409) throw err;
+          return null;
+        });
+        if (synced) {
+          const ts = now();
+          if (synced.notModified && state.data) {
+            state.error = null;
+            state.loadedAt = ts;
+            const sk = entry(skills, businessId);
+            if (sk.data) sk.loadedAt = ts;
+            return state.data;
+          }
+          const nextGoals = synced.data?.goalsAndJobs ?? null;
+          if (state.error || workDiffers(nextGoals, state.data)) {
+            state.data = nextGoals;
+            changed = true;
+          }
+          state.error = null;
+          state.loadedAt = ts;
+          if (synced.data?.skills !== undefined) {
+            const sk = entry(skills, businessId);
+            if (sk.error || JSON.stringify(synced.data.skills) !== JSON.stringify(sk.data)) {
+              sk.data = synced.data.skills;
+              changed = true;
+            }
+            sk.error = null;
+            sk.loadedAt = ts;
+          }
+          return state.data;
+        }
+        const data = (await invoke("get_goals_and_jobs", { businessId })) ?? null;
+        if (state.error || workDiffers(data, state.data)) {
           state.data = data;
           changed = true;
         }
@@ -90,10 +160,6 @@ function workStore(call, { now = () => Date.now() } = {}) {
       }
     });
   };
-
-  const loadGoals = (businessId, options) => businessId
-    ? read(goals, "goals", businessId, "get_goals_and_jobs", { businessId }, options)
-    : Promise.resolve(null);
 
   const loadSkills = (businessId, options) => businessId
     ? read(skills, "skills", businessId, "get_business_skills", { businessId }, options)
@@ -120,21 +186,50 @@ function workStore(call, { now = () => Date.now() } = {}) {
   }
 
   /** A new recurring or project job for this business; the lists re-read so it shows at once. */
-  async function createJob(businessId, { kind = "recurring", name, summary = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null } = {}) {
+  async function createJob(businessId, { kind = "recurring", name, summary = null, why = null, instructions, goalPaths = [], schedule = null, approval = "review", sourceThreadUrl = null,
+    skills = [], contextPaths = [], businessNotes = null, assigneeUserId = null, endsAt = null } = {}) {
     const isProject = kind === "project";
     const answer = await invoke("create_standing_work", {
       ...(isProject ? { kind: "project" } : {}),
       name: String(name ?? "").trim(),
       ...(summary && String(summary).trim() ? { summary: String(summary).trim() } : {}),
+      ...(why && String(why).trim() ? { why: String(why).trim() } : {}),
       instructions: String(instructions ?? "").trim(),
       businessIds: [businessId],
       goalPaths,
-      approval,
+      ...(skills.length ? { skills } : {}),
+      ...(contextPaths.length ? { contextPaths } : {}),
+      ...(businessNotes ? { businessNotes } : {}),
+      ...(assigneeUserId ? { assigneeUserId } : {}),
+      approval: "review",
       ...(!isProject && schedule ? { schedule } : {}),
+      ...(endsAt ? { endsAt } : {}),
       ...(sourceThreadUrl ? { sourceThreadUrl } : {}),
     });
+    let job = answer?.job ?? null;
+    // Letting a job act without a yes is its own step, which only a person takes. If it fails the job is there and asks first.
+    if (approval === "auto" && job?.id) {
+      try { job = (await invoke("change_job_settings", { standingWorkId: job.id, expectedVersion: job.version, approval: "auto" }))?.job ?? job; }
+      catch (err) { job = { ...job, stillAsks: String(err?.message ?? err) }; }
+    }
     await loadGoals(businessId, { force: true, after: true }).catch(() => {});
-    return answer?.job ?? null;
+    return job;
+  }
+
+  /** What the person changed on one job, against the version they opened. If someone saved it first nothing is saved:
+   * the error carries the job as it is now. */
+  async function saveJob(businessId, jobId, version, changes) {
+    if (typeof version !== "number") throw new Error("Black 4 didn't return this job's version.");
+    let answer, failure = null;
+    try { answer = await invoke("change_job_settings", { standingWorkId: jobId, expectedVersion: version, ...changes }); }
+    catch (err) { failure = err; }
+    const [fresh] = await Promise.all([
+      loadJob(businessId, jobId, { force: true, after: true }).catch(() => null),
+      loadGoals(businessId, { force: true, after: true }).catch(() => {}),
+    ]);
+    if (!failure) return answer?.job ?? null;
+    const moved = /changed elsewhere/i.test(String(failure?.message ?? failure)) ? fresh?.job : null;
+    throw Object.assign(new Error(String(failure?.message ?? failure)), moved ? { fresh: moved } : {});
   }
 
   /** Pause, resume, block, or complete: the version comes from a fresh read, never from a cached list. */
@@ -261,6 +356,7 @@ function workStore(call, { now = () => Date.now() } = {}) {
     loadJob,
     saveGoal,
     createJob,
+    saveJob,
     setJobStatus,
     graduateJob,
     setJobSendTo, setJobPrivate,
@@ -272,6 +368,7 @@ function workStore(call, { now = () => Date.now() } = {}) {
       return () => listeners.delete(listener);
     },
     get revision() { return revision; },
+    changed: (businessId) => changes?.(businessId, "work") ?? null,
   };
 }
 
@@ -304,23 +401,112 @@ function workAgentDirectory(ctx) {
 }
 
 const WORK_REFRESH_MS = 20 * 1000;
+/** How often an open screen asks whether anything changed. That answer is tiny; its whole list is not. */
+const WORK_ASK_MS = 5 * 1000;
+/** A list on screen is never read again sooner than this, however busy its business is. */
+const WORK_SOONEST_MS = 10 * 1000;
+/** With that answer to go by, the whole list is still read this often, for what no change marks: a job becoming late. */
+const WORK_FULL_MS = 60 * 1000;
+/** Screens open together share one answer. */
+const WORK_MARK_SHARE_MS = 3 * 1000;
+/** After no answer, screens go back to reading every 20 s for this long before it's asked for again. */
+const WORK_MARK_PAUSE_MS = 60 * 1000;
+
+/** "Has anything changed?" per business, from Black 4: one mark for `reviews`, one for `work` (goals and jobs), one
+ * for `context`. The same mark means nothing was written since. Null when Black 4 can't say, such as an older server
+ * or no connection; the screen then just reads on its own clock. */
+export function changeMarks(sync, { now = () => Date.now() } = {}) {
+  if (typeof sync !== "function") return null;
+  const asked = new Map();
+  let pausedUntil = 0;
+  return async (businessId, area) => {
+    if (!businessId || now() < pausedUntil) return null;
+    let last = asked.get(businessId);
+    if (!last || now() - last.at >= WORK_MARK_SHARE_MS) {
+      last = { at: now(), answer: Promise.resolve().then(() => sync(`/api/v1/client/businesses/${encodeURIComponent(businessId)}/changes`, { optional: true, timeoutMs: 10_000 }))
+        .then((res) => res?.data ?? null, () => null) };
+      asked.set(businessId, last);
+    }
+    const mark = (await last.answer)?.[area];
+    if (typeof mark === "string" && mark) return mark;
+    pausedUntil = now() + WORK_MARK_PAUSE_MS;
+    return null;
+  };
+}
+
+/** What a screen read counts as current for a minute: opening it later reads it again, with the last answer on screen
+ * meanwhile. Agents and other people change these while Buzz stays open for days. `seen(key)` after each good read. */
+const SCREEN_CURRENT_MS = 60 * 1000;
+function screenAge(now = () => Date.now()) {
+  const at = new Map();
+  return { seen(key) { at.set(key, now()); }, current: (key) => at.has(key) && now() - at.get(key) < SCREEN_CURRENT_MS };
+}
+
+/** After this long with no mouse, key or scroll in Buzz, nobody is taken to be looking. */
+const WORK_AWAY_MS = 5 * 60 * 1000;
+/** Whether a fresh answer says anything new. Each carries the time it was made, which alone is not news: drawing every
+ * list again for it, every few seconds, is what made a busy business slow. */
+function workDiffers(next, held) {
+  const told = (value) => JSON.stringify(value, (key, part) => (key === "asOf" ? undefined : part));
+  return told(next) !== told(held);
+}
+
+/** How often an open screen still reads while nobody is there, so a wall display stays roughly right. */
+const WORK_AWAY_REFRESH_MS = 5 * 60 * 1000;
+const WORK_TOUCHES = ["pointerdown", "pointermove", "keydown", "wheel"];
 
 /** Keep an open screen current: agents add goals and move jobs while a person is
- * looking. Reads at once, then every 20 s and on coming back to the window, only while visible. */
-function useWorkRefresh(React, refresh, deps) {
-  React.useEffect(() => {
-    const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
-    const run = () => { if (visible()) void Promise.resolve(refresh()).catch(() => {}); };
-    run();
-    const timer = setInterval(run, WORK_REFRESH_MS);
-    timer?.unref?.();
-    const doc = typeof document === "undefined" ? null : document;
-    doc?.addEventListener?.("visibilitychange", run);
-    return () => {
-      clearInterval(timer);
-      doc?.removeEventListener?.("visibilitychange", run);
-    };
-  }, deps);
+ * looking. Reads at once, then every 20 s, and on coming back to the window, only while visible.
+ * With `changed` (a mark that moves when something was written), it asks for the mark every 5 s instead and
+ * reads when it moved, so news shows in seconds and an unchanged list is read once a minute.
+ * A window left open on a desk stays "visible" all night, so once nobody has touched Buzz for a while
+ * it reads every few minutes instead, and again at the first touch. */
+export function workRefresher(refresh, { doc = null, now = () => Date.now(), every = setInterval, stop = clearInterval, changed = null } = {}) {
+  let touchedAt = now(), readAt = -Infinity;
+  // The mark what's on screen was read under; null while Black 4 can't say.
+  let mark = null, asking = false, closed = false;
+  const ask = (then) => {
+    if (typeof changed !== "function" || asking) return;
+    asking = true;
+    void Promise.resolve().then(changed).catch(() => null).then((next) => { asking = false; if (!closed) then(next ?? null); });
+  };
+  const read = (known) => {
+    if (doc?.visibilityState === "hidden") return;
+    readAt = now();
+    // Asked for before the list, so a write in between moves the next mark and is never missed.
+    if (known) mark = known; else ask((next) => { mark = next; });
+    try { void Promise.resolve(refresh()).catch(() => {}); } catch { /* The next read tries again. */ }
+  };
+  const tick = () => {
+    const since = now() - readAt;
+    if (now() - touchedAt >= WORK_AWAY_MS && since < WORK_AWAY_REFRESH_MS) return;
+    // A timer runs a little early or late; half a tick of slack keeps the beat.
+    if (since >= (mark ? WORK_FULL_MS : WORK_REFRESH_MS) - WORK_ASK_MS / 2) { read(); return; }
+    if (!mark || doc?.visibilityState === "hidden" || since < WORK_SOONEST_MS - WORK_ASK_MS / 2) return;
+    ask((next) => { if (next && next !== mark) read(next); else mark = next; });
+  };
+  const touched = () => {
+    const away = now() - touchedAt >= WORK_AWAY_MS;
+    touchedAt = now();
+    if (away && now() - readAt > WORK_REFRESH_MS * 1.5) read();
+  };
+  const shown = () => { touchedAt = now(); read(); };
+  read();
+  const timer = every(tick, WORK_ASK_MS);
+  timer?.unref?.();
+  doc?.addEventListener?.("visibilitychange", shown);
+  for (const touch of WORK_TOUCHES) doc?.addEventListener?.(touch, touched, { passive: true, capture: true });
+  return () => {
+    closed = true;
+    stop(timer);
+    doc?.removeEventListener?.("visibilitychange", shown);
+    for (const touch of WORK_TOUCHES) doc?.removeEventListener?.(touch, touched, { capture: true });
+  };
+}
+
+/** `changed`: the store's own "has anything changed?" for what this screen shows, when it has one. */
+function useWorkRefresh(React, refresh, deps, changed = null) {
+  React.useEffect(() => workRefresher(refresh, { doc: typeof document === "undefined" ? null : document, changed }), deps);
 }
 
 /** Tells the workspace this screen holds text nobody has saved, so moving on can't lose it. */
@@ -337,10 +523,13 @@ const WORK_LIVE_FILTERS = 3;
 
 /** The last thing said in each linked conversation, from messages the signed-in person can read in Buzz.
  * Nobody has to file an update for a job to show that people and agents are working on it. */
-export function workLiveReplies(events, session) {
+export function workLiveReplies(events, session, worth = null) {
   const latest = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.kind !== 9 || !Number.isFinite(event.created_at)) continue;
+    let profile;
+    try { profile = session?.profiles?.snapshot?.()?.get?.(event.pubkey); } catch { /* The time still helps without a name. */ }
+    if (worth && !worth(event, profile)) continue;
     const tags = Array.isArray(event.tags) ? event.tags : [];
     const channelId = tags.find((tag) => tag[0] === "h")?.[1];
     if (!channelId) continue;
@@ -348,16 +537,53 @@ export function workLiveReplies(events, session) {
     const root = (refs.find((tag) => tag[3] === "root") ?? refs[0])?.[1] ?? event.id;
     const key = `${channelId}:${root}`, known = latest.get(key);
     if (known && (known.at > event.created_at * 1000 || (known.at === event.created_at * 1000 && known.id > event.id))) continue;
-    let profile;
-    try { profile = session?.profiles?.snapshot?.()?.get?.(event.pubkey); } catch { /* The time still helps without a name. */ }
     latest.set(key, { id: event.id, at: event.created_at * 1000, text: String(event.content ?? "").trim(),
       pubkey: event.pubkey, name: profile && !profile.nameIsFallback ? profile.name : "" });
   }
   return latest;
 }
 
-/** Follows the newest message in each of these conversations while the screen is open. */
-function useWorkLiveReplies(React, session, threads) {
+/** Words worth quoting to someone about to decide: not their own, and not a bare "go" or "thanks". */
+export function workWorthQuoting(event, viewer = null) {
+  if (viewer && event?.pubkey === viewer) return false;
+  const words = String(event?.content ?? "").replace(/(?:https?|buzz|nostr):\S+|@[\w.-]+/g, " ").match(/[\p{L}\p{N}$%]+/gu) ?? [];
+  return words.length >= 4;
+}
+
+/** Whether a person wrote it: an agent's account, or an agent's words posted for it, is not one. Nobody known yet is not
+ * called a person; their profile is asked for, and the message counts once it says who they are. */
+export function workSaidByPerson(event, profile) {
+  if ((Array.isArray(event?.tags) ? event.tags : []).some((tag) => tag?.[0] === "relayed-from")) return false;
+  return Boolean(profile) && !profile.nameIsFallback && profile.isAgent !== true && !profile.ownerPubkey;
+}
+
+/** The message a job started from, when the signed-in person can read it in Buzz: who asked, when, and in what words. */
+function useWorkOpening(React, session, messageId) {
+  const [found, setFound] = React.useState(null);
+  React.useEffect(() => {
+    if (!messageId || typeof session?.observe !== "function") return undefined;
+    let open = true, asked = false, view = null, off = null;
+    const read = () => {
+      if (!open || !view) return;
+      const [message] = workLiveReplies((view.snapshot()?.events ?? []).filter((event) => event.id === messageId), session).values();
+      if (!message) return;
+      if (!message.name && !asked) { asked = true; void Promise.resolve(session.profiles?.ensure?.([message.pubkey])).then(read, () => {}); }
+      setFound({ messageId, message });
+    };
+    try {
+      view = session.observe([{ kinds: [9], ids: [messageId], limit: 1 }]);
+      off = view.subscribe(read);
+      void Promise.resolve(view.refresh()).then(read, () => {});
+      read();
+    } catch { /* An older Buzz, or too many open views: the job still says where it started. */ }
+    return () => { open = false; try { off?.(); view?.dispose?.(); } catch { /* Already gone with its session. */ } };
+  }, [session, messageId]);
+  return found?.messageId === messageId ? found.message : null;
+}
+
+/** Follows the newest message in each of these conversations while the screen is open. `opening`: a conversation
+ * nobody has replied to yet gives the message that started it. */
+function useWorkLiveReplies(React, session, threads, { opening = false, worth = null, deep = 1 } = {}) {
   const wanted = threads.filter((thread) => thread.channelId && thread.messageId).slice(0, WORK_LIVE_THREADS);
   const key = wanted.map((thread) => `${thread.channelId}:${thread.messageId}`).sort().join(",");
   const [replies, setReplies] = React.useState(null);
@@ -365,15 +591,21 @@ function useWorkLiveReplies(React, session, threads) {
     if (!key || typeof session?.observe !== "function") { setReplies(null); return undefined; }
     const filters = key.split(",").map((entry) => {
       const at = entry.lastIndexOf(":");
-      return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: 1 };
+      return { kinds: [9], "#h": [entry.slice(0, at)], "#e": [entry.slice(at + 1)], limit: deep };
     });
+    if (opening) filters.push({ kinds: [9], ids: key.split(",").map((entry) => entry.slice(entry.lastIndexOf(":") + 1)), limit: filters.length });
     const views = [], offs = [];
     let asked = "", open = true;
-    const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session);
+    const latest = () => workLiveReplies(views.flatMap((view) => view.snapshot()?.events ?? []), session, worth);
     const read = () => {
       if (!open) return;
       const map = latest();
-      const people = [...new Set([...map.values()].filter((reply) => !reply.name).map((reply) => reply.pubkey))].sort();
+      const nameless = [...map.values()].filter((reply) => !reply.name);
+      // Who wrote it decides whether it is worth showing: everyone in it has to be known, not only the last.
+      let known = null;
+      try { known = worth ? session.profiles?.snapshot?.() ?? null : null; } catch { /* Asked for below. */ }
+      const strangers = worth ? views.flatMap((view) => view.snapshot()?.events ?? []).filter((event) => event?.pubkey && (known?.get?.(event.pubkey)?.nameIsFallback ?? true)) : [];
+      const people = [...new Set([...nameless, ...strangers].map((reply) => reply.pubkey))].sort();
       if (people.length && people.join() !== asked) {
         asked = people.join();
         void Promise.resolve(session.profiles?.ensure?.(people)).then(() => { if (open) setReplies({ key, map: latest() }); }, () => {});

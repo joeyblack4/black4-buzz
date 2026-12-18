@@ -1,0 +1,130 @@
+name: Machine staging and production
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Publish machine runner to
+        type: choice
+        options: [production, staging]
+        default: production
+        required: true
+      ref:
+        description: Full 40-char green commit SHA (from main or a hotfix/* branch off machine-stable; empty stages main)
+        type: string
+      reviewer:
+        description: 1 agent review sign-off (required when promoting main -> machine-stable; exempt for off-main hotfixes)
+        type: string
+permissions:
+  contents: write
+  actions: read
+  pull-requests: write
+concurrency:
+  group: machine-release
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main' && github.repository == 'joeyblack4/black4-buzz'
+    runs-on: ubuntu-latest
+    env:
+      CHANNEL: ${{ inputs.channel || 'staging' }}
+      TARGET_SHA: ${{ inputs.ref || (inputs.channel != 'production' && github.sha) || '' }}
+      REVIEWER: ${{ inputs.reviewer || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify green CI and fast-forward target
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$CHANNEL" in
+            staging) branch=machine-staging ;;
+            production) branch=machine-stable ;;
+            *) exit 1 ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$branch" = machine-staging && test "$TARGET_SHA" = "$GITHUB_SHA" || exit 1
+            if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+              if git merge-base --is-ancestor "$TARGET_SHA" "origin/$branch"; then
+                exit 0
+              fi
+              mapfile -t release_files < <(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' machine/release-files.txt)
+              if git diff --quiet "origin/$branch" "$TARGET_SHA" -- "${release_files[@]}"; then
+                exit 0
+              fi
+            fi
+          else
+            [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Supply the full 40-character green commit SHA."; exit 1; }
+            if ! git cat-file -e "$TARGET_SHA^{commit}" 2>/dev/null; then
+              git fetch origin "$TARGET_SHA"
+            fi
+            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=20" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success" and (.event == "push" or .event == "pull_request"))] | length')
+            [ "${ok:-0}" -gt 0 ] || { echo "Green CI (ci.yml) required for $TARGET_SHA."; exit 1; }
+            if [ "$branch" = machine-stable ] && git rev-list --first-parent origin/main | grep -Fx "$TARGET_SHA" >/dev/null; then
+              trimmed=$(printf '%s' "$REVIEWER" | tr -d '[:space:]')
+              [ -n "$trimmed" ] || { echo "1 agent review is required before promoting main to machine-stable (pass reviewer input). Off-main hotfixes are exempt."; exit 1; }
+            fi
+          fi
+          previous=$(bash scripts/check-machine-promotion.sh "$branch" "$TARGET_SHA")
+          if [ "$previous" = "$TARGET_SHA" ]; then
+            echo "$branch is already at $TARGET_SHA."
+            exit 0
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+      - name: Advance the machine release channel
+        if: steps.resolve.outputs.branch != ''
+        env:
+          BRANCH: ${{ steps.resolve.outputs.branch }}
+        run: |
+          set -euo pipefail
+          bash scripts/check-machine-promotion.sh "$BRANCH" "$TARGET_SHA" >/dev/null
+          git push origin "$TARGET_SHA:refs/heads/$BRANCH"
+          {
+            printf '### Machine release updated\n\n'
+            printf -- '- Channel: `%s` (`%s`)\n' "$CHANNEL" "$BRANCH"
+            printf -- '- Commit: `%s`\n' "$TARGET_SHA"
+            if [ -n "$REVIEWER" ]; then
+              printf -- '- Agent review: %s\n' "$REVIEWER"
+            fi
+            printf -- '- Cloud hosts on this channel pick it up via `agentctl self-update` within ~10 minutes (desktop plugins are untouched).\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare back-merge to main for off-main hotfixes
+        if: steps.resolve.outputs.branch == 'machine-stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git rev-list --first-parent origin/main | grep -Fx "$TARGET_SHA" >/dev/null; then
+            exit 0
+          fi
+          short=${TARGET_SHA:0:7}
+          backmerge="backmerge/machine-stable-$short"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$backmerge" origin/main
+          if git merge --no-ff --no-edit "$TARGET_SHA"; then
+            git push -f origin "HEAD:refs/heads/$backmerge"
+            pr_url=$(gh pr create --base main --head "$backmerge" \
+              --title "Back-merge machine-stable hotfix ($short) into main" \
+              --body "Merges production machine hotfix \`$TARGET_SHA\` back into \`main\` so \`machine-stable\` remains an ancestor of \`main\`. **Merge with a merge commit (\`--merge\`), never squash.**" 2>/dev/null || true)
+            {
+              printf '\n### Back-merge required\n\n'
+              if [ -n "$pr_url" ]; then
+                printf -- '- Back-merge PR: %s (merge with a **merge commit**, never squash).\n' "$pr_url"
+              else
+                printf -- '- Branch `%s` pushed. Open and merge with a **merge commit** (never squash): https://github.com/%s/compare/main...%s?expand=1\n' "$backmerge" "$GITHUB_REPOSITORY" "$backmerge"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            git merge --abort || true
+            {
+              printf '\n### Manual back-merge required (conflict with main)\n\n'
+              printf 'Resolve locally and merge into `main` with a **merge commit** (never squash) so `machine-stable` stays an ancestor of `main`:\n\n'
+              printf '```sh\ngit fetch origin\ngit checkout -b %s origin/main\ngit merge --no-ff %s\n```\n' "$backmerge" "$TARGET_SHA"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

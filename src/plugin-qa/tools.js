@@ -12,6 +12,17 @@ export function qaScrub(text) {
   return String(text ?? "").replace(QA_SECRET_TEXT, "[REDACTED]");
 }
 
+/** Where a plugin was installed from, without any local path. */
+export function qaInstallSource(source) {
+  if (!source || typeof source !== "object") return null;
+  const kind = typeof source.kind === "string" ? source.kind : null;
+  const local = /folder|local|path|directory/i.test(kind ?? "");
+  const repository = !local && typeof source.repository === "string" ? source.repository.slice(0, 200) : null;
+  const reference = !local && typeof (source.reference ?? source.ref) === "string" ? String(source.reference ?? source.ref).slice(0, 120) : null;
+  const url = !local && typeof source.url === "string" && /^https:\/\//.test(source.url) ? source.url.slice(0, 300) : null;
+  return { kind, repository, reference, url, localFolder: local };
+}
+
 /** Problems with one agent tool definition, as Buzz would see them. */
 export function qaToolProblems(tool) {
   const problems = [];
@@ -76,53 +87,90 @@ export function createQaConsole({ win = globalThis.window, con = globalThis.cons
 
 const INTERACTIVE = "a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=switch],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[tabindex]:not([tabindex='-1']),[contenteditable=true]";
 const LANDMARK = "h1,h2,h3,h4,[role=heading],[role=alert],[role=status],label,p,li";
+/** Plain blocks that may hold body text (the inside of a collapsible card, a banner). Only leaves with their own text count. */
+const TEXT_BLOCK = "div,span,dd,dt,td,small,strong,em,blockquote,pre";
+/** A plain block's own text, when it is not inside a control or a landmark already read, and holds text directly. */
+function ownText(el, root) {
+  for (let up = el.parentElement ?? el.parent ?? null; up && up !== root; up = up.parentElement ?? up.parent ?? null) {
+    // A list item's name is only a short summary, so it does not count as having read what is inside it
+    // (a chat message is an li, and its review card's body would otherwise never be read).
+    if (up.matches?.(INTERACTIVE) || (up.matches?.(LANDMARK) && String(up.tagName ?? "").toUpperCase() !== "LI")) return "";
+  }
+  let text = "";
+  for (const child of el.childNodes ?? []) if (child.nodeType === 3) text += child.data ?? child.textContent ?? "";
+  return text.replace(/\s+/g, " ").trim();
+}
 
-/** Visible text of `el`, leaving out any descendant `exclude` skips, so a parent never carries a skipped surface's text. */
-function textOf(el, exclude) {
-  if (!el) return "";
+function contains(outer, inner) {
+  for (let up = inner; up; up = up.parentElement ?? up.parent ?? null) if (up === outer) return true;
+  return false;
+}
+
+const isTextField = (el) => ["", "true", "plaintext-only"].includes(el?.getAttribute?.("contenteditable")?.toLowerCase()) || el?.getAttribute?.("role") === "textbox";
+const holdsFieldText = (el) => el.tagName === "TEXTAREA" || el.tagName === "SELECT" || isTextField(el);
+function withinFieldText(el) {
+  for (let up = el; up; up = up.parentElement ?? up.parent ?? null) if (holdsFieldText(up)) return true;
+  return false;
+}
+
+/** Read label text a node at a time. A field's contents are its value, even inside a label. */
+function textOf(el, skip, separator = "") {
+  if (holdsFieldText(el)) return "";
   if (el.childNodes) {
     let out = "";
     for (const child of el.childNodes) {
       if (child.nodeType === 3) out += child.data ?? child.textContent ?? "";
-      else if (child.nodeType === 1 && !exclude(child)) out += ` ${textOf(child, exclude)}`;
+      else if (child.nodeType === 1 && !skip(child)) out += separator + textOf(child, skip, separator);
     }
     return out;
   }
-  return [el.text ?? "", ...(el.children ?? []).filter((child) => !exclude(child)).map((child) => textOf(child, exclude))].join(" ");
+  return [el.text ?? "", ...(el.children ?? []).filter((child) => !skip(child)).map((child) => textOf(child, skip, separator))].join(separator);
 }
 
-/** An element's accessible name, as a person using a screen reader would hear it. */
-function nameOf(el, doc, exclude = () => false) {
-  const label = el.getAttribute?.("aria-label");
-  if (label) return label.trim();
-  const by = el.getAttribute?.("aria-labelledby");
-  if (by) {
-    const text = by.split(/\s+/).map((id) => doc.getElementById?.(id)?.textContent ?? "").join(" ").trim();
-    if (text) return text;
-  }
-  if (el.id && doc.querySelector) {
-    try { const tied = doc.querySelector(`label[for="${CSS?.escape ? CSS.escape(el.id) : el.id}"]`); if (tied?.textContent?.trim()) return tied.textContent.trim(); } catch { /* Bad id. */ }
-  }
-  const title = el.getAttribute?.("title") ?? el.getAttribute?.("alt") ?? el.getAttribute?.("placeholder");
-  if (title) return title.trim();
-  return textOf(el, exclude).replace(/\s+/g, " ").trim();
-}
-
-/** A field holding a secret: a password, or anything its name, id, labels or hints call a key, token or secret. Text boxes built from contenteditable count too. */
-const isSecretField = (el, doc = el?.ownerDocument) => {
-  const type = (el.getAttribute?.("type") ?? "").toLowerCase();
-  if (type === "password") return true;
-  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
-  const by = el.getAttribute?.("aria-labelledby");
-  if (by) for (const id of by.split(/\s+/)) hints.push(doc?.getElementById?.(id)?.textContent ?? "");
-  if (el.id && doc?.querySelector) {
-    try { hints.push(doc.querySelector(`label[for="${globalThis.CSS?.escape ? CSS.escape(el.id) : el.id}"]`)?.textContent ?? ""); } catch { /* Bad id. */ }
+function fieldLabels(el, doc, root, exclude) {
+  let incomplete = false;
+  const skip = (node) => {
+    if (!exclude(node)) return false;
+    incomplete = true;
+    return true;
+  };
+  const read = (node) => {
+    if (!node || !contains(root, node) || skip(node) || withinFieldText(node)) {
+      incomplete = true;
+      return "";
+    }
+    return textOf(node, skip).replace(/\s+/g, " ").trim();
+  };
+  const ids = el.getAttribute?.("aria-labelledby")?.trim();
+  const referenced = ids ? ids.split(/\s+/).map((id) => read(doc?.getElementById?.(id))).filter(Boolean).join(" ") : "";
+  const associated = new Set(el.labels ?? []);
+  // Custom text boxes lack the native labels collection.
+  if (el.labels == null && el.id) {
+    const escaped = globalThis.CSS?.escape?.(el.id);
+    if (escaped && doc?.querySelectorAll) {
+      for (const label of doc.querySelectorAll(`label[for="${escaped}"]`)) associated.add(label);
+    } else {
+      incomplete = true;
+    }
   }
   const wrapping = el.closest?.("label");
-  if (wrapping && wrapping !== el) hints.push(wrapping.getAttribute?.("aria-label") ?? "", String(wrapping.textContent ?? "").slice(0, 80));
-  return QA_SECRET_FIELD.test(hints.join(" "));
-};
-const isTextField = (el) => el?.getAttribute?.("contenteditable") === "true" || el?.getAttribute?.("role") === "textbox";
+  if (wrapping && wrapping !== el) associated.add(wrapping);
+  const tied = [...associated].map(read).filter(Boolean).join(" ");
+  const wrappingHint = wrapping && contains(root, wrapping) && !exclude(wrapping) ? wrapping.getAttribute?.("aria-label") : "";
+  return { referenced, tied, wrappingHint, incomplete };
+}
+
+function nameOf(el, labels, exclude) {
+  const name = el.getAttribute?.("aria-label") || labels.referenced || labels.tied
+    || el.getAttribute?.("title") || el.getAttribute?.("alt") || el.getAttribute?.("placeholder");
+  return name?.trim() || textOf(el, exclude, " ").replace(/\s+/g, " ").trim();
+}
+
+function isSecretField(el, labels) {
+  if (labels.incomplete || el.getAttribute?.("type")?.toLowerCase() === "password") return true;
+  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
+  return QA_SECRET_FIELD.test([...hints, labels.referenced, labels.tied, labels.wrappingHint].join(" "));
+}
 
 /**
  * A compact view of `root`: interactive elements and headings, each with a
@@ -135,17 +183,23 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
   const diagnostics = { overflow: [], zeroArea: [], unnamed: [], alerts: [] };
   if (!root) return { nodes, elements, diagnostics, truncated: false };
   const seen = new Set();
-  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK}`)];
+  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK},${TEXT_BLOCK}`)];
   let truncated = false;
   for (const el of pick) {
     if (seen.has(el)) continue;
     seen.add(el);
     if (el.closest?.("[aria-hidden=true],[hidden]")) continue;
-    if (exclude(el)) continue;
+    if (exclude(el) || withinFieldText(el.parentElement ?? el.parent)) continue;
     const interactive = el.matches?.(INTERACTIVE) ?? false;
-    const role = el.getAttribute?.("role") ?? el.tagName.toLowerCase();
+    const plain = !interactive && !(el.matches?.(LANDMARK) ?? false);
+    let leafText = "";
+    // A closed <details> hides its body without marking it hidden.
+    if (plain && (holdsFieldText(el) || el.closest?.("details:not([open])"))) continue;
+    if (plain) { leafText = ownText(el, root); if (leafText.length < 2) continue; }
+    const role = plain ? "text" : el.getAttribute?.("role") ?? el.tagName.toLowerCase();
     const box = el.getBoundingClientRect?.() ?? { x: 0, y: 0, width: 0, height: 0 };
-    const name = qaScrub(nameOf(el, doc, exclude)).slice(0, 120);
+    const labels = plain ? null : fieldLabels(el, doc, root, exclude);
+    const name = qaScrub(plain ? leafText : nameOf(el, labels, exclude)).slice(0, plain ? 240 : 120);
     if (role === "alert" || el.matches?.("[role=alert]")) diagnostics.alerts.push(name || "(alert)");
     if (!interactive && !name) continue;
     if (nodes.length >= limit) { truncated = true; break; }
@@ -155,7 +209,7 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
       if (el.disabled || el.getAttribute?.("aria-disabled") === "true") node.disabled = true;
       const checked = el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" && /checkbox|radio/.test(el.type ?? "") ? String(el.checked) : null);
       if (checked !== null) node.checked = checked === "true";
-      if ("value" in el && typeof el.value === "string" && el.tagName !== "BUTTON") node.value = isSecretField(el) ? "[REDACTED]" : qaScrub(el.value).slice(0, 120);
+      if ("value" in el && typeof el.value === "string" && el.tagName !== "BUTTON") node.value = isSecretField(el, labels) ? "[REDACTED]" : qaScrub(el.value).slice(0, 120);
       if (box.width <= 0 || box.height <= 0) diagnostics.zeroArea.push(ref);
       if (!name) diagnostics.unnamed.push(ref);
     }
@@ -164,7 +218,9 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
     elements.push(el);
   }
   for (const el of [root, ...root.querySelectorAll("*")].slice(0, 2000)) {
-    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+    if (exclude(el)) continue;
+    // A 1x1 visually hidden label (screen-reader text) always "overflows"; it is not cut-off text anyone sees.
+    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 1) {
       const style = doc.defaultView?.getComputedStyle?.(el);
       if (!style || style.overflowX === "hidden" || style.overflowX === "visible" || el === root) {
         diagnostics.overflow.push({ ref: nodes[elements.indexOf(el)]?.ref ?? null, tag: el.tagName.toLowerCase(), by: el.scrollWidth - el.clientWidth });
@@ -196,7 +252,7 @@ export function createQaTools(policy, host) {
   // What each part of a run actually did, reported apart so nobody mistakes
   // a run whose screens couldn't be read for a full pass.
   let coverage = null;
-  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" }; };
+  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run", job: "not_run" }; };
   const mark = (part, value) => {
     if (!coverage) return;
     const rank = { not_run: 0, scope_unavailable: 1, refused: 1, failed: 2, ran: 3 };
@@ -205,9 +261,11 @@ export function createQaTools(policy, host) {
   const dropRefs = () => { refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null }; };
   let lastCoverage = null;
   let lastUsability = null;
-  const offEnd = policy.onSessionEnd(() => { if (coverage) lastCoverage = { ...coverage }; dropRefs(); consoleLog.stop(); });
+  let lastJob = null;
+  const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks, checkTotals: summary.checkTotals } : null; dropRefs(); consoleLog.stop(); });
 
-  const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
+  const relaySnapshot = () => { try { return relay?.snapshot?.(); } catch { return null; } };
+  const viewer = () => relaySnapshot()?.viewer ?? null;
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
   const current = () => { try { return navigation?.snapshot?.()?.entry?.target ?? null; } catch { return null; } };
   /** The channel's kind, from Buzz's own channel list: "channel" for a stream or forum, "dm" for any DM. */
@@ -241,11 +299,63 @@ export function createQaTools(policy, host) {
       .map((tool) => ({ name: tool.name, problems: qaToolProblems(tool) })),
   });
 
+  const sameCommunity = () => policy.inCommunity(relaySnapshot()?.origin);
   /** Where a snapshot may look: the workspace showing an in-scope plugin, or the session's own channel. */
   const snapshotRoot = (sessionId, scope) => {
     const route = scopeOfRoute(current());
     const active = policy.session();
     if (!active || active.sessionId !== sessionId) return { denied: "no_session" };
+    if (!sameCommunity()) return { denied: "community_changed" };
+    // Elevated "*" runs may read a side panel (Jobs, Reviews beside a chat) or the topmost dialog (a thread
+    // drawer, a pop-up), which Buzz draws outside the main workspace. QA's own surfaces stay out, and so does
+    // Settings. panelsShown reports how many side panels are open at once, so stacked panels are a finding.
+    if (scope === "panel" || scope === "dialog") {
+      if (active.targetPluginIds !== "*") return { denied: "scope_unavailable" };
+      if (active.mode === "chat") return { denied: "mode_forbids_ui" };
+      if (route.kind === "settings") return { denied: "scope_unavailable" };
+      // The same gates as any other read: a settled screen, and beside a conversation only the run's own QA channel, never a DM.
+      const settled = (() => { try { return navigation?.snapshot?.()?.status ?? null; } catch { return null; } })();
+      if (["failed", "waiting", "pending", "loading", "opening"].includes(settled)) return { denied: "not_settled" };
+      if (route.channelId) {
+        if (active.mode === "ui") return { denied: "mode_forbids_chat" };
+        if (route.channelId !== active.channelId) return { denied: "channel_outside_session" };
+        if (channelKind(route.channelId) !== "channel") return { denied: "dm_blocked" };
+      }
+      const hiddenEl = (el) => {
+        if (el.hasAttribute?.("hidden") || el.hasAttribute?.("inert") || el.getAttribute?.("aria-hidden") === "true") return true;
+        const style = doc?.defaultView?.getComputedStyle?.(el);
+        return style?.display === "none" || style?.visibility === "hidden";
+      };
+      const isSelf = (el) => qaId(el.getAttribute?.("data-plugin-id")) === QA_SELF_ID;
+      // A panel retained under a hidden ancestor (Buzz keeps inactive surfaces mounted) is not on screen.
+      const visible = (selector) => [...(doc?.querySelectorAll?.(selector) ?? [])].filter((el) => !concealedUp(el) && !isSelf(el) && !el.closest?.(`[data-plugin-id="${QA_SELF_ID}"]`));
+      const dialogs = visible("[role=dialog],[role=alertdialog]");
+      const panelsShown = visible("[data-panel-workspace]");
+      const root = scope === "dialog" ? dialogs.at(-1) : panelsShown.at(-1);
+      if (!root) return { denied: scope === "dialog" ? "no_dialog" : "no_panel" };
+      if (scope === "panel" && dialogs.length) return { denied: "covered" };
+      if (scope === "dialog") {
+        // A dialog over any route can be Settings, identity, a key, leaving a community or QA itself: those stay out.
+        const labelledBy = root.getAttribute?.("aria-labelledby");
+        const heading = root.querySelectorAll?.("h1,h2,h3,[role=heading]")?.[0];
+        const names = [root.getAttribute?.("aria-label"), labelledBy ? doc?.getElementById?.(labelledBy)?.textContent : null, heading?.textContent]
+          .filter((value) => typeof value === "string" && value.trim()).map((value) => value.replace(/\s+/g, " ").trim());
+        if (names.some((name) => qaIsHardDenied({ label: name }) || /\bsettings\b/i.test(name))) return { denied: "hard_denied" };
+        // Buzz gives community confirmations a variable title but keeps their action text even while pending.
+        if (root.getAttribute?.("role") === "alertdialog") {
+          const buttons = root.querySelectorAll("button");
+          if (Array.from(buttons).some((button) => /^(?:Leave community|Remove from this device)$/i.test(button.textContent.trim()))) {
+            return { denied: "hard_denied" };
+          }
+        }
+        if ((root.querySelectorAll?.(`[data-plugin-id="${QA_SELF_ID}"]`) ?? []).length) return { denied: "hard_denied" };
+      }
+      const exclude = (el) => {
+        for (let up = el; up && up !== root; up = up.parentElement ?? up.parent ?? null) if (hiddenEl(up) || isSelf(up)) return true;
+        return false;
+      };
+      return { root, route, owner: null, exclude, surface: scope, panelsShown: panelsShown.length };
+    }
     const wantChannel = scope === "channel" || (scope === "auto" && route.channelId);
     if (wantChannel) {
       if (active.mode === "ui") return { denied: "mode_forbids_chat" };
@@ -320,10 +430,6 @@ export function createQaTools(policy, host) {
     };
     return { root, route, owner: null, exclude };
   };
-  function contains(outer, inner) {
-    for (let up = inner; up; up = up.parentElement ?? up.parent ?? null) if (up === outer) return true;
-    return false;
-  }
   function concealedUp(el) {
     for (let up = el; up; up = up.parentElement ?? up.parent ?? null) {
       if (up.hasAttribute?.("hidden") || up.hasAttribute?.("inert") || up.getAttribute?.("aria-hidden") === "true") return true;
@@ -356,18 +462,23 @@ export function createQaTools(policy, host) {
     },
     {
       name: "b4qa_session_start",
-      description: "Black 4 Plugin QA: start a test run. Standard mode tests one installed plugin (targetPluginId). Staff Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
+      description: "Black 4 Plugin QA: start a test run. Every run checks whether the plugin breaks (errors, failed screens, layout, tools). Add job and checks to also test whether it does what a Black 4 job says. Standard mode tests one installed plugin (targetPluginId). Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
       inputSchema: { type: "object", additionalProperties: false, properties: {
         targetPluginId: { type: "string" }, targetPluginIds: { anyOf: [{ type: "array", items: { type: "string" } }, { const: "*" }] },
         mode: { enum: ["ui", "chat", "full"] }, channelId: { type: "string" }, label: { type: "string" },
         claimedAcceptedBy: { type: "string", description: "Pubkey you say accepted the assignment being tested. Recorded only as your claim; verifiedAcceptedBy stays empty until Buzz can confirm it." },
+        job: { type: "object", additionalProperties: false, required: ["id"], description: "Optional Black 4 job to test against. Read it first with Black 4's get_standing_work.",
+          properties: { id: { type: "string" }, title: { type: "string" } } },
+        checks: { type: "array", maxItems: 40, description: "With job: what the job says should be true, one check each, from its goals, instructions and decisions. Mark each with b4qa_check.",
+          items: { type: "object", additionalProperties: false, required: ["expect"], properties: { id: { type: "string" }, expect: { type: "string" }, source: { type: "string" } } } },
       } },
       async call(client, _context, args = {}) {
+        const snapshot = relaySnapshot();
         const result = policy.startSession(client, {
           targetPluginId: args.targetPluginId, targetPluginIds: args.targetPluginIds, mode: args.mode ?? "ui",
           channelId: args.channelId, channelKind: args.channelId ? channelKind(args.channelId) : undefined,
-          label: args.label, claimedAcceptedBy: args.claimedAcceptedBy, priorRoute: current(),
-        }, options());
+          label: args.label, claimedAcceptedBy: args.claimedAcceptedBy, job: args.job, checks: args.checks, priorRoute: current(),
+        }, { viewer: snapshot?.viewer, communityOrigin: snapshot?.origin });
         if (!result.ok) return refuse(result);
         dropRefs();
         resetCoverage();
@@ -384,7 +495,7 @@ export function createQaTools(policy, host) {
         const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
         if (!result.ok) return refuse(result);
         const { priorRoute: _route, ...summary } = result.summary;
-        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" };
+        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run", job: "not_run" };
         coverage = null;
         return json({ ok: true, summary: { ...summary, consoleErrors: errors, coverage: ran } });
       },
@@ -415,6 +526,9 @@ export function createQaTools(policy, host) {
         const prefixed = parts.agentTools.filter((tool) => !tool.name.startsWith(pluginId.split(".").pop().replace(/[^a-z0-9]/g, "")));
         return json({
           ok: true, pluginId, installed: !!installed, enabled: installed?.enabled ?? null, bundled: installed?.bundled ?? null, revision, active,
+          // Where it was installed from (release link, Git branch or local folder), so a run can tell staging from stable from a local copy.
+          // A local folder's path stays on this computer.
+          source: qaInstallSource(installed?.source),
           registered: parts,
           checks: {
             registersSomething: parts.pages.length + parts.panels.length + parts.settingsCards.length + parts.sidebarSections.length + parts.agentTools.length > 0,
@@ -439,6 +553,7 @@ export function createQaTools(policy, host) {
         // Who is asking comes first, so an outsider learns nothing about the session.
         const held = policy.holds(client, sessionId, options());
         if (!held.ok) { policy.recordError("open", held.denied, client); return refuse(held); }
+        if (!sameCommunity()) { policy.recordError("open", "community_changed", client); return refuse({ denied: "community_changed" }); }
         const pluginId = qaId(args.pluginId);
         const need = { plugin_page: ["pluginId"], settings_card: ["pluginId", "cardId"], panel: ["pluginId", "panel"], channel: ["channelId"] }[args.kind];
         if (!need) return refuse({ denied: "bad_kind" });
@@ -486,6 +601,7 @@ export function createQaTools(policy, host) {
         // Elevation or the session may have ended while Buzz navigated: return nothing from a surface no longer in reach.
         if (!policy.isLive(sessionId)) { dropRefs(); return refuse({ denied: "session_ended" }); }
         if (check.kind === "ui" && !policy.inScope(sessionId, pluginId)) { dropRefs(); return refuse({ denied: "surface_outside_session" }); }
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         const status = navigation?.snapshot?.()?.status ?? null;
         mark("navigation", opened?.status === "failed" ? "failed" : "ran");
         if (opened?.status === "failed") consoleLog.note("error", "open", `Could not open: ${opened.reason ?? "unknown"}`, check.kind === "ui" ? pluginId : null);
@@ -496,7 +612,7 @@ export function createQaTools(policy, host) {
       name: "b4qa_snapshot",
       description: "Black 4 Plugin QA: what is on screen in your test run. Returns interactive elements and headings with refs (e1, e2...), secret values redacted, the theme, and usability problems (overflow, zero-size targets, unnamed controls, visible errors). Refs last until the next open or snapshot.",
       inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
-        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxNodes: { type: "integer", minimum: 10, maximum: 400 },
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel", "panel", "dialog"], description: "panel (a side panel) and dialog (the topmost pop-up or thread drawer) need an Elevated \"*\" run." }, maxNodes: { type: "integer", minimum: 10, maximum: 400 },
       } },
       async call(client, _context, args = {}) {
         const allowed = policy.authorize(client, options());
@@ -519,7 +635,7 @@ export function createQaTools(policy, host) {
         // Only an alert inside a host-marked target container is the target's.
         if (place.owner) for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert, place.owner);
         const theme = doc?.documentElement?.getAttribute?.("data-color-mode") ?? null;
-        return json({ ok: true, route: place.route, scope: place.owner ? "host_container" : "all_surfaces", theme, nodes: shot.nodes, truncated: shot.truncated, diagnostics: shot.diagnostics });
+        return json({ ok: true, route: place.route, scope: place.owner ? "host_container" : (place.surface ?? "all_surfaces"), ...(place.surface === "panel" ? { panelsShown: place.panelsShown } : {}), theme, nodes: shot.nodes, truncated: shot.truncated, diagnostics: shot.diagnostics });
       },
     },
     {
@@ -539,16 +655,33 @@ export function createQaTools(policy, host) {
         return json({ ok: true, entries, unattributedCount: unattributed(args.sessionId, args.sinceSeq ?? 0), lastSeq: consoleLog.lastSeq });
       },
     },
+    {
+      name: "b4qa_check",
+      description: "Black 4 Plugin QA: mark one of your run's job checks pass, fail or not_checked, with the evidence (what you saw, which tool showed it). Spends no budget. When the run ends, post its summary to the job with Black 4's record_job_activity.",
+      inputSchema: { type: "object", required: ["sessionId", "checkId", "result"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, checkId: { type: "string" }, result: { enum: ["pass", "fail", "not_checked"] }, evidence: { type: "string", maxLength: 500 },
+      } },
+      async call(client, _context, args = {}) {
+        const result = policy.recordCheck(client, args, options());
+        if (!result.ok) return refuse(result);
+        // Coverage counts the job as tested only once a check was actually verified.
+        if (result.check.result !== "not_checked") mark("job", "ran");
+        return json(result);
+      },
+    },
   ];
   tools.push(...qaActTools({
     policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
     refs: () => refs, dropRefs, current, scopeOfRoute,
+    sameCommunity,
   }));
 
   function viewerScope() {
     try {
+      // Buzz's relay snapshot gives `scope` as its "origin:viewer" storage key, not a
+      // navigation scope; navigation wants exactly { viewer, communityOrigin }.
       const snap = relay?.snapshot?.();
-      return snap?.scope ?? (snap?.viewer && snap?.origin ? { viewer: snap.viewer, communityOrigin: snap.origin } : undefined);
+      return snap?.viewer && snap?.origin ? { viewer: snap.viewer, communityOrigin: snap.origin } : undefined;
     } catch { return undefined; }
   }
 
@@ -556,7 +689,7 @@ export function createQaTools(policy, host) {
     tools,
     /** The element behind a ref, only for the live session that took the snapshot. M3's act uses this. */
     element(client, sessionId, ref) {
-      if (!policy.holds(client, sessionId, options()).ok || refs.sessionId !== sessionId) return null;
+      if (!policy.holds(client, sessionId, options()).ok || refs.sessionId !== sessionId || !sameCommunity()) return null;
       const index = /^e(\d+)$/.exec(String(ref ?? ""))?.[1];
       return index ? refs.elements[Number(index) - 1] ?? null : null;
     },
@@ -564,6 +697,8 @@ export function createQaTools(policy, host) {
     lastCoverage: () => lastCoverage,
     /** The latest snapshot's usability figures, for the dashboard scorecard. */
     lastUsability: () => lastUsability,
+    /** The last run's job and its checks, for the dashboard. */
+    lastJob: () => lastJob,
     dispose() { offEnd(); dropRefs(); consoleLog.stop(); },
   };
 }

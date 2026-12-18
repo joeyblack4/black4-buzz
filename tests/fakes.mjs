@@ -119,6 +119,11 @@ export function fakeMcp(authkit, { answer = () => ({ result: {} }), sse = false,
       self.access.calls.push({ method: input.method, query: Object.fromEntries(url.searchParams), body: input.body ? JSON.parse(input.body) : null });
       return json(200, self.access.answer);
     }
+    if (url.pathname.startsWith("/api/v1/buzz/start") && self.start) {
+      const token = /^Bearer (.+)$/.exec(input.headers?.authorization ?? "")?.[1];
+      if (!authkit.valid(token)) return json(401, { error: "invalid_token" });
+      return self.start({ create: url.pathname.endsWith("/business"), body: input.body ? JSON.parse(input.body) : null, json });
+    }
     if (url.pathname !== "/mcp" || input.method !== "POST") return json(404, { error: "not found" });
     const token = /^Bearer (.+)$/.exec(input.headers?.authorization ?? "")?.[1];
     self.tokens.push(token);

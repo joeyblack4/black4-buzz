@@ -96,6 +96,24 @@ test("change clears the old selection before the new list arrives, drops late re
   assert.equal(scope.snapshot().current,null);
   scope.dispose();
 });
+test("a business someone just made opens once their sign-in includes it, and not over a draft", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const c = { name: "cedar", businessId: "cedar", buzzCommunity: a.buzzCommunity }, mine = { kind: "customer", businesses: [{ ...a, admin: true }] };
+  let rows = [a], renewed = 0, busy = false;
+  const sim = harness(mine, () => rows);
+  const scope = workspaceSession({ ...sim, renew: () => { renewed += 1; sim.switchTo(a, { kind: "customer", businesses: rows.map(row => ({ ...row, admin: true })) }); }, busy: () => busy });
+  await tick(); assert.equal(scope.snapshot().current, a);
+  const ready = scope.openNew(scope.snapshot(), c.businessId); await tick();
+  assert.equal(renewed, 0, "nothing on screen moves until it's there");
+  rows = [a, c]; t.mock.timers.tick(5_000); await tick(); await tick();
+  assert.equal(await ready, true); assert.equal(renewed, 1); assert.equal(scope.snapshot().current, c); assert.deepEqual(scope.snapshot().choices, [a, c]);
+  const never = scope.openNew(scope.snapshot(), "nowhere"); await tick();
+  for (let i = 0; i < 26; i += 1) { t.mock.timers.tick(5_000); await tick(); }
+  assert.equal(await never, false); assert.equal(scope.snapshot().current, c); assert.equal(renewed, 1);
+  scope.choose(scope.snapshot(), a); busy = true;
+  assert.equal(await scope.openNew(scope.snapshot(), c.businessId), false, "someone typing keeps their page"); assert.equal(renewed, 1);
+  scope.dispose();
+});
 test("scope every work request, including job mutations without a business argument", async () => {
   const scope = workspaceSession(harness(admin));
   await tick();
@@ -167,7 +185,7 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
     assert.equal(glyph.children[0].props.width, "1rem");
   }
   assert.deepEqual(guide.destination, { version: 1, kind: "page", pluginId: "ai.black4", pageId: "how-agents-work" });
-  assert.equal(page.route.validate({ tab: "team", business: a.businessId }), true);
+  assert.equal(page.route.validate({ tab: "company", business: a.businessId }), true);
   registered = [{ ...roster, pluginId: "example.other" }];
   assert.equal(row("page"), undefined);
   registered = [roster];
@@ -179,13 +197,13 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   assert.ok(row("page"));
   sim.switchTo(b,admin); await tick();
   const memberRows = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
-  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "black4-agents", "how-agents-work"]);
+  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Roadmap", "You", "Team Agents", "How it works"]);
+  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "workspace", "workspace", "board", "workspace", "black4-agents", "how-agents-work"]);
   assert.ok(!card.actions.some(a => a.id === "tools"));
   assert.equal(scope.snapshot().current, null);
   sim.switchTo(b, null);
   const signedOut = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "how-agents-work"]);
+  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "workspace", "workspace", "board", "workspace", "how-agents-work"]);
   scope.dispose();
 });
 
@@ -467,7 +485,8 @@ test("Core opens beside the last scoped chat from a feature page and forgets it 
 test("a review's job opens beside the chat on screen, else on its page, and only in its own business", async () => {
   const sim = harness();
   let target = null, panel;
-  const seen = [], viewer = "a".repeat(64), origin = a.buzzCommunity.communityId;
+  let viewer = "a".repeat(64);
+  const seen = [], origin = a.buzzCommunity.communityId;
   const navigation = { snapshot: () => ({ entry: { target } }), subscribe: () => () => {}, async open(t) { seen.push(t); return { status: "opened" }; } };
   const ctx = { ...sim.ctx, effect() {}, relay: { snapshot: () => ({ viewer, origin }) },
     react: { createElement: (type, props) => ({ type, props }), useSyncExternalStore: (_, read) => read() },
@@ -488,6 +507,14 @@ test("a review's job opens beside the chat on screen, else on its page, and only
   const page = seen.pop();
   assert.equal(page.pageId, "workspace");
   assert.deepEqual(page.route.params, { job: "sw_1", business: a.businessId, tab: "jobs" });
+  // A review card's link: beside the chat it was clicked in, and the host's own opener only when there is none to keep.
+  const review = "https://app.black4.ai/r/rv_1", plain = [];
+  target = { kind: "conversation", channelId: "one", scope: { viewer, communityOrigin: origin } };
+  await scope.openBeside(review, () => plain.push(review));
+  assert.deepEqual([seen.at(-1).channelId, seen.pop().detail.target, plain.length], ["one", review, 0]);
+  viewer = "d".repeat(64);
+  await scope.openBeside(review, () => plain.push(review));
+  assert.deepEqual([seen.length, plain], [0, [review]]);
   scope.dispose();
 });
 
@@ -634,8 +661,7 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     await tick();
     assert.equal(scope.snapshot().current, a);
     assert.equal(card.title, a.name);
-    assert.equal(workspaceCanSee(person, a.businessId, "team"), role.admin === true);
-    assert.equal(workspaceCanSee(person, a.businessId, "agents"), true);
+    assert.equal(workspaceCanSee(person, a.businessId), true);
     assert.deepEqual(card.actions, [], "Business tools is on Team Agents");
     shown.push(labels());
     assert.deepEqual(before, labels(), "the rows don't change while Black 4 connects");
@@ -644,12 +670,12 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     assert.deepEqual(scope.snapshot().choices, []);
     scope.dispose();
   }
-  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId, "context"), false);
-  assert.equal(workspaceCanSee(null, a.businessId, "context"), false);
-  assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId, "context"), false);
-  assert.equal(workspaceCanSee(staff, b.businessId, "context"), true);
-  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId, "jobs"), false);
+  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Roadmap", "You", "Team Agents", "How it works"]);
+  assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId), false);
+  assert.equal(workspaceCanSee(null, a.businessId), false);
+  assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
+  assert.equal(workspaceCanSee(staff, b.businessId), true);
+  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId), false);
 });
 
 test("Reports expansion and return use the current selection and drop cleared filters", async () => {
@@ -848,4 +874,84 @@ test("the Reviews row counts what Reviews opens on: yours, or everyone's once th
   hear({ kind: "black4_review_queue", total: 40, reviews: [], businesses: [{ businessId: a.businessId, businessName: a.name, decisions: 40, mine: 0 }] });
   assert.equal(row(), none, "none of yours: no number, though the team has 40");
   scope.dispose();
+});
+
+test("clicking Reviews from Settings restores the side panel when Buzz drops it on landing in the channel", async () => {
+  const origin = a.buzzCommunity.communityId, viewer = "e".repeat(64);
+  const runCase = async ({ dropDetail = true, requestOpenWorks = true, shownAfterFirst = false, moveAway = false }) => {
+    let current = { version: 1, kind: "conversation", channelId: "devops", scope: { viewer, communityOrigin: origin } };
+    const navListeners = new Set(), opened = [], asked = [];
+    const nav = {
+      snapshot: () => ({ entry: { target: current } }),
+      subscribe: (fn) => { navListeners.add(fn); return () => navListeners.delete(fn); },
+      open(t, how) {
+        opened.push([t, how]);
+        current = { ...t };
+        if (!how && dropDetail) delete current.detail;
+        return { status: "opened" };
+      },
+    };
+    const sim = harness(admin);
+    let card, shown = false;
+    const createElement = (type, props, ...children) => ({ type, props: props ?? {}, children });
+    const ctx = {
+      ...sim.ctx,
+      relay: { snapshot: () => ({ origin, viewer }), subscribe: () => () => {} },
+      react: { createElement, useState: value => [value, () => {}], useReducer: () => [0, () => {}], useEffect() {}, useSyncExternalStore: (_, read) => read() },
+      pages: { register() {}, snapshot: () => [] },
+      panels: { register() {}, requestOpen: (r) => { asked.push(r); if (requestOpenWorks) shown = true; return requestOpenWorks; } },
+      effect() {},
+    };
+    let waitCount = 0;
+    const scope = installWorkspace(ctx, {
+      ...sim,
+      call: async () => ({ businesses: [a] }),
+      sections: { registerCard: c => { card = c; } },
+      lookup: name => name === "navigation" ? nav : null,
+      panelShown: (want) => shown && want === "reviews",
+      wait: async () => {
+        waitCount += 1;
+        if (shownAfterFirst && waitCount === 1) shown = true;
+        if (moveAway && waitCount === 1) current = { version: 1, kind: "conversation", channelId: "other", scope: { viewer, communityOrigin: origin } };
+      },
+    });
+    await tick();
+    // Simulate being on Settings -> Plugins right after installing an update (last conversation is #devops).
+    current = { version: 1, kind: "settings", section: "plugins" };
+    for (const fn of navListeners) fn();
+    const find = node => {
+      if (Array.isArray(node)) { for (const child of node) { const found = find(child); if (found) return found; } return null; }
+      if (!node?.props) return null;
+      if (node.props.label === "Reviews") return node;
+      if (node.type?.name === "BusinessRows") return find(node.type(node.props));
+      return find(node.children);
+    };
+    const reviewsRow = find(card.component({ Row: "row", target: current }));
+    await reviewsRow.props.onClick();
+    for (let i = 0; i < 10; i++) await tick();
+    scope.dispose();
+    return { opened, asked, shown };
+  };
+
+  // Case 1: Buzz drops detail on landing in #devops; requestOpen restores Reviews panel right beside #devops.
+  const recovered = await runCase({ dropDetail: true, requestOpenWorks: true });
+  assert.equal(recovered.opened.length, 1);
+  assert.equal(recovered.asked.length, 1, "re-opens the dropped Reviews panel once via requestOpen");
+  assert.match(recovered.asked[0].target, /tab=reviews/);
+
+  // Case 2: If requestOpen returns false, falls back to replace nav.open with detail intact.
+  const fallback = await runCase({ dropDetail: true, requestOpenWorks: false });
+  assert.ok(fallback.opened.length >= 2, "falls back to replace nav.open when requestOpen declines");
+  assert.equal(fallback.opened[1][1].replace, true);
+  assert.match(fallback.opened[1][0].detail.target, /tab=reviews/);
+
+  // Case 3: If the panel opened normally, restore does nothing.
+  const clean = await runCase({ dropDetail: false, shownAfterFirst: true });
+  assert.equal(clean.asked.length, 0);
+  assert.equal(clean.opened.length, 1);
+
+  // Case 4: If user navigated to another channel before settle, never pulls them back.
+  const moved = await runCase({ dropDetail: true, moveAway: true });
+  assert.equal(moved.asked.length, 0);
+  assert.equal(moved.opened.length, 1);
 });

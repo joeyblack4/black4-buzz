@@ -557,6 +557,7 @@ test("a declined, expired or cancelled approval keeps today's words on the step 
   black4.renew.polls = ["pending"];
   const { remote } = hardwareType(ui);
   const made = remote.provision(provisionArgs());
+  made.catch(() => {}); // Cancel refuses it before the check below listens; unheard, that fails the test.
   await until(() => /LINK-CODE/.test(ui.wholeText()), { what: "the code" });
   await ui.clickAnywhere("Cancel");
   await assert.rejects(made, APPROVAL_WORDS, "cancelled");
@@ -1104,7 +1105,8 @@ test("black4Staff.call lets through every tool in the side panel's contract", as
   const staffBridge = ui.services.get("black4Staff").attach({ hosts: [], request: async () => { throw new Error("unused"); } });
   t.after(() => staffBridge.dispose());
   await until(() => staffBridge.active(), { what: "staff bridge active" });
-  const names = Object.keys(contract.tools);
+  // Core's own Data screen runs a person's query. The Staff bridge keeps refusing it (below), so no other plugin gets raw rows through Core.
+  const names = Object.keys(contract.tools).filter((name) => name !== "query_warehouse");
   assert.ok(names.length >= 20, "the contract lists the panel's tools");
   for (const name of names) {
     let pending;
@@ -1121,4 +1123,35 @@ test("black4Staff.call lets through every tool in the side panel's contract", as
   let futureCall;
   assert.doesNotThrow(() => { futureCall = staffBridge.call("save_future_staff_panel_item", { id: "1" }); });
   await Promise.resolve(futureCall).catch(() => {});
+});
+
+test("what a person does on a screen is marked theirs, directly and through call_tool", async (t) => {
+  for (const direct of [false, true]) {
+    const listed = ["whoami", "call_tool", "list_agent_owner_keys", "read_product_roadmap", "save_roadmap_item", ...(direct ? ["save_goal"] : [])];
+    const black4 = server({ kind: "staff", listed });
+    const answer = black4.answer;
+    const recorded = [], settings = [];
+    black4.answer = (message) => {
+      const { params } = message;
+      const name = params?.name === "call_tool" ? params.arguments.name : params?.name;
+      if (message.method !== "tools/call" || !["save_goal", "save_roadmap_item"].includes(name)) {
+        // Core's own screens (the workspace, Settings) all call Black 4 the way this one does.
+        if (name === "list_agent_owner_keys") settings.push(params._meta);
+        return answer(message);
+      }
+      recorded.push([name, params.name, params._meta]);
+      return { result: ok({}) };
+    };
+    const ui = await harness(t, black4, { staff: false });
+    const bridge = ui.services.get("black4Staff").attach({ hosts: [], request: async () => {} });
+    t.after(() => bridge.dispose());
+    await until(() => bridge.active(), { what: "Staff ready" });
+    await bridge.call("save_goal", {});
+    const roadmap = ui.services.get("black4Roadmap");
+    await roadmap.call(roadmap.snapshot(), "save_roadmap_item", {});
+    const person = { "ai.black4/buzz-action": "person" };
+    assert.deepEqual(recorded, [["save_goal", direct ? "save_goal" : "call_tool", person], ["save_roadmap_item", "save_roadmap_item", person]]);
+    assert.ok(settings.length);
+    for (const meta of settings) assert.deepEqual(meta, person);
+  }
 });

@@ -38,6 +38,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     alert: ["M12 9v4", "M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z", "M12 16h.01"],
     minus: "M5 12l14 0",
     // clock (a scheduled job), message (asked in a conversation), sparkles (on its own)
+    database: ["M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0", "M4 6v6a8 3 0 0 0 16 0v-6", "M4 12v6a8 3 0 0 0 16 0v-6"],
     clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0", "M12 7v5l3 3"],
     message: ["M8 9h8", "M8 13h6", "M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z"],
     sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"],
@@ -295,18 +296,21 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** Field.tsx around Textarea.tsx (AgentInstructions), or around Input.tsx
    * when `rows` is 1: label, the text, a muted description or the error. */
-  const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown }) => {
+  const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown, secret = false, code = false }) => {
     const id = React.useId();
     return h("div", { "data-buzz-ui": "", className: "buzz-field" },
       h("label", { className: "buzz-field-label", htmlFor: id }, label,
         optional ? h(Fragment, null, " ", h("span", { className: "buzz-field-optional" }, "Optional")) : null),
       rows === 1
         // One line: Field around Input.tsx (ComposerLinkDialog's Text and URL).
-        ? h("input", { id, type: "text", maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+        // `secret` hides what is typed, and asks the browser not to keep or correct it.
+        ? h("input", { id, type: secret ? "password" : "text", ...(secret ? { autoComplete: "off", spellCheck: false } : {}), maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
           "data-buzz-ui": "", className: "buzz-input",
           "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
           onChange: (event) => onChange(event.target.value) })
+        // `code` is for something a computer reads: every character the same width, and nothing corrected.
         : h("textarea", { id, rows, maxLength, placeholder, value, disabled, autoFocus, onKeyDown,
+          ...(code ? { spellCheck: false, autoCapitalize: "off", autoCorrect: "off", style: { fontFamily: "var(--font-mono)", fontSize: "var(--text-mono)", lineHeight: "var(--text-mono--line-height)" } } : {}),
           "data-buzz-ui": "", className: "buzz-textarea", "data-variant": "text", "data-surface": "inset", "data-appearance": "outlined",
           "data-invalid": error ? "" : undefined, "aria-invalid": error ? "true" : undefined,
           onChange: (event) => onChange(event.target.value) }),
@@ -376,8 +380,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * draw theirs (PanelHeaderLabel: inset, with its icon). `transparent` sits
    * cleanly over a Page's aurora wash. `hideTrailing`: a form leaves out the
    * frame's full-page button, which would drop what was typed. */
-  const PanelHeader = ({ title, lead, meta, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
+  const PanelHeader = ({ title, lead, meta: own, navigation, actions, glyph, transparent = false, hideTrailing = false }) => {
     const frame = FRAME && React.useContext ? React.useContext(FRAME) : null;
+    const meta = own ?? (glyph && frame?.whose ? Caption(frame.whose) : null);
     React.useLayoutEffect?.(() => frame?.claim(), [frame?.claim]);
     const trailing = hideTrailing ? null : frame?.trailing ?? null;
     return h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
@@ -393,11 +398,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       actions || trailing ? h("div", { className: "panel-header-actions" }, ...each(actions ?? null), trailing) : null);
   };
   /** One bar per panel: `header` is the panel's own bar until a screen inside draws a PanelHeader, which
-   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing. */
-  const PanelFrame = ({ header, trailing, children }) => {
+   * takes its place. `trailing` (the full-page button) sits at the end of whichever bar is showing, and `whose` (the
+   * business, when there is more than one) stays beside a section's own title. */
+  const PanelFrame = ({ header, trailing, whose = null, children }) => {
     const [claims, setClaims] = React.useState(0);
     const claim = React.useCallback(() => { setClaims((n) => n + 1); return () => setClaims((n) => n - 1); }, []);
-    const value = React.useMemo(() => ({ claim, trailing }), [claim, trailing]);
+    const value = React.useMemo(() => ({ claim, trailing, whose }), [claim, trailing, whose]);
     return h(Subview, { header: claims ? null : header },
       FRAME ? h(FRAME.Provider, { value }, ...each(children)) : children);
   };
@@ -426,6 +432,34 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             : { position: aurora ? "relative" : undefined, zIndex: aurora ? 1 : undefined, overflow: "auto", padding: "var(--space-4)", display: "flex", flexDirection: "column", gap: "var(--space-4)", minHeight: 0, flex: 1 } },
           ...each(children))));
 
+  /** Where a scrolling box is, kept in `place` ({ top }), an object the caller holds: the box opens there, another
+   * `place` in the same box opens at its own, and no `place` leaves it alone. Work that draws a moment later is
+   * waited for, until the person scrolls. */
+  const usePlace = (place) => {
+    const held = React.useRef(null);
+    React.useEffect(() => () => { held.current = null; }, []);
+    const ref = (node) => {
+      if (!node || (held.current?.node === node && held.current.place === place)) return;
+      const mine = held.current = { node, place, settling: false };
+      if (!place) return;
+      const top = place.top ?? 0, until = Date.now() + 2000;
+      node.scrollTop = top;
+      if (typeof requestAnimationFrame !== "function" || !(node.scrollTop < top - 1)) return;
+      mine.settling = true;
+      const again = () => {
+        if (held.current !== mine || !mine.settling) return;
+        node.scrollTop = top;
+        if (node.scrollTop < top - 1 && Date.now() < until) requestAnimationFrame(again);
+        else mine.settling = false;
+      };
+      requestAnimationFrame(again);
+    };
+    if (!place) return { ref };
+    const stop = () => { if (held.current) held.current.settling = false; };
+    return { ref, onWheel: stop, onPointerDown: stop, onKeyDown: stop,
+      onScroll: (event) => { if (event.target === event.currentTarget && !held.current?.settling) place.top = event.currentTarget.scrollTop; } };
+  };
+
   /** A drill-in inside a panel (PanelSubview): its bar stays put while the body scrolls. */
   const Subview = ({ header, footer, children }) =>
     h("div", { "data-buzz-ui": "", style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, header, ...each(children), footer ?? null);
@@ -434,8 +468,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
   /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
    * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
-  const PanelBody = ({ fit = false, narrow = false, children }) =>
-    h("div", { "data-buzz-ui": "", style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
+  const PanelBody = ({ fit = false, narrow = false, place, children }) =>
+    h("div", { "data-buzz-ui": "", ...usePlace(place), style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
       ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
@@ -562,8 +596,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
   /** Tabs.tsx, variant "panel" size "sm": pick one of a few items. The
-   * indicator is measured from the selected tab, as Base UI does. */
-  const Tabs = ({ label, value, items, onChange, variant = "panel" }) => {
+   * indicator is measured from the selected tab, as Base UI does. `fit`: each
+   * tab is as wide as its words and never wraps, for four in a narrow list. */
+  const Tabs = ({ label, value, items, onChange, variant = "panel", fit = false }) => {
     const list = React.useRef(null);
     const bar = React.useRef(null);
     React.useLayoutEffect(() => {
@@ -594,7 +629,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         ...items.map((item) => {
           const selected = item.value === value;
           return h("span", { key: item.value, className: "buzz-tabs-item" },
-            h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
+            h("button", { type: "button", role: "tab", className: "buzz-tabs-tab", style: fit ? { flex: "1 1 auto", paddingInline: "var(--space-1h)", whiteSpace: "nowrap" } : undefined, title: item.label, "aria-selected": selected, tabIndex: selected ? 0 : -1,
                 "data-selected": selected ? "" : undefined, "data-orientation": "horizontal", "data-tab-value": item.value, onClick: () => onChange(item.value) },
               item.tone ? h("span", { "aria-hidden": true, style: { width: "7px", height: "7px", borderRadius: "var(--radius-pill)", flex: "none", ...tintDot(item.tone) } }) : null,
               h("span", null, item.label),
@@ -604,17 +639,20 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, variant "form", one item: a section that opens. */
-  const Disclosure = ({ title, glyph, children, defaultOpen = false }) => {
+  const Disclosure = ({ title, glyph, summary, children, defaultOpen = false, onToggle }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(defaultOpen);
     return h("div", { "data-buzz-ui": "", className: "buzz-accordion", "data-variant": "form" },
       h("div", { className: "buzz-accordion-item" },
         h("h3", { className: "buzz-accordion-heading" },
           h("button", { type: "button", id: `${id}-trigger`, className: "buzz-accordion-trigger text-body", "aria-expanded": open, "aria-controls": `${id}-panel`,
-              onClick: () => setOpen(!open) },
+              // `onToggle` hears it, for a screen that keeps it open after coming back.
+              onClick: () => { setOpen(!open); onToggle?.(!open); } },
             // `glyph`: an ICON name drawn before the title (a gear before Technical details).
-            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", null, title)),
-            icon(ICON.chevron, 14))),
+            h("span", { className: "flex items-center gap-2", style: { minWidth: 0 } }, glyph && ICON[glyph] ? h("span", { "aria-hidden": true, style: { display: "grid", color: "var(--text-secondary)" } }, icon(ICON[glyph], 16)) : null, h("span", { style: summary ? { flex: "none" } : undefined }, title),
+              // `summary`: the start of what is inside, on the same line, while it is closed.
+              summary && !open ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, summary) : null),
+            icon(ICON.chevron, 14, summary ? { style: { flex: "none" } } : undefined))),
         h("div", { id: `${id}-panel`, role: "region", "aria-labelledby": `${id}-trigger`, className: "buzz-accordion-panel", hidden: !open },
           open ? children : null)));
   };
@@ -779,12 +817,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Accordion.tsx, several items (variant "form") in one SettingsGroup card,
-   * so they read as Buzz's rows: `items` { id, title, content }; `open`: the
-   * ids open at first. */
+   * so they read as Buzz's rows: `items` { id, title, summary, content }; `open`: the
+   * ids open at first. `summary`: what is inside, on the same line, while it is closed. */
   const Accordion = ({ label, items = [], open = [] }) =>
     h("div", { "data-buzz-ui": "", className: "buzz-settings-group", "data-layout": "rows", role: "list", "aria-label": label },
       ...items.map((item) => h("div", { key: item.id, role: "listitem", style: { paddingBlock: "var(--space-1)" } },
-        h(Disclosure, { title: item.title, defaultOpen: open.includes(item.id) }, item.content))));
+        h(Disclosure, { title: item.title, summary: item.summary, defaultOpen: open.includes(item.id) }, item.content))));
 
   /** A table in Diffs' card frame (as ChangeTable draws its rows): column
    * heads in the caption role, a row per entry, each cell a kit part.
@@ -849,11 +887,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * bottom): a `status` line, then the actions. `stacked`: a field above.
    * A long status wraps in full and scrolls past a third of the window, so
    * the actions stay on screen. */
-  const DecisionBar = ({ status, stacked = false, children }) =>
+  /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow. */
+  const DecisionBar = ({ status, stacked = false, roomy = false, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)" } },
-      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
+      status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : roomy ? "1 1 22rem" : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
       ...(children == null ? [] : [stacked ? h("div", { key: "actions", className: "grid gap-2" }, ...each(children))
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 
@@ -914,9 +953,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * NavigationCard, so a Checkbox can sit beside it without nesting controls:
    * `title` (the sender's place), `subtitle` (the preview's), `meta` (the
    * date's). `picked`/`onPick`: an explicit selection; `quiet`: muted;
-   * `chips`: optional quiet metadata chips rendered beneath the subtitle;
-   * `trailing`: one quick action beside the row, outside its button. */
-  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
+   * `status`: where it stands, as `{ tone, label }` in the signal tones; `chips`:
+   * optional quiet metadata chips beside it, both beneath the subtitle;
+   * `trailing`: one quick action beside the row, outside its button.
+   * `thumbnailComing`: its picture is being read, so the row keeps the room. */
+  const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { borderRadius: "var(--radius-control)", border: selected ? "1px solid var(--border-prominent)" : "1px solid transparent",
@@ -932,9 +973,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
                   h("strong", { className: `text-label-sm ${quiet ? "text-subtle" : "text-standard"}`, style: { minWidth: 0, overflowWrap: "anywhere" } }, title),
                   meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "0 0 auto" } }, meta) : null),
                 subtitle ? h("span", { className: "text-body-sm text-subtle", style: { maxInlineSize: "64ch", overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, subtitle) : null,
-                chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
-                  ...chips.map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
-                thumbnail ? h("img", { src: thumbnail, alt: "", style: { display: "block", width: "100%", maxHeight: "5rem", objectFit: "cover", objectPosition: "top", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
+                status || chips?.length ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "var(--space-half)" } },
+                  status ? h(SignalPill, { key: "status", tone: status.tone }, status.label) : null,
+                  ...(chips ?? []).map((chip, index) => h(Chip, { key: chip.label ?? index, label: chip.label, glyph: chip.glyph, picture: chip.picture, pictures: chip.pictures, title: chip.title, tone: chip.tone }))) : null,
+                // One height whether it is here or on its way, so a picture that lands never moves the rows under it.
+                thumbnail || thumbnailComing ? h(thumbnail ? "img" : "span", { ...(thumbnail ? { src: thumbnail, alt: "" } : { "aria-hidden": true }), style: { display: "block", boxSizing: "border-box", width: "100%", height: "5rem", objectFit: "cover", objectPosition: "top", background: "var(--surface-inset)", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", marginBlockStart: "var(--space-1)" } }) : null))),
           onPick ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", paddingBlock: "calc(var(--space-row-gap) + var(--space-half))", paddingInlineStart: "var(--space-control-inset)" } },
             h(Checkbox, { checked: !!picked, onCheckedChange: onPick, label: pickLabel ?? (typeof title === "string" ? `Select ${title}` : "Select") })) : null,
           trailing ? h("span", { style: { flex: "none", display: "grid", placeItems: "center", paddingInlineEnd: "var(--space-control-inset)" } }, trailing) : null)));
@@ -971,9 +1014,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Activity's workspace: the list pane beside the preview (Inbox.module.css
    * `.workspace`, `.listPane`, `.scroll`). Too narrow for both, the preview
    * takes the space while it shows something. `listFooter` sits pinned at the
-   * bottom of the queue rail (e.g. keyboard shortcuts). */
-  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false }) => {
+   * bottom of the queue rail (e.g. keyboard shortcuts). `place`: an object the
+   * caller keeps, where the list's scroll is remembered while the list is away. */
+  const Split = ({ label, list, listHeader, listFooter, detail, showing = false, collapsed = false, place }) => {
     const box = React.useRef(null);
+    const rail = usePlace(place);
     const narrow = useNarrow(box, 720);
     const pane = { display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 };
     return h("div", { ref: box, "data-buzz-ui": "", style: { display: "flex", flex: 1, minWidth: 0, minHeight: 0 } },
@@ -981,7 +1026,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       (narrow || collapsed) && showing ? null : h("div", { role: "region", "aria-label": label, style: { ...pane, flex: narrow ? 1 : "0 0 min(26rem, 40%)", background: "var(--surface-inset)", borderRight: narrow ? undefined : "1px solid var(--border-standard)" } },
         // `listHeader` (the list's filters) stays put while the list scrolls under it.
         listHeader ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-3) var(--space-3) var(--space-2)", borderBottom: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listHeader) : null,
-        h("div", { style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
+        h("div", { ...rail, style: { flex: 1, minHeight: 0, overflow: "auto", padding: "var(--space-3) var(--space-2) var(--space-panel-inset)" } }, list),
         listFooter ? h("div", { style: { flex: "0 0 auto", padding: "var(--space-2) var(--space-3)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)" } }, listFooter) : null),
       narrow && !showing ? null : h("div", { style: { ...pane, flex: 1, background: "var(--surface-panel)" } }, typeof detail === "function" ? detail(narrow) : detail));
   };
@@ -1001,18 +1046,24 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
   /** Who made something and what set it off, as Buzz writes a message's
    * author line: the maker's Avatar and name (and the app they used), then
-   * the origin with its mark. `onOrigin` makes the origin open its thread. */
-  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin }) =>
+   * the origin with its mark. `onOrigin` makes the origin open its thread.
+   * `inline`: the origin and `children` (chips) share the author's line. */
+  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, children }) => {
+    const mark = originGlyph && ICON[originGlyph] ? originGlyph : null;
+    const from = !origin ? null : onOrigin
+      ? h(Button, { variant: "link", size: "text", title: inline ? `From ${origin}` : undefined, onClick: onOrigin }, h(Fragment, null, mark ? icon(ICON[mark], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin))
+      : h("span", { className: "flex items-center gap-1 text-caption text-subtle" }, mark ? icon(ICON[mark], 12) : null, origin);
+    return (
     h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
       h("div", { className: "flex flex-wrap items-center gap-2", style: { minWidth: 0 } },
         avatar ?? null,
         h("span", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, name),
         // Badge.tsx (tone success): a fact Black 4 checked, not one the agent reported.
         badge ? h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": "success" }, badge) : null,
-        detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null),
-      origin ? (onOrigin
-        ? h("span", null, h(Button, { variant: "link", size: "text", onClick: onOrigin }, h(Fragment, null, originGlyph && ICON[originGlyph] ? icon(ICON[originGlyph], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin)))
-        : h("span", { className: "flex items-center gap-1 text-caption text-subtle" }, originGlyph && ICON[originGlyph] ? icon(ICON[originGlyph], 12) : null, origin)) : null);
+        detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null,
+        ...(inline ? [from ? h("span", { key: "from", style: { minWidth: 0 } }, from) : null, ...each(children)] : [])),
+      from && !inline ? h("span", null, from) : null));
+  };
   /** The work, big: a frame that takes the panel's height (Diffs' card,
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
@@ -1048,24 +1099,50 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * of a page). A tall one (a whole page) is shown at the canvas's width from
    * its top and scrolls, never shrunk to a strip; others fit whole. `onOpen`
    * makes it a button (open it bigger). */
-  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view" }) => {
+  /** How far down a picture's own content goes, from 0 to 1: a page's capture is as tall as the window it was taken in,
+   * so a short page ends in one plain colour. 1 when it can't be read (a picture from another site). */
+  const contentEnd = (node) => {
+    try {
+      const width = node.naturalWidth, tall = node.naturalHeight, step = 200;
+      const canvas = node.ownerDocument.createElement("canvas");
+      const ink = canvas.getContext("2d", { willReadFrequently: true });
+      let blank = null;
+      // From the bottom up in strips, at full size, so one line of small pale text still counts and a long page costs little.
+      for (let top = tall - step; top > -step; top -= step) {
+        const from = Math.max(0, top), rows = top + step - from;
+        Object.assign(canvas, { width, height: rows });
+        ink.drawImage(node, 0, from, width, rows, 0, 0, width, rows);
+        const { data } = ink.getImageData(0, 0, width, rows);
+        blank ??= [...data.slice(-4)];
+        for (let at = data.length - 4; at >= 0; at -= 4) {
+          // 12 of 255: more than a JPEG's own noise on a plain colour.
+          if (Math.abs(data[at] - blank[0]) > 12 || Math.abs(data[at + 1] - blank[1]) > 12 || Math.abs(data[at + 2] - blank[2]) > 12) return Math.min(1, (from + Math.floor(at / 4 / width) + 24) / tall);
+        }
+      }
+      return 1;
+    } catch { return 1; }
+  };
+  /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat). */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false }) => {
     // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
     const [measured, setMeasured] = React.useState(null);
     const tall = !!src && measured?.src === src && measured.tall;
     const measure = (node) => {
       if (!node?.naturalWidth) return;
       const next = node.naturalHeight > node.naturalWidth * 1.4;
-      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next }));
+      setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next, width: node.naturalWidth, height: node.naturalHeight, end: natural ? contentEnd(node) : 1 }));
     };
+    const own = natural && measured?.src === src ? measured : null;
     if (!src) return h("div", { role: "img", "aria-label": `${alt} loading`, "aria-busy": true, style: { flex: 1, background: "var(--surface-inset)" } });
     const picture = h("img", { src, alt, ref: (node) => { if (node?.complete) measure(node); },
       onLoad: (event) => measure(event.currentTarget),
-      style: tall
+      style: own ? { display: "block", width: "100%", height: "auto" } : tall
         ? { display: "block", width: "100%", maxWidth: "80rem", height: "auto", margin: "0 auto", alignSelf: "flex-start" }
         : { display: "block", maxWidth: "100%", maxHeight: "100%", objectFit: "contain", margin: "auto" } });
-    if (!onOpen) return picture;
+    const shown = own ? h("span", { style: { display: "block", overflow: "hidden", width: "100%", maxWidth: `${own.width}px`, margin: "0 auto", alignSelf: "flex-start", aspectRatio: `${own.width} / ${Math.round(own.height * own.end)}` } }, picture) : picture;
+    if (!onOpen) return shown;
     return h("button", { type: "button", "aria-label": `${openLabel}: ${alt}`, title: openLabel, onClick: onOpen,
-      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall ? "flex-start" : "stretch" } }, picture);
+      style: { all: "unset", cursor: "zoom-in", display: "flex", flex: 1, minWidth: 0, alignSelf: tall || own ? "flex-start" : "stretch" } }, shown);
   };
   /** Now / After, as two clear choices above the work (not a small toggle):
    * each says what it shows. `items`: [{ value, label, detail }]. */
@@ -1084,13 +1161,27 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("p", { className: "m-0 text-caption text-subtle", style: { display: "flex", gap: "var(--space-1)", alignItems: "baseline", minWidth: 0 } },
       glyph && ICON[glyph] ? icon(ICON[glyph], 12, { style: { flex: "none", alignSelf: "flex-start", marginBlockStart: "0.125rem" } }) : null,
       h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, children));
+  /** What something is, as a short list of named facts: `{ label, value, avatar, more, note, quote, onOpen }`. The name is a quiet
+   * column, so the answers line up; `note` says more under an answer; `quote` is someone's own words, three lines at most; `more` is a button under the answer. */
+  const FactList = ({ label, items }) =>
+    h("dl", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "var(--space-3)" } },
+      ...items.filter(Boolean).flatMap((item) => [
+        h("dt", { key: `${item.label}-name`, className: "text-body-sm text-subtle" }, item.label),
+        h("dd", { key: item.label, style: { margin: 0, minWidth: 0, display: "grid", gap: "var(--space-half)", justifyItems: "start" } },
+          h("span", { className: "text-body-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1h)", minWidth: 0, overflowWrap: "anywhere" } },
+            item.avatar ? h("span", { style: { flex: "none", display: "grid" } }, item.avatar) : null,
+            item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen }, h("span", { style: { whiteSpace: "normal", textAlign: "start" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
+            item.chip ? h(Chip, item.chip) : null),
+          item.quote ? h("span", { className: "text-body-sm text-subtle", style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" } }, `“${item.quote}”`) : null,
+          item.more ?? null,
+          item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
   /** The heading and details scroll within their rows when live work fills
    * the panel. The browser itself scrolls within the space between them. */
   const Article = ({ label, heading, details, fit = false, children }) =>
     h("article", { "aria-label": label, style: fit
-        ? { display: "grid", gridTemplateRows: "fit-content(25%) minmax(0, 1fr) fit-content(25%)", gap: "var(--space-3)", flex: 1, minHeight: 0 }
+        ? { display: "grid", gridTemplateRows: "fit-content(40%) minmax(0, 1fr) fit-content(40%)", gap: "var(--space-3)", flex: 1, minHeight: 0 }
         : { display: "flex", flexDirection: "column", gap: "var(--space-3)", flex: "1 0 auto", minHeight: "100%" } },
       fit ? h("div", { style: { overflow: "auto" } }, heading) : heading, ...each(children),
       fit ? h("div", { style: { overflow: "auto" } }, details) : details);
@@ -1107,7 +1198,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("article", { "data-buzz-ui": "", "aria-label": label, style: { minWidth: 0, width: "100%", overflow: "hidden", border: "1px solid var(--border-standard)",
         borderRadius: "var(--radius-container)", background: "var(--surface-panel)", color: "var(--text-standard)", boxShadow: "var(--shadow-sm)", display: "flex", flexDirection: "column" } },
       header ? h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
-        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, ...each(header)) : null,
+        padding: "var(--space-3) var(--space-panel-inset)", background: "var(--surface-inset)", borderBottom: "1px solid var(--border-standard)" } }, 
+        // What it is takes the room and wraps; the controls keep their place at the end of its line.
+        ...each(header).filter(Boolean).map((part, at) => h("div", { key: at, style: at ? { flex: "0 1 auto", minWidth: 0 } : { flex: "1 1 12rem", minWidth: 0 } }, part))) : null,
       h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-3)", padding: "var(--space-4) var(--space-panel-inset)", minWidth: 0 } }, ...each(children)),
       footer ?? null);
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
@@ -1119,7 +1212,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
       avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
       h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
-  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, actions }) => {
+  const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, expands = true, actions }) => {
     const media = thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
       : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null;
     const copy = h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
@@ -1127,13 +1220,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       loading ? h("span", { style: { display: "block", width: "40%", height: "var(--space-3)", borderRadius: "var(--space-1)", background: "var(--surface-inset)" } })
         : subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null);
     const body = onActivate
-      ? h("button", { type: "button", "aria-expanded": false, "aria-label": activateLabel, onClick: onActivate,
+      ? h("button", { type: "button", ...(expands ? { "aria-expanded": false } : {}), "aria-label": activateLabel, onClick: onActivate,
           style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem", padding: 0, border: 0, background: "transparent", color: "inherit", textAlign: "left", cursor: "pointer" } },
           media, copy)
       : h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0, flex: "1 1 12rem" } }, media, copy);
     return h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-2) var(--space-3)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
       body,
-      actions ? h("span", { className: "flex flex-wrap items-center gap-2", style: { flex: "none" } }, ...each(actions))
+      actions ? h("span", { className: "flex flex-wrap items-center gap-2", style: { flex: "0 1 auto", minWidth: 0 } }, ...each(actions))
         : onOpen ? h(Button, { size: "sm", variant: "outline", onClick: onOpen }, openLabel) : null);
   };
 
@@ -2376,9 +2469,216 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("div", { ref: bodyRef, style: { minWidth: 0 } }, ...each(children)));
   };
 
-  return { LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
+  // Colour carries meaning only: green is good or current, amber needs a person, blue is moving, red is wrong.
+  // Words always stand beside it, so nothing is told by colour alone.
+  // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
+  const SIGNAL = {
+    good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
+    moving: { tone: "blue", glyph: "refresh" }, ready: { tone: "purple", glyph: "right" },
+    bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", fill: "var(--border-danger)", glyph: "alert" },
+    off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
+  };
+  const signal = (tone) => { const held = SIGNAL[tone] ?? SIGNAL.off; return held.tone ? { ...CATEGORICAL[held.tone], glyph: held.glyph } : held; };
+
+  /** A state in one tinted word or two, with its mark. `busy` spins it. */
+  const SignalPill = ({ tone = "off", busy = false, children }) => {
+    const look = signal(tone);
+    return h("span", { "data-buzz-ui": "", className: "text-caption whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1)", width: "fit-content",
+        padding: "var(--space-half) var(--space-2)", borderRadius: "var(--radius-pill)", fontWeight: 500, background: look.background, color: look.color } },
+      h("span", { "aria-hidden": true, style: { display: "grid", color: look.mark } }, busy ? icon(ICON.loader, 12, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph], 12)), children);
+  };
+
+  /** Counts as one thin bar, split by state. Say the numbers in words beside it. */
+  const SplitBar = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
+    ...items.filter((item) => item.count > 0).map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).fill ?? signal(item.tone).mark } })));
+
+  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out, and one state alone has no bar: there's nothing to compare. */
+  const SignalSummary = ({ label, items = [] }) => {
+    const shown = items.filter((item) => item.count > 0);
+    if (!shown.length) return null;
+    return h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("div", { style: { display: "flex", flexWrap: "wrap", gap: "var(--space-2) var(--space-6)" } }, ...shown.map((item) =>
+        h("span", { key: item.label, style: { display: "inline-flex", alignItems: "baseline", gap: "var(--space-2)" } },
+          h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
+          h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
+            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
+      shown.length > 1 ? h(SplitBar, { items: shown }) : null);
+  };
+
+  /** Something that needs this person, tinted so it's seen first. `mark` stands in for the tone's own icon (a tool's logo). */
+  const Callout = ({ tone = "attention", mark, eyebrow, title, detail, action, onOpen }) => {
+    const look = signal(tone);
+    const body = [
+      h("span", { key: "mark", "aria-hidden": mark ? undefined : true, style: { flex: "none", display: "grid", marginTop: mark ? 0 : "2px", color: look.mark } }, mark ?? icon(ICON[look.glyph], 18)),
+      h("span", { key: "words", style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } },
+        eyebrow ? h("span", { className: "text-caption", style: { fontWeight: 500, color: look.color } }, eyebrow) : null,
+        h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
+        detail ? h("span", { className: "text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, detail) : null,
+        !onOpen && action ? h("span", { style: { paddingTop: "var(--space-1)" } }, action) : null),
+      onOpen ? h("span", { key: "go", "aria-hidden": true, style: { flex: "none", display: "grid", alignSelf: "center", color: look.mark } }, icon(ICON.right, 16)) : null];
+    const style = { display: "flex", alignItems: "flex-start", gap: "var(--space-3)", width: "100%", minWidth: 0, padding: "var(--space-3) var(--space-4)", border: 0, borderRadius: "var(--radius-container)", background: look.background, color: "inherit", textAlign: "start", font: "inherit" };
+    return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
+  };
+
+  /** Cards side by side: two beside a conversation, more when the page is wide. `min`: the narrowest a card reads well at. `fit`: a few cards fill the row. */
+  const CardGrid = ({ label, min = "13rem", fit = false, children }) =>
+    h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(${fit ? "auto-fit" : "auto-fill"}, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
+      ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0, display: "grid" } }, child)));
+
+  const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
+  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `split`: how the things inside it stand (SplitBar's items); `action` is the one thing to do from here. */
+  const StatusCard = ({ mark, title, detail, status, split, action, onOpen }) =>
+    h("div", { "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column" } },
+      h("button", { type: "button", onClick: onOpen, style: { flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-3)", minWidth: 0, padding: "var(--space-4)", paddingBottom: action ? "var(--space-2)" : "var(--space-4)", border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "start", cursor: "pointer" } },
+        h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark, status),
+        h("span", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0 } },
+          h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
+          detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null),
+        split ? h(SplitBar, { items: split }) : null),
+      action ? h("div", { style: { padding: "0 var(--space-4) var(--space-4)" } }, action) : null);
+
+  /** A page about one thing: its mark, state and line across the top, with the one thing to do. `title` only when the page's bar doesn't already name it. */
+  const StatusHeader = ({ mark, title, detail, status, action }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-3) var(--space-4)", minWidth: 0 } },
+      mark ? h("span", { style: { flex: "none", display: "grid" } }, mark) : null,
+      h("div", { style: { display: "grid", gap: "var(--space-1)", flex: "1 1 12rem", minWidth: 0 } },
+        h("div", { className: "flex flex-wrap items-center gap-2" }, title ? h("h2", { className: "m-0 text-heading text-standard", style: { overflowWrap: "anywhere" } }, title) : null, status),
+        detail ? h("p", { className: "m-0 text-body-sm text-subtle" }, detail) : null),
+      action ?? null);
+
+  /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
+  const Change = ({ change }) => {
+    const color = change.tone === "good" ? "var(--icon-categorical-green)" : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
+    return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
+      h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);
+  };
+
+  /** A series' shape in a 100 × 100 box. A missing point breaks the line: it is never joined over or drawn as zero. */
+  const plotted = (points, low, high) => {
+    const x = (i) => (points.length > 1 ? (i / (points.length - 1)) * 100 : 50), y = (value) => 100 - ((value - low) / (high - low || 1)) * 100;
+    const runs = []; let run = null;
+    points.forEach((point, i) => { if (point.value === null) { run = null; return; } if (!run) runs.push(run = []); run.push([x(i), y(point.value)]); });
+    const path = (at) => at.map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(2)} ${py.toFixed(2)}`).join("");
+    return { x, y, line: runs.map((at) => (at.length > 1 ? path(at) : `${path(at)}h0.01`)).join(""),
+      area: runs.filter((at) => at.length > 1).map((at) => `${path(at)}L${at.at(-1)[0].toFixed(2)} ${y(Math.max(low, 0)).toFixed(2)}L${at[0][0].toFixed(2)} ${y(Math.max(low, 0)).toFixed(2)}Z`).join("") };
+  };
+  const plotBox = (points) => { const held = points.map((point) => point.value).filter((value) => value !== null); return [Math.min(0, ...held), Math.max(0, ...held)]; };
+  const plotDrawing = (plot, color, width = 2) => h("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": true, style: { position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible" } },
+    h("path", { d: plot.area, fill: color, opacity: 0.12 }),
+    h("path", { d: plot.line, fill: "none", stroke: color, strokeWidth: width, strokeLinecap: "round", strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" }));
+  const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)", boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
+
+  /** A picture or tile with its state in the corner: who it is and how it's going, in one look. */
+  const Marked = ({ tone = "off", label, busy = false, children }) => {
+    const look = signal(tone);
+    return h("span", { "data-buzz-ui": "", style: { position: "relative", display: "grid", width: "fit-content" } }, children,
+      h("span", { role: "img", "aria-label": label, title: label, style: { position: "absolute", insetInlineEnd: "-4px", bottom: "-4px", width: "16px", height: "16px", display: "grid", placeItems: "center", borderRadius: "var(--radius-pill)",
+          background: look.fill ?? look.mark, color: "var(--surface-panel)", boxShadow: "0 0 0 2px var(--surface-panel)" } },
+        busy ? icon(ICON.loader, 10, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph === "circleCheck" ? "check" : look.glyph], 10)));
+  };
+
+  // Runs are the website's bricks: Black 4 blue (#2F6FD0, its brand guide) when one went well, a soft red when it failed,
+  // so a bad week reads as a note and not an alarm. One still going is a blue outline, not laid yet.
+  const BRICK = {
+    good: { background: "#2f6fd0" },
+    bad: { background: "color-mix(in srgb, var(--border-danger) 42%, var(--surface-panel))" },
+    moving: { background: "color-mix(in srgb, #2f6fd0 16%, var(--surface-panel))", boxShadow: "inset 0 0 0 1.5px #2f6fd0" },
+  };
+  /** A repeating thing's history as bars, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a short bar. */
+  const RunStrip = ({ label, items = [], value, onChange }) => {
+    if (items.length < 2) return null;
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("div", { role: "group", "aria-label": label, style: { display: "flex", alignItems: "flex-end", gap: "3px", height: "1.5rem" } }, ...items.map((item) => {
+        const on = item.id === value, look = signal(item.tone);
+        return h("button", { key: item.id, type: "button", title: item.label, "aria-label": item.label, "aria-pressed": on, onClick: () => onChange?.(item.id),
+            style: { flex: "1 1 0", minWidth: 0, maxWidth: "2rem", height: "100%", padding: 0, border: 0, background: "transparent", display: "flex", alignItems: "flex-end", cursor: "pointer" } },
+          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: item.tone === "off" ? "35%" : "100%", borderRadius: "4px", background: look.fill ?? look.mark, ...BRICK[item.tone], opacity: value && !on ? 0.45 : 1 } }));
+      })),
+      h("p", { className: "m-0 text-caption text-subtle" }, label));
+  };
+
+  /** One figure as a card: its name, the value, how it moved, and its shape over the period.
+   * `status`: { tone, label } draws a mark beside the name; `note` replaces the change when there's something to say instead.
+   * `words`: the value is a date or a phrase, drawn smaller so it stays on one line. */
+  const StatTile = ({ label, value, change, note, trend, status, quiet = false, words = false, onOpen }) => {
+    const points = trend?.filter((point) => point.value !== null).length > 1 ? trend : null, plot = points ? plotted(points, ...plotBox(points)) : null;
+    const last = points ? points.findLastIndex((point) => point.value !== null) : -1, look = status ? signal(status.tone) : null;
+    return h(onOpen ? "button" : "div", { ...(onOpen ? { type: "button", onClick: onOpen } : {}), "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column", width: "100%", padding: 0, font: "inherit", textAlign: "start", cursor: onOpen ? "pointer" : undefined } },
+      h("span", { style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-4) var(--space-4) var(--space-3)", minWidth: 0 } },
+        h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } },
+          h("span", { style: { minWidth: 0, overflowWrap: "anywhere" } }, label),
+          status ? h("span", { role: "img", "aria-label": status.label, title: status.label, style: { flex: "none", display: "grid", color: look.mark } }, icon(ICON[look.glyph], 16)) : null),
+        h("span", { className: quiet ? "text-body text-subtle" : words ? "text-heading text-standard" : "text-title text-standard", style: { fontWeight: quiet ? undefined : 600, lineHeight: 1.15, overflowWrap: "anywhere" } }, value),
+        h("span", { className: "text-caption text-subtle", style: { minHeight: "1.25rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 var(--space-1h)" } }, note ?? (change ? [h(Change, { key: "change", change }), h("span", { key: "than" }, change.than)] : null))),
+      plot ? h("span", { style: { display: "block", marginTop: "auto", padding: "0 var(--space-4) var(--space-4)" } },
+        h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, "var(--icon-categorical-blue)"), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
+  };
+
+  /** The one number a page is about, with how it moved and one quiet line under it. */
+  const Figure = ({ value, unknown = false, change, caption, badge }) =>
+    h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      badge ? h("div", { className: "flex flex-wrap items-center gap-2" }, badge) : null,
+      h("p", { className: unknown ? "m-0 text-title text-subtle" : "m-0 text-standard", style: unknown ? undefined : { fontSize: "3.25rem", lineHeight: 1, fontWeight: 600, letterSpacing: "-0.03em", overflowWrap: "anywhere" } }, value),
+      change ? h("div", { className: "flex flex-wrap items-center gap-2" }, h(Change, { change }), h("span", { className: "text-body-sm text-subtle" }, change.than)) : null,
+      caption ? h("p", { className: "m-0 text-body-sm text-subtle" }, caption) : null);
+
+  /** One figure split by what it's made of, biggest first: a bar each, all one colour because the names tell them apart.
+   * `items`: { id, label, value|null, text }. Past `show` the rest wait behind a button. */
+  const BarList = ({ label, items = [], show = 8, more = (count) => `Show all ${count}` }) => {
+    const [all, setAll] = React.useState(false), top = Math.max(0, ...items.map((item) => item.value ?? 0)), rows = all ? items : items.slice(0, show);
+    if (!items.length) return null;
+    return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
+      h("ul", { "aria-label": label, className: "m-0 p-0", style: { listStyle: "none", display: "grid", gap: "var(--space-3)" } }, ...rows.map((item) => h("li", { key: item.id, style: { display: "grid", gap: "var(--space-1)", minWidth: 0 } },
+        h("span", { className: "text-body-sm", style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "var(--space-3)" } },
+          h("span", { className: item.quiet ? "text-subtle" : "text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, item.label),
+          h("span", { className: `tabular-nums whitespace-nowrap ${item.value === null ? "text-subtle" : "text-standard"}`, style: { fontWeight: item.value === null ? undefined : 500 } }, item.text)),
+        h("span", { "aria-hidden": true, style: { display: "block", height: "6px", borderRadius: "var(--radius-pill)", background: "var(--surface-inset)", overflow: "hidden" } },
+          item.value > 0 && top ? h("span", { style: { display: "block", height: "100%", width: `max(${((item.value / top) * 100).toFixed(2)}%, 4px)`, borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)" } }) : null)))),
+      items.length > show ? h("div", null, h(Button, { size: "sm", variant: "ghost", "aria-expanded": all, onClick: () => setAll(!all) }, all ? "Show fewer" : more(items.length))) : null);
+  };
+
+  /** Round numbers for an axis that reaches `low` and `high`. */
+  const axisTicks = (low, high) => {
+    const span = high - low || 1, rough = span / 3, size = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map((n) => n * size).find((n) => n >= rough);
+    const from = Math.floor(low / step + 1e-9), to = Math.ceil(high / step - 1e-9);
+    return Array.from({ length: Math.max(to - from, 1) + 1 }, (_, i) => Number(((from + i) * step).toPrecision(12)));
+  };
+  /** One number over time. Point at it, or use the arrow keys, to read a day; the same days are in a table below.
+   * `points`: { label, value|null }; `text` prints a value in full, `axis` briefly. */
+  const TrendChart = ({ label, points = [], text = String, axis = text, missing = "No data", table = "See it as a table", valueLabel = "Value" }) => {
+    const [at, setAt] = React.useState(null);
+    const held = points.filter((point) => point.value !== null);
+    if (held.length < 2) return null;
+    const ticks = axisTicks(...plotBox(points)), plot = plotted(points, ticks[0], ticks.at(-1)), last = points.findLastIndex((point) => point.value !== null);
+    const seen = at === null ? null : points[at], clamp = (i) => Math.max(0, Math.min(points.length - 1, i));
+    const point = (event) => { const box = event.currentTarget.getBoundingClientRect(); setAt(clamp(Math.round(((event.clientX - box.left) / (box.width || 1)) * (points.length - 1)))); };
+    const keys = (event) => { const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key]; if (event.key === "Escape") return setAt(null); if (!step) return undefined; event.preventDefault(); return setAt((now) => clamp((now ?? last) + (now === null ? 0 : step))); };
+    const middle = Math.floor((points.length - 1) / 2), tick = { position: "absolute", transform: "translateY(-50%)", insetInlineEnd: 0 };
+    return h("figure", { "data-buzz-ui": "", "aria-label": label, style: { margin: 0, display: "grid", gap: "var(--space-2)", minWidth: 0 } },
+      h("div", { style: { display: "flex", gap: "var(--space-3)", paddingTop: "var(--space-3)" } },
+        h("div", { style: { flex: 1, minWidth: 0, display: "grid", gap: "var(--space-2)" } }, h("div", { tabIndex: 0, role: "group", "aria-label": `${label}. Use the left and right arrow keys to read each day.`, onPointerMove: point, onPointerDown: point, onPointerLeave: () => setAt(null), onKeyDown: keys, onBlur: () => setAt(null),
+            style: { position: "relative", height: "11rem", cursor: "crosshair", touchAction: "pan-y" } },
+          ...ticks.map((value) => h("span", { key: value, "aria-hidden": true, style: { position: "absolute", insetInline: 0, top: `${plot.y(value)}%`, borderTop: "1px solid var(--border-standard)" } })),
+          plotDrawing(plot, "var(--icon-categorical-blue)"),
+          seen ? h("span", { "aria-hidden": true, style: { position: "absolute", top: 0, bottom: 0, left: `${plot.x(at)}%`, borderInlineStart: "1px solid var(--text-secondary)", pointerEvents: "none" } }) : null,
+          seen ? (seen.value === null ? null : plotDot(plot.x(at), plot.y(seen.value), 10)) : plotDot(plot.x(last), plot.y(points[last].value), 10),
+          h("span", { role: "status", style: { position: "absolute", top: 0, left: `${at === null ? 0 : plot.x(at)}%`, transform: `translate(${at === null ? 0 : -plot.x(at)}%, -40%)`, pointerEvents: "none", zIndex: 1 } },
+            seen ? h("span", { style: { display: "grid", padding: "var(--space-1h) var(--space-3)", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-sm)" } },
+              h("strong", { className: "text-label-sm text-standard whitespace-nowrap" }, seen.value === null ? missing : text(seen.value)), h("span", { className: "text-caption text-subtle whitespace-nowrap" }, seen.label)) : null)),
+          h("div", { "aria-hidden": true, className: "text-caption text-subtle", style: { display: "flex", justifyContent: "space-between" } }, h("span", null, points[0].label), points.length > 4 ? h("span", null, points[middle].label) : null, h("span", null, points.at(-1).label))),
+        h("div", { "aria-hidden": true, className: "text-caption text-subtle tabular-nums", style: { position: "relative", flex: "none", height: "11rem" } },
+          // Holds the column as wide as its longest label; the labels themselves sit on their lines.
+          h("span", { style: { visibility: "hidden" } }, ticks.map((value) => axis(value)).reduce((a, b) => (b.length > a.length ? b : a), "")),
+          ...ticks.map((value) => h("span", { key: value, style: { ...tick, top: `${plot.y(value)}%` } }, axis(value))))),
+      h(Disclosure, { title: table }, h(RosterTable, { label, columns: [{ key: "day", label: "Day" }, { key: "value", label: valueLabel, align: "end" }],
+        rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
+  };
+
+  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,
@@ -2443,7 +2743,7 @@ export function apply(ctx, { policy = createQaPolicy() } = {}) {
             for (const tool of qa.tools) child.agents.addTool(tool);
             child.pages.register({
               id: QA_PAGE, title: "Plugin QA", primary: false, placement: "dock", layout: "workspace", icon: ui.glyphImage("radar"),
-              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage, usability: qa.lastUsability }),
+              component: qaDashboardPage(React, ui, policy, { coverage: qa.lastCoverage, usability: qa.lastUsability, jobResult: qa.lastJob }),
             });
             // The sidebar card is optional: older Buzz builds have no sidebar sections.
             child.plugin({
@@ -2524,6 +2824,45 @@ export const QA_SELF_ID = "ai.black4.plugin-qa";
 export const QA_ELEVATION_MS = 30 * 60_000;
 /** Outcomes a test can record about the real permission check it exercised. */
 export const QA_OBSERVATIONS = Object.freeze(["allowed", "refused", "would_deny"]);
+const qaScrubText = (text) => String(text ?? "").replace(/\b(nsec1[02-9ac-hj-np-z]{20,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abpr]-[A-Za-z0-9-]{10,})\b/g, "[REDACTED]");
+/** Results a run can give a check taken from a job. */
+export const QA_CHECK_RESULTS = Object.freeze(["pass", "fail", "not_checked"]);
+const QA_MAX_CHECKS = 40;
+
+/**
+ * A job to test against, as the driver read it from Black 4: its id and title,
+ * and the checks it derived from the job's goals, instructions and decisions.
+ * The plugin never fetches the job itself; it only keeps what it was given.
+ */
+export function qaNormalizeJob(job, checks) {
+  if (job == null && checks == null) return { ok: true, job: null, checks: [] };
+  if (job == null) return { ok: false, denied: "job_required" };
+  const id = typeof job?.id === "string" ? job.id.trim() : "";
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return { ok: false, denied: "bad_job" };
+  const text = (value, max) => { const clean = typeof value === "string" ? qaScrubText(value.trim()).slice(0, max) : ""; return clean || null; };
+  const title = text(job.title, 160);
+  // A job run must say what it checks; a run without checks is a plain break-only run.
+  if (!Array.isArray(checks)) return { ok: false, denied: checks == null ? "checks_required" : "bad_checks" };
+  if (!checks.length) return { ok: false, denied: "checks_required" };
+  if (checks.length > QA_MAX_CHECKS) return { ok: false, denied: "too_many_checks" };
+  const seen = new Set();
+  const out = [];
+  for (const [index, check] of checks.entries()) {
+    const expect = text(check?.expect, 300);
+    if (!expect) return { ok: false, denied: "check_expect_required" };
+    if (check?.id != null && (typeof check.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(check.id))) return { ok: false, denied: "bad_check_id" };
+    const checkId = check?.id ?? `c${index + 1}`;
+    if (seen.has(checkId)) return { ok: false, denied: "duplicate_check" };
+    seen.add(checkId);
+    out.push({ id: checkId, expect, source: text(check?.source, 200), result: "not_checked", evidence: null });
+  }
+  return { ok: true, job: { id, title }, checks: out };
+}
+
+/** Counts of each check result. */
+export function qaCheckTotals(checks = []) {
+  return Object.fromEntries(QA_CHECK_RESULTS.map((result) => [result, checks.filter((check) => check.result === result).length]));
+}
 
 /** A plugin id as Buzz compares it: trimmed and lowercased, so case or spaces can't slip past a check. */
 export function qaId(value) {
@@ -2681,7 +3020,8 @@ export function createQaPolicy({
       // Who acted, as far as this computer can tell: Black 4 agent bindings
       // only report today, so the log names the identities and never assumes.
       driverPubkey: extra.driver ?? null, viewer: extra.viewer ?? session?.viewer ?? null,
-      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], executionAttribution: extra.attribution ?? null, claimedAcceptedBy: session?.claimedAcceptedBy ?? null }]
+      targetAgentPubkeys: Array.isArray(extra.targets) ? extra.targets.slice(0, 10) : [], executionAttribution: extra.attribution ?? null, claimedAcceptedBy: session?.claimedAcceptedBy ?? null,
+      jobId: extra.jobId ?? session?.job?.id ?? null }]
       .slice(-QA_AUDIT_SIZE);
     save();
     notify();
@@ -2715,10 +3055,12 @@ export function createQaPolicy({
       sessionId: ended.id, reason, targetPluginId: ended.targetPluginId, targetPluginIds: ended.targets, elevated: ended.elevated,
       mode: ended.mode, channelId: ended.channelId, claimedAcceptedBy: ended.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
       label: ended.label, startedAt: ended.startedAt, endedAt: now(), actions: ended.actions, chatTriggers: ended.triggers.length,
-      denied: ended.denied, executionAttributions: { ...ended.attributions }, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
+      denied: ended.denied, job: ended.job ?? null, checks: (ended.checks ?? []).map((check) => ({ ...check })),
+      checkTotals: qaCheckTotals(ended.checks ?? []),
+      executionAttributions: { ...ended.attributions }, priorRoute: ended.priorRoute ?? null, restoreRoute, driverPubkey: ended.driver, viewer: ended.viewer,
     };
     for (const hook of [...endHooks]) { try { hook(summary); } catch (error) { console.warn("[Black 4 Plugin QA] restore:", error); } }
-    record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer });
+    record("session_end", "allowed", reason, { sessionId: ended.id, driver: ended.driver, viewer: ended.viewer, jobId: ended.job?.id ?? null });
     return summary;
   };
 
@@ -2799,7 +3141,8 @@ export function createQaPolicy({
       const active = live();
       return active ? { sessionId: active.id, targetPluginId: active.targetPluginId, targetPluginIds: active.targets, elevated: active.elevated,
         mode: active.mode, channelId: active.channelId, claimedAcceptedBy: active.claimedAcceptedBy ?? null, verifiedAcceptedBy: null,
-        label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal } : null;
+        label: active.label, startedAt: active.startedAt, expiresAt: active.expiresAt, signal: active.controller.signal,
+        job: active.job ?? null, checkTotals: active.job ? qaCheckTotals(active.checks) : null } : null;
     },
     staff: () => staff,
     /** Staff Elevated Mode: `{ until }` while on, or null. */
@@ -2844,6 +3187,10 @@ export function createQaPolicy({
       if (!allowed.ok) return allowed;
       return requireSession(sessionId, allowed.driver);
     },
+    inCommunity(origin) {
+      const active = live();
+      return !!active && active.communityOrigin === origin;
+    },
     /** True while that exact session is still running. */
     isLive(sessionId) { const active = live(); return !!active && active.id === sessionId; },
     /** Core's staff sign-in. Losing it ends any session at once. */
@@ -2883,13 +3230,15 @@ export function createQaPolicy({
       return { enabled: settings.enabled, staff, caller: caller.ok ? "allowed" : caller.denied, needs,
         allowedChannelIds: settings.allowedChannelIds.slice(), allowedTargetAgentPubkeys: settings.allowedTargetAgentPubkeys.slice(),
         allowHumanMentions: settings.allowHumanMentions, limits: Object.fromEntries(Object.keys(QA_LIMITS).map((name) => [name, settings[name]])),
-        profile: elevated() ? "elevated" : "standard", elevation: elevation ? { until: elevation.until } : null,
+        profile: elevated() ? "elevated" : "standard", elevation: this.elevation(),
         budgets: budgets(), session: this.session() };
     },
     /** Starts the one QA session. `priorRoute` is handed back to the restore hook when it ends. */
-    startSession(client, { targetPluginId, targetPluginIds, mode = "ui", channelId, channelKind, label, priorRoute, claimedAcceptedBy } = {}, options = {}) {
+    startSession(client, { targetPluginId, targetPluginIds, mode = "ui", channelId, channelKind, label, priorRoute, claimedAcceptedBy, job, checks } = {}, options = {}) {
       return gate("session_start", client, options, (driver) => {
         if (live()) return deny("session_active");
+        const plan = qaNormalizeJob(job, checks);
+        if (!plan.ok) return plan;
         if (!QA_MODES.includes(mode)) return deny("bad_mode");
         // Standard: one plugin. Elevated: several, or "*" (every surface but QA itself), only while a person has elevated.
         let targets;
@@ -2912,19 +3261,22 @@ export function createQaPolicy({
           const place = qaChannelCheck(channelId, channelKind);
           if (!place.ok) return place;
         } else if (channelId) return deny("channel_needs_chat_mode");
+        if (typeof options.communityOrigin !== "string" || !options.communityOrigin.trim()) return deny("community_unavailable");
         const startedAt = now();
         const id = makeId();
         session = {
-          id, driver, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
+          id, driver, communityOrigin: options.communityOrigin, viewer: options.viewer ?? null, targetPluginId: target, targets, elevated: targetPluginIds !== undefined,
           // What the driver says; Buzz offers no accepted-assignment record to check it against yet.
           claimedAcceptedBy: typeof claimedAcceptedBy === "string" && claimedAcceptedBy ? claimedAcceptedBy.toLowerCase() : null, verifiedAcceptedBy: null, mode, channelId: mode === "ui" ? null : channelId,
           label: typeof label === "string" ? label.slice(0, 120) : null, priorRoute: priorRoute ?? null,
           startedAt, expiresAt: startedAt + settings.sessionTimeoutMinutes * 60_000,
+          job: plan.job, checks: plan.checks,
           actions: 0, triggers: [], denied: 0, attributions: {}, controller: new AbortController(), timer: null,
         };
         session.timer = setTimer(() => live(), settings.sessionTimeoutMinutes * 60_000);
         return { ok: true, sessionId: id, expiresAt: session.expiresAt, budgets: budgets(),
-          scope: { targetPluginId: target, targetPluginIds: targets, elevated: session.elevated, mode, channelId: session.channelId } };
+          scope: { targetPluginId: target, targetPluginIds: targets, elevated: session.elevated, mode, channelId: session.channelId },
+          job: session.job, checks: session.checks.map(({ id: checkId, expect }) => ({ id: checkId, expect })) };
       });
     },
     /** Ends the caller's own session and returns its summary. A driver may end its own session even after QA was switched off. */
@@ -3016,6 +3368,25 @@ export function createQaPolicy({
      * enforced runtime refusal; "would_deny" is a report-only binding that let
      * the call through but logged it would have refused. They never mix.
      */
+    /**
+     * Marks one job check pass, fail or not_checked, with what showed it. It
+     * spends no budget and acts on nothing: it only records the driver's verdict.
+     */
+    recordCheck(client, { sessionId, checkId, result, evidence } = {}, options = {}) {
+      // Through the same gate as every tool: staff, QA on, the listed driver, the viewer; refusals are audited.
+      return gate("check", client, options, (driver) => {
+        const held = requireSession(sessionId, driver);
+        if (!held.ok) return held;
+        const active = held.session;
+        if (!active.job) return deny("no_job");
+        if (!QA_CHECK_RESULTS.includes(result)) return deny("bad_result");
+        const check = active.checks.find((item) => item.id === checkId);
+        if (!check) return deny("unknown_check");
+        check.result = result;
+        check.evidence = typeof evidence === "string" ? qaScrubText(evidence).slice(0, 500) || null : null;
+        return { ok: true, sessionId: active.id, check: { ...check }, checkTotals: qaCheckTotals(active.checks) };
+      });
+    },
     recordObservation(client, { sessionId, observed, check, executionIdentity } = {}) {
       const driver = driverOf(client);
       const active = live();
@@ -3111,12 +3482,12 @@ export function qaSettingsCard(React, ui, policy) {
         h(SectionTitle, { title: "Plugin QA", subtitle: "Lets listed agents test plugins and chats inside the limits below. Black 4 staff only." }),
         h(Group, null,
           h(SwitchRow, { label: "Enable Plugin QA", description: "Off means every QA tool refuses.", checked: draft.enabled, onCheckedChange: set("enabled") }),
-          h(SwitchRow, { label: "Staff Elevated Mode",
+          h(SwitchRow, { label: "Elevated Mode",
             description: elevation ? `On until ${new Date(elevation.until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. A run may test several plugins and Buzz screens.` : "Lets one run test several plugins and Buzz screens. Turns off after 30 minutes.",
             checked: !!elevation, disabled: !settings.enabled,
             onCheckedChange: (on) => { if (on) policy.elevate(); else policy.revokeElevation(); } }),
           h(SwitchRow, { label: "Allow clicking and typing on unclassified screens",
-            description: "During Staff Elevated Mode only. Runs with your own access and is logged that way. Turns off with it.",
+            description: "During Elevated Mode only. Runs with your own access and is logged that way. Turns off with it.",
             checked: !!elevation?.unclassifiedActions, disabled: !elevation,
             onCheckedChange: (on) => policy.allowUnclassifiedActions(on) }),
           h(SwitchRow, { label: "Allow human mentions", description: "Off means a QA chat may mention only test agents.", checked: draft.allowHumanMentions, onCheckedChange: set("allowHumanMentions") }))),
@@ -3157,6 +3528,17 @@ const QA_SECRET_TEXT = /\b(nsec1[02-9ac-hj-np-z]{20,}|sk-[A-Za-z0-9_-]{16,}|gh[p
 /** Text with anything that looks like a secret replaced. */
 export function qaScrub(text) {
   return String(text ?? "").replace(QA_SECRET_TEXT, "[REDACTED]");
+}
+
+/** Where a plugin was installed from, without any local path. */
+export function qaInstallSource(source) {
+  if (!source || typeof source !== "object") return null;
+  const kind = typeof source.kind === "string" ? source.kind : null;
+  const local = /folder|local|path|directory/i.test(kind ?? "");
+  const repository = !local && typeof source.repository === "string" ? source.repository.slice(0, 200) : null;
+  const reference = !local && typeof (source.reference ?? source.ref) === "string" ? String(source.reference ?? source.ref).slice(0, 120) : null;
+  const url = !local && typeof source.url === "string" && /^https:\/\//.test(source.url) ? source.url.slice(0, 300) : null;
+  return { kind, repository, reference, url, localFolder: local };
 }
 
 /** Problems with one agent tool definition, as Buzz would see them. */
@@ -3223,53 +3605,90 @@ export function createQaConsole({ win = globalThis.window, con = globalThis.cons
 
 const INTERACTIVE = "a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=switch],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[tabindex]:not([tabindex='-1']),[contenteditable=true]";
 const LANDMARK = "h1,h2,h3,h4,[role=heading],[role=alert],[role=status],label,p,li";
+/** Plain blocks that may hold body text (the inside of a collapsible card, a banner). Only leaves with their own text count. */
+const TEXT_BLOCK = "div,span,dd,dt,td,small,strong,em,blockquote,pre";
+/** A plain block's own text, when it is not inside a control or a landmark already read, and holds text directly. */
+function ownText(el, root) {
+  for (let up = el.parentElement ?? el.parent ?? null; up && up !== root; up = up.parentElement ?? up.parent ?? null) {
+    // A list item's name is only a short summary, so it does not count as having read what is inside it
+    // (a chat message is an li, and its review card's body would otherwise never be read).
+    if (up.matches?.(INTERACTIVE) || (up.matches?.(LANDMARK) && String(up.tagName ?? "").toUpperCase() !== "LI")) return "";
+  }
+  let text = "";
+  for (const child of el.childNodes ?? []) if (child.nodeType === 3) text += child.data ?? child.textContent ?? "";
+  return text.replace(/\s+/g, " ").trim();
+}
 
-/** Visible text of `el`, leaving out any descendant `exclude` skips, so a parent never carries a skipped surface's text. */
-function textOf(el, exclude) {
-  if (!el) return "";
+function contains(outer, inner) {
+  for (let up = inner; up; up = up.parentElement ?? up.parent ?? null) if (up === outer) return true;
+  return false;
+}
+
+const isTextField = (el) => ["", "true", "plaintext-only"].includes(el?.getAttribute?.("contenteditable")?.toLowerCase()) || el?.getAttribute?.("role") === "textbox";
+const holdsFieldText = (el) => el.tagName === "TEXTAREA" || el.tagName === "SELECT" || isTextField(el);
+function withinFieldText(el) {
+  for (let up = el; up; up = up.parentElement ?? up.parent ?? null) if (holdsFieldText(up)) return true;
+  return false;
+}
+
+/** Read label text a node at a time. A field's contents are its value, even inside a label. */
+function textOf(el, skip, separator = "") {
+  if (holdsFieldText(el)) return "";
   if (el.childNodes) {
     let out = "";
     for (const child of el.childNodes) {
       if (child.nodeType === 3) out += child.data ?? child.textContent ?? "";
-      else if (child.nodeType === 1 && !exclude(child)) out += ` ${textOf(child, exclude)}`;
+      else if (child.nodeType === 1 && !skip(child)) out += separator + textOf(child, skip, separator);
     }
     return out;
   }
-  return [el.text ?? "", ...(el.children ?? []).filter((child) => !exclude(child)).map((child) => textOf(child, exclude))].join(" ");
+  return [el.text ?? "", ...(el.children ?? []).filter((child) => !skip(child)).map((child) => textOf(child, skip, separator))].join(separator);
 }
 
-/** An element's accessible name, as a person using a screen reader would hear it. */
-function nameOf(el, doc, exclude = () => false) {
-  const label = el.getAttribute?.("aria-label");
-  if (label) return label.trim();
-  const by = el.getAttribute?.("aria-labelledby");
-  if (by) {
-    const text = by.split(/\s+/).map((id) => doc.getElementById?.(id)?.textContent ?? "").join(" ").trim();
-    if (text) return text;
-  }
-  if (el.id && doc.querySelector) {
-    try { const tied = doc.querySelector(`label[for="${CSS?.escape ? CSS.escape(el.id) : el.id}"]`); if (tied?.textContent?.trim()) return tied.textContent.trim(); } catch { /* Bad id. */ }
-  }
-  const title = el.getAttribute?.("title") ?? el.getAttribute?.("alt") ?? el.getAttribute?.("placeholder");
-  if (title) return title.trim();
-  return textOf(el, exclude).replace(/\s+/g, " ").trim();
-}
-
-/** A field holding a secret: a password, or anything its name, id, labels or hints call a key, token or secret. Text boxes built from contenteditable count too. */
-const isSecretField = (el, doc = el?.ownerDocument) => {
-  const type = (el.getAttribute?.("type") ?? "").toLowerCase();
-  if (type === "password") return true;
-  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
-  const by = el.getAttribute?.("aria-labelledby");
-  if (by) for (const id of by.split(/\s+/)) hints.push(doc?.getElementById?.(id)?.textContent ?? "");
-  if (el.id && doc?.querySelector) {
-    try { hints.push(doc.querySelector(`label[for="${globalThis.CSS?.escape ? CSS.escape(el.id) : el.id}"]`)?.textContent ?? ""); } catch { /* Bad id. */ }
+function fieldLabels(el, doc, root, exclude) {
+  let incomplete = false;
+  const skip = (node) => {
+    if (!exclude(node)) return false;
+    incomplete = true;
+    return true;
+  };
+  const read = (node) => {
+    if (!node || !contains(root, node) || skip(node) || withinFieldText(node)) {
+      incomplete = true;
+      return "";
+    }
+    return textOf(node, skip).replace(/\s+/g, " ").trim();
+  };
+  const ids = el.getAttribute?.("aria-labelledby")?.trim();
+  const referenced = ids ? ids.split(/\s+/).map((id) => read(doc?.getElementById?.(id))).filter(Boolean).join(" ") : "";
+  const associated = new Set(el.labels ?? []);
+  // Custom text boxes lack the native labels collection.
+  if (el.labels == null && el.id) {
+    const escaped = globalThis.CSS?.escape?.(el.id);
+    if (escaped && doc?.querySelectorAll) {
+      for (const label of doc.querySelectorAll(`label[for="${escaped}"]`)) associated.add(label);
+    } else {
+      incomplete = true;
+    }
   }
   const wrapping = el.closest?.("label");
-  if (wrapping && wrapping !== el) hints.push(wrapping.getAttribute?.("aria-label") ?? "", String(wrapping.textContent ?? "").slice(0, 80));
-  return QA_SECRET_FIELD.test(hints.join(" "));
-};
-const isTextField = (el) => el?.getAttribute?.("contenteditable") === "true" || el?.getAttribute?.("role") === "textbox";
+  if (wrapping && wrapping !== el) associated.add(wrapping);
+  const tied = [...associated].map(read).filter(Boolean).join(" ");
+  const wrappingHint = wrapping && contains(root, wrapping) && !exclude(wrapping) ? wrapping.getAttribute?.("aria-label") : "";
+  return { referenced, tied, wrappingHint, incomplete };
+}
+
+function nameOf(el, labels, exclude) {
+  const name = el.getAttribute?.("aria-label") || labels.referenced || labels.tied
+    || el.getAttribute?.("title") || el.getAttribute?.("alt") || el.getAttribute?.("placeholder");
+  return name?.trim() || textOf(el, exclude, " ").replace(/\s+/g, " ").trim();
+}
+
+function isSecretField(el, labels) {
+  if (labels.incomplete || el.getAttribute?.("type")?.toLowerCase() === "password") return true;
+  const hints = ["name", "id", "autocomplete", "aria-label", "placeholder", "title"].map((attr) => el.getAttribute?.(attr) ?? "");
+  return QA_SECRET_FIELD.test([...hints, labels.referenced, labels.tied, labels.wrappingHint].join(" "));
+}
 
 /**
  * A compact view of `root`: interactive elements and headings, each with a
@@ -3282,17 +3701,23 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
   const diagnostics = { overflow: [], zeroArea: [], unnamed: [], alerts: [] };
   if (!root) return { nodes, elements, diagnostics, truncated: false };
   const seen = new Set();
-  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK}`)];
+  const pick = [...root.querySelectorAll(`${INTERACTIVE},${LANDMARK},${TEXT_BLOCK}`)];
   let truncated = false;
   for (const el of pick) {
     if (seen.has(el)) continue;
     seen.add(el);
     if (el.closest?.("[aria-hidden=true],[hidden]")) continue;
-    if (exclude(el)) continue;
+    if (exclude(el) || withinFieldText(el.parentElement ?? el.parent)) continue;
     const interactive = el.matches?.(INTERACTIVE) ?? false;
-    const role = el.getAttribute?.("role") ?? el.tagName.toLowerCase();
+    const plain = !interactive && !(el.matches?.(LANDMARK) ?? false);
+    let leafText = "";
+    // A closed <details> hides its body without marking it hidden.
+    if (plain && (holdsFieldText(el) || el.closest?.("details:not([open])"))) continue;
+    if (plain) { leafText = ownText(el, root); if (leafText.length < 2) continue; }
+    const role = plain ? "text" : el.getAttribute?.("role") ?? el.tagName.toLowerCase();
     const box = el.getBoundingClientRect?.() ?? { x: 0, y: 0, width: 0, height: 0 };
-    const name = qaScrub(nameOf(el, doc, exclude)).slice(0, 120);
+    const labels = plain ? null : fieldLabels(el, doc, root, exclude);
+    const name = qaScrub(plain ? leafText : nameOf(el, labels, exclude)).slice(0, plain ? 240 : 120);
     if (role === "alert" || el.matches?.("[role=alert]")) diagnostics.alerts.push(name || "(alert)");
     if (!interactive && !name) continue;
     if (nodes.length >= limit) { truncated = true; break; }
@@ -3302,7 +3727,7 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
       if (el.disabled || el.getAttribute?.("aria-disabled") === "true") node.disabled = true;
       const checked = el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" && /checkbox|radio/.test(el.type ?? "") ? String(el.checked) : null);
       if (checked !== null) node.checked = checked === "true";
-      if ("value" in el && typeof el.value === "string" && el.tagName !== "BUTTON") node.value = isSecretField(el) ? "[REDACTED]" : qaScrub(el.value).slice(0, 120);
+      if ("value" in el && typeof el.value === "string" && el.tagName !== "BUTTON") node.value = isSecretField(el, labels) ? "[REDACTED]" : qaScrub(el.value).slice(0, 120);
       if (box.width <= 0 || box.height <= 0) diagnostics.zeroArea.push(ref);
       if (!name) diagnostics.unnamed.push(ref);
     }
@@ -3311,7 +3736,9 @@ export function qaSnapshotDom(root, { doc = root?.ownerDocument ?? globalThis.do
     elements.push(el);
   }
   for (const el of [root, ...root.querySelectorAll("*")].slice(0, 2000)) {
-    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+    if (exclude(el)) continue;
+    // A 1x1 visually hidden label (screen-reader text) always "overflows"; it is not cut-off text anyone sees.
+    if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 1) {
       const style = doc.defaultView?.getComputedStyle?.(el);
       if (!style || style.overflowX === "hidden" || style.overflowX === "visible" || el === root) {
         diagnostics.overflow.push({ ref: nodes[elements.indexOf(el)]?.ref ?? null, tag: el.tagName.toLowerCase(), by: el.scrollWidth - el.clientWidth });
@@ -3343,7 +3770,7 @@ export function createQaTools(policy, host) {
   // What each part of a run actually did, reported apart so nobody mistakes
   // a run whose screens couldn't be read for a full pass.
   let coverage = null;
-  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" }; };
+  const resetCoverage = () => { coverage = { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run", job: "not_run" }; };
   const mark = (part, value) => {
     if (!coverage) return;
     const rank = { not_run: 0, scope_unavailable: 1, refused: 1, failed: 2, ran: 3 };
@@ -3352,9 +3779,11 @@ export function createQaTools(policy, host) {
   const dropRefs = () => { refs = { sessionId: null, elements: [], scope: "auto", viewer: null, channelId: null }; };
   let lastCoverage = null;
   let lastUsability = null;
-  const offEnd = policy.onSessionEnd(() => { if (coverage) lastCoverage = { ...coverage }; dropRefs(); consoleLog.stop(); });
+  let lastJob = null;
+  const offEnd = policy.onSessionEnd((summary) => { if (coverage) lastCoverage = { ...coverage }; lastJob = summary?.job ? { job: summary.job, checks: summary.checks, checkTotals: summary.checkTotals } : null; dropRefs(); consoleLog.stop(); });
 
-  const viewer = () => { try { return relay?.snapshot?.()?.viewer ?? null; } catch { return null; } };
+  const relaySnapshot = () => { try { return relay?.snapshot?.(); } catch { return null; } };
+  const viewer = () => relaySnapshot()?.viewer ?? null;
   const options = (extra = {}) => ({ viewer: viewer(), ...extra });
   const current = () => { try { return navigation?.snapshot?.()?.entry?.target ?? null; } catch { return null; } };
   /** The channel's kind, from Buzz's own channel list: "channel" for a stream or forum, "dm" for any DM. */
@@ -3388,11 +3817,63 @@ export function createQaTools(policy, host) {
       .map((tool) => ({ name: tool.name, problems: qaToolProblems(tool) })),
   });
 
+  const sameCommunity = () => policy.inCommunity(relaySnapshot()?.origin);
   /** Where a snapshot may look: the workspace showing an in-scope plugin, or the session's own channel. */
   const snapshotRoot = (sessionId, scope) => {
     const route = scopeOfRoute(current());
     const active = policy.session();
     if (!active || active.sessionId !== sessionId) return { denied: "no_session" };
+    if (!sameCommunity()) return { denied: "community_changed" };
+    // Elevated "*" runs may read a side panel (Jobs, Reviews beside a chat) or the topmost dialog (a thread
+    // drawer, a pop-up), which Buzz draws outside the main workspace. QA's own surfaces stay out, and so does
+    // Settings. panelsShown reports how many side panels are open at once, so stacked panels are a finding.
+    if (scope === "panel" || scope === "dialog") {
+      if (active.targetPluginIds !== "*") return { denied: "scope_unavailable" };
+      if (active.mode === "chat") return { denied: "mode_forbids_ui" };
+      if (route.kind === "settings") return { denied: "scope_unavailable" };
+      // The same gates as any other read: a settled screen, and beside a conversation only the run's own QA channel, never a DM.
+      const settled = (() => { try { return navigation?.snapshot?.()?.status ?? null; } catch { return null; } })();
+      if (["failed", "waiting", "pending", "loading", "opening"].includes(settled)) return { denied: "not_settled" };
+      if (route.channelId) {
+        if (active.mode === "ui") return { denied: "mode_forbids_chat" };
+        if (route.channelId !== active.channelId) return { denied: "channel_outside_session" };
+        if (channelKind(route.channelId) !== "channel") return { denied: "dm_blocked" };
+      }
+      const hiddenEl = (el) => {
+        if (el.hasAttribute?.("hidden") || el.hasAttribute?.("inert") || el.getAttribute?.("aria-hidden") === "true") return true;
+        const style = doc?.defaultView?.getComputedStyle?.(el);
+        return style?.display === "none" || style?.visibility === "hidden";
+      };
+      const isSelf = (el) => qaId(el.getAttribute?.("data-plugin-id")) === QA_SELF_ID;
+      // A panel retained under a hidden ancestor (Buzz keeps inactive surfaces mounted) is not on screen.
+      const visible = (selector) => [...(doc?.querySelectorAll?.(selector) ?? [])].filter((el) => !concealedUp(el) && !isSelf(el) && !el.closest?.(`[data-plugin-id="${QA_SELF_ID}"]`));
+      const dialogs = visible("[role=dialog],[role=alertdialog]");
+      const panelsShown = visible("[data-panel-workspace]");
+      const root = scope === "dialog" ? dialogs.at(-1) : panelsShown.at(-1);
+      if (!root) return { denied: scope === "dialog" ? "no_dialog" : "no_panel" };
+      if (scope === "panel" && dialogs.length) return { denied: "covered" };
+      if (scope === "dialog") {
+        // A dialog over any route can be Settings, identity, a key, leaving a community or QA itself: those stay out.
+        const labelledBy = root.getAttribute?.("aria-labelledby");
+        const heading = root.querySelectorAll?.("h1,h2,h3,[role=heading]")?.[0];
+        const names = [root.getAttribute?.("aria-label"), labelledBy ? doc?.getElementById?.(labelledBy)?.textContent : null, heading?.textContent]
+          .filter((value) => typeof value === "string" && value.trim()).map((value) => value.replace(/\s+/g, " ").trim());
+        if (names.some((name) => qaIsHardDenied({ label: name }) || /\bsettings\b/i.test(name))) return { denied: "hard_denied" };
+        // Buzz gives community confirmations a variable title but keeps their action text even while pending.
+        if (root.getAttribute?.("role") === "alertdialog") {
+          const buttons = root.querySelectorAll("button");
+          if (Array.from(buttons).some((button) => /^(?:Leave community|Remove from this device)$/i.test(button.textContent.trim()))) {
+            return { denied: "hard_denied" };
+          }
+        }
+        if ((root.querySelectorAll?.(`[data-plugin-id="${QA_SELF_ID}"]`) ?? []).length) return { denied: "hard_denied" };
+      }
+      const exclude = (el) => {
+        for (let up = el; up && up !== root; up = up.parentElement ?? up.parent ?? null) if (hiddenEl(up) || isSelf(up)) return true;
+        return false;
+      };
+      return { root, route, owner: null, exclude, surface: scope, panelsShown: panelsShown.length };
+    }
     const wantChannel = scope === "channel" || (scope === "auto" && route.channelId);
     if (wantChannel) {
       if (active.mode === "ui") return { denied: "mode_forbids_chat" };
@@ -3467,10 +3948,6 @@ export function createQaTools(policy, host) {
     };
     return { root, route, owner: null, exclude };
   };
-  function contains(outer, inner) {
-    for (let up = inner; up; up = up.parentElement ?? up.parent ?? null) if (up === outer) return true;
-    return false;
-  }
   function concealedUp(el) {
     for (let up = el; up; up = up.parentElement ?? up.parent ?? null) {
       if (up.hasAttribute?.("hidden") || up.hasAttribute?.("inert") || up.getAttribute?.("aria-hidden") === "true") return true;
@@ -3503,18 +3980,23 @@ export function createQaTools(policy, host) {
     },
     {
       name: "b4qa_session_start",
-      description: "Black 4 Plugin QA: start a test run. Standard mode tests one installed plugin (targetPluginId). Staff Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
+      description: "Black 4 Plugin QA: start a test run. Every run checks whether the plugin breaks (errors, failed screens, layout, tools). Add job and checks to also test whether it does what a Black 4 job says. Standard mode tests one installed plugin (targetPluginId). Elevated Mode, when a person has turned it on, may test several plugins and Buzz surfaces (targetPluginIds, or \"*\"). mode is ui, chat or full; chat and full need channelId, an allowed QA channel.",
       inputSchema: { type: "object", additionalProperties: false, properties: {
         targetPluginId: { type: "string" }, targetPluginIds: { anyOf: [{ type: "array", items: { type: "string" } }, { const: "*" }] },
         mode: { enum: ["ui", "chat", "full"] }, channelId: { type: "string" }, label: { type: "string" },
         claimedAcceptedBy: { type: "string", description: "Pubkey you say accepted the assignment being tested. Recorded only as your claim; verifiedAcceptedBy stays empty until Buzz can confirm it." },
+        job: { type: "object", additionalProperties: false, required: ["id"], description: "Optional Black 4 job to test against. Read it first with Black 4's get_standing_work.",
+          properties: { id: { type: "string" }, title: { type: "string" } } },
+        checks: { type: "array", maxItems: 40, description: "With job: what the job says should be true, one check each, from its goals, instructions and decisions. Mark each with b4qa_check.",
+          items: { type: "object", additionalProperties: false, required: ["expect"], properties: { id: { type: "string" }, expect: { type: "string" }, source: { type: "string" } } } },
       } },
       async call(client, _context, args = {}) {
+        const snapshot = relaySnapshot();
         const result = policy.startSession(client, {
           targetPluginId: args.targetPluginId, targetPluginIds: args.targetPluginIds, mode: args.mode ?? "ui",
           channelId: args.channelId, channelKind: args.channelId ? channelKind(args.channelId) : undefined,
-          label: args.label, claimedAcceptedBy: args.claimedAcceptedBy, priorRoute: current(),
-        }, options());
+          label: args.label, claimedAcceptedBy: args.claimedAcceptedBy, job: args.job, checks: args.checks, priorRoute: current(),
+        }, { viewer: snapshot?.viewer, communityOrigin: snapshot?.origin });
         if (!result.ok) return refuse(result);
         dropRefs();
         resetCoverage();
@@ -3531,7 +4013,7 @@ export function createQaTools(policy, host) {
         const result = policy.endSession(client, args.sessionId, { restoreRoute: args.restoreRoute !== false });
         if (!result.ok) return refuse(result);
         const { priorRoute: _route, ...summary } = result.summary;
-        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run" };
+        const ran = coverage ?? { audit: "not_run", navigation: "not_run", snapshot: "not_run", console: "not_run", act: "not_run", chat: "not_run", screenshot: "not_run", job: "not_run" };
         coverage = null;
         return json({ ok: true, summary: { ...summary, consoleErrors: errors, coverage: ran } });
       },
@@ -3562,6 +4044,9 @@ export function createQaTools(policy, host) {
         const prefixed = parts.agentTools.filter((tool) => !tool.name.startsWith(pluginId.split(".").pop().replace(/[^a-z0-9]/g, "")));
         return json({
           ok: true, pluginId, installed: !!installed, enabled: installed?.enabled ?? null, bundled: installed?.bundled ?? null, revision, active,
+          // Where it was installed from (release link, Git branch or local folder), so a run can tell staging from stable from a local copy.
+          // A local folder's path stays on this computer.
+          source: qaInstallSource(installed?.source),
           registered: parts,
           checks: {
             registersSomething: parts.pages.length + parts.panels.length + parts.settingsCards.length + parts.sidebarSections.length + parts.agentTools.length > 0,
@@ -3586,6 +4071,7 @@ export function createQaTools(policy, host) {
         // Who is asking comes first, so an outsider learns nothing about the session.
         const held = policy.holds(client, sessionId, options());
         if (!held.ok) { policy.recordError("open", held.denied, client); return refuse(held); }
+        if (!sameCommunity()) { policy.recordError("open", "community_changed", client); return refuse({ denied: "community_changed" }); }
         const pluginId = qaId(args.pluginId);
         const need = { plugin_page: ["pluginId"], settings_card: ["pluginId", "cardId"], panel: ["pluginId", "panel"], channel: ["channelId"] }[args.kind];
         if (!need) return refuse({ denied: "bad_kind" });
@@ -3633,6 +4119,7 @@ export function createQaTools(policy, host) {
         // Elevation or the session may have ended while Buzz navigated: return nothing from a surface no longer in reach.
         if (!policy.isLive(sessionId)) { dropRefs(); return refuse({ denied: "session_ended" }); }
         if (check.kind === "ui" && !policy.inScope(sessionId, pluginId)) { dropRefs(); return refuse({ denied: "surface_outside_session" }); }
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         const status = navigation?.snapshot?.()?.status ?? null;
         mark("navigation", opened?.status === "failed" ? "failed" : "ran");
         if (opened?.status === "failed") consoleLog.note("error", "open", `Could not open: ${opened.reason ?? "unknown"}`, check.kind === "ui" ? pluginId : null);
@@ -3643,7 +4130,7 @@ export function createQaTools(policy, host) {
       name: "b4qa_snapshot",
       description: "Black 4 Plugin QA: what is on screen in your test run. Returns interactive elements and headings with refs (e1, e2...), secret values redacted, the theme, and usability problems (overflow, zero-size targets, unnamed controls, visible errors). Refs last until the next open or snapshot.",
       inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
-        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxNodes: { type: "integer", minimum: 10, maximum: 400 },
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel", "panel", "dialog"], description: "panel (a side panel) and dialog (the topmost pop-up or thread drawer) need an Elevated \"*\" run." }, maxNodes: { type: "integer", minimum: 10, maximum: 400 },
       } },
       async call(client, _context, args = {}) {
         const allowed = policy.authorize(client, options());
@@ -3666,7 +4153,7 @@ export function createQaTools(policy, host) {
         // Only an alert inside a host-marked target container is the target's.
         if (place.owner) for (const alert of shot.diagnostics.alerts) consoleLog.note("error", "alert", alert, place.owner);
         const theme = doc?.documentElement?.getAttribute?.("data-color-mode") ?? null;
-        return json({ ok: true, route: place.route, scope: place.owner ? "host_container" : "all_surfaces", theme, nodes: shot.nodes, truncated: shot.truncated, diagnostics: shot.diagnostics });
+        return json({ ok: true, route: place.route, scope: place.owner ? "host_container" : (place.surface ?? "all_surfaces"), ...(place.surface === "panel" ? { panelsShown: place.panelsShown } : {}), theme, nodes: shot.nodes, truncated: shot.truncated, diagnostics: shot.diagnostics });
       },
     },
     {
@@ -3686,16 +4173,33 @@ export function createQaTools(policy, host) {
         return json({ ok: true, entries, unattributedCount: unattributed(args.sessionId, args.sinceSeq ?? 0), lastSeq: consoleLog.lastSeq });
       },
     },
+    {
+      name: "b4qa_check",
+      description: "Black 4 Plugin QA: mark one of your run's job checks pass, fail or not_checked, with the evidence (what you saw, which tool showed it). Spends no budget. When the run ends, post its summary to the job with Black 4's record_job_activity.",
+      inputSchema: { type: "object", required: ["sessionId", "checkId", "result"], additionalProperties: false, properties: {
+        sessionId: { type: "string" }, checkId: { type: "string" }, result: { enum: ["pass", "fail", "not_checked"] }, evidence: { type: "string", maxLength: 500 },
+      } },
+      async call(client, _context, args = {}) {
+        const result = policy.recordCheck(client, args, options());
+        if (!result.ok) return refuse(result);
+        // Coverage counts the job as tested only once a check was actually verified.
+        if (result.check.result !== "not_checked") mark("job", "ran");
+        return json(result);
+      },
+    },
   ];
   tools.push(...qaActTools({
     policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse,
     refs: () => refs, dropRefs, current, scopeOfRoute,
+    sameCommunity,
   }));
 
   function viewerScope() {
     try {
+      // Buzz's relay snapshot gives `scope` as its "origin:viewer" storage key, not a
+      // navigation scope; navigation wants exactly { viewer, communityOrigin }.
       const snap = relay?.snapshot?.();
-      return snap?.scope ?? (snap?.viewer && snap?.origin ? { viewer: snap.viewer, communityOrigin: snap.origin } : undefined);
+      return snap?.viewer && snap?.origin ? { viewer: snap.viewer, communityOrigin: snap.origin } : undefined;
     } catch { return undefined; }
   }
 
@@ -3703,7 +4207,7 @@ export function createQaTools(policy, host) {
     tools,
     /** The element behind a ref, only for the live session that took the snapshot. M3's act uses this. */
     element(client, sessionId, ref) {
-      if (!policy.holds(client, sessionId, options()).ok || refs.sessionId !== sessionId) return null;
+      if (!policy.holds(client, sessionId, options()).ok || refs.sessionId !== sessionId || !sameCommunity()) return null;
       const index = /^e(\d+)$/.exec(String(ref ?? ""))?.[1];
       return index ? refs.elements[Number(index) - 1] ?? null : null;
     },
@@ -3711,6 +4215,8 @@ export function createQaTools(policy, host) {
     lastCoverage: () => lastCoverage,
     /** The latest snapshot's usability figures, for the dashboard scorecard. */
     lastUsability: () => lastUsability,
+    /** The last run's job and its checks, for the dashboard. */
+    lastJob: () => lastJob,
     dispose() { offEnd(); dropRefs(); consoleLog.stop(); },
   };
 }
@@ -3728,7 +4234,7 @@ const QA_SEND_LABEL = /^(send|post|submit)\b/i;
 const QA_HEX = /^[0-9a-f]{64}$/;
 
 function qaActTools(k) {
-  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, ownedBy, unattributed, mark, json, refuse, refs } = k;
+  const { policy, host, doc, setTimer, clearTimer, consoleLog, options, viewer, channelKind, snapshotRoot, sameCommunity, ownedBy, unattributed, mark, json, refuse, refs } = k;
   const view = doc?.defaultView ?? globalThis;
   const upOf = (el) => el?.parentElement ?? el?.parent ?? null;
   const inside = (outer, el) => { for (let up = el; up; up = upOf(up)) if (up === outer) return true; return false; };
@@ -3779,7 +4285,32 @@ function qaActTools(k) {
     const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
     if (setter) setter.call(el, value); else el.value = value;
   };
-  const dispatch = (el, action, value) => {
+  /** "Meta+[" or "Cmd+Shift+K" into a key and its modifiers. A lone "+" is the plus key. */
+  const parseChord = (value) => {
+    const raw = String(value ?? "Enter");
+    const parts = raw.length > 1 && raw.endsWith("++") ? [...raw.slice(0, -2).split("+"), "+"] : raw === "+" ? ["+"] : raw.split("+");
+    const key = parts.pop() || "Enter";
+    const mods = { metaKey: false, ctrlKey: false, altKey: false, shiftKey: false };
+    for (const part of parts) {
+      const name = part.trim().toLowerCase();
+      if (["meta", "cmd", "command"].includes(name)) mods.metaKey = true;
+      else if (["ctrl", "control"].includes(name)) mods.ctrlKey = true;
+      else if (["alt", "option", "opt"].includes(name)) mods.altKey = true;
+      else if (name === "shift") mods.shiftKey = true;
+    }
+    return { key, ...mods };
+  };
+  /** The element itself, or the nearest ancestor inside the run's surface, that can actually scroll vertically. */
+  const scrollTarget = (el, root) => {
+    for (let up = el; up && (!root || inside(root, up)); up = upOf(up)) {
+      const style = view?.getComputedStyle?.(up);
+      const scrollable = !style || /(auto|scroll|overlay)/.test(style.overflowY ?? "");
+      if (scrollable && up.scrollHeight > up.clientHeight + 1 && typeof up.scrollBy === "function") return up;
+      if (up === root) break;
+    }
+    return null;
+  };
+  const dispatch = (el, action, value, root) => {
     el.focus?.();
     switch (action) {
       case "hover": fire(el, "pointerover", "PointerEvent"); fire(el, "mouseover", "MouseEvent"); fire(el, "mouseenter", "MouseEvent", { bubbles: false }); return;
@@ -3790,8 +4321,19 @@ function qaActTools(k) {
         if (el.tagName === "SELECT") { setValue(el, String(value ?? "")); fire(el, "input", "InputEvent"); fire(el, "change", "Event"); }
         else { fire(el, "pointerdown", "PointerEvent"); fire(el, "click", "MouseEvent"); }
         return;
-      case "scroll": if (typeof el.scrollBy === "function") el.scrollBy({ top: Number(value) || 200 }); else el.scrollIntoView?.(); fire(el, "scroll", "Event", { bubbles: false }); return;
-      case "key": for (const type of ["keydown", "keypress", "keyup"]) fire(el, type, "KeyboardEvent", { key: String(value ?? "Enter") }); return;
+      case "scroll": {
+        // The ref is often a row inside the list, not the list: scroll whatever actually scrolls, and say how far it moved.
+        // With no measurable scroller (layout not known yet), fall back to the element itself, as before.
+        const target = scrollTarget(el, root) ?? (typeof el.scrollBy === "function" ? el : null);
+        if (!target) { el.scrollIntoView?.(); return { scrolled: false }; }
+        const before = target.scrollTop ?? 0;
+        target.scrollBy({ top: Number(value) || 200 });
+        fire(target, "scroll", "Event", { bubbles: false });
+        const after = Math.round(target.scrollTop ?? 0);
+        // A real browser gives every element scrollBy, so only movement counts as a scroll.
+        return { scrolled: after !== Math.round(before), before: Math.round(before), after };
+      }
+      case "key": { const chord = parseChord(value); for (const type of ["keydown", "keypress", "keyup"]) fire(el, type, "KeyboardEvent", chord); return { key: chord.key, metaKey: chord.metaKey, ctrlKey: chord.ctrlKey, altKey: chord.altKey, shiftKey: chord.shiftKey }; }
       default:
     }
   };
@@ -3846,7 +4388,8 @@ function qaActTools(k) {
         // The one exception is the person's own opt-in during Staff Elevated Mode: the action then runs with
         // the signed-in person's access and is logged as a UI test under that session, never as a verified agent grant.
         let unverifiedUi = false;
-        if (pluginId && exec === undefined && !declared && QA_MUTATING.includes(args.action)) {
+        // A side panel or dialog has no plugin route, so its controls are unclassified too.
+        if ((pluginId || place.surface) && exec === undefined && !declared && QA_MUTATING.includes(args.action)) {
           const session = policy.session();
           if (!(session?.elevated && policy.elevation()?.unclassifiedActions)) return block(client, "scope_unavailable", { out: { next: "This control is not classified by the host yet." } });
           unverifiedUi = true;
@@ -3872,10 +4415,12 @@ function qaActTools(k) {
         }
         let check;
         if (channelId) {
-          const enter = args.action === "key" && /^(Enter|NumpadEnter)$/.test(String(args.value ?? "Enter"));
+          // A chord such as Meta+Enter still sends: judge the key, not the text.
+          const enter = args.action === "key" && /^(Enter|NumpadEnter)$/.test(parseChord(args.value).key);
           const submits = enter || ((args.action === "click" || args.action === "toggle") && isSend(el));
           // The Buzz composer posts as the signed-in person, not the driver: QA never sends as a person.
-          if (submits) return block(client, "use_b4qa_chat_send", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
+          // A side panel beside the chat is not the composer; a thread drawer (dialog) does hold one.
+          if (submits && place.surface !== "panel") return block(client, "use_b4qa_chat_send", { out: { next: "Send QA messages with b4qa_chat_send, which posts as you, the driver." } });
           check = { kind: "chat", channelId, channelKind: channelKind(channelId), grant };
         } else check = { kind: "ui", target: { pluginId, label }, grant };
         if (unverifiedUi) executionIdentity = { pubkey: viewer() };
@@ -3885,16 +4430,18 @@ function qaActTools(k) {
         if (!allowed.ok) return refuse(allowed);
         const since = consoleLog.lastSeq;
         const before = unattributed(sessionId);
-        dispatch(el, args.action, args.value);
+        const effect = dispatch(el, args.action, args.value, place.root);
         mark("act", "ran");
         const signal = AbortSignal.any ? AbortSignal.any([allowed.signal, client?.signal].filter(Boolean)) : allowed.signal;
         await waitFor(Math.min(5000, Math.max(0, Number(args.waitMs ?? 300))), signal);
         if (!policy.isLive(sessionId)) return json({ ok: true, fired: true, ended: true });
-        const secret = isSecretField(el, doc);
+        const after = snapshotRoot(sessionId, taken.scope);
+        const visible = !after.denied && inside(after.root, el) && !after.exclude(el);
+        const secret = visible && isSecretField(el, fieldLabels(el, doc, after.root, after.exclude));
         return json({
-          ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution,
-          after: { connected: el.isConnected !== false, value: "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
-            checked: el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) },
+          ok: true, fired: true, action: args.action, ref: args.ref, executionAttribution: attribution, ...(effect ? { effect } : {}),
+          after: { connected: el.isConnected !== false, value: visible && "value" in el && typeof el.value === "string" ? (secret ? "[REDACTED]" : qaScrub(el.value).slice(0, 120)) : undefined,
+            checked: visible ? el.getAttribute?.("aria-checked") ?? (typeof el.checked === "boolean" ? String(el.checked) : undefined) : undefined },
           newErrors: consoleLog.read({ sinceSeq: since, owned: ownedBy(sessionId) }),
           newUnattributed: unattributed(sessionId) - before,
           budgets: policy.budgets(),
@@ -3905,7 +4452,7 @@ function qaActTools(k) {
       name: "b4qa_screenshot",
       description: "Black 4 Plugin QA: a PNG of the verified surface in your run, drawn in-process. Only what b4qa_snapshot may read appears; secrets are scrubbed and images, video, frames and CSS backgrounds become grey placeholders. Costs one action. Where this Buzz cannot export the picture, it says so.",
       inputSchema: { type: "object", required: ["sessionId"], additionalProperties: false, properties: {
-        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel"] }, maxWidth: { type: "integer", minimum: 200, maximum: 1920 },
+        sessionId: { type: "string" }, scope: { enum: ["auto", "plugin", "channel", "panel", "dialog"] }, maxWidth: { type: "integer", minimum: 200, maximum: 1920 },
       } },
       async call(client, _context, args = {}) {
         const sessionId = args.sessionId;
@@ -3940,7 +4487,9 @@ function qaActTools(k) {
           return block(client, denied, {}, "screenshot");
         }
         mark("screenshot", "ran");
-        return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report, budgets: policy.budgets() }) };
+        return { data, type: "image/png", text: JSON.stringify({ ok: true, route: place.route, removed: report,
+          ...(report.embeddedViews ? { note: `${report.embeddedViews} live embedded view(s) show as grey boxes here. That is the screenshot, not a blank page: check them by eye.` } : {}),
+          budgets: policy.budgets() }) };
       },
     },
     {
@@ -3955,6 +4504,7 @@ function qaActTools(k) {
         if (!held.ok) return block(client, held.denied);
         const active = policy.session();
         if (active.mode === "ui") return block(client, "mode_forbids_chat");
+        if (!sameCommunity()) return block(client, "community_changed", {}, "chat_send");
         const text = String(args.text ?? "").trim();
         if (!text) return block(client, "text_required");
         if (/@\S/.test(text) || /nostr:(npub|nprofile)1/i.test(text)) return block(client, "mention_in_text", {}, "chat_send");
@@ -3970,7 +4520,7 @@ function qaActTools(k) {
           mentions: mentions.map((pubkey) => ({ pubkey })), grant: chatGrant(channelId, sender, mentions),
         }, options());
         if (!allowed.ok) return refuse(allowed);
-        const current = () => policy.holds(client, sessionId, options()).ok && chatGrant(channelId, sender, mentions).ok
+        const current = () => policy.holds(client, sessionId, options()).ok && sameCommunity() && chatGrant(channelId, sender, mentions).ok
           && mentions.every((key) => policy.settings().allowedTargetAgentPubkeys.includes(key))
           && String(client?.pubkey ?? client?.key ?? "").toLowerCase() === sender;
         let event;
@@ -3994,6 +4544,7 @@ function qaActTools(k) {
         const sessionId = args.sessionId;
         const held = policy.holds(client, sessionId, options());
         if (!held.ok) return refuse(held);
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         const active = policy.session();
         if (active.mode === "ui") return refuse({ denied: "mode_forbids_chat" });
         if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
@@ -4009,6 +4560,7 @@ function qaActTools(k) {
         // Ask again once the query is back: the caller, the viewer and the allowlist as they are now.
         const still = policy.holds(client, sessionId, options());
         if (!still.ok) return refuse(still);
+        if (!sameCommunity()) return refuse({ denied: "community_changed" });
         if (viewer() !== viewerBefore) return refuse({ denied: "viewer_changed" });
         if (channelKind(active.channelId) !== "channel") return refuse({ denied: "dm_blocked" });
         const nowAuthors = policy.settings().allowedTargetAgentPubkeys;
@@ -4033,7 +4585,9 @@ function qaActTools(k) {
 // drawn to a canvas. Where the webview refuses to export that canvas, the
 // tool says so instead of pretending.
 
-const QA_OPAQUE = new Set(["IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "IFRAME", "OBJECT", "EMBED", "SVG", "IMAGE"]);
+const QA_OPAQUE = new Set(["IMG", "PICTURE", "VIDEO", "AUDIO", "CANVAS", "IFRAME", "OBJECT", "EMBED", "WEBVIEW", "SVG", "IMAGE"]);
+/** Live pages drawn by another browser view: a screenshot can only show them as grey, never their content. */
+const QA_EMBEDDED = new Set(["IFRAME", "OBJECT", "EMBED", "WEBVIEW"]);
 const QA_DROP = new Set(["SCRIPT", "LINK", "STYLE", "SOURCE", "TRACK", "META", "NOSCRIPT", "TEMPLATE"]);
 const QA_CAPTURE_NODES = 4000;
 const QA_PLACEHOLDER = "#9ca3af";
@@ -4060,7 +4614,7 @@ function qaInlineStyle(style) {
  * styles inlined without any url(). `report` counts what was removed.
  */
 export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis.document, exclude = () => false, inlineStyles = true } = {}) {
-  const report = { excluded: 0, media: 0, secrets: 0, nodes: 0, truncated: false };
+  const report = { excluded: 0, media: 0, embeddedViews: 0, secrets: 0, nodes: 0, truncated: false };
   const view = doc?.defaultView;
   const copyOf = (orig) => {
     report.nodes += 1;
@@ -4076,10 +4630,13 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
     if (QA_DROP.has(tag)) return null;
     const box = orig.getBoundingClientRect?.() ?? { width: 0, height: 0 };
     const imageInput = tag === "INPUT" && String(orig.getAttribute?.("type") ?? "").toLowerCase() === "image";
-    if (QA_OPAQUE.has(tag) || imageInput) {
+    // Buzz draws live pages (review and report previews) as a div with data-browser-session under a native view.
+    const browserView = orig.getAttribute?.("data-browser-session") != null;
+    if (QA_OPAQUE.has(tag) || imageInput || browserView) {
       report.media += 1;
+      if (QA_EMBEDDED.has(tag) || browserView) report.embeddedViews += 1;
       const stand = doc.createElement("div");
-      stand.setAttribute("data-qa-placeholder", tag.toLowerCase());
+      stand.setAttribute("data-qa-placeholder", browserView ? "live-page" : tag.toLowerCase());
       // Keep where the media sat (position, flex, grid), so the grey box covers the same spot.
       const computed = view?.getComputedStyle?.(orig);
       const kept = inlineStyles ? qaInlineStyle(computed).css : "";
@@ -4098,13 +4655,13 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       if (style.css) copy.setAttribute("style", style.css);
     }
     // A text box built from contenteditable or role=textbox is scrubbed like an input.
-    if (isTextField(orig) && isSecretField(orig, doc)) {
+    if (isTextField(orig) && isSecretField(orig, fieldLabels(orig, doc, root, exclude))) {
       report.secrets += 1;
       copy.appendChild(doc.createTextNode("[REDACTED]"));
       return copy;
     }
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      const secret = isSecretField(orig, doc);
+      const secret = isSecretField(orig, fieldLabels(orig, doc, root, exclude));
       const raw = String(orig.value ?? "");
       const scrubbed = qaScrub(raw);
       if (secret || scrubbed !== raw) report.secrets += 1;
@@ -4113,10 +4670,26 @@ export function qaPrepareCapture(root, { doc = root?.ownerDocument ?? globalThis
       else copy.setAttribute("value", value);
       return copy;
     }
+    // foreignObject draws a scrolled box from its top: shift its content by the scroll so the picture matches the screen.
+    const scrolled = (orig.scrollTop ?? 0) > 0 || (orig.scrollLeft ?? 0) > 0;
+    let target = copy;
+    if (scrolled) {
+      target = doc.createElement("div");
+      target.setAttribute("data-qa-scroll", "");
+      // Keep the box's own layout (flex, grid, gaps) on the shifted wrapper, so its children lay out as on screen.
+      const computed = view?.getComputedStyle?.(orig);
+      const layout = inlineStyles && computed ? ["display", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-content", "gap", "row-gap", "column-gap",
+        "grid-template-columns", "grid-template-rows", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows"]
+        .map((name) => [name, computed.getPropertyValue?.(name)]).filter(([, value]) => value && value !== "normal" && !/url\(/i.test(value))
+        .map(([name, value]) => `${name}:${value}`).join(";") : "";
+      target.setAttribute("style", `${layout}${layout ? ";" : ""}min-width:100%;transform:translate(${-Math.round(orig.scrollLeft ?? 0)}px,${-Math.round(orig.scrollTop ?? 0)}px)`);
+      copy.setAttribute("style", `${copy.getAttribute?.("style") ?? ""};overflow:hidden`);
+      copy.appendChild(target);
+    }
     for (const child of [...(orig.childNodes ?? orig.children ?? [])]) {
       if (child.nodeType === 1 && (exclude(child) || child.getAttribute?.("aria-hidden") === "true" || child.hasAttribute?.("hidden"))) { report.excluded += 1; continue; }
       const next = copyOf(child);
-      if (next) copy.appendChild(next);
+      if (next) target.appendChild(next);
       if (report.truncated) break;
     }
     return copy;
@@ -4194,7 +4767,7 @@ export function qaAuditLine(entry) {
   return parts.filter(Boolean).join(" · ");
 }
 
-export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null } = {}) {
+export function qaDashboardPage(React, ui, policy, { coverage = () => null, usability = () => null, jobResult = () => null } = {}) {
   const { Page, PanelHeader, PanelBody, Stack, SectionTitle, Group, Row, Button, Badge, Tabs, EmptyState, Note } = ui;
   const h = React.createElement;
   return function PluginQaPage() {
@@ -4205,6 +4778,7 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
     const elevation = policy.elevation();
     const last = coverage();
     const seen = usability();
+    const lastJob = jobResult();
     const entries = qaFilterAudit(policy.audit(), filter).slice(0, 100);
     const stop = session ? h(Button, { variant: "destructive", size: "sm", onClick: () => policy.stop("stopped") }, "Stop & Restore") : null;
     return h(Page, { label: "Plugin QA", header: h(PanelHeader, { title: "Plugin QA", glyph: "radar", actions: stop }) },
@@ -4215,16 +4789,21 @@ export function qaDashboardPage(React, ui, policy, { coverage = () => null, usab
             session
               ? h(Group, null,
                   h(Row, { title: "Testing", description: session.targetPluginIds === "*" ? "Every plugin and Buzz screen except QA" : [].concat(session.targetPluginIds ?? session.targetPluginId).join(", "),
-                    trailing: h(Badge, { tone: session.elevated ? "neutral" : "success" }, session.elevated ? "Staff Elevated" : "Standard") }),
+                    trailing: h(Badge, { tone: session.elevated ? "neutral" : "success" }, session.elevated ? "Elevated" : "Standard") }),
+                  session.job ? h(Row, { title: "Job", description: `${session.job.title ?? session.job.id}: ${session.checkTotals.pass} pass, ${session.checkTotals.fail} fail, ${session.checkTotals.not_checked} not checked` }) : null,
                   h(Row, { title: "Mode", description: session.channelId ? `${session.mode} in ${session.channelId}` : session.mode }),
                   h(Row, { title: "Left", description: `${budgets.actionsRemaining} actions, ${budgets.chatTriggersRemaining} chat sends, ${budgets.dailyChatTriggersRemaining} sends today` }),
                   h(Row, { title: "Ends", description: clock(session.expiresAt) }),
                   h(Row, { title: "Stop", description: "Ends the run now and puts Buzz back where you were.", trailing: stop }))
-              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Staff Elevated Mode is on until ${clock(elevation.until)}.` : "An allowed agent starts a run with b4qa_session_start." })),
+              : h(EmptyState, { glyph: "radar", title: "No run in progress", description: elevation ? `Elevated Mode is on until ${clock(elevation.until)}. Clicking unclassified screens is ${elevation.unclassifiedActions ? "on" : "off"}.` : "An allowed agent starts a run with b4qa_session_start." })),
           last ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Last run" }),
             h(Group, null, ...Object.entries(last).map(([part, value]) => h(Row, { key: part, title: part[0].toUpperCase() + part.slice(1),
               trailing: h(Badge, { tone: value === "ran" ? "success" : "neutral" }, value.replace(/_/g, " ")) })))) : null,
+          lastJob?.job ? h(Stack, { gap: 4 },
+            h(SectionTitle, { title: "Job checks", subtitle: `${lastJob.job.title ?? lastJob.job.id}: ${lastJob.checkTotals?.pass ?? 0} pass, ${lastJob.checkTotals?.fail ?? 0} fail, ${lastJob.checkTotals?.not_checked ?? 0} not checked` }),
+            h(Group, null, ...lastJob.checks.map((check) => h(Row, { key: check.id, title: check.expect, description: check.evidence ?? undefined,
+              trailing: h(Badge, { tone: check.result === "pass" ? "success" : "neutral" }, check.result.replace(/_/g, " ")) })))) : null,
           seen ? h(Stack, { gap: 4 },
             h(SectionTitle, { title: "Usability", subtitle: `Last snapshot of ${seen.route?.pluginId ?? seen.route?.channelId ?? "the screen"} at ${clock(seen.at)}` }),
             h(Group, null,

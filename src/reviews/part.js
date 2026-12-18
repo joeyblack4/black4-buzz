@@ -92,7 +92,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     agents: services.agents ?? service("agents"),
     relay: services.relay ?? service("relay"),
     hosted: services.hosted ?? bridge.hosted,
-    storage: bridge.storage,
+    openReview: locator => store.open(locator, { fresh: true }),
     report: bridge.reportWake,
     // Decisions the person could still take now: the ones in the list they have open, without one saved already.
     moreToDecide: () => !store.queue || reviewShown(store.queue, { businessId: view.filter, assignee: view.assignee }).some((entry) => store.receipt(entry.id)?.state !== "saved"),
@@ -639,7 +639,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   /** Notes review links posted in a message so deciding them wakes the posting agent, without subscribing to store updates. */
   function ReviewWakerNote({ allUrls, message }) {
     React.useEffect(() => {
-      for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
+      for (const url of allUrls) waker.note(reviewLocator(url), message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     return null;
   }
@@ -648,7 +648,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     useStore();
     const link = useConnection();
     React.useEffect(() => {
-      for (const url of allUrls) waker.note(reviewLocator(url)?.assetId, message);
+      for (const url of allUrls) waker.note(reviewLocator(url), message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));

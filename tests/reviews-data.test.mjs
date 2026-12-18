@@ -159,6 +159,17 @@ test("a conflict reads the review again and offers its new state; a token near e
   await advance(8000);
   assert.equal(store.receipt(receipt.id).state, "conflict");
   assert.equal(store.receipt(receipt.id).code, "stale_review");
+  // A decision with the same verdict on a newer version cannot confirm the original receipt.
+  let revision = bakery();
+  const stale = data({ review: () => revision, decide_review_item: () => refusal("decision_exists") });
+  const original = await stale.store.open({ assetId: "rv_bakery", businessId: "business-crumb" });
+  const waiting = stale.store.propose({ review: original, item: original.items[0], verdict: "approved" });
+  const notifications = [];
+  stale.store.onDecided(saved => notifications.push(saved));
+  revision = bakery({ version: 2, decided: { hero: { id: "d-next", verdict: "approved" } } });
+  await stale.advance(8000);
+  assert.equal(stale.store.receipt(waiting.id).code, "stale_review");
+  assert.deepEqual(notifications, []);
   // A renewed token naming a version the person has not seen sends nothing.
   const second = data({ review: () => bakery({ version }) });
   version = 1;

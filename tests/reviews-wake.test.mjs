@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { freshPlugin, settle } from "./fakes.mjs";
 
-const { reviewData, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_FEED_SEEN_KEY, REVIEW_PLACES_KEY, REVIEW_UNDO_MS } = await freshPlugin();
+const { reviewData, reviewWaker, reviewWakeText, reviewCloudWakeText, reviewWakePlace, reviewWakeAgent, reviewWakeNamed, reviewBuzzPlaceMeta, reviewDecisionFeed, REVIEW_FEED_SEEN_KEY, REVIEW_UNDO_MS } = await freshPlugin();
 
 const OWNER = "a".repeat(64);
 const AGENT = "b".repeat(64);
@@ -18,14 +18,14 @@ const tool = (data, meta) => ({ structuredContent: { data }, content: [{ type: "
 
 /** A fictional review: a bakery's menu change with two items, decidable in the card. */
 function bakery() {
-  const item = (key) => ({ key, version: 1, title: `Change ${key}`, workType: "storefront_content", status: "awaiting_decision", decidable: true, decision: null,
+  const item = (key) => ({ key, version: 1, threadId: ROOT, producer: { agentKey: AGENT, verified: { agentKey: true } }, title: `Change ${key}`, workType: "storefront_content", status: "awaiting_decision", decidable: true, decision: null,
     card: { question: `Change the ${key}?` } });
   return { kind: "black4_review", businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", title: "Menu", version: 1,
     items: [item("hero"), item("price")], decideIn: "card" };
 }
 
 /** The store and the waker over a scripted MCP, fake agents and a manual clock. */
-function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], agents: known = [], wakeThrows = false, feed = null } = {}) {
+function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], agents: known = [], feed = null, linkedAsset = "rv_bakery", wakeThrows = false, rootChannel = "chan-ads", reviewOf = bakery, beforeRootRead } = {}) {
   let clock = 1_000_000;
   const timers = new Map();
   let serial = 0;
@@ -41,7 +41,7 @@ function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss
       return tool(answer);
     }
     if (name === "open_review") {
-      const value = bakery();
+      const value = reviewOf();
       const tokens = Object.fromEntries(value.items.map((item) => [item.key, { token: token(++minted), version: 1, expiresAt: new Date(clock + 15 * 60 * 1000).toISOString() }]));
       return tool(value, { decisionTokens: tokens, previews: {}, beforePreviews: {} });
     }
@@ -52,8 +52,9 @@ function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss
   const store = reviewData(call, { now: () => clock, setTimer, clearTimer });
   const wakes = [];
   const agents = { snapshot: () => ({ running, agents: known }), wake: (key, wake) => { if (wakeThrows) throw new Error("queue full"); wakes.push({ key, ...wake }); } };
-  const relay = { snapshot: () => ({ status: "ready", viewer: OWNER, origin: ORIGIN }) };
-  const waker = reviewWaker({ agents: () => agents, relay: () => relay, setTimer, clearTimer });
+  const session = { readRemote: async filters => { beforeRootRead?.(); if (filters[0].authors) return [{ id: ROOT, kind: 9, pubkey: AGENT, content: "https://app.black4.ai/r/" + linkedAsset, tags: [["h", rootChannel]] }]; return [{ id: ROOT, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] }]; } };
+  const relay = { snapshot: () => ({ status: "ready", session, viewer: OWNER, origin: ORIGIN }) };
+  const waker = reviewWaker({ openReview: locator => store.open(locator, { fresh: true }), agents: () => agents, relay: () => relay, setTimer, clearTimer });
   store.onDecided((saved) => waker.decided(saved));
   // The feed's cursor on this computer: a fake localStorage.
   const disk = new Map();
@@ -99,7 +100,7 @@ test("only the viewer's own agent, running here in this community, is woken", ()
 
 test("approving in Buzz wakes the agent that posted the review, in its thread, once for a bulk approval", async () => {
   const { waker, wakes, advance, decide } = rig();
-  waker.note("rv_bakery", posted());
+  waker.note({ assetId: "rv_bakery" }, posted());
   await decide("hero");
   await decide("price");
   await advance(REVIEW_UNDO_MS);
@@ -123,7 +124,7 @@ test("approving in Buzz wakes the agent that posted the review, in its thread, o
 
 test("Undo sends nothing and wakes nobody", async () => {
   const { store, waker, wakes, advance, decide } = rig();
-  waker.note("rv_bakery", posted());
+  waker.note({ assetId: "rv_bakery" }, posted());
   await decide("hero");
   store.undo(store.receipts()[0].id);
   await advance(REVIEW_UNDO_MS + 5000);
@@ -132,7 +133,7 @@ test("Undo sends nothing and wakes nobody", async () => {
 
 test("asking for changes passes their note on and asks for a new version", async () => {
   const { waker, wakes, decide, finish } = rig();
-  waker.note("rv_bakery", posted());
+  waker.note({ assetId: "rv_bakery" }, posted());
   await decide("hero", "changes_requested", "Keep rye on weekends.");
   await finish();
   assert.equal(wakes.length, 1);
@@ -144,7 +145,7 @@ test("asking for changes passes their note on and asks for a new version", async
 
 test("no wake for a review a person posted, an agent not running here, or a review never seen in a chat", async () => {
   for (const [label, setup] of [
-    ["a person posted it", (waker) => waker.note("rv_bakery", posted(OWNER))],
+    ["a person posted it", (waker) => waker.note({ assetId: "rv_bakery" }, posted(OWNER))],
     ["never seen in a chat", () => {}],
   ]) {
     const { waker, wakes, decide, finish } = rig();
@@ -154,7 +155,7 @@ test("no wake for a review a person posted, an agent not running here, or a revi
     assert.equal(wakes.length, 0, label);
   }
   const stopped = rig({ running: [] });
-  stopped.waker.note("rv_bakery", posted());
+  stopped.waker.note({ assetId: "rv_bakery" }, posted());
   await stopped.decide("hero");
   await stopped.finish();
   assert.equal(stopped.wakes.length, 0, "not running here");
@@ -163,7 +164,7 @@ test("no wake for a review a person posted, an agent not running here, or a revi
 test("an agent that stopped after its card showed is not woken, and a refused wake breaks nothing", async () => {
   const running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" }];
   const { waker, wakes, decide, store, finish } = rig({ running });
-  waker.note("rv_bakery", posted());
+  waker.note({ assetId: "rv_bakery" }, posted());
   running.length = 0;
   await decide("hero");
   await finish();
@@ -171,7 +172,7 @@ test("an agent that stopped after its card showed is not woken, and a refused wa
   assert.equal(store.receipts()[0].state, "saved");
 
   const refused = rig({ wakeThrows: true });
-  refused.waker.note("rv_bakery", posted());
+  refused.waker.note({ assetId: "rv_bakery" }, posted());
   await refused.decide("hero");
   await refused.finish();
   assert.equal(refused.store.receipts()[0].state, "saved", "the decision stands");
@@ -188,8 +189,8 @@ test("the wake's words: the reviewer's name, each item, and only the steps its v
 
 test("the same decision heard twice (a recheck after an unsure answer) wakes once", async () => {
   const { waker, wakes, advance } = rig();
-  waker.note("rv_bakery", posted());
-  const saved = { businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "hero", verdict: "approved", title: "Change the hero?",
+  waker.note({ assetId: "rv_bakery" }, posted());
+  const saved = { version: 1, wakeOrigin: { agent: AGENT, root: ROOT }, businessId: "business-crumb", businessName: "Crumb & Co", assetId: "rv_bakery", key: "hero", verdict: "approved", title: "Change the hero?",
     decision: { id: "d-hero", reviewer: "Pat" } };
   waker.decided(saved);
   await advance(1500);
@@ -198,6 +199,57 @@ test("the same decision heard twice (a recheck after an unsure answer) wakes onc
   assert.equal(wakes.length, 1);
 });
 
+test("a second thread showing the link leaves delivery in the recorded thread", async () => {
+  const { waker, wakes, decide, finish } = rig();
+  waker.note({ assetId: "rv_bakery" }, posted());
+  waker.note({ assetId: "rv_bakery" }, { ...posted(), threadRootId: MESSAGE, channelId: "chan-design" });
+  await decide("hero");
+  await finish();
+  assert.deepEqual(wakes.map(({ channel, root }) => [channel, root]), [["chan-ads", ROOT]]);
+});
+
+test("a saved decision needs the recorded thread in its current channel", async () => {
+  const { waker, wakes, store, decide, finish } = rig({ rootChannel: "chan-design" });
+  waker.note({ assetId: "rv_bakery" }, posted());
+  await decide("hero");
+  await finish();
+  assert.equal(wakes.length, 0);
+  assert.equal(store.receipts()[0].state, "saved");
+});
+
+test("absent or different author and thread records send no notification", async () => {
+  const { waker, wakes, advance } = rig();
+  waker.note({ assetId: "rv_bakery" }, posted());
+  for (const wakeOrigin of [null, { agent: OTHER, root: ROOT }, { agent: AGENT, root: MESSAGE }]) {
+    waker.decided({ version: 1, decision: { id: "d-hero" }, wakeOrigin, assetId: "rv_bakery", verdict: "approved" });
+    await advance(1500);
+  }
+  assert.equal(wakes.length, 0);
+});
+
+test("an older card or a customer card without an origin still saves the decision", async () => {
+  for (const missing of ["verified", "threadId"]) {
+    const review = bakery();
+    const item = review.items[0];
+    if (missing === "verified") item.producer.verified.agentKey = false;
+    else delete item.threadId;
+    const { store, waker, wakes, decide, finish } = rig({ reviewOf: () => review });
+    waker.note({ assetId: "rv_bakery" }, posted());
+    await decide("hero");
+    await finish();
+    assert.equal(store.receipts()[0].state, "saved");
+    assert.equal(wakes.length, 0);
+  }
+});
+
+test("an agent that stops during the thread lookup receives nothing", async () => {
+  const running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: ORIGIN }];
+  const { waker, wakes, decide, finish } = rig({ running, beforeRootRead: () => running.pop() });
+  waker.note({ assetId: "rv_bakery" }, posted());
+  await decide("hero");
+  await finish();
+  assert.equal(wakes.length, 0);
+});
 // ---- decisions made on another device: the server's feed -------------------
 
 test("start_review from an agent running here carries the review's Buzz place for the server; nothing for anyone else", () => {
@@ -236,7 +288,7 @@ test("a decision made here wakes once: saved locally, then heard from the feed (
   const feed = (args) => page([heard(8, { decisionId: "d-hero" })], { latestSeq: 8 });
   const local = rig({ feed });
   local.seed(7);
-  local.waker.note("rv_bakery", posted());
+  local.waker.note({ assetId: "rv_bakery" }, posted());
   await local.decide("hero");
   await local.finish();
   assert.equal(local.wakes.length, 1, "the local save woke it");
@@ -246,7 +298,7 @@ test("a decision made here wakes once: saved locally, then heard from the feed (
 
   const remote = rig({ feed });
   remote.seed(7);
-  remote.waker.note("rv_bakery", posted());
+  remote.waker.note({ assetId: "rv_bakery" }, posted());
   await remote.reader.poll();
   await remote.advance(1500);
   assert.equal(remote.wakes.length, 1, "heard first");
@@ -256,7 +308,13 @@ test("a decision made here wakes once: saved locally, then heard from the feed (
 });
 
 test("with none of the viewer's agents running here, the feed is never read and nothing wakes", async () => {
-  for (const [label, running] of [["no agent", []], ["someone else's agent", [{ key: OTHER, pubkey: OTHER, owner: OTHER, relay: "wss://crumb.communities.example" }]]]) {
+  const agent = { key: AGENT, pubkey: AGENT, owner: OWNER, relay: "wss://crumb.communities.example" };
+  for (const [label, running] of [
+    ["no agent", []],
+    ["missing public key", [{ ...agent, pubkey: undefined }]],
+    ["another community", [{ ...agent, relay: "wss://elsewhere.example" }]],
+    ["someone else's agent", [{ ...agent, owner: OTHER }]],
+  ]) {
     const { wakes, reader, feedCalls, cursor } = rig({ running, feed: () => page([heard(9)], { latestSeq: 9 }) });
     await reader.poll();
     assert.equal(feedCalls.length, 0, `${label}: no read`);
@@ -265,15 +323,13 @@ test("with none of the viewer's agents running here, the feed is never read and 
   }
 });
 
-test("a decision whose place names an agent not running here falls back to the viewer's agent of the review's producer or executor name", async () => {
+test("a local name can identify the verified publisher when the feed omits its key", async () => {
   const known = [{ name: "Crumb Agent", pubkey: AGENT, owner: OWNER }, { name: "Stranger", pubkey: OTHER, owner: OTHER }];
   const byProducer = rig({ agents: known, feed: () => page([heard(10, { buzz: { channel: "chan-ads", root: ROOT, agent: OTHER }, producerAgent: "crumb agent" })], { latestSeq: 10 }) });
   byProducer.seed(9);
   await byProducer.reader.poll();
   await byProducer.advance(1500);
-  assert.equal(byProducer.wakes.length, 1, "by producer name, case aside");
-  assert.equal(byProducer.wakes[0].key, AGENT);
-  assert.equal(byProducer.wakes[0].root, ROOT, "at the stored place");
+  assert.equal(byProducer.wakes.length, 0, "a name cannot replace a conflicting agent key");
 
   const byExecutor = rig({ agents: known, feed: () => page([heard(10, { buzz: { channel: "chan-ads", root: ROOT, agent: null }, producerAgent: "Nobody Here", executorAgent: "Crumb Agent" })], { latestSeq: 10 }) });
   byExecutor.seed(9);
@@ -287,7 +343,7 @@ test("a decision whose place names an agent not running here falls back to the v
   await nobody.advance(1500);
   assert.equal(nobody.wakes.length, 0, "someone else's agent is never woken");
   assert.equal(nobody.cursor(), 10, "but the decision is past");
-  assert.equal(reviewWakeNamed(known, [{ key: AGENT, pubkey: AGENT, owner: OWNER }], "Crumb Agent", OWNER, ORIGIN)?.key, AGENT);
+  assert.equal(reviewWakeNamed(known, [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: ORIGIN }], "Crumb Agent", OWNER, ORIGIN)?.key, AGENT);
   assert.equal(reviewWakeNamed(known, [], "Crumb Agent", OWNER, ORIGIN), null, "named but not running");
   assert.equal(reviewWakeNamed(known, [{ key: AGENT, pubkey: AGENT, owner: OWNER }], "", OWNER, ORIGIN), null);
 });
@@ -295,19 +351,35 @@ test("a decision whose place names an agent not running here falls back to the v
 test("without a stored place, the wake goes where this copy saw the review posted; with neither, nowhere", async () => {
   const seen = rig({ feed: () => page([heard(11, { buzz: { channel: null, root: null, agent: AGENT } })], { latestSeq: 11 }) });
   seen.seed(10);
-  seen.waker.note("rv_bakery", posted());
+  seen.waker.note({ assetId: "rv_bakery" }, posted());
   await seen.reader.poll();
   await seen.advance(1500);
   assert.equal(seen.wakes.length, 1);
   assert.equal(seen.wakes[0].root, ROOT);
   assert.equal(seen.wakes[0].channel, "chan-ads");
 
-  const unseen = rig({ feed: () => page([heard(11, { buzz: { channel: "chan-ads", root: null, agent: AGENT } })], { latestSeq: 11 }) });
+  const unseen = rig({ linkedAsset: "rv_other", feed: () => page([heard(11, { buzz: { channel: "chan-ads", root: null, agent: AGENT } })], { latestSeq: 11 }) });
   unseen.seed(10);
   await unseen.reader.poll();
   await unseen.advance(1500);
   assert.equal(unseen.wakes.length, 0);
   assert.equal(unseen.cursor(), 11);
+});
+
+test("a cross-device decision needs a matching Review link and verified version origin", async () => {
+  for (const options of [
+    { linkedAsset: "rv_other" },
+    { rootChannel: "another-channel" },
+    { reviewOf: () => ({ ...bakery(), items: [] }) },
+    { reviewOf: () => ({ ...bakery(), items: bakery().items.map(it => ({ ...it, producer: null })) }) },
+  ]) {
+    const r = rig({ ...options, feed: () => page([heard(7)]) });
+    r.seed(6);
+    await r.reader.poll();
+    await r.advance(1500);
+    assert.equal(r.wakes.length, 0);
+    assert.equal(r.cursor(), 7);
+  }
 });
 
 test("the first read only takes latestSeq as the cursor: decisions from before wake nobody", async () => {
@@ -354,14 +426,13 @@ test("an older server without the feed, or a refusal, is silently nothing: no wa
 
 const CLOUD_AGENT = "f".repeat(64);
 const CLOUD_AGENT_2 = "9".repeat(64);
-const TEAMMATE = "1".repeat(64);
 
-/** Harness with a fake Buzz native outbox, relay readRemote, profiles, and hosted-agent lookup. */
+/** Harness with a fake Buzz native outbox, relay readRemote and hosted-agent lookup. */
 function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cloud", businessId: "business-crumb", name: "Cloud Helper" }]]),
-  asyncHostLookup = false, profiles = new Map([[CLOUD_AGENT, { name: "Cloud Helper", isAgent: true }], [CLOUD_AGENT_2, { name: "Other Cloud Bot", isAgent: true }], [TEAMMATE, { name: "Sam", isAgent: false }]]),
-  origin = ORIGIN, outboxSupports = true, disk = new Map(), reviewBuzz = null,
+  asyncHostLookup = false,
+  origin = ORIGIN, outboxSupports = true, reviewBuzz = null, threadId = ROOT, rootChannel = "chan-ads",
   producer = { agent: "Cloud Helper", agentKey: CLOUD_AGENT, verified: { person: true, agentKey: true } },
-  executorAgent = null, relayEvents = [] } = {}) {
+  executorAgent = null, relayEvents = [], roots = [ROOT] } = {}) {
   let clock = 2_000_000;
   let more = false; // whether the person still has decisions in front of them
   const timers = new Map();
@@ -375,7 +446,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
       const base = bakery();
       const value = {
         ...base,
-        items: base.items.map((item) => ({ ...item, ...(producer ? { producer } : {}), ...(executorAgent ? { executorAgent } : {}) })),
+        items: base.items.map((item) => ({ ...item, producer, threadId, ...(executorAgent ? { executorAgent } : {}) })),
         ...(reviewBuzz ? { buzz: reviewBuzz } : {}),
       };
       const tokens = Object.fromEntries(value.items.map((item) => [item.key, { token: token(++minted), version: 1, expiresAt: new Date(clock + 15 * 60 * 1000).toISOString() }]));
@@ -391,10 +462,10 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
   const acknowledged = [];
   let seq = 0;
   const session = {
-    profiles: { snapshot: () => profiles },
     readRemote: async (filters) => {
       readRemoteCalls.push(filters);
-      return relayEvents;
+      if (filters[0].authors) return relayEvents;
+      return roots.filter(root => filters[0].ids.includes(root)).map(id => ({ id, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] }));
     },
     outbox: {
       supports: (kind) => outboxSupports && kind === 9,
@@ -411,15 +482,13 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
   };
   const agents = { snapshot: () => ({ running, agents: [] }), wake: (key, wake) => { wakes.push({ key, ...wake }); } };
   let currentOrigin = origin;
-  const relay = { snapshot: () => ({ status: "ready", viewer: OWNER, origin: currentOrigin, session }) };
+  let currentSession = session;
+  const relay = { snapshot: () => ({ status: "ready", viewer: OWNER, origin: currentOrigin, session: currentSession }) };
   const hosted = {
     hostOf: (pk) => (asyncHostLookup ? null : (hostedMap.get(String(pk ?? "").toLowerCase()) ?? null)),
     ensureHostOf: async (pk) => hostedMap.get(String(pk ?? "").toLowerCase()) ?? null,
-    hostedAgents: () => (asyncHostLookup ? new Map() : new Map(hostedMap)),
-    ensureHostedAgents: async () => new Map(hostedMap),
   };
-  const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value) };
-  const waker = reviewWaker({ agents: () => agents, relay: () => relay, hosted, storage: () => storage, setTimer, clearTimer, now: () => clock, moreToDecide: () => more });
+  const waker = reviewWaker({ agents: () => agents, relay: () => relay, hosted, setTimer, clearTimer, now: () => clock, moreToDecide: () => more });
   store.onDecided((saved) => waker.decided(saved));
   const advance = async (ms) => {
     clock += ms;
@@ -432,12 +501,12 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
     assert.ok(store.propose({ review, item, verdict, feedback }), `proposed ${key}`);
   };
   const finish = async () => { await advance(REVIEW_UNDO_MS); await advance(1500); };
-  return { store, waker, wakes, sent, acknowledged, readRemoteCalls, advance, decide, finish, disk, setOrigin: (next) => { currentOrigin = next; }, setMore: (next) => { more = next; } };
+  return { store, waker, wakes, sent, acknowledged, readRemoteCalls, advance, decide, finish, setOrigin: (next) => { currentOrigin = next; }, replaceSession: () => { currentSession = { ...session }; }, setMore: (next) => { more = next; } };
 }
 
 test("cloud agent bulk approval sends one short batched kind-9 reply with NIP-10 reply tag in the review thread", async () => {
   const { waker, wakes, sent, acknowledged, advance, decide } = cloudRig();
-  waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  waker.note({ assetId: "rv_bakery" }, { ...posted(CLOUD_AGENT), agentEnvelope: true });
   await decide("hero");
   await decide("price");
   await advance(REVIEW_UNDO_MS);
@@ -454,15 +523,20 @@ test("cloud agent bulk approval sends one short batched kind-9 reply with NIP-10
   assert.match(sent[0].content, /Change the price\?/);
 });
 
+function queueCloudDecision(rig, n, root = ROOT) {
+  const assetId = `rv_${n}`;
+  rig.waker.note({ assetId }, { ...posted(CLOUD_AGENT), threadRootId: root });
+  rig.waker.decided({ businessId: "business-crumb", assetId, version: 1, key: "hero", title: `Change ${n}`, verdict: "approved",
+    decision: { id: `d-${n}` }, wakeOrigin: { agent: CLOUD_AGENT, root } });
+}
+
 test("deciding one after another sends a cloud agent one message, once the person pauses, and soon after the last one", async () => {
-  const saved = (n, root = ROOT) => ({ businessId: "business-crumb", assetId: `rv_${n}`, key: "hero", title: `Change ${n}`, verdict: "approved", decision: { id: `d-${n}` },
-    producerAgent: "Cloud Helper", producerKey: CLOUD_AGENT, buzz: { agent: CLOUD_AGENT, channel: "chan-ads", root } });
   const rig = cloudRig();
   rig.setMore(true);
-  for (let n = 1; n <= 4; n++) { rig.waker.decided(saved(n)); await rig.advance(0); await rig.advance(15_000); }
+  for (let n = 1; n <= 4; n++) { queueCloudDecision(rig, n); await rig.advance(0); await rig.advance(15_000); }
   assert.equal(rig.sent.length, 0, "still going");
   rig.setMore(false);
-  rig.waker.decided(saved(5)); await rig.advance(0);
+  queueCloudDecision(rig, 5); await rig.advance(0);
   await rig.advance(0);
   await rig.advance(1500);
   assert.equal(rig.sent.length, 1, "the last one sends them without the wait");
@@ -471,43 +545,49 @@ test("deciding one after another sends a cloud agent one message, once the perso
   // A pause of 20 seconds sends them, with more still to decide; someone who never pauses waits 90 seconds at most.
   const paused = cloudRig();
   paused.setMore(true);
-  paused.waker.decided(saved(1)); await paused.advance(0);
+  queueCloudDecision(paused, 1); await paused.advance(0);
   await paused.advance(19_000);
   assert.equal(paused.sent.length, 0);
   await paused.advance(1000);
   assert.equal(paused.sent.length, 1);
   const steady = cloudRig();
   steady.setMore(true);
-  for (let n = 1; n <= 10; n++) { steady.waker.decided(saved(n)); await steady.advance(0); await steady.advance(10_000); }
+  for (let n = 1; n <= 10; n++) { queueCloudDecision(steady, n); await steady.advance(0); await steady.advance(10_000); }
   assert.equal(steady.sent.length, 1, "told within 90 seconds");
   assert.match(steady.sent[0].content, /Approved 9 items/);
+});
 
-  // Reviews posted in several threads of a channel are still one message, and it says where the answers go.
-  const threads = cloudRig();
-  threads.waker.decided(saved(1)); await threads.advance(0);
-  threads.waker.decided(saved(2, "c".repeat(64))); await threads.advance(0);
+test("cloud replies for one publisher in two verified threads contain only that thread's decisions", async () => {
+  const otherRoot = "c".repeat(64);
+  const threads = cloudRig({ roots: [ROOT, otherRoot] });
+  queueCloudDecision(threads, 1);
+  queueCloudDecision(threads, 2, otherRoot);
+  await threads.advance(0);
   await threads.advance(1500);
-  await threads.advance(1500);
-  assert.equal(threads.sent.length, 1);
-  assert.match(threads.sent[0].content, /report each back where you posted it\.$/);
+  assert.equal(threads.sent.length, 2);
+  for (const [n, root] of [[1, ROOT], [2, otherRoot]]) {
+    const reply = threads.sent.find(event => event.tags.some(tag => tag[0] === "e" && tag[1] === root));
+    assert.deepEqual(reply.tags, [["h", "chan-ads"], ["e", root, "", "reply"], ["p", CLOUD_AGENT]]);
+    assert.match(reply.content, new RegExp(`Approved “Change ${n}”`));
+    assert.doesNotMatch(reply.content, new RegExp(`Change ${3 - n}`));
+  }
 });
 
 test("a message being held back is sent when Buzz closes or the plugin stops, and waits for its own community", async () => {
-  const saved = { businessId: "business-crumb", assetId: "rv_1", key: "hero", title: "Change 1", verdict: "approved", decision: { id: "d-1" }, producerAgent: "Cloud Helper", producerKey: CLOUD_AGENT,
-    buzz: { agent: CLOUD_AGENT, channel: "chan-ads", root: ROOT } };
   for (const end of ["flush", "dispose"]) {
     const rig = cloudRig();
     rig.setMore(true);
-    rig.waker.decided(saved); await rig.advance(0);
+    queueCloudDecision(rig, 1); await rig.advance(0);
     await rig.advance(1000);
     rig.waker[end]();
+    await settle();
     assert.equal(rig.sent.length, 1, end);
     await rig.advance(60_000);
     assert.equal(rig.sent.length, 1, `${end}: never twice`);
   }
   const away = cloudRig();
   away.setMore(true);
-  away.waker.decided(saved); await away.advance(0);
+  queueCloudDecision(away, 1); await away.advance(0);
   await away.advance(1000);
   away.setOrigin("wss://elsewhere.example");
   await away.advance(40_000);
@@ -517,6 +597,18 @@ test("a message being held back is sent when Buzz closes or the plugin stops, an
   assert.equal(away.sent.length, 1);
 });
 
+test("closing during a relay check cannot send a decision after the session changes", async () => {
+  for (const end of ["flush", "dispose"]) {
+    const rig = cloudRig();
+    queueCloudDecision(rig, 1);
+    await rig.advance(0);
+    rig.waker[end]();
+    rig.replaceSession();
+    await settle();
+    assert.equal(rig.sent.length, 0, end);
+  }
+});
+
 test("cloud wake never double-wakes a local agent running here or on another person's desktop", async () => {
   // Another person's local desktop agent (not running here AND not on a cloud/hardware host).
   const peerLocal = cloudRig({
@@ -524,7 +616,7 @@ test("cloud wake never double-wakes a local agent running here or on another per
     hostedMap: new Map(),
     producer: { agent: "Mac Helper", agentKey: AGENT, verified: { person: true, agentKey: true } },
   });
-  peerLocal.waker.note("rv_bakery", { ...posted(AGENT), agentEnvelope: true });
+  peerLocal.waker.note({ assetId: "rv_bakery" }, { ...posted(AGENT), agentEnvelope: true });
   await peerLocal.decide("hero");
   await peerLocal.finish();
   assert.equal(peerLocal.wakes.length, 0);
@@ -536,7 +628,7 @@ test("cloud wake never double-wakes a local agent running here or on another per
     hostedMap: new Map([[AGENT, { kind: "cloud", businessId: "business-crumb", name: "Local Helper" }]]),
     producer: { agent: "Local Helper", agentKey: AGENT, verified: { person: true, agentKey: true } },
   });
-  localHere.waker.note("rv_bakery", posted(AGENT));
+  localHere.waker.note({ assetId: "rv_bakery" }, posted(AGENT));
   await localHere.decide("hero");
   await localHere.finish();
   assert.equal(localHere.wakes.length, 1, "local IPC wake fires");
@@ -545,7 +637,7 @@ test("cloud wake never double-wakes a local agent running here or on another per
 
 test("cloud wake resolves asynchronously when the host list finishes loading after approval", async () => {
   const { waker, sent, decide, finish } = cloudRig({ asyncHostLookup: true });
-  waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  waker.note({ assetId: "rv_bakery" }, { ...posted(CLOUD_AGENT), agentEnvelope: true });
   await decide("hero");
   await finish();
   assert.equal(sent.length, 1);
@@ -560,10 +652,12 @@ test("a second cloud agent quoting the review link never hijacks the wake, misma
   ]);
   const r = cloudRig({ hostedMap: bothHosted });
   // Original cloud agent posts the review in #chan-ads.
-  r.waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  r.waker.note({ assetId: "rv_bakery" }, { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  // The original publisher also shared this asset in a different thread.
+  r.waker.note({ assetId: "rv_bakery" }, { ...posted(CLOUD_AGENT), channelId: "chan-other", threadRootId: MESSAGE });
   // A second cloud agent posts the same link later in a completely different channel.
   const otherRoot = "8".repeat(64);
-  r.waker.note("rv_bakery", { id: otherRoot, channelId: "chan-other", authorId: CLOUD_AGENT_2, threadRootId: otherRoot, content: "https://app.black4.ai/r/rv_bakery", agentEnvelope: true });
+  r.waker.note({ assetId: "rv_bakery" }, { id: otherRoot, channelId: "chan-other", authorId: CLOUD_AGENT_2, threadRootId: otherRoot, content: "https://app.black4.ai/r/rv_bakery", agentEnvelope: true });
   // Reviewer leaves a private note.
   await r.decide("hero", "changes_requested", "Confidential margin target is 42%.");
   await r.finish();
@@ -574,53 +668,34 @@ test("a second cloud agent quoting the review link never hijacks the wake, misma
 
   // Only the second cloud agent posted the link, never the actual producer -> sends nothing.
   const wrongPoster = cloudRig({ hostedMap: bothHosted });
-  wrongPoster.waker.note("rv_bakery", { id: otherRoot, channelId: "chan-other", authorId: CLOUD_AGENT_2, threadRootId: otherRoot, content: "https://app.black4.ai/r/rv_bakery", agentEnvelope: true });
+  wrongPoster.waker.note({ assetId: "rv_bakery" }, { id: otherRoot, channelId: "chan-other", authorId: CLOUD_AGENT_2, threadRootId: otherRoot, content: "https://app.black4.ai/r/rv_bakery", agentEnvelope: true });
   await wrongPoster.decide("hero");
   await wrongPoster.finish();
   assert.equal(wrongPoster.sent.length, 0, "never wakes a cloud agent that does not match the review's producer or executor");
 
   // Review with no recorded producer or executor -> sends nothing.
   const unattributed = cloudRig({ producer: null });
-  unattributed.waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  unattributed.waker.note({ assetId: "rv_bakery" }, { ...posted(CLOUD_AGENT), agentEnvelope: true });
   await unattributed.decide("hero");
   await unattributed.finish();
   assert.equal(unattributed.sent.length, 0, "never guesses when review records neither producer nor executor");
 
-  // Review handed off to an executor by name (no producerKey) -> wakes only the matching hosted executor.
+  // A name-only handoff has no verified recipient key.
   const handedOff = cloudRig({
     hostedMap: bothHosted,
     producer: { agent: "Cloud Helper", agentKey: null, verified: { person: true, agentKey: false } },
     executorAgent: "Other Cloud Bot",
   });
-  handedOff.waker.note("rv_bakery", { id: otherRoot, channelId: "chan-other", authorId: CLOUD_AGENT_2, threadRootId: otherRoot, content: "https://app.black4.ai/r/rv_bakery", agentEnvelope: true });
+  handedOff.waker.note({ assetId: "rv_bakery" }, { id: otherRoot, channelId: "chan-other", authorId: CLOUD_AGENT_2, threadRootId: otherRoot, content: "https://app.black4.ai/r/rv_bakery", agentEnvelope: true });
   await handedOff.decide("hero");
   await handedOff.finish();
-  assert.equal(handedOff.sent.length, 1);
-  assert.deepEqual(handedOff.sent[0].tags, [["h", "chan-other"], ["e", otherRoot, "", "reply"], ["p", CLOUD_AGENT_2]]);
+  assert.equal(handedOff.sent.length, 0);
 });
 
-test("Reviews-tab approvals use persisted places (scoped to community) or look up the agent's post on the relay", async () => {
-  const disk = new Map();
-  const firstSession = cloudRig({ disk });
-  firstSession.waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
-  assert.ok(disk.has(REVIEW_PLACES_KEY), "place persisted across reloads");
-
-  // Fresh session after reload: approving from Reviews tab without opening chat still wakes in the same community.
-  const reloaded = cloudRig({ disk });
-  await reloaded.decide("hero");
-  await reloaded.finish();
-  assert.equal(reloaded.sent.length, 1);
-  assert.deepEqual(reloaded.sent[0].tags, [["h", "chan-ads"], ["e", ROOT, "", "reply"], ["p", CLOUD_AGENT]]);
-
-  // Different community origin never reuses a place seen in another community.
-  const otherCommunity = cloudRig({ disk, origin: "https://other.communities.example" });
-  await otherCommunity.decide("hero");
-  await otherCommunity.finish();
-  assert.equal(otherCommunity.sent.length, 0);
-
-  // Never seen in chat on this device: looks up the producer agent's own kind-9 post on the relay.
+test("a fresh device recovers the verified cloud publisher's Review post in the recorded thread", async () => {
   const relayPostId = "7".repeat(64);
   const viaRelay = cloudRig({
+    rootChannel: "chan-ops",
     relayEvents: [
       { id: "6".repeat(64), kind: 9, pubkey: CLOUD_AGENT, created_at: 100, tags: [["h", "chan-ops"]], content: "https://app.black4.ai/r/rv_other" },
       { id: relayPostId, kind: 9, pubkey: CLOUD_AGENT, created_at: 200, tags: [["h", "chan-ops"], ["e", ROOT, "", "reply"]], content: "Ready for you: https://app.black4.ai/r/rv_bakery?card=1" },
@@ -628,16 +703,58 @@ test("Reviews-tab approvals use persisted places (scoped to community) or look u
   });
   await viaRelay.decide("hero");
   await viaRelay.finish();
-  assert.equal(viaRelay.readRemoteCalls.length, 1);
-  assert.deepEqual(viaRelay.readRemoteCalls[0], [{ kinds: [9], authors: [CLOUD_AGENT], limit: 50 }]);
+  assert.equal(viaRelay.readRemoteCalls.length, 2);
+  assert.deepEqual(viaRelay.readRemoteCalls[0][1]["#e"], [ROOT]);
   assert.equal(viaRelay.sent.length, 1);
   assert.deepEqual(viaRelay.sent[0].tags, [["h", "chan-ops"], ["e", ROOT, "", "reply"], ["p", CLOUD_AGENT]]);
 });
 
+test("cloud replies need the decided version, verified recipient and original channel and thread", async () => {
+  const post = { id: MESSAGE, kind: 9, pubkey: CLOUD_AGENT, tags: [["h", "chan-ads"], ["e", ROOT, "", "root"]],
+    content: "https://app.black4.ai/r/rv_bakery" };
+  for (const [reason, options] of [
+    ["different version", { relayEvents: [{ ...post, content: post.content + "?v=2" }] }],
+    ["different item", { relayEvents: [{ ...post, content: post.content + "?item=price" }] }],
+    ["different publisher", { relayEvents: [{ ...post, pubkey: CLOUD_AGENT_2 }] }],
+    ["unsigned publisher", { producer: { agentKey: CLOUD_AGENT, verified: { agentKey: false } } }],
+    ["different executor", { executorAgent: "Other Cloud Bot" }],
+    ["different host business", { hostedMap: new Map([[CLOUD_AGENT, { kind: "cloud", businessId: "business-other" }]]) }],
+    ["missing thread", { threadId: null }],
+    ["different thread", { threadId: MESSAGE }],
+    ["different channel", { rootChannel: "chan-other" }],
+    ["ambiguous channel", { relayEvents: [{ ...post, tags: [...post.tags, ["h", "chan-other"]] }] }],
+    ["unconfirmed server hint", { reviewBuzz: { agent: CLOUD_AGENT, root: ROOT, channel: "chan-ads" }, relayEvents: [] }],
+  ]) {
+    const r = cloudRig({ relayEvents: [post], ...options });
+    await r.decide("hero");
+    await r.finish();
+    assert.equal(r.store.receipts()[0].state, "saved", reason);
+    assert.equal(r.sent.length, 0, reason);
+  }
+});
+
+test("a verified hardware publisher can receive its explicitly assigned decision", async () => {
+  const r = cloudRig({ executorAgent: "Hardware Helper", hostedMap: new Map([[CLOUD_AGENT, { kind: "hardware", name: "Hardware Helper" }]]) });
+  r.waker.note({ assetId: "rv_bakery", version: 1, itemKey: "hero", businessId: "business-crumb" }, posted(CLOUD_AGENT));
+  await r.decide("hero");
+  await r.finish();
+  assert.equal(r.sent.length, 1);
+  assert.deepEqual(r.sent[0].tags, [["h", "chan-ads"], ["e", ROOT, "", "reply"], ["p", CLOUD_AGENT]]);
+});
+
+test("switching communities during the batch cancels the visible reply", async () => {
+  const r = cloudRig();
+  r.waker.note({ assetId: "rv_bakery" }, posted(CLOUD_AGENT));
+  await r.decide("hero");
+  await r.advance(REVIEW_UNDO_MS);
+  r.setOrigin("https://other.communities.example");
+  await r.advance(1500);
+  assert.equal(r.sent.length, 0);
+});
+
 test("recovery key is derived from decision IDs (never restarts at :1 across reloads)", async () => {
-  const disk = new Map();
-  const run1 = cloudRig({ disk });
-  run1.waker.note("rv_bakery", { ...posted(CLOUD_AGENT), agentEnvelope: true });
+  const run1 = cloudRig();
+  run1.waker.note({ assetId: "rv_bakery" }, { ...posted(CLOUD_AGENT), agentEnvelope: true });
   await run1.decide("hero");
   await run1.finish();
   assert.equal(run1.sent.length, 1);
@@ -645,7 +762,8 @@ test("recovery key is derived from decision IDs (never restarts at :1 across rel
   assert.match(key1, /^black4-review-wake:.*d-hero/);
 
   // Simulated reload: approving a different item in the same thread gets a distinct recovery key.
-  const run2 = cloudRig({ disk });
+  const run2 = cloudRig();
+  run2.waker.note({ assetId: "rv_bakery" }, posted(CLOUD_AGENT));
   await run2.decide("price");
   await run2.finish();
   assert.equal(run2.sent.length, 1);

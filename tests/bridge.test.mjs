@@ -47,10 +47,11 @@ async function harness(t, options = {}) {
   const ctx = {
     react: { createElement: h, useState: (v) => [typeof v === "function" ? v() : v, () => {}], useEffect: () => {}, useLayoutEffect: () => {}, useRef: (v) => ({ current: v }), useId: (() => { let n = 0; return () => `id-${++n}`; })(), Component: class {} },
     agents: {
-      snapshot: () => ({ running: [{ key: "agent", relay: "wss://example.test" }] }),
+      snapshot: () => ({ running: options.running ?? [{ key: "agent", relay: "wss://example.test" }] }),
       addTool: (tool) => { registered.set(tool.name, tool); return () => registered.delete(tool.name); },
       register: () => {},
     },
+    relay: options.relay,
     settingsCards: { register: (value) => { card = value; } },
     pages: { register: (value) => { if (value.id === "reviews") page = value; } },
     panels: { register: (value) => { panel = value; } },
@@ -560,12 +561,18 @@ test("an unchanged queue still checks for decisions an agent is waiting on", asy
   const real = globalThis.setTimeout, minute = [];
   globalThis.setTimeout = (fn, ms, ...rest) => (ms === 60_000 ? (minute.push(fn), 0) : real(fn, ms, ...rest));
   t.after(() => { globalThis.setTimeout = real; });
-  const app = await harness(t, { client: clientReads() });
+  const viewer = "1".repeat(64);
+  const session = { readRemote: async () => [] };
+  const relay = { snapshot: () => ({ status: "ready", viewer, origin: "https://example.test", session }), subscribe: () => () => {} };
+  const running = [{ key: "agent", pubkey: "2".repeat(64), owner: viewer, relay: "wss://example.test" }];
+  const seen = [];
+  const app = await harness(t, { client: clientReads({ seen }), relay, running });
   await settle();
   const asked = () => calls(app.mcp, "tools/call").filter((call) => JSON.stringify(call.params).includes("review_decision_feed")).length;
   const before = asked();
   assert.ok(before > 0, "read with the first queue");
   minute.splice(0).forEach((fn) => fn()); await settle();
+  assert.ok(seen.some(request => new URL(request.url).pathname.endsWith("/queue") && request.headers["If-None-Match"] === "one"));
   assert.equal(asked(), before + 1, "and again when the next poll answers 304");
 });
 

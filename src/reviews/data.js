@@ -1479,24 +1479,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
   };
   /** Tells each decision listener a decision this copy sent is saved. */
   const announce = (receipt, decision) => {
-    const cached = reviews.get(reviewAssetKey(receipt.businessId, receipt.assetId))?.data;
-    const item = cached?.items?.find((entry) => entry.key === receipt.key);
-    const buzz = item?.buzz ?? cached?.buzz ?? decision?.buzz ?? null;
-    const producer = item?.producer ?? cached?.producer ?? null;
-    const producerKey = producer?.verified?.agentKey === true && typeof producer?.agentKey === "string"
-      ? producer.agentKey.toLowerCase() : null;
-    const producerAgent = (typeof producer?.agent === "string" && producer.agent.trim())
-      || (typeof cached?.producerAgent === "string" && cached.producerAgent.trim()) || null;
-    const executorAgent = (typeof item?.executorAgent === "string" && item.executorAgent.trim())
-      || (typeof cached?.executorAgent === "string" && cached.executorAgent.trim()) || null;
-    const saved = {
-      businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
-      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, decision,
-      ...(buzz && typeof buzz === "object" ? { buzz } : {}),
-      ...(producerKey ? { producerKey } : {}),
-      ...(producerAgent ? { producerAgent } : {}),
-      ...(executorAgent ? { executorAgent } : {}),
-    };
+    const saved = { businessId: receipt.businessId, businessName: receipt.businessName, assetId: receipt.assetId, key: receipt.key,
+      verdict: receipt.verdict, feedback: receipt.feedback, title: receipt.title, version: receipt.version, wakeOrigin: receipt.wakeOrigin, decision };
     for (const listener of [...decisionListeners]) { try { listener(saved); } catch {} }
   };
   /** Reads the review again and settles a receipt from the item's own decision. */
@@ -1509,15 +1493,15 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       item = data.items?.find((entry) => entry.key === receipt.key);
     } catch {}
     if (disposed || !receipts.get(id)) return; // undone or cleared meanwhile
+    if (item && item.version !== receipt.version) {
+      setReceipt(id, { ...receipt, state: "conflict", code: "stale_review", message: "A newer version arrived. Read it, then decide again." });
+      return;
+    }
     if (item?.decision) {
       const mine = item.decision.verdict === receipt.verdict;
       setReceipt(id, { ...receipt, state: mine ? "saved" : "conflict", decision: item.decision,
         message: mine ? "" : "Someone else decided this item first." });
-      if (mine) { decided(receipt, item.decision); announce(receipt, item.decision); }
-      return;
-    }
-    if (item && item.version !== receipt.version) {
-      setReceipt(id, { ...receipt, state: "conflict", code: "stale_review", message: "A newer version arrived. Read it, then decide again." });
+      if (mine) { decided(receipt, item.decision); announce({ ...receipt, feedback: item.decision.feedback ?? "" }, item.decision); }
       return;
     }
     setReceipt(id, { ...receipt, ...fallback });
@@ -1597,7 +1581,10 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
       return;
     }
     const decision = data?.decision;
-    if (!decision || decision.itemKey !== receipt.key || decision.verdict !== receipt.verdict) {
+    if (!decision || decision.itemKey !== receipt.key || decision.verdict !== receipt.verdict
+      || (decision.version != null && decision.version !== receipt.version)
+      || (decision.businessId != null && decision.businessId !== receipt.businessId)
+      || (decision.assetId != null && decision.assetId !== receipt.assetId)) {
       setReceipt(id, { ...receipt, state: "unknown", message: "Checking whether it saved…" });
       return settle(id, { state: "unknown", message: "Couldn't confirm it saved." });
     }
@@ -1627,7 +1614,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (!canDecide(review, item)) return null;
     const note = String(feedback ?? "").trim().slice(0, 8000);
     if (verdict !== "approved" && !note) return null;
-    const receipt = { id, state: "pending", verdict, feedback: note, businessId: review.businessId, businessName: review.businessName, assetId: review.assetId,
+    const wakeOrigin = item.producer?.verified?.agentKey === true
+      ? { agent: item.producer.agentKey, root: item.threadId, executor: item.executorAgent ?? review.executorAgent,
+          buzz: item.buzz ?? review.buzz }
+      : null;
+    const receipt = { id, wakeOrigin, state: "pending", verdict, feedback: note, businessId: review.businessId, businessName: review.businessName, assetId: review.assetId,
       key: item.key, version: item.version, title: item.card?.question || item.title, deadline: now() + undoMs, message: "" };
     clearTimer(timers.get(id));
     timers.set(id, setTimer(() => { timers.delete(id); enqueue(id); }, undoMs));

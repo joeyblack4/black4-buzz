@@ -1,22 +1,67 @@
 name: Merge attribution
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Merged main pull request to reconcile
+        required: true
+        type: string
 permissions: {}
-concurrency:
-  group: merge-attribution-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
 jobs:
-  record:
-    if: github.event.pull_request.merged
+  discover:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.find.outputs.numbers }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find pull requests merged to main
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ github.event.before }}
+          PR_NUMBER: ${{ inputs.number }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+            echo "numbers=[$PR_NUMBER]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          commits=$(git rev-list --first-parent "$PREVIOUS..$GITHUB_SHA")
+          for commit in $commits; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$commit/pulls?per_page=100" \
+              --jq ".[] | select(.base.ref == \"main\" and .merged_at != null and .merge_commit_sha == \"$commit\") | .number"
+          done > "$RUNNER_TEMP/merged-pulls"
+          numbers=$(jq -nRc '[inputs | select(length > 0) | tonumber] | unique' "$RUNNER_TEMP/merged-pulls")
+          echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
+
+  record:
+    needs: discover
+    if: needs.discover.outputs.numbers != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        number: ${{ fromJSON(needs.discover.outputs.numbers) }}
+    concurrency:
+      group: merge-attribution-${{ matrix.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
       pull-requests: write
     steps:
-      # Use the trusted base commit and read PR fields as data through the API.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -24,4 +69,4 @@ jobs:
       - run: node scripts/pr-attribution.mjs "$PR_NUMBER" --publish
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ matrix.number }}

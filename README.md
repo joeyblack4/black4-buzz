@@ -394,10 +394,13 @@ offers everything these plugins use; red on the release means do not update
 Buzz yet.
 
 Core has two destinations. **Staging** is where the team tries a change in Buzz.
-**Production** is what customers use. When a Core change lands on `main`, Linux
-and Windows checks run, then the [workflow](.github/workflows/promote-stable.yml)
-publishes a staging link in the run summary. After live verification and
-approval, promote that same download to production. See the
+**Production** is what customers use. When a Core change lands on `main` (no human
+PR review required), Linux and Windows checks run, then the
+[workflow](.github/workflows/promote-stable.yml) publishes a staging link in the
+run summary. After live verification and 1 independent agent review, promote that
+same download to production (urgent hotfixes ship directly via
+[hotfix-stable.yml](.github/workflows/hotfix-stable.yml) without waiting on
+staging or pre-promotion review). See the
 [release steps](docs/managed-plugin-releases.md#release-a-plugin-change).
 
 ### Legacy: direct SSH to a machine's agentctl

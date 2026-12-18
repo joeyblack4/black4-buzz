@@ -80,13 +80,15 @@ to trust its signer.
    or a machine-only promotion, run **Core staging and production** on
    `main`, select **staging** and supply the full green commit if needed.
    When both plugins match production, the existing downloads stay in place.
-2. **Verify.** Open the staging link in Buzz, review the update and confirm
-   `plugin_status` shows active `ai.black4` at the printed Core SHA-256.
-   Exercise the original action. Record the result and commit, then obtain
-   explicit production approval. If staging advances, verify the new version
-   and get approval for it. A missing download or digest mismatch stops release.
+2. **Verify and agent-review.** Open the staging link in Buzz, review the
+   update and confirm `plugin_status` shows active `ai.black4` at the printed
+   Core SHA-256. Exercise the original action. No human PR review is required;
+   obtain **1 independent agent review** of that tested staging commit before
+   promoting to production. If staging advances, review the new commit. A
+   missing download or digest mismatch stops release.
 3. **Production.** Run **Core staging and production** on `main`, select
-   **production** and paste the full reviewed staging commit. Verify the
+   **production**, paste the full reviewed staging commit, and fill in
+   `reviewer` with the agent review sign-off. Verify the
    [customer download](https://app.black4.ai/api/v1/agent-hosts/buzz/plugins/core)
    resolves to the staged checksum after the feed refreshes. Share the
    pinned production link from the run summary. Customers accept the update.
@@ -104,10 +106,11 @@ production cleanly through two dedicated lanes:
   Cloud hosts follow the dedicated `machine-stable` branch (and `machine-staging`
   for `~/workforce-dev` canaries), independent of desktop plugin `staging`/`stable`.
   Run **Machine staging and production** (`.github/workflows/promote-machine.yml`)
-  with `channel: production` and any green commit on `main` (or on a `hotfix/*`
-  branch off `machine-stable`). Hosts pick it up via `agentctl self-update`
-  within ~10 minutes without touching desktop plugins.
-- **Urgent desktop plugin hotfix (`hotfix/* -> stable`):**
+  with `channel: production` and any green commit on `main` (with 1 agent review
+  in `reviewer`) or on a `hotfix/*` branch off `machine-stable` (exempt from
+  pre-promotion review). Hosts pick it up via `agentctl self-update` within ~10
+  minutes without touching desktop plugins.
+- **Urgent desktop plugin hotfix (`hotfix/* -> stable`, exempt from pre-promotion review):**
   1. Branch directly off `origin/stable`: `git checkout -b hotfix/<name> origin/stable`.
   2. Apply the fix, rebuild `plugins/black4/plugin.js` if `src/` or `kit/` changed,
      push `hotfix/<name>` (CI runs automatically on `hotfix/**` and PRs).

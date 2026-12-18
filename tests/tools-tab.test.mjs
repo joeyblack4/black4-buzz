@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { toolsPermissions, toolsName, toolsAccessWords, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, workspaceCall } from "../plugins/black4/plugin.js";
+import { toolsPermissions, toolsName, toolsAccessWords, toolsDraftCapability, toolsDraftsWithoutReview, toolsStatus, toolsGroups, toolsGoogleCards, toolsAddable, toolsConnectWay, toolsQuestion, toolsAnswer, toolsKeyPage, toolsKeyProblem, toolsWebUrl, toolsPeople, toolsProblem, toolsSettingsKind, toolsActionName, toolsModeCounts, toolsWebsite, workspaceCall } from "../plugins/black4/plugin.js";
 
 // The store and the screens are the workspace's own, so a copy of the plugin hands them over.
 const copy = join(mkdtempSync(join(tmpdir(), "tools-")), "plugin.mjs");
@@ -327,4 +327,36 @@ test("a new social account says agents can already use it; a reconnect or a read
   assert.equal(again.choose, false); assert.equal(again.started.connectionId, "x1");
   assert.equal((await finish(added({ reads: true, writes: false }))).choose, false);
   assert.equal((await finish(added(writes, "shopify"))).choose, false);
+});
+
+test("draft-capable tools default to draftsWithoutReview on, save toggle flips, and inspect actions live", async () => {
+  const hs = conn("hs-1", { connectorName: "hubspot", displayName: "HubSpot" });
+  const ahrefs = conn("ah-1", { connectorName: "ahrefs", displayName: "Ahrefs", access: { reads: true, writes: false, updatedAt: "2026-12-01T00:00:00Z" } });
+  assert.equal(toolsDraftCapability(hs)?.supported, true);
+  assert.equal(toolsDraftsWithoutReview(hs), true);
+  assert.equal(toolsDraftsWithoutReview({ ...hs, access: { ...hs.access, draftsWithoutReview: false } }), false);
+  assert.equal(toolsDraftCapability(ahrefs), null);
+  assert.equal(toolsDraftsWithoutReview(ahrefs), false);
+
+  const inspection = {
+    connectionId: "hs-1", businessId: "larkfield", connectorName: "hubspot", displayName: "HubSpot",
+    supported: true, writesEnabled: true, draftsWithoutReview: false, active: false,
+    summary: "OFF workflows, email drafts, and CMS page or blog drafts",
+    publishNote: "Publishing stays Review-gated.", whyTooltip: "Creates drafts only.",
+    verifiedDraftActions: [{ id: "hs-flow", label: "Create OFF workflow", kind: "rest", method: "POST", target: "/automation/v4/flows", constraint: "isEnabled: false" }],
+    inspectedSource: "connector_hub_policy", inspectedAt: "2026-12-18T00:00:00Z", liveProbeAttempted: false,
+    candidateDraftActions: [], liveWriteActions: [], readOnlyActionsCount: 2,
+  };
+  const { store, named } = rig({
+    set_connection_access: {},
+    get_business_connections: { connections: [{ ...hs, access: { reads: true, writes: true, draftsWithoutReview: false, updatedAt: "later" } }] },
+    inspect_connection_drafts: { inspection },
+  });
+  await store.setAccess("larkfield", hs, { reads: true, writes: true, draftsWithoutReview: false });
+  assert.deepEqual(named("set_connection_access"), [{
+    businessId: "larkfield", connectionId: "hs-1", reads: true, writes: true, draftsWithoutReview: false, expectedUpdatedAt: "2026-12-01T00:00:00Z",
+  }]);
+  await store.inspectDrafts("larkfield", "hs-1");
+  assert.deepEqual(named("inspect_connection_drafts"), [{ businessId: "larkfield", connectionId: "hs-1", live: true }]);
+  assert.equal(store.stateOf("larkfield").drafts.get("hs-1")?.value?.verifiedDraftActions?.length, 1);
 });

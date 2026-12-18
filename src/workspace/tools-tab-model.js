@@ -96,6 +96,40 @@ export function toolsAccessWords(access) {
   return access.writes ? "Read and edit" : "Read only";
 }
 
+const TOOLS_DRAFT_TOOLTIP =
+  "Agents create native drafts or OFF items only — nothing goes live. Your Review shows the real draft, and approving it publishes from draft to live.";
+
+const TOOLS_DRAFT_FALLBACK = Object.freeze({
+  hubspot: { summary: "OFF workflows, email drafts, and CMS page or blog drafts", publishNote: "Activating workflows, sending emails, or publishing live pages always requires an approved Review." },
+  wordpress: { summary: "Draft posts, pages, and WooCommerce products", publishNote: "Publishing or editing live posts, pages, products, or site options always requires an approved Review." },
+  woocommerce: { summary: "Draft products", publishNote: "Publishing or editing live products, coupons, or orders always requires an approved Review." },
+  "prismic-mcp": { summary: "Unpublished releases, draft documents, and media assets", publishNote: "Publishing a release live always requires an approved Review." },
+  "prismic-cms": { summary: "Unpublished migration release documents and media assets", publishNote: "Publishing live documents always requires an approved Review." },
+  "google-marketing": { summary: "Unpublished Tag Manager workspaces and versions", publishNote: "Publishing a Tag Manager version or changing live Google Ads/Analytics always requires an approved Review." },
+  "google-workspace": { summary: "Unsent Gmail drafts", publishNote: "Sending emails or changing other live Workspace items always requires an approved Review." },
+  webflow: { summary: "Unpublished CMS collection item drafts", publishNote: "Publishing live items or editing published content always requires an approved Review." },
+});
+
+/** Draft-staging capability for a connection, from Platform Control or the known fallback list. */
+export function toolsDraftCapability(connection) {
+  if (connection?.draftCapability?.supported) {
+    return {
+      supported: true,
+      summary: connection.draftCapability.summary,
+      publishNote: connection.draftCapability.publishNote,
+      whyTooltip: connection.draftCapability.whyTooltip || TOOLS_DRAFT_TOOLTIP,
+    };
+  }
+  const key = String(connection?.connectorName ?? "").trim().toLowerCase();
+  const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
+  return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;
+}
+
+/** Allowed by default (true) on every draft-capable tool unless explicitly turned off. */
+export function toolsDraftsWithoutReview(connection) {
+  return toolsDraftCapability(connection) ? connection?.access?.draftsWithoutReview !== false : false;
+}
+
 /** active, attention or off. A connection nobody can use until it is signed in again needs attention. */
 export function toolsStatus(connection) {
   if (connection?.status === "disconnected") return "off";

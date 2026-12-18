@@ -12,6 +12,9 @@ on:
       ref:
         description: Full 40-char green commit SHA (from main or a hotfix/* branch off machine-stable; empty stages main)
         type: string
+      reviewer:
+        description: 1 agent review sign-off (required when promoting main -> machine-stable; exempt for off-main hotfixes)
+        type: string
 permissions:
   contents: write
   actions: read
@@ -26,6 +29,7 @@ jobs:
     env:
       CHANNEL: ${{ inputs.channel || 'staging' }}
       TARGET_SHA: ${{ inputs.ref || (inputs.channel != 'production' && github.sha) || '' }}
+      REVIEWER: ${{ inputs.reviewer || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,6 +64,10 @@ jobs:
             ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$TARGET_SHA&per_page=20" \
               --jq '[.workflow_runs[] | select(.conclusion == "success" and (.event == "push" or .event == "pull_request"))] | length')
             [ "${ok:-0}" -gt 0 ] || { echo "Green CI (ci.yml) required for $TARGET_SHA."; exit 1; }
+            if [ "$branch" = machine-stable ] && git rev-list --first-parent origin/main | grep -Fx "$TARGET_SHA" >/dev/null; then
+              trimmed=$(printf '%s' "$REVIEWER" | tr -d '[:space:]')
+              [ -n "$trimmed" ] || { echo "1 agent review is required before promoting main to machine-stable (pass reviewer input). Off-main hotfixes are exempt."; exit 1; }
+            fi
           fi
           previous=$(bash scripts/check-machine-promotion.sh "$branch" "$TARGET_SHA")
           if [ "$previous" = "$TARGET_SHA" ]; then
@@ -80,6 +88,9 @@ jobs:
             printf '### Machine release updated\n\n'
             printf -- '- Channel: `%s` (`%s`)\n' "$CHANNEL" "$BRANCH"
             printf -- '- Commit: `%s`\n' "$TARGET_SHA"
+            if [ -n "$REVIEWER" ]; then
+              printf -- '- Agent review: %s\n' "$REVIEWER"
+            fi
             printf -- '- Cloud hosts on this channel pick it up via `agentctl self-update` within ~10 minutes (desktop plugins are untouched).\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Prepare back-merge to main for off-main hotfixes

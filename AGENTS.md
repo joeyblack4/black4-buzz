@@ -66,8 +66,12 @@ repository keeps.
    (or the [rapid hotfix / machine-stable lanes](docs/managed-plugin-releases.md#rapid-production-unblocks-without-shipping-staging)
    when unblocking production while staging is held).
    Keep code and tests in the checkout. Never install it as a separate Core.
-4. Share the staging link in the originating thread as soon as it is verified.
-   Confirm `plugin_status` shows active `ai.black4` with the staged SHA-256 and
-   reproduce the original action in Buzz. Report the result and revision.
-   Obtain explicit approval for that tested version before production.
-   Confirm production availability separately from installation.
+4. **No human PR review is required to merge to `main` (staging).** Merge once
+   required CI checks pass, then share the staging link in the originating
+   thread. Confirm `plugin_status` shows active `ai.black4` with the staged
+   SHA-256 and reproduce the original action in Buzz.
+5. **1 independent agent review is required before promoting to production**
+   (pass the review reference in the workflow's `reviewer` input). Production
+   hotfixes (`hotfix-stable.yml` and off-main `machine-stable` hotfixes) are
+   exempt so urgent customer unblocks ship immediately. Confirm production
+   availability separately from installation.

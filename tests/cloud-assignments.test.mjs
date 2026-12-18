@@ -324,6 +324,19 @@ test("personalAssignmentScreens render errors, other-community offers, back navi
   assert.doesNotMatch(createPoolText, /only the company tools/);
   assert.doesNotMatch(createPoolText, /harness/i);
 
+  for (const [email, expected] of [
+    ["builder@meadowlark.example", "your connected personal email and calendar on first use"],
+    ["sam@meadowlark.example", "your teammate to allow it in My profile → AI apps"],
+  ]) {
+    states[4] = email;
+    cursor = 0;
+    const text = renderTree(screens.CreatePersonalAssistant({
+      hosts: [{ id: "meadowlark", businessId: "biz-ml", label: "Meadowlark Cloud", kind: "cloud" }],
+      viewer: { email: "builder@meadowlark.example" },
+    })).join(" ");
+    assert.ok(text.includes(expected), text);
+  }
+
   // Switch billingMode state to "personal" and error state to a non-empty message.
   // States order in CreatePersonalAssistant: hostId(0), people(1), loadingContext(2), manualEmail(3),
   // assigneeEmail(4), assigneeWorkosUserId(5), name(6), nameTouched(7), instructions(8), harness(9), billingMode(10), busy(11), error(12).

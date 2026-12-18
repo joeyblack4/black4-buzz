@@ -24,7 +24,6 @@ function agentBuilderScreens(React, sourceInput) {
   const people = () => readSource()?.people ?? [];
   const businesses = () => readSource()?.businesses ?? [];
   const companyTools = () => (readSource()?.tools ?? []).filter((t) => !t.personal);
-  const personalTools = () => (readSource()?.tools ?? []).filter((t) => t.personal);
   const names = () => ({ ...(readSource()?.names ?? {}), ...Object.fromEntries((readSource()?.tools ?? []).map((t) => [t.id, t.name])) });
   const providers = () => ({
     ...Object.fromEntries((readSource()?.tools ?? []).filter((t) => t?.id && t?.provider).map((t) => [t.id, t.provider])),
@@ -161,9 +160,7 @@ function agentBuilderScreens(React, sourceInput) {
         draft.allTools === true ? null
           : h(QuietLine, { glyph: "alert" }, "Jobs it already runs can stop if they need a tool you leave off, the data warehouse, or to make changes."),
         h(QuietLine, { glyph: "people" }, bindingAskedByLine({ ...draft, people: people(), viewerEmail: src.viewer?.email ?? null })),
-        h(QuietLine, { glyph: "lock" }, self
-          ? `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. You approve each one in your profile if it ever asks.`
-          : `${first ?? "Their"}'s own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are a separate step. ${first ?? "They"} approves each one in their profile if it ever asks.`)) : null);
+        h(QuietLine, { glyph: "lock" }, bindingPersonalSetup(who))) : null);
 
     const summaryItems = draft.worksFor === "person"
       ? (draft.allTools === true ? [] : bindingToolEntries(draft.tools, { readOnlyIds: draft.readOnly ? draft.tools : [], names: names(), providers: providers() }))
@@ -253,7 +250,7 @@ function agentBuilderScreens(React, sourceInput) {
     };
     const header = [h(Byline, { key: "by", avatar: h(Avatar, { name: builderName, picture: builder?.picture, size: "tiny" }), name: builderName,
       detail: state === "accepted" ? "set up an assistant for you · you accepted" : state === "declined" ? "set up an assistant for you · not now" : "set up an assistant for you" })];
-    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept the assistant and it can use the company tools shown here. Your personal accounts stay locked until you approve them separately.") },
+    const footer = state === "waiting" ? h(DecisionBar, { status: error ? Alert(error) : Caption("Accept to let the assistant use the company tools shown here. To use your connected personal email and calendar, it also needs your approval in My profile → AI apps.") },
       h(Button, { variant: "prominent", size: "sm", loading: busy, onClick: () => run("accept") }, "Accept"),
       h(Button, { variant: "outline", size: "sm", disabled: busy, onClick: () => run("decline") }, "Not now"))
       : h(DecisionBar, { status: state === "accepted"
@@ -266,7 +263,7 @@ function agentBuilderScreens(React, sourceInput) {
         Heading("What it can use"),
         view.canUse.items?.length ? h(ToolMarks, { items: view.canUse.items }) : Caption(view.canUse.line),
         Caption(view.canUse.readOnly ? "Read only: it can look things up, never change them." : "Within your access, nothing more.")),
-      state === "accepted" ? h(QuietLine, { glyph: "lock" }, `Your own accounts (${personalTools().map((t) => t.name).join(", ") || "email, calendar"}) are still locked to it. If it ever asks, you approve each one in your profile.`) : null,
+      state === "accepted" ? h(QuietLine, { glyph: "lock" }, view.personal?.you ? view.personal.line : "Manage this assistant’s access to your connected personal email and calendar in My profile → AI apps.") : null,
       state === "accepted" && src.openProfile ? h(Actions, null, h(Button, { variant: "link", size: "text", onClick: () => src.openProfile(src.viewer?.email) }, "Open my profile")) : null);
   };
 

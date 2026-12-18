@@ -32048,6 +32048,40 @@ export function toolsAccessWords(access) {
   return access.writes ? "Read and edit" : "Read only";
 }
 
+const TOOLS_DRAFT_TOOLTIP =
+  "Agents create native drafts or OFF items only — nothing goes live. Your Review shows the real draft, and approving it publishes from draft to live.";
+
+const TOOLS_DRAFT_FALLBACK = Object.freeze({
+  hubspot: { summary: "OFF workflows, email drafts, and CMS page or blog drafts", publishNote: "Activating workflows, sending emails, or publishing live pages always requires an approved Review." },
+  wordpress: { summary: "Draft posts, pages, and WooCommerce products", publishNote: "Publishing or editing live posts, pages, products, or site options always requires an approved Review." },
+  woocommerce: { summary: "Draft products", publishNote: "Publishing or editing live products, coupons, or orders always requires an approved Review." },
+  "prismic-mcp": { summary: "Unpublished releases, draft documents, and media assets", publishNote: "Publishing a release live always requires an approved Review." },
+  "prismic-cms": { summary: "Unpublished migration release documents and media assets", publishNote: "Publishing live documents always requires an approved Review." },
+  "google-marketing": { summary: "Unpublished Tag Manager workspaces and versions", publishNote: "Publishing a Tag Manager version or changing live Google Ads/Analytics always requires an approved Review." },
+  "google-workspace": { summary: "Unsent Gmail drafts", publishNote: "Sending emails or changing other live Workspace items always requires an approved Review." },
+  webflow: { summary: "Unpublished CMS collection item drafts", publishNote: "Publishing live items or editing published content always requires an approved Review." },
+});
+
+/** Draft-staging capability for a connection, from Platform Control or the known fallback list. */
+export function toolsDraftCapability(connection) {
+  if (connection?.draftCapability?.supported) {
+    return {
+      supported: true,
+      summary: connection.draftCapability.summary,
+      publishNote: connection.draftCapability.publishNote,
+      whyTooltip: connection.draftCapability.whyTooltip || TOOLS_DRAFT_TOOLTIP,
+    };
+  }
+  const key = String(connection?.connectorName ?? "").trim().toLowerCase();
+  const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
+  return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;
+}
+
+/** Allowed by default (true) on every draft-capable tool unless explicitly turned off. */
+export function toolsDraftsWithoutReview(connection) {
+  return toolsDraftCapability(connection) ? connection?.access?.draftsWithoutReview !== false : false;
+}
+
 /** active, attention or off. A connection nobody can use until it is signed in again needs attention. */
 export function toolsStatus(connection) {
   if (connection?.status === "disconnected") return "off";
@@ -32176,7 +32210,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
       businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), signIn: null, busy: null, notice: null });
+        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -32411,12 +32445,26 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
         : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
     }),
-    setAccess: (businessId, connection, { reads, writes }) => change(businessId, `access:${connection.id}`, async () => {
+    setAccess: (businessId, connection, { reads, writes, draftsWithoutReview }) => change(businessId, `access:${connection.id}`, async () => {
       try {
         await ask("set_connection_access", { businessId, connectionId: connection.id, reads, writes,
+          ...(typeof draftsWithoutReview === "boolean" ? { draftsWithoutReview } : {}),
           ...(connection.access?.updatedAt ? { expectedUpdatedAt: connection.access.updatedAt } : {}) });
       } finally { await loadConnections(businessId, { force: true }); }
     }),
+    /** Live inspection of which actions on one connection allow native draft staging vs. require Review. */
+    inspectDrafts: (businessId, connectionId, { force = false } = {}) => {
+      const s = stateOf(businessId), held = s.drafts.get(connectionId);
+      if (held?.value && !force) return Promise.resolve();
+      return once(`drafts:${businessId}:${connectionId}`, force, async () => {
+        s.drafts.set(connectionId, { value: held?.value ?? null, loading: true, error: null }); emit();
+        try {
+          const data = await ask("inspect_connection_drafts", { businessId, connectionId, live: true });
+          if (!data?.inspection) throw new Error("Black 4 couldn't inspect this tool's draft actions.");
+          s.drafts.set(connectionId, { value: data.inspection, loading: false, error: null });
+        } catch (error) { s.drafts.set(connectionId, { value: null, loading: false, error: toolsProblem(error) }); }
+      });
+    },
     /** Saves one kind of setting: { social }, { websites } or { gitlabGroups }. What comes back is what is true now. */
     saveSettings: async (businessId, connection, settings, part = "") => {
       let problem = "Finish the other change first.";
@@ -32793,6 +32841,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         h(KeyForm, { businessId, state, tool: { ...entry, label }, connectionId: connection.id, openExternal, onDone: () => show({ tool: connection.id }), other: others }));
     }
     const access = connection.access?.writes ? "edit" : connection.access?.reads ? "read" : "off";
+    const draftCap = toolsDraftCapability(connection);
+    const draftsWithoutReview = toolsDraftsWithoutReview(connection);
+    const draftInspection = state.drafts?.get(connection.id) ?? null;
     const checked = connection.lastVerifiedAt ? `Last checked ${reviewsTabFormatAge(connection.lastVerifiedAt)}` : "Not checked yet";
     const detailTone = status === "attention" ? "attention" : status === "off" ? "off" : access === "off" ? "off" : "good";
     const detailLabel = status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
@@ -32817,7 +32868,53 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         permissions.manage
           ? h(ui.ChoiceCards, { label: `What agents can do in ${label}`, value: access, disabled: busy, options: ACCESS.map(({ id, title, description }) => ({ id, title, description })),
               onChange: (id) => { const next = ACCESS.find((choice) => choice.id === id); void store.setAccess(businessId, connection, { reads: next.reads, writes: next.writes }); } })
-          : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`)),
+          : ui.Paragraph(`${toolsAccessWords(connection.access)}. An admin at your company can change this.`),
+        draftCap ? h(ui.Group, null,
+          h(ui.SwitchRow, {
+            label: "Create drafts without review",
+            description: access === "edit"
+              ? draftCap.whyTooltip
+              : "Choose Read and edit above so agents can stage drafts and publish approved Reviews.",
+            checked: draftsWithoutReview,
+            disabled: !permissions.manage || busy || access !== "edit",
+            onCheckedChange: (next) => void store.setAccess(businessId, connection, {
+              reads: connection.access?.reads ?? true,
+              writes: connection.access?.writes ?? true,
+              draftsWithoutReview: next,
+            }),
+          })) : null,
+        h(ui.Disclosure, {
+          title: draftCap ? "Why drafts skip review & which actions allow it" : "Inspect draft actions",
+          summary: draftCap ? draftCap.summary : "See which actions are drafts vs. Review-gated",
+          onToggle: (open) => {
+            if (open && !draftInspection?.value && !draftInspection?.loading) {
+              void store.inspectDrafts(businessId, connection.id);
+            }
+          },
+        }, h(ui.Stack, { gap: 2 },
+          draftCap ? ui.Paragraph(draftCap.whyTooltip) : null,
+          draftCap ? ui.Caption(`Draft scope: ${draftCap.summary}.`) : null,
+          draftCap ? ui.Caption(draftCap.publishNote) : null,
+          draftInspection?.loading ? h(ui.Status, { label: "Inspecting connected actions…" }) : null,
+          draftInspection?.error ? h(ui.Failure, { message: draftInspection.error, retry: () => store.inspectDrafts(businessId, connection.id, { force: true }) }) : null,
+          draftInspection?.value ? h(ui.Stack, { gap: 2 },
+            ui.Caption(`${draftInspection.value.readOnlyActionsCount} read-only · ${draftInspection.value.verifiedDraftActions.length} verified draft · ${draftInspection.value.liveWriteActions.length} Review-gated`),
+            draftInspection.value.verifiedDraftActions.length ? h(ui.Group, null,
+              ...draftInspection.value.verifiedDraftActions.map((item) => h(ui.Row, {
+                key: item.id,
+                title: item.label,
+                description: `${item.method ? `${item.method} ` : ""}${item.target} — ${item.constraint}`,
+              }))) : null,
+            draftInspection.value.candidateDraftActions.length ? h(ui.Stack, { gap: 1 },
+              ui.Caption("Detected draft-capable actions (stay Review-gated until verified):"),
+              h(ui.Group, null,
+                ...draftInspection.value.candidateDraftActions.map((item) => h(ui.Row, {
+                  key: item.name,
+                  title: item.name,
+                  description: item.evidence,
+                })))) : null,
+            draftInspection.value.liveProbeNote ? ui.Caption(draftInspection.value.liveProbeNote) : null,
+            h(ui.Actions, null, small("Refresh inspection", () => store.inspectDrafts(businessId, connection.id, { force: true }), { disabled: busy }))) : null))),
       status === "off" || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
       status === "off" ? null : h(People, { businessId, state, connection, openTab }),
       !permissions.manage || status === "off" ? null : leaving

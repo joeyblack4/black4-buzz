@@ -13,7 +13,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const stateOf = (businessId) => {
     if (!businesses.has(businessId)) {
       businesses.set(businessId, { connections: null, loading: false, error: null, google: null, googleOff: false, googleError: null,
-        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), signIn: null, busy: null, notice: null });
+        catalog: null, catalogError: null, people: null, peopleError: null, resources: new Map(), keyForms: new Map(), settings: new Map(), drafts: new Map(), signIn: null, busy: null, notice: null });
     }
     return businesses.get(businessId);
   };
@@ -248,12 +248,26 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
         : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
     }),
-    setAccess: (businessId, connection, { reads, writes }) => change(businessId, `access:${connection.id}`, async () => {
+    setAccess: (businessId, connection, { reads, writes, draftsWithoutReview }) => change(businessId, `access:${connection.id}`, async () => {
       try {
         await ask("set_connection_access", { businessId, connectionId: connection.id, reads, writes,
+          ...(typeof draftsWithoutReview === "boolean" ? { draftsWithoutReview } : {}),
           ...(connection.access?.updatedAt ? { expectedUpdatedAt: connection.access.updatedAt } : {}) });
       } finally { await loadConnections(businessId, { force: true }); }
     }),
+    /** Live inspection of which actions on one connection allow native draft staging vs. require Review. */
+    inspectDrafts: (businessId, connectionId, { force = false } = {}) => {
+      const s = stateOf(businessId), held = s.drafts.get(connectionId);
+      if (held?.value && !force) return Promise.resolve();
+      return once(`drafts:${businessId}:${connectionId}`, force, async () => {
+        s.drafts.set(connectionId, { value: held?.value ?? null, loading: true, error: null }); emit();
+        try {
+          const data = await ask("inspect_connection_drafts", { businessId, connectionId, live: true });
+          if (!data?.inspection) throw new Error("Black 4 couldn't inspect this tool's draft actions.");
+          s.drafts.set(connectionId, { value: data.inspection, loading: false, error: null });
+        } catch (error) { s.drafts.set(connectionId, { value: null, loading: false, error: toolsProblem(error) }); }
+      });
+    },
     /** Saves one kind of setting: { social }, { websites } or { gitlabGroups }. What comes back is what is true now. */
     saveSettings: async (businessId, connection, settings, part = "") => {
       let problem = "Finish the other change first.";

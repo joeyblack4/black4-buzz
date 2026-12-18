@@ -5803,6 +5803,57 @@ class SelfUpdate(Base):
         self.assertEqual(self.req(op="list")["release"]["installed"], HEAD_A)
         self.assertEqual(self.req(op="machine.status")["release"]["channel"], "stable")
 
+    def test_channel_maps_to_dedicated_machine_branch_and_drops_stale_etag(self):
+        self.assertEqual(self.a.release_branch("stable"), "machine-stable")
+        self.assertEqual(self.a.release_branch("staging"), "machine-staging")
+        # Legacy state from before the branch split carries an ETag from `stable` without a `branch` field.
+        self.a.save_release({"channel": "stable", "installed": HEAD_A, "head": HEAD_A, "etag": '"old-stable-etag"'})
+        self.head = HEAD_B
+        self.blobs[HEAD_B] = release_tarball(HEAD_B, self.ok_setup)
+        r = self.a.self_update(now=2000)
+        self.assertEqual((r["ok"], r["changed"], r["installed"]), (True, True, HEAD_B), r)
+        self.assertEqual(self.etag_seen[-1], ("stable", None), "drops stale ETag when switching to machine-stable")
+        self.assertEqual(self.state()["branch"], "machine-stable")
+
+    def test_fetch_channel_head_queries_machine_branch_with_legacy_404_fallback(self):
+        import io as _io, urllib.error, urllib.request
+        from unittest import mock
+        # Restore the real fetch_channel_head for URL verification.
+        loader = importlib.machinery.SourceFileLoader("agentctl_fetch", str(AGENTCTL))
+        spec = importlib.util.spec_from_loader("agentctl_fetch", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        seen = []
+        class _Resp:
+            def __init__(self, body, etag):
+                self._body = body.encode()
+                self.headers = {"ETag": etag}
+            def read(self, _n=-1): return self._body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def fake_open(req, timeout=15):
+            seen.append((req.full_url, req.get_header("If-none-match")))
+            if req.full_url.endswith("/commits/machine-stable"):
+                return _Resp(HEAD_A + "\n", '"m1"')
+            raise AssertionError(f"unexpected url: {req.full_url}")
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+            self.assertEqual(mod.fetch_channel_head("stable", '"prev"'), (HEAD_A, '"m1"'))
+        self.assertEqual(seen, [(f"https://api.github.com/repos/{mod.RELEASE_REPO}/commits/machine-stable", '"prev"')])
+
+        # Before machine-stable exists on GitHub (404), fall back cleanly to `stable` without the old ETag.
+        seen.clear()
+        def fallback_open(req, timeout=15):
+            seen.append((req.full_url, req.get_header("If-none-match")))
+            if req.full_url.endswith("/commits/machine-stable"):
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, _io.BytesIO())
+            return _Resp(HEAD_B + "\n", '"legacy"')
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fallback_open):
+            self.assertEqual(mod.fetch_channel_head("stable", '"prev"'), (HEAD_B, '"legacy"'))
+        self.assertEqual(seen, [
+            (f"https://api.github.com/repos/{mod.RELEASE_REPO}/commits/machine-stable", '"prev"'),
+            (f"https://api.github.com/repos/{mod.RELEASE_REPO}/commits/stable", None),
+        ])
+
 
 class ReleaseFiles(unittest.TestCase):
     """deploy.sh and self-update copy the same machine files: the list in

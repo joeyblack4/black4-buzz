@@ -3110,8 +3110,11 @@ export function apply(ctx) {
         h(ui.Row, { title: "Staging update ready",
           description: changes.length || more ? "A newer staging build of Black 4 is ready." : "A newer staging build of Black 4 is ready. Fixes and tidy-up.",
           trailing: h(ui.Button, { size: "sm", onClick: () => void updateWatch.install() }, "Update now") }),
-        ...changes.map((change) => h(ui.Row, { key: change.number,
-          title: h(ui.Button, { variant: "link", size: "text", href: change.url, title: `Pull request #${change.number}` }, change.notice) })),
+        // The notice is the row's own text, so a long one wraps; a button
+        // label stays on one line and ran off the card.
+        ...changes.map((change) => h(ui.Row, { key: change.number, title: change.notice,
+          trailing: h(ui.Button, { variant: "link", size: "text", href: change.url, title: `Pull request #${change.number}`,
+            "aria-label": `Pull request #${change.number}: ${change.notice}` }, `#${change.number}`) })),
         more ? h(ui.Row, { key: "more", title: `and ${more} more` }) : null);
     }
     return h(ui.Group, null,

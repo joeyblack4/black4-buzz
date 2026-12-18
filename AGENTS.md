@@ -62,7 +62,9 @@ repository keeps.
    and quickly see what changed, why, and how to try it. If a screen changed,
    add a screenshot when you check staging.
 3. Core has two destinations, **staging** and **production**. Use only the
-   [release workflow](docs/managed-plugin-releases.md#release-a-plugin-change).
+   [release workflow](docs/managed-plugin-releases.md#release-a-plugin-change)
+   (or the [rapid hotfix / machine-stable lanes](docs/managed-plugin-releases.md#rapid-production-unblocks-without-shipping-staging)
+   when unblocking production while staging is held).
    Keep code and tests in the checkout. Never install it as a separate Core.
 4. Share the staging link in the originating thread as soon as it is verified.
    Confirm `plugin_status` shows active `ai.black4` with the staged SHA-256 and

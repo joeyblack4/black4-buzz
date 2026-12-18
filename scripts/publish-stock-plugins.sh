@@ -6,13 +6,14 @@ target=${2:-}
 directory=${3:?Supply a temporary download directory}
 [[ "$target" =~ ^[a-f0-9]{40}$ ]] || exit 1
 case "$channel" in
-  staging) branch=staging ;;
-  production) branch=stable ;;
+  staging) branch=staging; stage="staging-$target" ;;
+  production) branch=stable; stage="staging-$target" ;;
+  hotfix-preview) branch=hotfix-preview; stage="hotfix-$target" ;;
+  hotfix-production) branch=hotfix-stable; stage="hotfix-$target" ;;
   *) exit 1 ;;
 esac
 bash scripts/check-plugin-promotion.sh "$branch" "$target" >/dev/null
 
-stage="staging-$target"
 core=black4-core.json
 subscriptions=black4-local-subscriptions.json
 mkdir -p "$directory"
@@ -21,7 +22,9 @@ checksums() {
 }
 
 # Keep the two digests in Git, independent of mutable GitHub release assets.
-if [ "$channel" = staging ] && ! git show-ref --quiet --verify "refs/tags/$stage"; then
+if { [ "$channel" = staging ] || [ "$channel" = hotfix-preview ] || [ "$channel" = hotfix-production ]; } &&
+   ! git show-ref --quiet --verify "refs/tags/$stage"; then
+  [ -f "$directory/$core" ] || { echo "Missing packed $core for $channel." >&2; exit 1; }
   pins=$(checksums "$directory")
   git -c user.name=github-actions -c 'user.email=github-actions[bot]@users.noreply.github.com' \
     tag -a "$stage" "$target" -m "$pins"
@@ -49,20 +52,39 @@ download() {
   [ "$actual" = "$pins" ] || { echo "Downloads differ from the staging checksums." >&2; exit 1; }
 }
 
-if [ "$channel" = staging ] && [ -f "$directory/$core" ]; then
+if { [ "$channel" = staging ] || [ "$channel" = hotfix-preview ]; } && [ -f "$directory/$core" ]; then
   test "$(checksums "$directory")" = "$pins"
   notes "$stage" > "$directory/notes.md"
-  gh release create "$stage" --verify-tag --prerelease --latest=false --title "Core staging ${target:0:7}" \
+  title="Core staging ${target:0:7}"
+  if [ "$channel" = hotfix-preview ]; then
+    title="Core hotfix preview ${target:0:7}"
+  fi
+  gh release create "$stage" --verify-tag --prerelease --latest=false --title "$title" \
     --notes-file "$directory/notes.md" "$directory/$core" "$directory/$subscriptions"
 fi
-download "$stage" true "$directory/verified"
+
+if [ "$channel" = hotfix-production ] && ! gh release view "$stage" >/dev/null 2>&1; then
+  # Direct hotfix without a prior preview prerelease: verify packed files against the recorded tag digests.
+  [ -f "$directory/$core" ] && [ -f "$directory/$subscriptions" ] || { echo "Missing packed hotfix files." >&2; exit 1; }
+  actual=$(checksums "$directory")
+  [ "$actual" = "$pins" ] || { echo "Packed hotfix files differ from the recorded checksums." >&2; exit 1; }
+  mkdir -p "$directory/verified"
+  cp "$directory/$core" "$directory/$subscriptions" "$directory/verified/"
+else
+  download "$stage" true "$directory/verified"
+fi
+
 tag=$stage
-if [ "$channel" = production ]; then
+if [ "$channel" = production ] || [ "$channel" = hotfix-production ]; then
   # A retry after a successful upload can finish moving the production ref.
   tag=$(git tag --points-at "$target" --list "stable-????-??-??-${target:0:7}" --sort=-refname | sed -n '1p')
   if [ -z "$tag" ]; then
     tag="stable-$(date -u +%Y-%m-%d)-${target:0:7}"
-    gh release create "$tag" --target "$target" --latest --title "Core production ${target:0:7}" --generate-notes \
+    title="Core production ${target:0:7}"
+    if [ "$channel" = hotfix-production ]; then
+      title="Core production hotfix ${target:0:7}"
+    fi
+    gh release create "$tag" --target "$target" --latest --title "$title" --generate-notes \
       "$directory/verified/$core" "$directory/verified/$subscriptions"
   fi
   download "$tag" false "$directory/production"

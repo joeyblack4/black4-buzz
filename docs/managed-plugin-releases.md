@@ -95,9 +95,35 @@ to trust its signer.
    before production. Production also checks the managed bundles byte for
    byte against the signed staging policy's bundles.
 
+## Rapid production unblocks (without shipping staging)
+
+Staging can stay open for larger desktop iterations while urgent fixes reach
+production cleanly through two dedicated lanes:
+
+- **Cloud hosts and MCP bridge (`machine/` and `bridge/black4-agent-mcp/`):**
+  Cloud hosts follow the dedicated `machine-stable` branch (and `machine-staging`
+  for `~/workforce-dev` canaries), independent of desktop plugin `staging`/`stable`.
+  Run **Machine staging and production** (`.github/workflows/promote-machine.yml`)
+  with `channel: production` and any green commit on `main` (or on a `hotfix/*`
+  branch off `machine-stable`). Hosts pick it up via `agentctl self-update`
+  within ~10 minutes without touching desktop plugins.
+- **Urgent desktop plugin hotfix (`hotfix/* -> stable`):**
+  1. Branch directly off `origin/stable`: `git checkout -b hotfix/<name> origin/stable`.
+  2. Apply the fix, rebuild `plugins/black4/plugin.js` if `src/` or `kit/` changed,
+     push `hotfix/<name>` (CI runs automatically on `hotfix/**` and PRs).
+  3. Run **Core production hotfix** (`.github/workflows/hotfix-stable.yml`) on
+     `main` with `ref: <40-char-sha>` and `action: preview` (optional 1-click
+     Buzz install link) or `action: production` (publishes
+     `stable-YYYY-MM-DD-<shortsha>` as `latest`, fast-forwards `stable`, and
+     prepares a `backmerge/stable-<shortsha>` branch into `main`).
+  4. Merge the `backmerge/stable-<shortsha>` PR into `main` using a **merge
+     commit** (`--merge`, never squash) so `stable` remains an ancestor of
+     `main` and future `staging -> stable` promotions fast-forward cleanly.
+
 `main` holds source. The existing `stable` branch and release tag prefix are
-production addresses for deployed clients and machines. The workflow keeps
-those addresses compatible.
+production addresses for deployed desktop clients; `machine-stable` is the
+production address for cloud/machine runners. The workflows keep those
+addresses compatible.
 
 The existing Git-installed clients still get Buzz's normal update prompt
 when `stable` advances. The production policy can take over an existing

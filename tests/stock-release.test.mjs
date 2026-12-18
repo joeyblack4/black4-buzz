@@ -126,3 +126,86 @@ esac
   succeeds(publish("production", "retry"));
   for (const file of [core, subscriptions]) assert.equal(readFileSync(join(dir, "live", file), "utf8"), file);
 });
+
+test("hotfix lane supports preview-then-promote and direct production publish without staging", t => {
+  const dir = fixture(t);
+  const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  git("config", "tag.gpgsign", "false");
+  git("commit", "--allow-empty", "-m", "released");
+  const prod = git("rev-parse", "HEAD");
+  git("branch", "stable");
+  git("commit", "--allow-empty", "-m", "unpromoted staging");
+  git("branch", "staging");
+  git("init", "--bare", "origin");
+  git("remote", "add", "origin", join(dir, "origin"));
+  git("push", "origin", "main", "stable", "staging");
+  mkdirSync(join(dir, "scripts"));
+  copyFileSync(script("check-plugin-promotion.sh"), join(dir, "scripts/check-plugin-promotion.sh"));
+
+  writeFileSync(join(dir, "gh"), `#!/bin/bash
+set -eu
+test "$1" = release
+case "$3" in
+  hotfix-*) folder="pre-$3"; flag=true ;;
+  stable-*) folder="live-$3"; flag=false ;;
+  *) exit 1 ;;
+esac
+case "$2" in
+  create)
+    if [ "$flag" = true ]; then
+      [[ "$*" == *--prerelease* && "$*" == *--latest=false* ]] || exit 1
+    else
+      [[ "$*" == *"--target $SHA --latest"* ]] || exit 1
+      git tag "$3" "$SHA"
+    fi
+    mkdir -p "$folder"
+    cp "\${@: -2}" "$folder/" ;;
+  view)
+    [ -d "$folder" ] || exit 1
+    echo "false $flag" ;;
+  download)
+    mkdir -p "$5"
+    cp "$folder"/*.json "$5/" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+
+  const runPublish = (channel, sha, folder) => spawnSync("bash", [script("publish-stock-plugins.sh"), channel, sha, join(dir, folder)], {
+    cwd: dir, encoding: "utf8", env: {
+      ...process.env, PATH: dir + ":" + process.env.PATH, SHA: sha, GITHUB_REPOSITORY: "example/plugin",
+      GITHUB_STEP_SUMMARY: join(dir, "summary"),
+    },
+  });
+
+  // Path 1: preview -> promote (with tamper check).
+  git("switch", "-c", "hotfix/one", prod);
+  git("commit", "--allow-empty", "-m", "hotfix one");
+  const sha1 = git("rev-parse", "HEAD");
+  mkdirSync(join(dir, "packed1"));
+  for (const file of [core, subscriptions]) writeFileSync(join(dir, "packed1", file), `${file}-1`);
+  const prev = runPublish("hotfix-preview", sha1, "packed1");
+  assert.equal(prev.status, 0, prev.stderr);
+  writeFileSync(join(dir, `pre-hotfix-${sha1}`, core), "tampered");
+  assert.match(runPublish("hotfix-production", sha1, "promote1-tamper").stderr, /differ from the staging checksums/);
+  writeFileSync(join(dir, `pre-hotfix-${sha1}`, core), `${core}-1`);
+  const prom1 = runPublish("hotfix-production", sha1, "promote1");
+  assert.equal(prom1.status, 0, prom1.stderr);
+  git("push", "origin", `${sha1}:refs/heads/stable`);
+
+  // Path 2: direct 5-minute production hotfix with no prior preview prerelease.
+  git("commit", "--allow-empty", "-m", "hotfix two");
+  const sha2 = git("rev-parse", "HEAD");
+  mkdirSync(join(dir, "packed2"));
+  for (const file of [core, subscriptions]) writeFileSync(join(dir, "packed2", file), `${file}-2`);
+  const prom2 = runPublish("hotfix-production", sha2, "packed2");
+  assert.equal(prom2.status, 0, prom2.stderr);
+  const tag2 = git("tag", "--points-at", sha2, "--list", `stable-????-??-??-${sha2.slice(0, 7)}`);
+  assert.ok(tag2, "direct hotfix creates a stable-YYYY-MM-DD-<shortsha> release");
+  for (const file of [core, subscriptions]) {
+    assert.equal(readFileSync(join(dir, `live-${tag2}`, file), "utf8"), `${file}-2`);
+  }
+});

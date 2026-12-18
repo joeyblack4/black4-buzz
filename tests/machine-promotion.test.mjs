@@ -14,7 +14,7 @@ test("machine-stable promotes independently of desktop staging and supports hotf
   const git = (...args) => execFileSync("git", args, {
     cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   }).trim();
-  const check = (channel, commit) => spawnSync("bash", [checkMachine, channel, commit], {
+  const check = (channel, commit, reviewer = "") => spawnSync("bash", [checkMachine, channel, commit, reviewer], {
     cwd: dir, encoding: "utf8",
   });
 
@@ -31,7 +31,7 @@ test("machine-stable promotes independently of desktop staging and supports hotf
   git("push", "origin", "main", "stable", "staging");
 
   // First bootstrap works before machine-stable / machine-staging exist.
-  const firstStable = check("machine-stable", base);
+  const firstStable = check("machine-stable", base, "Fixture reviewer");
   assert.equal(firstStable.status, 0, firstStable.stderr);
   assert.equal(firstStable.stdout.trim(), "");
   git("push", "origin", `${base}:refs/heads/machine-stable`);
@@ -46,7 +46,8 @@ test("machine-stable promotes independently of desktop staging and supports hotf
   git("commit", "--allow-empty", "-m", "machine fix on main");
   const mainFix = git("rev-parse", "HEAD");
   git("push", "origin", "main");
-  const promoteFromMain = check("machine-stable", mainFix);
+  assert.match(check("machine-stable", mainFix, "  ").stderr, /agent review is required/);
+  const promoteFromMain = check("machine-stable", mainFix, "Fixture reviewer");
   assert.equal(promoteFromMain.status, 0, promoteFromMain.stderr);
   assert.equal(promoteFromMain.stdout.trim(), base);
   git("push", "origin", `${mainFix}:refs/heads/machine-stable`);
@@ -60,6 +61,9 @@ test("machine-stable promotes independently of desktop staging and supports hotf
   git("commit", "--allow-empty", "-m", "urgent bridge hotfix");
   const hotfix = git("rev-parse", "HEAD");
   assert.match(check("machine-staging", hotfix).stderr, /must be on origin\/main/);
+  git("push", "origin", `${hotfix}:refs/heads/topic/bridge-fix`);
+  assert.match(check("machine-stable", hotfix).stderr, /published hotfix/);
+  git("push", "origin", "hotfix/bridge-fix");
   const promoteHotfix = check("machine-stable", hotfix);
   assert.equal(promoteHotfix.status, 0, promoteHotfix.stderr);
   assert.equal(promoteHotfix.stdout.trim(), mainFix);
@@ -71,7 +75,7 @@ test("machine-stable promotes independently of desktop staging and supports hotf
   git("merge", "--no-ff", "-m", "back-merge machine-stable", hotfix);
   const afterBackmerge = git("rev-parse", "HEAD");
   git("push", "origin", "main");
-  const nextPromote = check("machine-stable", afterBackmerge);
+  const nextPromote = check("machine-stable", afterBackmerge, "Fixture reviewer");
   assert.equal(nextPromote.status, 0, nextPromote.stderr);
   assert.equal(nextPromote.stdout.trim(), hotfix);
 });

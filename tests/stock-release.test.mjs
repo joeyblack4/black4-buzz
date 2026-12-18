@@ -145,6 +145,7 @@ test("hotfix lane supports preview-then-promote and direct production publish wi
   git("push", "origin", "main", "stable", "staging");
   mkdirSync(join(dir, "scripts"));
   copyFileSync(script("check-plugin-promotion.sh"), join(dir, "scripts/check-plugin-promotion.sh"));
+  copyFileSync(script("check-hotfix-source.sh"), join(dir, "scripts/check-hotfix-source.sh"));
 
   writeFileSync(join(dir, "gh"), `#!/bin/bash
 set -eu
@@ -185,6 +186,7 @@ esac
   git("switch", "-c", "hotfix/one", prod);
   git("commit", "--allow-empty", "-m", "hotfix one");
   const sha1 = git("rev-parse", "HEAD");
+  git("push", "origin", "hotfix/one");
   mkdirSync(join(dir, "packed1"));
   for (const file of [core, subscriptions]) writeFileSync(join(dir, "packed1", file), `${file}-1`);
   const prev = runPublish("hotfix-preview", sha1, "packed1");
@@ -199,6 +201,7 @@ esac
   // Path 2: direct 5-minute production hotfix with no prior preview prerelease.
   git("commit", "--allow-empty", "-m", "hotfix two");
   const sha2 = git("rev-parse", "HEAD");
+  git("push", "origin", "hotfix/one");
   mkdirSync(join(dir, "packed2"));
   for (const file of [core, subscriptions]) writeFileSync(join(dir, "packed2", file), `${file}-2`);
   const prom2 = runPublish("hotfix-production", sha2, "packed2");

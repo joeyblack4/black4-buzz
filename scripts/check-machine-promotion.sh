@@ -3,6 +3,7 @@ set -euo pipefail
 
 channel=${1:-}
 target=${2:-}
+reviewer=${3:-}
 case "$channel" in
   machine-staging|machine-stable) ;;
   *) echo "Choose machine-staging or machine-stable." >&2; exit 1 ;;
@@ -39,6 +40,15 @@ else
   stable=$(git rev-parse --verify refs/remotes/origin/stable 2>/dev/null || true)
   if [[ "$on_main" != true ]] && { [[ -z "$stable" ]] || ! git merge-base --is-ancestor "$stable" "$target"; }; then
     echo "The initial $channel commit must be on origin/main or fast-forward origin/stable." >&2
+    exit 1
+  fi
+fi
+
+if [[ "$channel" == machine-stable ]]; then
+  if [[ "$on_main" != true ]]; then
+    bash "$(dirname "$0")/check-hotfix-source.sh" "${previous:-$stable}" "$target" main machine-staging
+  elif [[ ! "$reviewer" =~ [^[:space:]] ]]; then
+    echo "An agent review is required for machine-stable promotion from main." >&2
     exit 1
   fi
 fi

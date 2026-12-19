@@ -11275,41 +11275,48 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
   /** The posts of this review seen in the community on screen. */
   const seenPosts = (saved, view) => [...places.values()].filter(seen => seen.session === view.session
     && seen.viewer === view.viewer && seen.origin === view.origin && matches(seen.link, saved));
-  const earliest = (found) => found.reduce((first, next) => (!first || next.at < first.at ? next : first), null)?.place ?? null;
-  /** Where `agent` posted the review: in thread `root`, or in any when none is recorded. */
-  const resolvePlace = async (saved, view, { agent, root, channel }, searchRelay) => {
-    const fits = place => place?.agent === agent && (!root || place.root === root) && (!channel || place.channel === channel);
-    const seen = earliest(seenPosts(saved, view).filter(entry => fits(entry.place)));
-    if (seen || !searchRelay) return seen;
-    const scope = { kinds: [9], authors: [agent], ...(channel ? { "#h": [channel] } : {}) };
+  /** Where `agents` posted the review, in thread `root` or in any when none is recorded: posts seen here, else the
+   * relay's. A person who decides from the Reviews list may not have opened the conversation since Buzz started. */
+  const findPosts = async (saved, view, { agents: authors, root, channel }) => {
+    const fits = place => authors.includes(place?.agent) && (!root || place.root === root) && (!channel || place.channel === channel);
+    const seen = seenPosts(saved, view).filter(entry => fits(entry.place));
+    if (seen.length) return seen;
+    const scope = { kinds: [9], authors, ...(channel ? { "#h": [channel] } : {}) };
     const events = await view.session.readRemote(root
       ? [{ ...scope, ids: [root], limit: 1 }, { ...scope, "#e": [root], limit: 50 }]
       : [{ ...scope, limit: REVIEW_WAKE_POSTS }]);
-    return earliest(events.map(event => ({ event, place: reviewEventPlace(event), at: Number(event?.created_at ?? 0) }))
-      .filter(({ event, place }) => fits(place) && reviewLinksIn(event.content).some(url => matches(reviewLocator(url), saved))));
+    return events.map(event => ({ event, place: reviewEventPlace(event), at: Number(event?.created_at ?? 0) }))
+      .filter(({ event, place }) => fits(place) && reviewLinksIn(event.content).some(url => matches(reviewLocator(url), saved)));
   };
-  /** The viewer's own agent running here that posted the review, when its key is not verified: the one
-   * called what the review recorded, else the only one. Two it could be is nobody. */
-  const ownPoster = (saved, view) => {
-    const posters = [...new Set(seenPosts(saved, view).map(seen => seen.place.agent))].filter(agent => localKey(view, agent));
-    const { name } = saved.wakeOrigin;
-    const named = name ? posters.filter(agent => executorMatches(name, view.agents?.find(entry => entry.pubkey === agent)?.name)) : [];
-    return named.length === 1 ? named[0] : posters.length === 1 ? posters[0] : null;
+  /** Whom a review with no verified key can be from: the viewer's own agents running here, narrowed to the one
+   * its Buzz place or recorded name gives. A hosted agent never is: its reply would be seen by others. */
+  const ownAgents = (saved, view) => {
+    const { name, buzz } = saved.wakeOrigin;
+    if (buzz?.agent) return localKey(view, buzz.agent) ? [buzz.agent] : [];
+    const named = reviewWakeNamed(view.agents, view.running, name, view.viewer, view.origin);
+    if (named) return [named.pubkey];
+    return [...new Set(view.running.map(entry => entry?.pubkey))].filter(agent => localKey(view, agent));
   };
   const route = async (saved, once, view, feed = false) => {
     if (!saved.wakeOrigin || !sameView(view) || !Number.isSafeInteger(saved.version) || saved.version < 1 || woken.has(once)) return;
     const { buzz } = saved.wakeOrigin;
-    const agent = saved.wakeOrigin.agent ?? ownPoster(saved, view);
-    if (!REVIEW_WAKE_HEX.test(agent) || agent === view.viewer) return;
+    const verified = saved.wakeOrigin.agent;
+    if (verified && (!REVIEW_WAKE_HEX.test(verified) || verified === view.viewer || (buzz?.agent && buzz.agent !== verified))) return;
+    const authors = verified ? [verified] : ownAgents(saved, view);
+    if (!authors.length) return;
     // A thread id that is not a message (an agent working at the top of a channel sends the channel) records none.
     const recorded = REVIEW_WAKE_HEX.test(saved.wakeOrigin.root) ? saved.wakeOrigin.root : null;
-    if ((buzz?.agent && buzz.agent !== agent) || (recorded && buzz?.root && buzz.root !== recorded)) return;
+    if (recorded && buzz?.root && buzz.root !== recorded) return;
+    if (verified && !localKey(view, verified) && (feed || !hosted || !eligibleHost(await hostOf(verified), saved))) return;
+    if (!sameView(view)) return;
+    const posts = await findPosts(saved, view, { agents: authors, root: recorded ?? buzz?.root ?? null, channel: buzz?.channel ?? null });
+    // The first post is the review's own conversation. Two agents it could be from is nobody.
+    const place = posts.reduce((first, next) => (!first || next.at < first.at ? next : first), null)?.place;
+    if (!place || posts.some(post => post.place.agent !== place.agent)) return;
+    const { agent } = place;
     const key = localKey(view, agent);
     if (key && !executorMatches(saved.wakeOrigin.executor, view.agents?.find(entry => entry.pubkey === agent)?.name)) return;
-    if (!key && (feed || !hosted || !eligibleHost(await hostOf(agent), saved))) return;
-    if (!sameView(view)) return;
-    const place = await resolvePlace(saved, view, { agent, root: recorded ?? buzz?.root ?? null, channel: buzz?.channel ?? null }, !key || (feed && buzz?.channel));
-    if (!place || !sameView(view) || localKey(viewing(), agent) !== key || woken.has(once)) return;
+    if (!sameView(view) || localKey(viewing(), agent) !== key || woken.has(once)) return;
     woken.add(once);
     while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
     const { channel, root } = place;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workspacePins, workspaceShortcuts } from "../plugins/black4/plugin.js";
+import { workspaceCanSee, workspacePins, workspaceShortcuts } from "../plugins/black4/plugin.js";
 
 const choices = ["context", "jobs", "reports", "reviews", "tools", "agents", "data"].map(id =>
   ({ id, label: id === "agents" ? "Team Agents" : id, trailing: id === "reports" ? "7" : undefined }));
@@ -60,4 +60,18 @@ test("bad device storage and changes from a second window", () => {
   assert.equal(updates, 1);
   off();
   assert.equal(notify, null);
+});
+
+test("a saved staff Money Map pin stays out of a granted customer's menu and shortcuts", () => {
+  const grants = ["money-map:view"];
+  const staff = { kind: "staff", businessPermissions: { brook: grants } };
+  const customer = { kind: "customer", businesses: [{ businessId: "brook", permissions: grants }] };
+  const pins = workspacePins(() => ({ getItem: () => '["money-map","jobs"]' }));
+  const rows = [...choices, { id: "money-map", label: "Money Map" }];
+  const menu = account => workspaceShortcuts(rows.filter(row => workspaceCanSee(account, "brook", row.id)), pins.snapshot(), pins.save);
+  assert.deepEqual(ids(menu(staff).pinned), ["money-map", "jobs"]);
+  assert.deepEqual(ids(menu(customer).pinned), ["jobs"]);
+  assert.equal(ids(menu(customer).rows).includes("money-map"), false);
+  menu(customer).change("money-map");
+  assert.deepEqual(ids(menu(staff).pinned), ["money-map", "jobs"]);
 });

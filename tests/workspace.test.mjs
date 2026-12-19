@@ -1012,10 +1012,11 @@ test("clicking Reviews from Settings restores the side panel when Buzz drops it 
   assert.equal(moved.opened.length, 1);
 });
 
-test("Money Map opens from the workspace only in the business with a named grant", async t => {
+test("Core opens its built-in Money Map only for staff with a named business grant", async t => {
   const sim = harness(admin);
-  let card, page;
+  let card, page, panel;
   const ctx = { ...sim.ctx, pages: { register(p) { page = p; } }, effect() {},
+    panels: { register(p) { panel = p; } },
     react: { createElement: (type, props, ...children) => ({ type, props, children }),
       useRef: () => ({ current: null }), useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
       useEffect() {}, useSyncExternalStore: (_, read) => read() } };
@@ -1036,6 +1037,13 @@ test("Money Map opens from the workspace only in the business with a named grant
   assert.equal(row().props.label, "Money Map");
   const node = screen();
   assert.equal(node.type(node.props).children[0].type.name, "MoneyMap");
+  // Reuse a tab and a pasted panel link after signing in as a customer who can edit the optional map.
+  sim.switchTo(a, { kind: "customer", businesses: [{ ...a, admin: true, permissions: ["money-map:view", "money-map:edit"] }] });
+  await tick();
+  assert.equal(row(), undefined);
+  assert.equal(screen().props.title, "This view is unavailable.");
+  const link = panel.component({ target: "https://app.black4.ai/buzz-workspace?tab=money-map&business=alpine" });
+  assert.equal(link.type(link.props).props.title, "This view is unavailable.");
   sim.switchTo(b, staffAccount); await tick();
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");

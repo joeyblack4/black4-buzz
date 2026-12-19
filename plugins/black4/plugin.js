@@ -39140,7 +39140,8 @@ function requireMoneyMapAccess(account, businessId, name) {
 
 /** Navigation policy for a selected business. The API authorizes each read and write independently. */
 export function workspaceCanSee(account, businessId, view) {
-  if (view === "money-map") return moneyMapAccess(account, businessId) !== null;
+  // Customers open Money Map in the optional plugin. Its bridge checks the grant independently.
+  if (view === "money-map") return account?.kind === "staff" && moneyMapAccess(account, businessId) !== null;
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;

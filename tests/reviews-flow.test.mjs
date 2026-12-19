@@ -862,6 +862,36 @@ test("focus: a link to one decision opens it across the whole page; Show list br
   assert.ok(list(view), "Show list brings the queue back");
 });
 
+test("focus inside a business: a link to one decision takes the whole page, and the list can be hidden and shown; a plain visit keeps the queue", async (t) => {
+  const a = await app(t, { stateful: true });
+  await settle();
+  const business = { businessId: "business-crumb", name: "Crumb & Co" };
+  // Each is its own place in the page, as Buzz mounts it.
+  const at = (params) => () => a.expand({ type: a.registered.page.component, props: { workspaceBusiness: business, params }, children: [] });
+  const list = (node) => a.find(node, (n) => n.props?.role === "region" && n.props["aria-label"] === "Decisions waiting");
+  const linked = at({ asset: "rv_bakery", item: "hero" });
+  linked(); await settle(); await settle();
+  let view = linked();
+  assert.equal(list(view), null, "the queue is hidden");
+  a.find(view, (n) => n.type === "button" && /^Show list/.test(a.label(n))).props.onClick();
+  view = linked();
+  assert.ok(list(view), "Show list brings the queue back");
+  a.button(view, "Hide list").props.onClick();
+  assert.equal(list(linked()), null, "and Hide list puts it away again");
+});
+
+test("a review opened beside the chat has Full view, which opens that decision across the page", async (t) => {
+  const opened = [];
+  const a = await app(t, { stateful: true, navigation: { snapshot: () => null, subscribe: () => () => {}, open: async (target) => { opened.push(target); return { status: "opened" }; } } });
+  await settle();
+  a.panel(); await settle(); await settle();
+  const full = a.button(a.panel(), "Full view");
+  assert.ok(full, "offered in the panel's own bar");
+  full.props.onClick();
+  await settle();
+  assert.deepEqual(opened.map((target) => [target.pageId, target.route.params]), [["reviews", { business: "business-crumb", asset: "rv_bakery", item: "hero" }]]);
+});
+
 test("Black 4 system object reviews identify the target by text alone in queue and detail views", async (t) => {
   const { BLACK4_MARK } = await freshPlugin();
   const a = await app(t);

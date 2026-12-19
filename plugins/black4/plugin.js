@@ -12689,7 +12689,7 @@ function reviewsPart(ctx, bridge, services = {}) {
         return;
       }
       const elsewhere = view.filter && view.entry && view.entry.businessId && view.entry.businessId !== view.filter;
-      if (first && (!view.entry || elsewhere)) setView({ entry: { businessId: first.businessId, assetId: first.assetId, itemKey: first.key } });
+      if (first && (!view.entry || elsewhere)) setEntry({ businessId: first.businessId, assetId: first.assetId, itemKey: first.key });
     }, [first?.id, current.filter]);
     const openEntry = entry => { setEntry(entry); setOpened(true); };
     const pastList = usePast(lane, current.filter, shared.past, link.status === "connected");

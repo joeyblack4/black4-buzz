@@ -1501,3 +1501,25 @@ test("an open decision is counted out of as many as the tab says, though the ser
   const said = a.label(a.page());
   assert.match(said, /107 waiting/); assert.match(said, /\b1 of 107\b/);
 });
+
+test("Back after choosing a customer keeps the decision that opened, not the one before it", async (t) => {
+  const businesses = [{ businessId: "business-crumb", businessName: "Crumb & Co", decisions: 2 }, { businessId: "business-dune", businessName: "Dune Kites", decisions: 9 }];
+  const a = await app(t, { stateful: true, reviews: { businesses } });
+  const params = { business: "business-crumb", asset: "rv_bakery", item: "hero" };
+  const visit = async (entryId) => {
+    let view;
+    for (let i = 0; i < 4; i++) {
+      view = a.expand({ type: a.registered.page.component, props: { navigation: { entryId, target: { route: { version: 1, params } } } }, children: [] });
+      await settle();
+    }
+    return view;
+  };
+  a.button(await visit("one"), "Next decision (J)").props.onClick();
+  const stepped = await visit("one");
+  assert.match(a.label(stepped), /Change the price\?/);
+  a.find(stepped, (node) => node.type === "button" && /^Show list/.test(a.label(node))).props.onClick();
+  a.find(await visit("one"), (node) => node.props?.role === "option" && /^All customers/.test(a.label(node))).props.onClick();
+  assert.match(a.label(await visit("one")), /Change the hero\?/, "the first decision opens");
+  await visit("two");
+  assert.match(a.label(await visit("one")), /Change the hero\?/, "and Back returns to it");
+});

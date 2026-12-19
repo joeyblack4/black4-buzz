@@ -94,6 +94,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     hosted: services.hosted ?? bridge.hosted,
     openReview: locator => store.open(locator, { fresh: true }),
     report: bridge.reportWake,
+    storage: bridge.storage,
     // Decisions the person could still take now: the ones in the list they have open, without one saved already.
     moreToDecide: () => !store.queue || reviewShown(store.queue, { businessId: view.filter, assignee: view.assignee }).some((entry) => store.receipt(entry.id)?.state !== "saved"),
     ...(bridge.wakeTiming ?? {}),

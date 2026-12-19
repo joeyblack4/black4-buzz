@@ -312,10 +312,27 @@ test("kit: a shortcut changes pins independently of opening its destination", ()
   assert.equal(buzzUi(react).ShortcutMenu, null);
   controls.IconButton = () => null;
   const actions = [];
-  const menu = buzzUi(react).ShortcutMenu({ label: "All Black 4",
+  controls.NavigationItem = () => null;
+  const ui = buzzUi(react);
+  const root = ui.ShortcutMenu({ label: "All Features",
     rows: [{ id: "jobs", label: "Jobs", pinned: true, trailing: "1", onClick: () => actions.push("open") },
       { id: "tools", label: "Tools", pinned: false }],
     onChange: id => actions.push(id) });
+  assert.match(read("src/workspace/part.js"), /h\(ui\.ShortcutMenu, \{ key: "shortcuts", label: "All Features"/);
+  const [visible, anchor] = root.children;
+  const row = visible.children[0];
+  assert.equal(row.type, ui.NavItem);
+  assert.equal(row.type(row.props).type, controls.NavigationItem);
+  assert.equal(row.props.label, "All Features");
+  // The business picker needs a DOM ref. Don't add a second icon inset
+  // on its fallback path when adjacent rows use the host's NavigationItem.
+  const picker = ui.NavItem({ ref: {}, label: "Switch business", icon: row.props.icon });
+  assert.equal(picker.children[0], row.props.icon);
+  assert.equal(row.props.icon.props.width, "1rem");
+  assert.equal(row.props.trailing.children[0].props.d, ui.ICON.right);
+  assert.equal(anchor.props.inert, true);
+  const menu = anchor.children[0];
+  assert.equal(menu.props.title, "All Features");
   assert.equal(menu.type, controls.Popover);
   assert.equal(menu.props.side, "right");
   const [jobs, tools] = menu.children[0].children;

@@ -32,6 +32,7 @@ function Notifications({ enabled, change }) {
 | Page | One page title, host header and native navigation tabs. Pages own padding and scroll. |
 | Panel, chat sheet, sidebar card or Settings destination | Render the body inside Buzz’s surface. Leave host navigation, close, move, overlays and theme to Buzz. |
 | Action, menu, text or selection | Kit adapters for Button, IconButton, Menu, Input, Field, Select, SearchField, Tabs and RadioGroup. Preserve accessible names and disabled states. |
+| Sidebar flyout | Use the same NavItem as adjacent destinations, with a trailing right chevron. Check icon and label alignment, row height, and the full row hit area against neighboring rows on screen. |
 | Review list | NavigationItem with rich content. Keep bulk selection outside the open action. |
 | Modal or hint | Host Dialog, AlertDialog for confirmation, Popover for short forms and the control’s own title for tooltips. Use Cancel first. |
 | Loading, empty or transient result | LoadingRegion, EmptyState with its next action, or Buzz’s toast when supported. Keep durable errors beside the work. |

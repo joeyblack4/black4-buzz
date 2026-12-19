@@ -953,3 +953,32 @@ test("a permanent lookup failure cannot starve later items or repeat a successfu
     assert.equal(r.cursor(), attempt < 3 ? 6 : 8);
   }
 });
+
+test("a shutdown during the publisher lookup leaves the feed for the next startup", async () => {
+  const disk = new Map();
+  const feed = ({ afterSeq }) => page(afterSeq < 7 ? [heard(7)] : [], { latestSeq: 7 });
+  const closing = rig({ disk, feed, beforeRootRead: () => closing.waker.dispose() });
+  closing.seed(6);
+  await closing.reader.poll();
+  assert.equal(closing.cursor(), 6);
+  const next = rig({ disk, feed });
+  await next.reader.poll();
+  await next.advance(1500);
+  assert.equal(next.wakes.length, 1);
+});
+
+test("another agent starting first cannot consume the named agent's notification", async () => {
+  const mine = pubkey => ({ key: pubkey, pubkey, owner: OWNER, relay: ORIGIN });
+  const running = [mine(OTHER)];
+  const r = rig({ running, feed: () => page([heard(7)]) });
+  r.seed(6);
+  await r.reader.poll();
+  await r.advance(1500);
+  assert.equal(r.cursor(), 6);
+  assert.equal(r.wakes.length, 0);
+  running.push(mine(AGENT));
+  await r.reader.poll();
+  await r.advance(1500);
+  assert.deepEqual(r.wakes.map(wake => wake.key), [AGENT]);
+  assert.equal(r.cursor(), 7);
+});

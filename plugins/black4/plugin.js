@@ -11654,13 +11654,23 @@ function reviewWaker({ agents, relay, hosted, openReview, storage = () => global
       void route(saved, saved.decision.id, viewing()).catch(() => {});
     },
     pending: id => pending.get(id),
+    pollGuard() {
+      const view = viewing();
+      return () => sameView(view);
+    },
     async heard(entry) {
       if (!entry?.decisionId || handled(entry.decisionId) || !REVIEW_WAKE_VERBS[entry.verdict]) return;
       const view = viewing();
       const named = reviewWakeNamed(view.agents, view.running, entry.producerAgent, view.viewer, view.origin)
         ?? reviewWakeNamed(view.agents, view.running, entry.executorAgent, view.viewer, view.origin);
       const agent = entry.buzz?.agent || named?.pubkey;
-      if (!localKey(view, agent) || !sameView(view)) return;
+      if (!sameView(view)) return;
+      if (!localKey(view, agent)) {
+        // Another local agent may have started first. Defer only a bounded
+        // number of polls and never treat the feed as permission to wake.
+        if (REVIEW_WAKE_HEX.test(entry.buzz?.agent) && REVIEW_WAKE_HEX.test(entry.buzz?.root)) return false;
+        return;
+      }
       const review = await openReview?.({ businessId: entry.businessId, assetId: entry.assetId });
       if (!review || review.assetId !== entry.assetId || review.businessId !== entry.businessId) return;
       const item = review.items?.find(it => it.key === entry.itemKey && it.version === entry.version);
@@ -11723,10 +11733,11 @@ function reviewDecisionFeed({ call, waker, awake = () => waker?.awake?.() ?? fal
   let committing = false;
   const run = async () => {
     if (committing || !awake()) return;
+    const active = waker.pollGuard?.() ?? (() => true);
     let seq = cursor();
     if (seq === null) {
       const start = await read({});
-      if (start) remember(start.latestSeq);
+      if (start && active()) remember(start.latestSeq);
       return;
     }
     // Keep the old cursor while Buzz is batching local notifications. On a
@@ -11735,24 +11746,29 @@ function reviewDecisionFeed({ call, waker, awake = () => waker?.awake?.() ?? fal
     const handoffs = [];
     for (let page = 0; page < pages; page++) {
       const feed = await read({ afterSeq: seq });
-      if (!feed) return;
+      if (!feed || !active()) return;
       for (const entry of feed.decisions) {
         const previous = seq;
         let queued;
         try {
-          await waker.heard(entry);
-          queued = waker.pending?.(entry?.decisionId);
+          const ready = await waker.heard(entry);
+          queued = ready === false ? Promise.resolve(false) : waker.pending?.(entry?.decisionId);
         } catch { queued = Promise.resolve(false); }
+        if (!active()) return;
         seq = Math.max(seq, seqOf(entry?.seq) ?? seq);
         if (queued) handoffs.push({ previous, seq, queued });
       }
       if (!feed.more) seq = Math.max(seq, feed.latestSeq);
       if (!feed.more) break;
     }
-    if (!handoffs.length) return remember(seq);
+    const clean = through => {
+      for (const n of retries.keys()) if (n <= through) retries.delete(n);
+      remember(through);
+    };
+    if (!handoffs.length) return clean(seq);
     committing = true;
     void Promise.all(handoffs.map(h => h.queued)).then(results => {
-      if (cursor() !== startSeq) return;
+      if (!active() || cursor() !== startSeq) return;
       let through = seq;
       for (const [i, handoff] of handoffs.entries()) {
         if (results[i]) continue;
@@ -11760,8 +11776,7 @@ function reviewDecisionFeed({ call, waker, awake = () => waker?.awake?.() ?? fal
         retries.set(handoff.seq, attempts);
         if (attempts < 3) through = Math.min(through, handoff.previous);
       }
-      for (const n of retries.keys()) if (n <= through) retries.delete(n);
-      remember(through);
+      clean(through);
     }).finally(() => { committing = false; });
   };
   return {

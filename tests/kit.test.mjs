@@ -242,9 +242,13 @@ test("kit: Black 4 marks use blue and theme-aware ink", () => {
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
   for (const tone of ["good", "attention", "moving", "ready", "bad", "off"]) {
     const { background, color } = ui.SignalPill({ tone, children: "word" }).props.style;
-    for (const hex of `${background} ${color}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, ui.brandBlue, tone);
+    const hues = `${background} ${color}`.match(/#[0-9a-f]{3,6}/gi) ?? [];
+    assert.deepEqual([...new Set(hues)], tone === "good" ? ["#2f6fd0"] : [], tone);
   }
-  for (const tone of ["cyan", "amber", "violet", "teal", "magenta"]) {
+  const badge = ui.Marked({ tone: "good", label: "On time", children: "x" }).props.children[1];
+  assert.match(badge.props.style.background, /#2f6fd0/, "the check in a picture's corner is blue");
+  assert.match(ui.GlyphTile({ glyph: "radar", tone: "green" }).props.style.background, /#2f6fd0/, "legacy accent tiles use brand blue");
+  for (const tone of ["cyan", "amber", "violet", "teal", "magenta", "good"]) {
     const { background, color, border } = ui.TonePill({ tone, children: "word" }).props.style;
     for (const hex of `${background} ${color} ${border}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, ui.brandBlue, tone);
   }

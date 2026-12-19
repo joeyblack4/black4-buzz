@@ -419,7 +419,7 @@ function reviewScreens(React, store, bridge) {
           h(Button, { key: "cancel", variant: "outline", onClick: cancel }, "Cancel")));
     }
     const card = item.card ?? {};
-    const status = [progress ? h(ChipRow, null, h(Chip, { key: "saved", glyph: "circleCheck", tone: "green", label: progress.saved }), h(Chip, { key: "left", label: progress.left })) : null,
+    const status = [progress ? h(ChipRow, null, h(Chip, { key: "saved", glyph: "circleCheck", tone: "good", label: progress.saved }), h(Chip, { key: "left", label: progress.left })) : null,
         // No stake and no facts: no line (the header already names the business).
         !hideTerms && (card.stake?.text || card.facts?.length) ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
         item.action && !hideTerms ? ui.Permits(item.action) : null,

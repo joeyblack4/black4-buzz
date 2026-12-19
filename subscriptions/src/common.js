@@ -634,6 +634,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     amber: "var(--text-standard)",
     violet: "var(--text-secondary)",
     teal: BRICK_BLUE,
+    good: BRICK_BLUE,
     magenta: "var(--text-standard)",
   };
   const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
@@ -989,8 +990,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * dot takes. Anything else draws the default. */
   // Keep legacy tone names at call sites. Use ink for small text in both themes.
   const INK = { background: "var(--surface-inset)", color: "var(--text-standard)", mark: "var(--text-standard)" };
+  const BLUE_ACCENT = { background: `color-mix(in srgb, ${BRICK_BLUE} 12%, var(--surface-panel))`, color: "var(--text-standard)", mark: BRICK_BLUE };
   const CATEGORICAL = {
-    green: { background: `color-mix(in srgb, ${BRICK_BLUE} 12%, var(--surface-panel))`, color: "var(--text-standard)", mark: BRICK_BLUE },
+    green: BLUE_ACCENT, good: BLUE_ACCENT,
     blue: INK, amber: INK, purple: INK,
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
@@ -2792,7 +2794,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   // Words always stand beside it, so nothing is told by colour alone.
   // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
   const SIGNAL = {
-    good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
+    good: { tone: "good", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
     moving: { ...INK, mark: "var(--text-secondary)", glyph: "refresh" }, ready: { ...INK, mark: "var(--text-secondary)", glyph: "right" },
     bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", fill: "var(--border-danger)", glyph: "alert" },
     off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
@@ -2881,7 +2883,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
   const Change = ({ change }) => {
-    const color = change.tone === "good" ? CATEGORICAL.green.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const color = change.tone === "good" ? CATEGORICAL.good.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
     const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
     return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
       h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);

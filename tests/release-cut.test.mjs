@@ -56,3 +56,22 @@ test("a roadmap that fails for any other reason says so at once, and one ticket 
   await assert.rejects(readRoadmapPage(async () => { asked += 1; throw Object.assign(new Error("no"), { code: "result_too_large" }); }), /no/);
   assert.ok(asked < 10);
 });
+
+test("a ticket added while the roadmap loads can't make it ask for the same tickets forever", async () => {
+  const row = (id) => ({ id: `t${id}` });
+  let asked = 0;
+  const page = await readRoadmapPage(async (offset, limit) => {
+    asked += 1;
+    assert.ok(asked < 20, "still asking");
+    // Everything after the first answer is what was already read, as when new tickets push the list down.
+    return { items: Array.from({ length: limit }, (_, i) => row(i % 50)), hasMore: true, total: 400 };
+  }, 0, { size: 50 });
+  assert.equal(page.items.length, 50);
+  assert.equal(asked, 3);
+});
+
+test("no screen a customer sees tells them to upload, create a document or open Tools", () => {
+  const read = (name) => readFileSync(new URL(`../src/workspace/${name}`, import.meta.url), "utf8");
+  assert.doesNotMatch(read("context-ui.js"), /Upload a file or create a document/);
+  assert.doesNotMatch(read("skills-ui.js"), /in Tools so agents/);
+});

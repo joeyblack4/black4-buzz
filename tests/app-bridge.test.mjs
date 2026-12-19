@@ -130,7 +130,7 @@ test("app-bridge: validates the supported app and version, and disposes handles 
   const env = createUnitBridge();
 
   assert.equal(Object.isFrozen(env.provider), true);
-  assert.equal(env.provider.version, 1);
+  assert.equal(env.provider.version, 2);
 
   for (const bad of [
     undefined,
@@ -145,11 +145,13 @@ test("app-bridge: validates the supported app and version, and disposes handles 
   ]) {
     assert.throws(() => env.provider.attach(bad), /pluginId/i);
   }
-  assert.throws(() => env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 }), /version/i);
+  for (const version of [undefined, 1, 3]) {
+    assert.throws(() => env.provider.attach({ pluginId: "ai.black4.money-map", version }), /version/i);
+  }
 
-  const moneyMap = env.provider.attach({ pluginId: "ai.black4.money-map" });
-  assert.throws(() => env.provider.attach({ pluginId: "unknown.app" }), /Unsupported/);
-  const secondHandle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 1 });
+  const moneyMap = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
+  assert.throws(() => env.provider.attach({ pluginId: "unknown.app", version: 2 }), /Unsupported/);
+  const secondHandle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
   assert.equal(Object.isFrozen(moneyMap), true);
   assert.equal(Object.isFrozen(secondHandle), true);
   assert.equal(moneyMap.active(), true);
@@ -200,7 +202,7 @@ test("app-bridge: validates the supported app and version, and disposes handles 
 
 test("app-bridge: memoized snapshot() is stable for useSyncExternalStore and resolves activeBusinessId cleanly", () => {
   const env = createUnitBridge();
-  const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
 
   const s1 = handle.snapshot();
   const s2 = handle.snapshot();
@@ -247,7 +249,7 @@ test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps read
       return res;
     },
   });
-  const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
 
   // 1. Direct call when tool is in listedNames.
   nextResponse = { content: [{ type: "text", text: JSON.stringify({ businessId: "biz_northwind", docs: [] }) }] };
@@ -311,7 +313,7 @@ test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps read
 
 test("app-bridge: allows only the two supported operation names", async () => {
   const env = createUnitBridge();
-  const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
 
   const mustBlock = [
     "call_tool",
@@ -366,7 +368,7 @@ test("app-bridge: allows only the two supported operation names", async () => {
 
 test("app-bridge: sign-out, stop, and provider teardown invalidate active() and reject call()", async () => {
   const env = createUnitBridge();
-  const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
   assert.equal(handle.active(), true);
 
   // Signing out mid-flight immediately marks bridge inactive.
@@ -410,7 +412,7 @@ test("app-bridge: sign-out, stop, and provider teardown invalidate active() and 
 
 test("app-bridge: openWorkspace resolves defaults, validates tabs, and forwards params", () => {
   const env = createUnitBridge();
-  const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
 
   assert.equal(handle.openWorkspace(), true);
   assert.deepEqual(env.navCalls.at(-1), {
@@ -571,7 +573,7 @@ test("Core provides black4App for both customer and staff accounts, routes call_
 
     const provider = core.services.get("black4App");
     assert.ok(provider, `black4App provided for ${kind}`);
-    const handle = provider.attach({ pluginId: "ai.black4.money-map" });
+    const handle = provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
     t.after(() => handle.dispose());
 
     await until(() => handle.active() && handle.snapshot().businesses.length === 1, { what: `${kind} bridge connected` });
@@ -613,7 +615,7 @@ test("Core openWorkspace opens side panel beside active conversation when availa
     withWorkspace: true,
     navScreen: { kind: "conversation", channelId: "chan-general", inline: "root-123" },
   });
-  const handle = core.services.get("black4App").attach({ pluginId: "ai.black4.money-map" });
+  const handle = core.services.get("black4App").attach({ pluginId: "ai.black4.money-map", version: 2 });
   t.after(() => handle.dispose());
   await until(() => handle.active() && handle.snapshot().activeBusinessId === "biz_northwind", { what: "customer ready" });
 
@@ -640,7 +642,7 @@ test("Money Map requires a current workspace and grants on that account, includi
     const account = { kind: "customer", businesses: [business] };
     let visit = null;
     const env = createUnitBridge({ state: { account }, listedNames, getWorkspaceVisit: () => visit });
-    const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+    const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
     const denied = (name, args = { businessId }) => assert.rejects(handle.call(name, args), { code: "forbidden" });
     await denied("get_money_map");
     visit = { account, current };
@@ -671,7 +673,31 @@ test("Money Map discards a response for another business", async () => {
     state: { account }, getWorkspaceVisit: () => visit,
     invokeRequest: async () => ({ structuredContent: { data: { businessId: "biz_larkfield" } } }),
   });
-  const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
   await assert.rejects(handle.call("get_money_map", { businessId: current.businessId }), { code: "forbidden" });
+  handle.dispose();
+});
+
+test("Map access refresh returns only this visit's effective grant and drops late replies", async () => {
+  let permissions = ["money-map:view", "money-map:edit"];
+  const env = createUnitBridge({
+    async invokeRequest(method, params) {
+      assert.equal(method, "tools/call");
+      assert.deepEqual(params, { name: "whoami", arguments: {}, _meta: { "ai.black4/buzz-action": "person" } });
+      return { structuredContent: { data: {
+        kind: "customer", email: "alex@northwind.example",
+        businesses: [{ businessId: "biz_northwind", permissions }],
+      } } };
+    },
+  });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 });
+  assert.equal(handle.snapshot().moneyMapAccess, "view");
+  assert.equal(await handle.checkMoneyMapAccess(), "view");
+  permissions = [];
+  assert.equal(await handle.checkMoneyMapAccess(), null);
+  permissions = ["money-map:view"];
+  const pending = handle.checkMoneyMapAccess();
+  env.setOrigin("wss://elsewhere.example.test/");
+  assert.equal(await pending, null);
   handle.dispose();
 });

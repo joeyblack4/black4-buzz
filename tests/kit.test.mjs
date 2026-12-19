@@ -54,7 +54,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
   const React = { Fragment: "f", createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.flat() } }),
     useState: (v) => [v, () => {}], useRef: (current) => ({ current }), useId: () => "id", useEffect() {}, useLayoutEffect() {} };
   const ui = loadKit()(React);
-  assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Dot", "EmptyState",
+  assert.deepEqual(Object.keys(ui).sort(), ["ShortcutMenu", "Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Dot", "EmptyState",
     "ErrorLine", "BarList", "brandBlue", "Callout", "CardGrid", "Figure", "Marked", "RunStrip", "Bricks", "SignalPill", "SignalSummary", "StatTile", "StatusCard", "StatusHeader", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
     "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "Section", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
@@ -301,4 +301,30 @@ test("the Roadmap panel's title carries its icon, like every other section", () 
   const panels = read("src/roadmap/plugin.js").match(/const panelHeader = h\(ui\.PanelHeader, \{\s*title: [^\n]*/g);
   assert.equal(panels?.length, 2);
   for (const panel of panels) assert.match(panel, /glyph: "route"/);
+});
+
+test("kit: a shortcut changes pins independently of opening its destination", () => {
+  const { bindBuzzUi, buzzUi } = new Function(read("kit/buzz-ui.js") + "\nreturn { bindBuzzUi, buzzUi };")();
+  const react = { createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: v => [v, () => {}], useRef: current => ({ current }), useLayoutEffect() {} };
+  const controls = { Popover: () => null };
+  bindBuzzUi({ react, reflect: { get: () => controls } });
+  assert.equal(buzzUi(react).ShortcutMenu, null);
+  controls.IconButton = () => null;
+  const actions = [];
+  const menu = buzzUi(react).ShortcutMenu({ label: "All Black 4",
+    rows: [{ id: "jobs", label: "Jobs", pinned: true, trailing: "1", onClick: () => actions.push("open") },
+      { id: "tools", label: "Tools", pinned: false }],
+    onChange: id => actions.push(id) });
+  assert.equal(menu.type, controls.Popover);
+  assert.equal(menu.props.side, "right");
+  const [jobs, tools] = menu.children[0].children;
+  assert.equal(jobs.children[2].props["aria-label"], "Unpin Jobs");
+  assert.equal(tools.children[2].props["aria-label"], "Pin Tools");
+  tools.children[2].props.onClick();
+  assert.deepEqual(actions, ["tools"]);
+  const item = jobs.children[1].children[0];
+  assert.equal(item.props.trailing, "1");
+  item.props.onClick();
+  assert.deepEqual(actions, ["tools", "open"]);
 });

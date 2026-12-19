@@ -472,11 +472,11 @@ export function installWorkspace(ctx, options) {
   // card never empties or reshuffles. They open pages that say what to do, and
   // never fetch a business or borrow a previous selection.
   const limited = s => !s.staff && !s.current && !s.choices.length;
-  const workspaceHeading = s => {
-    if (limited(s)) return "Black 4";
-    const name = s.current?.name?.trim() || "Business";
-    return name;
+  const businessName = business => {
+    const name = business?.name?.trim();
+    return business?.businessId === "business-black4" && name === "Black4" ? "Black 4" : name;
   };
+  const workspaceHeading = s => limited(s) ? "Black 4" : businessName(s.current) || "Business";
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
   // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
@@ -702,8 +702,8 @@ export function installWorkspace(ctx, options) {
         "Open " + (business.name || "business"));
     }
     return h(ui.Popup, { label: s.current ? "Switch business" : "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
-      title: s.current?.name ? "Switch business · " + s.current.name : "Switch business", value: "", placeholder: s.current ? "Switch business" : "Select business",
-      options: s.choices.map(b => ({ id: b.businessId, label: b.name || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+      title: s.current?.name ? "Switch business · " + businessName(s.current) : "Switch business", value: "", placeholder: s.current ? "Switch business" : "Select business",
+      options: s.choices.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
       onChange: id => {
         if (s.current?.businessId === id || editing(s)) return;
         const visit = nav?.snapshot?.()?.entry?.target;
@@ -718,7 +718,28 @@ export function installWorkspace(ctx, options) {
         }
       } });
   }
-  function BusinessRows({ s, Row, conversation, open }) {
+  const shortcuts = workspacePins();
+  function Shortcuts({ s, conversation, open, showRoster, choices }) {
+    const pins = React.useSyncExternalStore(shortcuts.subscribe, shortcuts.snapshot, shortcuts.snapshot);
+    const destination = id => pageFor(id) ?? (["reviews", "reports", "roadmap"].includes(id)
+      ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id));
+    const row = ({ id, label, glyph, ...props }) => ({
+      ...props, id, label, icon: h(ui.Glyph, { name: glyph }),
+      onClick: () => {
+        if (!scope.valid(s)) return;
+        if (s.current && (!pageFor(id) || (nav && ctx.panels?.register))) return launch(s, id, conversation, open);
+        return (open ?? navigate)(destination(id));
+      },
+    });
+    const available = choices.map(row);
+    if (showRoster) available.push(row({ id: "agents", label: "Team Agents", glyph: "robot" }));
+    const { pinned, rows, change } = workspaceShortcuts(available, pins, shortcuts.save);
+    return h(React.Fragment, null,
+      ...pinned.map(({ id, ...props }) => h(ui.NavItem, { key: id, ...props })),
+      h(ui.ShortcutMenu, { key: "shortcuts", label: "All Black 4", rows, onChange: change,
+        footer: row({ id: "guide", label: "How it works", glyph: "list" }) }));
+  }
+  function BusinessRows({ s, conversation, open, showRoster }) {
     const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
@@ -747,17 +768,17 @@ export function installWorkspace(ctx, options) {
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
+    const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+      const count = id === "reviews" ? waiting : counts[id];
+      const title = id === "reports" && reportState?.truncated
+        ? count + " new in the latest " + reportState.reports.length + " reports" : undefined;
+      return { id, label, glyph, trailing: count ? String(count) : undefined, ...(title ? { title } : {}) };
+    });
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
-      ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
-        const count = id === "reviews" ? waiting : counts[id];
-        const trailing = count ? String(count) : undefined;
-        const title = id === "reports" && reportState?.truncated
-          ? count + " new in the latest " + reportState.reports.length + " reports" : undefined;
-        const icon = h(ui.Glyph, { name: glyph });
-        return h(ui.NavItem, { key: id, label, icon, trailing, title,
-          onClick: () => launch(s, id, conversation, open) });
-      }));
+      ...(ui.ShortcutMenu ? [h(Shortcuts, { s, conversation, open, showRoster, choices })]
+        : choices.map(({ id, glyph, ...props }) => h(ui.NavItem, { key: id, ...props, icon: h(ui.Glyph, { name: glyph }),
+          onClick: () => launch(s, id, conversation, open) }))));
   }
   // Reuse the registered, guarded Core pages for the roster and the guide.
   // Only these two fixed page IDs may be embedded from a panel URL.
@@ -790,6 +811,11 @@ export function installWorkspace(ctx, options) {
       return !!ctx.pages.snapshot?.().some(p => p.pluginId === agentsPage.pluginId && p.id === agentsPage.pageId);
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
+    // Older hosts without a popup keep the complete, directly reachable list.
+    if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
+    if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
+      choices: WORKSPACE_ROWS.filter(([id]) => id !== "money-map" && !UNRELEASED_VIEWS.has(id))
+        .map(([id, label, glyph]) => ({ id, label, glyph })) });
     const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });

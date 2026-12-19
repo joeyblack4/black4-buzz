@@ -143,12 +143,12 @@ test("asking for changes passes their note on and asks for a new version", async
   assert.doesNotMatch(wakes[0].text, /apply_approved_change/);
 });
 
-test("no wake for a review a person posted, an agent not running here, or a review never seen in a chat", async () => {
+test("no wake for a review a person posted, an agent not running here, or a review never posted in a chat", async () => {
   for (const [label, setup] of [
     ["a person posted it", (waker) => waker.note({ assetId: "rv_bakery" }, posted(OWNER))],
-    ["never seen in a chat", () => {}],
+    ["never posted in a chat", () => {}],
   ]) {
-    const { waker, wakes, decide, finish } = rig();
+    const { waker, wakes, decide, finish } = rig({ linkedAsset: "rv_other" });
     setup(waker);
     await decide("hero");
     await finish();
@@ -248,6 +248,36 @@ test("a review with no thread or no verified key still wakes the agent that post
     await elsewhere.advance(1500);
     assert.deepEqual(elsewhere.wakes.map(({ channel, root }) => [channel, root]), [["chan-ads", ROOT]], `${label}, decided on another device`);
   }
+});
+
+test("deciding from the Reviews list wakes your own agent when its conversation hasn't been opened since Buzz started", async () => {
+  for (const [label, over] of Object.entries({ "everything recorded": {}, ...asLive })) {
+    const list = rig({ reviewOf: reviewAs(over) }); // nothing noted: no chat message has been on screen
+    await list.decide("hero");
+    await list.finish();
+    assert.deepEqual(list.wakes.map(({ key, channel, root }) => [key, channel, root]), [[AGENT, "chan-ads", ROOT]], label);
+    const feed = rig({ reviewOf: reviewAs(over), feed: () => page([heard(7, { buzz: { channel: null, root: null, agent: AGENT } })]) });
+    feed.seed(6);
+    await feed.reader.poll();
+    await feed.advance(1500);
+    assert.equal(feed.wakes.length, 1, `${label}, decided on another device with no place stored`);
+  }
+});
+
+test("with no verified key, the agent the review names is the only one looked for, and a hosted one never is", async () => {
+  const SECOND = "f".repeat(64);
+  const running = [AGENT, SECOND].map((pubkey) => ({ key: pubkey, pubkey, owner: OWNER, relay: "wss://crumb.communities.example" }));
+  const agents = [{ name: "Crumb Agent", pubkey: AGENT, owner: OWNER }, { name: "Second", pubkey: SECOND, owner: OWNER }];
+  // The relay has only AGENT's post of it. The review says "Second" made it, and Second posted it nowhere.
+  const other = rig({ running, agents, reviewOf: reviewAs({ threadId: null, producer: { agent: "Second", agentKey: null, verified: { agentKey: false } } }) });
+  await other.decide("hero");
+  await other.finish();
+  assert.equal(other.wakes.length, 0);
+  // A server's stored place naming an agent that is not one of the viewer's here settles it too.
+  const elsewhere = rig({ running, agents, reviewOf: reviewAs({ threadId: null, buzz: { channel: "chan-ads", root: null, agent: OTHER }, producer: { agent: "Crumb Agent", agentKey: null, verified: { agentKey: false } } }) });
+  await elsewhere.decide("hero");
+  await elsewhere.finish();
+  assert.equal(elsewhere.wakes.length, 0);
 });
 
 test("with no thread recorded, the first place the agent posted the review wins, and someone else's link never counts", async () => {
@@ -779,6 +809,16 @@ test("a hosted agent whose review records no thread is told where it first poste
     await seen.finish();
     assert.equal(seen.sent.length, 1, `seen, ${threadId}`);
   }
+});
+
+test("with no verified key, someone else's agent running here is never told, even when it is hosted and posted the review", async () => {
+  const post = { id: MESSAGE, kind: 9, pubkey: CLOUD_AGENT, created_at: 100, tags: [["h", "chan-ads"], ["e", ROOT, "", "root"]], content: "https://app.black4.ai/r/rv_bakery" };
+  const r = cloudRig({ threadId: null, relayEvents: [post], producer: { agent: "Cloud Helper", agentKey: null, verified: { agentKey: false } },
+    running: [{ key: CLOUD_AGENT, pubkey: CLOUD_AGENT, owner: OTHER, relay: "wss://crumb.communities.example" }] });
+  await r.decide("hero");
+  await r.finish();
+  assert.equal(r.store.receipts()[0].state, "saved");
+  assert.equal(r.sent.length + r.wakes.length, 0);
 });
 
 test("a verified hardware publisher can receive its explicitly assigned decision", async () => {

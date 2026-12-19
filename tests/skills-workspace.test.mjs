@@ -279,3 +279,27 @@ test("SkillsWorkspaceView and SkillDetail render folders, library skills, notes,
   assert.match(detailText, /# Copychief steps/);
   assert.match(detailText, /rubric\.md/);
 });
+
+test("workspaceCall.noteWorkspaceSync populates teams, owned skills and jobs from Client Sync /workspace", async () => {
+  const calls = [];
+  const call = workspaceCall(
+    { valid: () => true },
+    { current: { businessId: "alpine", name: "Alpine Bakery" }, staff: false, account: { name: "Pat" } },
+    async (name, args) => {
+      calls.push({ name, args });
+      return { ok: true, name: args.name };
+    },
+  );
+  call.noteWorkspaceSync({
+    goalsAndJobs: { goals: [], unlinkedJobs: [{ id: "sw_1" }] },
+    skills: {
+      teams: [{ slug: "northstar", name: "Northstar", canChange: true }],
+      ownSkills: [{ name: "alpine-custom" }],
+      teamSkills: [{ name: "northstar-seo", team: "northstar" }],
+    },
+  });
+  await call("save_skill", { team: "northstar", name: "northstar-new", description: "Desc", body: "# Body" });
+  await call("archive_skill", { name: "alpine-custom", archived: true });
+  await call("update_standing_work", { standingWorkId: "sw_1", expectedVersion: 1, status: "paused" });
+  assert.deepEqual(calls.map((c) => c.name), ["save_skill", "archive_skill", "update_standing_work"]);
+});

@@ -42,7 +42,8 @@ function companyDetailsStore(call) {
       s.busy = "details"; s.notice = null; s.reading += 1; emit();
       let ok = false;
       try {
-        s.details = await ask("save_business_details", { businessId, name: draft.name.trim(), legalName: draft.legalName.trim(), website: companyWebsite(draft.website), expectedUpdatedAt: before.updatedAt });
+        const saved = await ask("save_business_details", { businessId, name: draft.name.trim(), legalName: draft.legalName.trim(), website: companyWebsite(draft.website), expectedUpdatedAt: before.updatedAt });
+        s.details = { ...saved, agency: saved?.agency ?? before.agency };
         ok = true; s.notice = { tone: "done", text: s.details.name === before.name ? "Saved." : "Saved. Buzz shows the new name everywhere after it restarts." };
       } catch (error) {
         const code = error?.serverCode ?? error?.code;

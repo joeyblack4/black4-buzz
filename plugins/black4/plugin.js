@@ -23151,7 +23151,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
           name: finalName,
           ...(teamSlug ? { team: teamSlug } : {}),
           description: description.trim(),
-          body,
+          ...(isNew || initial?.body !== undefined ? { body } : {}),
           needs: skillsParseNeeds(needsText),
           ...(initial?.version ? { expectedVersion: initial.version } : {}),
           ...(note.trim() ? { note: note.trim() } : {}),
@@ -23357,7 +23357,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         title: item.name,
         glyph: "sparkles",
         actions: canEditCustom && onEdit
-          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body ?? "", team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading })
+          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body, team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading || !loaded.data })
           : undefined,
       }),
 
@@ -32699,7 +32699,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           draftCap ? ui.Paragraph(draftCap.whyTooltip) : null,
           draftCap ? ui.Caption(`Draft scope: ${draftCap.summary}.`) : null,
           draftCap ? ui.Caption(draftCap.publishNote) : null,
-          draftInspection?.loading ? h(ui.Status, { label: "Inspecting connected actions…" }) : null,
+          draftInspection?.loading ? ui.Status("Inspecting connected actions…") : null,
           draftInspection?.error ? h(ui.Failure, { message: draftInspection.error, retry: () => store.inspectDrafts(businessId, connection.id, { force: true }) }) : null,
           draftInspection?.value ? h(ui.Stack, { gap: 2 },
             ui.Caption(`${draftInspection.value.readOnlyActionsCount} read-only · ${draftInspection.value.verifiedDraftActions.length} verified draft · ${draftInspection.value.liveWriteActions.length} Review-gated`),
@@ -36416,6 +36416,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         busy: null,
         notice: null,
         reading: 0,
+        logReading: 0,
       });
     }
     return businesses.get(businessId);
@@ -36447,6 +36448,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
   async function loadLog(businessId, { person = "", append = false } = {}) {
     if (!businessId) return;
     const s = stateOf(businessId);
+    const read = ++s.logReading;
     s.busy = append ? "log:more" : "log";
     s.logError = null;
     if (!append) s.logPerson = person;
@@ -36457,16 +36459,20 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       if (targetPerson) args.person = targetPerson;
       if (append && s.logNextBefore) args.before = s.logNextBefore;
       const res = await ask("get_access_log", args);
+      if (read !== s.logReading) return;
       const rows = Array.isArray(res?.entries) ? res.entries : [];
       s.log = append ? [...s.log, ...rows] : rows;
       s.logNextBefore = res?.nextBefore ?? null;
       s.logLoaded = true;
       s.logError = null;
     } catch (err) {
+      if (read !== s.logReading) return;
       s.logError = errText(err);
     } finally {
-      s.busy = null;
-      emit();
+      if (read === s.logReading) {
+        s.busy = null;
+        emit();
+      }
     }
   }
 
@@ -38038,7 +38044,8 @@ function companyDetailsStore(call) {
       s.busy = "details"; s.notice = null; s.reading += 1; emit();
       let ok = false;
       try {
-        s.details = await ask("save_business_details", { businessId, name: draft.name.trim(), legalName: draft.legalName.trim(), website: companyWebsite(draft.website), expectedUpdatedAt: before.updatedAt });
+        const saved = await ask("save_business_details", { businessId, name: draft.name.trim(), legalName: draft.legalName.trim(), website: companyWebsite(draft.website), expectedUpdatedAt: before.updatedAt });
+        s.details = { ...saved, agency: saved?.agency ?? before.agency };
         ok = true; s.notice = { tone: "done", text: s.details.name === before.name ? "Saved." : "Saved. Buzz shows the new name everywhere after it restarts." };
       } catch (error) {
         const code = error?.serverCode ?? error?.code;
@@ -38447,7 +38454,17 @@ export function workspaceCall(scope, current, invoke) {
     }
     return result;
   };
-  return async (name, args = {}) => {
+  const recordGoals = (data) => {
+    jobs.clear();
+    for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
+  };
+  const recordSkills = (data) => {
+    knownTeams.clear();
+    for (const t of Array.isArray(data?.teams) ? data.teams : []) if (t?.slug && t.canChange) knownTeams.add(t.slug);
+    for (const s of Array.isArray(data?.ownSkills) ? data.ownSkills : []) if (s?.name) knownOwnedSkills.add(s.name);
+    for (const s of Array.isArray(data?.teamSkills) ? data.teamSkills : []) if (s?.name && knownTeams.has(s.team)) knownOwnedSkills.add(s.name);
+  };
+  const fn = async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
     if ((WORKSPACE_PERSONAL.has(name) && !(name === "set_agent_binding" && args.businessId !== undefined)) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
@@ -38502,20 +38519,18 @@ export function workspaceCall(scope, current, invoke) {
         ...(Array.isArray(data?.documents) ? { documents: data.documents.filter(visible) } : {}),
       };
     }
-    if (name === "get_goals_and_jobs") {
-      jobs.clear();
-      for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
-    }
+    if (name === "get_goals_and_jobs") recordGoals(data);
     if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
-    if (name === "get_business_skills" || name === "set_business_skills") {
-      knownTeams.clear();
-      for (const t of Array.isArray(data?.teams) ? data.teams : []) if (t?.slug && t.canChange) knownTeams.add(t.slug);
-      for (const s of Array.isArray(data?.ownSkills) ? data.ownSkills : []) if (s?.name) knownOwnedSkills.add(s.name);
-      for (const s of Array.isArray(data?.teamSkills) ? data.teamSkills : []) if (s?.name && knownTeams.has(s.team)) knownOwnedSkills.add(s.name);
-    }
+    if (name === "get_business_skills" || name === "set_business_skills") recordSkills(data);
     if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;
   };
+  fn.noteWorkspaceSync = (data) => {
+    if (!data || typeof data !== "object") return;
+    if (data.goalsAndJobs) recordGoals(data.goalsAndJobs);
+    if (data.skills) recordSkills(data.skills);
+  };
+  return fn;
 }
 
 // Buzz puts a plugin card it has never placed under everything else in the
@@ -38603,7 +38618,9 @@ export function installWorkspace(ctx, options) {
         ? async (path, opts) => {
           if (!scope.valid(s)) return null;
           const res = await options.sync(path, opts);
-          return scope.valid(s) ? res : null;
+          if (!scope.valid(s)) return null;
+          if (res?.data && /\/workspace(?:\?|$)/.test(String(path ?? ""))) invoke.noteWorkspaceSync?.(res.data);
+          return res;
         }
         : null;
       const listeners = new Set(), visits = new Map(), editors = new Set();
@@ -38812,11 +38829,14 @@ export function installWorkspace(ctx, options) {
     const toolsState = tools.stateOf(businessId);
     const toolsAttention = toolsState?.connections
       ? toolsGroups(toolsState.connections, { google: toolsState.google }).attention.length
+        + (toolsPermissions(s.account, businessId).manage ? toolsGoogleCards(toolsState.google).filter((g) => g.status === "attention").length : 0)
       : 0;
     const dataState = dataStore.stateOf(businessId);
-    const dataAttention = Array.isArray(dataState?.loading?.sources)
-      ? dataState.loading.sources.filter((src) => src?.state === "attention" || src?.state === "error" || src?.needsHuman).length
-      : 0;
+    const dataAttention = (Array.isArray(dataState?.loading?.sources)
+      ? dataState.loading.sources.filter((src) => src && dataSourceGroup(src) === "attention").length
+      : 0) + (Array.isArray(dataState?.loading?.exportLinks)
+      ? dataState.loading.exportLinks.filter((link) => link && dataExportTone(link) === "attention").length
+      : 0);
     const counts = { jobs: data && jobsAttention(businessId, data),
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,

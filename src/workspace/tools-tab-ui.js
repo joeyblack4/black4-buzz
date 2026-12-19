@@ -285,7 +285,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           draftCap ? ui.Paragraph(draftCap.whyTooltip) : null,
           draftCap ? ui.Caption(`Draft scope: ${draftCap.summary}.`) : null,
           draftCap ? ui.Caption(draftCap.publishNote) : null,
-          draftInspection?.loading ? h(ui.Status, { label: "Inspecting connected actions…" }) : null,
+          draftInspection?.loading ? ui.Status("Inspecting connected actions…") : null,
           draftInspection?.error ? h(ui.Failure, { message: draftInspection.error, retry: () => store.inspectDrafts(businessId, connection.id, { force: true }) }) : null,
           draftInspection?.value ? h(ui.Stack, { gap: 2 },
             ui.Caption(`${draftInspection.value.readOnlyActionsCount} read-only · ${draftInspection.value.verifiedDraftActions.length} verified draft · ${draftInspection.value.liveWriteActions.length} Review-gated`),

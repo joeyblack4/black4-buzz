@@ -317,7 +317,17 @@ export function workspaceCall(scope, current, invoke) {
     }
     return result;
   };
-  return async (name, args = {}) => {
+  const recordGoals = (data) => {
+    jobs.clear();
+    for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
+  };
+  const recordSkills = (data) => {
+    knownTeams.clear();
+    for (const t of Array.isArray(data?.teams) ? data.teams : []) if (t?.slug && t.canChange) knownTeams.add(t.slug);
+    for (const s of Array.isArray(data?.ownSkills) ? data.ownSkills : []) if (s?.name) knownOwnedSkills.add(s.name);
+    for (const s of Array.isArray(data?.teamSkills) ? data.teamSkills : []) if (s?.name && knownTeams.has(s.team)) knownOwnedSkills.add(s.name);
+  };
+  const fn = async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
     if ((WORKSPACE_PERSONAL.has(name) && !(name === "set_agent_binding" && args.businessId !== undefined)) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
@@ -372,20 +382,18 @@ export function workspaceCall(scope, current, invoke) {
         ...(Array.isArray(data?.documents) ? { documents: data.documents.filter(visible) } : {}),
       };
     }
-    if (name === "get_goals_and_jobs") {
-      jobs.clear();
-      for (const job of workAllJobs(data)) if (job?.id) jobs.add(job.id);
-    }
+    if (name === "get_goals_and_jobs") recordGoals(data);
     if (name === "get_standing_work" && data?.job?.id === args.standingWorkId) jobs.add(args.standingWorkId);
-    if (name === "get_business_skills" || name === "set_business_skills") {
-      knownTeams.clear();
-      for (const t of Array.isArray(data?.teams) ? data.teams : []) if (t?.slug && t.canChange) knownTeams.add(t.slug);
-      for (const s of Array.isArray(data?.ownSkills) ? data.ownSkills : []) if (s?.name) knownOwnedSkills.add(s.name);
-      for (const s of Array.isArray(data?.teamSkills) ? data.teamSkills : []) if (s?.name && knownTeams.has(s.team)) knownOwnedSkills.add(s.name);
-    }
+    if (name === "get_business_skills" || name === "set_business_skills") recordSkills(data);
     if (name === "save_skill" && data?.name) knownOwnedSkills.add(data.name);
     return result;
   };
+  fn.noteWorkspaceSync = (data) => {
+    if (!data || typeof data !== "object") return;
+    if (data.goalsAndJobs) recordGoals(data.goalsAndJobs);
+    if (data.skills) recordSkills(data.skills);
+  };
+  return fn;
 }
 
 // Buzz puts a plugin card it has never placed under everything else in the
@@ -473,7 +481,9 @@ export function installWorkspace(ctx, options) {
         ? async (path, opts) => {
           if (!scope.valid(s)) return null;
           const res = await options.sync(path, opts);
-          return scope.valid(s) ? res : null;
+          if (!scope.valid(s)) return null;
+          if (res?.data && /\/workspace(?:\?|$)/.test(String(path ?? ""))) invoke.noteWorkspaceSync?.(res.data);
+          return res;
         }
         : null;
       const listeners = new Set(), visits = new Map(), editors = new Set();
@@ -682,11 +692,14 @@ export function installWorkspace(ctx, options) {
     const toolsState = tools.stateOf(businessId);
     const toolsAttention = toolsState?.connections
       ? toolsGroups(toolsState.connections, { google: toolsState.google }).attention.length
+        + (toolsPermissions(s.account, businessId).manage ? toolsGoogleCards(toolsState.google).filter((g) => g.status === "attention").length : 0)
       : 0;
     const dataState = dataStore.stateOf(businessId);
-    const dataAttention = Array.isArray(dataState?.loading?.sources)
-      ? dataState.loading.sources.filter((src) => src?.state === "attention" || src?.state === "error" || src?.needsHuman).length
-      : 0;
+    const dataAttention = (Array.isArray(dataState?.loading?.sources)
+      ? dataState.loading.sources.filter((src) => src && dataSourceGroup(src) === "attention").length
+      : 0) + (Array.isArray(dataState?.loading?.exportLinks)
+      ? dataState.loading.exportLinks.filter((link) => link && dataExportTone(link) === "attention").length
+      : 0);
     const counts = { jobs: data && jobsAttention(businessId, data),
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,

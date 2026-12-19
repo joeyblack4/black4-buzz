@@ -311,3 +311,19 @@ test("companyAccessScreens renders overview, groups, data access and log views",
   assert.match(logText, /get_shopify_orders/);
   assert.match(logText, /Pat/);
 });
+
+test("companyAccessStore loadLog ignores stale out-of-order person filter responses", async () => {
+  const resolvers = new Map();
+  const store = companyAccessStore((name, args) => {
+    assert.equal(name, "get_access_log");
+    return new Promise((resolve) => { resolvers.set(args.person || "all", resolve); });
+  });
+  const first = store.loadLog("alpine", { person: "u1" });
+  const second = store.loadLog("alpine", { person: "u2" });
+  resolvers.get("u2")({ businessId: "alpine", entries: [{ id: "new", workosUserId: "u2", operation: "new_op" }], nextBefore: null });
+  await second;
+  resolvers.get("u1")({ businessId: "alpine", entries: [{ id: "stale", workosUserId: "u1", operation: "stale_op" }], nextBefore: null });
+  await first;
+  assert.deepEqual(store.stateOf("alpine").log.map((e) => e.id), ["new"]);
+  assert.equal(store.stateOf("alpine").logPerson, "u2");
+});

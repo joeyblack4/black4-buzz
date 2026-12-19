@@ -2919,7 +2919,6 @@ export function apply(ctx) {
         },
         viewerKey,
         teams,
-        icon: BLACK4_MARK,
       });
     },
   }));
@@ -3731,7 +3730,6 @@ export function apply(ctx) {
     manageSubscription: () => openSettingsSection("ai.black4.subscriptions/subscriptions"),
     skipSubscription: () => welcomeStore.skipSubscription(),
     dismiss: () => welcomeStore.dismiss(),
-    mark: BLACK4_MARK,
   });
   ctx.pages?.register?.({
     id: WELCOME_PAGE,
@@ -3739,7 +3737,7 @@ export function apply(ctx) {
     primary: false,
     placement: "dock",
     layout: "workspace",
-    icon: BLACK4_MARK,
+    icon: ui.glyphImage("sparkles"),
     component: WelcomePage,
   });
   const AgentGuide = agentGuidePage(React, {
@@ -8307,7 +8305,6 @@ export { buzzUi };
 // party. Brand marks remain the property of their respective owners.
 /** By Platform Control's provider key (providerLogoKey). */
 const REVIEW_PROVIDER_LOGOS = Object.freeze({
-  "black4": BLACK4_MARK,
   "acumatica": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNzAiIGhlaWdodD0iNzAiIHZpZXdCb3g9IjAgMCA3MCA3MCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZyBmaWx0ZXI9InVybCgjZmlsdGVyMF9kXzMxMjdfMTA3KSI+PHBhdGggZD0iTTU3LjAwMSAzNy4yMTI3VjUyLjk5ODNINDEuMjE1M0MzNi44NDkxIDUyLjk5ODMgMzIuOTMwNyA1MS4yMDcxIDMwLjA3NTggNDguMzUyMkMyNy4yMjEgNDUuNDk3NCAyNS40Mjk3IDQxLjUyMyAyNS40Mjk3IDM3LjIxMjdDMjUuNDI5NyAzNi41OTcgMjUuNDg1NyAzNS45ODEyIDI1LjU0MTYgMzUuMzY1NEMyOC40NTI1IDM5LjAwNCAzMi44NzQ3IDQxLjI5OTEgMzcuODU2NyA0MS4yOTkxSDQ1LjMwMTdWMzMuNzk4MUM0NS4zMDE3IDI4LjgxNjEgNDMuMDA2NiAyNC4zOTM5IDM5LjM2ODEgMjEuNDgzQzM5LjkyNzggMjEuNDI3MSA0MC41NDM2IDIxLjM3MTEgNDEuMTU5MyAyMS4zNzExQzQ5Ljg5MTggMjEuNDI3MSA1Ny4wMDEgMjguNDgwMiA1Ny4wMDEgMzcuMjEyN1oiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8zMTI3XzEwNykiLz48cGF0aCBkPSJNMzAuMDE3MSA0OC4zNTIxQzMyLjg3MiA1MS4yMDcgMzYuODQ2NCA1Mi45OTgyIDQxLjE1NjYgNTIuOTk4MkgzNC45OTkxQzI4Ljk1MzYgNTIuOTk4MiAyMy40MTE4IDUwLjUzNTIgMTkuNDM3NCA0Ni41NjA4QzE1LjQ2MyA0Mi41ODY0IDEzIDM3LjEwMDcgMTMgMzAuOTk5MUMxMyAxOC44NTIgMjIuODUyIDkgMzQuOTk5MSA5QzM4LjU4MTcgOSA0MS45OTYzIDkuODk1NjQgNDUuMDE5MSAxMS40MDdDNDIuODkxOSAxMC4zNDM1IDQwLjM3MyA5LjcyNzcxIDM3Ljg1NCA5LjcyNzcxQzMzLjQ4NzcgOS43Mjc3MSAyOS41NjkzIDExLjUxOSAyNi43MTQ1IDE0LjM3MzhDMjMuODU5NiAxNy4yMjg3IDIyLjA2ODMgMjEuMjAzMSAyMi4wNjgzIDI1LjUxMzNDMjIuMDY4MyAyNy4zNjA2IDIyLjQwNDIgMjkuMTUxOSAyMi45NjQgMzAuODMxMkMyMy41Nzk3IDMyLjUxMDUgMjQuNDE5NCAzNC4wMjE5IDI1LjQ4MyAzNS4zNjU0QzI1LjQyNyAzNS45ODExIDI1LjM3MSAzNi41OTY5IDI1LjM3MSAzNy4yMTI2QzI1LjQyNyA0MS41Nzg5IDI3LjE2MjMgNDUuNDk3MyAzMC4wMTcxIDQ4LjM1MjFaIiBmaWxsPSJ1cmwoI3BhaW50MV9saW5lYXJfMzEyN18xMDcpIi8+PHBhdGggZD0iTTU2Ljk5ODkgMzAuOTk5OVYzNy4yMTM0QzU2Ljk5ODkgMjguNDgxIDQ5Ljk0NTggMjEuNDI3OCA0MS4yMTMzIDIxLjQyNzhDMzMuMDk2NiAyMS40Mjc4IDI2LjQzNTMgMjcuNTI5MyAyNS41Mzk2IDM1LjM2NjJDMjQuNDc2MSAzNC4wMjI3IDIzLjU4MDQgMzIuNTExMyAyMy4wMjA2IDMwLjgzMkMyMi40MDQ5IDI5LjE1MjcgMjIuMTI1IDI3LjQxNzQgMjIuMTI1IDI1LjUxNDFDMjIuMTI1IDIxLjE0NzkgMjMuOTE2MyAxNy4yMjk1IDI2Ljc3MTEgMTQuMzc0NkMyOS42MjYgMTEuNTE5OCAzMy42MDA0IDkuNzI4NTIgMzcuOTEwNiA5LjcyODUyQzQwLjQyOTYgOS43Mjg1MiA0Mi44OTI2IDEwLjM0NDMgNDUuMDc1NyAxMS40MDc4SDQ1LjEzMTdDNTIuMTI4OSAxNS4wNDY0IDU2Ljk5ODkgMjIuNDkxNCA1Ni45OTg5IDMwLjk5OTlaIiBmaWxsPSJ1cmwoI3BhaW50Ml9saW5lYXJfMzEyN18xMDcpIi8+PC9nPjxkZWZzPjxmaWx0ZXIgaWQ9ImZpbHRlcjBfZF8zMTI3XzEwNyIgeD0iMCIgeT0iMCIgd2lkdGg9IjcwIiBoZWlnaHQ9IjcwIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiLz48ZmVDb2xvck1hdHJpeCBpbj0iU291cmNlQWxwaGEiIHR5cGU9Im1hdHJpeCIgdmFsdWVzPSIwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAxMjcgMCIgcmVzdWx0PSJoYXJkQWxwaGEiLz48ZmVPZmZzZXQgZHk9IjQiLz48ZmVHYXVzc2lhbkJsdXIgc3RkRGV2aWF0aW9uPSIyIi8+PGZlQ29tcG9zaXRlIGluMj0iaGFyZEFscGhhIiBvcGVyYXRvcj0ib3V0Ii8+PGZlQ29sb3JNYXRyaXggdHlwZT0ibWF0cml4IiB2YWx1ZXM9IjAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAgMCAwIDAuMjUgMCIvPjxmZUJsZW5kIG1vZGU9Im5vcm1hbCIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0iZWZmZWN0MV9kcm9wU2hhZG93XzMxMjdfMTA3Ii8+PGZlQmxlbmQgbW9kZT0ibm9ybWFsIiBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJlZmZlY3QxX2Ryb3BTaGFkb3dfMzEyN18xMDciIHJlc3VsdD0ic2hhcGUiLz48L2ZpbHRlcj48bGluZWFyR3JhZGllbnQgaWQ9InBhaW50MF9saW5lYXJfMzEyN18xMDciIHgxPSIyOS43NTg3IiB5MT0iNDguMzc0NyIgeDI9IjUzLjI0MjEiIHkyPSIzNC4yMDciIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBzdG9wLWNvbG9yPSIjMDA2NDlDIi8+PHN0b3Agb2Zmc2V0PSIwLjExIiBzdG9wLWNvbG9yPSIjMDg3NUFDIi8+PHN0b3Agb2Zmc2V0PSIwLjM3IiBzdG9wLWNvbG9yPSIjMUE5QUNGIi8+PHN0b3Agb2Zmc2V0PSIwLjYyIiBzdG9wLWNvbG9yPSIjMjhCNUU5Ii8+PHN0b3Agb2Zmc2V0PSIwLjgzIiBzdG9wLWNvbG9yPSIjMzBDNkY5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMzNDQ0ZGIi8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9InBhaW50MV9saW5lYXJfMzEyN18xMDciIHgxPSIzNS4xMTkzIiB5MT0iNi45NzIwNSIgeDI9IjI0LjQ2MzMiIHkyPSI1MS43MjcxIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzAwNjQ5QyIvPjxzdG9wIG9mZnNldD0iMC4xMSIgc3RvcC1jb2xvcj0iIzA4NzVBQyIvPjxzdG9wIG9mZnNldD0iMC4zNyIgc3RvcC1jb2xvcj0iIzFBOUFDRiIvPjxzdG9wIG9mZnNldD0iMC42MiIgc3RvcC1jb2xvcj0iIzI4QjVFOSIvPjxzdG9wIG9mZnNldD0iMC44MyIgc3RvcC1jb2xvcj0iIzMwQzZGOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzMzQ0NGRiIvPjwvbGluZWFyR3JhZGllbnQ+PGxpbmVhckdyYWRpZW50IGlkPSJwYWludDJfbGluZWFyXzMxMjdfMTA3IiB4MT0iNTYuNTE2NyIgeTE9IjMwLjczMyIgeDI9IjIzLjc3MzkiIHkyPSIxOS4zMDIxIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzAwNjQ5QyIvPjxzdG9wIG9mZnNldD0iMC4xMSIgc3RvcC1jb2xvcj0iIzA4NzVBQyIvPjxzdG9wIG9mZnNldD0iMC4zNyIgc3RvcC1jb2xvcj0iIzFBOUFDRiIvPjxzdG9wIG9mZnNldD0iMC42MiIgc3RvcC1jb2xvcj0iIzI4QjVFOSIvPjxzdG9wIG9mZnNldD0iMC44MyIgc3RvcC1jb2xvcj0iIzMwQzZGOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzMzQ0NGRiIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjwvc3ZnPgo=",
   "ahrefs": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjIiIGhlaWdodD0iNjIiIHZpZXdCb3g9IjAgMCA2MiA2MiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNMTYuNzYzMiAxOC41MzE1SDM4LjQ0NFYyNC42MzkzTDMwLjI5MDMgMjUuMjY3N0MxNy4xMjQ2IDI2LjI1MjcgMTMgMjkuNzUxMyAxMyAzOS41Mzg1VjQxLjUxNDJDMTMgNDguNjkyMiAxOC4wMTc1IDUzIDI1LjcyNDYgNTNDMzEuODE1OCA1MyAzNS4yOTIxIDUxLjU2MjIgMzkuNjEzMyA0Ny4xNDI3SDQwLjMwOTZWNTEuODEyNUg0OVY5SDE2Ljc2MzJWMTguNTMxNVpNMzguNDQ0IDM5LjE3NjVDMzUuNzg2MyA0MS44NzA5IDMxLjcyNTQgNDMuNjY1NCAyOC40MDg3IDQzLjY2NTRDMjQuODI2MyA0My42NjU0IDIzLjMwNiA0Mi4zMTgxIDIzLjM5MTIgMzkuMzU3NEMyMy40ODE2IDM1LjIyNTMgMjQuNzU3OSAzNC4yNDAyIDMxLjg5NTUgMzMuNjExOUwzOC40MzMyIDMyLjk4MzZMMzguNDQ0IDM5LjE3NjVaIiBmaWxsPSIjRkY4RDAwIi8+PC9zdmc+",
   "airtable": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2MiIgaGVpZ2h0PSI2MiIgZmlsbD0ibm9uZSIgdmlld0JveD0iMCAwIDYyIDYyIj48ZyBjbGlwLXBhdGg9InVybCgjQSkiPjxwYXRoIGQ9Ik0yOC40MDEgMTMuNDU5bC0xNi4xOTggNi43MDNhMS4wOSAxLjA5IDAgMCAwIC4wMTUgMi4wMTJsMTYuMjY2IDYuNDVjMS40MjkuNTY3IDMuMDIxLjU2NyA0LjQ1IDBMNDkuMiAyMi4xNzNhMS4wOSAxLjA5IDAgMCAwIC4wMTUtMi4wMTFsLTE2LjE5OC02LjcwM2MtMS40NzgtLjYxMS0zLjEzOC0uNjExLTQuNjE2IDAiIGZpbGw9IiNmY2I0MDAiLz48cGF0aCBkPSJNMzIuMTUyIDMyLjE0NlY0OC4yNmMwIC43NjYuNzczIDEuMjkxIDEuNDg1IDEuMDA5bDE4LjEyNS03LjAzNWMuMjAyLS4wOC4zNzUtLjIxOS40OTgtLjM5OXMuMTg4LS4zOTIuMTg3LS42MVYyNS4xMTFjMC0uNzY2LS43NzMtMS4yOTEtMS40ODUtMS4wMDlsLTE4LjEyNSA3LjAzNWMtLjIwMi4wOC0uMzc1LjIxOS0uNDk4LjM5OXMtLjE4Ny4zOTItLjE4Ny42MDl6IiBmaWxsPSIjMThiZmZmIi8+PHBhdGggZD0iTTI3LjkxOSAzMi45NzdsLTUuMzc5IDIuNTk3LS41NDYuMjY0LTExLjM1NSA1LjQ0MWMtLjcyLjM0Ny0xLjYzOS0uMTc3LTEuNjM5LS45NzdWMjUuMTc4YzAtLjI4OS4xNDgtLjUzOS4zNDctLjcyNy4wODItLjA4MS4xNzQtLjE1MS4yNzUtLjIwNi4yNzEtLjE2My42NTgtLjIwNi45ODctLjA3NmwxNy4yMTkgNi44MjNjLjg3NS4zNDcuOTQ0IDEuNTczLjA5IDEuOTg2eiIgZmlsbD0iI2Y4MmI2MCIvPjxwYXRoIGQ9Ik0yNy45MTkgMzIuOTc3bC01LjM3OSAyLjU5N0w5LjM0NyAyNC40NTFjLjA4Mi0uMDgxLjE3NC0uMTUxLjI3NS0uMjA2LjI3MS0uMTYzLjY1OC0uMjA2Ljk4Ny0uMDc2bDE3LjIxOSA2LjgyM2MuODc1LjM0Ny45NDQgMS41NzMuMDkgMS45ODZ6IiBmaWxsPSIjMDAwIiBmaWxsLW9wYWNpdHk9Ii4yNSIvPjwvZz48ZGVmcz48Y2xpcFBhdGggaWQ9IkEiPjxwYXRoIGZpbGw9IiNmZmYiIHRyYW5zZm9ybT0idHJhbnNsYXRlKDkgMTMpIiBkPSJNMCAwaDQ0djM2LjgzOEgweiIvPjwvY2xpcFBhdGg+PC9kZWZzPjwvc3ZnPg==",
@@ -8790,7 +8787,6 @@ function reviewBlack4Detail(endpoint, connection) {
 }
 function reviewLogoFor(key, name = "") {
   const normalized = String(key ?? "").toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/^catalog-/, "");
-  if (normalized === "black4") return REVIEW_PROVIDER_LOGOS.black4 ?? null;
   if (normalized === "prismic-mcp") return REVIEW_PROVIDER_LOGOS.prismic ?? null;
   if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(normalized)) return REVIEW_PROVIDER_LOGOS.microsoft ?? null;
   const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS)
@@ -8855,7 +8851,7 @@ function reviewDestinationFromTargets(targets) {
     const id = systemObject ? `black4:${detail ?? ""}` : key || label.toLowerCase();
     if (seen.has(id)) continue;
     seen.add(id);
-    resolved.push({ key: key || "unknown", label, logo: reviewLogoFor(key, label), systemObject });
+    resolved.push({ key: key || "unknown", label, logo: systemObject ? null : reviewLogoFor(key, label), systemObject });
   }
   if (!resolved.length) return null;
   const system = resolved.map((entry) => entry.label).join(" + ");
@@ -13778,11 +13774,10 @@ function welcomePage(React, {
   manageSubscription,
   skipSubscription,
   dismiss,
-  mark,
 } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { Page, PanelHeader, PanelBody, Picture, Strong, Caption, Chip, Button, CountBadge, Column, Status } = ui;
+  const { Page, PanelHeader, PanelBody, Caption, Chip, Button, CountBadge, Column, Status } = ui;
   const WelcomeContent = welcomeContent(React);
 
   return function WelcomePage() {
@@ -13794,15 +13789,9 @@ function welcomePage(React, {
       openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Settings") : null,
     ].filter(Boolean);
 
-    const lead = [
-      mark ? h(Picture, { key: "mark", src: mark, size: 18 }) : null,
-      h("span", { key: "brand" }, Strong("BLACK 4")),
-      view.company ? h("span", { key: "company" }, Caption(view.company)) : null,
-    ].filter(Boolean);
-
-    const meta = view.status === "connected"
-      ? h(Chip, { label: "Connected", glyph: "circleDot", tone: "blue" })
-      : null;
+    const meta = h(React.Fragment, null,
+      view.company ? Caption(view.company) : null,
+      view.status === "connected" ? h(Chip, { label: "Connected", glyph: "circleDot", tone: "blue" }) : null);
 
     let body;
     if (view.status === "starting") {
@@ -13830,7 +13819,7 @@ function welcomePage(React, {
 
     return h(Page, {
       label: "Welcome to Black 4",
-      header: h(PanelHeader, { lead, meta, actions: headerActions }),
+      header: h(PanelHeader, { title: "Welcome to Black 4", meta, actions: headerActions }),
     }, h(PanelBody, null, body));
   };
 }
@@ -19771,7 +19760,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
   // muted line on the left and its control on the right.
   const { SectionTitle, Group, Row, Button, Input, SwitchRow, Pill, TextField, Stack, Actions, ErrorLine, Spinner, Status, Value, Alert, Code,
     Page, PanelHeader, IconButton, SearchField, EmptyState, Notice, Failure, Tabs, AgentBrowse, AgentGrid, AgentCard, CardMark, AgentPanel, AgentProfile, NameInput, NameActions,
-    Menu, AvatarChoices, Caption, Line, Picture, Glyph, StatusBadge, InfoCard, Chip } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
+    Menu, AvatarChoices, Caption, Line, glyphImage, Glyph, StatusBadge, InfoCard, Chip } = buzzUi(React, { nativeSelect: NATIVE_SELECT });
   // An unsaved edit per agent, kept across Buzz mounting the Identity and
   // Settings tabs apart (each tab mounts the component anew).
   const drafts = new Map();
@@ -20338,8 +20327,6 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
       runtime && settingsContent);
   };
 
-  /** Black 4's mark, sized for a tab icon or a card's mark. */
-  const Mark = (size) => h(Picture, { src: BLACK4_MARK, size });
   const robot = () => h(Glyph, { name: "robot" });
   /** "chris@black4.ai" → "Chris": the person who made an agent. */
   const personOf = (email) => {
@@ -20964,7 +20951,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
           ? h(Chip, { label: bView.worksFor.chip, glyph: bView.worksFor.kind === "team" ? "people" : bView.worksFor.kind === "staff" ? "lock" : "user" })
           : liveBindings.supported && canBindAgent(agent)
             ? h(Chip, { label: "Not set yet", glyph: "clock" })
-            : isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { art: Mark(16), label: "Black 4 staff", color: BLACK4_BLUE }
+            : isCustomer ? teamBadge(agent) : h(CardMark, agent.team.kind === "staff" ? { label: "Black 4 staff", color: BLACK4_BLUE }
               : { label: fleetTeamLabel(agent.team), color: agent.team.kind === "customer" ? "var(--affordance-success)" : "var(--text-secondary)" }),
         menu: h(Menu, { label: `Actions for ${agent.name || "agent"}`, items: menuItems }),
         onSelect: () => setSelected((value) => (value === agent.pubkey ? null : agent.pubkey)),
@@ -21118,7 +21105,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
         : null,
     ].filter(Boolean);
     const headerAction = headerButtons.length ? h(Actions, null, ...headerButtons) : undefined;
-    return h(AgentBrowse, { label, art: Mark(16),
+    return h(AgentBrowse, { label,
       action: headerAction,
       side }, body);
   };
@@ -21205,7 +21192,7 @@ export function applyHardware(ctx, { report = () => {}, access, sign, proxy, bus
     placement: "dock",
     layout: "workspace",
     route: TEAM_AGENTS_ROUTE,
-    icon: BLACK4_MARK,
+    icon: glyphImage("robot"),
     component: guarded(getWorkspace?.() ? Roster : AllAgents, "agents", account?.kind === "customer" ? "Your company’s roster" : "Black 4 hardware"),
   });
 }
@@ -30793,11 +30780,6 @@ function contextScreens(React, store, helpers = {}) {
     // Full Dock Workspace mode: Split list + live reader/editor.
     const pageHeader = h(ui.PanelHeader, {
       title: CONTEXT_TITLE,
-      lead: h(ui.HeaderTab, {
-        label: CONTEXT_TITLE,
-        art: typeof BLACK4_MARK === "string" ? h(ui.Picture, { src: BLACK4_MARK, size: 16 }) : undefined,
-        main: true,
-      }),
       meta: activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
       actions: h(ui.Actions, null, businessPicker, listActions),
     });
@@ -39468,7 +39450,7 @@ export function installWorkspace(ctx, options) {
     if (!s.current) return h(ui.Button, { variant: "outline", size: "sm", shape: "capsule",
       href: web.url, title: web.tooltip, "aria-label": web.tooltip }, "Black 4", h(ui.Glyph, { name: "external", size: 14 }));
     return h(ui.Button, { variant: "outline", size: "sm", shape: "capsule", title: "Open Black 4 beside chat",
-      onClick: () => launch(s, "jobs") }, h(ui.Picture, { src: BLACK4_MARK, size: 16 }), "Black 4");
+      onClick: () => launch(s, "jobs") }, "Black 4");
   }
   function BusinessPicker({ s }) {
     if (!s.current && !s.staff && s.choices.length === 1) {
@@ -39767,7 +39749,7 @@ export function installWorkspace(ctx, options) {
   // "team" is what Tools was called until 2026-12: Buzz can still have it open, or in Back.
   const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","money-map","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
-  ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
+  ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: ui.glyphImage("columns"), component: Workspace });
   // Links agents posted before documents were left to them. They open the Context list of the reader's workspace:
   // the public URL never supplies a business, content, audience or save action.
   const newContext = contextUrlFor({ mode: "new" });

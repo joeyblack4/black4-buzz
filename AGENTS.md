@@ -20,7 +20,8 @@ repository keeps.
   and the [design system](https://github.com/block/buzz-app/blob/main/src/shared/design-system/DESIGN.md).
   Use public Buzz controls through the kit. Keep their size, shape and behavior.
   Black 4 blue and theme-aware ink belong to our outlines, lines, progress and
-  bricks. Use the official mark for attribution. Follow the kit rules
+  bricks. Reserve the Black 4 logo for discovery and sign-in. Keep it off
+  individual pages, tabs, cards and review destinations. Follow the kit rules
   ([kit/README.md](kit/README.md)). Write no `className`, `style` or raw control
   in plugin code. `npm test` refuses homemade UI. Check a changed screen on
   screen next to Buzz's own Settings.

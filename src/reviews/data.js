@@ -446,7 +446,6 @@ function reviewBlack4Detail(endpoint, connection) {
 }
 function reviewLogoFor(key, name = "") {
   const normalized = String(key ?? "").toLowerCase().trim().replace(/[\s_]+/g, "-").replace(/^catalog-/, "");
-  if (normalized === "black4") return REVIEW_PROVIDER_LOGOS.black4 ?? null;
   if (normalized === "prismic-mcp") return REVIEW_PROVIDER_LOGOS.prismic ?? null;
   if (/^(?:bing-ads|microsoft-ads)(?:-|$)/.test(normalized)) return REVIEW_PROVIDER_LOGOS.microsoft ?? null;
   const logoKey = Object.keys(REVIEW_PROVIDER_LOGOS)
@@ -511,7 +510,7 @@ function reviewDestinationFromTargets(targets) {
     const id = systemObject ? `black4:${detail ?? ""}` : key || label.toLowerCase();
     if (seen.has(id)) continue;
     seen.add(id);
-    resolved.push({ key: key || "unknown", label, logo: reviewLogoFor(key, label), systemObject });
+    resolved.push({ key: key || "unknown", label, logo: systemObject ? null : reviewLogoFor(key, label), systemObject });
   }
   if (!resolved.length) return null;
   const system = resolved.map((entry) => entry.label).join(" + ");

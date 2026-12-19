@@ -520,12 +520,13 @@ test("what approving writes to is named from the pinned request only, as Platfor
   assert.deepEqual(reviewDestination({ workType: "document_feedback" }), { name: "Writes nothing", state: "report" });
   assert.equal(reviewDestination({ workType: "paid_media", action: "Raise the Google Ads budget" }), null, "never from the action sentence");
 
-  // Black 4 system objects carry the Black 4 logo and object label.
+  // Black 4 system objects identify the object by label alone.
   const b4Job = reviewDestination(change("black4", "/standing-work/sw_123", "Black 4 jobs"));
   assert.deepEqual({ name: b4Job.name, system: b4Job.system, systemObject: b4Job.systemObject, state: b4Job.state }, {
     name: "Updates Black 4 · Jobs", system: "Black 4 · Jobs", systemObject: true, state: "known",
   });
-  assert.match(b4Job.logo, /^data:image\/svg\+xml;base64,/);
+  assert.equal(b4Job.logo, null);
+  assert.deepEqual(b4Job.logos, []);
   assert.equal(reviewDestination(change("black4", "/meaning/views/revenue", "Meaning")).name, "Updates Black 4 · Meaning");
   assert.equal(reviewDestination(change("black4", "/skills/seo-operations", "Black 4 skill library")).name, "Updates Black 4 · Skills");
   assert.equal(reviewDestination(change("black4", "/skills/seo-operations/notes/biz", "Skill notes")).name, "Updates Black 4 · Skill notes");
@@ -552,7 +553,8 @@ test("what approving writes to is named from the pinned request only, as Platfor
   const unpinnedJob = reviewDestination({ workType: "document_feedback", card: { area: "Agent jobs", question: "Update this job's header?" } });
   assert.equal(unpinnedJob.name, "Updates Black 4 · Jobs");
   assert.equal(unpinnedJob.systemObject, true);
-  assert.match(unpinnedJob.logo, /^data:image\/svg\+xml;base64,/);
+  assert.equal(unpinnedJob.logo, null);
+  assert.deepEqual(unpinnedJob.logos, []);
   assert.deepEqual(reviewDestination({ workType: "document_feedback", brief: { reviewType: "report" }, card: { area: "Agent jobs" } }), { name: "Writes nothing", state: "report" });
 });
 

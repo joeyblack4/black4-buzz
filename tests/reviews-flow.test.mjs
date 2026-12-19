@@ -860,7 +860,8 @@ test("focus: a link to one decision opens it across the whole page; Show list br
   assert.ok(list(view), "Show list brings the queue back");
 });
 
-test("Black 4 system object reviews show the Black 4 logo and target label in both queue and detail views", async (t) => {
+test("Black 4 system object reviews identify the target by text alone in queue and detail views", async (t) => {
+  const { BLACK4_MARK } = await freshPlugin();
   const a = await app(t);
   const [hero] = a.reviews.review.items;
   Object.assign(hero, {
@@ -870,17 +871,17 @@ test("Black 4 system object reviews show the Black 4 logo and target label in bo
   });
   const detail = await a.shown();
   assert.match(a.label(detail), /Updates Black 4 · Jobs/, "detail view explicitly identifies the Black 4 system object");
-  const detailLogos = a.all(detail, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
+  const detailLogos = a.all(detail, (node) => node?.type === "img" && node.props?.src === BLACK4_MARK);
   assert.equal(a.label(detail).match(/Updates Black 4 · Jobs/g).length, 1, "said once, under the title");
-  assert.ok(detailLogos.length >= 1, "with the Black 4 logo");
+  assert.equal(detailLogos.length, 0);
 
   a.page();
   await settle();
   await settle();
   const queueView = a.page();
   assert.match(a.label(queueView), /Updates Black 4 · Jobs/, "queue shows the Black 4 system object label");
-  const queueLogos = a.all(queueView, (node) => node?.type === "img" && typeof node.props?.src === "string" && node.props.src.startsWith("data:image/svg+xml"));
-  assert.ok(queueLogos.length >= 1, "queue renders the Black 4 logo");
+  const queueLogos = a.all(queueView, (node) => node?.type === "img" && node.props?.src === BLACK4_MARK);
+  assert.equal(queueLogos.length, 0);
 });
 
 test("Reviews does not register a redundant Decisions sidebar section", async (t) => {

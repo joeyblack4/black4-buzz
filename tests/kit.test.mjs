@@ -277,3 +277,10 @@ test("kit: a partial Buzz UI service handles supported actions without losing DO
   pill.props.onValueChange("a");
   assert.equal(value, "a");
 });
+
+test("Core reserves the Black 4 logo for the external app launcher", () => {
+  const core = read("plugins/black4/plugin.js");
+  // The launcher test verifies the intended use. Any further reference would
+  // put the mark back on a page, tab, card or review destination.
+  assert.equal(core.match(/\bBLACK4_MARK\b/g)?.length, 2);
+});

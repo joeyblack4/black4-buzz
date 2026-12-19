@@ -59,7 +59,9 @@ function Notifications({ enabled, change }) {
    "system prompt". Labels are short nouns. Descriptions are one plain line.
    Don't put explanatory paragraphs on a screen.
 5. **Put the brand on the work.** Use the [official mark](https://black4.ai/brand/black4-mark-white.svg)
-   and Black 4 at discovery and sign-in. A named tool may carry a single quiet
+   only at discovery and sign-in. Keep individual pages, tabs, agent cards and
+   review destinations free of the Black 4 logo. Use functional glyphs for page
+   icons and text to identify Black 4 targets. A named tool may carry a quiet
    “by Black 4”. Keep routine actions short. Use `ui.brandBlue` (`#2F6FD0`) for
    our selected outlines, map connections, meters, charts and website-style
    bricks. Use theme-aware ink and gray for words, structure and inactive states.

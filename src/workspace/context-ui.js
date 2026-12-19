@@ -1565,11 +1565,6 @@ function contextScreens(React, store, helpers = {}) {
     // Full Dock Workspace mode: Split list + live reader/editor.
     const pageHeader = h(ui.PanelHeader, {
       title: CONTEXT_TITLE,
-      lead: h(ui.HeaderTab, {
-        label: CONTEXT_TITLE,
-        art: typeof BLACK4_MARK === "string" ? h(ui.Picture, { src: BLACK4_MARK, size: 16 }) : undefined,
-        main: true,
-      }),
       meta: activeBusiness?.name ? ui.Caption(`${activeBusiness.name} · ${totalCount} docs`) : undefined,
       actions: h(ui.Actions, null, businessPicker, listActions),
     });

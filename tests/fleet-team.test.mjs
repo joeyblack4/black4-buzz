@@ -5,7 +5,7 @@ import test from "node:test";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetView, fleetScreens } from "../plugins/staff/plugin.js";
-import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetModelName, fleetLocalModels } from "../plugins/black4/plugin.js";
+import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetModelName, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const NOBLE = new URL("../bridge/black4-agent-mcp/node_modules/@noble/curves/secp256k1.js", import.meta.url);
@@ -319,6 +319,16 @@ test("a model reads in words: exact versions kept, aliases never dressed up as a
   assert.equal(fleetModelName(undefined), null);
 });
 
+test("a model's mark is its maker's, and a model we don't know has none", () => {
+  const makers = { "Opus 5.5": "claude", Fable: "claude", "GPT-6.2 Sol": "openai", Sol: "openai", "gpt-6": "openai", "Gemini 3 Pro": "gemini", "Grok 5": "grok", "Muse Spark": "meta", "Qwen3 Coder": "qwen", "Kimi K3.1 Pro": "kimi" };
+  for (const [name, maker] of Object.entries(makers)) assert.equal(fleetModelMaker(name), maker, name);
+  for (const name of ["Solo", "Console 2", "Mistral Large", "", null]) assert.equal(fleetModelMaker(name), null, String(name));
+  const h = (type, props, ...children) => ({ type, props, children });
+  assert.equal(fleetModelMark(h, "Opus 5.5").props["aria-hidden"], true, "the name is read out once");
+  assert.equal(fleetModelMark(h, "GPT-6.2 Sol").props.fill, "currentColor", "a black mark stays visible in dark mode");
+  assert.equal(fleetModelMark(h, "Mistral Large"), null);
+});
+
 test("a local agent's model: asked once per setting, one program at a time, never the old one after a change", async () => {
   const [a, b] = ["a1".repeat(32), "b2".repeat(32)];
   let asked = 0, open = 0, most = 0;
@@ -372,5 +382,9 @@ test("Buzz's own screens: the model sits beside the team, from the host that run
     : typeof node.type === "function" ? words(node.type(node.props)) : words(node.props.children);
   const session = { profiles: { snapshot: () => new Map() } };
   assert.deepEqual(words(action.marker({ message: { authorId: known.pubkey }, session })), ["Northwind agent", "Opus 5.5"]);
+  const marks = (node) => node == null || typeof node !== "object" ? 0 : Array.isArray(node) ? node.reduce((n, x) => n + marks(x), 0)
+    : typeof node.type === "function" ? marks(node.type(node.props)) : node.type === "svg" ? 1 : marks(node.props.children);
+  assert.equal(marks(action.marker({ message: { authorId: known.pubkey }, session })), 1, "the maker's mark is in the label");
+  assert.equal(marks(action.marker({ message: { authorId: unknown.pubkey }, session })), 0);
   assert.deepEqual(words(action.marker({ message: { authorId: unknown.pubkey }, session })), ["Northwind agent"]);
 });

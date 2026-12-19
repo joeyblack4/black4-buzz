@@ -343,7 +343,7 @@ function fleetTeamMarks(ctx, teams) {
     const model = teams.modelOf?.(pubkey) ?? local.modelOf(pubkey);
     if (!model) return h(TeamBadge, { team });
     return h(ui.ChipRow, null, h(TeamBadge, { team }),
-      h(ui.StatusBadge, { dot: false, title: `Runs on ${model} now. Older messages may have used another model.` }, model));
+      h(ui.StatusBadge, { dot: false, title: `Runs on ${model} now. Older messages may have used another model.` }, fleetModelMark(h, model), model));
   };
 
   function TeamMark({ pubkey, profiles }) {

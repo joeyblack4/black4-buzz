@@ -11337,13 +11337,13 @@ function reviewWakeAgent(running, pubkey, viewer, origin) {
 function reviewWakeNamed(agents, running, name, viewer, origin) {
   const wanted = typeof name === "string" ? name.trim().toLowerCase() : "";
   if (!wanted || wanted.length > 200) return null;
-  for (const agent of agents ?? []) {
-    if (!agent || typeof agent.name !== "string" || agent.name.trim().toLowerCase() !== wanted || (viewer && agent.owner !== viewer)) continue;
-    const pubkey = String(agent.pubkey ?? "").toLowerCase();
-    const key = REVIEW_WAKE_HEX.test(pubkey) ? reviewWakeAgent(running, pubkey, viewer, origin) : null;
-    if (key) return { key, pubkey };
-  }
-  return null;
+  // Check the entire directory first. A namesake starting before the original
+  // publisher must not become the only apparent match.
+  const matches = (agents ?? []).filter(agent => typeof agent?.name === "string" && agent.name.trim().toLowerCase() === wanted);
+  if (matches.length !== 1 || matches[0].owner !== viewer) return null;
+  const pubkey = String(matches[0].pubkey ?? "").toLowerCase();
+  const key = reviewWakeAgent(running, pubkey, viewer, origin);
+  return key ? { key, pubkey } : null;
 }
 
 const REVIEW_WAKE_VERBS = Object.freeze({ approved: "approved", changes_requested: "asked for changes on", rejected: "rejected" });
@@ -11555,8 +11555,18 @@ function reviewWaker({ agents, relay, hosted, openReview, storage = () => global
       if (!found || !active()) return;
       if (key) {
         const service = agents?.();
-        if (localKey(viewing(), agent) !== key || !service?.wake) return;
-        const result = await service.wake(key, { channel, root, text: reviewWakeText(batch.decisions) });
+        const view = viewing();
+        if (localKey(view, agent) !== key || !service?.wake) return;
+        const current = batch.decisions.filter(saved => saved.wakeOrigin.agent === agent || ownAgents(saved, view).includes(agent));
+        if (current.length !== batch.decisions.length) return;
+        // A directory name or saved Buzz location alone is not a verified
+        // publishing key. Let the inbox authorize access to those decisions.
+        const verified = current.filter(saved => saved.wakeOrigin.agent === agent);
+        const text = [
+          verified.length ? reviewWakeText(verified) : "",
+          verified.length < current.length ? "Check your Black 4 review_inbox for pending work. Only follow through on decisions assigned to you. Keep review details private." : "",
+        ].filter(Boolean).join("\n");
+        const result = await service.wake(key, { channel, root, text });
         accepted = result?.status !== "dropped";
       } else {
         const host = await hostOf(agent);
@@ -11587,8 +11597,7 @@ function reviewWaker({ agents, relay, hosted, openReview, storage = () => global
     const { name, buzz } = saved.wakeOrigin;
     if (buzz?.agent) return localKey(view, buzz.agent) ? [buzz.agent] : [];
     const named = reviewWakeNamed(view.agents, view.running, name, view.viewer, view.origin);
-    if (named) return [named.pubkey];
-    return [...new Set(view.running.map(entry => entry?.pubkey))].filter(agent => localKey(view, agent));
+    return named ? [named.pubkey] : [];
   };
   const route = async (saved, once, view, feed = false) => {
     if (!saved.wakeOrigin || !sameView(view) || !Number.isSafeInteger(saved.version) || saved.version < 1 || handled(once)) return;
@@ -11674,10 +11683,15 @@ function reviewWaker({ agents, relay, hosted, openReview, storage = () => global
       const review = await openReview?.({ businessId: entry.businessId, assetId: entry.assetId });
       if (!review || review.assetId !== entry.assetId || review.businessId !== entry.businessId) return;
       const item = review.items?.find(it => it.key === entry.itemKey && it.version === entry.version);
-      if (!item?.producer || (item.producer.verified?.agentKey === true && item.producer.agentKey !== agent)) return;
+      if (!item?.producer) return;
+      const verified = item.producer.verified?.agentKey === true;
+      if (verified && item.producer.agentKey !== agent) return;
+      const wakeOrigin = { agent: verified ? agent : null, name: item.producer.agent, root: item.threadId,
+        executor: item.executorAgent ?? review.executorAgent, buzz: entry.buzz };
+      if (!verified && !ownAgents({ wakeOrigin }, view).includes(agent)) return;
       await route({ businessId: entry.businessId, businessName: entry.businessName, assetId: entry.assetId, version: entry.version,
         key: entry.itemKey, verdict: entry.verdict, title: entry.title, decision: { id: entry.decisionId, reviewer: entry.reviewer },
-        wakeOrigin: { agent, root: item.threadId, executor: item.executorAgent ?? review.executorAgent, buzz: entry.buzz } }, entry.decisionId, view, true);
+        wakeOrigin }, entry.decisionId, view, true);
     },
     /** Whether one of the viewer's agents runs here: when none does, there is nothing to wake. */
     awake() {

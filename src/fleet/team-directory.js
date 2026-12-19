@@ -137,7 +137,9 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
           const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : undefined;
           const prior = hostAgents.get(key);
           // A customer's cloud host outranks a Black 4 machine, as in the fleet model.
+          const model = fleetModelName(row.model);
           if (!prior || kind === "cloud") hostAgents.set(key, {
+            ...(model ? { model } : {}),
             host: { kind, businessId: host.businessId ?? undefined, ...(name ? { name } : prior?.host?.name ? { name: prior.host.name } : {}) },
             businessId: typeof businessId === "string" && businessId ? businessId : prior?.businessId,
           });
@@ -246,6 +248,11 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       else if ((!remote || remote.community !== where) && (!failedAt || now() - failedAt >= FLEET_TEAM_RETRY_MS)) await readRemote();
       return remote?.hostAgents?.get(key)?.host ?? null;
     },
+    /** The model a Black 4 host says `pubkey` runs, in words, or null. */
+    modelOf(pubkey) {
+      fresh();
+      return remote?.hostAgents?.get(String(pubkey ?? "").toLowerCase())?.model ?? null;
+    },
     /** Snapshot of all agents currently known to run on Black 4 cloud or hardware hosts: Map<pubkey, host>. */
     hostedAgents() {
       fresh();
@@ -306,14 +313,15 @@ function fleetTeamSession() {
     ownerOf: (...args) => current?.ownerOf(...args),
     ownerTeam: (...args) => current?.ownerTeam(...args) ?? null,
     hostOf: (...args) => current?.hostOf?.(...args) ?? null,
+    modelOf: (...args) => current?.modelOf?.(...args) ?? null,
     ensureHostOf: (...args) => current?.ensureHostOf?.(...args) ?? Promise.resolve(null),
     hostedAgents: (...args) => current?.hostedAgents?.(...args) ?? new Map(),
     ensureHostedAgents: (...args) => current?.ensureHostedAgents?.(...args) ?? Promise.resolve(new Map()),
   };
 }
 
-/** Puts the team beside agents' names in Buzz itself: the mention picker (an identity mark) and every
- * message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
+/** Puts the team, and the model where it is known, beside agents' names in Buzz itself: the mention
+ * picker (an identity mark) and every message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
  * says why. Draws nothing until the directory knows. */
 function fleetTeamMarks(ctx, teams) {
   const React = ctx.react;
@@ -321,18 +329,27 @@ function fleetTeamMarks(ctx, teams) {
   if (!React || !conversation) return;
   const h = React.createElement;
   const ui = buzzUi(React);
+  const local = fleetLocalModels(ctx.agents);
+  const subscribe = (listener) => { const offs = [teams.subscribe(listener), local.subscribe(listener)]; return () => { for (const off of offs) off(); }; };
   const useTeams = () => {
     const [, setTick] = React.useState(0);
-    React.useEffect(() => teams.subscribe(() => setTick((n) => n + 1)), []);
+    React.useEffect(() => subscribe(() => setTick((n) => n + 1)), []);
   };
   const isAgent = (profiles, pubkey) => { try { return profiles?.snapshot?.()?.get?.(pubkey)?.isAgent === true; } catch { return false; } };
   const relayOf = (session) => (typeof session?.readRemote === "function" ? session : undefined);
-  const Badge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
+  const TeamBadge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
+  // Its setting now, not a record of the turn that wrote this message: the tooltip says so.
+  const Badge = ({ team, pubkey }) => {
+    const model = teams.modelOf?.(pubkey) ?? local.modelOf(pubkey);
+    if (!model) return h(TeamBadge, { team });
+    return h(ui.ChipRow, null, h(TeamBadge, { team }),
+      h(ui.StatusBadge, { dot: false, title: `Runs on ${model} now. Older messages may have used another model.` }, fleetModelMark(h, model), model));
+  };
 
   function TeamMark({ pubkey, profiles }) {
     useTeams();
     const team = teams.teamOf(pubkey, { agent: isAgent(profiles, pubkey) });
-    return team ? h(Badge, { team }) : null;
+    return team ? h(Badge, { team, pubkey }) : null;
   }
   conversation.registerIdentityMark?.({ id: "black4-team", title: "Black 4 team", component: TeamMark });
 
@@ -341,17 +358,17 @@ function fleetTeamMarks(ctx, teams) {
     id: "black4-team",
     title: "Whose agent is this?",
     matches: (message, session) => Boolean(teamFor(message, session)),
-    subscribe: (listener) => teams.subscribe(listener),
+    subscribe,
     marker: function TeamMarker({ message, session }) {
       useTeams();
       const team = teamFor(message, session);
-      return team ? h(Badge, { team }) : null;
+      return team ? h(Badge, { team, pubkey: message.authorId }) : null;
     },
     component: function TeamWhy({ message, session, close }) {
       useTeams();
       const team = teamFor(message, session);
       return h(ui.Stack, { gap: 2 },
-        team ? h(Badge, { team }) : null,
+        team ? h(Badge, { team, pubkey: message?.authorId }) : null,
         ui.Line(team?.why ?? "Black 4 can't confirm whose computer runs it."),
         ui.Caption("Black 4 staff agents run on Black 4's own computers. A customer's agents run on the cloud host Black 4 set up for them, or on their own computers."),
         h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: close }, "Close")));

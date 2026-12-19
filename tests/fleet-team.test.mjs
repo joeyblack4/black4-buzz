@@ -5,7 +5,7 @@ import test from "node:test";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetView, fleetScreens } from "../plugins/staff/plugin.js";
-import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks } from "../plugins/black4/plugin.js";
+import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetModelName, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const NOBLE = new URL("../bridge/black4-agent-mcp/node_modules/@noble/curves/secp256k1.js", import.meta.url);
@@ -306,4 +306,85 @@ test("hostOf, ensureHostOf, and hostedAgents identify cloud and hardware agents 
   assert.deepEqual(view.hostOf(cloudAgent.pubkey), { kind: "cloud", businessId: "biz-north", name: "Northwind Helper" });
   assert.deepEqual((await view.ensureHostedAgents()).get(cloudAgent.pubkey), { kind: "cloud", businessId: "biz-north", name: "Northwind Helper" });
   assert.equal(await view.ensureHostOf(localAgent.pubkey), null, "local desktop agent is never reported as hosted");
+});
+
+test("a model reads in words: exact versions kept, aliases never dressed up as a version", () => {
+  assert.equal(fleetModelName("claude-opus-5-5"), "Opus 5.5");
+  assert.equal(fleetModelName("claude-haiku-4-5-20251001"), "Haiku 4.5");
+  assert.equal(fleetModelName("claude-sonnet-5-5[1m]"), "Sonnet 5.5");
+  assert.equal(fleetModelName("gpt-6.2-sol"), "GPT-6.2 Sol");
+  assert.equal(fleetModelName("Opus 5.5"), "Opus 5.5");
+  assert.equal(fleetModelName("opus"), "Opus");
+  assert.equal(fleetModelName(""), null);
+  assert.equal(fleetModelName(undefined), null);
+});
+
+test("a model's mark is its maker's, and a model we don't know has none", () => {
+  const makers = { "Opus 5.5": "claude", Fable: "claude", "GPT-6.2 Sol": "openai", Sol: "openai", "gpt-6": "openai", "Gemini 3 Pro": "gemini", "Grok 5": "grok", "Muse Spark": "meta", "Qwen3 Coder": "qwen", "Kimi K3.1 Pro": "kimi" };
+  for (const [name, maker] of Object.entries(makers)) assert.equal(fleetModelMaker(name), maker, name);
+  for (const name of ["Solo", "Console 2", "Mistral Large", "", null]) assert.equal(fleetModelMaker(name), null, String(name));
+  const h = (type, props, ...children) => ({ type, props, children });
+  assert.equal(fleetModelMark(h, "Opus 5.5").props["aria-hidden"], true, "the name is read out once");
+  assert.equal(fleetModelMark(h, "GPT-6.2 Sol").props.fill, "currentColor", "a black mark stays visible in dark mode");
+  assert.equal(fleetModelMark(h, "Mistral Large"), null);
+});
+
+test("a local agent's model: asked once per setting, one program at a time, never the old one after a change", async () => {
+  const [a, b] = ["a1".repeat(32), "b2".repeat(32)];
+  let asked = 0, open = 0, most = 0;
+  const running = [{ pubkey: a, type: "claude", config: { model: "opus" } }, { pubkey: b, type: "claude", config: { model: "sonnet" } },
+    { pubkey: "c3".repeat(32), type: "claude", place: "elsewhere", config: { model: "opus" } }, { pubkey: "d4".repeat(32), type: "plain" }];
+  const labels = { opus: "Opus 5.5", sonnet: "Sonnet 5.5" };
+  const models = async (agent) => {
+    asked += 1; open += 1; most = Math.max(most, open);
+    await new Promise((r) => setImmediate(r));
+    open -= 1;
+    if (!labels[agent.config.model]) throw new Error("signed out");
+    return { current: agent.config.model, models: Object.entries(labels).map(([id, label]) => ({ id, label })) };
+  };
+  let clock = 1_000_000;
+  const local = fleetLocalModels({ snapshot: () => ({ running }), types: () => [{ key: "claude", models }, { key: "plain" }] }, { now: () => clock });
+  assert.equal(local.modelOf(a), null, "unread: no model rather than a guess");
+  local.modelOf(a); local.modelOf(b);
+  await until(() => local.modelOf(a) && local.modelOf(b), "both models");
+  assert.deepEqual([local.modelOf(a), local.modelOf(b)], ["Opus 5.5", "Sonnet 5.5"]);
+  assert.deepEqual([asked, most], [2, 1]);
+  assert.equal(local.modelOf("c3".repeat(32)), null, "runs on another computer");
+  assert.equal(local.modelOf("d4".repeat(32)), null, "its type has no models");
+  running[0] = { ...running[0], config: { model: "sonnet" } };
+  assert.equal(local.modelOf(a), null, "the old model is gone at once");
+  await until(() => local.modelOf(a) === "Sonnet 5.5", "the new model");
+  running[0] = { ...running[0], config: { model: "gone" } };
+  local.modelOf(a);
+  await settle();
+  const before = asked;
+  assert.equal(local.modelOf(a), null);
+  await settle();
+  assert.equal(asked, before, "a failed read waits before it asks again");
+  clock += 5 * 60 * 1000;
+  local.modelOf(a);
+  await settle();
+  assert.equal(asked, before + 1);
+});
+
+test("Buzz's own screens: the model sits beside the team, from the host that runs it, and is left out when unknown", async () => {
+  const [known, unknown] = [keypair(), keypair()];
+  const { dir } = directory({ audience: [], business: { id: "biz-north", name: "Northwind", people: [] },
+    hostAgents: [{ pubkey: known.pubkey, model: "claude-opus-5-5" }, { pubkey: unknown.pubkey, model: null }] });
+  const view = fleetTeamSession();
+  view.use(dir);
+  await dir.refresh();
+  let action;
+  const react = { createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }), Fragment: "frag",
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}], useEffect() {}, useLayoutEffect() {}, useId: () => "id", useMemo: (fn) => fn(), useRef: (v) => ({ current: v }), useCallback: (fn) => fn, Component: class {} };
+  fleetTeamMarks({ react, conversation: { registerMessageAction: (a) => { action = a; } } }, view);
+  const words = (node) => node == null || typeof node === "boolean" ? [] : typeof node !== "object" ? [String(node)] : Array.isArray(node) ? node.flatMap(words)
+    : typeof node.type === "function" ? words(node.type(node.props)) : words(node.props.children);
+  const session = { profiles: { snapshot: () => new Map() } };
+  assert.deepEqual(words(action.marker({ message: { authorId: known.pubkey }, session })), ["Northwind agent", "Opus 5.5"]);
+  const marks = (node) => node == null || typeof node !== "object" ? 0 : Array.isArray(node) ? node.reduce((n, x) => n + marks(x), 0)
+    : typeof node.type === "function" ? marks(node.type(node.props)) : node.type === "svg" ? 1 : marks(node.props.children);
+  assert.equal(marks(action.marker({ message: { authorId: known.pubkey }, session })), 1, "the maker's mark is in the label");
+  assert.equal(marks(action.marker({ message: { authorId: unknown.pubkey }, session })), 0);
+  assert.deepEqual(words(action.marker({ message: { authorId: unknown.pubkey }, session })), ["Northwind agent"]);
 });

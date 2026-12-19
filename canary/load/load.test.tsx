@@ -203,3 +203,42 @@ test("every component the plugins register renders", () => {
   }
   expect(failures, failures.join("\n")).toEqual([]);
 });
+
+// Exercise the exact React and UI services the plugins received during apply.
+// Without the optional service, the same adapters are covered in tests/kit.test.mjs.
+test("Reviews uses Buzz controls and selecting a row never opens or approves it", async () => {
+  const core = plugins.find(plugin => plugin.id === "ai.black4")!;
+  const { buzzUi, reviewScreens, reviewData } = await import(/* @vite-ignore */ `./${core.file}`);
+  const ctx = root as unknown as { reflect: { get(name: string): any } };
+  const React = ctx.reflect.get("react");
+  const host = ctx.reflect.get("ui");
+  const kit = buzzUi(React);
+  expect(kit.Button({ children: "Approve" }).type).toBe(host.Button);
+  const { render, within } = await import("@testing-library/react");
+  const user = (await import("@testing-library/user-event")).default.setup();
+  const call = vi.fn();
+  const store = reviewData(call, {});
+  const queue = { kind: "black4_review_queue", listed: 1, total: 1, reviews: [{
+    businessId: "demo", businessName: "Sample bakery", assetId: "rv_test", title: "Menu",
+    items: [{ key: "hours", version: 1, title: "Change pickup hours", workType: "shopify_update" }],
+  }] };
+  store.noteQueue(queue);
+  const { QueueLanes, QueueList } = reviewScreens(React, store, { use: () => ({ status: "connected" }) });
+  const onPick = vi.fn(), onOpen = vi.fn(), onLane = vi.fn();
+  const view = render(createElement("section", null,
+    createElement(QueueLanes, { lane: "decide", waiting: 1, follow: 1, onLane }),
+    createElement(QueueList, { queue, onPick, onOpen })));
+  try {
+    const region = within(view.container);
+    await user.click(region.getByRole("checkbox", { name: /pickup hours/i }));
+    expect(onPick).toHaveBeenCalledTimes(1);
+    expect(onPick.mock.calls[0][1]).toBe(true);
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
+    region.getAllByRole("tab")[0].focus();
+    await user.keyboard("{ArrowRight}{Enter}");
+    expect(onLane).toHaveBeenCalledWith("follow");
+  } finally {
+    view.unmount();
+  }
+});

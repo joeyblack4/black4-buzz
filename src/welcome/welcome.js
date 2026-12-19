@@ -368,11 +368,10 @@ function welcomePage(React, {
   manageSubscription,
   skipSubscription,
   dismiss,
-  mark,
 } = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
-  const { Page, PanelHeader, PanelBody, Picture, Strong, Caption, Chip, Button, CountBadge, Column, Status } = ui;
+  const { Page, PanelHeader, PanelBody, Caption, Chip, Button, CountBadge, Column, Status } = ui;
   const WelcomeContent = welcomeContent(React);
 
   return function WelcomePage() {
@@ -384,15 +383,9 @@ function welcomePage(React, {
       openSettings ? h(Button, { key: "settings", size: "sm", variant: "outline", onClick: openSettings }, "Settings") : null,
     ].filter(Boolean);
 
-    const lead = [
-      mark ? h(Picture, { key: "mark", src: mark, size: 18 }) : null,
-      h("span", { key: "brand" }, Strong("BLACK 4")),
-      view.company ? h("span", { key: "company" }, Caption(view.company)) : null,
-    ].filter(Boolean);
-
-    const meta = view.status === "connected"
-      ? h(Chip, { label: "Connected", glyph: "circleDot", tone: "blue" })
-      : null;
+    const meta = h(React.Fragment, null,
+      view.company ? Caption(view.company) : null,
+      view.status === "connected" ? h(Chip, { label: "Connected", glyph: "circleDot", tone: "blue" }) : null);
 
     let body;
     if (view.status === "starting") {
@@ -420,7 +413,7 @@ function welcomePage(React, {
 
     return h(Page, {
       label: "Welcome to Black 4",
-      header: h(PanelHeader, { lead, meta, actions: headerActions }),
+      header: h(PanelHeader, { title: "Welcome to Black 4", meta, actions: headerActions }),
     }, h(PanelBody, null, body));
   };
 }

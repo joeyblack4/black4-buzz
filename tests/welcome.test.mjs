@@ -412,7 +412,7 @@ test("full plugin flow: post-sign-in Welcome renders with company & Reviews coun
   await settle();
   assert.ok(pages[WELCOME_PAGE], "welcome page is registered");
   assert.equal(pages[WELCOME_PAGE].primary, false);
-  assert.equal(pages[WELCOME_PAGE].icon, BLACK4_MARK);
+  assert.notEqual(pages[WELCOME_PAGE].icon, BLACK4_MARK);
 
   // Signed out: Welcome page shows Sign in.
   assert.ok(findBtn(expand(pages[WELCOME_PAGE].component()), "Sign in to Black 4"));
@@ -425,7 +425,7 @@ test("full plugin flow: post-sign-in Welcome renders with company & Reviews coun
   // Welcome page renders full header + content.
   const pageTree = expand(pages[WELCOME_PAGE].component());
   const pageText = textOf(pageTree);
-  assert.match(pageText, /BLACK 4/);
+  assert.match(pageText, /Welcome to Black 4/);
   assert.match(pageText, /Larkfield/);
   assert.match(pageText, /Signed in as Sarah Chen/);
   assert.ok(findBtn(pageTree, "2 waiting for review →"));

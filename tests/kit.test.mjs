@@ -55,7 +55,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     useState: (v) => [v, () => {}], useRef: (current) => ({ current }), useId: () => "id", useEffect() {}, useLayoutEffect() {} };
   const ui = loadKit()(React);
   assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Dot", "EmptyState",
-    "ErrorLine", "BarList", "Callout", "CardGrid", "Figure", "Marked", "RunStrip", "Bricks", "SignalPill", "SignalSummary", "StatTile", "StatusCard", "StatusHeader", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
+    "ErrorLine", "BarList", "brandBlue", "Callout", "CardGrid", "Figure", "Marked", "RunStrip", "Bricks", "SignalPill", "SignalSummary", "StatTile", "StatusCard", "StatusHeader", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
     "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "Section", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
@@ -234,9 +234,10 @@ test("kit: a list is counted in bricks, one each, and never as a bar of shares",
   assert.equal(ui.SignalSummary({ label: "Jobs", items, bricks: true }).props.children[1].props.children.length, 5);
 });
 
-test("kit: only Black 4's colours, blue for good and done, felt green as the accent", () => {
+test("kit: Black 4 marks use blue and theme-aware ink", () => {
   const kit = readFileSync(new URL("../kit/buzz-ui.js", import.meta.url), "utf8");
-  assert.doesNotMatch(kit, /--(?:text|icon|surface)-categorical-/, "Buzz's purple, amber and blue tints are not Black 4's");
+  assert.doesNotMatch(kit, /--(?:text|icon|surface)-categorical-|#2d7a58|radial-gradient\(/i);
+  assert.deepEqual([...new Set(kit.match(/#[0-9a-f]{6}\b/gi)?.map(hex => hex.toLowerCase()))].sort(), ["#2f6fd0", "#ffffff"]);
   const h = (type, props, ...children) => ({ type, props: { ...props, children } });
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
   for (const tone of ["good", "attention", "moving", "ready", "bad", "off"]) {
@@ -246,9 +247,40 @@ test("kit: only Black 4's colours, blue for good and done, felt green as the acc
   }
   const badge = ui.Marked({ tone: "good", label: "On time", children: "x" }).props.children[1];
   assert.match(badge.props.style.background, /#2f6fd0/, "the check in a picture's corner is blue");
-  assert.match(ui.GlyphTile({ glyph: "radar", tone: "green" }).props.style.background, /#2d7a58/, "the accent stays felt green");
+  assert.match(ui.GlyphTile({ glyph: "radar", tone: "green" }).props.style.background, /#2f6fd0/, "legacy accent tiles use brand blue");
   for (const tone of ["cyan", "amber", "violet", "teal", "magenta", "good"]) {
     const { background, color, border } = ui.TonePill({ tone, children: "word" }).props.style;
-    for (const hex of `${background} ${color} ${border}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, tone === "good" ? "#2f6fd0" : "#2d7a58", tone);
+    for (const hex of `${background} ${color} ${border}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, ui.brandBlue, tone);
   }
+});
+
+test("kit: a partial Buzz UI service handles supported actions without losing DOM-only behavior", () => {
+  const { bindBuzzUi, buzzUi } = new Function(read("kit/buzz-ui.js") + "\nreturn { bindBuzzUi, buzzUi };")();
+  const react = { createElement: (type, props, ...children) => ({type, props, children}) };
+  const older = { ...react };
+  const controls = { Button: () => null, Input: () => null, Select: () => null };
+  bindBuzzUi({ react, reflect: { get: key => key === "ui" ? controls : undefined } });
+  const ui = buzzUi(react);
+  assert.equal(buzzUi(older).Button({}).type, "button");
+  assert.equal(ui.Button({ variant: "outline" }).props.variant, "subtle");
+  assert.equal(ui.Button({ href: "https://example.org" }).type, "a");
+  assert.equal(ui.Button({ autoFocus: true }).props.autoFocus, true);
+  assert.equal(ui.Button({ loading: true, onClick: () => assert.fail() }).props.onClick, undefined);
+  let value;
+  const field = ui.Input({ onChange: event => { value = event.target.value; } });
+  field.props.onValueChange("New name");
+  assert.equal(value, "New name");
+  const pill = ui.Pill({ value: "a", label: "Team", onChange: id => { value = id; },
+    options: [{id:"a",label:"Here"}, {id:"b",label:"Away", unavailable:true}] });
+  assert.equal(pill.type, controls.Select);
+  assert.equal(pill.props.options[1].disabled, true);
+  pill.props.onValueChange("a");
+  assert.equal(value, "a");
+});
+
+test("Core reserves the Black 4 logo for the external app launcher", () => {
+  const core = read("plugins/black4/plugin.js");
+  // The launcher test verifies the intended use. Any further reference would
+  // put the mark back on a page, tab, card or review destination.
+  assert.equal(core.match(/\bBLACK4_MARK\b/g)?.length, 2);
 });

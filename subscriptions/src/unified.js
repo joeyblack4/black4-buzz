@@ -1,5 +1,6 @@
 // One place to install a local provider or connect its subscription.
 export function apply(ctx) {
+  bindBuzzUi(ctx);
   const React = ctx.react;
   const h = React.createElement;
   const windows = /^Win/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? "");

@@ -453,7 +453,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       ? ui.Caption("J / K step · A approve · C changes")
       : null;
     // Inside a business the workspace header already says Reviews and whose: no second bar.
-    return h(ui.Page, { label: "Reviews", fill: true, aurora: !locked, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", transparent: true, meta: headerBadge, actions: [
+    return h(ui.Page, { label: "Reviews", fill: true, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", meta: headerBadge, actions: [
       listToggle,
       ...accountActions(link, true),
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh }),

@@ -131,8 +131,6 @@ function fleetTileColor(id) {
   return FLEET_TILE_COLORS[[...String(id)].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) >>> 0, 7) % FLEET_TILE_COLORS.length];
 }
 
-/** Each provider's brand color, for its subscription meters (Grok's is black, so it follows the text color). */
-const FLEET_PROVIDER_COLORS = { claude: "#D97757", codex: "#10A37F", antigravity: "#4285F4", gemini: "#4285F4", grok: "var(--text-standard)", qwen: "#615CED" };
 const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen", muse: "Muse", antigravity: "Antigravity", gemini: "Gemini" };
 /** A harness slot as people say it: "claude" is Claude (its subscription), "claude-key" Claude API key. */
 function fleetSlotLabel(slot) {
@@ -758,7 +756,6 @@ function fleetScreens(React, store, bridge) {
         if (!window) return Caption(noReading(row.account));
         const state = fleetQuotaWindowState(window, now);
         return h(LeftMeter, { label: window.label, percent: window.remainingPercent, muted: !["Provider", "Entered"].includes(state),
-          color: FLEET_PROVIDER_COLORS[row.account.provider] ?? null,
           text: `${Math.round(window.remainingPercent)}% left`,
           detail: [window.label, state === "Stale" ? `as of ${fleetAgo(fleetMs(window.observedAt), now)}` : state === "Entered" ? "entered" : null]
             .filter(Boolean).join(" · ") });
@@ -835,7 +832,7 @@ function fleetScreens(React, store, bridge) {
         const window = binding(first.account);
         return h(ListRow, { key: group.id, leading: h(ProviderMark, { provider: group.id }), title: fleetSlotLabel(group.id),
           subtitle: entries.length === 1 ? first.account.name : `${entries.length} subscriptions · lowest ${first.account.name}`,
-          figures: [window ? h(LeftMeter, { label: window.label, percent: window.remainingPercent, width: "12rem", color: FLEET_PROVIDER_COLORS[group.id] ?? null,
+          figures: [window ? h(LeftMeter, { label: window.label, percent: window.remainingPercent, width: "12rem",
             text: `${Math.round(window.remainingPercent)}% left` }) : noReading(first.account),
           window && resetText(window) ? `Resets in ${resetText(window)}` : null],
           onClick: openTab });

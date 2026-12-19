@@ -693,7 +693,7 @@ export function installWorkspace(ctx, options) {
     if (!s.current) return h(ui.Button, { variant: "outline", size: "sm", shape: "capsule",
       href: web.url, title: web.tooltip, "aria-label": web.tooltip }, "Black 4", h(ui.Glyph, { name: "external", size: 14 }));
     return h(ui.Button, { variant: "outline", size: "sm", shape: "capsule", title: "Open Black 4 beside chat",
-      onClick: () => launch(s, "jobs") }, h(ui.Picture, { src: BLACK4_MARK, size: 16 }), "Black 4");
+      onClick: () => launch(s, "jobs") }, "Black 4");
   }
   function BusinessPicker({ s }) {
     if (!s.current && !s.staff && s.choices.length === 1) {
@@ -992,7 +992,7 @@ export function installWorkspace(ctx, options) {
   // "team" is what Tools was called until 2026-12: Buzz can still have it open, or in Back.
   const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","money-map","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
-  ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
+  ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: ui.glyphImage("columns"), component: Workspace });
   // Links agents posted before documents were left to them. They open the Context list of the reader's workspace:
   // the public URL never supplies a business, content, audience or save action.
   const newContext = contextUrlFor({ mode: "new" });

@@ -10,6 +10,10 @@
 
 <!-- The steps a person follows in Buzz on the staging build to see the change, and what they should see. If a screen changed, add a screenshot when you check staging. -->
 
+## Screen changes
+
+<!-- Skip for changes without UI. Link the relevant Buzz control or guide. Describe any missing API, fallback and retirement condition. Record narrow and full widths in light and dark, keyboard and focus return, loading, empty, error and disabled states. Check Black 4 blue and ink on custom drawings and unchanged Buzz controls. Label fixture screenshots separately from live staging checks. -->
+
 ## Attribution
 
 <!-- Complete for agent-authored changes. Use public names and a stable agent handle. -->

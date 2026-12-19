@@ -8,6 +8,7 @@ export const STAFF_HOSTS = Object.freeze([
 ]);
 
 export function apply(ctx) {
+  bindBuzzUi(ctx);
   let core;
   let bridge;
   let unsubscribe;

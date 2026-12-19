@@ -169,7 +169,7 @@ function coreReportsScreens(React, reports, { ui, ReviewItem, useConnection, Not
       ? h(ReviewItem, { key: `${open.businessId}/${open.id}`, entry: { businessId: open.businessId, assetId: open.id }, bar, onBack: () => setOpenId(null) })
       : h(ui.EmptyState, { glyph: "inbox", title: shown.length ? "Choose a report" : "Nothing to read", description: "Reports are what your jobs tell you. There's nothing to approve here.", frame: "none" });
     const unread = reports.unread();
-    return h(ui.Page, { label: "Reports", fill: true, aurora: true, header: h(ui.PanelHeader, { title: "Reports", glyph: "inbox", transparent: true,
+    return h(ui.Page, { label: "Reports", fill: true, header: h(ui.PanelHeader, { title: "Reports", glyph: "inbox",
       meta: connected && now.loaded ? (unread ? h(ui.Chip, { label: `${unread} new`, tone: "blue" }) : h(ui.Badge, { tone: "success" }, "All read")) : null,
       actions: [...accountActions(link, true), h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: () => void reports.load(who, { force: true }) })] }) },
       h(ui.Split, { key: "split", label: "Reports", list, listHeader, detail, showing: !!open }));

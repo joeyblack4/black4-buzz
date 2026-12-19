@@ -1367,13 +1367,14 @@ test("Team Agents: stays out of the dock (no second Agents icon), opens via side
   t.after(unmount);
   const page = pages["black4-agents"];
   // Keep one Agents icon in the dock (Buzz's native Agents); Team Agents is reached from the Channels sidebar or deep link.
-  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Team Agents", false, "dock", BLACK4_MARK]);
+  assert.deepEqual([page.title, page.primary, page.placement, page.icon], ["Team Agents", false, "dock", buzzUi(React).glyphImage("robot")]);
   assert.match(BLACK4_MARK, /^data:image\/svg\+xml;base64,/);
   const tree = await settle(React.createElement(page.component));
   const cards = all(tree, (node) => node.props?.role === "gridcell");
   assert.deepEqual(cards.map((card) => card.props["aria-label"]), ["Chris Opus", "Queen Qwen"]);
   assert.match(textIn(cards[0]), /Claude Code · Chris/);
-  assert.match(textIn(cards[0]), /Black 4/, "each card carries Black 4's mark");
+  assert.match(textIn(cards[0]), /Black 4 staff/);
+  assert.equal(all(tree, (node) => node.props?.src === BLACK4_MARK).length, 0);
   assert.ok(find(tree, (node) => node.type === "style" && /b4copy-card-agentCard/.test(textIn(node))), "Buzz's own card rules, copied");
   // No competing "Made by you" tab — Buzz's native Agents -> Your agents owns personal agents.
   assert.equal(find(tree, (node) => node.props?.role === "tab" && textIn(node).trim() === "Made by you"), null);
@@ -1945,7 +1946,7 @@ test("customer Agents in [community]: shows each agent's job, carries 4-logo sha
 
   const page = pages["black4-agents"];
   assert.equal(page.primary, false);
-  assert.equal(page.icon, BLACK4_MARK);
+  assert.equal(page.icon, buzzUi(React).glyphImage("robot"));
 
   const tree = await settle(React.createElement(page.component));
   assert.match(textIn(tree), /Agents in Northwind/);

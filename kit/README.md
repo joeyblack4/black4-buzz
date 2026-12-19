@@ -2,31 +2,52 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-11-18
+Updated: 2026-12-18
 
-Every screen a Black 4 plugin draws in Buzz should look like Buzz drew it.
-[`buzz-ui.js`](buzz-ui.js) makes that the easy path. It holds Buzz's own
-design-system primitives (`src/shared/design-system/ui` in
-[block/buzz-app](https://github.com/block/buzz-app), built on v1.0.4 at
-commit `a1c9c969`), drawn as plain elements with Buzz's classes, data
-attributes and structure. Plugins render inside Buzz's React tree, so Buzz's
-stylesheet paints them exactly as it paints its own screens. Buzz exposes no
-components to plugins, so this markup is the only shared design system there
-is.
+Buzz owns interaction and geometry. Black 4 identifies the work. Start with
+[Buzz’s published plugin UI guide](https://github.com/block/buzz-app/blob/main/docs/plugin-authoring-guide.md#ui)
+and [PluginUi](https://github.com/block/buzz-app/blob/main/src/features/plugin-ui/contract.ts).
+Use the [design system](https://github.com/block/buzz-app/blob/main/src/shared/design-system/DESIGN.md)
+and its viewer (`bin/just design` in Buzz) for component choice, keyboard behavior,
+states and themes. The external plugin API defines what we can depend on.
+
+## Start a screen
+
+Call `bindBuzzUi(ctx)` at plugin startup. The kit reads the optional service
+through Cordis, so old hosts can still start. Create the kit once alongside
+your screen component. For example, a settings section can be this small.
+
+```js
+const React = ctx.react;
+const h = React.createElement;
+const { Group, SwitchRow } = buzzUi(React);
+function Notifications({ enabled, change }) {
+  return h(Group, null,
+    h(SwitchRow, { label: "Notifications", checked: enabled, onCheckedChange: change }));
+}
+```
+
+| Need | Reach for |
+| --- | --- |
+| Page | One page title, host header and native navigation tabs. Pages own padding and scroll. |
+| Panel, chat sheet, sidebar card or Settings destination | Render the body inside Buzz’s surface. Leave host navigation, close, move, overlays and theme to Buzz. |
+| Action, menu, text or selection | Kit adapters for Button, IconButton, Menu, Input, Field, Select, SearchField, Tabs and RadioGroup. Preserve accessible names and disabled states. |
+| Review list | NavigationItem with rich content. Keep bulk selection outside the open action. |
+| Modal or hint | Host Dialog, AlertDialog for confirmation, Popover for short forms and the control’s own title for tooltips. Use Cancel first. |
+| Loading, empty or transient result | LoadingRegion, EmptyState with its next action, or Buzz’s toast when supported. Keep durable errors beside the work. |
 
 ## The rules
 
-1. **Draw only with the kit.** Outside `buzz-ui.js`, plugin code writes no
-   `className` and no `style`, and draws no raw `button`, `input`, `select`,
-   `textarea` or `<style>`. If a screen needs something the kit lacks, add it
-   to the kit, copied from Buzz's component of the same name. Don't style it
-   in the plugin. `tests/kit.test.mjs` fails on any homemade UI in any
-   plugin.
-2. **Copy Buzz, don't approximate it.** A new part starts from Buzz's
-   component source: the same element, classes, data attributes, nesting and
-   accessible names, with its prop names. Use only Tailwind utilities that
-   Buzz's own code uses. Tailwind writes only what Buzz's source contains, so
-   a utility Buzz never uses does nothing in a plugin. The canary refuses one.
+1. **Use the host through the kit.** Outside [buzz-ui.js](buzz-ui.js) write no
+   `className`, `style`, raw control, overlay or separate theme. Check the public
+   props before adding a part. Pass callbacks in Buzz’s format and check each
+   optional member before use. Register new uses in [the API contract](../canary/contract.json).
+2. **Keep gaps local.** Compose host controls first. For layout use the documented
+   `ui-card`, panel inset, spacing and [core token roles](https://github.com/block/buzz-app/blob/main/src/shared/design-system/tokens/registry.ts).
+   Add no dependency on private classes, selectors, CSS modules or copied artwork.
+   Existing compatibility code covers missing services and unsupported behavior
+   such as DOM refs, links, shortcuts and rich chips. Keep a fallback inside the
+   kit, explain its need in the PR and test both paths. Retire it when supported.
 3. **Lay settings out the way Buzz's Settings screens are laid out.** Use a
    `SectionTitle` above a `Group` (the rounded card). Each `Row` has a title
    and an optional one-line description on the left, and its control on the
@@ -37,13 +58,24 @@ is.
 4. **Use Buzz's words.** Say "Thinking", not "effort", and "Instructions", not
    "system prompt". Labels are short nouns. Descriptions are one plain line.
    Don't put explanatory paragraphs on a screen.
-5. **Use colour only for meaning.** Red (`Alert`, `ErrorLine`) means broken.
-   A wait is a `Status` spinner, not a warning colour.
+5. **Put the brand on the work.** Use the [official mark](https://black4.ai/brand/black4-mark-white.svg)
+   only at discovery and sign-in. Keep individual pages, tabs, agent cards and
+   review destinations free of the Black 4 logo. Use functional glyphs for page
+   icons and text to identify Black 4 targets. A named tool may carry a quiet
+   “by Black 4”. Keep routine actions short. Use `ui.brandBlue` (`#2F6FD0`) for
+   our selected outlines, map connections, meters, charts and website-style
+   bricks. Use theme-aware ink and gray for words, structure and inactive states.
+   A filled brick is complete, an outline is running, ink needs attention and a
+   short gray brick has yet to run. Keep failure and danger cues. Include words
+   or numbers alongside colour. Preserve actual provider marks and customer work.
+   Keep Buzz’s buttons, focus rings, type, spacing, corner radii and motion intact.
 6. **Show every setting.** Put no setting behind an "Advanced" section. If a
    choice matters, it gets a row.
 7. **Check it on screen.** A test can't see the result. Before shipping a new
    or changed screen, put a screenshot of it next to Buzz's own Settings in
-   light and dark.
+   light and dark. Check narrow and full widths, keyboard order, Escape and
+   focus return. Exercise pending, empty, error and disabled states. Distinguish
+   sample data from staging evidence.
 
 ## The parts
 
@@ -90,7 +122,7 @@ is.
 | `Accordion` | `Accordion` (form) items in a `SettingsGroup` | Several questions in one card, any open. |
 | `RosterTable` | Diffs' card, as `ChangeTable` | Column heads in the caption role, a row per entry, each cell a kit part (an agent with its portrait, chips, an action). |
 | `InfoCard` (`number`, `lead`, `tone`), `Chip` (`tone`) | Diffs' card; `ValueChip` on Buzz's categorical pairs (`--surface-categorical-*`, `--text-categorical-*`) | A numbered step with a tinted glyph tile; a tinted chip where colour carries meaning. |
-| `SignalPill`, `SignalSummary`, `Bricks`, `Callout` | Blue for good, ink and grays; bricks from the website | A state in a word; a list's states as big counts, with `bricks` one for each thing counted, or the bricks alone in a card; the thing that needs this person. Tones: `good`, `attention`, `moving`, `ready`, `bad`, `off`. |
+| `SignalPill`, `SignalSummary`, `Bricks`, `Callout` | Black 4 blue, ink and gray with website bricks | A state in a word; a list's states as big counts, with `bricks` one for each thing counted, or the bricks alone in a card; the thing that needs this person. Tones: `good`, `attention`, `moving`, `ready`, `bad`, `off`. |
 | `CardGrid`, `StatusCard`, `StatusHeader` | Buzz's container radius and panel surface | Cards side by side (two beside a conversation); one thing with its logo, state and action; the same across the top of its page. |
 | `Marked`, `RunStrip` | Buzz's avatar status; Buzz has no charts | A picture with its state in the corner; a repeating job's runs as bars to pick from, what didn't happen drawn short. |
 | `BarList` | None: Buzz has no charts | One figure split by what it's made of, biggest first, one colour, each with its value in words. |
@@ -102,7 +134,7 @@ draws the default, never an unstyled control.
 Pass `{ nativeSelect: true }` to draw dropdowns as the same pill over the
 system's own menu, in case Buzz's popup ever misbehaves in a webview.
 
-### Buzz's own rules, copied
+### Legacy agent artwork and styles
 
 Buzz draws its agent cards and profile with CSS-module classes, which it
 renames on every build, so a plugin cannot use them. For those parts the kit
@@ -130,6 +162,12 @@ Put the markers in the plugin (or, for the subscription plugins, in
 `kit/buzz-ui.js`. `npm run check` refuses a stale copy.
 
 ## When Buzz changes
+
+[The API canary](../canary/check.mjs) inspects the public UI service on the
+release, preview and main. It warns on a new member. Adopt it where it fits,
+or record why it has no equivalent in `uiDeferred`. Run `node canary/load.mjs <buzz-checkout>` with an installed Buzz checkout to exercise real services,
+including selection and keyboard navigation in Reviews.
+
 
 [`uses.json`](uses.json) lists every Buzz class, data attribute, Tailwind
 utility and custom property the kit draws with. A test keeps it complete.

@@ -5,7 +5,7 @@ import test from "node:test";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetView, fleetScreens } from "../plugins/staff/plugin.js";
-import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetModelName, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
+import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetModelName, fleetTypeProvider, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const NOBLE = new URL("../bridge/black4-agent-mcp/node_modules/@noble/curves/secp256k1.js", import.meta.url);
@@ -319,6 +319,23 @@ test("a model reads in words: exact versions kept, aliases never dressed up as a
   assert.equal(fleetModelName(undefined), null);
 });
 
+test("an agent whose model can't be read says who runs it, never a guessed model", async () => {
+  assert.deepEqual(["buzz.codex/codex", "buzz.claude-code/claude-code", "ai.black4.subscriptions/grok", "ai.black4/hardware", "block.builderlab/builderlab", undefined].map(fleetTypeProvider),
+    ["Codex", "Claude", "Grok", null, null, null]);
+  const [away, here, hosted] = ["a1".repeat(32), "b2".repeat(32), "c3".repeat(32)];
+  const local = fleetLocalModels({
+    snapshot: () => ({ running: [{ pubkey: here, type: "buzz.codex/codex", config: {} }],
+      agents: [{ pubkey: away, type: "ai.black4.subscriptions/grok", place: "elsewhere" }, { pubkey: hosted, type: "ai.black4/hardware", place: "hosted" }] }),
+    types: () => [{ key: "buzz.codex/codex", models: async () => { throw new Error("signed out"); } }],
+  });
+  assert.deepEqual([local.modelOf(away), local.providerOf(away)], [null, "Grok"]);
+  assert.equal(local.providerOf(hosted), null);
+  local.modelOf(here);
+  assert.equal(local.providerOf(here), null, "still asking: no label that changes a moment later");
+  await until(() => local.providerOf(here) === "Codex", "the program didn't answer");
+  assert.equal(local.modelOf(here), null);
+});
+
 test("a model's mark is its maker's, and a model we don't know has none", () => {
   const makers = { "Opus 5.5": "claude", Fable: "claude", "GPT-6.2 Sol": "openai", Sol: "openai", "gpt-6": "openai", "Gemini 3 Pro": "gemini", "Grok 5": "grok", "Muse Spark": "meta", "Qwen3 Coder": "qwen", "Kimi K3.1 Pro": "kimi" };
   for (const [name, maker] of Object.entries(makers)) assert.equal(fleetModelMaker(name), maker, name);
@@ -381,7 +398,7 @@ test("Buzz's own screens: the model sits beside the team, from the host that run
   const words = (node) => node == null || typeof node === "boolean" ? [] : typeof node !== "object" ? [String(node)] : Array.isArray(node) ? node.flatMap(words)
     : typeof node.type === "function" ? words(node.type(node.props)) : words(node.props.children);
   const session = { profiles: { snapshot: () => new Map() } };
-  assert.deepEqual(words(action.marker({ message: { authorId: known.pubkey }, session })), ["Northwind agent", "Opus 5.5"]);
+  assert.deepEqual(words(action.marker({ message: { authorId: known.pubkey }, session })), ["Opus 5.5", "Northwind agent"]);
   const marks = (node) => node == null || typeof node !== "object" ? 0 : Array.isArray(node) ? node.reduce((n, x) => n + marks(x), 0)
     : typeof node.type === "function" ? marks(node.type(node.props)) : node.type === "svg" ? 1 : marks(node.props.children);
   assert.equal(marks(action.marker({ message: { authorId: known.pubkey }, session })), 1, "the maker's mark is in the label");

@@ -16174,6 +16174,12 @@ function fleetModelName(model) {
   return id.split("-").filter(Boolean).map(word).join(" ").slice(0, 40) || null;
 }
 
+/** Who runs an agent type, from its key: "buzz.codex/codex" is "Codex". Null for a host type, which says nothing about the model. */
+function fleetTypeProvider(type) {
+  const name = /^(claude|codex|grok|gemini)(-code)?$/.exec(String(type ?? "").split("/").pop())?.[1];
+  return name ? name[0].toUpperCase() + name.slice(1) : null;
+}
+
 /**
  * The models of this computer's agents. `agents` is Buzz's ctx.agents. A type's `models()` may start
  * its program to ask, so each agent is asked once per setting, one at a time, and kept for hours.
@@ -16196,6 +16202,18 @@ function fleetLocalModels(agents, { now = () => Date.now(), timeoutMs = FLEET_MO
   };
   return {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    /**
+     * Who runs `pubkey` ("Codex") when its model can't be read: the viewer's agent on another computer, whose
+     * settings stay there, or one here whose program didn't answer. Null while it is still being asked.
+     */
+    providerOf(pubkey) {
+      const key = String(pubkey ?? "").toLowerCase();
+      if (held.get(key)?.reading) return null;
+      try {
+        const { running, agents: listed } = agents?.snapshot?.() ?? {};
+        return fleetTypeProvider([...(running ?? []), ...(listed ?? [])].find((row) => row?.pubkey === key)?.type);
+      } catch { return null; }
+    },
     /** The model of `pubkey` in words, or null while unread, unknown or not on this computer. */
     modelOf(pubkey) {
       const key = String(pubkey ?? "").toLowerCase();
@@ -16225,7 +16243,7 @@ function fleetLocalModels(agents, { now = () => Date.now(), timeoutMs = FLEET_MO
   };
 }
 
-export { fleetModelName, fleetLocalModels };
+export { fleetModelName, fleetTypeProvider, fleetLocalModels };
 
 // ---- The mark of the company behind a model, for the label beside an agent's name ----
 // From @lobehub/icons-static-svg 1.107.0 (MIT, https://github.com/lobehub/lobe-icons), as bare 24x24 paths so nothing is
@@ -16606,19 +16624,22 @@ function fleetTeamMarks(ctx, teams) {
   };
   const isAgent = (profiles, pubkey) => { try { return profiles?.snapshot?.()?.get?.(pubkey)?.isAgent === true; } catch { return false; } };
   const relayOf = (session) => (typeof session?.readRemote === "function" ? session : undefined);
-  const TeamBadge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
-  // Its setting now, not a record of the turn that wrote this message: the tooltip says so.
-  const Badge = ({ team, pubkey }) => {
+  // The model comes first: agents may share a name, and it says which one this is (Joey, 2026-12-19).
+  // It is the setting now, not a record of the turn that wrote this message: the tooltip says so.
+  const ModelBadge = ({ pubkey }) => {
     const model = teams.modelOf?.(pubkey) ?? local.modelOf(pubkey);
-    if (!model) return h(TeamBadge, { team });
-    return h(ui.ChipRow, null, h(TeamBadge, { team }),
-      h(ui.StatusBadge, { dot: false, title: `Runs on ${model} now. Older messages may have used another model.` }, fleetModelMark(h, model), model));
+    const name = model ?? local.providerOf(pubkey);
+    return name ? h(ui.StatusBadge, { dot: false, title: model ? `Runs on ${model} now. Older messages may have used another model.`
+      : `Runs on ${name}. Its exact model isn't known here.` }, fleetModelMark(h, name), name) : null;
   };
+  /** `short`: the mention picker's rows are narrow, and the labels must leave room for the name. */
+  const Badge = ({ team, pubkey, short = false }) => h(ui.ChipRow, null, h(ModelBadge, { pubkey }),
+    h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, short && team.kind === "staff" ? "Black 4" : fleetTeamLabel(team)));
 
   function TeamMark({ pubkey, profiles }) {
     useTeams();
     const team = teams.teamOf(pubkey, { agent: isAgent(profiles, pubkey) });
-    return team ? h(Badge, { team, pubkey }) : null;
+    return team ? h(Badge, { team, pubkey, short: true }) : null;
   }
   conversation.registerIdentityMark?.({ id: "black4-team", title: "Black 4 team", component: TeamMark });
 

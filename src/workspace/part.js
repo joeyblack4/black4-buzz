@@ -137,11 +137,21 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-/** Navigation policy for a selected business. Membership opens all seven
- * destinations. Future per-view rules can read the membership's permissions.
- * The separate access-management screen needs an admin. The API authorizes
- * each read and write independently. */
+// Money Map is opt-in for each business, including for administrators and
+// staff. Only the signed-in account supplies grants. Platform Control must
+// still enforce current access on every operation, including agent calls.
+export function moneyMapAccess(account, businessId) {
+  if (!businessId || !["customer", "staff"].includes(account?.kind) || !Array.isArray(account.businesses)) return null;
+  const rows = account.businesses.filter(row => row?.businessId === businessId);
+  if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
+  const grants = rows[0].permissions;
+  if (!Array.isArray(grants) || !grants.includes("money-map:view")) return null;
+  return grants.includes("money-map:edit") ? "edit" : "view";
+}
+
+/** Navigation policy for a selected business. The API authorizes each read and write independently. */
 export function workspaceCanSee(account, businessId, view) {
+  if (view === "money-map") return moneyMapAccess(account, businessId) !== null;
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
@@ -243,6 +253,12 @@ export function workspaceCall(scope, current, invoke) {
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
     if (name === "list_businesses") return { businesses: [current.current] };
+    if (name === "get_money_map" || name === "update_money_map") {
+      const access = moneyMapAccess(current.account, businessId);
+      if (!access || (name === "update_money_map" && access !== "edit")) {
+        throw new Error("You don’t have permission for this Money Map action.");
+      }
+    }
     if (name === "update_standing_work" || name === "record_job_activity") {
       if (!jobs.has(args.standingWorkId)) throw stale();
     } else if (name === "create_standing_work") {
@@ -599,7 +615,7 @@ export function installWorkspace(ctx, options) {
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
-      limited(s) ? WORKSPACE_ROWS.map(([id, label, glyph]) =>
+      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map").map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
           destination: ["reviews", "reports", "roadmap"].includes(id)
             ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
@@ -722,7 +738,7 @@ export function installWorkspace(ctx, options) {
     }
     if (s.current) {
       if (!workspaceCanSee(s.account, s.current.businessId, params.tab ?? "jobs")) {
-        return h(ui.EmptyState, { title: "Only a business admin can manage access", frame: "none" });
+        return h(ui.EmptyState, { title: params.tab === "money-map" ? "This view is unavailable." : "Only a business admin can manage access", frame: "none" });
       }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }

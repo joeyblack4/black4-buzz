@@ -1,0 +1,50 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { moneyMapAccess, workspaceCall, workspaceCanSee } from "../plugins/black4/plugin.js";
+
+const businessId = "brook";
+const view = "money-map:view", edit = "money-map:edit";
+const reviewer = ["business:view", "context:edit", "connections:view", "data:view", "work:request",
+  "reviews:view", "reviews:approve", "reviews:publish", "prospecting:view"];
+const account = (permissions, more = {}) => ({ kind: "customer", businesses: [{ businessId, permissions, ...more }] });
+
+test("Money Map visibility requires an explicit grant for this business", () => {
+  for (const person of [null, { kind: "staff" }, account(reviewer), account(reviewer, { admin: true }),
+    account([edit]), account(view), account([view], { status: "retired" }), account([view], { status: "paused" }),
+    account([view], { businessId: "other" }), { ...account([view]), kind: "unknown" },
+    { kind: "customer", businesses: [...account([view]).businesses, ...account([]).businesses] }]) {
+    assert.equal(workspaceCanSee(person, businessId, "money-map"), false);
+  }
+  assert.equal(workspaceCanSee(account(reviewer), businessId, "reviews"), true);
+  assert.equal(workspaceCanSee(account([view]), businessId, "money-map"), true);
+  assert.equal(moneyMapAccess(account([view]), businessId), "view");
+  assert.equal(moneyMapAccess(account([view, edit]), businessId), "edit");
+});
+
+test("the workspace checks reads, edits, business switches and stale responses", async () => {
+  let current, finish;
+  const scope = { valid: s => s === current };
+  const calls = [];
+  const as = permissions => {
+    current = { account: account(permissions), current: { businessId } };
+    return workspaceCall(scope, current, async (name, args) => {
+      calls.push(name);
+      if (args.pending) await new Promise(resolve => { finish = resolve; });
+      return { businessId };
+    });
+  };
+  const denied = as(reviewer);
+  await assert.rejects(denied("get_money_map", { businessId }), /permission/);
+  const read = as([view]);
+  await read("get_money_map", { businessId });
+  await assert.rejects(read("update_money_map", { businessId, action: "add_note" }), /permission/);
+  const write = as([view, edit]);
+  await assert.rejects(write("update_money_map", { businessId: "other" }), /Business changed/);
+  await write("update_money_map", { businessId, action: "add_note" });
+  const pending = write("get_money_map", { businessId, pending: true });
+  as([]);
+  finish();
+  await assert.rejects(pending, /Business changed/);
+  await assert.rejects(write("update_money_map", { businessId }), /Business changed/);
+  assert.deepEqual(calls, ["get_money_map", "update_money_map", "get_money_map"]);
+});

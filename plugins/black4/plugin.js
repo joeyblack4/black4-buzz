@@ -2130,19 +2130,12 @@ export function apply(ctx) {
     // Whose Builderlab sign-in an agent's grant comes from: this Buzz identity's.
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
     openGuide,
-    openBusinessTools: (businessId) => {
-      // Until Tools is out for customers, the same button takes them to the same page on the web.
-      if (!workspaceCanSee(state.account, businessId, "tools")) return openInBrowser(toolsWebUrl(businessId));
-      try {
-        void navigation()?.open?.({
-          version: 1,
-          kind: "page",
-          pluginId: ctx.pluginOwner?.id ?? "ai.black4",
-          pageId: "workspace",
-          route: { version: 1, params: { tab: "tools", ...(businessId ? { business: businessId } : {}) } },
-        });
-      } catch {}
-    },
+    openBusinessTools: (businessId) => openBusinessTools(state.account, businessId, {
+      openWeb: openInBrowser,
+      openPage: (params) => {
+        try { void navigation()?.open?.({ version: 1, kind: "page", pluginId: ctx.pluginOwner?.id ?? "ai.black4", pageId: "workspace", route: { version: 1, params } }); } catch {}
+      },
+    }),
     sign: signHardware,
     proxy: hardwareProxy,
     onChange: () => update({ hardware: hardware.offered ? "offered" : "hidden" }),
@@ -38849,6 +38842,17 @@ export function workspaceCanSee(account, businessId, view) {
   return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
 }
 
+/** What Money Map may link to. Its shortcuts lead into Tools and Data, so they come and go with those screens. */
+export function moneyMapLinks(account, businessId) {
+  return { tools: workspaceCanSee(account, businessId, "tools") ? toolsPermissions(account, businessId) : { view: false, manage: false },
+    loading: workspaceCanSee(account, businessId, "data") && dataPermissions(account, businessId).loading };
+}
+
+/** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
+export function openBusinessTools(account, businessId, { openPage, openWeb }) {
+  return workspaceCanSee(account, businessId, "tools") ? openPage({ tab: "tools", business: businessId }) : openWeb(toolsWebUrl(businessId));
+}
+
 /** A retired or unauthorized match must never turn into another company's workspace.
  * Unmapped staff communities can choose explicitly. A choice only lives for this visit. */
 export function workspaceBusinesses(rows, account, origin) {
@@ -39513,9 +39517,7 @@ export function installWorkspace(ctx, options) {
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
-          // Its shortcuts lead into Tools and Data, so they come and go with those screens.
-          tools: canOpen("tools") ? toolsPermissions(s.account, businessId) : { view: false, manage: false },
-          data, loading: canOpen("data") && dataPermissions(s.account, businessId).loading }),
+          ...moneyMapLinks(s.account, businessId), data }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,

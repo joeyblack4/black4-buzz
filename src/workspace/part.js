@@ -177,6 +177,17 @@ export function workspaceCanSee(account, businessId, view) {
   return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
 }
 
+/** What Money Map may link to. Its shortcuts lead into Tools and Data, so they come and go with those screens. */
+export function moneyMapLinks(account, businessId) {
+  return { tools: workspaceCanSee(account, businessId, "tools") ? toolsPermissions(account, businessId) : { view: false, manage: false },
+    loading: workspaceCanSee(account, businessId, "data") && dataPermissions(account, businessId).loading };
+}
+
+/** Where Team Agents' Business tools button goes: Tools, or the same page on the web until Tools is out for customers. */
+export function openBusinessTools(account, businessId, { openPage, openWeb }) {
+  return workspaceCanSee(account, businessId, "tools") ? openPage({ tab: "tools", business: businessId }) : openWeb(toolsWebUrl(businessId));
+}
+
 /** A retired or unauthorized match must never turn into another company's workspace.
  * Unmapped staff communities can choose explicitly. A choice only lives for this visit. */
 export function workspaceBusinesses(rows, account, origin) {
@@ -841,9 +852,7 @@ export function installWorkspace(ctx, options) {
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
-          // Its shortcuts lead into Tools and Data, so they come and go with those screens.
-          tools: canOpen("tools") ? toolsPermissions(s.account, businessId) : { view: false, manage: false },
-          data, loading: canOpen("data") && dataPermissions(s.account, businessId).loading }),
+          ...moneyMapLinks(s.account, businessId), data }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,

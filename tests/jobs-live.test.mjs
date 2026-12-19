@@ -95,6 +95,19 @@ test("a goal someone just saved appears in the open list by itself", async (t) =
   view.close();
 });
 
+test("a business with no goals yet is only offered set-up it can open", async () => {
+  for (const [canOpen, offered] of [[() => true, true], [(tab) => !["tools", "you"].includes(tab), false]]) {
+    const store = workStore(async () => structuredClone(goals()));
+    const view = stage((React) => homeScreens(React, store, { canOpen }).HomeView, { businessId: "biz-new", openTab() {} });
+    view.draw(); await settle();
+    const now = words(view.draw());
+    assert.match(now, /What are you working toward\?.*Read your business context/);
+    assert.equal(/Connect your tools/.test(now), offered);
+    assert.equal(/Set up your profile/.test(now), offered);
+    view.close();
+  }
+});
+
 test("a link to a goal: one newer than the list is found, and a missing one says so with a way back", async () => {
   let answer = goals("Sell more");
   const store = workStore(async () => structuredClone(answer));

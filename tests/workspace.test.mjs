@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
+import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -700,11 +699,20 @@ test("the Business tools button and old Team pages open Tools, and every page Co
   assert.equal(page.route.validate(old), true, "still open, or in Back, from before Tools replaced it");
   assert.deepEqual(shown(old), ["Tools", "tools", "tools"]);
   assert.deepEqual(shown(old), shown({ ...old, tab: "tools" }));
-  const source = await readFile(process.env.BLACK4_TEST_PLUGIN ?? new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
-  const linked = [...source.matchAll(/pageId: "workspace",\s*route: \{ version: 1, params: \{ tab: "([a-z]+)"/g)].map(match => match[1]);
-  assert.deepEqual(linked, ["tools"], "the Business tools button");
-  for (const tab of linked) assert.ok(page.route.validate({ tab }), tab);
+  const pages = [], webs = [], doors = { openPage: (params) => pages.push(params), openWeb: (url) => webs.push(url) };
+  openBusinessTools(staff, a.businessId, doors);
+  assert.deepEqual(pages, [{ tab: "tools", business: a.businessId }]);
+  assert.ok(page.route.validate(pages[0]));
+  openBusinessTools(admin, a.businessId, doors);
+  assert.equal(pages.length, 1, "Tools isn't out for customers yet");
+  assert.deepEqual(webs, [`https://app.black4.ai/integrations?businessId=${a.businessId}`]);
   scope.dispose();
+});
+
+test("Money Map offers a customer no way into Tools or Data while they're held", () => {
+  const person = { kind: "customer", businesses: [{ ...a, role: "Admin", admin: true, permissions: ["business:view", "business:manage", "connections:view", "connections:manage"] }] };
+  assert.deepEqual(moneyMapLinks(person, a.businessId), { tools: { view: false, manage: false }, loading: false });
+  assert.equal(moneyMapLinks(staff, a.businessId).tools.view, true);
 });
 
 test("a customer who lands on a screen that isn't out yet is told so and sent to the web, and nothing of it is drawn", async () => {

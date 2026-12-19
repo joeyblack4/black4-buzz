@@ -97,6 +97,37 @@ to trust its signer.
    before production. Production also checks the managed bundles byte for
    byte against the signed staging policy's bundles.
 
+## Release one workspace change while staging moves
+
+Use [Core independent releases and hotfixes](../.github/workflows/hotfix-stable.yml)
+for a self-contained Core view such as Money Map. It uses the same Core
+installation, sign-in and production download. A feature preview is a pinned
+prerelease. It never moves the shared staging branch or puts customers on a new
+update feed. This path covers stock Buzz and Git installs. Managed desktop
+policies still follow the signed policy process above.
+
+1. Start a `core-release/<name>` branch at the current `origin/stable` in a
+   new worktree. Bring over just this change, run `npm run build` there, and
+   push one commit. Only `src/workspace/`, `src/build.mjs`, the Core bundle
+   and tests can change. Leave new host permissions and shared dependencies
+   for the normal release. Hide actions that require newer Core components.
+2. Run the workflow on `main` with `action: feature-preview` and the full
+   commit in `ref`. It runs Linux and Windows checks on that exact commit,
+   packs Core, and keeps the published Local Subscriptions download intact.
+3. Open the pinned link from the run summary on a test device. Verify active
+   `ai.black4` and its SHA-256 with `plugin_status`. Exercise the change with
+   and without its permission, including switching businesses. Record the
+   result and obtain an independent agent review of that commit.
+4. With release approval, run `feature-production` on `main` with the same
+   `ref`, the active SHA-256 in `tested_core`, and the agent name and review
+   link in `reviewer`. The workflow rechecks the candidate, downloads the
+   preview, and verifies both files against the annotated Git tag. A newer
+   staging build is fine. If production advanced, start again from its new tip.
+5. Verify the customer download against the tested checksum. Merge the
+   back-merge into `main` using a merge commit so the next shared release
+   includes this change. Resolve any conflicts before the next shared release.
+   To revert independently, preview and promote a revert off current stable.
+
 ## Rapid production unblocks (without shipping staging)
 
 Staging can stay open for larger desktop iterations while urgent fixes reach
@@ -114,7 +145,7 @@ production cleanly through two dedicated lanes:
   1. Branch directly off `origin/stable`: `git checkout -b hotfix/<name> origin/stable`.
   2. Apply the fix, rebuild `plugins/black4/plugin.js` if `src/` or `kit/` changed,
      push `hotfix/<name>` (CI runs automatically on `hotfix/**` and PRs).
-  3. Run **Core production hotfix** (`.github/workflows/hotfix-stable.yml`) on
+  3. Run **Core independent releases and hotfixes** (`.github/workflows/hotfix-stable.yml`) on
      `main` with `ref: <40-char-sha>` and `action: preview` (optional 1-click
      Buzz install link) or `action: production` (publishes
      `stable-YYYY-MM-DD-<shortsha>` as `latest`, fast-forwards `stable`, and

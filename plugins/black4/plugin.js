@@ -40242,13 +40242,13 @@ export function installWorkspace(ctx, options) {
 // to Core's live sign-in, business/community context, and guarded MCP channel
 // without touching OAuth tokens, raw data-execution tools, or Core internals.
 
-export const BLACK4_APP_BRIDGE_VERSION = 1;
+export const BLACK4_APP_BRIDGE_VERSION = 2;
 export const BLACK4_APP_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,99}$/i;
 const MONEY_MAP_PLUGIN = "ai.black4.money-map";
 const EMPTY_BUSINESSES = Object.freeze([]);
 const EMPTY_SNAPSHOT = Object.freeze({
   status: "unavailable", account: null, businesses: EMPTY_BUSINESSES,
-  activeBusinessId: null, activeBusinessName: null, origin: null, viewerKey: null,
+  activeBusinessId: null, activeBusinessName: null, origin: null, viewerKey: null, moneyMapAccess: null,
 });
 
 const BLACK4_APP_WORKSPACE_TABS = new Set([
@@ -40306,7 +40306,7 @@ export function createBlack4AppProvider({
     cachedSnapshot = Object.freeze({
       status: state.status, account: granted ? Object.freeze({ name: author }) : null,
       businesses: granted ? Object.freeze([Object.freeze({ businessId: id, name })]) : EMPTY_BUSINESSES,
-      activeBusinessId: id, activeBusinessName: name, origin, viewerKey: null,
+      activeBusinessId: id, activeBusinessName: name, origin, viewerKey: null, moneyMapAccess: id ? moneyMapAccess(state.account, id) : null,
     });
     return cachedSnapshot;
   }
@@ -40383,7 +40383,8 @@ export function createBlack4AppProvider({
     if (!options || typeof options !== "object") {
       throw new Error("black4App.attach requires { pluginId }.");
     }
-    const { pluginId, version = BLACK4_APP_BRIDGE_VERSION } = options;
+    // First-generation clients retain the old graph after a denied read.
+    const { pluginId, version } = options;
     if (typeof pluginId !== "string" || !BLACK4_APP_PLUGIN_ID_RE.test(pluginId)) {
       throw new Error("black4App.attach requires a valid pluginId.");
     }
@@ -40420,6 +40421,23 @@ export function createBlack4AppProvider({
       },
       snapshot: () => entry.attached && !providerDisposed ? readSnapshot() : EMPTY_SNAPSHOT,
       SignInPrompt,
+      // Poll only the grant for this visit. Never hand the app the full identity.
+      async checkMoneyMapAccess() {
+        const visit = getWorkspaceVisit?.();
+        if (!active() || !visit?.current || visit.account !== getState().account) return null;
+        const id = visit.current.businessId;
+        const initial = moneyMapAccess(visit.account, id);
+        if (!initial) return null;
+        const started = getGeneration?.();
+        const result = await invokeRequest("tools/call", formatCall("whoami", {}), { timeoutMs: readTimeoutMs });
+        if (!active() || started !== getGeneration?.() || visit !== getWorkspaceVisit?.() ||
+            visit.account !== getState().account) return null;
+        const answer = unwrapAnswer(result);
+        const viewer = answer?.data ?? answer;
+        if (viewer?.kind !== visit.account.kind || viewer.email !== visit.account.email) return null;
+        const live = moneyMapAccess(viewer, id);
+        return live === "edit" ? initial : live;
+      },
       async call(name, args = {}) {
         if (!active()) {
           throw Object.assign(new Error("Black 4 is not connected."), { code: "offline" });

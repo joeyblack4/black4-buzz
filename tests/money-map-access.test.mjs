@@ -8,15 +8,17 @@ const reviewer = ["business:view", "context:edit", "connections:view", "data:vie
   "reviews:view", "reviews:approve", "reviews:publish", "prospecting:view"];
 const account = (permissions, more = {}) => ({ kind: "customer", businesses: [{ businessId, permissions, ...more }] });
 
-test("Money Map visibility requires an explicit grant for this business", () => {
+test("customer grants enable the optional Money Map plugin only", () => {
   for (const person of [null, { kind: "staff" }, account(reviewer), account(reviewer, { admin: true }),
     account([edit]), account(view), account([view], { status: "retired" }), account([view], { status: "paused" }),
     account([view], { businessId: "other" }), { ...account([view]), kind: "unknown" },
     { kind: "customer", businesses: [...account([view]).businesses, ...account([]).businesses] }]) {
+    assert.equal(moneyMapAccess(person, businessId), null);
     assert.equal(workspaceCanSee(person, businessId, "money-map"), false);
   }
   assert.equal(workspaceCanSee(account(reviewer), businessId, "reviews"), true);
-  assert.equal(workspaceCanSee(account([view]), businessId, "money-map"), true);
+  assert.equal(workspaceCanSee(account([view]), businessId, "money-map"), false);
+  assert.equal(workspaceCanSee(account([view, edit], { admin: true }), businessId, "money-map"), false);
   assert.equal(moneyMapAccess(account([view]), businessId), "view");
   assert.equal(moneyMapAccess(account([view, edit]), businessId), "edit");
 });
@@ -33,6 +35,7 @@ test("staff need a named business grant and customers cannot inherit it", () => 
   assert.equal(moneyMapAccess(staff(grants), businessId), "view");
   assert.equal(moneyMapAccess(staff(grants), "other"), "edit");
   assert.equal(moneyMapAccess(staff(grants), ["brook"]), null);
+  assert.equal(workspaceCanSee(staff(grants), businessId, "money-map"), true);
   delete grants.brook;
   assert.equal(workspaceCanSee(staff(grants), businessId, "money-map"), false);
 });

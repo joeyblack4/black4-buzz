@@ -234,17 +234,21 @@ test("kit: a list is counted in bricks, one each, and never as a bar of shares",
   assert.equal(ui.SignalSummary({ label: "Jobs", items, bricks: true }).props.children[1].props.children.length, 5);
 });
 
-test("kit: only Black 4's colours, felt green for words and tiles and blue for bricks and charts", () => {
+test("kit: only Black 4's colours, blue for good and done, felt green as the accent", () => {
   const kit = readFileSync(new URL("../kit/buzz-ui.js", import.meta.url), "utf8");
   assert.doesNotMatch(kit, /--(?:text|icon|surface)-categorical-/, "Buzz's purple, amber and blue tints are not Black 4's");
   const h = (type, props, ...children) => ({ type, props: { ...props, children } });
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
   for (const tone of ["good", "attention", "moving", "ready", "bad", "off"]) {
     const { background, color } = ui.SignalPill({ tone, children: "word" }).props.style;
-    for (const hex of `${background} ${color}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, "#2d7a58", tone);
+    const hues = `${background} ${color}`.match(/#[0-9a-f]{3,6}/gi) ?? [];
+    assert.deepEqual([...new Set(hues)], tone === "good" ? ["#2f6fd0"] : [], tone);
   }
-  for (const tone of ["cyan", "amber", "violet", "teal", "magenta"]) {
+  const badge = ui.Marked({ tone: "good", label: "On time", children: "x" }).props.children[1];
+  assert.match(badge.props.style.background, /#2f6fd0/, "the check in a picture's corner is blue");
+  assert.match(ui.GlyphTile({ glyph: "radar", tone: "green" }).props.style.background, /#2d7a58/, "the accent stays felt green");
+  for (const tone of ["cyan", "amber", "violet", "teal", "magenta", "good"]) {
     const { background, color, border } = ui.TonePill({ tone, children: "word" }).props.style;
-    for (const hex of `${background} ${color} ${border}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, "#2d7a58", tone);
+    for (const hex of `${background} ${color} ${border}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, tone === "good" ? "#2f6fd0" : "#2d7a58", tone);
   }
 });

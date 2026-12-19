@@ -258,7 +258,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
             tone: "attention",
             eyebrow: "Waiting on tools",
             title: `Needs ${item.missing.join(", ")}`,
-            detail: "Connect these tools in Tools so agents can run this skill.",
+            detail: "Agents can't run this skill until these are connected.",
           })
         : null,
 

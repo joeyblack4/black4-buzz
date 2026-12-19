@@ -41,7 +41,7 @@ function activityTotals(data) {
 }
 
 function activityKindTone(kind) {
-  if (kind === "change_published" || kind === "channel_action") return "green";
+  if (kind === "change_published" || kind === "channel_action") return "good";
   if (kind === "review_published" || kind === "review_decided") return "blue";
   if (kind === "agent_write") return "amber";
   return undefined;

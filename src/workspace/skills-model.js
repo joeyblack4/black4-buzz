@@ -32,7 +32,7 @@ function skillsReasonNote(skill, required = false) {
 
 /** Status chip for a skill (on, waiting on tools, or off). */
 function skillsStateChip(skill) {
-  if (skill?.state === "on") return { label: "On", tone: "green" };
+  if (skill?.state === "on") return { label: "On", tone: "good" };
   if (skill?.state === "waiting") {
     const missing = Array.isArray(skill.missing) && skill.missing.length ? skill.missing.join(", ") : "a tool";
     return { label: `Needs ${missing}`, tone: "amber" };

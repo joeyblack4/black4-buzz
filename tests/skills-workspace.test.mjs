@@ -109,7 +109,7 @@ test("skills model helpers handle switches, slugs, validation, needs and job loo
   assert.equal(skillsReasonNote({ reason: "added", exceptionBy: "customer" }, false), "Turned on by your team");
   assert.equal(skillsReasonNote({ reason: "removed", exceptionBy: "staff" }, false), "Turned off by Black 4");
 
-  assert.deepEqual(skillsStateChip({ state: "on" }), { label: "On", tone: "green" });
+  assert.deepEqual(skillsStateChip({ state: "on" }), { label: "On", tone: "good" });
   assert.deepEqual(skillsStateChip({ state: "waiting", missing: ["shopify"] }), { label: "Needs shopify", tone: "amber" });
 
   assert.equal(skillsSlugify("Weekly Sales Report!"), "weekly-sales-report");

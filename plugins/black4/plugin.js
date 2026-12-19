@@ -34049,7 +34049,7 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     // A period someone has left stops being read. What it has stays, and it's finished if they come back.
     if (s.run && s.run.window !== window) { s.run.left = true; if (!s.run.done) s.valuesAt.delete(s.run.window); s.run = null; }
     // Reading again replaces the read under way, so what that one hadn't finished is asked for too.
-    const missing = (key) => { const value = had?.get(key); return !!value && (value.reading || value.again || !value.shaped && !value.problem || (failed === "soon" ? value.soon != null : !!value.problem)); };
+    const missing = (key) => { const value = had?.get(key); return !!value && (value.reading || value.again || !value.shaped && !value.problem || value.soon != null || (failed !== "soon" && !!value.problem)); };
     if (!s.model || (failed ? !had : had && !force && now() - s.valuesAt.get(window) < NUMBERS_OLD_MS)) return;
     const queue = numbersReads(failed ? s.model.metrics.filter((metric) => missing(metric.key)) : s.model.metrics), shapes = [], old = new Set();
     if (failed && !queue.length) return;
@@ -34150,7 +34150,12 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     const [earlier, daily] = before ? await Promise.allSettled([read(`${before.from}..${before.to}`, "total"), read(`${before.from}..${to}`, "day")]) : [];
     if (!wanted()) return false;
     const was = new Map(earlier?.value ? numbersFrom(keys, earlier.value) : []), days = new Map(daily?.value ? numbersDaily(keys, daily.value, from, to) : []);
-    for (const key of keys) held.set(key, { ...held.get(key), before: was.get(key)?.value ?? null, since: days.get(key)?.since ?? null, points: days.get(key)?.points ?? [], shaped: true });
+    // When Black 4 was busy or out of reach, what's already drawn for these days stays, and it's asked for again soon.
+    const lost = (read) => read?.status === "rejected" && numbersAway(read.reason);
+    for (const key of keys) {
+      const last = held.get(key), had = last.shaped ? last : {}, day = lost(daily) ? had : days.get(key);
+      held.set(key, { ...last, before: (lost(earlier) ? had.before : was.get(key)?.value) ?? null, since: day?.since ?? null, points: day?.points ?? [], shaped: true, ...(lost(earlier) || lost(daily) ? { soon: now() } : {}) });
+    }
     return numbersAgain(earlier?.value) || numbersAgain(daily?.value);
   }
 

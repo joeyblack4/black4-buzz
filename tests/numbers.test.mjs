@@ -514,3 +514,23 @@ test("the list and a number's page say what couldn't be read, and Retry reads it
   broken = false; await page.click("Retry"); await settle(); await settle();
   assert.match(await page.text(), /290/); assert.doesNotMatch(await at({ section: "numbers" }).text(), /couldn't read|Retry/);
 });
+
+test("a change and its days stay when only they can't be read again, and come back soon", async () => {
+  let at = 0, busy = false;
+  const { store, named } = rig({ inspect_warehouse: semantics(metric("a")), get_glossary_questions: { questions: [] }, query_metric: (args) => { if (busy && args.window !== "last_30_days") throw busyError(); return counted(args); } }, { now: () => at, wait: async () => {} });
+  const a = () => read30(store).get("a"), drawnDays = () => a().points.filter((point) => point.value !== null).length;
+  await store.open("larkfield"); const before = a().before, days = drawnDays(); assert.ok(before > 0 && days > 0);
+  busy = true; at += 31 * 60_000; await store.open("larkfield");
+  assert.deepEqual([a().value, a().before, drawnDays(), a().problem], [290, before, days, undefined]);
+  busy = false; at += 61_000; await store.open("larkfield"); assert.equal(a().soon, undefined, "asked for again after a minute");
+  const settled = named("query_metric").length; at += 61_000; await store.open("larkfield"); assert.equal(named("query_metric").length, settled);
+});
+
+test("days that couldn't be read the first time are asked for again soon, and Retry asks for everything missing", async () => {
+  let at = 0, busy = true;
+  const { store } = rig({ inspect_warehouse: many(), get_glossary_questions: { questions: [] }, query_metric: (args) => { if (busy && (args.grain === "day" || args.name === "visit_1")) throw busyError(); return figures(args); } }, { now: () => at, wait: async () => {} });
+  await store.open("larkfield");
+  assert.deepEqual([read30(store).get("order_1").value, read30(store).get("order_1").points, read30(store).get("visit_1").problem], [5, [], "Black 4 is busy right now."]);
+  busy = false; await store.loadValues("larkfield", { failed: "all" });
+  assert.ok([...read30(store).values()].every((held) => held.value === 5 && held.points.some((point) => point.value === 5) && held.soon === undefined));
+});

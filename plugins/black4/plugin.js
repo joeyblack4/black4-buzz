@@ -7524,14 +7524,14 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
     });
   };
 
-  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). */
-  const StatusBadge = ({ tone = "unknown", children, title }) => {
+  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). `dot: false` for a plain fact, such as a model's name. */
+  const StatusBadge = ({ tone = "unknown", dot = true, children, title }) => {
     const style = TONE_BADGE[tone] ?? TONE_BADGE.unknown;
     return h("span", {
       title, className: "text-caption whitespace-nowrap",
       style: { display: "inline-flex", alignItems: "center", justifySelf: "start", width: "fit-content", gap: "var(--space-1)", padding: "1px var(--space-2)",
         borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1.5, ...style },
-    }, h(StatusDot, { tone, size: 7 }), children);
+    }, dot ? h(StatusDot, { tone, size: 7 }) : null, children);
   };
 
   /** A meter of what is left (`label · N% left`), or of a share when `text` names it (`muted` draws it neutral). */
@@ -16151,6 +16151,122 @@ function personalAssignmentScreens(React) {
 
 export { assignmentForViewer, splitPendingAssignments, scopeAssignmentsToHosts, teammatePickerOptions, assignableCloudHosts, defaultAssistantName, buildPersonalAssignmentPayload, personalAssignmentScreens };
 
+// ---- Which model an agent runs, for the label beside its name ------------------
+// Joey, 2026-12-19: the model shouldn't have to be part of an agent's name. Two
+// places know it: the Black 4 host that runs the agent (agentctl `list`), and, for
+// agents on this computer, the agent type Buzz asks for its own model menu, which
+// turns an alias such as "opus" into "Opus 5.5". Anything else shows no model.
+
+const FLEET_MODEL_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const FLEET_MODEL_RETRY_MS = 5 * 60 * 1000;
+const FLEET_MODEL_TIMEOUT_MS = 30 * 1000;
+
+/** A model id in words: "claude-opus-5-5" is "Opus 5.5", "gpt-6.2-sol" is "GPT-6.2 Sol". A name already in words stays. */
+function fleetModelName(model) {
+  const id = typeof model === "string" ? model.trim().replace(/\[.*\]$/, "").split("/").pop() : "";
+  if (!id) return null;
+  if (/\s/.test(id)) return id.slice(0, 40);
+  const word = (w) => w[0].toUpperCase() + w.slice(1);
+  const claude = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
+  if (claude) return `${word(claude[1])} ${claude[2]}${claude[3] ? `.${claude[3]}` : ""}`;
+  const gpt = /^gpt-(\d[\w.]*)(?:-(.+))?$/i.exec(id);
+  if (gpt) return `GPT-${gpt[1]}${gpt[2] ? ` ${gpt[2].split("-").map(word).join(" ")}` : ""}`.slice(0, 40);
+  return id.split("-").filter(Boolean).map(word).join(" ").slice(0, 40) || null;
+}
+
+/**
+ * The models of this computer's agents. `agents` is Buzz's ctx.agents. A type's `models()` may start
+ * its program to ask, so each agent is asked once per setting, one at a time, and kept for hours.
+ */
+function fleetLocalModels(agents, { now = () => Date.now(), timeoutMs = FLEET_MODEL_TIMEOUT_MS } = {}) {
+  const held = new Map(); // agent key -> { setting, name, at, failed, reading }
+  const listeners = new Set();
+  let queue = Promise.resolve();
+  const bump = () => { for (const listener of [...listeners]) { try { listener(); } catch {} } };
+  const ask = async (type, agent) => {
+    let timer;
+    try {
+      const found = await Promise.race([
+        Promise.resolve().then(() => type.models(agent)),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out")), timeoutMs); }),
+      ]);
+      const current = found?.models?.find?.((model) => model?.id === found.current);
+      return fleetModelName(current?.label ?? found?.current);
+    } finally { clearTimeout(timer); }
+  };
+  return {
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    /** The model of `pubkey` in words, or null while unread, unknown or not on this computer. */
+    modelOf(pubkey) {
+      const key = String(pubkey ?? "").toLowerCase();
+      let agent, type;
+      try {
+        agent = agents?.snapshot?.()?.running?.find?.((row) => row?.pubkey === key && (row.place ?? "here") === "here");
+        type = agent && agents.types?.().find?.((row) => row?.key === agent.type);
+      } catch { return null; }
+      if (typeof type?.models !== "function") return null;
+      let setting;
+      try { setting = JSON.stringify([agent.type, agent.config?.model ?? null, agent.config?.provider ?? null]); } catch { return null; }
+      const entry = held.get(key);
+      const same = entry?.setting === setting;
+      if (same && (entry.reading || now() - entry.at < (entry.failed ? FLEET_MODEL_RETRY_MS : FLEET_MODEL_MAX_AGE_MS))) return entry.name;
+      // A changed setting never shows the old model; the same one keeps its name while it is asked again.
+      const next = { setting, name: same ? entry.name : null, at: now(), failed: false, reading: true };
+      held.set(key, next);
+      queue = queue.then(async () => {
+        if (held.get(key) !== next) return;
+        try { next.name = await ask(type, agent); next.failed = !next.name; } catch { next.failed = true; }
+        next.reading = false;
+        next.at = now();
+        if (held.get(key) === next) bump();
+      });
+      return next.name;
+    },
+  };
+}
+
+export { fleetModelName, fleetLocalModels };
+
+// ---- The mark of the company behind a model, for the label beside an agent's name ----
+// From @lobehub/icons-static-svg 1.107.0 (MIT, https://github.com/lobehub/lobe-icons), as bare 24x24 paths so nothing is
+// fetched from a third party and the black marks take the text's colour in dark mode. Brand marks remain the property of
+// their respective owners.
+/** By maker. No `color`: the mark is drawn in the text's own colour. */
+const FLEET_MODEL_MARKS = Object.freeze({
+  claude: { color: "#D97757", paths: ["M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"] },
+  openai: { paths: ["M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"] },
+  gemini: { color: "#3186FF", paths: ["M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z"] },
+  grok: { paths: ["M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"] },
+  meta: { color: "#0081FB", paths: ["M6.897 4c1.915 0 3.516.932 5.43 3.376l.282-.373c.19-.246.383-.484.58-.71l.313-.35C14.588 4.788 15.792 4 17.225 4c1.273 0 2.469.557 3.491 1.516l.218.213c1.73 1.765 2.917 4.71 3.053 8.026l.011.392.002.25c0 1.501-.28 2.759-.818 3.7l-.14.23-.108.153c-.301.42-.664.758-1.086 1.009l-.265.142-.087.04a3.493 3.493 0 01-.302.118 4.117 4.117 0 01-1.33.208c-.524 0-.996-.067-1.438-.215-.614-.204-1.163-.56-1.726-1.116l-.227-.235c-.753-.812-1.534-1.976-2.493-3.586l-1.43-2.41-.544-.895-1.766 3.13-.343.592C7.597 19.156 6.227 20 4.356 20c-1.21 0-2.205-.42-2.936-1.182l-.168-.184c-.484-.573-.837-1.311-1.043-2.189l-.067-.32a8.69 8.69 0 01-.136-1.288L0 14.468c.002-.745.06-1.49.174-2.23l.1-.573c.298-1.53.828-2.958 1.536-4.157l.209-.34c1.177-1.83 2.789-3.053 4.615-3.16L6.897 4zm-.033 2.615l-.201.01c-.83.083-1.606.673-2.252 1.577l-.138.199-.01.018c-.67 1.017-1.185 2.378-1.456 3.845l-.004.022a12.591 12.591 0 00-.207 2.254l.002.188c.004.18.017.36.04.54l.043.291c.092.503.257.908.486 1.208l.117.137c.303.323.698.492 1.17.492 1.1 0 1.796-.676 3.696-3.641l2.175-3.4.454-.701-.139-.198C9.11 7.3 8.084 6.616 6.864 6.616zm10.196-.552l-.176.007c-.635.048-1.223.359-1.82.933l-.196.198c-.439.462-.887 1.064-1.367 1.807l.266.398c.18.274.362.56.55.858l.293.475 1.396 2.335.695 1.114c.583.926 1.03 1.6 1.408 2.082l.213.262c.282.326.529.54.777.673l.102.05c.227.1.457.138.718.138.176.002.35-.023.518-.073.338-.104.61-.32.813-.637l.095-.163.077-.162c.194-.459.29-1.06.29-1.785l-.006-.449c-.08-2.871-.938-5.372-2.2-6.798l-.176-.189c-.67-.683-1.444-1.074-2.27-1.074z"] },
+  qwen: { color: "#615CED", paths: ["M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"] },
+  kimi: { paths: ["M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z","M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z"] },
+});
+
+// A name, not a guess: a model none of these match shows its name with no mark.
+const FLEET_MODEL_MAKERS = [
+  ["claude", /\b(claude|opus|sonnet|haiku|fable)\b/i],
+  ["openai", /\b(gpt|chatgpt|codex|sol|astra|o\d)\b/i],
+  ["gemini", /\bgemini\b/i],
+  ["grok", /\bgrok\b/i],
+  ["meta", /\b(muse|llama)\b/i],
+  ["qwen", /\bqwen/i],
+  ["kimi", /\bkimi\b/i],
+];
+
+/** Who makes the model called `name` ("Opus 5.5" is claude), or null. */
+function fleetModelMaker(name) {
+  return FLEET_MODEL_MAKERS.find(([, pattern]) => pattern.test(String(name ?? "")))?.[0] ?? null;
+}
+
+/** The maker's mark for `name`, or null. Decoration only: the name beside it says the same thing. */
+function fleetModelMark(h, name, size = 12) {
+  const mark = FLEET_MODEL_MARKS[fleetModelMaker(name)];
+  return mark ? h("svg", { "aria-hidden": true, viewBox: "0 0 24 24", width: size, height: size, fill: mark.color ?? "currentColor", fillRule: "evenodd" },
+    ...mark.paths.map((d, i) => h("path", { key: i, d }))) : null;
+}
+
+export { fleetModelMaker, fleetModelMark };
+
 // ---- Team directory: the evidence fleetTeam needs, for any signed-in person --------
 // The customer's Agents page, the mention picker and message bylines label agents
 // for people who have no Command Center: a customer signed in to Black 4 included.
@@ -16290,7 +16406,9 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
           const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : undefined;
           const prior = hostAgents.get(key);
           // A customer's cloud host outranks a Black 4 machine, as in the fleet model.
+          const model = fleetModelName(row.model);
           if (!prior || kind === "cloud") hostAgents.set(key, {
+            ...(model ? { model } : {}),
             host: { kind, businessId: host.businessId ?? undefined, ...(name ? { name } : prior?.host?.name ? { name: prior.host.name } : {}) },
             businessId: typeof businessId === "string" && businessId ? businessId : prior?.businessId,
           });
@@ -16399,6 +16517,11 @@ function fleetTeamDirectory({ call, hosts = () => [], askMachine, community = ()
       else if ((!remote || remote.community !== where) && (!failedAt || now() - failedAt >= FLEET_TEAM_RETRY_MS)) await readRemote();
       return remote?.hostAgents?.get(key)?.host ?? null;
     },
+    /** The model a Black 4 host says `pubkey` runs, in words, or null. */
+    modelOf(pubkey) {
+      fresh();
+      return remote?.hostAgents?.get(String(pubkey ?? "").toLowerCase())?.model ?? null;
+    },
     /** Snapshot of all agents currently known to run on Black 4 cloud or hardware hosts: Map<pubkey, host>. */
     hostedAgents() {
       fresh();
@@ -16459,14 +16582,15 @@ function fleetTeamSession() {
     ownerOf: (...args) => current?.ownerOf(...args),
     ownerTeam: (...args) => current?.ownerTeam(...args) ?? null,
     hostOf: (...args) => current?.hostOf?.(...args) ?? null,
+    modelOf: (...args) => current?.modelOf?.(...args) ?? null,
     ensureHostOf: (...args) => current?.ensureHostOf?.(...args) ?? Promise.resolve(null),
     hostedAgents: (...args) => current?.hostedAgents?.(...args) ?? new Map(),
     ensureHostedAgents: (...args) => current?.ensureHostedAgents?.(...args) ?? Promise.resolve(new Map()),
   };
 }
 
-/** Puts the team beside agents' names in Buzz itself: the mention picker (an identity mark) and every
- * message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
+/** Puts the team, and the model where it is known, beside agents' names in Buzz itself: the mention
+ * picker (an identity mark) and every message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
  * says why. Draws nothing until the directory knows. */
 function fleetTeamMarks(ctx, teams) {
   const React = ctx.react;
@@ -16474,18 +16598,27 @@ function fleetTeamMarks(ctx, teams) {
   if (!React || !conversation) return;
   const h = React.createElement;
   const ui = buzzUi(React);
+  const local = fleetLocalModels(ctx.agents);
+  const subscribe = (listener) => { const offs = [teams.subscribe(listener), local.subscribe(listener)]; return () => { for (const off of offs) off(); }; };
   const useTeams = () => {
     const [, setTick] = React.useState(0);
-    React.useEffect(() => teams.subscribe(() => setTick((n) => n + 1)), []);
+    React.useEffect(() => subscribe(() => setTick((n) => n + 1)), []);
   };
   const isAgent = (profiles, pubkey) => { try { return profiles?.snapshot?.()?.get?.(pubkey)?.isAgent === true; } catch { return false; } };
   const relayOf = (session) => (typeof session?.readRemote === "function" ? session : undefined);
-  const Badge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
+  const TeamBadge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
+  // Its setting now, not a record of the turn that wrote this message: the tooltip says so.
+  const Badge = ({ team, pubkey }) => {
+    const model = teams.modelOf?.(pubkey) ?? local.modelOf(pubkey);
+    if (!model) return h(TeamBadge, { team });
+    return h(ui.ChipRow, null, h(TeamBadge, { team }),
+      h(ui.StatusBadge, { dot: false, title: `Runs on ${model} now. Older messages may have used another model.` }, fleetModelMark(h, model), model));
+  };
 
   function TeamMark({ pubkey, profiles }) {
     useTeams();
     const team = teams.teamOf(pubkey, { agent: isAgent(profiles, pubkey) });
-    return team ? h(Badge, { team }) : null;
+    return team ? h(Badge, { team, pubkey }) : null;
   }
   conversation.registerIdentityMark?.({ id: "black4-team", title: "Black 4 team", component: TeamMark });
 
@@ -16494,17 +16627,17 @@ function fleetTeamMarks(ctx, teams) {
     id: "black4-team",
     title: "Whose agent is this?",
     matches: (message, session) => Boolean(teamFor(message, session)),
-    subscribe: (listener) => teams.subscribe(listener),
+    subscribe,
     marker: function TeamMarker({ message, session }) {
       useTeams();
       const team = teamFor(message, session);
-      return team ? h(Badge, { team }) : null;
+      return team ? h(Badge, { team, pubkey: message.authorId }) : null;
     },
     component: function TeamWhy({ message, session, close }) {
       useTeams();
       const team = teamFor(message, session);
       return h(ui.Stack, { gap: 2 },
-        team ? h(Badge, { team }) : null,
+        team ? h(Badge, { team, pubkey: message?.authorId }) : null,
         ui.Line(team?.why ?? "Black 4 can't confirm whose computer runs it."),
         ui.Caption("Black 4 staff agents run on Black 4's own computers. A customer's agents run on the cloud host Black 4 set up for them, or on their own computers."),
         h(ui.Actions, null, h(ui.Button, { size: "sm", onClick: close }, "Close")));

@@ -135,7 +135,9 @@ test("a live artifact fits the panel body above the separate decision bar", asyn
   assert.ok(a.find(body, (node) => node.type === "browser-view"));
   assert.equal(body.props.style.overflowY, "hidden");
   const article = a.find(body, (node) => node.type === "article");
-  assert.match(article.props.style.gridTemplateRows, /minmax\(0, 1fr\)/);
+  assert.equal(article.props.style, undefined, "the kit's fitted layout, which leaves the work its share (kit.test.mjs)");
+  assert.equal(article.children.length, 3);
+  assert.ok(a.find(article.children[1], (node) => node.type === "browser-view"), "the work sits between the heading and the details");
   assert.equal(a.find(article, (node) => node.type === "figure").props.style.minHeight, 0);
   assert.ok(a.button(bar, "Approve"));
   assert.ok(a.button(bar, "Ask for changes"));

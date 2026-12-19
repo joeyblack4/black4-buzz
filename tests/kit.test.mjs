@@ -223,6 +223,20 @@ test("kit: a run that went well is a Black 4 blue brick, a failed one isn't the 
   assert.equal(new Set([good, bad, moving, attention, off].map((style) => style.background)).size, 5, "five looks");
 });
 
+test("kit: live work keeps its room in a short window, and the article around it never scrolls", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
+  const box = ui.Article({ label: "L", fit: true, heading: "h", details: "d", children: "work" });
+  const [style, article] = box.props.children, css = style.props.children[0], own = `[id="${box.props.id}"] > article`;
+  // Buzz draws a live page as a native layer cut off only at the window's edge: scrolled with the article, it would cover Approve.
+  assert.deepEqual([...css.matchAll(/^\s*(.*?) \{[^}]*overflow: auto/gm)].map((rule) => rule[1]), [`${own} > :first-child, ${own} > :last-child`]);
+  // Whatever the heading and details hold, the work is left a share of every layout.
+  const left = [...css.matchAll(/fit-content\((\d+)%\) minmax\(0, 1fr\) fit-content\((\d+)%\)/g)].map((m) => 100 - m[1] - m[2]);
+  assert.deepEqual(left, [30, 52, 44]);
+  assert.match(css, /@container \(max-height: 30rem\)/);
+  assert.deepEqual(article.props.children.map((part) => part?.props?.children[0] ?? part), ["h", "work", "d"]);
+});
+
 test("kit: a list is counted in bricks, one each, and never as a bar of shares", () => {
   const h = (type, props, ...children) => (typeof type === "function" ? type({ ...props, children }) : { type, props: { ...props, children } });
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });

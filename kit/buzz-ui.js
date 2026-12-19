@@ -1384,14 +1384,31 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
-  /** The heading and details scroll within their rows when live work fills
-   * the panel. The browser itself scrolls within the space between them. */
-  const Article = ({ label, heading, details, fit = false, children }) =>
-    h("article", { "aria-label": label, style: fit
-        ? { display: "grid", gridTemplateRows: "fit-content(40%) minmax(0, 1fr) fit-content(40%)", gap: "var(--space-3)", flex: 1, minHeight: 0 }
-        : { display: "flex", flexDirection: "column", gap: "var(--space-3)", flex: "1 0 auto", minHeight: "100%" } },
-      fit ? h("div", { style: { overflow: "auto" } }, heading) : heading, ...each(children),
-      fit ? h("div", { style: { overflow: "auto" } }, details) : details);
+  /** A short window (a small laptop, a panel under a tall bar): the question is set smaller and the closed sections
+   * share one line, so the work keeps the room they took. */
+  const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`;
+    return `${box} { container-type: size; flex: 1; min-height: 0; }
+${box} > article { display: grid; grid-template-rows: fit-content(32%) minmax(0, 1fr) fit-content(38%); gap: var(--space-3); height: 100%; }
+${top}, ${end} { overflow: auto; min-height: 0; }
+@container (max-height: 30rem) {
+  ${box} > article { grid-template-rows: fit-content(28%) minmax(0, 1fr) fit-content(20%); gap: var(--space-2); }
+  ${box} > article:has(> :last-child [aria-expanded="true"]) { grid-template-rows: fit-content(20%) minmax(0, 1fr) fit-content(36%); }
+  ${top} h2 { font-size: 0.9375rem; line-height: 1.3; }
+  ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-3) !important; }
+  ${end}:not(${open}) > * > * { flex: 1 1 8rem; min-width: 0; }
+  ${end} [aria-expanded="false"] .text-caption { display: none; }
+}`; };
+  /** A decision's heading, its work and its details. `fit`: live work fills what the other two leave. They are capped
+   * and scroll within themselves, so the work keeps at least 30% of the height, and about half of a short one until a
+   * section is opened. The whole never scrolls: Buzz draws a live page as a native layer, cut off only at the window's
+   * edge, so a scrolled page would cover Approve. */
+  const Article = ({ label, heading, details, fit = false, children }) => {
+    const id = `b4-article-${React.useId()}`;
+    return fit
+      ? h("div", { id, "data-buzz-ui": "" }, h("style", null, articleFit(id)),
+          h("article", { "aria-label": label }, h("div", null, heading), ...each(children), h("div", null, details)))
+      : h("article", { "aria-label": label, style: { display: "flex", flexDirection: "column", gap: "var(--space-3)", flex: "1 0 auto", minHeight: "100%" } }, heading, ...each(children), details);
+  };
   /** The question, in full, the heading of the item. */
   const Question = (text) => h("h2", { className: "m-0 text-heading text-standard", style: { overflowWrap: "anywhere", textWrap: "balance" } }, text);
 

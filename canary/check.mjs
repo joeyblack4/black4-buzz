@@ -177,6 +177,19 @@ for (const [id, raw] of Object.entries(plugins)) {
   }
 }
 
+// New public controls can retire a fallback. Surface them without blocking a
+// compatible release. Keep the reasons for deferring a control reviewable.
+const ui = walkPath("ui");
+if (ui.type) {
+  const used = new Set(Object.values(plugins).flatMap(plugin => plugin.uses ?? []));
+  for (const member of checker.getPropertiesOfType(checker.getNonNullableType(ui.type))) {
+    const name = member.getName();
+    if (used.has(`ui.${name}`) || Object.hasOwn(contract.uiDeferred, name)) continue;
+    const message = `Buzz ${label} exposes ui.${name}. Review kit/buzz-ui.js for a fallback it replaces or explain its scope in contract.json uiDeferred.`;
+    console.warn(process.env.GITHUB_ACTIONS ? `::warning title=New Buzz UI capability::${message}` : message);
+  }
+}
+
 // ---- 5. Report --------------------------------------------------------------
 const pluginCount = Object.keys(plugins).length;
 if (problems.length) {

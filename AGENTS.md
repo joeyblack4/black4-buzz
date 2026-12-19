@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-16
+Updated: 2026-12-18
 
 Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. They
 cover what each plugin does, how builds and releases work, and the rules this
@@ -16,7 +16,11 @@ repository keeps.
   stays in sync.
 - **Rebuild Black 4 plugin parts when changing `src/` or `kit/`.** Run
   `npm run build` so `plugins/black4/plugin.js` matches its sources.
-- **Plugin screens:** draw them only with the Buzz UI kit and follow its rules
+- **Plugin screens:** read the [Buzz plugin UI guide](https://github.com/block/buzz-app/blob/main/docs/plugin-authoring-guide.md#ui)
+  and the [design system](https://github.com/block/buzz-app/blob/main/src/shared/design-system/DESIGN.md).
+  Use public Buzz controls through the kit. Keep their size, shape and behavior.
+  Black 4 blue and theme-aware ink belong to our outlines, lines, progress and
+  bricks. Use the official mark for attribution. Follow the kit rules
   ([kit/README.md](kit/README.md)). Write no `className`, `style` or raw control
   in plugin code. `npm test` refuses homemade UI. Check a changed screen on
   screen next to Buzz's own Settings.

@@ -6,6 +6,19 @@
     "@deepseek-ai/cordis": "4.0.2",
     "@types/react": "19"
   },
+  "uiDeferred": {
+    "menuItemKinds": "Current menus contain plain actions only.",
+    "Tooltip": "Buttons use Buzz's own title support. Other hints need a focusable trigger.",
+    "PreviewCard": "No generic hover preview in the kit.",
+    "SettingsGroupExpand": "Existing disclosures use Accordion with named triggers.",
+    "AlertDialog": "Existing confirmations show an inline undo or a review with evidence. Use this for modal confirmations.",
+    "Popover": "Existing triggers use Menu or Select. Use this for a short popup form.",
+    "SplitButton": "No combined primary and dropdown action in the kit.",
+    "MessageListRow": "Review rows need rich previews, thumbnails and independent selection. They use NavigationItem.",
+    "IdentityRow": "Business records may lack a Buzz public key.",
+    "UserStatus": "Work state and community presence have different meanings.",
+    "RelativeTime": "Review age arrives as a duration. This control needs a timestamp."
+  },
   "plugins": {
     "ai.black4": {
       "title": "Black 4 Core",

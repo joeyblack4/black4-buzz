@@ -185,7 +185,6 @@ const MAP_MARKS = {
 // Keep the original map's stage geometry and nested ports. IDs of forms and
 // workflows are scoped to the parent since separate tools may reuse an ID.
 const MAP_STATES = { live: "Live", attention: "Attention", risk: "At risk", planned: "Planned", staged: "Staged", retiring: "Retiring" };
-const MAP_DOTS = { live: "var(--icon-categorical-green)", attention: "var(--text-standard)", risk: "var(--text-danger)", planned: "var(--text-subtle)", staged: "var(--text-secondary)", retiring: "var(--text-secondary)" };
 const mapMark = id => Object.hasOwn(MAP_MARKS, id) ? MAP_MARKS[id] : null;
 const mapPort = (id, child) => JSON.stringify([id, child]);
 const mapTool = n => n.toolLabel || mapMark(n.tool)?.name || n.tool;
@@ -254,7 +253,8 @@ export function moneyMapScreen(React, call, { access, tools, data, loading }) {
   const button = (text, onClick, props) => h(ui.Button, { size: "sm", variant: "outline", onClick, ...props }, text);
   const label = node => Object.hasOwn(MAP_STATES, node.status) ? MAP_STATES[node.status] : "Unknown";
   const trim = (value, size) => value?.length > size ? value.slice(0, size - 1) + "…" : value;
-  const ink = "var(--text-standard)", muted = "var(--text-secondary)", accent = "var(--text-standard)";
+  const ink = "var(--text-standard)", muted = "var(--text-secondary)", accent = ui.brandBlue;
+  const MAP_DOTS = { live: accent, attention: ink, risk: "var(--text-danger)", planned: "var(--text-subtle)", staged: muted, retiring: muted };
   const panel = "var(--surface-panel)", inset = "var(--surface-inset)", border = "var(--border-standard)";
   const text = (x, y, value, size = 12, weight = 400, fill = muted, extra) =>
     h("text", { x, y, fontSize: size, fontWeight: weight, fill, ...extra }, value);
@@ -329,7 +329,7 @@ export function moneyMapScreen(React, call, { access, tools, data, loading }) {
           text(13, 57, trim(n.title, 31), 14, 600, ink), text(13, 77, trim(detail.slice(0, cut), 42), 11.5),
           cut < detail.length ? text(13, 92, trim(detail.slice(cut).trim(), 42), 11.5) : null,
           text(13, head - 14, trim(n.externalId || n.connectionStatus || n.metrics?.[0]?.value, 28), 10.5, 500, muted, { fontFamily: "monospace" }),
-          notes ? text(258, head - 14, notes === 1 ? "1 note" : notes + " notes", 11, 500, accent, { textAnchor: "end" }) : null),
+          notes ? text(258, head - 14, notes === 1 ? "1 note" : notes + " notes", 11, 500, ink, { textAnchor: "end" }) : null),
         count ? h("g", { ...activate((open ? "Collapse " : "Expand ") + n.title, () => toggle(n)), "aria-expanded": open,
           onMouseEnter: () => highlight({ id: n.id }) },
           h("rect", { x: 1, y: head, width: w - 2, height: 30, rx: 8, fill: inset }),

@@ -59,7 +59,10 @@ desktop app. Follow these rules when changing them:
   Buzz. CI highlights all `manifest.json` diffs for explicit maintainer review.
 - **Keep plugin folders clean.** Only `manifest.json`, `plugin.js`, `README.md`,
   and icon files may sit in `plugins/<name>/`.
-- **Use the Buzz UI kit for screens.** Never write raw `className`, `style`, or
+- **Use Buzz’s published controls through the kit.** Read the [plugin UI guide](https://github.com/block/buzz-app/blob/main/docs/plugin-authoring-guide.md#ui)
+  and [design system](https://github.com/block/buzz-app/blob/main/src/shared/design-system/DESIGN.md).
+  Preserve Buzz’s control styling and behavior. Use Black 4 blue and ink for
+  plugin-owned drawings and progress. Never write raw `className`, `style`, or
   custom HTML controls in plugin UI code; follow [kit/README.md](kit/README.md).
 - **Update the Buzz canary when using new host APIs.** If a plugin uses a Buzz
   API not yet listed in `canary/contract.json`, update `canary/contract.json` in

@@ -417,6 +417,7 @@
     "--space-half",
     "--space-panel-inset",
     "--space-row-gap",
+    "--space-section-gap",
     "--surface-inset",
     "--surface-panel",
     "--text-body-sm-size",

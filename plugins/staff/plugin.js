@@ -129,9 +129,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * (an element, or a function of the aria props that name the control).
    * `controlId` makes the title a <label>, as SwitchPreferenceRow does. */
   const Row = ({ id, title, description, trailing, controlId, accessibleTitle, disabled = false, icon: leading }) => {
+    const base = React.useId();
     if (buzzControls.PreferenceRow && !id && !accessibleTitle && typeof trailing !== "function")
       return h(buzzControls.PreferenceRow, { title, subtitle: description, trailing, controlId, disabled, icon: leading });
-    const base = React.useId();
     const titleId = `${base}-title`;
     const descriptionId = description ? `${base}-description` : undefined;
     const Title = controlId ? "label" : "div";
@@ -170,11 +170,18 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** Input.tsx: one line of text. `width` fixes its width (a CSS length). */
-  const Input = ({ controlSize, width, ...props }) =>
-    buzzControls.Input && !width && controlSize !== "sm" && (!props.type || ["text", "password"].includes(props.type)) &&
-    accepts(props, ["type", "value", "defaultValue", "id", "name", "placeholder", "disabled", "readOnly", "maxLength", "aria-label", "onChange"])
-      ? h(buzzControls.Input, { ...props, onValueChange: value => props.onChange?.({ target: { value }, currentTarget: { value } }) }) :
-    h("input", { type: "text", ...props, ...(width ? { style: { width } } : {}), "data-buzz-ui": "", "data-size": one(VARIANTS.Input.controlSize, controlSize), className: "buzz-input" });
+  const Input = ({ controlSize, width, ...props }) => {
+    if (buzzControls.Input && controlSize !== "sm" && (!props.type || ["text", "password"].includes(props.type)) &&
+        accepts(props, ["type", "value", "defaultValue", "id", "name", "placeholder", "disabled", "readOnly", "maxLength", "aria-label", "onChange"])) {
+      const { onChange, ...field } = props;
+      const control = h(buzzControls.Input, { ...field, onValueChange: value => {
+        const target = { value };
+        onChange?.({ target, currentTarget: target });
+      } });
+      return width ? h("span", { style: { display: "grid", width, maxWidth: "100%" } }, control) : control;
+    }
+    return h("input", { type: "text", ...props, ...(width ? { style: { width } } : {}), "data-buzz-ui": "", "data-size": one(VARIANTS.Input.controlSize, controlSize), className: "buzz-input" });
+  };
 
   /** Switch.tsx without its own label: the row names it. */
   const Switch = ({ id, checked, disabled, onCheckedChange, ...aria }) =>
@@ -188,9 +195,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** SwitchPreferenceRow.tsx. */
   const SwitchRow = ({ id, label, description, checked, disabled, onCheckedChange }) => {
+    const generated = React.useId();
     if (buzzControls.SwitchPreferenceRow && typeof label === "string" && (description == null || typeof description === "string"))
       return h(buzzControls.SwitchPreferenceRow, { id, label, description, checked, disabled, onCheckedChange });
-    const generated = React.useId();
     const controlId = id ?? generated;
     return h(Row, { title: label, description, controlId, disabled,
       trailing: (aria) => h(Switch, { ...aria, id: controlId, "aria-label": label, checked, disabled, onCheckedChange }) });
@@ -219,6 +226,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Popup = ({ navigationIcon, label, value, options, onChange, disabled, shape = "capsule", title, placeholder = "Choose", describedBy }) => {
     if (canSelect(value, options) && !describedBy && !navigationIcon)
       return hostSelect({ label, value, options, onChange, disabled, placeholder, title });
+    return h(LegacyPopup, { navigationIcon, label, value, options, onChange, disabled, shape, title, placeholder, describedBy });
+  };
+  const LegacyPopup = ({ navigationIcon, label, value, options, onChange, disabled, shape, title, placeholder, describedBy }) => {
     const id = React.useId();
     const [open, setOpen] = React.useState(false);
     const trigger = React.useRef(null);
@@ -334,10 +344,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Field.tsx around Textarea.tsx (AgentInstructions), or around Input.tsx
    * when `rows` is 1: label, the text, a muted description or the error. */
   const TextField = ({ label, description, error, optional = false, value, onChange, rows = 8, maxLength, placeholder, disabled, autoFocus, onKeyDown, secret = false, code = false }) => {
+    const id = React.useId();
     if (buzzControls.Field && buzzControls.Input && rows === 1 && !secret && !autoFocus && !onKeyDown)
       return h(buzzControls.Field, { label, description, error, optional },
         h(buzzControls.Input, { value, disabled, maxLength, placeholder, onValueChange: onChange }));
-    const id = React.useId();
     return h("div", { "data-buzz-ui": "", className: "buzz-field" },
       h("label", { className: "buzz-field-label", htmlFor: id }, label,
         optional ? h(Fragment, null, " ", h("span", { className: "buzz-field-optional" }, "Optional")) : null),
@@ -365,6 +375,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A column of sections, cards or fields. `as: "form"` makes it the form
    * (with `onSubmit`); gap 4 between sections, 2 within a field. */
   const Stack = ({ as = "div", gap, onSubmit, children }) =>
+    buzzControls.SettingsGroup ? h(as, { onSubmit, style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr)",
+      gap: gap === 2 ? "var(--space-2)" : gap === "section" ? "var(--space-section-gap)" : "var(--space-4)" } }, ...each(children)) :
     h(as, { className: GAPS[one(VARIANTS.Stack.gap, gap)], onSubmit, style: { gridTemplateColumns: "minmax(0, 1fr)" } }, ...each(children));
   /** Builderlab's sign-in column: lines and a button, left-aligned. */
   const Column = ({ gap, children }) =>
@@ -399,19 +411,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
   // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
-  // Black 4's brand guide: paper, ink, and one accent, felt green. Blue belongs to bricks and charts only.
-  const FELT = "#2d7a58", BRICK_BLUE = "#2f6fd0";
+  // Our drawings use Black 4 blue and Buzz's theme-aware ink. Host controls keep their own styles.
+  const BRICK_BLUE = "#2f6fd0";
   const TINT = {
     cyan: "var(--text-secondary)",
     amber: "var(--text-standard)",
     violet: "var(--text-secondary)",
-    teal: FELT,
+    teal: BRICK_BLUE,
     magenta: "var(--text-standard)",
   };
   const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
   const tintSurface = (tone) => (TINT[tone] ? {
     background: `color-mix(in srgb, ${TINT[tone]} 14%, var(--surface-panel))`,
-    color: `color-mix(in srgb, ${TINT[tone]} 72%, var(--text-standard))`,
+    color: "var(--text-standard)",
     border: `1px solid color-mix(in srgb, ${TINT[tone]} 26%, transparent)`,
   } : {
     background: "var(--surface-inset)",
@@ -533,7 +545,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       variant: active ? "prominent" : "subtle" }, children, srSuffix ? h("span", { className: "sr-only" }, srSuffix) : null);
     const solid = active && TINT[tone];
     const surface = solid
-      ? { background: TINT[tone], color: TINT[tone] === FELT ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
+      ? { background: TINT[tone], color: TINT[tone] === BRICK_BLUE ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
       : tintSurface(tone);
     const md = size === "md";
     const shared = {
@@ -599,10 +611,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** SearchField.tsx (default InputGroup variant): search icon, native search
    * input, optional shortcut keycap hint when empty, and clear IconButton when non-empty. */
   const SearchField = ({ value, onChange, label = "Search", placeholder = "Search", disabled = false, width, inputRef, shortcut }) => {
+    const localRef = React.useRef(null);
     if (buzzControls.SearchField && !inputRef && !shortcut)
       return h("div", { style: { width: width ?? "15rem", maxWidth: "100%", minWidth: 0 } },
         h(buzzControls.SearchField, { value, label, placeholder, disabled, variant: "compact", onValueChange: onChange }));
-    const localRef = React.useRef(null);
     const ref = inputRef ?? localRef;
     return h("div", { "data-buzz-ui": "", "data-surface": "inset", className: "buzz-input-group",
         style: { width: width ?? "15rem", maxWidth: "100%", minWidth: width ? undefined : "11rem" } },
@@ -651,6 +663,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           icon: TINT[item.tone] ? h("span", { "aria-hidden": true, style: { ...tintDot(item.tone), width: 7, height: 7, borderRadius: "50%" } }) : undefined,
           trailing: item.count > 0 ? h(CountBadge, { count: item.count, label: `${item.count} ${item.label}` })
             : item.dot ? h(Dot, { label: `${item.label} updated` }) : undefined })) });
+    return h(LegacyTabs, { label, value, items, onChange, variant, fit });
+  };
+  const LegacyTabs = ({ label, value, items, onChange, variant, fit }) => {
     const list = React.useRef(null);
     const bar = React.useRef(null);
     React.useLayoutEffect(() => {
@@ -714,10 +729,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   /** CountBadge.tsx: a count (99+ above 99); nothing at 0. `label` says it in words. */
-  const CountBadge = ({ count, label }) =>
-    buzzControls.CountBadge ? (count > 0 ? h(buzzControls.CountBadge, { count, label }) : null) : count > 0
-    ? h("span", { "data-buzz-ui": "", className: "buzz-count-badge", role: "img", "aria-label": label }, count > 99 ? "99+" : String(count))
-    : null;
+  const CountBadge = ({ count, label }) => {
+    if (!(count > 0)) return null;
+    if (buzzControls.CountBadge) return h(buzzControls.CountBadge, { count, label });
+    return h("span", { "data-buzz-ui": "", className: "buzz-count-badge", role: "img", "aria-label": label }, count > 99 ? "99+" : String(count));
+  };
   /** The unread dot Buzz's rows use: something waits on you, without a count. */
   const Dot = ({ label }) =>
     h("span", { role: "img", "aria-label": label, title: label, style: { display: "grid", placeItems: "center", width: "var(--space-2)", height: "var(--space-2)" } },
@@ -755,10 +771,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Buzz's categorical tints (tokens.css: a step-3 surface under step-12
    * text, with a step-11 mark), the tones a chip, a glyph tile or a flow's
    * dot takes. Anything else draws the default. */
-  // Felt green is the only hue a word or tile carries; every other tone is ink, told apart by its icon and words.
+  // Keep legacy tone names at call sites. Use ink for small text in both themes.
   const INK = { background: "var(--surface-inset)", color: "var(--text-standard)", mark: "var(--text-standard)" };
   const CATEGORICAL = {
-    green: { background: `color-mix(in srgb, ${FELT} 14%, var(--surface-panel))`, color: `color-mix(in srgb, ${FELT} 72%, var(--text-standard))`, mark: `color-mix(in srgb, ${FELT} 82%, var(--text-standard))` },
+    green: { background: `color-mix(in srgb, ${BRICK_BLUE} 12%, var(--surface-panel))`, color: "var(--text-standard)", mark: BRICK_BLUE },
     blue: INK, amber: INK, purple: INK,
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
@@ -865,7 +881,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const columns = stages.map((stage, index) => (gate && index === stages.length - 1 ? "auto minmax(0, 1fr)" : "minmax(0, 1fr)")).join(" ");
     return h("div", { role: "group", "aria-label": label, style: { position: "relative", width: "100%", minWidth: "38rem" } },
       h("svg", { "aria-hidden": true, xmlns: "http://www.w3.org/2000/svg", style: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" } },
-        h("line", { x1: "4%", x2: "96%", y1: "50%", y2: "50%", stroke: "var(--border-prominent)", strokeWidth: 2, strokeDasharray: "4 6", strokeLinecap: "round" })),
+        h("line", { x1: "4%", x2: "96%", y1: "50%", y2: "50%", stroke: BRICK_BLUE, strokeWidth: 2, strokeDasharray: "4 6", strokeLinecap: "round" })),
       h("div", { role: "list", style: { position: "relative", display: "grid", gridTemplateColumns: columns, columnGap: "var(--space-2)", alignItems: "center" } },
         ...stages.flatMap((stage, index) => [
           h("span", { key: stage.title, role: "listitem", "aria-label": stage.detail ? `${stage.title}: ${stage.detail}` : stage.title, style: rows },
@@ -983,10 +999,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * chosen one takes Buzz's selected tint. The label activates the radio, as
    * Buzz's does, so the whole card is the hit target. */
   const ChoiceCards = ({ label, value, onChange, options = [], disabled = false, variant = "card", size = "md" }) => {
+    const base = React.useId();
     if (buzzControls.RadioGroup && options.every(option => typeof option.id === "string"))
       return h(buzzControls.RadioGroup, { "aria-label": label, value, variant, size, disabled, onValueChange: onChange,
         options: options.map(option => ({ value: option.id, label: option.title, description: option.description, disabled: option.disabled })) });
-    const base = React.useId();
     const kind = variant === "default" ? "default" : "card";
     const dim = size === "sm" ? "sm" : "md";
     return h("div", { "data-buzz-ui": "", role: "radiogroup", "aria-label": label, className: "buzz-radio-group", "data-size": dim },
@@ -1033,7 +1049,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const SelectRow = ({ title, subtitle, meta, avatar, thumbnail, thumbnailComing = false, status, chips, selected = false, picked, onPick, pickLabel, onOpen, quiet = false, trailing }) =>
     h("li", { style: { minWidth: 0, listStyle: "none" } },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
-          style: { borderRadius: "var(--radius-control)", border: selected ? "1px solid var(--border-prominent)" : "1px solid transparent",
+          style: { borderRadius: "var(--radius-control)", border: selected ? `1px solid ${BRICK_BLUE}` : "1px solid transparent",
             background: selected ? "var(--surface-panel)" : undefined, boxShadow: selected ? "var(--shadow-xs)" : undefined } },
         h("div", { className: "navigation-card-row" },
           h(OpenRow, { selected, onOpen },
@@ -1642,7 +1658,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           padding: dropActive ? "var(--space-2)" : 0,
           margin: dropActive ? "calc(-1 * var(--space-2))" : 0,
           borderRadius: "var(--radius-container)",
-          border: dropActive ? "1px dashed var(--border-prominent)" : "1px solid transparent",
+          border: dropActive ? `1px dashed ${BRICK_BLUE}` : "1px solid transparent",
           background: dropActive ? "color-mix(in srgb, var(--border-prominent) 6%, var(--surface-panel))" : "transparent" } },
       h("header", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)",
           padding: "2px var(--space-1) var(--space-1)" } },
@@ -1659,13 +1675,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
             border: "1px dashed var(--border-standard)", borderRadius: "var(--radius-container)" } }, empty));
   };
 
-  /** One Buzz-native Kanban or triage card: crisp hairline border, bold ink border when
-   * selected, dashed violet treatment for `variant="private"`, optional `eyebrow`,
+  /** One Buzz-native Kanban or triage card: crisp hairline border, blue border when
+   * selected, dashed treatment for `variant="private"`, optional `eyebrow`,
    * 3-line summary, pill `meta`, and non-nested `trailing` action. */
   const BoardCard = ({ title, eyebrow, summary, meta, trailing, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
     const isPrivate = variant === "private";
     const cardBorder = selected
-      ? "1.5px solid var(--text-standard)"
+      ? `1.5px solid ${BRICK_BLUE}`
       : isPrivate
         ? `1px dashed color-mix(in srgb, ${TINT.violet} 48%, var(--border-standard))`
         : "1px solid var(--border-standard)";
@@ -1673,7 +1689,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       ? `color-mix(in srgb, ${TINT.violet} 4%, var(--surface-panel))`
       : "var(--surface-panel)";
     const titleColor = isPrivate ? `color-mix(in srgb, ${TINT.violet} 74%, var(--text-standard))` : undefined;
-    return h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? "2px solid var(--border-prominent)" : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
+    return h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? `2px solid ${BRICK_BLUE}` : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
         draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { background: cardBg, borderRadius: "var(--radius-container)", border: cardBorder,
@@ -1904,13 +1920,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
     style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
   }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
-    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-standard)" : "var(--text-navigation-unread)" } })),
+    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-standard)" : BRICK_BLUE } })),
   Caption(detail));
 
-  /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. `color` is the bar's
-   * color (a provider's brand); it turns red at 15% or less unless `muted`. */
-  const LeftMeter = ({ percent, text, detail, muted = false, label, color = null, width = null }) => {
-    const tone = muted ? "var(--text-secondary)" : percent <= 15 ? "var(--text-danger)" : color ?? "var(--text-navigation-unread)";
+  /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. It turns red at 15% or less unless muted. */
+  const LeftMeter = ({ percent, text, detail, muted = false, label, width = null }) => {
+    const tone = muted ? "var(--text-secondary)" : percent <= 15 ? "var(--text-danger)" : BRICK_BLUE;
     return h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-1)", maxWidth: "24rem", minWidth: 0, width: width ?? undefined } },
       h("div", { style: { display: "flex", alignItems: "center", gap: "var(--space-3)" } },
         h("div", { role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
@@ -1924,10 +1939,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** A brand mark (an image URL) on a small white tile, so dark marks read in dark mode too. */
   const LogoTile = ({ src, size = 20, title, accent = false }) => h("span", { "aria-hidden": true, title, style: { display: "inline-flex", alignItems: "center",
     justifyContent: "center", flex: "none", width: size, height: size, borderRadius: Math.round(size * 0.28), background: "#fff",
-    boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
+    boxShadow: accent ? `inset 0 0 0 1.5px ${BRICK_BLUE}` : "inset 0 0 0 1px var(--border-standard)" } },
   h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
 
-  /** A small square for a place without its own icon: its first letter, on green or ink,
+  /** A small square for a place without its own icon: its first letter, on blue or ink,
    * or its image when `src` is given. */
   const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
     ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
@@ -2557,7 +2572,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
-  // Colour carries meaning only: green is good or current, ink needs a person, red is wrong, gray is at rest or under way.
+  // Colour carries meaning only: blue is good or current, ink needs a person, red is wrong, gray is at rest or under way.
   // Words always stand beside it, so nothing is told by colour alone.
   // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
   const SIGNAL = {
@@ -2770,7 +2785,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -6183,8 +6198,6 @@ function fleetTileColor(id) {
   return FLEET_TILE_COLORS[[...String(id)].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) >>> 0, 7) % FLEET_TILE_COLORS.length];
 }
 
-/** Each provider's brand color, for its subscription meters (Grok's is black, so it follows the text color). */
-const FLEET_PROVIDER_COLORS = { claude: "#D97757", codex: "#10A37F", antigravity: "#4285F4", gemini: "#4285F4", grok: "var(--text-standard)", qwen: "#615CED" };
 const FLEET_SLOT_LABEL = { claude: "Claude", codex: "Codex", grok: "Grok", qwen: "Qwen", muse: "Muse", antigravity: "Antigravity", gemini: "Gemini" };
 /** A harness slot as people say it: "claude" is Claude (its subscription), "claude-key" Claude API key. */
 function fleetSlotLabel(slot) {
@@ -6810,7 +6823,6 @@ function fleetScreens(React, store, bridge) {
         if (!window) return Caption(noReading(row.account));
         const state = fleetQuotaWindowState(window, now);
         return h(LeftMeter, { label: window.label, percent: window.remainingPercent, muted: !["Provider", "Entered"].includes(state),
-          color: FLEET_PROVIDER_COLORS[row.account.provider] ?? null,
           text: `${Math.round(window.remainingPercent)}% left`,
           detail: [window.label, state === "Stale" ? `as of ${fleetAgo(fleetMs(window.observedAt), now)}` : state === "Entered" ? "entered" : null]
             .filter(Boolean).join(" · ") });
@@ -6887,7 +6899,7 @@ function fleetScreens(React, store, bridge) {
         const window = binding(first.account);
         return h(ListRow, { key: group.id, leading: h(ProviderMark, { provider: group.id }), title: fleetSlotLabel(group.id),
           subtitle: entries.length === 1 ? first.account.name : `${entries.length} subscriptions · lowest ${first.account.name}`,
-          figures: [window ? h(LeftMeter, { label: window.label, percent: window.remainingPercent, width: "12rem", color: FLEET_PROVIDER_COLORS[group.id] ?? null,
+          figures: [window ? h(LeftMeter, { label: window.label, percent: window.remainingPercent, width: "12rem",
             text: `${Math.round(window.remainingPercent)}% left` }) : noReading(first.account),
           window && resetText(window) ? `Resets in ${resetText(window)}` : null],
           onClick: openTab });

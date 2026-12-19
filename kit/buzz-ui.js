@@ -639,7 +639,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           description ? h("p", { className: "buzz-empty-state-description" }, description) : null),
         action ? h("div", { className: "buzz-empty-state-action" }, action) : null));
 
-  // Host sidebar rows and kit rows reserve the same space for a 16px glyph.
+  // Older hosts reserve a wider slot for the glyph. In a mixed list the
+  // fallback (e.g. the business picker) must match the current host rows.
   const navigationSlot = leading => h("span", { style: { display: "inline-flex", flex: "0 0 1.25rem", justifyContent: "center", alignItems: "center" } }, leading);
 
   /** NavigationItem.tsx (variant row): a list row that opens something.
@@ -649,7 +650,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       ? h(buzzControls.NavigationItem, { ...props, label, icon: leading, trailing, selected, multiline, onClick }) :
     h("button", { type: "button", ...props, "data-buzz-ui": "", className: "navigation-item", "data-variant": "row",
         "data-selected": selected ? "" : undefined, "aria-current": selected ? "page" : undefined, "data-multiline": multiline ? "" : undefined, onClick },
-      leading ? navigationSlot(leading) : null,
+      leading && !buzzControls.NavigationItem ? navigationSlot(leading) : leading,
       h("span", { className: "navigation-item-label" }, label),
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
@@ -659,6 +660,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const [open, setOpen] = React.useState(false);
     const [line, setLine] = React.useState(null);
     const list = React.useRef(null), drag = React.useRef(null), focus = React.useRef(null);
+    const trigger = React.useRef(null), pressedOpen = React.useRef(false);
+    // The public NavigationItem filters out popup ARIA props and refs.
+    const button = () => trigger.current?.querySelector("button");
+    React.useLayoutEffect(() => {
+      button()?.setAttribute("aria-haspopup", "dialog");
+      button()?.setAttribute("aria-expanded", String(open));
+    }, [open]);
     React.useLayoutEffect(() => {
       const node = focus.current;
       focus.current = null;
@@ -706,8 +714,34 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const pin = ["M7 3h10l-1 9 3 3v1H5v-1l3-3z", "M12 16v6"];
     const grip = ["M9 5v.1M15 5v.1M9 12v.1M15 12v.1M9 19v.1M15 19v.1"];
     const grid = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z";
-    return h(buzzControls.Popover, { label, title: label, side: "right", align: "start", size: "default",
-      icon: icon(grid, 16), open, onOpenChange: value => { if (!value) end(); setOpen(value); } },
+    // Popover always supplies a small button. Until it accepts a navigation
+    // trigger, use that button only as a positioning anchor for the host portal.
+    // The actual row is the only visible, focusable and accessible control.
+    const dismiss = event => {
+      if (!open || (event.key !== "Escape" && event.key !== "ArrowLeft")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      end();
+      setOpen(false);
+      button()?.focus();
+    };
+    return h("div", { style: { position: "relative" }, onKeyDownCapture: dismiss },
+      h("div", { ref: trigger,
+        // An outside press may dismiss the portal before the click arrives.
+        onPointerDownCapture: () => { pressedOpen.current = open; },
+        onKeyDown: event => {
+          pressedOpen.current = false;
+          if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen(true);
+          }
+        } },
+        h(NavItem, { label, icon: icon(grid, 16), trailing: icon(ICON.right, 16),
+          onClick: () => { setOpen(!open && !pressedOpen.current); pressedOpen.current = false; } })),
+      h("div", { inert: true, "aria-hidden": true, style: { position: "absolute", top: 0, right: 0, visibility: "hidden" } },
+      h(buzzControls.Popover, { label, title: label, side: "right", align: "start", size: "default",
+        open, onOpenChange: value => { if (!value) end(); setOpen(value); } },
       h("div", { ref: list }, ...rows.map((row, index) => {
         const name = (row.pinned ? "Unpin " : "Pin ") + row.label;
         const mark = line?.id === row.id && drag.current !== row.id;
@@ -729,7 +763,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h(buzzControls.IconButton, { "aria-label": name, title: name, "aria-pressed": row.pinned, size: "sm", variant: "ghost",
             icon: icon(pin, 16, { fill: row.pinned ? "currentColor" : "none" }), onClick: () => change(row.id) }));
       })),
-      footer ? h(NavItem, { label: footer.label, icon: footer.icon, onClick: () => { setOpen(false); footer.onClick(); } }) : null);
+      footer ? h(NavItem, { label: footer.label, icon: footer.icon, onClick: () => { setOpen(false); footer.onClick(); } }) : null)));
   };
 
   /** Tabs.tsx, variant "panel" size "sm": pick one of a few items. The

@@ -736,7 +736,7 @@ export function installWorkspace(ctx, options) {
     const { pinned, rows, change } = workspaceShortcuts(available, pins, shortcuts.save);
     return h(React.Fragment, null,
       ...pinned.map(({ id, ...props }) => h(ui.NavItem, { key: id, ...props })),
-      h(ui.ShortcutMenu, { key: "shortcuts", label: "All Black 4", rows, onChange: change,
+      h(ui.ShortcutMenu, { key: "shortcuts", label: "All Features", rows, onChange: change,
         footer: row({ id: "guide", label: "How it works", glyph: "list" }) }));
   }
   function BusinessRows({ s, conversation, open, showRoster }) {

@@ -21,6 +21,12 @@ function fleetModelName(model) {
   return id.split("-").filter(Boolean).map(word).join(" ").slice(0, 40) || null;
 }
 
+/** Who runs an agent type, from its key: "buzz.codex/codex" is "Codex". Null for a host type, which says nothing about the model. */
+function fleetTypeProvider(type) {
+  const name = /^(claude|codex|grok|gemini)(-code)?$/.exec(String(type ?? "").split("/").pop())?.[1];
+  return name ? name[0].toUpperCase() + name.slice(1) : null;
+}
+
 /**
  * The models of this computer's agents. `agents` is Buzz's ctx.agents. A type's `models()` may start
  * its program to ask, so each agent is asked once per setting, one at a time, and kept for hours.
@@ -43,6 +49,18 @@ function fleetLocalModels(agents, { now = () => Date.now(), timeoutMs = FLEET_MO
   };
   return {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    /**
+     * Who runs `pubkey` ("Codex") when its model can't be read: the viewer's agent on another computer, whose
+     * settings stay there, or one here whose program didn't answer. Null while it is still being asked.
+     */
+    providerOf(pubkey) {
+      const key = String(pubkey ?? "").toLowerCase();
+      if (held.get(key)?.reading) return null;
+      try {
+        const { running, agents: listed } = agents?.snapshot?.() ?? {};
+        return fleetTypeProvider([...(running ?? []), ...(listed ?? [])].find((row) => row?.pubkey === key)?.type);
+      } catch { return null; }
+    },
     /** The model of `pubkey` in words, or null while unread, unknown or not on this computer. */
     modelOf(pubkey) {
       const key = String(pubkey ?? "").toLowerCase();
@@ -72,4 +90,4 @@ function fleetLocalModels(agents, { now = () => Date.now(), timeoutMs = FLEET_MO
   };
 }
 
-export { fleetModelName, fleetLocalModels };
+export { fleetModelName, fleetTypeProvider, fleetLocalModels };

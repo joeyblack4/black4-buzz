@@ -337,19 +337,22 @@ function fleetTeamMarks(ctx, teams) {
   };
   const isAgent = (profiles, pubkey) => { try { return profiles?.snapshot?.()?.get?.(pubkey)?.isAgent === true; } catch { return false; } };
   const relayOf = (session) => (typeof session?.readRemote === "function" ? session : undefined);
-  const TeamBadge = ({ team }) => h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, fleetTeamLabel(team));
-  // Its setting now, not a record of the turn that wrote this message: the tooltip says so.
-  const Badge = ({ team, pubkey }) => {
+  // The model comes first: agents may share a name, and it says which one this is (Joey, 2026-12-19).
+  // It is the setting now, not a record of the turn that wrote this message: the tooltip says so.
+  const ModelBadge = ({ pubkey }) => {
     const model = teams.modelOf?.(pubkey) ?? local.modelOf(pubkey);
-    if (!model) return h(TeamBadge, { team });
-    return h(ui.ChipRow, null, h(TeamBadge, { team }),
-      h(ui.StatusBadge, { dot: false, title: `Runs on ${model} now. Older messages may have used another model.` }, fleetModelMark(h, model), model));
+    const name = model ?? local.providerOf(pubkey);
+    return name ? h(ui.StatusBadge, { dot: false, title: model ? `Runs on ${model} now. Older messages may have used another model.`
+      : `Runs on ${name}. Its exact model isn't known here.` }, fleetModelMark(h, name), name) : null;
   };
+  /** `short`: the mention picker's rows are narrow, and the labels must leave room for the name. */
+  const Badge = ({ team, pubkey, short = false }) => h(ui.ChipRow, null, h(ModelBadge, { pubkey }),
+    h(ui.StatusBadge, { tone: fleetTeamTone(team), title: team.why }, short && team.kind === "staff" ? "Black 4" : fleetTeamLabel(team)));
 
   function TeamMark({ pubkey, profiles }) {
     useTeams();
     const team = teams.teamOf(pubkey, { agent: isAgent(profiles, pubkey) });
-    return team ? h(Badge, { team, pubkey }) : null;
+    return team ? h(Badge, { team, pubkey, short: true }) : null;
   }
   conversation.registerIdentityMark?.({ id: "black4-team", title: "Black 4 team", component: TeamMark });
 

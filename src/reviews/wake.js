@@ -20,6 +20,7 @@ const REVIEW_WAKE_QUIET_MS = 20_000;
 const REVIEW_WAKE_LONGEST_MS = 90_000;
 const REVIEW_WAKE_ELSEWHERE_MS = 30 * 60_000; // kept this long while another community is open
 const REVIEW_WAKE_PLACES = 200;
+const REVIEW_WAKE_POSTS = 200; // an agent's latest posts searched for a review with no thread recorded
 const REVIEW_WAKE_WOKEN = 2000; // decision ids remembered as handed over
 const REVIEW_WAKE_FEEDBACK = 600;
 const REVIEW_WAKE_HEX = /^[0-9a-f]{64}$/;
@@ -188,7 +189,11 @@ function reviewEventPlace(event) {
 }
 
 /** Bind each saved decision to a publisher and original thread. The feed only
- * wakes local agents. A decision saved here can also mention a hosted publisher. */
+ * wakes local agents. A decision saved here can also mention a hosted publisher.
+ * The thread is the one the review recorded. Without one it is where the
+ * publisher itself first posted the review, so someone else sharing the link
+ * never moves the reply. A visible reply needs a verified publisher; the private
+ * nudge to one of the viewer's own agents running here does not. */
 function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS,
   quietMs = REVIEW_WAKE_QUIET_MS, longestMs = REVIEW_WAKE_LONGEST_MS, now = () => Date.now(), moreToDecide = () => true, report } = {}) {
   const places = new Map();
@@ -273,36 +278,47 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       report?.(Object.assign(new Error(`Could not notify the Review agent: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
     }
   };
-  const resolveChannel = async (saved, view, searchRelay) => {
-    const { agent, root, buzz } = saved.wakeOrigin;
-    for (const seen of places.values()) {
-      if (seen.session === view.session && seen.viewer === view.viewer && seen.origin === view.origin
-        && seen.place.agent === agent && seen.place.root === root && matches(seen.link, saved)
-        && (!buzz?.channel || buzz.channel === seen.place.channel)) return seen.place.channel;
-    }
-    if (!searchRelay) return null;
-    const scope = { kinds: [9], authors: [agent], ...(buzz?.channel ? { "#h": [buzz.channel] } : {}) };
-    const events = await view.session.readRemote([{ ...scope, ids: [root], limit: 1 }, { ...scope, "#e": [root], limit: 50 }]);
-    for (const event of events) {
-      const place = reviewEventPlace(event);
-      if (place?.agent === agent && place.root === root && (!buzz?.channel || buzz.channel === place.channel)
-        && reviewLinksIn(event.content).some(url => matches(reviewLocator(url), saved))) return place.channel;
-    }
-    return null;
+  /** The posts of this review seen in the community on screen. */
+  const seenPosts = (saved, view) => [...places.values()].filter(seen => seen.session === view.session
+    && seen.viewer === view.viewer && seen.origin === view.origin && matches(seen.link, saved));
+  const earliest = (found) => found.reduce((first, next) => (!first || next.at < first.at ? next : first), null)?.place ?? null;
+  /** Where `agent` posted the review: in thread `root`, or in any when none is recorded. */
+  const resolvePlace = async (saved, view, { agent, root, channel }, searchRelay) => {
+    const fits = place => place?.agent === agent && (!root || place.root === root) && (!channel || place.channel === channel);
+    const seen = earliest(seenPosts(saved, view).filter(entry => fits(entry.place)));
+    if (seen || !searchRelay) return seen;
+    const scope = { kinds: [9], authors: [agent], ...(channel ? { "#h": [channel] } : {}) };
+    const events = await view.session.readRemote(root
+      ? [{ ...scope, ids: [root], limit: 1 }, { ...scope, "#e": [root], limit: 50 }]
+      : [{ ...scope, limit: REVIEW_WAKE_POSTS }]);
+    return earliest(events.map(event => ({ event, place: reviewEventPlace(event), at: Number(event?.created_at ?? 0) }))
+      .filter(({ event, place }) => fits(place) && reviewLinksIn(event.content).some(url => matches(reviewLocator(url), saved))));
+  };
+  /** The viewer's own agent running here that posted the review, when its key is not verified: the one
+   * called what the review recorded, else the only one. Two it could be is nobody. */
+  const ownPoster = (saved, view) => {
+    const posters = [...new Set(seenPosts(saved, view).map(seen => seen.place.agent))].filter(agent => localKey(view, agent));
+    const { name } = saved.wakeOrigin;
+    const named = name ? posters.filter(agent => executorMatches(name, view.agents?.find(entry => entry.pubkey === agent)?.name)) : [];
+    return named.length === 1 ? named[0] : posters.length === 1 ? posters[0] : null;
   };
   const route = async (saved, once, view, feed = false) => {
-    const { agent, root, buzz } = saved.wakeOrigin ?? {};
-    if (!REVIEW_WAKE_HEX.test(agent) || !REVIEW_WAKE_HEX.test(root) || !sameView(view) || agent === view.viewer
-      || !Number.isSafeInteger(saved.version) || saved.version < 1 || woken.has(once)) return;
-    if ((buzz?.agent && buzz.agent !== agent) || (buzz?.root && buzz.root !== root)) return;
+    if (!saved.wakeOrigin || !sameView(view) || !Number.isSafeInteger(saved.version) || saved.version < 1 || woken.has(once)) return;
+    const { buzz } = saved.wakeOrigin;
+    const agent = saved.wakeOrigin.agent ?? ownPoster(saved, view);
+    if (!REVIEW_WAKE_HEX.test(agent) || agent === view.viewer) return;
+    // A thread id that is not a message (an agent working at the top of a channel sends the channel) records none.
+    const recorded = REVIEW_WAKE_HEX.test(saved.wakeOrigin.root) ? saved.wakeOrigin.root : null;
+    if ((buzz?.agent && buzz.agent !== agent) || (recorded && buzz?.root && buzz.root !== recorded)) return;
     const key = localKey(view, agent);
     if (key && !executorMatches(saved.wakeOrigin.executor, view.agents?.find(entry => entry.pubkey === agent)?.name)) return;
     if (!key && (feed || !hosted || !eligibleHost(await hostOf(agent), saved))) return;
     if (!sameView(view)) return;
-    const channel = await resolveChannel(saved, view, !key || (feed && buzz?.channel));
-    if (!channel || !sameView(view) || localKey(viewing(), agent) !== key || woken.has(once)) return;
+    const place = await resolvePlace(saved, view, { agent, root: recorded ?? buzz?.root ?? null, channel: buzz?.channel ?? null }, !key || (feed && buzz?.channel));
+    if (!place || !sameView(view) || localKey(viewing(), agent) !== key || woken.has(once)) return;
     woken.add(once);
     while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
+    const { channel, root } = place;
     const id = JSON.stringify([view.viewer, view.origin, agent, key, channel, root]);
     let batch = batches.get(id);
     if (batch && batch.session !== view.session) {
@@ -331,7 +347,7 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       if (!link?.assetId || !place || !viewer || !session) return;
       const id = JSON.stringify([viewer, origin, place.agent, place.channel, place.root, link]);
       places.delete(id);
-      places.set(id, { viewer, origin, session, place, link });
+      places.set(id, { viewer, origin, session, place, link, at: Number(message.createdAt ?? 0) || 0 });
       while (places.size > REVIEW_WAKE_PLACES) places.delete(places.keys().next().value);
     },
     decided(saved) {
@@ -348,7 +364,7 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       const review = await openReview?.({ businessId: entry.businessId, assetId: entry.assetId });
       if (!review || review.assetId !== entry.assetId || review.businessId !== entry.businessId) return;
       const item = review.items?.find(it => it.key === entry.itemKey && it.version === entry.version);
-      if (item?.producer?.verified?.agentKey !== true || item.producer.agentKey !== agent) return;
+      if (!item?.producer || (item.producer.verified?.agentKey === true && item.producer.agentKey !== agent)) return;
       await route({ businessId: entry.businessId, businessName: entry.businessName, assetId: entry.assetId, version: entry.version,
         key: entry.itemKey, verdict: entry.verdict, title: entry.title, decision: { id: entry.decisionId, reviewer: entry.reviewer },
         wakeOrigin: { agent, root: item.threadId, executor: item.executorAgent ?? review.executorAgent, buzz: entry.buzz } }, entry.decisionId, view, true);

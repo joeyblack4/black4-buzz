@@ -227,18 +227,50 @@ test("absent or different author and thread records send no notification", async
   assert.equal(wakes.length, 0);
 });
 
-test("an older card or a customer card without an origin still saves the decision", async () => {
-  for (const missing of ["verified", "threadId"]) {
-    const review = bakery();
-    const item = review.items[0];
-    if (missing === "verified") item.producer.verified.agentKey = false;
-    else delete item.threadId;
-    const { store, waker, wakes, decide, finish } = rig({ reviewOf: () => review });
+// What the live server sends: most reviews record no thread, a customer is never sent one, an agent working
+// at the top of a channel records the channel, and an agent on a person's sign-in has no verified key.
+const asLive = { "no thread recorded": { threadId: null }, "a customer's answer": { threadId: undefined }, "the channel recorded as the thread": { threadId: "chan-ads" },
+  "no verified key": { producer: { agent: "Crumb Agent", agentKey: null, verified: { agentKey: false } } },
+  "neither": { threadId: null, producer: { agent: "Crumb Agent", agentKey: null, verified: { agentKey: false } } } };
+const reviewAs = (over) => () => { const review = bakery(); review.items = review.items.map((item) => ({ ...item, ...over })); return review; };
+
+test("a review with no thread or no verified key still wakes the agent that posted it, where it posted it", async () => {
+  for (const [label, over] of Object.entries(asLive)) {
+    const here = rig({ reviewOf: reviewAs(over) });
+    here.waker.note({ assetId: "rv_bakery" }, posted());
+    await here.decide("hero");
+    await here.finish();
+    assert.deepEqual(here.wakes.map(({ key, channel, root }) => [key, channel, root]), [[AGENT, "chan-ads", ROOT]], label);
+
+    const elsewhere = rig({ reviewOf: reviewAs(over), feed: () => page([heard(7)]) });
+    elsewhere.seed(6);
+    await elsewhere.reader.poll();
+    await elsewhere.advance(1500);
+    assert.deepEqual(elsewhere.wakes.map(({ channel, root }) => [channel, root]), [["chan-ads", ROOT]], `${label}, decided on another device`);
+  }
+});
+
+test("with no thread recorded, the first place the agent posted the review wins, and someone else's link never counts", async () => {
+  const { waker, wakes, decide, finish } = rig({ reviewOf: reviewAs({ threadId: null }) });
+  waker.note({ assetId: "rv_bakery" }, { ...posted(), threadRootId: MESSAGE, channelId: "chan-design", createdAt: 300 });
+  waker.note({ assetId: "rv_bakery" }, { ...posted(OTHER), threadRootId: "9".repeat(64), channelId: "chan-gossip", createdAt: 100 });
+  waker.note({ assetId: "rv_bakery" }, { ...posted(), createdAt: 200 });
+  await decide("hero");
+  await finish();
+  assert.deepEqual(wakes.map(({ channel, root }) => [channel, root]), [["chan-ads", ROOT]]);
+});
+
+test("with no verified key, two of the viewer's agents posting the review wakes the one it names, or nobody", async () => {
+  const SECOND = "f".repeat(64);
+  const running = [AGENT, SECOND].map((pubkey) => ({ key: pubkey, pubkey, owner: OWNER, relay: "wss://crumb.communities.example" }));
+  const agents = [{ name: "Crumb Agent", pubkey: AGENT, owner: OWNER }, { name: "Second", pubkey: SECOND, owner: OWNER }];
+  for (const [name, woken] of [["second", [SECOND]], ["Someone Else", []]]) {
+    const { waker, wakes, decide, finish } = rig({ running, agents, reviewOf: reviewAs({ threadId: null, producer: { agent: name, agentKey: null, verified: { agentKey: false } } }) });
     waker.note({ assetId: "rv_bakery" }, posted());
+    waker.note({ assetId: "rv_bakery" }, posted(SECOND));
     await decide("hero");
     await finish();
-    assert.equal(store.receipts()[0].state, "saved");
-    assert.equal(wakes.length, 0);
+    assert.deepEqual(wakes.map(({ key }) => key), woken, name);
   }
 });
 
@@ -719,7 +751,8 @@ test("cloud replies need the decided version, verified recipient and original ch
     ["unsigned publisher", { producer: { agentKey: CLOUD_AGENT, verified: { agentKey: false } } }],
     ["different executor", { executorAgent: "Other Cloud Bot" }],
     ["different host business", { hostedMap: new Map([[CLOUD_AGENT, { kind: "cloud", businessId: "business-other" }]]) }],
-    ["missing thread", { threadId: null }],
+    ["no post of it anywhere", { threadId: null, relayEvents: [{ ...post, content: "https://app.black4.ai/r/rv_other" }] }],
+    ["no thread, and only someone else posted it", { threadId: null, relayEvents: [{ ...post, pubkey: CLOUD_AGENT_2 }] }],
     ["different thread", { threadId: MESSAGE }],
     ["different channel", { rootChannel: "chan-other" }],
     ["ambiguous channel", { relayEvents: [{ ...post, tags: [...post.tags, ["h", "chan-other"]] }] }],
@@ -730,6 +763,21 @@ test("cloud replies need the decided version, verified recipient and original ch
     await r.finish();
     assert.equal(r.store.receipts()[0].state, "saved", reason);
     assert.equal(r.sent.length, 0, reason);
+  }
+});
+
+test("a hosted agent whose review records no thread is told where it first posted it, seen here or found on the relay", async () => {
+  const at = (id, channel, root, created_at) => ({ id, kind: 9, pubkey: CLOUD_AGENT, created_at, tags: [["h", channel], ["e", root, "", "root"]], content: "https://app.black4.ai/r/rv_bakery" });
+  for (const threadId of [null, "", "chan-ads"]) {
+    const found = cloudRig({ threadId, relayEvents: [at("6".repeat(64), "chan-other", "5".repeat(64), 900), at(MESSAGE, "chan-ads", ROOT, 100)] });
+    await found.decide("hero");
+    await found.finish();
+    assert.deepEqual(found.sent.map((entry) => entry.tags), [[["h", "chan-ads"], ["e", ROOT, "", "reply"], ["p", CLOUD_AGENT]]], `relay, ${threadId}`);
+    const seen = cloudRig({ threadId, relayEvents: [] });
+    seen.waker.note({ assetId: "rv_bakery" }, { ...posted(CLOUD_AGENT), agentEnvelope: true });
+    await seen.decide("hero");
+    await seen.finish();
+    assert.equal(seen.sent.length, 1, `seen, ${threadId}`);
   }
 });
 

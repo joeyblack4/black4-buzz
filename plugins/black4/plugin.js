@@ -2233,6 +2233,20 @@ export function apply(ctx) {
     retryTimer = setTimeout(start, delay);
   };
 
+  // Bootstrap and whoami carry the same viewer. Staff visibility across
+  // businesses is separate from the optional grants for individual businesses.
+  function accountFromViewer(me) {
+    const name = [me?.name, me?.displayName].find(value => typeof value === "string" && value.trim())?.trim();
+    const grants = me?.kind === "staff" && me.businesses === "all" ? me.businessPermissions : null;
+    return {
+      kind: me?.kind,
+      email: me?.email,
+      ...(name ? { name } : {}),
+      ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
+      ...(grants && typeof grants === "object" && !Array.isArray(grants) ? { businessPermissions: grants } : {}),
+    };
+  }
+
   /** Connects the MCP as the signed-in person: lists and offers its tools,
    * reads whoami, then the Reviews count and Agent access. Without a sign-in
    * it waits for the person to choose Sign in. */
@@ -2269,17 +2283,7 @@ export function apply(ctx) {
         if (boot?.data && typeof boot.data === "object") {
           const me = boot.data.viewer?.data ?? boot.data.viewer;
           if (me && typeof me === "object") {
-            const whoName = typeof me?.name === "string" && me.name.trim()
-              ? me.name.trim()
-              : typeof me?.displayName === "string" && me.displayName.trim()
-                ? me.displayName.trim()
-                : undefined;
-            account = {
-              kind: me?.kind,
-              email: me?.email,
-              ...(whoName ? { name: whoName } : {}),
-              ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
-            };
+            account = accountFromViewer(me);
             const rows = (boot.data.businesses?.data ?? boot.data.businesses)?.businesses;
             if (Array.isArray(rows)) bootBusinesses = rows;
             if (boot.data.reviewQueue?.kind === "black4_review_queue") bootQueue = boot.data.reviewQueue;
@@ -2292,18 +2296,7 @@ export function apply(ctx) {
         try {
           // whoami answers { data: { kind, email, … } }; older servers answered the fields bare.
           const who = readAnswer(await request("tools/call", { name: "whoami", arguments: {} }));
-          const me = who?.data ?? who;
-          const whoName = typeof me?.name === "string" && me.name.trim()
-            ? me.name.trim()
-            : typeof me?.displayName === "string" && me.displayName.trim()
-              ? me.displayName.trim()
-              : undefined;
-          account = {
-            kind: me?.kind,
-            email: me?.email,
-            ...(whoName ? { name: whoName } : {}),
-            ...(Array.isArray(me?.businesses) ? { businesses: me.businesses } : {}),
-          };
+          account = accountFromViewer(who?.data ?? who);
         } catch {}
       }
       if (attempt !== generation || stopped) return;
@@ -38345,11 +38338,19 @@ function workspaceHost(input) {
 // staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
-  if (!businessId || !["customer", "staff"].includes(account?.kind) || !Array.isArray(account.businesses)) return null;
-  const rows = account.businesses.filter(row => row?.businessId === businessId);
-  if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
-  const grants = rows[0].permissions;
-  if (!Array.isArray(grants) || !grants.includes("money-map:view")) return null;
+  if (typeof businessId !== "string" || !businessId.trim()) return null;
+  let grants;
+  if (account?.kind === "staff") {
+    const byId = account.businessPermissions;
+    if (!byId || typeof byId !== "object" || Array.isArray(byId) || !Object.hasOwn(byId, businessId)) return null;
+    grants = byId[businessId];
+  } else {
+    if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return null;
+    const rows = account.businesses.filter(row => row?.businessId === businessId);
+    if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
+    grants = rows[0].permissions;
+  }
+  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string") || !grants.includes("money-map:view")) return null;
   return grants.includes("money-map:edit") ? "edit" : "view";
 }
 
@@ -39425,7 +39426,8 @@ export const BLACK4_APP_TOOL_NAME_RE = /^[a-z][a-z0-9_]{1,99}$/i;
 /** Tools never exposed through the generalized sibling-plugin bridge.
  * Platform Control enforces exact staff/customer RBAC and business isolation
  * on every allowed tool; this boundary blocks tool nesting, raw provider/SQL
- * execution, review decisions, destructive deletes, and Core auth internals. */
+ * execution, review decisions, Money Map grant changes, destructive deletes,
+ * and Core auth internals. */
 export const BLACK4_APP_BLOCKED_TOOLS = new Set([
   "call_tool",
   "call_provider",
@@ -39438,6 +39440,8 @@ export const BLACK4_APP_BLOCKED_TOOLS = new Set([
   "record_review_decision",
   "approve_review",
   "decide_review_item",
+  "set_money_map_access",
+  "set_customer_role",
   "sign_hardware_request",
   "renew_signin",
 ]);

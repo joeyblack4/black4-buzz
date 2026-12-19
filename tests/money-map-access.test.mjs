@@ -21,6 +21,22 @@ test("Money Map visibility requires an explicit grant for this business", () => 
   assert.equal(moneyMapAccess(account([view, edit]), businessId), "edit");
 });
 
+test("staff need a named business grant and customers cannot inherit it", () => {
+  const staff = businessPermissions => ({ kind: "staff", businesses: "all", businessPermissions });
+  for (const grants of [undefined, null, [], { "*": [view] }, { other: [view] },
+    Object.create({ brook: [view] }), { brook: view }, { brook: [view, null] }, { brook: [edit] }]) {
+    assert.equal(moneyMapAccess(staff(grants), businessId), null);
+  }
+  const grants = { brook: [view], other: [view, edit] };
+  assert.equal(moneyMapAccess({ ...account(reviewer), businessPermissions: grants }, businessId), null);
+  assert.equal(moneyMapAccess({ ...account([view]), kind: "staff" }, businessId), null);
+  assert.equal(moneyMapAccess(staff(grants), businessId), "view");
+  assert.equal(moneyMapAccess(staff(grants), "other"), "edit");
+  assert.equal(moneyMapAccess(staff(grants), ["brook"]), null);
+  delete grants.brook;
+  assert.equal(workspaceCanSee(staff(grants), businessId, "money-map"), false);
+});
+
 test("the workspace checks reads, edits, business switches and stale responses", async () => {
   let current, finish;
   const scope = { valid: s => s === current };

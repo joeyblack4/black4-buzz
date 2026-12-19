@@ -658,8 +658,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const meta = own ?? (glyph && frame?.whose ? Caption(frame.whose) : null);
     React.useLayoutEffect?.(() => frame?.claim(), [frame?.claim]);
     const trailing = hideTrailing ? null : frame?.trailing ?? null;
-    if (buzzControls.PanelHeader && !frame && !lead && typeof title === "string")
-      return h(buzzControls.PanelHeader, { title, navigation, icon: ICON[glyph] ? icon(ICON[glyph], 16) : undefined,
+    // Buzz draws a section's own title with PanelHeaderLabel, which it doesn't offer plugins: its PanelHeader
+    // would draw Reviews larger and further left than Jobs. So a title with an icon keeps the copy below.
+    if (buzzControls.PanelHeader && !frame && !lead && !glyph && typeof title === "string")
+      return h(buzzControls.PanelHeader, { title, navigation,
         actions: actions || meta ? h(Fragment, null, meta, ...each(actions)) : undefined });
     return h("header", { "data-buzz-ui": "", className: "panel-header", "data-variant": "default",
         style: transparent ? { background: "transparent", borderBottom: "none" } : undefined },

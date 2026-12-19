@@ -284,3 +284,21 @@ test("Core reserves the Black 4 logo for the external app launcher", () => {
   // put the mark back on a page, tab, card or review destination.
   assert.equal(core.match(/\bBLACK4_MARK\b/g)?.length, 2);
 });
+
+test("kit: a section's title looks the same on every screen, with or without Buzz's own header", () => {
+  const { bindBuzzUi, buzzUi } = new Function(read("kit/buzz-ui.js") + "\nreturn { bindBuzzUi, buzzUi };")();
+  const react = { createElement: (type, props, ...children) => ({type, props, children}) };
+  const older = { ...react };
+  const controls = { PanelHeader: () => null };
+  bindBuzzUi({ react, reflect: { get: key => key === "ui" ? controls : undefined } });
+  const section = ui => JSON.stringify(ui.PanelHeader({ title: "Reviews", glyph: "decisions" }));
+  assert.match(section(buzzUi(react)), /"panel-header-label"/);
+  assert.equal(section(buzzUi(react)), section(buzzUi(older)));
+  assert.equal(buzzUi(react).PanelHeader({ title: "Query" }).type, controls.PanelHeader);
+});
+
+test("the Roadmap panel's title carries its icon, like every other section", () => {
+  const panels = read("src/roadmap/plugin.js").match(/const panelHeader = h\(ui\.PanelHeader, \{\s*title: [^\n]*/g);
+  assert.equal(panels?.length, 2);
+  for (const panel of panels) assert.match(panel, /glyph: "route"/);
+});

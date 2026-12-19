@@ -430,3 +430,87 @@ test("numbers left open are read again once they're old, and the old figure stay
   at += 61_000; value = 40; await store.open("larkfield");
   assert.deepEqual([shown().value, store.stateOf("larkfield").error], [40, null]);
 });
+
+// Four numbers from each of three things: three reads for the values, then each one's change and days.
+const many = () => semantics(...["order", "lead", "visit"].flatMap((thing) => [1, 2, 3, 4].map((n) => metric(`${thing}_${n}`, thing))));
+const figures = (args, value = 5) => { const keys = [args.name, ...(args.also ?? [])], row = Object.fromEntries(keys.map((key) => [key, value]));
+  return answer(args.grain === "day" ? { period: "2026-12-14", ...row } : row); };
+const busyError = () => Object.assign(new Error("Black 4 answered HTTP 429: {\"error\":\"too_many_requests\"}."), { code: "http", status: 429 });
+const read30 = (store) => store.stateOf("larkfield").values.get("last_30_days");
+
+test("a busy Black 4 is asked again shortly, never once for every number, and once more when it has had a minute", async () => {
+  let at = 0, busy = true;
+  const { store, named } = rig({ inspect_warehouse: many(), get_glossary_questions: { questions: [] }, query_metric: (args) => { if (busy) throw busyError(); return figures(args); } }, { now: () => at, wait: async () => {} });
+  await store.open("larkfield");
+  assert.equal(named("query_metric").length, 9, "three reads, three tries each");
+  assert.deepEqual([...new Set([...read30(store).values()].map((held) => held.problem))], ["Black 4 is busy right now."]);
+  at += 30_000; await store.open("larkfield"); assert.equal(named("query_metric").length, 9, "not straight away");
+  busy = false; at += 31_000; await store.open("larkfield");
+  assert.ok([...read30(store).values()].every((held) => held.value === 5 && !held.problem && held.shaped));
+  const settled = named("query_metric").length; at += 61_000; await store.open("larkfield");
+  assert.equal(named("query_metric").length, settled, "nothing is left to ask for");
+});
+
+test("a moment's refusal is never seen", async () => {
+  let refused = 0;
+  const { store } = rig({ inspect_warehouse: many(), get_glossary_questions: { questions: [] }, query_metric: (args) => { if (args.name === "lead_1" && refused < 2) { refused += 1; throw busyError(); } return figures(args); } }, { wait: async () => {} });
+  await store.open("larkfield");
+  assert.equal(refused, 2); assert.ok([...read30(store).values()].every((held) => held.value === 5));
+});
+
+test("changing the period quickly never asks for too much at once, and only finishes the one on screen", async () => {
+  let live = 0, most = 0;
+  const { store, named } = rig({ inspect_warehouse: many(), get_glossary_questions: { questions: [] }, query_metric: async (args) => { live += 1; most = Math.max(most, live); await new Promise((done) => setTimeout(done, 2)); live -= 1; return figures(args); } });
+  const s = store.stateOf("larkfield"); await store.load("larkfield"); const runs = [store.loadValues("larkfield")];
+  for (const window of ["last_7_days", "last_90_days", "previous_month", "year_to_date", "last_7_days", "last_90_days"]) runs.push(store.setWindow("larkfield", window));
+  await Promise.all(runs);
+  assert.ok(most <= 8, `${most} at once`);
+  assert.ok([...s.values.get("last_90_days").values()].every((held) => held.value === 5 && held.shaped), "the last one picked is complete");
+  const asked = named("query_metric"), days = asked.filter((args) => args.grain === "day").length;
+  assert.equal(days, 3, "periods left behind aren't read to the end: only the last one gets its days");
+  await store.setWindow("larkfield", "last_30_days");
+  assert.ok([...read30(store).values()].every((held) => held.value === 5 && held.shaped), "coming back finishes it");
+});
+
+test("one read that never answers holds back only its own numbers", async () => {
+  const { store } = rig({ inspect_warehouse: many(), get_glossary_questions: { questions: [] }, query_metric: (args) => (args.name === "lead_1" ? new Promise(() => {}) : figures(args)) });
+  await store.load("larkfield"); void store.loadValues("larkfield"); await settle(); await settle();
+  const held = read30(store);
+  assert.equal(held.get("lead_1").reading, true);
+  for (const key of ["order_1", "visit_4"]) assert.deepEqual([held.get(key).value, held.get(key).shaped], [5, true]);
+});
+
+test("trying again asks for what's missing, also what was still being read, and leaves the rest alone", async () => {
+  let broken = true, stuck = true; const bad = (args) => [args.name, ...(args.also ?? [])].includes("order_2");
+  const { store, named } = rig({ inspect_warehouse: many(), get_glossary_questions: { questions: [] },
+    query_metric: (args) => { if (broken && bad(args)) throw new Error("It no longer matches its data."); if (stuck && args.name === "lead_1") return new Promise(() => {}); return figures(args); } });
+  await store.load("larkfield"); void store.loadValues("larkfield"); await settle(); await settle();
+  assert.equal(read30(store).get("order_2").problem, "It no longer matches its data."); assert.equal(read30(store).get("order_1").value, 5);
+  const before = named("query_metric").length; broken = stuck = false;
+  await store.loadValues("larkfield", { failed: "all" });
+  assert.ok([...read30(store).values()].every((held) => held.value === 5 && held.shaped && !held.problem));
+  const asked = named("query_metric").slice(before).flatMap((args) => [args.name, ...(args.also ?? [])]);
+  assert.deepEqual([...new Set(asked)].sort(), ["lead_1", "lead_2", "lead_3", "lead_4", "order_2"]);
+});
+
+test("a figure stays when reading it again fails for a reason that isn't the number's", async () => {
+  let at = 0, error = null;
+  const { store } = rig({ inspect_warehouse: many(), get_glossary_questions: { questions: [] }, query_metric: (args) => { if (error) throw error; return figures(args, at ? 9 : 5); } }, { now: () => at, wait: async () => {} });
+  await store.open("larkfield"); at += 31 * 60_000; error = Object.assign(new Error("Could not reach Black 4 (timed out)."), { code: "offline" });
+  await store.open("larkfield"); assert.deepEqual([read30(store).get("lead_1").value, read30(store).get("lead_1").problem], [5, undefined]);
+  error = null; at += 61_000; await store.open("larkfield"); assert.equal(read30(store).get("lead_1").value, 9);
+  error = new Error("It no longer matches its data."); at += 31 * 60_000;
+  await store.open("larkfield"); assert.deepEqual([read30(store).get("lead_1").value, read30(store).get("lead_1").problem], [null, "It no longer matches its data."]);
+});
+
+test("the list and a number's page say what couldn't be read, and Retry reads it", async () => {
+  let broken = true;
+  const { store } = rig({ inspect_warehouse: semantics(metric("leads"), metric("orders")), get_glossary_questions: { questions: [] }, query_metric: (args) => { if (broken && [args.name, ...(args.also ?? [])].includes("orders")) throw new Error("It no longer matches its data."); return counted(args); } });
+  const at = (place) => drawn((react) => numbersScreens(react, store, { permissions: { view: true } }).NumbersSection, { businessId: "larkfield", place, open() {}, onDraft() {} });
+  await store.load("larkfield"); await store.loadValues("larkfield");
+  assert.match(await at({ section: "numbers" }).text(), /Black 4 couldn't read one of these numbers\. \| Retry/);
+  const page = at({ section: "numbers", number: "orders" });
+  assert.match(await page.text(), /It no longer matches its data\. \| Retry/);
+  broken = false; await page.click("Retry"); await settle(); await settle();
+  assert.match(await page.text(), /290/); assert.doesNotMatch(await at({ section: "numbers" }).text(), /couldn't read|Retry/);
+});

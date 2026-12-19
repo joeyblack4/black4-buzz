@@ -33835,6 +33835,12 @@ export function numbersReads(metrics) {
   return [...[...together.values()].flatMap((keys) => Array.from({ length: Math.ceil(keys.length / NUMBERS_PER_READ) }, (_, i) => keys.slice(i * NUMBERS_PER_READ, (i + 1) * NUMBERS_PER_READ))), ...alone];
 }
 
+/** Black 4 has too much to do at once; the same question works a moment later. */
+export const numbersBusy = (error) => error?.status === 429 || ["rate_limited", "too_many_requests"].includes(error?.serverCode ?? error?.code);
+/** Nothing is wrong with the number itself: Black 4 was busy, out of reach or took too long. */
+export const numbersAway = (error) => numbersBusy(error) || ["offline", "timeout", "retry"].includes(error?.code) || error?.status >= 500 || error?.serverCode === "warehouse_not_connected";
+const numbersProblem = (error) => (numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error));
+
 /** Whether this is Black 4's last answer, with a newer one being counted. */
 export const numbersAgain = (answer) => answer?.stored?.refreshing === true;
 /** One answer's value for each number it was asked for. Data is only as fresh as its stalest part. */
@@ -33986,16 +33992,32 @@ const NUMBERS_AT_ONCE = 4;
 const NUMBERS_OLD_MS = 30 * 60_000, NUMBERS_RETRY_MS = 60_000;
 // Black 4 answers at once with its last answer and may still be counting a newer one: ask again for it, a few times at most.
 const NUMBERS_AGAIN_MS = 4_000, NUMBERS_AGAIN = 5;
+// Black 4 refuses a person's 13th call at once, from every screen and app together, so this one leaves room. A busy answer is asked again shortly.
+const NUMBERS_OPEN_CALLS = 8, NUMBERS_BUSY_MS = 1_500, NUMBERS_BUSY_TRIES = 3;
 
 function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise((done) => { const timer = setTimeout(done, ms); timer.unref?.(); }) } = {}) {
   let revision = 0;
   const listeners = new Set(), businesses = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), records: new Map(), busy: null, notice: null });
+    if (!businesses.has(businessId)) businesses.set(businessId, { model: null, error: null, empty: false, questions: null, questionsError: null, reading: 0, readAt: -Infinity, window: "last_30_days", values: new Map(), valuesAt: new Map(), splits: new Map(), records: new Map(), run: null, busy: null, notice: null });
     return businesses.get(businessId);
   };
   const ask = async (name, args) => panelUnwrap(await call(name, args));
+  let calling = 0;
+  const inLine = [];
+  /** Every figure is asked for here, so quick changes of period can't pile up calls. `wanted`: whether anyone still waits for it. */
+  async function count(args, wanted = () => true) {
+    if (calling < NUMBERS_OPEN_CALLS) calling += 1; else await new Promise((turn) => inLine.push(turn));
+    try {
+      for (let turn = 1; ; turn += 1) {
+        if (!wanted()) throw Object.assign(new Error("Nobody is waiting for this any more."), { code: "left" });
+        try { return await ask("query_metric", args); }
+        catch (error) { if (turn >= NUMBERS_BUSY_TRIES || !numbersBusy(error)) throw error; }
+        await wait(NUMBERS_BUSY_MS * turn);
+      }
+    } finally { const next = inLine.shift(); if (next) next(); else calling -= 1; }
+  }
 
   /** Reads what the numbers mean and the open questions. Only the newest read counts. */
   async function load(businessId, { force = false } = {}) {
@@ -34022,59 +34044,78 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     const s = stateOf(businessId);
     if (s.loading) await s.loading;
     else if (now() - s.readAt >= (s.error ? NUMBERS_RETRY_MS : NUMBERS_OLD_MS)) await load(businessId, { force: true });
-    if (!s.error) await loadValues(businessId);
+    if (s.error) return;
+    await loadValues(businessId);
+    // What Black 4 was only too busy for, or couldn't be reached for, is asked for again soon.
+    const held = [...(s.values.get(s.window)?.values() ?? [])];
+    if (s.run?.done !== false && held.some((value) => value.soon != null && !value.reading && now() - value.soon >= NUMBERS_RETRY_MS)) await loadValues(businessId, { failed: "soon" });
   }
 
   /** Values for one period, a few reads at a time so each number shows as soon as it's known.
    * If a group is refused its numbers are read one by one: one broken definition never hides the rest.
-   * Read again, a figure stays on screen until its newer one is known. */
-  async function loadValues(businessId, { force = false } = {}) {
+   * Read again, a figure stays on screen until its newer one is known.
+   * `failed`: only the numbers that couldn't be read, all of them or ("soon") those worth asking for again by themselves. */
+  async function loadValues(businessId, { force = false, failed = null } = {}) {
     const s = stateOf(businessId), window = s.window, had = s.values.get(window);
-    if (!s.model || (had && !force && now() - s.valuesAt.get(window) < NUMBERS_OLD_MS)) return;
-    const held = new Map(); s.values.set(window, held); s.valuesAt.set(window, now());
-    const current = () => s.values.get(window) === held;
-    const queue = numbersReads(s.model.metrics), shapes = [], old = new Set();
+    // A period someone has left stops being read. What it has stays, and it's finished if they come back.
+    if (s.run && s.run.window !== window) { s.run.left = true; if (!s.run.done) s.valuesAt.delete(s.run.window); s.run = null; }
+    // Reading again replaces the read under way, so what that one hadn't finished is asked for too.
+    const missing = (key) => { const value = had?.get(key); return !!value && (value.reading || value.again || !value.shaped && !value.problem || (failed === "soon" ? value.soon != null : !!value.problem)); };
+    if (!s.model || (failed ? !had : had && !force && now() - s.valuesAt.get(window) < NUMBERS_OLD_MS)) return;
+    const queue = numbersReads(failed ? s.model.metrics.filter((metric) => missing(metric.key)) : s.model.metrics), shapes = [], old = new Set();
+    if (failed && !queue.length) return;
+    const held = new Map(failed ? had : []), run = s.run = { window, left: false, done: false };
+    s.values.set(window, held); if (!failed) s.valuesAt.set(window, now());
+    const current = () => !run.left && s.values.get(window) === held;
     for (const key of queue.flat()) { const last = had?.get(key); held.set(key, last && !last.reading && !last.problem ? last : { reading: true }); }
     emit();
     /** A group's total. True when Black 4 is still counting a newer one. */
     const total = async (keys) => {
-      const answer = await ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" });
+      const answer = await count({ businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain: "total" }, current);
       for (const [key, value] of numbersFrom(keys, answer)) {
         const last = held.get(key), same = last?.shaped && last.from === value.from && last.to === value.to;
-        held.set(key, same ? { ...last, ...value } : value);
+        held.set(key, same ? { ...last, soon: undefined, ...value } : value);
       }
       return numbersAgain(answer);
     };
-    const work = async () => {
-      for (let keys = queue.shift(); keys && current(); keys = queue.shift()) {
-        try {
-          if (await total(keys)) old.add(keys);
-          shapes.push(keys);
-        } catch (error) {
-          if (keys.length > 1) queue.push(...keys.map((key) => [key]));
-          else held.set(keys[0], { value: null, problem: dataProblem(error) });
-        }
-        if (current()) emit();
+    const value = async (keys) => {
+      try {
+        if (await total(keys)) old.add(keys);
+        shapes.push(keys);
+      } catch (error) {
+        if (!current()) return;
+        const away = numbersAway(error);
+        // Asking for each number alone can't help when it's Black 4 that is busy or out of reach.
+        if (keys.length > 1 && !away) queue.push(...keys.map((key) => [key]));
+        else for (const key of keys) { const last = held.get(key); held.set(key, away && last && !last.reading ? { ...last, soon: now() } : { value: null, problem: numbersProblem(error), ...(away ? { soon: now() } : {}) }); }
       }
     };
-    // A group refused at the end goes back on the queue, so a worker that found it empty looks again.
-    while (queue.length && current()) await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, work));
-    // Every value is on screen before any of them gets its change and its shape.
-    const draw = async () => { for (let keys = shapes.shift(); keys && current(); keys = shapes.shift()) { if (await shape(businessId, keys, held)) old.add(keys); if (current()) emit(); } };
-    await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, draw));
+    const draw = async (keys) => { if (await shape(businessId, keys, held, current)) old.add(keys); };
+    // Values first, then each one's change and its days. One slow read holds back only itself.
+    const next = () => (!current() ? null : queue.length ? value(queue.shift()) : shapes.length ? draw(shapes.shift()) : null);
+    await new Promise((done) => {
+      let working = 0;
+      const fill = () => {
+        while (working < NUMBERS_AT_ONCE) { const job = next(); if (!job) break; working += 1; void job.catch(() => {}).then(() => { working -= 1; if (current()) emit(); fill(); }); }
+        if (!working) done();
+      };
+      fill();
+    });
+    if (current() && !old.size) run.done = true;
     for (let turn = 0; old.size && turn < NUMBERS_AGAIN; turn += 1) {
       await wait(NUMBERS_AGAIN_MS);
       if (!current()) return;
       const groups = [...old]; old.clear();
       const again = async () => { for (let keys = groups.shift(); keys && current(); keys = groups.shift()) {
         // A read that fails now leaves the answer it already has.
-        try { const later = await total(keys); if (await shape(businessId, keys, held) || later) old.add(keys); } catch { old.add(keys); }
+        try { const later = await total(keys); if (await shape(businessId, keys, held, current) || later) old.add(keys); } catch { old.add(keys); }
         if (current()) emit();
       } };
       await Promise.all(Array.from({ length: NUMBERS_AT_ONCE }, again));
     }
     // Still being counted after all that: the figure and its date stand, and the next look asks again.
     if (old.size && current()) { for (const key of [...old].flat()) held.set(key, { ...held.get(key), again: false }); emit(); }
+    if (current()) run.done = true;
   }
 
   /** One number for the period on screen, split by one thing. Kept until what the numbers mean is read again. */
@@ -34087,8 +34128,8 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
     const current = () => splits.get(key) === held, done = (value) => { if (current()) { splits.set(key, held = value); emit(); } };
     for (let turn = 0; turn <= NUMBERS_AGAIN && current(); turn += 1) {
       let answer;
-      try { answer = await ask("query_metric", { businessId, name: metric.key, window, grain: "total", by: [by] }); }
-      catch (error) { if (!held.rows) done({ problem: dataProblem(error) }); return; }
+      try { answer = await count({ businessId, name: metric.key, window, grain: "total", by: [by] }, current); }
+      catch (error) { if (!held.rows) done({ problem: numbersProblem(error) }); return; }
       const rows = numbersParts(by, answer, metric);
       done(rows ? { rows, cut: answer.result.truncated === true } : { problem: "Black 4 sent an answer this screen can't read." });
       if (!rows || !numbersAgain(answer)) return;
@@ -34114,10 +34155,11 @@ function numbersStore(call, { now = () => Date.now(), wait = (ms) => new Promise
 
   /** The period before, and each day of both, for numbers already read. Extra to the value: if it's refused the value stands alone.
    * True when Black 4 is still counting a newer answer to either. */
-  async function shape(businessId, keys, held) {
+  async function shape(businessId, keys, held, wanted) {
     const { from, to } = held.get(keys[0]), before = numbersBefore(from, to);
-    const read = (window, grain) => ask("query_metric", { businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain });
+    const read = (window, grain) => count({ businessId, name: keys[0], ...(keys.length > 1 ? { also: keys.slice(1) } : {}), window, grain }, wanted);
     const [earlier, daily] = before ? await Promise.allSettled([read(`${before.from}..${before.to}`, "total"), read(`${before.from}..${to}`, "day")]) : [];
+    if (!wanted()) return false;
     const was = new Map(earlier?.value ? numbersFrom(keys, earlier.value) : []), days = new Map(daily?.value ? numbersDaily(keys, daily.value, from, to) : []);
     for (const key of keys) held.set(key, { ...held.get(key), before: was.get(key)?.value ?? null, since: days.get(key)?.since ?? null, points: days.get(key)?.points ?? [], shaped: true });
     return numbersAgain(earlier?.value) || numbersAgain(daily?.value);
@@ -34316,6 +34358,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     const [query, setQuery] = React.useState("");
     const { ready, waiting } = numbersSplit(state.model.metrics), questions = state.questions ?? [];
     const asked = questions.filter((q) => q.state === "open"), answered = questions.filter((q) => q.state !== "open"), found = ready.filter((metric) => numbersMatch(metric, query));
+    const unread = ready.filter((metric) => valueOf(state, metric)?.problem).length;
     // The numbers this business stands behind come first; the rest keep their order.
     found.sort((a, b) => (numbersStanding(b).tone === "good") - (numbersStanding(a).tone === "good"));
     const thing = (key) => state.model.objects.find((object) => object.key === key)?.plural?.toLowerCase() ?? String(key).replace(/_/g, " ");
@@ -34326,6 +34369,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ...(query ? [] : asked).map((q) => h(ui.Callout, { key: numbersQuestionId(q), eyebrow: "Only you can answer", title: q.question, detail: q.affects?.length ? `Changes ${numbersList(q.affects)}` : q.objectLabel, onOpen: () => open({ question: numbersQuestionId(q) }) })),
       ready.length ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }),
         ready.length > 8 ? h(ui.SearchField, { label: "Find a number", placeholder: "Find a number", value: query, onChange: setQuery }) : null) : null,
+      unread ? h(ui.Failure, { message: unread === ready.length ? "Black 4 couldn't read these numbers." : `Black 4 couldn't read ${unread === 1 ? "one of these numbers" : `${unread} of these numbers`}.`, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
       found.length ? h(ui.CardGrid, { label: "Your numbers" }, ...found.map((metric) => tile(state, metric, open))) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
         : h(ui.EmptyState, { glyph: "database", title: "No numbers yet", frame: "none", description: "Black 4 starts counting once a connected tool's data has loaded.",
             action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
@@ -34366,7 +34410,8 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     return h(ui.Stack, { gap: 4 },
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
-          caption: !read ? null : held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
+          caption: !read || held.problem ? null : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
+        held?.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
         known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
         permissions.records ? h(rows.Things, { state, metric, open }) : null)

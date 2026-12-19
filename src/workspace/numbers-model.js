@@ -44,6 +44,12 @@ export function numbersReads(metrics) {
   return [...[...together.values()].flatMap((keys) => Array.from({ length: Math.ceil(keys.length / NUMBERS_PER_READ) }, (_, i) => keys.slice(i * NUMBERS_PER_READ, (i + 1) * NUMBERS_PER_READ))), ...alone];
 }
 
+/** Black 4 has too much to do at once; the same question works a moment later. */
+export const numbersBusy = (error) => error?.status === 429 || ["rate_limited", "too_many_requests"].includes(error?.serverCode ?? error?.code);
+/** Nothing is wrong with the number itself: Black 4 was busy, out of reach or took too long. */
+export const numbersAway = (error) => numbersBusy(error) || ["offline", "timeout", "retry"].includes(error?.code) || error?.status >= 500 || error?.serverCode === "warehouse_not_connected";
+const numbersProblem = (error) => (numbersBusy(error) ? "Black 4 is busy right now." : numbersAway(error) ? "Black 4 didn't answer." : dataProblem(error));
+
 /** Whether this is Black 4's last answer, with a newer one being counted. */
 export const numbersAgain = (answer) => answer?.stored?.refreshing === true;
 /** One answer's value for each number it was asked for. Data is only as fresh as its stalest part. */

@@ -46,6 +46,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     const [query, setQuery] = React.useState("");
     const { ready, waiting } = numbersSplit(state.model.metrics), questions = state.questions ?? [];
     const asked = questions.filter((q) => q.state === "open"), answered = questions.filter((q) => q.state !== "open"), found = ready.filter((metric) => numbersMatch(metric, query));
+    const unread = ready.filter((metric) => valueOf(state, metric)?.problem).length;
     // The numbers this business stands behind come first; the rest keep their order.
     found.sort((a, b) => (numbersStanding(b).tone === "good") - (numbersStanding(a).tone === "good"));
     const thing = (key) => state.model.objects.find((object) => object.key === key)?.plural?.toLowerCase() ?? String(key).replace(/_/g, " ");
@@ -56,6 +57,7 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
       ...(query ? [] : asked).map((q) => h(ui.Callout, { key: numbersQuestionId(q), eyebrow: "Only you can answer", title: q.question, detail: q.affects?.length ? `Changes ${numbersList(q.affects)}` : q.objectLabel, onOpen: () => open({ question: numbersQuestionId(q) }) })),
       ready.length ? h(ui.Stack, { gap: 2 }, h(Windows, { businessId, state }),
         ready.length > 8 ? h(ui.SearchField, { label: "Find a number", placeholder: "Find a number", value: query, onChange: setQuery }) : null) : null,
+      unread ? h(ui.Failure, { message: unread === ready.length ? "Black 4 couldn't read these numbers." : `Black 4 couldn't read ${unread === 1 ? "one of these numbers" : `${unread} of these numbers`}.`, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
       found.length ? h(ui.CardGrid, { label: "Your numbers" }, ...found.map((metric) => tile(state, metric, open))) : ready.length ? ui.Caption(`No number matches “${query.trim()}”.`)
         : h(ui.EmptyState, { glyph: "database", title: "No numbers yet", frame: "none", description: "Black 4 starts counting once a connected tool's data has loaded.",
             action: openTab ? h(ui.Button, { variant: "prominent", onClick: () => openTab("tools", { businessId, params: {} }) }, "Open Tools") : undefined }),
@@ -96,7 +98,8 @@ function numbersScreens(React, store, { permissions = { view: false, answer: fal
     return h(ui.Stack, { gap: 4 },
       ready ? h(ui.Stack, { gap: 4 }, h(Windows, { businessId, state }),
         h(ui.Figure, { value: shown(held, metric), unknown: !known, change: change ? { ...change, than: `${change.than} (${numbersText(change.before, metric)})` } : null,
-          caption: !read ? null : held.problem ? held.problem : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
+          caption: !read || held.problem ? null : [held.value === null ? "Black 4 has no answer for this period, which isn't the same as zero." : "", quiet].filter(Boolean).join(" ") }),
+        held?.problem ? h(ui.Failure, { message: held.problem, retry: () => void store.loadValues(businessId, { failed: "all" }) }) : null,
         known ? h(ui.TrendChart, { label: `${numbersName(metric)} by day`, points: held.points ?? [], text: (value) => numbersText(value, metric), axis: (value) => numbersShort(value, metric, 1e4), table: "See every day", valueLabel: numbersName(metric) }) : null,
         known ? h(Parts, { businessId, state, metric }) : null,
         permissions.records ? h(rows.Things, { state, metric, open }) : null)

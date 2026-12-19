@@ -37,12 +37,15 @@ test("a roadmap too long for one answer is read in smaller pieces, whole and in 
     if (limit > 60) throw new Error("list_roadmap_items answered with 284,774 characters of text; it may send at most 200,000, so nothing was sent.");
     return { items: rows.slice(offset, offset + limit), hasMore: offset + limit < rows.length, total: rows.length };
   };
-  const page = await readRoadmapPage(read);
+  const held = {}, page = await readRoadmapPage(read, 0, held);
   assert.deepEqual(page.items, rows.slice(0, 150));
   assert.equal(page.hasMore, true);
   assert.equal(page.total, 180);
   assert.ok(asked.length < 10);
-  const rest = await readRoadmapPage(read, 150);
+  asked.length = 0;
+  await readRoadmapPage(read, 0, held);
+  assert.ok(asked.every(([, limit]) => limit <= 60), "a refresh starts with what fitted");
+  const rest = await readRoadmapPage(read, 150, held);
   assert.deepEqual([rest.items, rest.hasMore], [rows.slice(150), false]);
 });
 

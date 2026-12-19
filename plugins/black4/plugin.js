@@ -16262,20 +16262,21 @@ const errorText = (error) => error instanceof Error ? error.message : String(err
 // Black 4 refuses an answer past its size limit instead of cutting it short. Long tickets get there before a full page does.
 const tooLarge = (error) => /result_too_large/.test(`${error?.code ?? ""}`) || /at most [\d,]+/.test(errorText(error)) && /characters/.test(errorText(error));
 const ROADMAP_PAGE = 150;
-/** One page of tickets from `offset`, asked for in smaller pieces when it's too much for one answer. `read(offset, limit)` asks once. */
-async function readRoadmapPage(read, offset = 0, want = ROADMAP_PAGE) {
-  let size = want, answer = null;
+/** One page of tickets from `offset`, asked for in smaller pieces when it's too much for one answer. `read(offset, limit)` asks once.
+ * `held.size` remembers what fitted, so the next read doesn't start by being refused again. */
+async function readRoadmapPage(read, offset = 0, held = {}, want = ROADMAP_PAGE) {
+  let size = Math.min(held.size ?? want, want), answer = null;
   const items = [];
   while (items.length < want) {
     let next;
     try { next = await read(offset + items.length, Math.min(size, want - items.length)); } catch (error) {
       if (!tooLarge(error) || size <= 5) throw error;
-      size = Math.max(5, Math.floor(size / 2));
+      size = held.size = Math.max(5, Math.floor(size / 2));
       continue;
     }
     const rows = next?.items ?? [];
     answer = next;
-    items.push(...rows.filter((row) => !items.some((held) => held.id === row.id)));
+    items.push(...rows.filter((row) => !items.some((kept) => kept.id === row.id)));
     if (!next?.hasMore || !rows.length) break;
   }
   return { ...answer, items };
@@ -18166,6 +18167,7 @@ function apply(ctx, mountWorkspace = null) {
     const [loadingMore, setLoadingMore] = useState(false);
     const searchRef = React.useRef(null);
     const sequence = React.useRef(0);
+    const pageSize = React.useRef({});
 
     const scopedBusinessId = isPortfolio
       ? (businessFilter === "all" ? undefined : businessFilter)
@@ -18197,7 +18199,7 @@ function apply(ctx, mountWorkspace = null) {
       if (!identity || (!isPortfolio && !scopedBusinessId)) return;
       const attempt = ++sequence.current;
       try {
-        const res = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)));
+        const res = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)), 0, pageSize.current);
         if (attempt === sequence.current) {
           setData(res);
           setError("");
@@ -18224,7 +18226,7 @@ function apply(ctx, mountWorkspace = null) {
       if (!data?.hasMore || loadingMore || !identity) return;
       setLoadingMore(true);
       try {
-        const next = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)), data.items.length);
+        const next = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)), data.items.length, pageSize.current);
         setData((prev) => prev ? {
           ...next,
           items: [...prev.items, ...(next.items ?? []).filter((row) => !prev.items.some((e) => e.id === row.id))],

@@ -30405,7 +30405,7 @@ function contextScreens(React, store, helpers = {}) {
               ? h(ui.SelectRow, {
                   key: "__foundations__",
                   avatar: h(ui.Marked, { tone: foundationMissing > 0 ? "attention" : "good", label: foundationMissing > 0 ? "Needs foundations" : "Complete" },
-                    h(ui.GlyphTile, { glyph: "bulb", tone: foundationMissing > 0 ? "amber" : "green" })),
+                    h(ui.GlyphTile, { glyph: "bulb", tone: foundationMissing > 0 ? "amber" : "good" })),
                   title: "Foundations",
                   subtitle: foundationMissing > 0
                     ? `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`

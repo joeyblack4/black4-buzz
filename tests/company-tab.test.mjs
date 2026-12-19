@@ -293,3 +293,48 @@ test("buildAgents toggle, undo cancelled invite, and team agent tool editing / u
   await store.unseatAgent("larkfield", agents[0]);
   assert.deepEqual(named("unseat_agent"), [{ businessId: "larkfield", agentKey }]);
 });
+
+test("Company shows map access only when supported and changes only this membership", async () => {
+  const options = { manage: true, viewerEmail: "pat@larkfield.example" }, place = { person: "om_sam" };
+  const legacy = draw(options, {}, place);
+  assert.doesNotMatch(await legacy.text(), /Money Map/);
+  const screen = draw(options, { list_customer_access: access({ memberships: [member("sam", { moneyMapAccess: "off" })] }) }, place);
+  const pick = (await screen.settle()).find(n => n.type === "select" && n.props["aria-label"] === "Money Map access");
+  assert.equal(pick.props.value, "off");
+  pick.props.onChange({ target: { value: "view" } });
+  await screen.settle();
+  assert.deepEqual(writes(screen), [["set_customer_role", { businessId: "larkfield", membershipId: "om_sam", moneyMapAccess: "view" }]]);
+  for (const person of [{ editable: false }, { editable: true, role: "business-viewer" }]) {
+    const result = await screen.store.setMoneyMapAccess("larkfield", { ...person, moneyMapAccess: "off" }, "edit");
+    assert.equal(result.ok, false);
+  }
+  assert.equal(writes(screen).length, 1);
+});
+
+test("staff choose their own business grant explicitly and refresh sign-in only on confirmation", async () => {
+  const email = "kit@black4.example", businessId = "larkfield";
+  const answers = { list_customer_access: access({ binding: null, staff: [{ email, moneyMapAccess: "off" }] }),
+    set_money_map_access: { businessId, email, access: "view" } };
+  for (const options of [{ staff: false, viewerEmail: email }, { staff: true, viewerEmail: "other@black4.example" }]) {
+    assert.doesNotMatch(await draw({ manage: true, ...options }, answers).text(), /Your Money Map access/);
+  }
+  let renewals = 0;
+  const screen = draw({ manage: true, staff: true, viewerEmail: email, renew: () => { renewals++; } }, answers);
+  const pick = (await screen.settle()).find(n => n.type === "select" && n.props["aria-label"] === "Your Money Map access");
+  assert.equal(pick.props.value, "off");
+  assert.deepEqual(writes(screen), []);
+  await pick.props.onChange({ target: { value: "view" } });
+  await screen.settle();
+  assert.deepEqual(writes(screen), [["set_money_map_access", { businessId, email, access: "view" }]]);
+  assert.equal(renewals, 1);
+  await pick.props.onChange({ target: { value: "edit" } });
+  await screen.settle();
+  assert.equal(renewals, 1);
+  const current = { staff: true, current: { businessId }, account: { email } };
+  const call = workspaceCall({ valid: () => true }, current, async () => ({}));
+  for (const change of [{ email: "other@black4.example" }, { businessId: "other" }, { workosUserId: "other" }]) {
+    await assert.rejects(call("set_money_map_access", { email, businessId, access: "view", ...change }), /Business changed/);
+  }
+  current.staff = false;
+  await assert.rejects(call("set_money_map_access", { email, businessId, access: "view" }), /Business changed/);
+});

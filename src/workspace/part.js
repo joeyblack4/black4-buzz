@@ -4,7 +4,7 @@ const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
+  ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -377,6 +377,7 @@ export function workspaceCall(scope, current, invoke) {
     } else if (name === "archive_skill") {
       if (!knownOwnedSkills.has(args.name)) throw stale();
     } else if (args.businessId !== businessId) throw stale();
+    if (name === "set_money_map_access" && (!current.staff || !email || args.email !== email || args.workosUserId !== undefined)) throw stale();
     const input = WORKSPACE_ATTRIBUTED.has(name) ? { ...args, agent: "Black 4 in Buzz",
       model: "Manual edit (no AI)", requestedBy: name === "save_context_document" || name === "archive_context_document"
         ? contextManualAuthor(current.account.name, current.staff)
@@ -395,6 +396,7 @@ export function workspaceCall(scope, current, invoke) {
     if (!current.staff && name === "get_context_document" && contextIsInternal(input)) throw stale();
     const result = await invoke(name, input);
     if (!scope.valid(current)) throw stale();
+    if (/^(get|update)_money_map$/i.test(name)) requireMoneyMapAccess(current.account, businessId, name);
     const data = contextUnwrap(result);
     if (data?.businessId && data.businessId !== businessId) throw stale();
     // Black 4 records a person by the address they sign in with; to themselves they are their name.
@@ -834,12 +836,14 @@ export function installWorkspace(ctx, options) {
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
+        "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
+          tools: toolsPermissions(s.account, businessId), data, loading: dataPermissions(s.account, businessId).loading }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
         you: youTabScreens(React, you, { nameOf, viewer: () => ctx.relay?.snapshot?.()?.viewer ?? null,
           openSettings: () => navigate({ version: 1, kind: "settings", section: "ai.black4/connection" }) }).YouView,
-        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, viewerEmail: s.account?.email, businessName: business.name, parts: {
+        company: companyTabScreens(React, company, { manage: toolsPermissions(s.account, businessId).people, staff: s.staff, renew: options.reconnect, viewerEmail: s.account?.email, businessName: business.name, parts: {
           ...(toolsPermissions(s.account, businessId).people ? { access: companyAccessScreens(React, companyAccess, { manage: true, canTimezone: toolsPermissions(s.account, businessId).manage, staff: s.staff, viewerEmail: s.account?.email }) } : {}),
           details: companyDetailsScreens(React, details, { manage: may.brand, openBusiness: (id) => scope.openNew(s, id) }),
           brand: brandScreens(React, brand, { manage: may.brand, staff: s.staff, businessName: business.name }),
@@ -967,7 +971,7 @@ export function installWorkspace(ctx, options) {
   }
 
   // "team" is what Tools was called until 2026-12: Buzz can still have it open, or in Back.
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","money-map","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

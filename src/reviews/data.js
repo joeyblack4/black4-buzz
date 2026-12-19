@@ -1615,10 +1615,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const note = String(feedback ?? "").trim().slice(0, 8000);
     if (verdict !== "approved" && !note) return null;
     // Local agents may publish through a person's sign-in. The waker can match their
-    // post in the recorded thread even when the Review has no verified agent key.
+    // post even when the Review has no verified agent key. With no recorded thread
+    // it goes by when this version was published.
     const wakeOrigin = item.producer
       ? { agent: item.producer.verified?.agentKey === true ? item.producer.agentKey : null, name: item.producer.agent ?? null,
-          root: item.threadId, executor: item.executorAgent ?? review.executorAgent, buzz: item.buzz ?? review.buzz }
+          root: item.threadId, publishedAt: item.publishedAt, executor: item.executorAgent ?? review.executorAgent, buzz: item.buzz ?? review.buzz }
       : null;
     const receipt = { id, wakeOrigin, state: "pending", verdict, feedback: note, businessId: review.businessId, businessName: review.businessName, assetId: review.assetId,
       key: item.key, version: item.version, title: item.card?.question || item.title, deadline: now() + undoMs, message: "" };

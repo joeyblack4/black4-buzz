@@ -254,11 +254,31 @@ function workGoalTone(goal) {
   return "ok";
 }
 
-/** The form's own checks before save_goal (Platform Control checks again). */
-function workGoalFormError({ goal, measure } = {}) {
-  if (!String(goal ?? "").trim()) return "Say the goal in one line, like Grow online revenue.";
-  if (String(goal).trim().length > 200) return "Keep the goal to one short line.";
-  if (!String(measure ?? "").trim()) return "Say how you'd know it worked, like online revenue $41k to $51k a month.";
+/** A goal is written in one box. Its first line (or first sentence) is its name and the rest says how it's going to be
+ * measured, the two things save_goal keeps. Words too long for the measure go along whole, as the goal's details. */
+function workGoalFromText(text) {
+  const all = String(text ?? "").trim(), line = all.split(/\n/, 1)[0].trim();
+  const sentence = all.includes("\n") || line.length <= 80 ? null : /^(.{8,199}?[^\s.!?])[.!?]\s+(?=\S)/.exec(line);
+  let goal = sentence ? sentence[1] : line, rest = all.slice(sentence ? sentence[0].length : line.length).trim();
+  if (goal.length > 200) { rest = all; goal = `${goal.slice(0, 198).replace(/\s+\S*$/, "")}…`; }
+  const measure = rest || goal;
+  return measure.length > 500 ? { goal, measure: `${measure.slice(0, 498).replace(/\s+\S*$/, "")}…`, details: all } : { goal, measure };
+}
+
+/** What a goal says beyond its name. A goal written in one line keeps that line as its measure too: it isn't said twice. */
+function workGoalMore(goal) {
+  const more = String(goal?.description ?? "").trim();
+  return more === String(goal?.title ?? "").trim() ? "" : more;
+}
+
+/** The goal as its one box holds it. */
+const workGoalText = (goal) => [goal?.title, workGoalMore(goal)].filter(Boolean).join("\n\n");
+
+/** The form's own checks before save_goal (Platform Control checks again). `goal`: the saved goal being changed. */
+function workGoalFormError(text, goal = null) {
+  if (!String(text ?? "").trim()) return "Write the goal first, like Grow online sales to $51,000 a month.";
+  // A change keeps the goal's own document as it is, so there is nowhere to put words past its limit.
+  if (goal && workGoalFromText(text).details) return "Keep it under 500 characters. Put the rest in the goal's document in Context.";
   return "";
 }
 

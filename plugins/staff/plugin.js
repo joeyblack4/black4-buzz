@@ -356,17 +356,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
   // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
+  // Black 4's brand guide: paper, ink, and one accent, felt green. Blue belongs to bricks and charts only.
+  const FELT = "#2d7a58", BRICK_BLUE = "#2f6fd0";
   const TINT = {
-    cyan: "#2aa3c8",
-    amber: "#e5a91a",
-    violet: "#8b7ae8",
-    teal: "#16b8a6",
-    magenta: "#d94690",
+    cyan: "var(--text-secondary)",
+    amber: "var(--text-standard)",
+    violet: "var(--text-secondary)",
+    teal: FELT,
+    magenta: "var(--text-standard)",
   };
   const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
   const tintSurface = (tone) => (TINT[tone] ? {
     background: `color-mix(in srgb, ${TINT[tone]} 14%, var(--surface-panel))`,
-    color: `color-mix(in srgb, ${TINT[tone]} ${tone === "amber" ? "64%" : "72%"}, var(--text-standard))`,
+    color: `color-mix(in srgb, ${TINT[tone]} 72%, var(--text-standard))`,
     border: `1px solid color-mix(in srgb, ${TINT[tone]} 26%, transparent)`,
   } : {
     background: "var(--surface-inset)",
@@ -495,7 +497,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TonePill = ({ tone = "neutral", dot = false, size = "sm", active = false, srSuffix, onClick, disabled = false, loading = false, title, "aria-label": ariaLabel, children }) => {
     const solid = active && TINT[tone];
     const surface = solid
-      ? { background: TINT[tone], color: "#ffffff", border: `1px solid ${TINT[tone]}` }
+      ? { background: TINT[tone], color: TINT[tone] === FELT ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
       : tintSurface(tone);
     const md = size === "md";
     const shared = {
@@ -513,7 +515,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       },
     };
     const body = [
-      dot ? h("span", { key: "dot", "aria-hidden": true, style: { width: "6px", height: "6px", borderRadius: "var(--radius-pill)", flex: "none", ...(solid ? { background: "#ffffff" } : tintDot(tone)) } }) : null,
+      dot ? h("span", { key: "dot", "aria-hidden": true, style: { width: "6px", height: "6px", borderRadius: "var(--radius-pill)", flex: "none", ...(solid ? { background: "currentColor" } : tintDot(tone)) } }) : null,
       h("span", { key: "label" }, children),
       srSuffix ? h("span", { key: "sr", className: "sr-only" }, srSuffix) : null,
       loading ? h(Spinner, { key: "spin" }) : null,
@@ -698,11 +700,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Buzz's categorical tints (tokens.css: a step-3 surface under step-12
    * text, with a step-11 mark), the tones a chip, a glyph tile or a flow's
    * dot takes. Anything else draws the default. */
+  // Felt green is the only hue a word or tile carries; every other tone is ink, told apart by its icon and words.
+  const INK = { background: "var(--surface-inset)", color: "var(--text-standard)", mark: "var(--text-standard)" };
   const CATEGORICAL = {
-    blue: { background: "var(--surface-categorical-blue)", color: "var(--text-categorical-blue)", mark: "var(--icon-categorical-blue)" },
-    green: { background: "var(--surface-categorical-green)", color: "var(--text-categorical-green)", mark: "var(--icon-categorical-green)" },
-    amber: { background: "var(--surface-categorical-amber)", color: "var(--text-categorical-amber)", mark: "var(--icon-categorical-amber)" },
-    purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
+    green: { background: `color-mix(in srgb, ${FELT} 14%, var(--surface-panel))`, color: `color-mix(in srgb, ${FELT} 72%, var(--text-standard))`, mark: `color-mix(in srgb, ${FELT} 82%, var(--text-standard))` },
+    blue: INK, amber: INK, purple: INK,
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
   const Chip = ({ label, glyph, picture, pictures, title, tone }) => {
@@ -988,11 +990,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("section", { "data-buzz-ui": "", style: { display: "grid", gap: spaced ? "var(--space-2)" : "var(--space-1h)", minWidth: 0 } },
       label ? h("h3", { className: "text-caption text-subtle", style: { margin: 0, padding: "0 var(--space-control-inset)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)", fontWeight: "var(--type-weight-medium)" } },
         h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)", minWidth: 0 } },
-          tone === "attention" ? h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-amber)" } }) : null,
+          tone === "attention" ? h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: "var(--text-standard)" } }) : null,
           h("span", null, label)),
         count ? h("span", { className: "text-caption tabular-nums", style: { padding: "0 var(--space-1h)", borderRadius: "var(--radius-pill)",
-          background: tone === "attention" ? "var(--surface-categorical-amber)" : "var(--surface-panel)",
-          color: tone === "attention" ? "var(--text-categorical-amber)" : "var(--text-subtle)",
+          background: tone === "attention" ? "var(--surface-inset)" : "var(--surface-panel)",
+          color: tone === "attention" ? "var(--text-standard)" : "var(--text-subtle)",
           border: tone === "attention" ? undefined : "1px solid var(--border-standard)" } }, String(count)) : null) : null,
       h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: spaced ? "0.625rem" : "var(--space-1)" } }, ...each(children)));
 
@@ -1170,7 +1172,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("dd", { key: item.label, style: { margin: 0, minWidth: 0, display: "grid", gap: "var(--space-half)", justifyItems: "start" } },
           h("span", { className: "text-body-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1h)", minWidth: 0, overflowWrap: "anywhere" } },
             item.avatar ? h("span", { style: { flex: "none", display: "grid" } }, item.avatar) : null,
-            item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen }, h("span", { style: { whiteSpace: "normal", textAlign: "start" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
+            item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen, style: { minWidth: 0, maxWidth: "100%", height: "auto", flexShrink: 1 } }, h("span", { style: { whiteSpace: "normal", textAlign: "start", overflowWrap: "anywhere" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
             item.chip ? h(Chip, item.chip) : null),
           item.quote ? h("span", { className: "text-body-sm text-subtle", style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" } }, `“${item.quote}”`) : null,
           item.more ?? null,
@@ -1824,7 +1826,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
     style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
   }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
-    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-categorical-amber)" : "var(--text-navigation-unread)" } })),
+    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-standard)" : "var(--text-navigation-unread)" } })),
   Caption(detail));
 
   /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. `color` is the bar's
@@ -1847,15 +1849,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
   h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
 
-  /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
+  /** A small square for a place without its own icon: its first letter, on green or ink,
    * or its image when `src` is given. */
-  const TILE_TEXT = { blue: "var(--text-categorical-blue)", green: "var(--text-categorical-green)", purple: "var(--text-categorical-purple)", amber: "var(--text-categorical-amber)" };
-  const TILE_SURFACE = { blue: "var(--surface-categorical-blue)", green: "var(--surface-categorical-green)", purple: "var(--surface-categorical-purple)", amber: "var(--surface-categorical-amber)" };
   const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
     ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
     : h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: size, height: size,
       flex: "none", borderRadius: 4, fontSize: Math.round(size * 0.56), fontWeight: 600,
-      color: TILE_TEXT[color] ?? TILE_TEXT.blue, background: TILE_SURFACE[color] ?? TILE_SURFACE.blue } },
+      color: (CATEGORICAL[color] ?? INK).color, background: (CATEGORICAL[color] ?? INK).background } },
     ((String(label).match(/[A-Za-z0-9]/g) ?? ["?"])[0]).toUpperCase());
 
   /** A mark beside a label, as a section heading shows a provider: [logo] Claude. */
@@ -2470,12 +2470,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
-  // Colour carries meaning only: green is good or current, amber needs a person, blue is moving, red is wrong.
+  // Colour carries meaning only: green is good or current, ink needs a person, red is wrong, gray is at rest or under way.
   // Words always stand beside it, so nothing is told by colour alone.
   // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
   const SIGNAL = {
     good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
-    moving: { tone: "blue", glyph: "refresh" }, ready: { tone: "purple", glyph: "right" },
+    moving: { ...INK, mark: "var(--text-secondary)", glyph: "refresh" }, ready: { ...INK, mark: "var(--text-secondary)", glyph: "right" },
     bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", fill: "var(--border-danger)", glyph: "alert" },
     off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
   };
@@ -2489,12 +2489,25 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { "aria-hidden": true, style: { display: "grid", color: look.mark } }, busy ? icon(ICON.loader, 12, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph], 12)), children);
   };
 
-  /** Counts as one thin bar, split by state. Say the numbers in words beside it. */
-  const SplitBar = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
-    ...items.filter((item) => item.count > 0).map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).fill ?? signal(item.tone).mark } })));
+  // The website's bricks: Black 4 blue (#2F6FD0, its brand guide) when one went well, a soft red when it failed,
+  // so a bad week reads as a note and not an alarm. Ink needs a person, an outline is still going, and a low gray brick hasn't happened.
+  const BRICK = {
+    good: { background: BRICK_BLUE },
+    bad: { background: "color-mix(in srgb, var(--border-danger) 42%, var(--surface-panel))" },
+    moving: { background: `color-mix(in srgb, ${BRICK_BLUE} 16%, var(--surface-panel))`, boxShadow: `inset 0 0 0 1.5px ${BRICK_BLUE}` },
+    attention: { background: "var(--text-standard)" },
+    off: { background: "color-mix(in srgb, var(--text-secondary) 45%, var(--surface-panel))" },
+  };
+  const brick = (tone) => BRICK[tone] ?? BRICK.off;
+  const brickHeight = (tone) => (BRICK[tone] && tone !== "off" ? "100%" : "35%");
 
-  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out, and one state alone has no bar: there's nothing to compare. */
-  const SignalSummary = ({ label, items = [] }) => {
+  /** One brick for each thing counted (a goal's jobs), grouped by state: never a bar, which reads as progress. Say the numbers in words beside it. */
+  const Bricks = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: "3px" } },
+    ...items.flatMap((item) => Array.from({ length: Math.max(0, item.count) }, (_, i) => h("span", { key: `${item.label}:${i}`, style: { display: "flex", alignItems: "flex-end", width: "1.25rem", height: "1.25rem" } },
+      h("span", { style: { display: "block", width: "100%", height: brickHeight(item.tone), borderRadius: "4px", ...brick(item.tone) } })))));
+
+  /** How a whole list stands: a big count per state. A state at zero is left out. `bricks` draws one for each thing counted, so the colours match. */
+  const SignalSummary = ({ label, items = [], bricks = false }) => {
     const shown = items.filter((item) => item.count > 0);
     if (!shown.length) return null;
     return h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
@@ -2502,8 +2515,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { key: item.label, style: { display: "inline-flex", alignItems: "baseline", gap: "var(--space-2)" } },
           h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
           h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
-            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
-      shown.length > 1 ? h(SplitBar, { items: shown }) : null);
+            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: bricks ? "2px" : "var(--radius-pill)", ...(bricks ? brick(item.tone) : { background: signal(item.tone).mark }) } }), item.label)))),
+      bricks ? h(Bricks, { items: shown }) : null);
   };
 
   /** Something that needs this person, tinted so it's seen first. `mark` stands in for the tone's own icon (a tool's logo). */
@@ -2527,15 +2540,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0, display: "grid" } }, child)));
 
   const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
-  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `split`: how the things inside it stand (SplitBar's items); `action` is the one thing to do from here. */
-  const StatusCard = ({ mark, title, detail, status, split, action, onOpen }) =>
+  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `bricks`: how the things inside it stand (Bricks' items), with `foot`, one line about them; `action` is the one thing to do from here. */
+  const StatusCard = ({ mark, title, detail, status, bricks, foot, action, onOpen }) =>
     h("div", { "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column" } },
       h("button", { type: "button", onClick: onOpen, style: { flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-3)", minWidth: 0, padding: "var(--space-4)", paddingBottom: action ? "var(--space-2)" : "var(--space-4)", border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "start", cursor: "pointer" } },
         h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark, status),
         h("span", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0 } },
           h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
           detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null),
-        split ? h(SplitBar, { items: split }) : null),
+        bricks || foot ? h("span", { style: { display: "grid", gap: "var(--space-2)", marginTop: "auto", minWidth: 0 } }, bricks ? h(Bricks, { items: bricks }) : null,
+          foot ? h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, foot, h("span", { "aria-hidden": true, style: { display: "grid", flex: "none" } }, icon(ICON.right, 16))) : null) : null),
       action ? h("div", { style: { padding: "0 var(--space-4) var(--space-4)" } }, action) : null);
 
   /** A page about one thing: its mark, state and line across the top, with the one thing to do. `title` only when the page's bar doesn't already name it. */
@@ -2549,7 +2563,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
   const Change = ({ change }) => {
-    const color = change.tone === "good" ? "var(--icon-categorical-green)" : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const color = change.tone === "good" ? CATEGORICAL.green.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
     const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
     return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
       h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);
@@ -2568,7 +2582,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const plotDrawing = (plot, color, width = 2) => h("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": true, style: { position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible" } },
     h("path", { d: plot.area, fill: color, opacity: 0.12 }),
     h("path", { d: plot.line, fill: "none", stroke: color, strokeWidth: width, strokeLinecap: "round", strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" }));
-  const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)", boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
+  const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: BRICK_BLUE, boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
 
   /** A picture or tile with its state in the corner: who it is and how it's going, in one look. */
   const Marked = ({ tone = "off", label, busy = false, children }) => {
@@ -2579,22 +2593,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         busy ? icon(ICON.loader, 10, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph === "circleCheck" ? "check" : look.glyph], 10)));
   };
 
-  // Runs are the website's bricks: Black 4 blue (#2F6FD0, its brand guide) when one went well, a soft red when it failed,
-  // so a bad week reads as a note and not an alarm. One still going is a blue outline, not laid yet.
-  const BRICK = {
-    good: { background: "#2f6fd0" },
-    bad: { background: "color-mix(in srgb, var(--border-danger) 42%, var(--surface-panel))" },
-    moving: { background: "color-mix(in srgb, #2f6fd0 16%, var(--surface-panel))", boxShadow: "inset 0 0 0 1.5px #2f6fd0" },
-  };
-  /** A repeating thing's history as bars, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a short bar. */
+  /** A repeating thing's history as bricks, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a low one. */
   const RunStrip = ({ label, items = [], value, onChange }) => {
     if (items.length < 2) return null;
     return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
       h("div", { role: "group", "aria-label": label, style: { display: "flex", alignItems: "flex-end", gap: "3px", height: "1.5rem" } }, ...items.map((item) => {
-        const on = item.id === value, look = signal(item.tone);
+        const on = item.id === value;
         return h("button", { key: item.id, type: "button", title: item.label, "aria-label": item.label, "aria-pressed": on, onClick: () => onChange?.(item.id),
             style: { flex: "1 1 0", minWidth: 0, maxWidth: "2rem", height: "100%", padding: 0, border: 0, background: "transparent", display: "flex", alignItems: "flex-end", cursor: "pointer" } },
-          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: item.tone === "off" ? "35%" : "100%", borderRadius: "4px", background: look.fill ?? look.mark, ...BRICK[item.tone], opacity: value && !on ? 0.45 : 1 } }));
+          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: brickHeight(item.tone), borderRadius: "4px", ...brick(item.tone), opacity: value && !on ? 0.45 : 1 } }));
       })),
       h("p", { className: "m-0 text-caption text-subtle" }, label));
   };
@@ -2613,7 +2620,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { className: quiet ? "text-body text-subtle" : words ? "text-heading text-standard" : "text-title text-standard", style: { fontWeight: quiet ? undefined : 600, lineHeight: 1.15, overflowWrap: "anywhere" } }, value),
         h("span", { className: "text-caption text-subtle", style: { minHeight: "1.25rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 var(--space-1h)" } }, note ?? (change ? [h(Change, { key: "change", change }), h("span", { key: "than" }, change.than)] : null))),
       plot ? h("span", { style: { display: "block", marginTop: "auto", padding: "0 var(--space-4) var(--space-4)" } },
-        h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, "var(--icon-categorical-blue)"), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
+        h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, BRICK_BLUE), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
   };
 
   /** The one number a page is about, with how it moved and one quiet line under it. */
@@ -2635,7 +2642,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("span", { className: item.quiet ? "text-subtle" : "text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, item.label),
           h("span", { className: `tabular-nums whitespace-nowrap ${item.value === null ? "text-subtle" : "text-standard"}`, style: { fontWeight: item.value === null ? undefined : 500 } }, item.text)),
         h("span", { "aria-hidden": true, style: { display: "block", height: "6px", borderRadius: "var(--radius-pill)", background: "var(--surface-inset)", overflow: "hidden" } },
-          item.value > 0 && top ? h("span", { style: { display: "block", height: "100%", width: `max(${((item.value / top) * 100).toFixed(2)}%, 4px)`, borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)" } }) : null)))),
+          item.value > 0 && top ? h("span", { style: { display: "block", height: "100%", width: `max(${((item.value / top) * 100).toFixed(2)}%, 4px)`, borderRadius: "var(--radius-pill)", background: BRICK_BLUE } }) : null)))),
       items.length > show ? h("div", null, h(Button, { size: "sm", variant: "ghost", "aria-expanded": all, onClick: () => setAll(!all) }, all ? "Show fewer" : more(items.length))) : null);
   };
 
@@ -2661,7 +2668,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("div", { style: { flex: 1, minWidth: 0, display: "grid", gap: "var(--space-2)" } }, h("div", { tabIndex: 0, role: "group", "aria-label": `${label}. Use the left and right arrow keys to read each day.`, onPointerMove: point, onPointerDown: point, onPointerLeave: () => setAt(null), onKeyDown: keys, onBlur: () => setAt(null),
             style: { position: "relative", height: "11rem", cursor: "crosshair", touchAction: "pan-y" } },
           ...ticks.map((value) => h("span", { key: value, "aria-hidden": true, style: { position: "absolute", insetInline: 0, top: `${plot.y(value)}%`, borderTop: "1px solid var(--border-standard)" } })),
-          plotDrawing(plot, "var(--icon-categorical-blue)"),
+          plotDrawing(plot, BRICK_BLUE),
           seen ? h("span", { "aria-hidden": true, style: { position: "absolute", top: 0, bottom: 0, left: `${plot.x(at)}%`, borderInlineStart: "1px solid var(--text-secondary)", pointerEvents: "none" } }) : null,
           seen ? (seen.value === null ? null : plotDot(plot.x(at), plot.y(seen.value), 10)) : plotDot(plot.x(last), plot.y(points[last].value), 10),
           h("span", { role: "status", style: { position: "absolute", top: 0, left: `${at === null ? 0 : plot.x(at)}%`, transform: `translate(${at === null ? 0 : -plot.x(at)}%, -40%)`, pointerEvents: "none", zIndex: 1 } },
@@ -2676,7 +2683,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -9514,6 +9521,28 @@ const CHANNEL = /^[a-zA-Z0-9_-]{1,128}$/;
 const POST_KINDS = [9, 40002];
 const PRIVATE_TITLE = "Idea from a private chat";
 const errorText = (error) => error instanceof Error ? error.message : String(error);
+// Black 4 refuses an answer past its size limit instead of cutting it short. Long tickets get there before a full page does.
+const tooLarge = (error) => /result_too_large/.test(`${error?.code ?? ""}`) || /at most [\d,]+/.test(errorText(error)) && /characters/.test(errorText(error));
+const ROADMAP_PAGE = 150;
+/** One page of tickets from `offset`, asked for in smaller pieces when it's too much for one answer. `read(offset, limit)` asks once.
+ * `held.size` remembers what fitted, so the next read doesn't start by being refused again. */
+async function readRoadmapPage(read, offset = 0, held = {}, want = ROADMAP_PAGE) {
+  let size = Math.min(held.size ?? want, want), answer = null;
+  const items = [];
+  while (items.length < want) {
+    let next;
+    try { next = await read(offset + items.length, Math.min(size, want - items.length)); } catch (error) {
+      if (!tooLarge(error) || size <= 5) throw error;
+      size = held.size = Math.max(5, Math.floor(size / 2));
+      continue;
+    }
+    const rows = next?.items ?? [];
+    answer = next;
+    items.push(...rows.filter((row) => !items.some((kept) => kept.id === row.id)));
+    if (!next?.hasMore || !rows.length) break;
+  }
+  return { ...answer, items };
+}
 const columnName = (id) => COLUMNS.find((column) => column.id === id)?.label;
 const columnTone = (id) => COLUMNS.find((column) => column.id === id)?.tone ?? "neutral";
 const tag = (event, key) => event.tags.find(([name]) => name === key)?.[1];
@@ -11400,6 +11429,7 @@ function apply(ctx, mountWorkspace = null) {
     const [loadingMore, setLoadingMore] = useState(false);
     const searchRef = React.useRef(null);
     const sequence = React.useRef(0);
+    const pageSize = React.useRef({});
 
     const scopedBusinessId = isPortfolio
       ? (businessFilter === "all" ? undefined : businessFilter)
@@ -11414,7 +11444,7 @@ function apply(ctx, mountWorkspace = null) {
       ? target.viewer.toLowerCase()
       : null;
 
-    const buildArgs = React.useCallback((offset = 0) => ({
+    const buildArgs = React.useCallback((offset = 0, limit = ROADMAP_PAGE) => ({
       ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
       ...(quickFilter === "mine" && viewerKey ? { ownerPubkey: viewerKey } : {}),
       ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
@@ -11423,7 +11453,7 @@ function apply(ctx, mountWorkspace = null) {
       ...(quickFilter === "blockers" ? { kind: "blocker" } : {}),
       ...(quickFilter === "internal" && isStaff ? { visibility: "internal" } : {}),
       ...(query.trim() ? { query: query.trim() } : {}),
-      limit: 150,
+      limit,
       offset,
     }), [scopedBusinessId, quickFilter, viewerKey, isStaff, query]);
 
@@ -11431,7 +11461,7 @@ function apply(ctx, mountWorkspace = null) {
       if (!identity || (!isPortfolio && !scopedBusinessId)) return;
       const attempt = ++sequence.current;
       try {
-        const res = await bridge.call(identity, "list_roadmap_items", buildArgs(0));
+        const res = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)), 0, pageSize.current);
         if (attempt === sequence.current) {
           setData(res);
           setError("");
@@ -11458,7 +11488,7 @@ function apply(ctx, mountWorkspace = null) {
       if (!data?.hasMore || loadingMore || !identity) return;
       setLoadingMore(true);
       try {
-        const next = await bridge.call(identity, "list_roadmap_items", buildArgs(data.items.length));
+        const next = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)), data.items.length, pageSize.current);
         setData((prev) => prev ? {
           ...next,
           items: [...prev.items, ...(next.items ?? []).filter((row) => !prev.items.some((e) => e.id === row.id))],
@@ -11657,13 +11687,14 @@ function apply(ctx, mountWorkspace = null) {
                         : agentAssignee
                           ? h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" })
                           : undefined,
-                      meta: [
+                      // Under the title, where they wrap: beside it they left a long title no room.
+                      chips: [
                         showBizPill ? item.businessName : "",
                         item.kind !== "task" ? itemKindLabel(item.kind) : "",
-                        item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                        item.stage !== "done" && item.waitingOn !== "none" ? waitingLabel(item.waitingOn, "") : "",
                         humanOwner ? humanOwner.name : "",
                         agentAssignee ? agentAssignee.name : "",
-                      ].filter(Boolean).join(" · ") || undefined,
+                      ].filter(Boolean).map((label) => ({ label })),
                       onOpen: () => setSelected(item.id),
                     });
                   }))))

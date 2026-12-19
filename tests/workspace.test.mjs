@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
+import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -198,13 +197,13 @@ test("Team Agents opens Core's full roster from a chat or page only while that p
   assert.ok(row("page"));
   sim.switchTo(b,admin); await tick();
   const memberRows = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Roadmap", "You", "Team Agents", "How it works"]);
-  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "workspace", "workspace", "board", "workspace", "black4-agents", "how-agents-work"]);
+  assert.deepEqual(memberRows.map(r => r.props.label), ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
+  assert.deepEqual(memberRows.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "black4-agents", "how-agents-work"]);
   assert.ok(!card.actions.some(a => a.id === "tools"));
   assert.equal(scope.snapshot().current, null);
   sim.switchTo(b, null);
   const signedOut = card.component({ Row: "row" }).children.flat().filter(Boolean);
-  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "workspace", "workspace", "workspace", "board", "workspace", "how-agents-work"]);
+  assert.deepEqual(signedOut.map(r => r.props.destination.pageId), ["workspace", "workspace", "workspace", "reviews", "reports", "board", "how-agents-work"]);
   scope.dispose();
 });
 
@@ -671,16 +670,20 @@ test("every role in a business sees the same workspace, and nobody sees a busine
     assert.deepEqual(scope.snapshot().choices, []);
     scope.dispose();
   }
-  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Tools", "Data", "Company", "Roadmap", "You", "Team Agents", "How it works"]);
+  for (const rows of shown) assert.deepEqual(rows, ["Context", "Goals", "Jobs", "Reviews", "Reports", "Roadmap", "Team Agents", "How it works"]);
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [a] }, b.businessId), false);
   assert.equal(workspaceCanSee(null, a.businessId), false);
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
   assert.equal(workspaceCanSee(staff, b.businessId), true);
+  for (const tab of ["tools", "team", "data", "company", "you"]) {
+    assert.equal(workspaceCanSee(staff, b.businessId, tab), true, `staff: ${tab}`);
+    for (const role of roles) assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, ...role }] }, a.businessId, tab), false, `customer: ${tab}`);
+  }
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId), false);
 });
 
 test("the Business tools button and old Team pages open Tools, and every page Core links to exists", async () => {
-  const sim = harness(admin);
+  const sim = harness(staff);
   let page;
   const ctx = { ...sim.ctx,
     react: { createElement: (type, props, ...children) => ({ type, props, children }), useRef: v => ({ current: v }),
@@ -696,10 +699,38 @@ test("the Business tools button and old Team pages open Tools, and every page Co
   assert.equal(page.route.validate(old), true, "still open, or in Back, from before Tools replaced it");
   assert.deepEqual(shown(old), ["Tools", "tools", "tools"]);
   assert.deepEqual(shown(old), shown({ ...old, tab: "tools" }));
-  const source = await readFile(process.env.BLACK4_TEST_PLUGIN ?? new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
-  const linked = [...source.matchAll(/pageId: "workspace",\s*route: \{ version: 1, params: \{ tab: "([a-z]+)"/g)].map(match => match[1]);
-  assert.deepEqual(linked, ["tools"], "the Business tools button");
-  for (const tab of linked) assert.ok(page.route.validate({ tab }), tab);
+  const pages = [], webs = [], doors = { openPage: (params) => pages.push(params), openWeb: (url) => webs.push(url) };
+  openBusinessTools(staff, a.businessId, doors);
+  assert.deepEqual(pages, [{ tab: "tools", business: a.businessId }]);
+  assert.ok(page.route.validate(pages[0]));
+  openBusinessTools(admin, a.businessId, doors);
+  assert.equal(pages.length, 1, "Tools isn't out for customers yet");
+  assert.deepEqual(webs, [`https://app.black4.ai/integrations?businessId=${a.businessId}`]);
+  scope.dispose();
+});
+
+test("Money Map offers a customer no way into Tools or Data while they're held", () => {
+  const person = { kind: "customer", businesses: [{ ...a, role: "Admin", admin: true, permissions: ["business:view", "business:manage", "connections:view", "connections:manage"] }] };
+  assert.deepEqual(moneyMapLinks(person, a.businessId), { tools: { view: false, manage: false }, loading: false });
+  assert.equal(moneyMapLinks(staff, a.businessId).tools.view, true);
+});
+
+test("a customer who lands on a screen that isn't out yet is told so and sent to the web, and nothing of it is drawn", async () => {
+  const sim = harness(admin);
+  let page;
+  const ctx = { ...sim.ctx,
+    react: { createElement: (type, props, ...children) => ({ type, props, children }), useRef: v => ({ current: v }),
+      useMemo: f => f(), useCallback: f => f, useSyncExternalStore: (_, read) => read() },
+    pages: { register(p) { page = p; } }, panels: { register() {} }, effect() {} };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => undefined, call: async () => ({ businesses: [a,b] }), sections: { registerCard() {} } });
+  await tick();
+  assert.equal(scope.snapshot().current, a);
+  for (const tab of ["tools", "team", "data", "company", "you"]) {
+    const node = page.component({ route: { params: { tab, business: a.businessId } } });
+    assert.equal(node.props.title, "This screen isn’t in Buzz yet", tab);
+    assert.equal(node.props.action.children[0], "Open Black 4 on the web");
+  }
+  assert.equal(typeof page.component({ route: { params: { tab: "jobs", business: a.businessId } } }).type, "function");
   scope.dispose();
 });
 

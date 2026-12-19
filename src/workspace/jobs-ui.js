@@ -347,6 +347,10 @@ const JOBS_LAST_STATE = new Map();
 // The job someone left to read a review, with its Reviews list open, so Back finds that list as they left it.
 // Kept out here because opening a review drops the job screens, and Back builds them again.
 let leftForReview = null;
+// Where a job was scrolled to when someone opened one of its conversations. Buzz draws the panel again beside the
+// new conversation, so a job drawn within a few seconds opens where it was. Any other time it opens at its top.
+let leftForTalk = null;
+const JOB_TALK_MS = 10_000;
 
 function jobsReadRemembered(businessId) {
   if (!businessId) return null;
@@ -618,10 +622,6 @@ function jobsScreens(React, store, helpers = {}) {
     const [logBody, setLogBody] = React.useState("");
     const [pendingThread, setPendingThread] = React.useState(null);
     const [logLinkUrl, setLogLinkUrl] = React.useState("");
-    const [resolving, setResolving] = React.useState(null); // { id, body, kind, threadUrl }
-    const [resolveNote, setResolveNote] = React.useState("");
-    const [recentResolved, setRecentResolved] = React.useState(null); // { item, note }
-    const [showResolved, setShowResolved] = React.useState(false);
     const [expandedRun, setExpandedRun] = React.useState(null);
     const [picked, setPicked] = React.useState(null); // the run picked from its bars
     const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
@@ -636,8 +636,10 @@ function jobsScreens(React, store, helpers = {}) {
     const restore = React.useRef(cameBack);
     const [reviewsOpen, setReviewsOpen] = React.useState(Boolean(cameBack));
     const [showBrief, setShowBrief] = React.useState(false);
-    const [allThreads, setAllThreads] = React.useState(false);
-    const [allQuestions, setAllQuestions] = React.useState(false);
+    const [talked] = React.useState(() => (leftForTalk?.businessId === businessId && leftForTalk.jobId === jobId && Date.now() - leftForTalk.at < JOB_TALK_MS ? leftForTalk : null));
+    const keepTalk = React.useRef(talked);
+    const place = React.useMemo(() => ({ top: talked?.jobId === jobId ? talked.top : 0 }), [businessId, jobId]);
+    const [allThreads, setAllThreads] = React.useState(Boolean(talked?.all));
     // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
     const [activePane, setActivePane] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -649,7 +651,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
-    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || (resolving && resolveNote.trim()) || adding.trim()));
+    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
 
@@ -663,13 +665,9 @@ function jobsScreens(React, store, helpers = {}) {
       setLogBody("");
       setLogLinkUrl("");
       setAdding("");
-      setResolving(null);
-      setResolveNote("");
-      setRecentResolved(null);
-      setShowResolved(false);
       setShowBrief(false);
-      setAllThreads(false);
-      setAllQuestions(false);
+      setAllThreads(Boolean(keepTalk.current?.all));
+      keepTalk.current = null;
       setExpandedRun(null);
       setPicked(null);
       setOpenNote(null);
@@ -742,6 +740,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (!target?.channelId) return;
       const seq = ++navReqRef.current;
       setNavFailure(null);
+      leftForTalk = { businessId, jobId, top: place.top, all: allThreads, at: Date.now() };
       const jobPanelUrl = businessId && jobId
         ? panelUrlFor({ tab: "jobs", businessId, params: { job: jobId, ...(fromGoal ? { from: fromGoal } : {}) } })
         : null;
@@ -892,51 +891,6 @@ function jobsScreens(React, store, helpers = {}) {
         setBusy(false);
       }
     };
-    const reopenQuestion = async (item) => {
-      if (!item?.body) return;
-      setBusy(true);
-      setError("");
-      try {
-        await store.recordActivity(businessId, jobId, {
-          updateKind: item.kind === "blocker" ? "blocker" : "question",
-          body: item.body,
-          ...(item.threadUrl ? { threadUrl: item.threadUrl } : {}),
-        });
-        setRecentResolved(null);
-        toast?.({ message: "Reopened open question." });
-      } catch (err) {
-        setError(String(err?.message ?? err ?? "Black 4 couldn't reopen that item."));
-      } finally {
-        setBusy(false);
-      }
-    };
-    const confirmResolve = async (event) => {
-      event?.preventDefault?.();
-      if (!resolving?.id) return;
-      setBusy(true);
-      setError("");
-      const target = resolving;
-      const note = resolveNote.trim();
-      try {
-        await store.recordActivity(businessId, jobId, {
-          resolveUpdateId: target.id,
-          ...(note ? { updateKind: "decision", body: `Resolved: ${target.body} — ${note}` } : {}),
-          ...(target.threadUrl ? { threadUrl: target.threadUrl } : {}),
-        });
-        setResolving(null);
-        setResolveNote("");
-        setRecentResolved({ item: target, note });
-        const short = target.body.length > 56 ? `${target.body.slice(0, 55)}…` : target.body;
-        toast?.({
-          message: `Resolved: ${short}`,
-          action: { label: "Reopen", onClick: () => void reopenQuestion(target) },
-        });
-      } catch (err) {
-        setError(String(err?.message ?? err ?? "Black 4 couldn't resolve that item."));
-      } finally {
-        setBusy(false);
-      }
-    };
     const doGraduate = async () => {
       setBusy(true);
       setError("");
@@ -1065,14 +1019,12 @@ function jobsScreens(React, store, helpers = {}) {
 
     const missing = workMissingSkills(job);
     const skills = Array.isArray(job.skills) ? job.skills : [];
-    const openQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && !u.resolvedAt);
-    const shownQuestions = allQuestions || openQuestions.length <= 2 ? openQuestions : [...openQuestions].sort((a, b) => (b.kind === "blocker") - (a.kind === "blocker")).slice(0, 2);
-    const resolvedQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && Boolean(u.resolvedAt));
-    const activity = updates.filter(u => u.kind !== "question" && u.kind !== "blocker");
+    // Every update is told in order. A question or a problem is answered in its conversation, not here.
+    const activity = updates;
     const recent = activity.slice(0, 1);
     const timeline = activity.slice(1);
     const jobChannels = workJobChannels(threads, channel, session).filter((entry) => entry.name);
-    const suggestions = isProject && !fullState.error && !linkDraft && !logging && !resolving && !busy && !pendingThread
+    const suggestions = isProject && !fullState.error && !linkDraft && !logging && !busy && !pendingThread
       ? workProjectSuggestions(fullState.data, goalsData, businessId, jobId) : [];
     const threadSubtitle = item => {
       // Its last words, so the list says what each is about before anyone opens one.
@@ -1278,7 +1230,7 @@ function jobsScreens(React, store, helpers = {}) {
     const pickedRun = historyRuns.find((run) => run.id === picked) ?? null;
     const shownRun = pickedRun ?? (newestRun && !failedIsAll && !(latest && newestRun.reviewIds?.includes(latest.id)) ? newestRun : null);
     const olderRuns = runs.filter((run) => run !== newestRun);
-    const historyCount = timeline.length + olderRuns.length + resolvedQuestions.length;
+    const historyCount = timeline.length + olderRuns.length;
     const nothingYet = Boolean(isProject && full && !done && !fullState.loading && !fullState.error && !logging
       && !updates.length && !resolvedThreads.length && !links.length && !jobRev.items.length && !reports.count && !runs.length);
     const linkButton = quickLink && quickLink !== pendingThread && !nothingYet
@@ -1420,8 +1372,6 @@ function jobsScreens(React, store, helpers = {}) {
                 { id: "moving", label: "Progress" },
                 { id: "decision", label: "A decision" },
                 { id: "shipped", label: "Finished work" },
-                { id: "question", label: "A question" },
-                { id: "blocker", label: "A problem" },
               ],
             }) }),
             h(ui.Actions, null,
@@ -1433,55 +1383,8 @@ function jobsScreens(React, store, helpers = {}) {
             detail: `It won't run until ${missing.map((skill) => skill.name).join(", ")} ${missing.length === 1 ? "is" : "are"} on${missing.some((skill) => skill.missing?.length) ? ` (waiting on ${[...new Set(missing.flatMap((skill) => skill.missing ?? []))].join(", ")})` : ""}.`,
             action: h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills") })
         : null,
-      isProject && blocked && !openQuestions.length ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
+      isProject && blocked ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
         action: h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => change("active") }, "No longer stuck") }) : null,
-      // Open questions & blockers: full-width cards with actions cleanly below the text,
-      // resolved ones fold with the history below.
-      (openQuestions.length > 0 || resolving || recentResolved)
-        ? h(ui.Stack, { gap: 2 },
-            recentResolved
-              ? h(ui.QuietLine, { glyph: "circleCheck" },
-                  `Answered: ${jobsNoteLine(recentResolved.item.body, 80).line}`,
-                  " ",
-                  h(ui.Button, { size: "text", variant: "link", disabled: busy, onClick: () => void reopenQuestion(recentResolved.item) }, "Reopen"))
-              : null,
-            resolving
-              ? h(ui.Notice, { title: resolving.kind === "blocker" ? "Is this sorted out?" : "Is this answered?" },
-                  ui.Line(jobsNoteLine(resolving.body, 220).line),
-                  h(ui.TextField, {
-                    label: resolving.kind === "blocker" ? "What fixed it" : "Your answer",
-                    optional: true,
-                    rows: 1,
-                    maxLength: 500,
-                    value: resolveNote,
-                    onChange: setResolveNote,
-                    disabled: busy,
-                  }),
-                  h(ui.Actions, null,
-                    h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmResolve }, "Save"),
-                    h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(null); setResolveNote(""); } }, "Cancel")))
-              : null,
-            openQuestions.length > 0
-              ? h(ui.Stack, { gap: 2 },
-                  ...shownQuestions.map((u) => {
-                    const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
-                    const note = jobsNoteLine(u.body, 220);
-                    const open = openNote === u.id;
-                    return h(React.Fragment, { key: u.id },
-                      h(ui.Callout, {
-                        eyebrow: u.kind === "blocker" ? "Problem" : "Needs your answer",
-                        title: note.line,
-                        detail: [u.agent, uThread?.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
-                        action: h(ui.Actions, null,
-                          h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, u.kind === "blocker" ? "Sorted" : "Answer"),
-                          uThread ? h(ui.Button, { key: "thread", size: "sm", variant: "ghost", onClick: () => openThreadOrEmbed(uThread) }, uThread.label || "Thread") : null,
-                          note.more ? h(ui.Button, { key: "note", size: "sm", variant: "ghost", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Show less" : "Show more") : null),
-                      }),
-                      open ? h(ui.ContextBox, { label: u.kind === "blocker" ? "The whole problem" : "The whole question" }, fullNote(jobsWithoutIds(u.body), session)) : null);
-                  }),
-                  shownQuestions.length < openQuestions.length ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllQuestions(true) }, `Show all ${openQuestions.length} open questions and problems`)) : null)
-              : null)
-        : null,
       quickLink && quickLink === pendingThread
         ? h(ui.Notice, { title: "Add this conversation to " + job.name + "?" },
             ui.Line("Everyone who can see this job will see a link to it."),
@@ -1532,21 +1435,10 @@ function jobsScreens(React, store, helpers = {}) {
       linkButton,
       // Everything older in one place, closed until someone wants it.
       historyCount
-        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock", defaultOpen: showResolved },
+        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock" },
             h(ui.Stack, { gap: 4 },
               timeline.length ? h(ui.ListGroup, { label: "Earlier updates" }, ...timeline.map(activityRow)) : null,
-              olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null,
-              resolvedQuestions.length ? h(ui.ListGroup, { label: "Answered questions" },
-                ...resolvedQuestions.slice(0, 10).map((u) => h(ui.ItemCard, {
-                  key: u.id,
-                  glyph: "check",
-                  tone: "green",
-                  title: jobsNoteLine(u.body, 220).line,
-                  meta: [u.agent, workAgo(u.resolvedAt ?? u.createdAt, now())].filter(Boolean).join(" · "),
-                  actions: [
-                    h(ui.Button, { key: "reopen", size: "sm", variant: "ghost", disabled: busy, onClick: () => void reopenQuestion(u) }, "Ask again"),
-                  ],
-                }))) : null))
+              olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null))
         : null,
       links.length > 0
         ? (() => {
@@ -1617,7 +1509,7 @@ function jobsScreens(React, store, helpers = {}) {
     }
 
     return h(ui.Subview, { header },
-      h(ui.PanelBody, { narrow: !compact }, briefContent));
+      h(ui.PanelBody, { narrow: !compact, place }, briefContent));
   }
 
   // ---- New job --------------------------------------------------------------------
@@ -1992,7 +1884,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Counts what the tiles count: paused and finished jobs are folded away below.
     const mineCount = goalJobs.filter((job) => job.mine === true && !["paused", "done"].includes(job.status)).length;
     const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
-    const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing) }) : null;
+    const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: true }) : null;
     const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
     const whose = knowsMine ? h(ui.FilterPills, {

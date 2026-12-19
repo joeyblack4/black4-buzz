@@ -671,15 +671,17 @@ test("Core provides black4App for both customer and staff accounts, routes call_
 
     await assert.rejects(handle.call("get_money_map", { businessId: "biz_larkfield" }), { code: "forbidden" });
 
-    // openWorkspace navigates to workspace page for the active business.
-    assert.equal(handle.openWorkspace({ tab: "tools" }), true);
+    // openWorkspace navigates to workspace page for the active business. Tools is still for Black 4 staff only.
+    const tab = kind === "staff" ? "tools" : "jobs";
+    if (kind !== "staff") for (const held of ["tools", "team", "data", "company", "you"]) assert.equal(handle.openWorkspace({ tab: held }), false, held);
+    assert.equal(handle.openWorkspace({ tab }), true);
     assert.equal(core.openedNav.length, 1);
     assert.deepEqual(core.openedNav[0], {
       version: 1,
       kind: "page",
       pluginId: "ai.black4",
       pageId: "workspace",
-      route: { version: 1, params: { tab: "tools", business: "biz_larkfield" } },
+      route: { version: 1, params: { tab, business: "biz_larkfield" } },
     });
 
     // Stopping Core invalidates active() and rejects subsequent calls.
@@ -701,11 +703,11 @@ test("Core openWorkspace opens side panel beside active conversation when availa
   t.after(() => handle.dispose());
   await until(() => handle.active() && handle.snapshot().activeBusinessId === "biz_northwind", { what: "customer ready" });
 
-  assert.equal(handle.openWorkspace({ tab: "data", item: "rev-metric" }), true);
+  assert.equal(handle.openWorkspace({ tab: "context", item: "rev-metric" }), true);
   assert.equal(core.openedPanels.length, 1);
   assert.equal(core.openedPanels[0].channelId, "chan-general");
   assert.equal(core.openedPanels[0].rootId, "root-123");
-  assert.equal(core.openedPanels[0].target, "https://app.black4.ai/buzz-workspace?item=rev-metric&tab=data&business=biz_northwind");
+  assert.equal(core.openedPanels[0].target, "https://app.black4.ai/buzz-workspace?item=rev-metric&tab=context&business=biz_northwind");
   assert.equal(core.openedNav.length, 0);
 
   // Non-ai.black4 pluginOwner does not expose black4App.

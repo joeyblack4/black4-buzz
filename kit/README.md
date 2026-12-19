@@ -90,7 +90,7 @@ is.
 | `Accordion` | `Accordion` (form) items in a `SettingsGroup` | Several questions in one card, any open. |
 | `RosterTable` | Diffs' card, as `ChangeTable` | Column heads in the caption role, a row per entry, each cell a kit part (an agent with its portrait, chips, an action). |
 | `InfoCard` (`number`, `lead`, `tone`), `Chip` (`tone`) | Diffs' card; `ValueChip` on Buzz's categorical pairs (`--surface-categorical-*`, `--text-categorical-*`) | A numbered step with a tinted glyph tile; a tinted chip where colour carries meaning. |
-| `SignalPill`, `SignalSummary`, `SplitBar`, `Callout` | Buzz's categorical pairs | A state in a word; a list's states as big counts over one split bar, or the bar alone in a card; the thing that needs this person. Tones: `good`, `attention`, `moving`, `ready`, `bad`, `off`. |
+| `SignalPill`, `SignalSummary`, `Bricks`, `Callout` | Felt green, ink and grays; bricks from the website | A state in a word; a list's states as big counts, with `bricks` one for each thing counted, or the bricks alone in a card; the thing that needs this person. Tones: `good`, `attention`, `moving`, `ready`, `bad`, `off`. |
 | `CardGrid`, `StatusCard`, `StatusHeader` | Buzz's container radius and panel surface | Cards side by side (two beside a conversation); one thing with its logo, state and action; the same across the top of its page. |
 | `Marked`, `RunStrip` | Buzz's avatar status; Buzz has no charts | A picture with its state in the corner; a repeating job's runs as bars to pick from, what didn't happen drawn short. |
 | `BarList` | None: Buzz has no charts | One figure split by what it's made of, biggest first, one colour, each with its value in words. |

@@ -1,4 +1,4 @@
-// ---- Black 4 Jobs at a glance: a job's state as one mark and word, a list's as counts, a run as a bar ----
+// ---- Black 4 Jobs at a glance: a job's state as one mark and word, a list's as counts, a run as a brick ----
 // Pure. Colour carries meaning only: green went well, amber needs a person, blue is moving, red failed, gray is at rest.
 
 const JOB_LOOKS = Object.freeze({
@@ -29,11 +29,12 @@ export function jobsStanding(jobs) {
     { tone: "good", label: "on time", count: count.good }, { tone: "ready", label: "not run yet", count: count.waiting }];
 }
 
-/** A goal's card: how its jobs stand, never whether the goal itself is being met (Black 4 doesn't measure that). */
+/** A goal's card: how its jobs stand, never whether the goal itself is being met (Black 4 doesn't measure that).
+ * `bricks`: one for each job under way. `foot`: what opening the card shows. */
 export function goalLook(goal) {
-  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [], split = jobsStanding(jobs), under = split.reduce((sum, item) => sum + item.count, 0), need = split[0].count;
-  return { split, ...(need ? { tone: "attention", label: need === 1 ? "1 job needs a look" : `${need} jobs need a look` }
-    : under ? { tone: split[3].count ? "off" : "good", label: `${under} ${under === 1 ? "job" : "jobs"}` } : { tone: "off", label: workGoalSummary(goal) }) };
+  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [], bricks = jobsStanding(jobs).filter((item) => item.count), under = bricks.reduce((sum, item) => sum + item.count, 0);
+  const need = bricks.find((item) => item.tone === "attention")?.count ?? 0;
+  return { need, bricks, label: need ? (need === 1 ? "1 job needs a look" : `${need} jobs need a look`) : "", foot: under ? (jobs.length === 1 ? "See its job" : `See its ${jobs.length} jobs`) : workGoalSummary(goal) };
 }
 
 const JOB_RUN_TONES = Object.freeze({ ok: "good", working: "moving", warning: "attention", down: "bad" });

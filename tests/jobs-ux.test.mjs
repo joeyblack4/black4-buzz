@@ -53,7 +53,8 @@ function screen(jobs, { details = {}, reviews = [], compact = true, params = {},
   const work = { subscribe: none, goals: () => ({ data: { goals: [], unlinkedJobs: jobs } }), skills: () => ({ data: null }), agents: () => ({ data: null }),
     job: (_, id) => ({ data: details[id] ?? null }), loadGoals: done, loadSkills: done, loadJob: done, loadAgents: done };
   const opened = [];
-  const { JobsView } = jobsScreens(React, work, { reviewsStore: { subscribe: none, load: done, stateOf: () => ({ loaded: true, reviews }) }, openCoreReview: (url, id) => opened.push(id), ...helpers });
+  const build = () => jobsScreens(React, work, { reviewsStore: { subscribe: none, load: done, stateOf: () => ({ loaded: true, reviews }) }, openCoreReview: (url, id) => opened.push(id), ...helpers }).JobsView;
+  let JobsView = build();
   const expand = (node, path) => {
     if (Array.isArray(node)) return node.map((kid, i) => expand(kid, `${path}/${kid?.props?.key ?? i}`));
     if (!node || typeof node !== "object") return node;
@@ -66,7 +67,8 @@ function screen(jobs, { details = {}, reviews = [], compact = true, params = {},
     return expand(drawn, key);
   };
   const draw = () => expand(h(JobsView, { businessId, params, compact, openTab() {} }), "root");
-  return { draw, opened };
+  return { draw, opened, // Opening a review drops these screens, and Back builds them again, as part.js does.
+    leave: () => { slots.clear(); JobsView = build(); } };
 }
 const text = (node) => Array.isArray(node) ? node.map(text).join(" ") : node && typeof node === "object" ? text(node.children) : node === null || node === undefined || node === false || node === true ? "" : String(node);
 const words = (node) => text(node).replace(/\s+/g, " ").trim();
@@ -216,6 +218,49 @@ test("a job whose reviews are all decided still shows them", () => {
   assert.match(words(view.draw()), /Decided 1 Old titles /);
   press(view.draw(), "Old titles");
   assert.deepEqual(view.opened, ["rv_3"]);
+});
+
+test("going back from a review finds the job's list as it was left, once", () => {
+  const row = (id, title, pendingDecisions, pendingExecution, jobId = "a") => ({ id, title, pendingDecisions, pendingExecution, job: { id: jobId }, updatedAt: "2026-12-13T00:00:00Z" });
+  const decided = [1, 2, 3, 4, 5, 6, 7].map((n) => row(`rv_d${n}`, `Old title ${n}`, 0, 0));
+  const reviews = [row("rv_1", "Publish the menu", 1, 0), ...decided, row("rv_b1", "Send the newsletter", 1, 0, "b"), row("rv_b2", "Old newsletter", 0, 0, "b")];
+  const blank = (id) => ({ job: job(id, "recurring"), links: [], threads: [], updates: [], runs: [] });
+  const params = { job: "a" };
+  const view = screen([job("a", "recurring"), job("b", "recurring")], { params, details: { a: blank("a"), b: blank("b") }, reviews });
+  press(view.draw(), "Reviews");
+  press(view.draw(), "Decided · 7");
+  press(view.draw(), "Show all 7");
+  press(view.draw(), "Old title 7");
+  assert.deepEqual(view.opened, ["rv_d7"]);
+
+  view.leave(); view.draw();
+  assert.match(words(view.draw()), /To decide · 1 Decided · 7 Old title 1 .*Old title 7/, "the same tab, with every row still shown");
+
+  view.leave(); view.draw();
+  assert.doesNotMatch(words(view.draw()), /Decided · 7/, "opened again later, it starts folded");
+
+  // A review opened from a job says nothing about another job.
+  press(view.draw(), "Reviews");
+  press(view.draw(), "Decided · 7");
+  press(view.draw(), "Old title 1");
+  view.leave(); params.job = "b"; view.draw();
+  assert.match(words(view.draw()), /Reviews 1 to decide/);
+  assert.doesNotMatch(words(view.draw()), /Decided · 1/, "the other job starts folded");
+  view.leave(); params.job = "a"; view.draw();
+  assert.doesNotMatch(words(view.draw()), /Decided · 7/);
+
+  // Latest work opens a review too: a folded list stays folded, an open one stays open.
+  press(view.draw(), "Publish the menu");
+  view.leave(); view.draw();
+  assert.doesNotMatch(words(view.draw()), /Decided · 7/);
+  press(view.draw(), "Reviews");
+  press(view.draw(), "Publish the menu");
+  view.leave(); view.draw();
+  assert.match(words(view.draw()), /To decide · 1 Decided · 7 Publish the menu/);
+  press(view.draw(), "Reviews"); // folded by hand after coming back
+  press(view.draw(), "Publish the menu");
+  view.leave(); view.draw();
+  assert.doesNotMatch(words(view.draw()), /Decided · 7/);
 });
 
 test("a job left open shows new reviews and decisions without reopening it", async (t) => {

@@ -24767,6 +24767,10 @@ export function jobsRunRowInfo(run, businessId, nowMs = Date.now(), { agentName 
 // Buzz channel and hitting Back returns to the exact job they were working on.
 const JOBS_LAST_STATE = new Map();
 
+// The job someone left to read a review, with its Reviews list open, so Back finds that list as they left it.
+// Kept out here because opening a review drops the job screens, and Back builds them again.
+let leftForReview = null;
+
 function jobsReadRemembered(businessId) {
   if (!businessId) return null;
   if (JOBS_LAST_STATE.has(businessId)) return JOBS_LAST_STATE.get(businessId);
@@ -25046,6 +25050,14 @@ function jobsScreens(React, store, helpers = {}) {
     const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
     const [allReviews, setAllReviews] = React.useState(false);
     const [reviewLane, setReviewLane] = React.useState(null); // null: the first list with anything in it
+    // Used once: a job opened any other way starts with its reviews folded.
+    const [cameBack] = React.useState(() => {
+      const left = leftForReview;
+      leftForReview = null;
+      return left?.businessId === businessId && left.jobId === jobId ? left : null;
+    });
+    const restore = React.useRef(cameBack);
+    const [reviewsOpen, setReviewsOpen] = React.useState(Boolean(cameBack));
     const [showBrief, setShowBrief] = React.useState(false);
     const [allThreads, setAllThreads] = React.useState(false);
     const [allQuestions, setAllQuestions] = React.useState(false);
@@ -25084,8 +25096,9 @@ function jobsScreens(React, store, helpers = {}) {
       setExpandedRun(null);
       setPicked(null);
       setOpenNote(null);
-      setAllReviews(false);
-      setReviewLane(null);
+      setAllReviews(restore.current?.all ?? false);
+      setReviewLane(restore.current?.lane ?? null);
+      restore.current = null;
       const pane = compact ? null : jobsReadRemembered(businessId)?.pane;
       setActivePane(pane?.jobId === jobId ? { kind: "thread", key: pane.key } : null);
       setNavFailure(null);
@@ -25568,6 +25581,7 @@ function jobsScreens(React, store, helpers = {}) {
     };
     const openReview = (rev) => {
       if (!rev?.id) return;
+      leftForReview = reviewsOpen ? { businessId, jobId, lane: reviewLane, all: allReviews } : null;
       const url = rev.reviewUrl || `${WORK_ORIGIN}/r/${encodeURIComponent(rev.id)}`;
       if (helpers.openCoreReview) void helpers.openCoreReview(url, rev.id, businessId, { id: job.id, name: job.name });
       else openTab?.("reviews", { businessId, params: { asset: rev.id, job: job.id } });
@@ -25607,7 +25621,7 @@ function jobsScreens(React, store, helpers = {}) {
     ].filter((entry) => entry.reviews.length);
     const shownLane = reviewLanes.find((entry) => entry.value === reviewLane) ?? reviewLanes[0];
     // One line, closed: a job says where the work stands, and Reviews is where decisions are made (Rocha, 2026-12-16).
-    const reviewsSection = shownLane ? h(ui.Disclosure, { key: "reviews", title: "Reviews", glyph: "decisions",
+    const reviewsSection = shownLane ? h(ui.Disclosure, { key: "reviews", title: "Reviews", glyph: "decisions", defaultOpen: reviewsOpen, onToggle: setReviewsOpen,
         summary: [waiting.length ? `${jobRev.waiting || waiting.length} to decide` : "", inMotionReviews.length ? `${inMotionReviews.length} not finished` : "",
           !waiting.length && !inMotionReviews.length ? `${decidedReviews.length} decided` : ""].filter(Boolean).join(" · ") },
       h(ui.Stack, { gap: 3 },

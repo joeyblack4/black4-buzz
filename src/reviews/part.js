@@ -129,7 +129,11 @@ function reviewsPart(ctx, bridge, services = {}) {
   // What was decided and what was set aside, for the business on screen.
   const past = reviewPast(bridge.call);
   const { usePast, PastFilters, PastList } = reviewPastScreens(React, past, { ui, rowTile: screens.rowTile });
-  const offPast = [store.onDecided(() => past.stale()), store.onShelf(({ assetId, shelved }) => (shelved ? past.stale() : past.unshelved(assetId)))];
+  const offPast = [store.onDecided(() => past.stale()), store.onShelf(({ assetId, shelved }) => {
+    if (shelved) return past.stale();
+    past.unshelved(assetId);
+    void bridge.queue.refresh();
+  })];
   const refresh = () => { past.stale(); return bridge.queue.refresh(); };
   const laneOf = (value) => (value === "follow" || reviewIsPast(value) ? value : "decide");
   const disposers = [];
@@ -345,26 +349,32 @@ function reviewsPart(ctx, bridge, services = {}) {
   const readingOf = (key) => (readings[key] ??= {});
   // The decision open in each business's own Reviews, so Back from its job or a conversation returns to it.
   const lastOpen = new Map();
+  // A history visit owns its selection. Two visits to the same link can be on different decisions.
+  const selections = new Map();
   const stillWaiting = (entry) => entry && reviewOrder(store.scopedQueue({ businessId: entry.businessId })).some((row) => row.assetId === entry.assetId && row.key === entry.itemKey) ? entry : null;
-  function ReviewsPage({ navigation: pageNavigation, workspaceBusiness, params: workspaceParams, registerCommands } = {}) {
+  function ReviewsPage({ navigation: pageNavigation, reviewVisit, workspaceBusiness, params: workspaceParams, registerCommands } = {}) {
     const { link, queue: fullQueue, error, retry } = useQueue();
     const shared = useView();
     const locked = workspaceBusiness?.businessId;
     const queue = locked ? store.scopedQueue({ businessId: locked }) : fullQueue;
-    const [local, setLocal] = React.useState(() => workspaceParams?.asset
-      ? { businessId: locked, assetId: workspaceParams.asset, itemKey: workspaceParams.item } : stillWaiting(lastOpen.get(locked)));
+    const params = locked ? workspaceParams : pageNavigation?.target?.route?.params;
+    const visitId = locked ? reviewVisit : pageNavigation?.entryId;
+    const visitKey = visitId && params?.asset
+      ? JSON.stringify([visitId, locked, params.business, params.asset, params.item]) : null;
+    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item };
+    const [local, setLocal] = React.useState(() => workspaceParams?.asset ? linkedEntry() : stillWaiting(lastOpen.get(locked)));
     if (locked && local) lastOpen.set(locked, local);
     // Inside a business too: a link to one decision, or Full view from the panel, opens it across the whole page.
     const [wide, setWide] = React.useState(!!workspaceParams?.asset);
     const setFocus = (focus) => (locked ? setWide(focus) : setView({ focus }));
     const current = locked ? { ...shared, filter: locked, entry: local, focus: !!local && wide } : shared;
     // Opened from a sidebar row or a notification: its business, or its item.
-    const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
-      if (!params || typeof params !== "object") return;
-      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry,
+      if (locked || !params || typeof params !== "object") return;
+      const entry = params.asset ? linkedEntry() : view.entry;
+      setView({ filter: selections.has(visitKey) ? entry.businessId : params.business ?? null, entry,
         ...(params.asset ? { focus: true } : {}) });
-    }, [pageNavigation?.entryId]);
+    }, [pageNavigation?.entryId, visitKey]);
     // To decide or Follow-up. Switching the list leaves the open item alone.
     const [lane, setLane] = React.useState(laneOf(workspaceParams?.lane));
     // Split shows the list first on a small screen. Auto-previewing the first
@@ -373,7 +383,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     const focused = !!current.entry && current.focus === true;
     const showing = !!current.entry && (opened || focused);
     const [unsaved, setUnsaved] = React.useState(false);
-    const setEntry = (entry) => locked ? setLocal(entry) : setView({ entry });
+    const setEntry = (entry) => {
+      if (visitKey) {
+        selections.delete(visitKey);
+        if (entry?.assetId) selections.set(visitKey, { businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.itemKey });
+        if (selections.size > 100) selections.delete(selections.keys().next().value);
+      }
+      if (locked) setLocal(entry);
+      else setView({ entry });
+    };
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
     const picks = usePicks(work.order);
@@ -809,6 +827,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       jobs.reset();
       jobDetails.reset();
       lastOpen.clear();
+      selections.clear();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });
       placed = { host: null, filter: null };

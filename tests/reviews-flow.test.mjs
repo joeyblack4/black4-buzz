@@ -862,6 +862,40 @@ test("focus: a link to one decision opens it across the whole page; Show list br
   assert.ok(list(view), "Show list brings the queue back");
 });
 
+test("Back restores the decision reached with Next, while a fresh visit opens the original link", async (t) => {
+  const a = await app(t);
+  const params = { business: "business-crumb", asset: "rv_bakery", item: "hero" };
+  const visit = (entryId) => a.expand({ type: a.registered.page.component,
+    props: { navigation: { entryId, target: { route: { version: 1, params } } } }, children: [] });
+  await settle();
+  visit("one"); await settle(); await settle();
+  a.page(); await settle();
+  const first = visit("one");
+  assert.match(a.label(first), /Change the hero\?/);
+  a.button(first, "Next decision (J)").props.onClick();
+  assert.match(a.label(a.page()), /Change the price\?/);
+  visit("two"); await settle();
+  assert.match(a.label(a.page()), /Change the hero\?/);
+  visit("one"); await settle();
+  assert.match(a.label(a.page()), /Change the price\?/);
+  assert.deepEqual(decided(a), []);
+});
+
+test("a missing linked decision cannot offer approval of the first one instead", async (t) => {
+  const a = await app(t);
+  const panel = await a.shown(LINK.replace("item=hero", "item=removed"));
+  assert.match(a.label(panel), /This decision is no longer available/);
+  assert.equal(a.button(panel, "Approve"), null);
+});
+
+test("the shelf action names the whole review before a click", async (t) => {
+  const a = await app(t, { reviews: { shelf: true } });
+  const panel = await a.shown();
+  assert.ok(a.button(panel, "Shelve whole review"));
+  assert.equal(a.button(panel, "Shelve"), null);
+  assert.equal(a.reviews.calls.some(c => c.name === "shelve_review"), false);
+});
+
 test("focus inside a business: a link to one decision takes the whole page, and the list can be hidden and shown; a plain visit keeps the queue", async (t) => {
   const a = await app(t, { stateful: true });
   await settle();

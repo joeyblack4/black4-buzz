@@ -643,7 +643,7 @@ test("resolve only the viewer's own retained membership alias", async () => {
 });
 
 test("every role in a business sees the same workspace, and nobody sees a business they don't belong to", async () => {
-  const roles = [{ admin: true }, { admin: false, permissions: ["business:view","work:request","reviews:view"] },
+  const roles = [{ admin: true, permissions: ["business:view", "billing:view", "billing:manage", "data:view"] }, { admin: false, permissions: ["business:view","work:request","reviews:view"] },
     { admin: false, permissions: ["business:view","reviews:view"] }, {}];
   const shown = [];
   for (const role of roles) {
@@ -729,6 +729,10 @@ test("a customer who lands on a screen that isn't out yet is told so and sent to
     const node = page.component({ route: { params: { tab, business: a.businessId } } });
     assert.equal(node.props.title, "This screen isn’t in Buzz yet", tab);
     assert.equal(node.props.action.children[0], "Open Black 4 on the web");
+  }
+  for (const compact of [true, false]) {
+    const pageOrPanel = page.component({ compact, route: { params: { business: a.businessId, tab: "company", section: "billing" } } });
+    assert.equal(pageOrPanel.props.title, "This screen isn’t in Buzz yet");
   }
   assert.equal(typeof page.component({ route: { params: { tab: "jobs", business: a.businessId } } }).type, "function");
   scope.dispose();

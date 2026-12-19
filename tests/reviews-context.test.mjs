@@ -9,6 +9,12 @@ const { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, rev
 const answer = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const root = (c) => c.repeat(64);
 
+test("the review does not subscribe to or quote conversations on its job", () => {
+  const context = source.slice(source.indexOf("function JobContext("), source.indexOf("function OtherVersion("));
+  assert.match(context, /reviewJobProblems/);
+  assert.doesNotMatch(context, /useWorkLiveReplies|reviewTalkSaid|Also said/);
+});
+
 test("only problems nobody has sorted out, newest first, on one line", () => {
   const found = reviewJobProblems({ updates: [
     { id: "old", kind: "blocker", body: "The feed is empty.", createdAt: "2026-12-01T00:00:00Z" },

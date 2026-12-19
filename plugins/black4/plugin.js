@@ -10500,9 +10500,7 @@ function reviewScreens(React, store, bridge) {
       h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
       open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
   }
-  /** What its job knows, before you decide: a problem nobody has sorted out, and the last thing a person said in
-   * the job's other conversations (an agent's status is not a reason to stop; its blocker is the open problem). Quoted, never judged. `line`: the one thing that matters most, on one line, so a live page
-   * under it keeps its height; the rest is in Before you decide. `loud`: a problem keeps its whole card even so. */
+  // Only show blockers recorded on the job. Other conversations can be unrelated to this decision.
   function JobContext({ review, item, line = false, loud = false }) {
     const job = useJob(review, item), jobId = job?.id ?? null, { businessId } = review;
     const [, setTick] = React.useState(0);
@@ -10514,30 +10512,19 @@ function reviewScreens(React, store, bridge) {
     const session = bridge.session?.() ?? null;
     const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null;
     const threads = detail ? reviewJobTalk(detail, { businessId, jobId, session, threadId: item.threadId ?? item.origin?.threadId ?? null }) : [];
-    const viewer = bridge.viewer?.() ?? null;
-    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 20, worth: (event, profile) => workSaidByPerson(event, profile) && workWorthQuoting(event, viewer) });
     const problems = reviewJobProblems(detail);
-    // Only what this person can read in Buzz has words; the rest is on the job's own page.
-    const talk = reviewTalkSaid(threads, said);
-    if (!problems.length && !talk.length) return null;
+    if (!problems.length) return null;
     const open = (thread) => bridge.openTalk?.(thread, { businessId, assetId: review.assetId, itemKey: item.key }) ?? null;
     const [problem] = problems, where = problem?.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;
     const openProblem = (where && open(where)) || job?.open || undefined;
-    if (line && !(loud && problem)) {
-      const short = (text) => (text.length > 76 ? `${text.slice(0, 75).trimEnd()}…` : text);
-      const words = short(problem ? problem.text : `${talk[0].hasCustomTitle ? talk[0].title : talk[0].label}: ${jobsNoteLine(talk[0].live.text).line}`);
-      const go = problem ? openProblem : open(talk[0]);
+    if (line && !loud) {
+      const words = problem.text.length > 76 ? problem.text.slice(0, 75).trimEnd() + "…" : problem.text;
       return h(Actions, null,
-        h(Chip, problem ? { glyph: "alert", tone: "amber", label: "Open problem" } : { glyph: "message", label: "Also said" }),
-        go ? h(Button, { size: "text", variant: "link", onClick: go }, words) : Caption(words));
+        h(Chip, { glyph: "alert", tone: "amber", label: "Open problem" }),
+        openProblem ? h(Button, { size: "text", variant: "link", onClick: openProblem }, words) : Caption(words));
     }
-    return h(Stack, { gap: 2 },
-      problem ? h(ui.Callout, { tone: "attention", eyebrow: problems.length > 1 ? `${problems.length} open problems on this job` : "Open problem on this job", title: problem.text,
-        detail: [problem.by, workAgo(problem.at)].filter(Boolean).join(" · ") || undefined, onOpen: openProblem }) : null,
-      talk.length && !line ? h(ListGroup, { label: "Also said on this job" }, ...talk.slice(0, REVIEW_TALK_SHOWN).map((thread) => h(SelectRow, { key: thread.key,
-        title: thread.hasCustomTitle ? thread.title : thread.label, meta: workAgo(thread.live.at) ?? undefined,
-        subtitle: [thread.hasCustomTitle ? thread.label : null, `${thread.live.name ? `${thread.live.name}: ` : ""}${jobsNoteLine(thread.live.text).line}`].filter(Boolean).join(" · "),
-        onOpen: open(thread) ?? undefined }))) : null);
+    return h(ui.Callout, { tone: "attention", eyebrow: problems.length > 1 ? `${problems.length} open problems on this job` : "Open problem on this job", title: problem.text,
+      detail: [problem.by, workAgo(problem.at)].filter(Boolean).join(" · ") || undefined, onOpen: openProblem });
   }
   /** Versions of one thing waiting side by side in one review: which this is, and the way to the other. */
   function OtherVersion({ review, item, onItem }) {
@@ -10673,7 +10660,7 @@ function reviewScreens(React, store, bridge) {
     const shelfButton = canShelve
       ? (review.shelved
         ? h(Button, { key: "unshelve", variant: "outline", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
-        : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
+        : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve whole review"))
       : null;
     if (decision || !item.decidable) {
       if (hideDecidedStatus) {
@@ -10792,7 +10779,9 @@ function reviewScreens(React, store, bridge) {
         }, () => {});
       }
     }, [upcoming?.assetId, review?.assetId, link.status]);
-    const item = review ? (review.items.find((candidate) => candidate.key === entry.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    // Never offer a different decision in place of a missing explicit selection.
+    const item = entry?.itemKey ? review?.items.find(candidate => candidate.key === entry.itemKey)
+      : review?.items.find(candidate => candidate.key === review.focusItemKey) ?? review?.items[0];
     const isReport = Boolean(review && item && reviewIsReport(review, item));
     // Opening a report directly in Reviews / Side panel marks it read once, matching the Reports tab.
     React.useEffect(() => {
@@ -10858,7 +10847,7 @@ function reviewScreens(React, store, bridge) {
     }
     // While the next item loads, the strip keeps its place under a placeholder.
     if (!review) return wrap("Reviews", h(Skeleton, { layout: "item" }), h(DecisionBar, { status: Caption("Loading…") }));
-    if (!item) return wrap(review.businessName, Line("Nothing in this review is shown to you."));
+    if (!item) return wrap(review.businessName, Line(entry.itemKey ? "This decision is no longer available." : "Nothing in this review is shown to you."));
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     // One review can hold several decisions over one page of work: say which one this is.
@@ -12424,7 +12413,11 @@ function reviewsPart(ctx, bridge, services = {}) {
   // What was decided and what was set aside, for the business on screen.
   const past = reviewPast(bridge.call);
   const { usePast, PastFilters, PastList } = reviewPastScreens(React, past, { ui, rowTile: screens.rowTile });
-  const offPast = [store.onDecided(() => past.stale()), store.onShelf(({ assetId, shelved }) => (shelved ? past.stale() : past.unshelved(assetId)))];
+  const offPast = [store.onDecided(() => past.stale()), store.onShelf(({ assetId, shelved }) => {
+    if (shelved) return past.stale();
+    past.unshelved(assetId);
+    void bridge.queue.refresh();
+  })];
   const refresh = () => { past.stale(); return bridge.queue.refresh(); };
   const laneOf = (value) => (value === "follow" || reviewIsPast(value) ? value : "decide");
   const disposers = [];
@@ -12640,26 +12633,32 @@ function reviewsPart(ctx, bridge, services = {}) {
   const readingOf = (key) => (readings[key] ??= {});
   // The decision open in each business's own Reviews, so Back from its job or a conversation returns to it.
   const lastOpen = new Map();
+  // A history visit owns its selection. Two visits to the same link can be on different decisions.
+  const selections = new Map();
   const stillWaiting = (entry) => entry && reviewOrder(store.scopedQueue({ businessId: entry.businessId })).some((row) => row.assetId === entry.assetId && row.key === entry.itemKey) ? entry : null;
-  function ReviewsPage({ navigation: pageNavigation, workspaceBusiness, params: workspaceParams, registerCommands } = {}) {
+  function ReviewsPage({ navigation: pageNavigation, reviewVisit, workspaceBusiness, params: workspaceParams, registerCommands } = {}) {
     const { link, queue: fullQueue, error, retry } = useQueue();
     const shared = useView();
     const locked = workspaceBusiness?.businessId;
     const queue = locked ? store.scopedQueue({ businessId: locked }) : fullQueue;
-    const [local, setLocal] = React.useState(() => workspaceParams?.asset
-      ? { businessId: locked, assetId: workspaceParams.asset, itemKey: workspaceParams.item } : stillWaiting(lastOpen.get(locked)));
+    const params = locked ? workspaceParams : pageNavigation?.target?.route?.params;
+    const visitId = locked ? reviewVisit : pageNavigation?.entryId;
+    const visitKey = visitId && params?.asset
+      ? JSON.stringify([visitId, locked, params.business, params.asset, params.item]) : null;
+    const linkedEntry = () => selections.get(visitKey) ?? { businessId: locked ?? params.business, assetId: params.asset, itemKey: params.item };
+    const [local, setLocal] = React.useState(() => workspaceParams?.asset ? linkedEntry() : stillWaiting(lastOpen.get(locked)));
     if (locked && local) lastOpen.set(locked, local);
     // Inside a business too: a link to one decision, or Full view from the panel, opens it across the whole page.
     const [wide, setWide] = React.useState(!!workspaceParams?.asset);
     const setFocus = (focus) => (locked ? setWide(focus) : setView({ focus }));
     const current = locked ? { ...shared, filter: locked, entry: local, focus: !!local && wide } : shared;
     // Opened from a sidebar row or a notification: its business, or its item.
-    const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
-      if (!params || typeof params !== "object") return;
-      setView({ filter: params.business ?? null, entry: params.asset ? { businessId: params.business, assetId: params.asset, itemKey: params.item } : view.entry,
+      if (locked || !params || typeof params !== "object") return;
+      const entry = params.asset ? linkedEntry() : view.entry;
+      setView({ filter: selections.has(visitKey) ? entry.businessId : params.business ?? null, entry,
         ...(params.asset ? { focus: true } : {}) });
-    }, [pageNavigation?.entryId]);
+    }, [pageNavigation?.entryId, visitKey]);
     // To decide or Follow-up. Switching the list leaves the open item alone.
     const [lane, setLane] = React.useState(laneOf(workspaceParams?.lane));
     // Split shows the list first on a small screen. Auto-previewing the first
@@ -12668,7 +12667,15 @@ function reviewsPart(ctx, bridge, services = {}) {
     const focused = !!current.entry && current.focus === true;
     const showing = !!current.entry && (opened || focused);
     const [unsaved, setUnsaved] = React.useState(false);
-    const setEntry = (entry) => locked ? setLocal(entry) : setView({ entry });
+    const setEntry = (entry) => {
+      if (visitKey) {
+        selections.delete(visitKey);
+        if (entry?.assetId) selections.set(visitKey, { businessId: entry.businessId, assetId: entry.assetId, itemKey: entry.itemKey });
+        if (selections.size > 100) selections.delete(selections.keys().next().value);
+      }
+      if (locked) setLocal(entry);
+      else setView({ entry });
+    };
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
     const picks = usePicks(work.order);
@@ -13104,6 +13111,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       jobs.reset();
       jobDetails.reset();
       lastOpen.clear();
+      selections.clear();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });
       placed = { host: null, filter: null };
@@ -39924,7 +39932,7 @@ export function installWorkspace(ctx, options) {
     useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
     return null;
   }
-  function WorkspaceContent({ s, params, compact }) {
+  function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
@@ -40020,7 +40028,9 @@ export function installWorkspace(ctx, options) {
     // Only reset list routes in place. A detail link already has a
     // different address and must not be replayed on the way out.
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
-    const screen = h(Component, { ...shared, key: JSON.stringify([args, list ? visit : 0]) });
+    const reviewPage = tab === "reviews" && !compact;
+    const screen = h(Component, { ...shared, ...(reviewPage ? { reviewVisit } : {}),
+      key: JSON.stringify([args, list ? visit : 0, reviewPage ? reviewVisit : null]) });
     const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
@@ -40067,7 +40077,7 @@ export function installWorkspace(ctx, options) {
               action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
           : { title: "This view is unavailable.", frame: "none" });
       }
-      return h(WorkspaceContent, { key: s.id, s, params, compact });
+      return h(WorkspaceContent, { key: s.id, s, params, compact, reviewVisit: navigation?.entryId });
     }
     const bridgeStatus = options.bridgeStatus?.();
     if (!s.loading && !s.error && !s.choices.length) {

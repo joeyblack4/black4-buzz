@@ -119,6 +119,7 @@ export function createBlack4AppProvider({
   readTimeoutMs = 30_000,
   writeTimeoutMs = 120_000,
   SignInPrompt,
+  getWorkspaceVisit,
   getWorkspaceBusinessId,
   openWorkspaceTarget,
   onDispose,
@@ -320,7 +321,20 @@ export function createBlack4AppProvider({
         if (args != null && (typeof args !== "object" || Array.isArray(args))) {
           throw new TypeError("Tool arguments must be an object.");
         }
-        const safeArgs = args ?? {};
+        // The optional app's business picker and plugin ID confer no authority.
+        // Keep the same Core visit through dispatch and delivery, even if the
+        // user switches away and back while a request is in flight.
+        const mapCall = /^(get|update)_money_map$/i.test(name);
+        const visit = mapCall ? getWorkspaceVisit?.() : null;
+        const safeArgs = mapCall ? JSON.parse(JSON.stringify(args ?? {})) : (args ?? {});
+        const checkVisit = () => {
+          if (!visit?.current?.businessId || visit !== getWorkspaceVisit?.() ||
+              visit.current.businessId !== safeArgs?.businessId || visit.account !== getState()?.account) {
+            throw Object.assign(new Error("Reopen Money Map in the selected business."), { code: "forbidden" });
+          }
+          requireMoneyMapAccess(visit.account, visit.current.businessId, name);
+        };
+        if (mapCall) checkVisit();
         const started = getGeneration?.();
         const listed = getListedNames?.();
         const direct = !listed || listed.has(name) || !listed.has("call_tool");
@@ -343,7 +357,11 @@ export function createBlack4AppProvider({
         if (!active()) {
           throw Object.assign(new Error("Black 4 is not connected."), { code: "offline" });
         }
+        if (mapCall) checkVisit();
         const parsed = unwrapAnswer(result);
+        if (mapCall && (parsed?.businessId ?? parsed?.data?.businessId ?? safeArgs.businessId) !== safeArgs.businessId) {
+          throw Object.assign(new Error("Money Map returned a different business."), { code: "forbidden" });
+        }
         if (parsed === undefined) {
           const rawText = (result?.content ?? [])
             .filter((part) => part?.type === "text")

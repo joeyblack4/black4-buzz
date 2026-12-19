@@ -137,10 +137,28 @@ function workspaceHost(input) {
   return communityHost(raw.includes("://") ? raw : "https://" + raw);
 }
 
-/** Navigation policy for a selected business. Membership opens every
- * destination; a screen says who can help with what a role leaves out.
- * The API authorizes each read and write independently. */
-export function workspaceCanSee(account, businessId) {
+// Money Map is opt-in for each business, including for administrators and
+// staff. Only the signed-in account supplies grants. Platform Control must
+// still enforce current access on every operation, including agent calls.
+export function moneyMapAccess(account, businessId) {
+  if (!businessId || !["customer", "staff"].includes(account?.kind) || !Array.isArray(account.businesses)) return null;
+  const rows = account.businesses.filter(row => row?.businessId === businessId);
+  if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
+  const grants = rows[0].permissions;
+  if (!Array.isArray(grants) || !grants.includes("money-map:view")) return null;
+  return grants.includes("money-map:edit") ? "edit" : "view";
+}
+
+function requireMoneyMapAccess(account, businessId, name) {
+  const access = moneyMapAccess(account, businessId);
+  if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
+    throw Object.assign(new Error("You don’t have permission for this Money Map action."), { code: "forbidden" });
+  }
+}
+
+/** Navigation policy for a selected business. The API authorizes each read and write independently. */
+export function workspaceCanSee(account, businessId, view) {
+  if (view === "money-map") return moneyMapAccess(account, businessId) !== null;
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
@@ -331,6 +349,7 @@ export function workspaceCall(scope, current, invoke) {
     if (!scope.valid(current)) throw stale();
     if ((WORKSPACE_PERSONAL.has(name) && !(name === "set_agent_binding" && args.businessId !== undefined)) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
+    if (/^(get|update)_money_map$/i.test(name)) requireMoneyMapAccess(current.account, businessId, name);
     // Black 4's own list of connectors: it belongs to no business and takes no input.
     if (name === "list_integration_catalog") {
       const catalog = await invoke(name, {});
@@ -706,7 +725,7 @@ export function installWorkspace(ctx, options) {
       data: dataAttention || undefined };
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
-      ...WORKSPACE_ROWS.map(([id, label, glyph]) => {
+      ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
         const count = id === "reviews" ? waiting : counts[id];
         const trailing = count ? String(count) : undefined;
         const title = id === "reports" && reportState?.truncated
@@ -751,7 +770,7 @@ export function installWorkspace(ctx, options) {
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
-      limited(s) ? WORKSPACE_ROWS.map(([id, label, glyph]) =>
+      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map").map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
           destination: ["reviews", "reports", "roadmap"].includes(id)
             ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
@@ -894,12 +913,15 @@ export function installWorkspace(ctx, options) {
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
       const choice = s.choices.find(b => b.businessId === params.business);
-      return choice && workspaceCanSee(s.account, choice.businessId)
+      return choice && workspaceCanSee(s.account, choice.businessId, params.tab)
         ? h(ui.EmptyState, { title: "This link is for " + choice.name, frame: "none",
             action: h(ui.Button, { variant: "prominent", onClick: () => scope.choose(s, choice) }, "Switch to " + choice.name) })
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
+      if (params.tab === "money-map" && !workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+        return h(ui.EmptyState, { title: "This view is unavailable.", frame: "none" });
+      }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }
     const bridgeStatus = options.bridgeStatus?.();

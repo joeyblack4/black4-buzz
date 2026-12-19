@@ -5,104 +5,22 @@
 
 export const BLACK4_APP_BRIDGE_VERSION = 1;
 export const BLACK4_APP_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,99}$/i;
-export const BLACK4_APP_TOOL_NAME_RE = /^[a-z][a-z0-9_]{1,99}$/i;
-
-/** Tools never exposed through the generalized sibling-plugin bridge.
- * Platform Control enforces exact staff/customer RBAC and business isolation
- * on every allowed tool; this boundary blocks tool nesting, raw provider/SQL
- * execution, review decisions, Money Map grant changes, destructive deletes,
- * and Core auth internals. */
-export const BLACK4_APP_BLOCKED_TOOLS = new Set([
-  "call_tool",
-  "call_provider",
-  "call_provider_mcp",
-  "treg_call",
-  "query_warehouse",
-  "run_sql",
-  "apply_approved_change",
-  "execute_approved_change",
-  "record_review_decision",
-  "approve_review",
-  "decide_review_item",
-  "set_money_map_access",
-  "set_customer_role",
-  "sign_hardware_request",
-  "renew_signin",
-]);
+const MONEY_MAP_PLUGIN = "ai.black4.money-map";
+const EMPTY_BUSINESSES = Object.freeze([]);
+const EMPTY_SNAPSHOT = Object.freeze({
+  status: "unavailable", account: null, businesses: EMPTY_BUSINESSES,
+  activeBusinessId: null, activeBusinessName: null, origin: null, viewerKey: null,
+});
 
 const BLACK4_APP_WORKSPACE_TABS = new Set([
   "team", "tools", "data", "company", "you", "jobs", "home",
   "reports", "context", "reviews", "roadmap", "agents", "guide",
 ]);
 
-/** True when a tool name clears the sibling-plugin bridge safety boundary. */
+// Plugin IDs describe a consumer. The host does not authenticate them here.
+// Each operation must independently require a current visit and account grant.
 export function isBlack4AppToolAllowed(name) {
-  if (typeof name !== "string" || !BLACK4_APP_TOOL_NAME_RE.test(name)) return false;
-  if (BLACK4_APP_BLOCKED_TOOLS.has(name.toLowerCase()) || /^delete_/i.test(name)) return false;
-  return true;
-}
-
-function appBridgeHost(value, hostOf) {
-  const raw = String(value ?? "").trim().replace(/^relay:/, "");
-  if (!raw) return "";
-  const url = raw.includes("://") ? raw : `https://${raw}`;
-  if (typeof hostOf === "function") return String(hostOf(url) ?? "").trim().toLowerCase();
-  try { return new URL(url).host.toLowerCase(); } catch { return ""; }
-}
-
-function cloneFrozenCommunity(value) {
-  if (value == null) return null;
-  if (typeof value === "string") return value;
-  if (typeof value === "object" && !Array.isArray(value)) return Object.freeze({ ...value });
-  return null;
-}
-
-function normalizeAppBusinesses(rawList) {
-  const out = [];
-  for (const row of Array.isArray(rawList) ? rawList : []) {
-    if (!row || typeof row !== "object") continue;
-    const rawId = row.businessId ?? row.id;
-    if (typeof rawId !== "string" || !rawId.trim()) continue;
-    const businessId = rawId.trim();
-    const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : businessId;
-    out.push({
-      entry: Object.freeze({
-        businessId,
-        name,
-        buzzCommunity: cloneFrozenCommunity(row.buzzCommunity),
-      }),
-      retired: row.status === "retired",
-      communityValue: typeof row.buzzCommunity === "string"
-        ? row.buzzCommunity
-        : (row.buzzCommunity?.communityId ?? row.buzzCommunity?.host ?? ""),
-    });
-  }
-  return out;
-}
-
-function resolveActiveAppBusiness(rows, origin, hostOf) {
-  const active = rows.filter((row) => !row.retired);
-  if (!active.length) return { activeBusinessId: null, activeBusinessName: null };
-  const normalizedHost = appBridgeHost(origin, hostOf);
-  if (normalizedHost) {
-    const matched = active.filter((row) => appBridgeHost(row.communityValue, hostOf) === normalizedHost);
-    if (matched.length === 1) {
-      return {
-        activeBusinessId: matched[0].entry.businessId,
-        activeBusinessName: matched[0].entry.name,
-      };
-    }
-    if (matched.length > 1) {
-      return { activeBusinessId: null, activeBusinessName: null };
-    }
-  }
-  if (active.length === 1) {
-    return {
-      activeBusinessId: active[0].entry.businessId,
-      activeBusinessName: active[0].entry.name,
-    };
-  }
-  return { activeBusinessId: null, activeBusinessName: null };
+  return name === "get_money_map" || name === "update_money_map";
 }
 
 /** Creates Core's shared `black4App` service for optional sibling plugins. */
@@ -111,11 +29,8 @@ export function createBlack4AppProvider({
   isConnected,
   getGeneration,
   getListedNames,
-  getOrigin,
-  getViewerKey,
-  communityHostOf,
   subscribeState,
-  subscribeRelay,
+  subscribeWorkspace,
   invokeRequest,
   formatCall = (name, args) => ({ name, arguments: args }),
   unwrapAnswer,
@@ -123,76 +38,36 @@ export function createBlack4AppProvider({
   writeTimeoutMs = 120_000,
   SignInPrompt,
   getWorkspaceVisit,
-  getWorkspaceBusinessId,
   openWorkspaceTarget,
   onDispose,
 }) {
   const handles = new Set();
   let offState = null;
-  let offRelay = null;
-  let lastRelayOrigin = null;
-  let lastRelayViewer = null;
+  let offWorkspace = null;
   let lastNotifiedSnapshot = null;
   let lastNotifiedConnected = null;
   let providerDisposed = false;
 
-  let lastInputs = null;
-  let lastKey = null;
-  let cachedSnapshot = null;
-
-  const readOrigin = () => {
-    try { return String(getOrigin?.() ?? ""); } catch { return ""; }
-  };
-  const readViewer = () => {
-    try { return getViewerKey?.() ?? null; } catch { return null; }
-  };
-
+  let cachedSnapshot = EMPTY_SNAPSHOT;
+  let lastVisit;
   function readSnapshot() {
-    const currentState = getState?.() ?? {};
-    const status = currentState.status ?? "starting";
-    const rawAccount = status === "signed-out" || status === "stopped" ? null : (currentState.account ?? null);
-    const rawBusinesses = Array.isArray(currentState.businesses)
-      ? currentState.businesses
-      : (status === "connected" && Array.isArray(rawAccount?.businesses) ? rawAccount.businesses : null);
-    const origin = readOrigin();
-    const viewer = readViewer();
-
-    if (
-      cachedSnapshot
-      && lastInputs
-      && lastInputs.status === status
-      && lastInputs.rawAccount === rawAccount
-      && lastInputs.rawBusinesses === rawBusinesses
-      && lastInputs.origin === origin
-      && lastInputs.viewer === viewer
-    ) {
-      return cachedSnapshot;
-    }
-
-    const account = rawAccount
-      ? Object.freeze({
-          kind: rawAccount.kind ?? null,
-          email: rawAccount.email ?? null,
-          name: rawAccount.name ?? null,
-        })
-      : null;
-    const normalized = normalizeAppBusinesses(rawBusinesses);
-    const businesses = Object.freeze(normalized.map((row) => row.entry));
-    const { activeBusinessId, activeBusinessName } = resolveActiveAppBusiness(normalized, origin, communityHostOf);
-    const key = JSON.stringify([status, account, businesses, activeBusinessId, activeBusinessName, origin, viewer]);
-
-    lastInputs = { status, rawAccount, rawBusinesses, origin, viewer };
-    if (cachedSnapshot && key === lastKey) return cachedSnapshot;
-
-    lastKey = key;
+    const state = getState();
+    const visit = getWorkspaceVisit?.();
+    const businessId = visit?.current?.businessId;
+    const granted = Boolean(isConnected() && businessId && visit.account === state.account &&
+      moneyMapAccess(state.account, businessId));
+    const id = granted ? businessId : null;
+    const name = granted ? visit.current.name || id : null;
+    const author = granted ? state.account.name || null : null;
+    const origin = granted ? visit.origin || null : null;
+    if (lastVisit === visit && cachedSnapshot.status === state.status && cachedSnapshot.activeBusinessId === id &&
+        cachedSnapshot.activeBusinessName === name && (cachedSnapshot.account?.name ?? null) === author &&
+        cachedSnapshot.origin === origin) return cachedSnapshot;
+    lastVisit = visit;
     cachedSnapshot = Object.freeze({
-      status,
-      account,
-      businesses,
-      activeBusinessId,
-      activeBusinessName,
-      origin,
-      viewerKey: viewer,
+      status: state.status, account: granted ? Object.freeze({ name: author }) : null,
+      businesses: granted ? Object.freeze([Object.freeze({ businessId: id, name })]) : EMPTY_BUSINESSES,
+      activeBusinessId: id, activeBusinessName: name, origin, viewerKey: null,
     });
     return cachedSnapshot;
   }
@@ -222,33 +97,23 @@ export function createBlack4AppProvider({
 
   function ensureSubscribed() {
     if (providerDisposed) return;
-    if (!offState && !offRelay) {
+    if (!offState && !offWorkspace) {
       lastNotifiedSnapshot = readSnapshot();
       lastNotifiedConnected = Boolean(isConnected?.());
     }
     if (!offState && typeof subscribeState === "function") {
       offState = subscribeState(() => notifyIfChanged());
     }
-    if (!offRelay && typeof subscribeRelay === "function") {
-      lastRelayOrigin = readOrigin();
-      lastRelayViewer = readViewer();
-      offRelay = subscribeRelay(() => {
-        const nextOrigin = readOrigin();
-        const nextViewer = readViewer();
-        if (nextOrigin !== lastRelayOrigin || nextViewer !== lastRelayViewer) {
-          lastRelayOrigin = nextOrigin;
-          lastRelayViewer = nextViewer;
-          notifyIfChanged();
-        }
-      });
+    if (!offWorkspace && typeof subscribeWorkspace === "function") {
+      offWorkspace = subscribeWorkspace(notifyIfChanged);
     }
   }
 
   function unsubscribeSources() {
     if (typeof offState === "function") { try { offState(); } catch {} }
     offState = null;
-    if (typeof offRelay === "function") { try { offRelay(); } catch {} }
-    offRelay = null;
+    if (typeof offWorkspace === "function") { try { offWorkspace(); } catch {} }
+    offWorkspace = null;
   }
 
   function maybeUnsubscribe() {
@@ -287,6 +152,8 @@ export function createBlack4AppProvider({
       throw new Error(`Unsupported black4App bridge version: ${String(version)}.`);
     }
 
+    if (pluginId !== MONEY_MAP_PLUGIN) throw new Error("Unsupported Black 4 app.");
+
     const entry = {
       pluginId,
       attached: true,
@@ -312,7 +179,7 @@ export function createBlack4AppProvider({
           maybeUnsubscribe();
         };
       },
-      snapshot: readSnapshot,
+      snapshot: () => entry.attached && !providerDisposed ? readSnapshot() : EMPTY_SNAPSHOT,
       SignInPrompt,
       async call(name, args = {}) {
         if (!active()) {
@@ -327,9 +194,8 @@ export function createBlack4AppProvider({
         // The optional app's business picker and plugin ID confer no authority.
         // Keep the same Core visit through dispatch and delivery, even if the
         // user switches away and back while a request is in flight.
-        const mapCall = /^(get|update)_money_map$/i.test(name);
-        const visit = mapCall ? getWorkspaceVisit?.() : null;
-        const safeArgs = mapCall ? JSON.parse(JSON.stringify(args ?? {})) : (args ?? {});
+        const visit = getWorkspaceVisit?.();
+        const safeArgs = JSON.parse(JSON.stringify(args ?? {}));
         const checkVisit = () => {
           if (!visit?.current?.businessId || visit !== getWorkspaceVisit?.() ||
               visit.current.businessId !== safeArgs?.businessId || visit.account !== getState()?.account) {
@@ -337,11 +203,11 @@ export function createBlack4AppProvider({
           }
           requireMoneyMapAccess(visit.account, visit.current.businessId, name);
         };
-        if (mapCall) checkVisit();
+        checkVisit();
         const started = getGeneration?.();
         const listed = getListedNames?.();
         const direct = !listed || listed.has(name) || !listed.has("call_tool");
-        const timeoutMs = /^(list_|get_|read_|whoami$)/.test(name) ? readTimeoutMs : writeTimeoutMs;
+        const timeoutMs = name === "get_money_map" ? readTimeoutMs : writeTimeoutMs;
         const payload = direct
           ? formatCall(name, safeArgs)
           : formatCall("call_tool", { name, arguments: safeArgs });
@@ -349,9 +215,10 @@ export function createBlack4AppProvider({
         try {
           result = await invokeRequest("tools/call", payload, { timeoutMs });
         } catch (error) {
-          if (started !== getGeneration?.()) {
+          if (!active() || started !== getGeneration?.()) {
             throw Object.assign(new Error("Black 4 sign-in changed. Try again."), { code: "offline", cause: error });
           }
+          checkVisit();
           throw error;
         }
         if (started !== getGeneration?.()) {
@@ -360,9 +227,9 @@ export function createBlack4AppProvider({
         if (!active()) {
           throw Object.assign(new Error("Black 4 is not connected."), { code: "offline" });
         }
-        if (mapCall) checkVisit();
+        checkVisit();
         const parsed = unwrapAnswer(result);
-        if (mapCall && (parsed?.businessId ?? parsed?.data?.businessId ?? safeArgs.businessId) !== safeArgs.businessId) {
+        if ((parsed?.businessId ?? parsed?.data?.businessId ?? safeArgs.businessId) !== safeArgs.businessId) {
           throw Object.assign(new Error("Money Map returned a different business."), { code: "forbidden" });
         }
         if (parsed === undefined) {
@@ -384,9 +251,8 @@ export function createBlack4AppProvider({
         if (!entry.attached || providerDisposed) return false;
         if (typeof tab !== "string" || !BLACK4_APP_WORKSPACE_TABS.has(tab)) return false;
         const snap = readSnapshot();
-        const resolvedBusinessId = typeof businessId === "string" && businessId.trim()
-          ? businessId.trim()
-          : (getWorkspaceBusinessId?.() ?? snap.activeBusinessId ?? null);
+        const resolvedBusinessId = snap.activeBusinessId;
+        if (!resolvedBusinessId || (businessId != null && businessId !== resolvedBusinessId)) return false;
         const extraParams = {};
         if (typeof item === "string" && item.trim()) {
           if (item.trim().length > 1024) return false;

@@ -837,7 +837,7 @@ export function installWorkspace(ctx, options) {
     useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
     return null;
   }
-  function WorkspaceContent({ s, params, compact }) {
+  function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
     const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
@@ -933,7 +933,9 @@ export function installWorkspace(ctx, options) {
     // Only reset list routes in place. A detail link already has a
     // different address and must not be replayed on the way out.
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
-    const screen = h(Component, { ...shared, key: JSON.stringify([args, list ? visit : 0]) });
+    const reviewPage = tab === "reviews" && !compact;
+    const screen = h(Component, { ...shared, ...(reviewPage ? { reviewVisit } : {}),
+      key: JSON.stringify([args, list ? visit : 0, reviewPage ? reviewVisit : null]) });
     const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
@@ -980,7 +982,7 @@ export function installWorkspace(ctx, options) {
               action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
           : { title: "This view is unavailable.", frame: "none" });
       }
-      return h(WorkspaceContent, { key: s.id, s, params, compact });
+      return h(WorkspaceContent, { key: s.id, s, params, compact, reviewVisit: navigation?.entryId });
     }
     const bridgeStatus = options.bridgeStatus?.();
     if (!s.loading && !s.error && !s.choices.length) {

@@ -212,9 +212,7 @@ function reviewScreens(React, store, bridge) {
       h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
       open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
   }
-  /** What its job knows, before you decide: a problem nobody has sorted out, and the last thing a person said in
-   * the job's other conversations (an agent's status is not a reason to stop; its blocker is the open problem). Quoted, never judged. `line`: the one thing that matters most, on one line, so a live page
-   * under it keeps its height; the rest is in Before you decide. `loud`: a problem keeps its whole card even so. */
+  // Only show blockers recorded on the job. Other conversations can be unrelated to this decision.
   function JobContext({ review, item, line = false, loud = false }) {
     const job = useJob(review, item), jobId = job?.id ?? null, { businessId } = review;
     const [, setTick] = React.useState(0);
@@ -226,30 +224,19 @@ function reviewScreens(React, store, bridge) {
     const session = bridge.session?.() ?? null;
     const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null;
     const threads = detail ? reviewJobTalk(detail, { businessId, jobId, session, threadId: item.threadId ?? item.origin?.threadId ?? null }) : [];
-    const viewer = bridge.viewer?.() ?? null;
-    const said = useWorkLiveReplies(React, session, threads, { opening: true, deep: 20, worth: (event, profile) => workSaidByPerson(event, profile) && workWorthQuoting(event, viewer) });
     const problems = reviewJobProblems(detail);
-    // Only what this person can read in Buzz has words; the rest is on the job's own page.
-    const talk = reviewTalkSaid(threads, said);
-    if (!problems.length && !talk.length) return null;
+    if (!problems.length) return null;
     const open = (thread) => bridge.openTalk?.(thread, { businessId, assetId: review.assetId, itemKey: item.key }) ?? null;
     const [problem] = problems, where = problem?.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;
     const openProblem = (where && open(where)) || job?.open || undefined;
-    if (line && !(loud && problem)) {
-      const short = (text) => (text.length > 76 ? `${text.slice(0, 75).trimEnd()}…` : text);
-      const words = short(problem ? problem.text : `${talk[0].hasCustomTitle ? talk[0].title : talk[0].label}: ${jobsNoteLine(talk[0].live.text).line}`);
-      const go = problem ? openProblem : open(talk[0]);
+    if (line && !loud) {
+      const words = problem.text.length > 76 ? problem.text.slice(0, 75).trimEnd() + "…" : problem.text;
       return h(Actions, null,
-        h(Chip, problem ? { glyph: "alert", tone: "amber", label: "Open problem" } : { glyph: "message", label: "Also said" }),
-        go ? h(Button, { size: "text", variant: "link", onClick: go }, words) : Caption(words));
+        h(Chip, { glyph: "alert", tone: "amber", label: "Open problem" }),
+        openProblem ? h(Button, { size: "text", variant: "link", onClick: openProblem }, words) : Caption(words));
     }
-    return h(Stack, { gap: 2 },
-      problem ? h(ui.Callout, { tone: "attention", eyebrow: problems.length > 1 ? `${problems.length} open problems on this job` : "Open problem on this job", title: problem.text,
-        detail: [problem.by, workAgo(problem.at)].filter(Boolean).join(" · ") || undefined, onOpen: openProblem }) : null,
-      talk.length && !line ? h(ListGroup, { label: "Also said on this job" }, ...talk.slice(0, REVIEW_TALK_SHOWN).map((thread) => h(SelectRow, { key: thread.key,
-        title: thread.hasCustomTitle ? thread.title : thread.label, meta: workAgo(thread.live.at) ?? undefined,
-        subtitle: [thread.hasCustomTitle ? thread.label : null, `${thread.live.name ? `${thread.live.name}: ` : ""}${jobsNoteLine(thread.live.text).line}`].filter(Boolean).join(" · "),
-        onOpen: open(thread) ?? undefined }))) : null);
+    return h(ui.Callout, { tone: "attention", eyebrow: problems.length > 1 ? `${problems.length} open problems on this job` : "Open problem on this job", title: problem.text,
+      detail: [problem.by, workAgo(problem.at)].filter(Boolean).join(" · ") || undefined, onOpen: openProblem });
   }
   /** Versions of one thing waiting side by side in one review: which this is, and the way to the other. */
   function OtherVersion({ review, item, onItem }) {
@@ -385,7 +372,7 @@ function reviewScreens(React, store, bridge) {
     const shelfButton = canShelve
       ? (review.shelved
         ? h(Button, { key: "unshelve", variant: "outline", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "unshelve", onClick: () => void store.shelve(review, { unshelve: true }) }, "Unshelve")
-        : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve"))
+        : h(Button, { key: "shelve", variant: "ghost", shape: "capsule", loading: shelf?.state === "saving" && shelf.action === "shelve", onClick: () => void store.shelve(review, { unshelve: false }) }, "Shelve whole review"))
       : null;
     if (decision || !item.decidable) {
       if (hideDecidedStatus) {
@@ -504,7 +491,9 @@ function reviewScreens(React, store, bridge) {
         }, () => {});
       }
     }, [upcoming?.assetId, review?.assetId, link.status]);
-    const item = review ? (review.items.find((candidate) => candidate.key === entry.itemKey) ?? review.items.find((candidate) => candidate.key === review.focusItemKey) ?? review.items[0]) : null;
+    // Never offer a different decision in place of a missing explicit selection.
+    const item = entry?.itemKey ? review?.items.find(candidate => candidate.key === entry.itemKey)
+      : review?.items.find(candidate => candidate.key === review.focusItemKey) ?? review?.items[0];
     const isReport = Boolean(review && item && reviewIsReport(review, item));
     // Opening a report directly in Reviews / Side panel marks it read once, matching the Reports tab.
     React.useEffect(() => {
@@ -570,7 +559,7 @@ function reviewScreens(React, store, bridge) {
     }
     // While the next item loads, the strip keeps its place under a placeholder.
     if (!review) return wrap("Reviews", h(Skeleton, { layout: "item" }), h(DecisionBar, { status: Caption("Loading…") }));
-    if (!item) return wrap(review.businessName, Line("Nothing in this review is shown to you."));
+    if (!item) return wrap(review.businessName, Line(entry.itemKey ? "This decision is no longer available." : "Nothing in this review is shown to you."));
     const card = item.card ?? {};
     const headline = reviewHeadline({ question: card.question, title: item.title, reviewTitle: review.title });
     // One review can hold several decisions over one page of work: say which one this is.

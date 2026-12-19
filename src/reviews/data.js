@@ -1614,8 +1614,8 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (!canDecide(review, item)) return null;
     const note = String(feedback ?? "").trim().slice(0, 8000);
     if (verdict !== "approved" && !note) return null;
-    // Whom to tell. Most reviews have no thread recorded, customers are never sent one, and an agent that
-    // publishes through a person's sign-in has no verified key: the waker settles those from the posts it saw.
+    // Local agents may publish through a person's sign-in. The waker can match their
+    // post in the recorded thread even when the Review has no verified agent key.
     const wakeOrigin = item.producer
       ? { agent: item.producer.verified?.agentKey === true ? item.producer.agentKey : null, name: item.producer.agent ?? null,
           root: item.threadId, executor: item.executorAgent ?? review.executorAgent, buzz: item.buzz ?? review.buzz }

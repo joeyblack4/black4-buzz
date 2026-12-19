@@ -289,6 +289,8 @@
         "conversation.registerMessageAction",
         "conversation.registerMessageAction(0).component(0).message",
         "conversation.registerMessageAction(0).component(0).close",
+        "conversation.registerInline",
+        "conversation.registerInline(0).component(0).text",
         "conversation.registerAccessory",
         "conversation.registerAccessory(0).component(0).message",
         "conversation.registerAccessory(0).component(0).message.content",
@@ -346,6 +348,12 @@
         "pages.register(0).route": [
           "version",
           "validate"
+        ],
+        "conversation.registerInline(0)": [
+          "id",
+          "title",
+          "matches",
+          "component"
         ],
         "conversation.registerMessageAction(0)": [
           "id",

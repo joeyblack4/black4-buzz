@@ -2036,13 +2036,15 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
     });
   };
 
-  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). `dot: false` for a plain fact, such as a model's name. */
-  const StatusBadge = ({ tone = "unknown", dot = true, children, title }) => {
+  /** Semantic status pill (`ok | working | warning | down | stopped | unknown`). `dot: false` for a plain fact, such as a model's name.
+   * `inText` sits it in a sentence, "after" or "before" the word it belongs to, and leaves it out of copied text. */
+  const StatusBadge = ({ tone = "unknown", dot = true, inText, children, title }) => {
     const style = TONE_BADGE[tone] ?? TONE_BADGE.unknown;
     return h("span", {
       title, className: "text-caption whitespace-nowrap",
       style: { display: "inline-flex", alignItems: "center", justifySelf: "start", width: "fit-content", gap: "var(--space-1)", padding: "1px var(--space-2)",
-        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1.5, ...style },
+        borderRadius: "var(--radius-pill)", fontWeight: 500, lineHeight: 1.5, ...style,
+        ...(inText ? { userSelect: "none", WebkitUserSelect: "none", verticalAlign: "middle", [inText === "before" ? "marginInlineEnd" : "marginInlineStart"]: "var(--space-1)" } : {}) },
     }, dot ? h(StatusDot, { tone, size: 7 }) : null, children);
   };
 

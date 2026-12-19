@@ -5,7 +5,7 @@ import test from "node:test";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetView, fleetScreens } from "../plugins/staff/plugin.js";
-import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetModelName, fleetTypeProvider, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
+import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetMentionKey, fleetMentionsBeside, fleetModelName, fleetTypeProvider, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
 import { fleetReviewInput } from "../src/fleet/fixtures.js";
 
 const NOBLE = new URL("../bridge/black4-agent-mcp/node_modules/@noble/curves/secp256k1.js", import.meta.url);
@@ -404,4 +404,41 @@ test("Buzz's own screens: the model sits beside the team, from the host that run
   assert.equal(marks(action.marker({ message: { authorId: known.pubkey }, session })), 1, "the maker's mark is in the label");
   assert.equal(marks(action.marker({ message: { authorId: unknown.pubkey }, session })), 0);
   assert.deepEqual(words(action.marker({ message: { authorId: unknown.pubkey }, session })), ["Northwind agent"]);
+});
+
+test("an @mention's model: read from the tag beside the text, after it, or before it when the tag ends the line", () => {
+  const key = "31b837f2275ed51d9236d9df356098004690fb867b9858b3c4499b9ddd2852b9", npub = "nostr:npub1xxur0u38tm23my3km80n2cycqprfp7ux0wv93v7yfxdemhfg22usfu3yrw";
+  assert.equal(fleetMentionKey(npub), key);
+  for (const bad of [null, "", "buzz:agent-profile:" + key, "nostr:npub1short", npub + "x"]) assert.equal(fleetMentionKey(bad), null, String(bad));
+  const line = (...kids) => { // a paragraph of text, tags and wrappers, as Buzz draws one
+    const link = (parent, nodes) => nodes.forEach((n, i) => { n.parentElement = parent; n.previousSibling = nodes[i - 1] ?? null; n.nextSibling = nodes[i + 1] ?? null; });
+    link({ tagName: "P", parentElement: null, previousSibling: null, nextSibling: null }, kids);
+    return kids;
+  };
+  const tag = () => ({ tagName: "BUTTON", nodeType: 1, getAttribute: (name) => (name === "data-profile-target" ? npub : null) });
+  const span = () => ({ tagName: "SPAN", nodeType: 1, getAttribute: () => null });
+  const text = (data) => ({ nodeType: 3, data });
+  let at = span(); line(tag(), text(""), at, text("can you look?"));
+  assert.deepEqual(fleetMentionsBeside(at), { before: key, after: null });
+  at = span(); line(text("thanks"), at, tag());
+  assert.deepEqual(fleetMentionsBeside(at), { before: null, after: key }, "nothing follows the tag");
+  at = span(); line(text("ask"), at, tag(), text(" now"));
+  assert.deepEqual(fleetMentionsBeside(at), { before: null, after: null }, "the text after the tag draws it, once");
+  at = span(); line(text("hello"), at, text("there"));
+  assert.deepEqual(fleetMentionsBeside(at), { before: null, after: null });
+  at = span(); const wrapper = span(); line(tag(), wrapper, text("x")); at.parentElement = wrapper; at.previousSibling = null; at.nextSibling = text("y");
+  assert.equal(fleetMentionsBeside(at).before, key, "through the wrapper Buzz adds when a message names a channel");
+});
+
+test("an @mention's model: only messages that mention someone, only the character beside a tag, and the text stays", () => {
+  let inline;
+  const react = { createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }), Fragment: "frag", useState: (v) => [v, () => {}], useEffect() {}, useLayoutEffect() {}, useId: () => "id", useMemo: (fn) => fn(), useRef: (v) => ({ current: v }), useCallback: (fn) => fn, Component: class {} };
+  fleetTeamMarks({ react, conversation: { registerInline: (r) => { inline = r; } } }, fleetTeamSession());
+  const at = (text, message = { mentions: ["a1".repeat(32)] }, extra = {}) => inline.matches({ text, message, ...extra }).map(({ start, end }) => text.slice(start, end));
+  assert.deepEqual(at(" can you look? ask "), [" ", " "]);
+  assert.deepEqual(at(" "), [" "], "two tags in a row share one space");
+  assert.deepEqual(at("hello there"), []);
+  assert.deepEqual(at(" hi ", { mentions: [] }), []);
+  assert.deepEqual(at(" hi ", undefined, { reaction: {} }), []);
+  assert.deepEqual(inline.component({ text: " " }).props.children.filter(Boolean), [" "], "no tag beside it: the text alone");
 });

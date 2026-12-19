@@ -321,8 +321,8 @@ function fleetTeamSession() {
 }
 
 /** Puts the team, and the model where it is known, beside agents' names in Buzz itself: the mention
- * picker (an identity mark) and every message byline (a message action's marker, the one byline slot Buzz gives plug-ins). Its menu entry
- * says why. Draws nothing until the directory knows. */
+ * picker (an identity mark), every message byline (a message action's marker, the one byline slot Buzz gives plug-ins) and, for the
+ * model alone, beside @mention tags in messages. The byline's menu entry says why. Draws nothing until the directory knows. */
 function fleetTeamMarks(ctx, teams) {
   const React = ctx.react;
   const conversation = ctx.conversation;
@@ -339,10 +339,10 @@ function fleetTeamMarks(ctx, teams) {
   const relayOf = (session) => (typeof session?.readRemote === "function" ? session : undefined);
   // The model comes first: agents may share a name, and it says which one this is (Joey, 2026-12-19).
   // It is the setting now, not a record of the turn that wrote this message: the tooltip says so.
-  const ModelBadge = ({ pubkey }) => {
+  const ModelBadge = ({ pubkey, inText }) => {
     const model = teams.modelOf?.(pubkey) ?? local.modelOf(pubkey);
     const name = model ?? local.providerOf(pubkey);
-    return name ? h(ui.StatusBadge, { dot: false, title: model ? `Runs on ${model} now. Older messages may have used another model.`
+    return name ? h(ui.StatusBadge, { dot: false, inText, title: model ? `Runs on ${model} now. Older messages may have used another model.`
       : `Runs on ${name}. Its exact model isn't known here.` }, fleetModelMark(h, name), name) : null;
   };
   /** `short`: the mention picker's rows are narrow, and the labels must leave room for the name. */
@@ -355,6 +355,31 @@ function fleetTeamMarks(ctx, teams) {
     return team ? h(Badge, { team, pubkey, short: true }) : null;
   }
   conversation.registerIdentityMark?.({ id: "black4-team", title: "Black 4 team", component: TeamMark });
+
+  // Buzz draws @mention tags itself and has no slot in them, so the model sits in the text beside the tag.
+  // Where Buzz stops marking its tags with an address, nothing is drawn.
+  function MentionModel({ text }) {
+    useTeams();
+    const ref = React.useRef(null);
+    const [beside, setBeside] = React.useState({ before: null, after: null });
+    React.useLayoutEffect(() => {
+      const now = ref.current ? fleetMentionsBeside(ref.current) : { before: null, after: null };
+      setBeside((old) => old.before === now.before && old.after === now.after ? old : now);
+    });
+    const badge = (pubkey, inText) => pubkey ? h(ModelBadge, { pubkey, inText }) : null;
+    return h("span", { ref }, badge(beside.before, "after"), text, badge(beside.after, "before"));
+  }
+  conversation.registerInline?.({
+    id: "black4-mention-model",
+    title: "Model beside an @mention",
+    matches: ({ text, message, reaction }) => {
+      if (reaction || !text || !(message?.mentions?.length || message?.mentionReferences?.length)) return [];
+      const ranges = /^[\s,.!?;)'’]/.test(text) ? [{ start: 0, end: 1 }] : [];
+      if (/[\s(]$/.test(text) && (text.length > 1 || !ranges.length)) ranges.push({ start: text.length - 1, end: text.length });
+      return ranges;
+    },
+    component: MentionModel,
+  });
 
   const teamFor = (message, session) => teams.teamOf(message?.authorId, { agent: isAgent(session?.profiles, message?.authorId) || message?.agentEnvelope === true, relay: relayOf(session) });
   conversation.registerMessageAction?.({
@@ -379,4 +404,35 @@ function fleetTeamMarks(ctx, teams) {
   });
 }
 
-export { fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };
+const FLEET_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+/** The hex key in a mention tag's "nostr:npub1…" address, or null. Buzz wrote the address, so its checksum isn't read again. */
+function fleetMentionKey(target) {
+  const data = /^nostr:npub1([02-9ac-hj-np-z]{58})$/.exec(target ?? "")?.[1].slice(0, 52);
+  if (!data) return null;
+  const bits = [...data].map((c) => FLEET_BECH32.indexOf(c).toString(2).padStart(5, "0")).join("");
+  return bits.slice(0, 256).match(/.{4}/g).map((b) => parseInt(b, 2).toString(16)).join("");
+}
+
+/** The node beside `node` on the same line, stepping out of inline wrappers. `side` is "previousSibling" or "nextSibling". */
+function fleetBeside(node, side) {
+  for (let at = node; at; at = at.parentElement) {
+    let next = at[side];
+    while (next && next.nodeType === 3 && !next.data) next = next[side];
+    if (next) return next;
+    if (at.parentElement?.tagName !== "SPAN") return null;
+  }
+  return null;
+}
+
+/**
+ * The agents whose @mention tags touch `node`, the one character beside them that this plugin draws.
+ * A tag's model goes after it. A tag that ends its line has nothing after it to draw in, so it goes before.
+ */
+function fleetMentionsBeside(node) {
+  const keyOf = (el) => fleetMentionKey(el?.getAttribute?.("data-profile-target"));
+  const next = fleetBeside(node, "nextSibling");
+  const after = next && keyOf(next) ? fleetBeside(next, "nextSibling") : null;
+  return { before: keyOf(fleetBeside(node, "previousSibling")), after: next && (!after || after.tagName === "BR") ? keyOf(next) : null };
+}
+
+export { fleetMentionKey, fleetMentionsBeside, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetAgentOwner, fleetSchnorrVerify, FLEET_TEAM_MAX_AGE_MS };

@@ -20,6 +20,10 @@ const REVIEW_WAKE_QUIET_MS = 20_000;
 const REVIEW_WAKE_LONGEST_MS = 90_000;
 const REVIEW_WAKE_ELSEWHERE_MS = 30 * 60_000; // kept this long while another community is open
 const REVIEW_WAKE_PLACES = 200;
+// A review with no recorded thread: how soon after publishing it its agent must have posted the link.
+const REVIEW_WAKE_POSTED_S = 15 * 60;
+const REVIEW_WAKE_SKEW_S = 60; // the server's clock and the relay's may differ this much
+const REVIEW_WAKE_POSTS = 200; // a fuller answer may be cut short, so it proves nothing
 const REVIEW_WAKE_WOKEN = 2000; // decision ids remembered as handed over
 const REVIEW_WAKE_FEEDBACK = 600;
 const REVIEW_WAKE_HEX = /^[0-9a-f]{64}$/;
@@ -189,8 +193,11 @@ function reviewEventPlace(event) {
 
 /** Bind each saved decision to a publisher and original thread. The feed only
  * wakes local agents. A decision saved here can also mention a hosted publisher.
- * Both paths run in a conversation and may produce a visible reply. Only a
- * recorded thread can select that conversation. Matching posts confirm it. */
+ * Both paths run in a conversation and may produce a visible reply, so a link
+ * shared again later must never select it. The recorded thread does, confirmed
+ * by the publisher's post there. Customers are never sent one and cloud agents
+ * record none: then it is the single thread where the publisher posted the link
+ * within minutes of publishing that version. Two such threads are no answer. */
 function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS,
   quietMs = REVIEW_WAKE_QUIET_MS, longestMs = REVIEW_WAKE_LONGEST_MS, now = () => Date.now(), moreToDecide = () => true, report } = {}) {
   const places = new Map();
@@ -288,6 +295,20 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
     return events.map(event => ({ event, place: reviewEventPlace(event) }))
       .filter(({ event, place }) => fits(place) && reviewLinksIn(event.content).some(url => matches(reviewLocator(url), saved)));
   };
+  /** With no thread recorded: the publisher's posts of this version from just after it was published. Always asked of
+   * the relay, since the posts seen here may leave one out. */
+  const postedAtPublish = async (saved, view, { agents: authors, channel }) => {
+    const published = Math.floor(Date.parse(saved.wakeOrigin.publishedAt ?? "") / 1000);
+    if (!Number.isSafeInteger(published)) return [];
+    const since = published - REVIEW_WAKE_SKEW_S;
+    const until = published + REVIEW_WAKE_POSTED_S;
+    const events = await view.session.readRemote([{ kinds: [9], authors, ...(channel ? { "#h": [channel] } : {}), since, until, limit: REVIEW_WAKE_POSTS }]);
+    if (events.length >= REVIEW_WAKE_POSTS) return [];
+    return events.map(event => ({ event, place: reviewEventPlace(event) }))
+      .filter(({ event, place }) => place && authors.includes(place.agent) && (!channel || place.channel === channel)
+        && event.created_at >= since && event.created_at <= until
+        && reviewLinksIn(event.content).some(url => matches(reviewLocator(url), saved)));
+  };
   /** Whom a review with no verified key can be from: the viewer's own agents running here, narrowed to the one
    * its Buzz place or recorded name gives. A hosted agent never is: its reply would be seen by others. */
   const ownAgents = (saved, view) => {
@@ -304,30 +325,33 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
     if (verified && (!REVIEW_WAKE_HEX.test(verified) || verified === view.viewer || (buzz?.agent && buzz.agent !== verified))) return;
     const authors = verified ? [verified] : ownAgents(saved, view);
     if (!authors.length) return;
-    // A thread id that is not a message (an agent working at the top of a channel sends the channel) records none.
-    const recorded = REVIEW_WAKE_HEX.test(saved.wakeOrigin.root) ? saved.wakeOrigin.root : null;
-    const originRoot = recorded ?? buzz?.root;
-    if (!REVIEW_WAKE_HEX.test(originRoot) || (buzz?.root && buzz.root !== originRoot)) return;
+    // A thread id that is not a message is the channel: its agent was working at the top of it.
+    const said = saved.wakeOrigin.root || null;
+    const recorded = REVIEW_WAKE_HEX.test(said) ? said : null;
+    const originRoot = recorded ?? buzz?.root ?? null;
+    if (originRoot && (!REVIEW_WAKE_HEX.test(originRoot) || (buzz?.root && buzz.root !== originRoot))) return;
+    const channel = buzz?.channel ?? (recorded ? null : said);
     if (verified && !localKey(view, verified) && (feed || !hosted || !eligibleHost(await hostOf(verified), saved))) return;
     if (!sameView(view)) return;
-    const posts = await findPosts(saved, view, { agents: authors, root: originRoot, channel: buzz?.channel ?? null });
+    const posts = originRoot ? await findPosts(saved, view, { agents: authors, root: originRoot, channel })
+      : await postedAtPublish(saved, view, { agents: authors, channel });
     const place = posts[0]?.place;
-    if (!place || posts.some(post => post.place.agent !== place.agent || post.place.channel !== place.channel)) return;
+    if (!place || posts.some(post => ["agent", "channel", "root"].some(part => post.place[part] !== place[part]))) return;
     const { agent } = place;
     const key = localKey(view, agent);
     if (key && !executorMatches(saved.wakeOrigin.executor, view.agents?.find(entry => entry.pubkey === agent)?.name)) return;
     if (!sameView(view) || localKey(viewing(), agent) !== key || woken.has(once)) return;
     woken.add(once);
     while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
-    const { channel, root } = place;
-    const id = JSON.stringify([view.viewer, view.origin, agent, key, channel, root]);
+    const { root } = place;
+    const id = JSON.stringify([view.viewer, view.origin, agent, key, place.channel, root]);
     let batch = batches.get(id);
     if (batch && batch.session !== view.session) {
       clearTimer(batch.timer);
       batch = null;
     }
     if (!batch) {
-      batch = { viewer: view.viewer, origin: view.origin, session: view.session, place: { agent, key, channel, root }, decisions: [], since: now(), timer: null };
+      batch = { viewer: view.viewer, origin: view.origin, session: view.session, place: { agent, key, channel: place.channel, root }, decisions: [], since: now(), timer: null };
       batches.set(id, batch);
     }
     batch.decisions.push(saved);
@@ -368,7 +392,7 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       if (!item?.producer || (item.producer.verified?.agentKey === true && item.producer.agentKey !== agent)) return;
       await route({ businessId: entry.businessId, businessName: entry.businessName, assetId: entry.assetId, version: entry.version,
         key: entry.itemKey, verdict: entry.verdict, title: entry.title, decision: { id: entry.decisionId, reviewer: entry.reviewer },
-        wakeOrigin: { agent, root: item.threadId, executor: item.executorAgent ?? review.executorAgent, buzz: entry.buzz } }, entry.decisionId, view, true);
+        wakeOrigin: { agent, root: item.threadId, publishedAt: item.publishedAt, executor: item.executorAgent ?? review.executorAgent, buzz: entry.buzz } }, entry.decisionId, view, true);
     },
     /** Whether one of the viewer's agents runs here: when none does, there is nothing to wake. */
     awake() {

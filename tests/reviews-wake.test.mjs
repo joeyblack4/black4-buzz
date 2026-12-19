@@ -25,7 +25,7 @@ function bakery() {
 }
 
 /** The store and the waker over a scripted MCP, fake agents and a manual clock. */
-function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], agents: known = [], feed = null, linkedAsset = "rv_bakery", wakeThrows = false, rootChannel = "chan-ads", reviewOf = bakery, beforeRootRead } = {}) {
+function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], agents: known = [], feed = null, linkedAsset = "rv_bakery", wakeThrows = false, rootChannel = "chan-ads", reviewOf = bakery, beforeRootRead, posts = null } = {}) {
   let clock = 1_000_000;
   const timers = new Map();
   let serial = 0;
@@ -52,7 +52,7 @@ function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss
   const store = reviewData(call, { now: () => clock, setTimer, clearTimer });
   const wakes = [];
   const agents = { snapshot: () => ({ running, agents: known }), wake: (key, wake) => { if (wakeThrows) throw new Error("queue full"); wakes.push({ key, ...wake }); } };
-  const session = { readRemote: async filters => { beforeRootRead?.(); if (filters[0].authors) return [{ id: ROOT, kind: 9, pubkey: AGENT, content: "https://app.black4.ai/r/" + linkedAsset, tags: [["h", rootChannel]] }]; return [{ id: ROOT, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] }]; } };
+  const session = { readRemote: async filters => { beforeRootRead?.(); if (filters[0].authors) return posts ? posts(filters[0]) : [{ id: ROOT, kind: 9, pubkey: AGENT, content: "https://app.black4.ai/r/" + linkedAsset, tags: [["h", rootChannel]] }]; return filters[0].ids.map(id => ({ id, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] })); } };
   const relay = { snapshot: () => ({ status: "ready", session, viewer: OWNER, origin: ORIGIN }) };
   const waker = reviewWaker({ openReview: locator => store.open(locator, { fresh: true }), agents: () => agents, relay: () => relay, setTimer, clearTimer });
   store.onDecided((saved) => waker.decided(saved));
@@ -496,7 +496,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
   asyncHostLookup = false,
   origin = ORIGIN, outboxSupports = true, reviewBuzz = null, threadId = ROOT, rootChannel = "chan-ads",
   producer = { agent: "Cloud Helper", agentKey: CLOUD_AGENT, verified: { person: true, agentKey: true } },
-  executorAgent = null, relayEvents = [], roots = [ROOT] } = {}) {
+  executorAgent = null, relayEvents = [], roots = [ROOT], publishedAt } = {}) {
   let clock = 2_000_000;
   let more = false; // whether the person still has decisions in front of them
   const timers = new Map();
@@ -510,7 +510,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
       const base = bakery();
       const value = {
         ...base,
-        items: base.items.map((item) => ({ ...item, producer, threadId, ...(executorAgent ? { executorAgent } : {}) })),
+        items: base.items.map((item) => ({ ...item, producer, threadId, publishedAt, ...(executorAgent ? { executorAgent } : {}) })),
         ...(reviewBuzz ? { buzz: reviewBuzz } : {}),
       };
       const tokens = Object.fromEntries(value.items.map((item) => [item.key, { token: token(++minted), version: 1, expiresAt: new Date(clock + 15 * 60 * 1000).toISOString() }]));
@@ -528,7 +528,7 @@ function cloudRig({ running = [], hostedMap = new Map([[CLOUD_AGENT, { kind: "cl
   const session = {
     readRemote: async (filters) => {
       readRemoteCalls.push(filters);
-      if (filters[0].authors) return relayEvents;
+      if (filters[0].authors) return typeof relayEvents === "function" ? relayEvents(filters[0]) : relayEvents;
       return roots.filter(root => filters[0].ids.includes(root)).map(id => ({ id, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] }));
     },
     outbox: {
@@ -811,6 +811,96 @@ test("hosted decisions stay in Reviews without a recorded root, even with a matc
       assert.deepEqual(r.readRemoteCalls, []);
     }
   }
+});
+
+// ---- no thread recorded: the publisher's post from just after publishing ----
+
+const PUBLISHED = "2026-12-18T15:30:00.000Z";
+const AFTER = (seconds) => Date.parse(PUBLISHED) / 1000 + seconds;
+const LATER_ROOT = "7".repeat(64);
+/** A post carrying the review's link, `seconds` after it was published. */
+const linkPost = (seconds, { by = AGENT, channel = "chan-ads", root = ROOT, link = "https://app.black4.ai/r/rv_bakery?v=1&card=1", id = MESSAGE } = {}) =>
+  ({ id, kind: 9, pubkey: by, created_at: AFTER(seconds), tags: [["h", channel], ["e", root, "", "root"]], content: `Ready: ${link}` });
+/** A relay that answers only what it was asked for, and one that ignores the times it was given. */
+const relayOf = (events, strict = true) => (filter) => events.filter((event) => !strict || (event.created_at >= filter.since && event.created_at <= filter.until
+  && filter.authors.includes(event.pubkey) && (!filter["#h"] || filter["#h"].includes(event.tags[0][1]))));
+const unrecorded = { "no thread recorded": { threadId: null }, "a customer's answer": { threadId: undefined }, "the channel recorded as the thread": { threadId: "chan-ads" },
+  "neither thread nor key": { threadId: null, producer: { agent: "Crumb Agent", agentKey: null, verified: { agentKey: false } } } };
+const CRUMB = { agents: [{ name: "Crumb Agent", pubkey: AGENT, owner: OWNER }] };
+/** Who is told, and where, for your own agent (decided here and on another device) and for a hosted one. */
+async function toldWith(events, over = { threadId: null }) {
+  const out = [];
+  for (const strict of [true, false]) {
+    const posts = relayOf(events, strict);
+    const reviewOf = reviewAs({ publishedAt: PUBLISHED, ...over });
+    const here = rig({ ...CRUMB, reviewOf, posts });
+    await here.decide("hero");
+    await here.finish();
+    const feed = rig({ ...CRUMB, reviewOf, posts, feed: () => page([heard(7, { buzz: { channel: null, root: null, agent: AGENT } })]) });
+    feed.seed(6);
+    await feed.reader.poll();
+    await feed.advance(1500);
+    const asCloud = events.map((event) => (event.pubkey === AGENT ? { ...event, pubkey: CLOUD_AGENT } : event));
+    const cloud = cloudRig({ publishedAt: PUBLISHED, threadId: over.threadId ?? null, relayEvents: relayOf(asCloud, strict), roots: [ROOT, LATER_ROOT] });
+    await cloud.decide("hero");
+    await cloud.finish();
+    assert.equal(here.store.receipts()[0].state, "saved");
+    assert.equal(cloud.store.receipts()[0].state, "saved");
+    out.push(here.wakes.map((wake) => wake.root), feed.wakes.map((wake) => wake.root), cloud.sent.map((reply) => reply.tags[1][1]));
+  }
+  return out;
+}
+const everywhere = (value) => Array.from({ length: 6 }, () => value);
+
+test("with no thread recorded, the thread the publisher posted it in just after publishing is told", async () => {
+  for (const [label, over] of Object.entries(unrecorded)) {
+    assert.deepEqual(await toldWith([linkPost(45)], over), everywhere([ROOT]), label);
+  }
+  assert.deepEqual(await toldWith([linkPost(45), linkPost(90, { id: "8".repeat(64) })]), everywhere([ROOT]), "posted twice in one thread: told once");
+  assert.deepEqual(await toldWith([linkPost(-30)]), everywhere([ROOT]), "clocks a little apart");
+});
+
+test("with no thread recorded, sharing the link again later never moves or receives the decision", async () => {
+  // Black 4 Chief's report of Dec 17: published by a schedule, then talked about three hours later in another channel.
+  const later = linkPost(3 * 3600, { root: LATER_ROOT, id: "6".repeat(64) });
+  assert.deepEqual(await toldWith([later]), everywhere([]), "only shared later");
+  assert.deepEqual(await toldWith([later, linkPost(45)]), everywhere([ROOT]), "posted, then shared later");
+  const seen = rig({ reviewOf: reviewAs({ publishedAt: PUBLISHED, threadId: null }), posts: relayOf([later]) });
+  seen.waker.note({ assetId: "rv_bakery" }, posted());
+  await seen.decide("hero");
+  await seen.finish();
+  assert.deepEqual(seen.wakes, [], "a link on screen proves nothing by itself");
+});
+
+test("with no thread recorded, an answer that could be wrong tells nobody", async () => {
+  const other = "8".repeat(64);
+  assert.deepEqual(await toldWith([linkPost(45), linkPost(90, { root: LATER_ROOT, id: other })]), everywhere([]), "two threads");
+  assert.deepEqual(await toldWith([linkPost(45), linkPost(90, { channel: "chan-design", id: other })]), everywhere([]), "two channels");
+  assert.deepEqual(await toldWith([linkPost(45, { channel: "chan-design" })], { threadId: "chan-ads" }), everywhere([]), "not the channel the review recorded");
+  assert.deepEqual(await toldWith([linkPost(45, { by: OTHER })]), everywhere([]), "someone else's link");
+  assert.deepEqual(await toldWith([linkPost(45, { link: "https://app.black4.ai/r/rv_bakery?v=2" })]), everywhere([]), "another version");
+  assert.deepEqual(await toldWith([linkPost(45, { link: "https://app.black4.ai/r/rv_other" })]), everywhere([]), "another review");
+  assert.deepEqual(await toldWith([linkPost(-3600, { link: "https://app.black4.ai/r/rv_bakery" })]), everywhere([]), "an earlier version's post, with no version in its link");
+  const busy = Array.from({ length: 199 }, (_, n) => linkPost(50, { link: "nothing", id: n.toString(16).padStart(64, "0") }));
+  assert.deepEqual(await toldWith([linkPost(45), ...busy]), everywhere([]), "a full page may hide an earlier post");
+  assert.deepEqual(await toldWith([linkPost(45)], { threadId: null, publishedAt: null }), [[], [], [ROOT], [], [], [ROOT]], "no publish time");
+});
+
+test("with no thread recorded, the recorded channel and the verified publisher still limit whose post counts", async () => {
+  const reviewOf = reviewAs({ publishedAt: PUBLISHED, threadId: "chan-ads" });
+  const moved = rig({ reviewOf, rootChannel: "chan-design", posts: relayOf([linkPost(45, { channel: "chan-design" })], false) });
+  await moved.decide("hero");
+  await moved.finish();
+  assert.deepEqual(moved.wakes, [], "posted in a channel the review did not record");
+  const running = [AGENT, OTHER].map((pubkey) => ({ key: pubkey, pubkey, owner: OWNER, relay: "wss://crumb.communities.example" }));
+  const mixed = rig({ running, reviewOf, posts: relayOf([linkPost(45, { by: OTHER })], false) });
+  await mixed.decide("hero");
+  await mixed.finish();
+  assert.deepEqual(mixed.wakes, [], "another of your agents posted it");
+});
+
+test("a recorded thread still wins over a post made elsewhere just after publishing", async () => {
+  assert.deepEqual(await toldWith([linkPost(45, { root: LATER_ROOT })], { threadId: ROOT }), everywhere([]));
 });
 
 test("a saved Buzz root can locate the hosted publisher's thread when the item omits it", async () => {

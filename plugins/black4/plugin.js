@@ -19812,7 +19812,7 @@ export function cloudBillingViews(React, ask) {
     const [error, setError] = React.useState("");
     const [notice, setNotice] = React.useState("");
     const [revision, refresh] = React.useState(0);
-    const [editing, edit] = React.useState(false);
+    const [editRevision, edit] = React.useState(null);
     const [source, setSource] = React.useState("dedicated");
     const [pays, setPays] = React.useState("key");
     const [label, setLabel] = React.useState("");
@@ -19832,24 +19832,30 @@ export function cloudBillingViews(React, ask) {
       setAgent(null);
       setError("");
       request(machine, { op: "status", pubkey }).then(reply => {
-        if (live) setAgent(reply);
+        if (!live) return;
+        if (editRevision && editRevision !== reply.billing?.revision) {
+          edit(null); setReady(null);
+          setNotice("Billing changed. Review the current account before editing again.");
+        }
+        setAgent(reply);
       }, reason => { if (live) setError(errorText(reason)); });
       return () => { live = false; };
     }, [machine, pubkey, revision]);
-    const reload = () => { edit(false); setReady(null); setNotice(""); refresh(n => n + 1); };
+    const reload = () => { setNotice(""); refresh(n => n + 1); };
+    const cancel = () => { edit(null); setReady(null); reload(); };
     const retry = h(Button, { size: "sm", disabled: saving, onClick: reload }, "Refresh");
     if (!agent) return row("Model billing", error ? Alert(error) : null, error ? retry : Status("Checking…"));
     const billing = agent.billing;
     const busy = disabled || saving;
-    const current = row("Model billing", summary(agent), billing?.canChange && billing.methods?.length > 0 && !editing
+    const current = row("Model billing", summary(agent), billing?.canChange && billing.methods?.length > 0 && !editRevision
       ? h(Button, { size: "sm", disabled: busy, onClick: () => {
           setNotice(""); setError(""); setReady(null); setLabel(""); setSource("dedicated");
-          setPays(billing.methods.includes("key") ? "key" : "subscription"); edit(true);
+          setPays(billing.methods.includes("key") ? "key" : "subscription"); edit(billing.revision);
         } }, "Change billing") : null);
     if (!billing?.canChange || !billing.methods?.length) return h(React.Fragment, null, current,
       row("Billing unavailable", !billing ? "Update this cloud host to manage billing." : !billing.canChange
         ? "A cloud administrator can change billing on supported hosts." : "This provider has no supported payment method.", retry));
-    if (!editing) return h(React.Fragment, null, current, notice && row("Billing updated", notice, retry));
+    if (!editRevision) return h(React.Fragment, null, current, notice && row("Billing updated", notice, retry));
     const methods = PAYS.filter(item => billing.methods.includes(item.id) && (source !== "pool" || item.id === "key"));
     const same = billing.source === source && agent.pays === pays && source !== "dedicated";
     const apply = async () => {
@@ -19863,7 +19869,7 @@ export function cloudBillingViews(React, ask) {
         if (!done.billing?.revision || next.billing?.revision !== done.billing.revision ||
             next.billing.source !== source || next.pays !== pays || next.model !== agent.model || next.effort !== agent.effort ||
             (agent.running && !next.running)) throw new Error("Could not verify billing. Refresh before trying again.");
-        setAgent(next); setReady(null); edit(false);
+        setAgent(next); setReady(null); edit(null);
         setNotice(next.running ? "Running on the selected account." : "Saved for the next start.");
         onSaved?.();
       } catch (reason) { submitted.current = null; setError(errorText(reason)); }
@@ -19886,9 +19892,10 @@ export function cloudBillingViews(React, ask) {
               onReady: reply => { if (reply.billingId) setReady(reply); else setError("Update this cloud host and try again."); } })),
       row("Keep current model", agent.model ? [harnessLabel(agent.harness), agent.model, agent.effort].filter(Boolean).join(" · ")
         : Alert("Select a model in Identity first.")),
-      row("Apply to this agent", error ? Alert(error) : same ? "Already in use." : billing.source === "dedicated"
+      error && row("Billing change", Alert(error), retry),
+      row("Apply to this agent", same ? "Already in use." : billing.source === "dedicated"
         ? "Replaces the previous agent-only sign-in." : agent.running ? "Apply when idle. Restarts this agent." : "Takes effect on the next start.",
-        h(Actions, null, h(Button, { size: "sm", disabled: saving, onClick: reload }, error ? "Refresh" : "Cancel"),
+        h(Actions, null, h(Button, { size: "sm", disabled: saving, onClick: cancel }, "Cancel"),
           h(Button, { size: "sm", variant: "prominent", loading: saving,
             disabled: busy || same || !agent.model || (source === "dedicated" && (!ready || !label.trim())),
             onClick: () => void apply() }, "Apply billing"))));

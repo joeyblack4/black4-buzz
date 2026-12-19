@@ -2589,6 +2589,7 @@ test("Team Agents offers Business tools only to staff and admins of the selected
 
 test("Cloud billing picks one host and agent, stages a separate key, and reads the saved source back", async () => {
   const { React, settle, unmount } = testReact();
+  let applies = 0;
   const hosts = ["first", "second"].map(id => ({ id, label: id, kind: "cloud" }));
   let current = { ok: true, harness: "claude", createdBy: "alex@example.com", model: "claude-fable-5-2", effort: "high",
     running: true, pays: "subscription", billing: { canChange: true, methods: ["key", "subscription"], revision: "one", source: "creator" } };
@@ -2598,6 +2599,7 @@ test("Cloud billing picks one host and agent, stages a separate key, and reads t
     if (request.op === "login.start") return { ok: true, loginId: "test", url: "https://example.com/keys", flow: "key" };
     if (request.op === "login.finish") return { ok: true, signedIn: true, billingId: "test" };
     if (request.op === "settings.set") {
+      if (++applies === 1) return { ok: false, error: "Still checking models." };
       current = { ...current, pays: "key", billing: { ...current.billing, source: "dedicated", label: "Meadowlark", revision: "two" } };
       return current;
     }
@@ -2631,11 +2633,51 @@ test("Cloud billing picks one host and agent, stages a separate key, and reads t
   tree = await settle(element);
   assert.deepEqual(box.seen[4].request, { op: "settings.set", pubkey: PUBKEY,
     billingChange: { revision: "one", source: "dedicated", label: "Meadowlark", pays: "key", billingId: "test" } });
+  assert.match(textIn(tree), /Still checking models/);
+  click("Refresh");
+  tree = await settle(element);
+  assert.match(textIn(tree), /Ready/);
+  assert.equal(find(tree, node => node.props["aria-label"] === "Payer name").props.value, "Meadowlark");
+  click("Apply billing");
+  tree = await settle(element);
+  assert.deepEqual(box.ops().slice(4), ["settings.set", "status", "settings.set", "status"]);
+  assert.deepEqual(box.seen[6].request, box.seen[4].request);
   assert.equal(box.ops().at(-1), "status");
   assert.ok(box.seen.every(entry => entry.id === "second"));
   assert.match(textIn(tree), /Meadowlark · API key/);
   assert.match(textIn(tree), /Running on the selected account/);
   unmount();
+});
+
+test("Cloud billing refresh closes a stale edit when another payer took over", async () => {
+  const { React, settle } = testReact();
+  let revision = "one";
+  const box = machine(request => {
+    if (request.op === "status") return { ok: true, harness: "claude", createdBy: "alex@example.com",
+      model: "claude-fable-5-2", pays: revision === "one" ? "subscription" : "key",
+      billing: { canChange: true, methods: ["key", "subscription"], revision, source: revision === "one" ? "creator" : "dedicated" } };
+    if (request.op === "settings.set") {
+      revision = "two";
+      return { ok: false, error: "Billing changed." };
+    }
+    return UNKNOWN;
+  });
+  const { BillingEditor } = cloudBillingViews(React, box.ask);
+  const element = React.createElement(BillingEditor, { machine: { id: "host" }, pubkey: PUBKEY });
+  let tree = await settle(element);
+  const click = label => buttonsIn(tree).find(b => b.label === label).click();
+  click("Change billing");
+  tree = await settle(element);
+  pillsIn(tree).find(row => row.title === "Who pays").pick("pool");
+  tree = await settle(element);
+  click("Apply billing");
+  tree = await settle(element);
+  assert.ok(buttonsIn(tree).some(b => b.label === "Cancel"));
+  click("Refresh");
+  tree = await settle(element);
+  assert.match(textIn(tree), /Review the current account/);
+  assert.doesNotMatch(textIn(tree), /Apply billing/);
+  assert.deepEqual(box.ops(), ["status", "settings.set", "status"]);
 });
 
 test("Cloud billing requires host support and admin authorization", async () => {

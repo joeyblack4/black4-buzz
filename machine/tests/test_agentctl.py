@@ -5999,13 +5999,26 @@ class CloudAgentGovernance(Base):
         def apply():
             return self.req(op="settings.set", pubkey=d.name,
                             billingChange=dict(source="pool", pays="key", revision=revision))
+        backoff = {"count": 4, "delay": 120, "next": time.time() + 120}
+        self.a.write_private(d / "restarts.json", json.dumps(backoff))
         with mock.patch.object(self.a, "_start", side_effect=[self.a.Fail("start failed"), 123]):
             self.assertIn("restored", apply()["error"])
         self.assertEqual(self.a.read_settings(d), old)
+        self.assertEqual(self.a.restarts(d), backoff)
         self.a.stop(d)
         self.assertTrue(apply()["ok"])
+        self.assertFalse((d / "restarts.json").exists())
         self.assertFalse(self.a.running(d))
         self.assertEqual(self.a.effective_account(self.a.read_settings(d)), "business-pool")
+
+    def test_qwen_model_discovery_after_signin(self):
+        models = [{"id": "qwen-test"}]
+        with mock.patch.object(self.a, "member_cred", return_value="test"), \
+             mock.patch.object(self.a, "cached_models", side_effect=[None, models, None]) as cached:
+            self.assertEqual(self.a.models_after_signin("qwen"), models)
+            self.assertEqual(cached.call_args_list, [mock.call("qwen"), mock.call("qwen", spawn=False)])
+            with mock.patch.object(self.a, "MODELS_WAIT", 0):
+                self.assertIsNone(self.a.models_after_signin("qwen"))
 
     def test_dedicated_subscription_requires_approval_and_expires_on_cancel(self):
         d = self.billing_agent()
@@ -6020,12 +6033,25 @@ class CloudAgentGovernance(Base):
         ready = self.req(op="login.finish", billingFor=d.name, loginId=start["loginId"], code=GOOD_CODE)
         self.assertTrue(ready["ok"], ready)
         self.assertEqual(self.a.read_settings(d), before)
-        self.a.refresh_models("claude", wait=True)
         (d / "work" / "env.json").unlink()
-        result = self.req(op="settings.set", pubkey=d.name, billingChange={
-            "pays": "subscription", "source": "dedicated", "label": "Sam",
-            "revision": self.a.billing_view(before)["revision"], "billingId": ready["billingId"]})
+        # Model discovery may still be running when login.finish succeeds.
+        # Hide only the new profile's first cache read, regardless of helper timing.
+        profile = self.a.ACCOUNT
+        cached_models = self.a.cached_models
+        def listing(slot, spawn=True):
+            if self.a.ACCOUNT == profile and slot == "claude":
+                if spawn and not polled: return None
+                if not spawn:
+                    polled.append(slot)
+                    self.a.refresh_models(slot, wait=True)
+            return cached_models(slot, spawn)
+        polled = []
+        with mock.patch.object(self.a, "cached_models", side_effect=listing):
+            result = self.req(op="settings.set", pubkey=d.name, billingChange={
+                "pays": "subscription", "source": "dedicated", "label": "Sam",
+                "revision": self.a.billing_view(before)["revision"], "billingId": ready["billingId"]})
         self.assertTrue(result["ok"], result)
+        self.assertEqual(polled, ["claude"])
         self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", self.wait_env(d))
         self.assertNotEqual(self.a.effective_account(self.a.read_settings(d)), before["createdBy"])
         self.assertEqual(self.a.read_settings(d)["createdBy"], before["createdBy"])

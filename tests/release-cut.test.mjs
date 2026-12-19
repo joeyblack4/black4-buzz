@@ -75,3 +75,9 @@ test("no screen a customer sees tells them to upload, create a document or open 
   assert.doesNotMatch(read("context-ui.js"), /Upload a file or create a document/);
   assert.doesNotMatch(read("skills-ui.js"), /in Tools so agents/);
 });
+
+test("a finished or healthy state is our blue, never green", () => {
+  const states = /\? "amber" : "green"|\? "green" : "amber"/;
+  for (const name of ["../src/workspace/context-ui.js", "../src/fleet/ui.js", "../plugins/black4/plugin.js", "../plugins/staff/plugin.js"])
+    assert.doesNotMatch(readFileSync(new URL(name, import.meta.url), "utf8"), states, name);
+});

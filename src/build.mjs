@@ -10,6 +10,7 @@ import { BEGIN, END } from "../kit/build.mjs";
 /** Each module: its marker name and its source files, stamped in order. */
 const sharedFleet = ["src/fleet/team.js", "src/fleet/businesses.js", "src/fleet/roster.js", "src/fleet/navigation.js"];
 export const MODULES = [
+  { name: "app-bridge", files: ["src/app-bridge/bridge.js"] },
   { name: "workspace", files: [
     "src/workspace/home-model.js",
     "src/workspace/job-look-model.js",

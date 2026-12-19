@@ -88,7 +88,7 @@ test("a goal someone just saved appears in the open list by itself", async (t) =
   const store = workStore(async () => structuredClone(answer));
   const view = stage((React) => homeScreens(React, store).HomeView, { businessId: "biz" });
   view.draw(); await settle();
-  assert.match(words(view.draw()), /New goal No jobs yet Sell more A number/);
+  assert.match(words(view.draw()), /New goal Sell more A number No jobs yet/);
   answer = goals("Sell more", "Reach three million");
   t.mock.timers.tick(20_000); await settle();
   assert.match(words(view.draw()), /Reach three million/);
@@ -246,10 +246,11 @@ test("the workspace is told while words are unsaved, and only then", async () =>
 
   const changing = open(homeScreens, "HomeView", { goal: "Sell more" });
   changing.view.draw(); await settle();
-  changing.press("Say how you'll know it worked");
+  all(changing.view.draw(), "button").find((b) => b.props["aria-label"] === "More goal actions").props.onClick({ stopPropagation() {} });
+  all(changing.view.draw(), "div").find((item) => item.props.role === "menuitem" && words(item) === "Change goal").props.onClick();
   assert.match(words(changing.view.draw()), /Change this goal/);
   assert.equal(changing.editing(), false, "an unchanged goal holds nothing to lose");
-  changing.type(1, "Two shops open by June");
+  changing.type(0, "Two shops open by June");
   assert.equal(changing.editing(), true);
   changing.view.close();
 
@@ -332,8 +333,8 @@ test("a job opens with why it exists, its goal, who owns it and who does it, bef
   const now = words(view.draw());
   assert.match(now, /A holiday menu live before the season starts\. Why Pat asked 3 days ago “Holiday orders start Monday.*?” Goal Sell more Owner sam@example\.test Person Done by Wanda Agent/);
   assert.ok(now.indexOf("Done by") < now.indexOf("Latest update"));
-  assert.match(now, /sign(?:s)? off the print.*Show all 3 open questions and problems/, "a problem first, and no wall of questions");
-  assert.equal((now.match(/signs off the/g) ?? []).length, 2);
+  assert.match(now, /History \(3\)/, "what agents asked is kept with the other updates");
+  assert.doesNotMatch(now, /Needs your answer|open questions and problems|Sorted|Answer\b/, "a question is answered in its conversation, not on a card here");
   view.close();
 });
 

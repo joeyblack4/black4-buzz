@@ -1002,9 +1002,6 @@ function contextScreens(React, store, helpers = {}) {
     search,
     onSearch,
     onSelectDoc,
-    onStartFoundation,
-    onCreateNew,
-    onUploadNew,
     onOpenSource,
     openTab,
     showRecent,
@@ -1058,11 +1055,6 @@ function contextScreens(React, store, helpers = {}) {
       : null;
 
     const recentDocs = [...(biz?.documents ?? [])]
-      .filter((doc) => {
-        if (filter === "internal") return contextIsInternal(doc);
-        if (filter === "customer") return !contextIsInternal(doc);
-        return true;
-      })
       .sort((a, b) => (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0))
       .slice(0, 3);
     // The index doesn't carry editor names. Only request the three recent
@@ -1076,26 +1068,16 @@ function contextScreens(React, store, helpers = {}) {
       }
     }, [businessId, recentKey]);
 
-    const selectedGroup = !search.trim() && CONTEXT_GROUP_DEFS.some(g => g.id === activeTopic) ? activeTopic : null;
-    const draft = {
-      ...(selectedGroup ? { group: selectedGroup } : {}),
-      ...(helpers.staff && filter === "internal" ? { audience: "internal" } : {}),
-    };
-    const newDocument = () => onCreateNew(draft);
-    const upload = () => onUploadNew({ ...draft, upload: true });
     const headerControls = h(ui.Stack, { gap: 2 },
       h(ui.SearchField, {
         width: "100%", value: search, label: "Search documents", placeholder: "Search documents…",
         onChange: value => { resetRecall(); onSearch(value); },
       }),
-      !recallMode && (helpers.staff && organized.internalCount > 0 || filter !== "all" || !compact)
+      // A document only staff can read says so on its own row.
+      !recallMode && !compact
         ? h(ui.Tabs, {
             variant: "segmented", label: "Filter context documents", value: filter, onChange: onFilter,
-            items: [
-              { value: "all", label: "All" },
-              ...(!compact ? [{ value: "foundations", label: "Foundations" }] : []),
-              ...(helpers.staff ? [{ value: "customer", label: "Shared" }, { value: "internal", label: "Staff" }] : []),
-            ],
+            items: [{ value: "all", label: "All" }, { value: "foundations", label: "Foundations" }],
           }) : null,
       (() => {
         const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
@@ -1228,20 +1210,17 @@ function contextScreens(React, store, helpers = {}) {
                 const isSelected = !!openPath && selectedPath?.toLowerCase() === openPath.toLowerCase();
                 return h(ui.SelectRow, {
                   key: topic.id,
-                  avatar: h(ui.GlyphTile, { glyph: openPath ? "edit" : "plus", tone: openPath ? "blue" : undefined, label: openPath ? "Document" : "New document" }),
+                  avatar: h(ui.GlyphTile, { glyph: openPath ? "edit" : "minus", label: openPath ? "Document" : "Not written yet" }),
                   title: topic.title,
                   subtitle: doc
                     ? (compact ? (doc.description || undefined) : `${doc.path} · ${contextFormatAge(doc.updatedAt)}`)
                     : topic.coverageState === "section"
                       ? `Covered in ${topic.coveragePath}${topic.coverageHeading ? ` (${topic.coverageHeading})` : ""}`
-                      : (compact ? "Not written yet" : `Missing · ${topic.path}`),
-                  meta: doc ? "Edited " + contextFormatAge(doc.updatedAt) : topic.coverageState === "missing" ? "Start" : "Covered",
+                      : "Ask an agent to write it",
+                  meta: doc ? "Edited " + contextFormatAge(doc.updatedAt) : topic.coverageState === "missing" ? "Not written yet" : "Covered",
                   quiet: topic.coverageState === "missing",
                   selected: isSelected,
-                  onOpen: () => {
-                    if (openPath) onSelectDoc?.(openPath);
-                    else onStartFoundation?.(topic);
-                  },
+                  onOpen: openPath ? () => onSelectDoc?.(openPath) : undefined,
                 });
               }))
           : null
@@ -1287,7 +1266,7 @@ function contextScreens(React, store, helpers = {}) {
                 tone: "attention",
                 eyebrow: "Foundations",
                 title: `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`,
-                detail: "Fill in your profile, goals, and rules so every agent starts with accurate business context.",
+                detail: "Ask an agent to write them, so every agent starts out knowing your business.",
                 onOpen: () => setSelectedSection("__foundations__"),
               })
             : null,
@@ -1350,7 +1329,7 @@ function contextScreens(React, store, helpers = {}) {
       setSelectedSection(null);
     };
     if (!compact && listNavigation) listContent = h(ui.Stack, { gap: 2 }, listNavigation, listContent);
-    return { headerControls, listContent, listNavigation, recallMode, clearFilters, startNew: newDocument, upload, totalCount: organized.totalCount };
+    return { headerControls, listContent, listNavigation, recallMode, clearFilters, totalCount: organized.totalCount };
   }
 
   // ---- Main Workspace (Full Dock Page + Side Panel / Embedded Tab) ------------
@@ -1374,11 +1353,10 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedBusinessId, setSelectedBusinessId] = React.useState(requestedBusinessId);
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
-    const [creating, setCreating] = React.useState(initialMode === "new" ? {} : null);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     React.useEffect(() => {
-      if (lastSave && (creating || lastSave.path !== selectedPath)) setLastSave(null);
-    }, [lastSave, creating, selectedPath]);
+      if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
+    }, [lastSave, selectedPath]);
     const [filter, setFilter] = React.useState("all");
     const [search, setSearch] = React.useState("");
     const [listCollapsed, setListCollapsed] = React.useState(false);
@@ -1394,12 +1372,11 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setCreating(null); setSourceOpen(false); }
+      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "new") { setCreating({}); setSourceOpen(false); }
-      else if (initialMode === "source") { setSourceOpen(true); setCreating(null); }
+      if (initialMode === "source") setSourceOpen(true);
     }, [initialMode]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -1423,7 +1400,6 @@ function contextScreens(React, store, helpers = {}) {
         const found = contextFindDoc(index.documents, initialDocRef);
         if (!found?.path) { setLinkState("missing"); return; }
         setSelectedPath(found.path);
-        setCreating(null);
         setLinkState(null);
         void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
       }).catch(() => { if (active && initialDocRef) setLinkState("failed"); });
@@ -1450,12 +1426,10 @@ function contextScreens(React, store, helpers = {}) {
       setSelectedBusinessId(nextId);
       store.rememberBusiness(nextId);
       setSelectedPath(null);
-      setCreating(null);
       setSourceOpen(false);
     };
 
     const openSource = () => {
-      setCreating(null);
       setSourceOpen(true);
     };
 
@@ -1473,7 +1447,6 @@ function contextScreens(React, store, helpers = {}) {
         editing: editingDoc,
         getParams: () => selectedPath ? { path: selectedPath } : {},
         edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
-        create: () => { setCreating({}); },
         toggleList: () => setListCollapsed((v) => !v),
         refresh: refreshAll,
       });
@@ -1495,30 +1468,17 @@ function contextScreens(React, store, helpers = {}) {
         })
       : null;
 
-    const startFoundation = (topic) => {
-      setCreating({
-        path: topic.path,
-        title: topic.title,
-        body: topic.template || `# ${topic.title}\n\n`,
-        note: `Created foundation topic ${topic.title} in Buzz`,
-        audience: "customer",
-      });
-    };
-
-    const { headerControls, listContent, listNavigation, recallMode, clearFilters, startNew, upload, totalCount } = useContextListPane({
+    const { headerControls, listContent, listNavigation, recallMode, clearFilters, totalCount } = useContextListPane({
       businessId,
       selectedPath,
       filter,
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setCreating(null); setSourceOpen(false); setSelectedPath(docPath); },
-      onStartFoundation: (topic) => { setSourceOpen(false); startFoundation(topic); },
-      onCreateNew: (draft) => { setSourceOpen(false); setCreating(draft); },
-      onUploadNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onSelectDoc: (docPath) => { setSourceOpen(false); setSelectedPath(docPath); },
       onOpenSource: openSource,
       openTab,
-      showRecent: !creating && !sourceOpen && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !sourceOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -1558,23 +1518,6 @@ function contextScreens(React, store, helpers = {}) {
           openExternal,
           onCopyLink,
         })
-      : creating
-      ? h(ContextDocEditor, {
-          key: `create:${businessId}:${creating.path ?? (creating.upload ? "upload" : "blank")}`,
-          businessId,
-          initial: creating,
-          onUnsaved: setEditingDoc,
-          compact,
-          onSaved: (saved) => {
-            setCreating(null);
-            if (saved?.path) {
-              clearFilters();
-              setSelectedPath(saved.path);
-              setLastSave({ path: saved.path, group: contextDocGroup(saved) });
-            }
-          },
-          onCancel: () => setCreating(null),
-        })
       : selectedPath
         ? h(ContextDocView, {
             key: `doc:${businessId}:${selectedPath}`,
@@ -1584,7 +1527,7 @@ function contextScreens(React, store, helpers = {}) {
               ? `Saved to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
             compact,
             onBack: compact ? () => setSelectedPath(null) : null,
-            onOpenDoc: (nextPath) => { setCreating(null); setSelectedPath(nextPath); },
+            onOpenDoc: (nextPath) => { setSelectedPath(nextPath); },
             onOpenFull: onOpenFull ? (p) => onOpenFull({ business: businessId, path: p }) : null,
             onCopyLink,
             openTab,
@@ -1603,9 +1546,7 @@ function contextScreens(React, store, helpers = {}) {
             }));
 
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
-      compact && recallMode ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: startNew }, "New document"),
       h(ui.Menu, { label: "Context actions", items: [
-        { label: "Upload", onSelect: upload },
         { label: "Refresh", onSelect: refreshAll },
         { label: "Where Context lives", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
@@ -1616,7 +1557,7 @@ function contextScreens(React, store, helpers = {}) {
         ] : []),
       ] }));
     if (compact) {
-      if (sourceOpen || creating || selectedPath) return detailNode;
+      if (sourceOpen || selectedPath) return detailNode;
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -1637,9 +1578,9 @@ function contextScreens(React, store, helpers = {}) {
       label: "Context documents",
       listHeader: embedded ? h(ui.Stack, { gap: 2 }, listActions, headerControls) : headerControls,
       list: listContent,
-      listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · N new · L toggle list · R refresh"),
+      listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(sourceOpen || creating || selectedPath),
+      showing: Boolean(sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed

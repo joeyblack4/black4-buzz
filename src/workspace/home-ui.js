@@ -6,6 +6,7 @@ function homeScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const now = helpers.now ?? (() => Date.now());
+  const can = helpers.canOpen ?? (() => true);
 
   function useGoals(businessId) {
     useWorkStore(React, store);
@@ -17,25 +18,23 @@ function homeScreens(React, store, helpers = {}) {
 
   // ---- New goal / edit goal ---------------------------------------------------
   function GoalForm({ businessId, goal = null, onDone, onCancel, onUnsaved }) {
-    const [title, setTitle] = React.useState(goal?.title ?? "");
-    const [measure, setMeasure] = React.useState(goal?.description ?? "");
-    const [details, setDetails] = React.useState("");
+    const before = goal ? workGoalText(goal) : "";
+    const [text, setText] = React.useState(before);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
-    useUnsavedText(React, onUnsaved, title !== (goal?.title ?? "") || measure !== (goal?.description ?? "") || Boolean(details.trim()));
+    useUnsavedText(React, onUnsaved, text !== before);
 
     const save = async (event) => {
       event?.preventDefault?.();
       if (saving) return;
-      const problem = workGoalFormError({ goal: title, measure });
+      const problem = workGoalFormError(text, goal);
       if (problem) { setError(problem); return; }
       setSaving(true);
       setError("");
       try {
         const saved = await store.saveGoal(businessId, {
-          goal: title,
-          measure,
-          ...(goal ? { path: goal.path, expectedRevision: goal.revision } : details.trim() ? { details } : {}),
+          ...workGoalFromText(text),
+          ...(goal ? { path: goal.path, expectedRevision: goal.revision } : {}),
         });
         onDone?.(saved);
       } catch (err) {
@@ -50,11 +49,8 @@ function homeScreens(React, store, helpers = {}) {
       h(ui.PanelBody, null,
         h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
           h(ui.TitleBlock, { title: goal ? "Change this goal" : "New goal" }),
-          h(ui.TextField, { label: "What do you want to happen?", placeholder: "Grow online sales", rows: 2, maxLength: 200, value: title, onChange: setTitle, autoFocus: true, disabled: saving }),
-          h(ui.TextField, { label: "How will you know it worked?", placeholder: "Online sales go from $41,000 to $51,000 a month", rows: 2, value: measure, onChange: setMeasure, disabled: saving }),
-          goal
-            ? null
-            : h(ui.TextField, { label: "Anything else agents should know?", optional: true, placeholder: "The deadline, why it matters, what doesn't count", rows: 4, value: details, onChange: setDetails, disabled: saving }),
+          h(ui.TextField, { label: "What do you want to happen?", description: "Say how you'll know it worked, and anything agents should know.",
+            placeholder: "Grow online sales from $41,000 to $51,000 a month by June", rows: 5, maxLength: 5000, value: text, onChange: setText, autoFocus: true, disabled: saving }),
           error ? ui.ErrorLine(error) : null,
           h(ui.Actions, null,
             h(ui.Button, { variant: "prominent", loading: saving, onClick: save }, goal ? "Save goal" : "Add goal"),
@@ -93,9 +89,8 @@ function homeScreens(React, store, helpers = {}) {
     return h(ui.Subview, { header },
       h(ui.PanelBody, { narrow: true },
         h(ui.StatusHeader, { mark: h(ui.GlyphTile, { glyph: "radar", tone: "green" }), title: goal.title || goal.path }),
-        goal.description ? ui.Paragraph(goal.description)
-          : h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", onClick: onEdit }, "Say how you'll know it worked")),
-        jobs.length > 1 ? h(ui.SignalSummary, { label: "How its jobs are going", items: jobsStanding(jobs) }) : null,
+        workGoalMore(goal) ? ui.Paragraph(workGoalMore(goal)) : null,
+        jobs.length > 1 ? h(ui.SignalSummary, { label: "How its jobs are going", items: jobsStanding(jobs), bricks: true }) : null,
         jobs.length
           ? h(ui.Stack, { gap: 2 },
               h(ui.ListGroup, { label: "Jobs working on it" }, ...shown.map((job) => jobRow(job, (picked) => openTab?.("jobs", { params: { job: picked.id, from: goal.id || goal.path } })))),
@@ -174,9 +169,10 @@ function homeScreens(React, store, helpers = {}) {
                 key: entry.id || entry.path,
                 mark: h(ui.GlyphTile, { glyph: "radar", tone: entry.jobs?.length ? "green" : undefined }),
                 title: entry.title || entry.path,
-                detail: entry.description || undefined,
-                status: h(ui.SignalPill, { tone: look.tone }, look.label),
-                split: look.split.some((item) => item.count) ? look.split : undefined,
+                detail: workGoalMore(entry) || undefined,
+                status: look.need ? h(ui.SignalPill, { tone: "attention" }, look.label) : undefined,
+                bricks: look.bricks.length ? look.bricks : undefined,
+                foot: look.foot,
                 onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
               });
             }))
@@ -192,24 +188,24 @@ function homeScreens(React, store, helpers = {}) {
               ? h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Get set up in Buzz", subtitle: "Everything your team and agents need lives right here." }),
                   h(ui.ListGroup, null,
-                    h(ui.SelectRow, {
-                      avatar: h(ui.GlyphTile, { glyph: "key", tone: "blue" }),
+                    can("tools") ? h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "key" }),
                       title: "Connect your tools",
                       subtitle: "Link your store, ads, email, or CRM so agents work with real data.",
                       onOpen: () => openTab("tools", { params: { view: "add" } }),
-                    }),
+                    }) : null,
                     h(ui.SelectRow, {
                       avatar: h(ui.GlyphTile, { glyph: "bulb" }),
-                      title: "Add business context",
-                      subtitle: "Upload company docs or connect SharePoint so agents know how you operate.",
+                      title: "Read your business context",
+                      subtitle: "Ask an agent to write down how you operate. It shows up here.",
                       onOpen: () => openTab("context"),
                     }),
-                    h(ui.SelectRow, {
+                    can("you") ? h(ui.SelectRow, {
                       avatar: h(ui.GlyphTile, { glyph: "user" }),
                       title: "Set up your profile and agents",
                       subtitle: "Connect personal accounts, link Buzz keys, and check your local or cloud agents.",
                       onOpen: () => openTab("you"),
-                    })))
+                    }) : null))
               : null),
 );
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Goals", glyph: "radar", actions: goals.length ? newGoal : null }) }, body);

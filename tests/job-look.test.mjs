@@ -32,12 +32,13 @@ test("a list's counts: each job under way once, what needs a person first, nothi
 });
 
 test("a goal's card says how its jobs stand, never that the goal is being met", () => {
-  const said = (jobs) => { const look = goalLook({ title: "Grow sales", jobs }); return [look.tone, look.label]; };
-  assert.deepEqual(said([job(), job({ health: "late" })]), ["attention", "1 job needs a look"]);
-  assert.deepEqual(said([job(), job({ kind: "project" })]), ["good", "2 jobs"]);
-  assert.deepEqual(said([job(), job({ health: "never_run" })]), ["off", "2 jobs"], "not green while one hasn't run");
-  assert.deepEqual(said([job({ status: "paused", health: "paused" })]), ["off", "Jobs paused"]);
-  assert.deepEqual(said([]), ["off", "No jobs yet"]);
+  const said = (jobs) => { const look = goalLook({ title: "Grow sales", jobs }); return [look.need, look.label, look.foot, look.bricks.reduce((sum, item) => sum + item.count, 0)]; };
+  assert.deepEqual(said([job(), job({ health: "late" })]), [1, "1 job needs a look", "See its 2 jobs", 2]);
+  assert.deepEqual(said([job(), job({ kind: "project" })]), [0, "", "See its 2 jobs", 2]);
+  assert.deepEqual(said([job()]), [0, "", "See its job", 1]);
+  assert.deepEqual(said([job(), job({ status: "paused", health: "paused" })]), [0, "", "See its 2 jobs", 1], "a paused job is listed but has no brick");
+  assert.deepEqual(said([job({ status: "paused", health: "paused" })]), [0, "", "Jobs paused", 0]);
+  assert.deepEqual(said([]), [0, "", "No jobs yet", 0]);
 });
 
 const run = (id, over = {}) => ({ id, state: "succeeded", startedAt: "2026-12-10T09:00:00Z", finishedAt: "2026-12-10T09:04:00Z", summary: `Note ${id}.`, ...over });

@@ -19,7 +19,7 @@ function find(node, label) {
   }
 }
 
-test("chat card opens only a blank editor in the selected workspace and performs no document read or write", async () => {
+test("an old Add to Context link opens the selected workspace's Context list, never an editor, and reads or writes no document", async () => {
   let panel, card, instruction, opened = 0;
   const calls = [];
   const account = { kind: "staff" };
@@ -36,17 +36,17 @@ test("chat card opens only a blank editor in the selected workspace and performs
   });
   await new Promise(resolve => setImmediate(resolve));
   const url = "https://app.black4.ai/context?mode=new";
-  assert.ok(instruction.text.includes(url));
+  assert.ok(!instruction.text.includes(url), "agents stop posting it");
   assert.ok(card.matches(url) && panel.matches(url));
   for (const other of [url + "&business=other", url + "&path=internal/x.md", url.replace("app.black4.ai","other.example")]) {
     assert.ok(!card.matches(other) && !panel.matches(other));
   }
   const row = card.component({ open: () => opened++ }).children[0];
-  assert.equal(row.props.title, "Add to Alpine Bakery Context");
+  assert.equal(row.props.title, "Alpine Bakery Context");
   assert.equal(row.props.openLabel, "Open");
   row.props.onOpen();
   assert.equal(opened, 1);
-  assert.deepEqual(panel.component({ target: url }).props.navigation.target.route.params, { tab: "context", mode: "new" });
+  assert.deepEqual(panel.component({ target: url }).props.navigation.target.route.params, { tab: "context" });
   assert.deepEqual(calls, ["list_businesses"]);
   session.dispose();
 });
@@ -191,7 +191,8 @@ test("chat links open a specific business item, with a switch before another bus
   assert.deepEqual(calls, ["list_businesses"]);
   // Desktop plugin instructions cover only desktop-only composer/list links;
   // shared saved-URL and reporting rules live in Black 4 MCP (ADR-023).
-  assert.ok(instruction.includes("https://app.black4.ai/context?mode=new"));
+  assert.match(instruction, /attach the file in this chat/);
+  assert.ok(!instruction.includes("mode=new"));
   assert.ok(instruction.includes("progress update"));
   for (const moved of ["context?doc=", "goal%3A{path}", "job%3A{job.id}", "job update, run summary"]) {
     assert.ok(!instruction.includes(moved), `shared MCP rule should not be duplicated in desktop plugin: ${moved}`);
@@ -255,7 +256,7 @@ test("Context reader keeps the document first and opens History and Links from t
   assert.ok(find(properties(), "Staff only"));
 });
 
-test("Context keeps Upload and Refresh in the list menu and ignores a late answer after search changes", async () => {
+test("Context has no way to write a new document, keeps Refresh in the list menu and ignores a late answer after search changes", async () => {
   const calls = [];
   let finish;
   const render = contextPanelFixture({
@@ -267,8 +268,8 @@ test("Context keeps Upload and Refresh in the list menu and ignores a late answe
   const header = () => draw().props.header.props;
   const menu = find(header().actions, "Context actions").items;
   assert.equal(header().glyph, "bulb");
-  assert.equal(find(header().actions, "New document").variant, "outline");
-  assert.equal(find(header().actions, "Upload"), undefined);
+  assert.equal(find(header().actions, "New document"), undefined);
+  assert.equal(menu.find((i) => i.label === "Upload"), undefined);
   const search = q => find(draw(), "Search documents").onChange(q);
   const ask = () => elementIn(draw(), n => n.props?.title?.startsWith?.("Ask about"));
   assert.equal(ask(), undefined);
@@ -284,8 +285,6 @@ test("Context keeps Upload and Refresh in the list menu and ignores a late answe
   assert.equal(find(draw(), "Yesterday's answer"), undefined);
   menu.find(i => i.label === "Refresh").onSelect();
   assert.deepEqual(calls.at(-1), ["refresh", "alpine"]);
-  menu.find(i => i.label === "Upload").onSelect();
-  assert.equal(draw().props.initial.upload, true);
 });
 
 test("Context uses whole words for minutes, hours and days on both list and reader", () => {

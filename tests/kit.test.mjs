@@ -55,7 +55,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     useState: (v) => [v, () => {}], useRef: (current) => ({ current }), useId: () => "id", useEffect() {}, useLayoutEffect() {} };
   const ui = loadKit()(React);
   assert.deepEqual(Object.keys(ui).sort(), ["Actions", "Alert", "Badge", "BoardCard", "BoardColumn", "BoardColumns", "BoardWorkspace", "Button", "Caption", "Code", "CodeColumn", "Column", "Columns", "ContextBox", "CountBadge", "Disclosure", "Dot", "EmptyState",
-    "ErrorLine", "BarList", "Callout", "CardGrid", "Figure", "Marked", "RunStrip", "SplitBar", "SignalPill", "SignalSummary", "StatTile", "StatusCard", "StatusHeader", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
+    "ErrorLine", "BarList", "Callout", "CardGrid", "Figure", "Marked", "RunStrip", "Bricks", "SignalPill", "SignalSummary", "StatTile", "StatusCard", "StatusHeader", "TrendChart", "Failure", "Fill", "FilterPills", "Group", "Header", "Heading", "ICON", "IconButton", "Input", "Line", "Lines", "LinkChip", "Native", "NavItem", "Note", "Notice",
     "OneTimeCode", "Page", "PanelBody", "PanelHeader", "Paragraph", "Pill", "Popup", "Pre", "Row", "SearchField", "Section", "SectionTitle", "Spinner", "Stack", "Status", "Strong", "Subview",
     "Switch", "SwitchRow", "Tabs", "TextField", "Title", "TonePill", "Toolbar", "VARIANTS", "Value",
     "AVATARS", "AgentBrowse", "AgentCard", "AgentGrid", "AgentPanel", "AgentPortrait", "AgentProfile", "AvatarChoices", "COPIED", "COPIED_FROM", "CardMark",
@@ -221,4 +221,30 @@ test("kit: a run that went well is a Black 4 blue brick, a failed one isn't the 
   assert.match(bad.background, /^color-mix\(.*--border-danger.*--surface-panel/);
   assert.ok(moving.background !== good.background && moving.boxShadow, "running is an outline");
   assert.equal(new Set([good, bad, moving, attention, off].map((style) => style.background)).size, 5, "five looks");
+});
+
+test("kit: a list is counted in bricks, one each, and never as a bar of shares", () => {
+  const h = (type, props, ...children) => (typeof type === "function" ? type({ ...props, children }) : { type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
+  const items = [{ tone: "attention", label: "need a look", count: 2 }, { tone: "good", label: "on time", count: 3 }, { tone: "moving", label: "active", count: 0 }];
+  const row = ui.Bricks({ items });
+  assert.equal(row.props.children.length, 5);
+  assert.deepEqual(row.props.children.map((brick) => brick.props.children[0].props.style.background), ["var(--text-standard)", "var(--text-standard)", "#2f6fd0", "#2f6fd0", "#2f6fd0"]);
+  assert.equal(ui.SignalSummary({ label: "Jobs", items }).props.children[1], null, "counts alone unless bricks are asked for");
+  assert.equal(ui.SignalSummary({ label: "Jobs", items, bricks: true }).props.children[1].props.children.length, 5);
+});
+
+test("kit: only Black 4's colours, felt green for words and tiles and blue for bricks and charts", () => {
+  const kit = readFileSync(new URL("../kit/buzz-ui.js", import.meta.url), "utf8");
+  assert.doesNotMatch(kit, /--(?:text|icon|surface)-categorical-/, "Buzz's purple, amber and blue tints are not Black 4's");
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
+  for (const tone of ["good", "attention", "moving", "ready", "bad", "off"]) {
+    const { background, color } = ui.SignalPill({ tone, children: "word" }).props.style;
+    for (const hex of `${background} ${color}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, "#2d7a58", tone);
+  }
+  for (const tone of ["cyan", "amber", "violet", "teal", "magenta"]) {
+    const { background, color, border } = ui.TonePill({ tone, children: "word" }).props.style;
+    for (const hex of `${background} ${color} ${border}`.match(/#[0-9a-f]{3,6}/gi) ?? []) assert.equal(hex, "#2d7a58", tone);
+  }
 });

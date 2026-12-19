@@ -2131,6 +2131,8 @@ export function apply(ctx) {
     builderlab: { viewerKey: () => viewerKey(), open: openInBrowser },
     openGuide,
     openBusinessTools: (businessId) => {
+      // Until Tools is out for customers, the same button takes them to the same page on the web.
+      if (!workspaceCanSee(state.account, businessId, "tools")) return openInBrowser(toolsWebUrl(businessId));
       try {
         void navigation()?.open?.({
           version: 1,
@@ -2997,6 +2999,7 @@ export function apply(ctx) {
     },
     getWorkspaceBusinessId: () => businessWorkspace?.snapshot?.()?.current?.businessId ?? null,
     openWorkspaceTarget: ({ businessId, tab, params, extraParams }) => {
+      if (UNRELEASED_VIEWS.has(tab) && state.account?.kind !== "staff") return false;
       try {
         const nav = navigation();
         if (businessWorkspace && businessId) {
@@ -5860,17 +5863,19 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
   // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
+  // Black 4's brand guide: paper, ink, and one accent, felt green. Blue belongs to bricks and charts only.
+  const FELT = "#2d7a58", BRICK_BLUE = "#2f6fd0";
   const TINT = {
-    cyan: "#2aa3c8",
-    amber: "#e5a91a",
-    violet: "#8b7ae8",
-    teal: "#16b8a6",
-    magenta: "#d94690",
+    cyan: "var(--text-secondary)",
+    amber: "var(--text-standard)",
+    violet: "var(--text-secondary)",
+    teal: FELT,
+    magenta: "var(--text-standard)",
   };
   const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
   const tintSurface = (tone) => (TINT[tone] ? {
     background: `color-mix(in srgb, ${TINT[tone]} 14%, var(--surface-panel))`,
-    color: `color-mix(in srgb, ${TINT[tone]} ${tone === "amber" ? "64%" : "72%"}, var(--text-standard))`,
+    color: `color-mix(in srgb, ${TINT[tone]} 72%, var(--text-standard))`,
     border: `1px solid color-mix(in srgb, ${TINT[tone]} 26%, transparent)`,
   } : {
     background: "var(--surface-inset)",
@@ -5999,7 +6004,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TonePill = ({ tone = "neutral", dot = false, size = "sm", active = false, srSuffix, onClick, disabled = false, loading = false, title, "aria-label": ariaLabel, children }) => {
     const solid = active && TINT[tone];
     const surface = solid
-      ? { background: TINT[tone], color: "#ffffff", border: `1px solid ${TINT[tone]}` }
+      ? { background: TINT[tone], color: TINT[tone] === FELT ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
       : tintSurface(tone);
     const md = size === "md";
     const shared = {
@@ -6017,7 +6022,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       },
     };
     const body = [
-      dot ? h("span", { key: "dot", "aria-hidden": true, style: { width: "6px", height: "6px", borderRadius: "var(--radius-pill)", flex: "none", ...(solid ? { background: "#ffffff" } : tintDot(tone)) } }) : null,
+      dot ? h("span", { key: "dot", "aria-hidden": true, style: { width: "6px", height: "6px", borderRadius: "var(--radius-pill)", flex: "none", ...(solid ? { background: "currentColor" } : tintDot(tone)) } }) : null,
       h("span", { key: "label" }, children),
       srSuffix ? h("span", { key: "sr", className: "sr-only" }, srSuffix) : null,
       loading ? h(Spinner, { key: "spin" }) : null,
@@ -6202,11 +6207,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Buzz's categorical tints (tokens.css: a step-3 surface under step-12
    * text, with a step-11 mark), the tones a chip, a glyph tile or a flow's
    * dot takes. Anything else draws the default. */
+  // Felt green is the only hue a word or tile carries; every other tone is ink, told apart by its icon and words.
+  const INK = { background: "var(--surface-inset)", color: "var(--text-standard)", mark: "var(--text-standard)" };
   const CATEGORICAL = {
-    blue: { background: "var(--surface-categorical-blue)", color: "var(--text-categorical-blue)", mark: "var(--icon-categorical-blue)" },
-    green: { background: "var(--surface-categorical-green)", color: "var(--text-categorical-green)", mark: "var(--icon-categorical-green)" },
-    amber: { background: "var(--surface-categorical-amber)", color: "var(--text-categorical-amber)", mark: "var(--icon-categorical-amber)" },
-    purple: { background: "var(--surface-categorical-purple)", color: "var(--text-categorical-purple)", mark: "var(--icon-categorical-purple)" },
+    green: { background: `color-mix(in srgb, ${FELT} 14%, var(--surface-panel))`, color: `color-mix(in srgb, ${FELT} 72%, var(--text-standard))`, mark: `color-mix(in srgb, ${FELT} 82%, var(--text-standard))` },
+    blue: INK, amber: INK, purple: INK,
   };
   const tinted = (tone) => (CATEGORICAL[tone] ? { background: CATEGORICAL[tone].background, color: CATEGORICAL[tone].color } : undefined);
   const Chip = ({ label, glyph, picture, pictures, title, tone }) => {
@@ -6492,11 +6497,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     h("section", { "data-buzz-ui": "", style: { display: "grid", gap: spaced ? "var(--space-2)" : "var(--space-1h)", minWidth: 0 } },
       label ? h("h3", { className: "text-caption text-subtle", style: { margin: 0, padding: "0 var(--space-control-inset)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)", fontWeight: "var(--type-weight-medium)" } },
         h("span", { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)", minWidth: 0 } },
-          tone === "attention" ? h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-amber)" } }) : null,
+          tone === "attention" ? h("span", { "aria-hidden": true, style: { flex: "none", width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: "var(--text-standard)" } }) : null,
           h("span", null, label)),
         count ? h("span", { className: "text-caption tabular-nums", style: { padding: "0 var(--space-1h)", borderRadius: "var(--radius-pill)",
-          background: tone === "attention" ? "var(--surface-categorical-amber)" : "var(--surface-panel)",
-          color: tone === "attention" ? "var(--text-categorical-amber)" : "var(--text-subtle)",
+          background: tone === "attention" ? "var(--surface-inset)" : "var(--surface-panel)",
+          color: tone === "attention" ? "var(--text-standard)" : "var(--text-subtle)",
           border: tone === "attention" ? undefined : "1px solid var(--border-standard)" } }, String(count)) : null) : null,
       h("ul", { role: "list", style: { margin: 0, padding: 0, display: "grid", gap: spaced ? "0.625rem" : "var(--space-1)" } }, ...each(children)));
 
@@ -6674,7 +6679,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("dd", { key: item.label, style: { margin: 0, minWidth: 0, display: "grid", gap: "var(--space-half)", justifyItems: "start" } },
           h("span", { className: "text-body-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1h)", minWidth: 0, overflowWrap: "anywhere" } },
             item.avatar ? h("span", { style: { flex: "none", display: "grid" } }, item.avatar) : null,
-            item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen }, h("span", { style: { whiteSpace: "normal", textAlign: "start" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
+            item.onOpen ? h(Button, { size: "text", variant: "link", onClick: item.onOpen, style: { minWidth: 0, maxWidth: "100%", height: "auto", flexShrink: 1 } }, h("span", { style: { whiteSpace: "normal", textAlign: "start", overflowWrap: "anywhere" } }, item.value)) : h("span", { style: { minWidth: 0 } }, item.value),
             item.chip ? h(Chip, item.chip) : null),
           item.quote ? h("span", { className: "text-body-sm text-subtle", style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" } }, `“${item.quote}”`) : null,
           item.more ?? null,
@@ -7328,7 +7333,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     role: "meter", "aria-label": label, "aria-valuenow": percent, "aria-valuemin": 0, "aria-valuemax": 100,
     style: { height: 4, overflow: "hidden", borderRadius: "var(--radius-pill)", background: "var(--border-standard)" },
   }, h("div", { style: { width: `${percent}%`, height: "100%", background: muted ? "var(--text-secondary)"
-    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-categorical-amber)" : "var(--text-navigation-unread)" } })),
+    : percent <= 10 ? "var(--text-danger)" : percent <= 30 ? "var(--text-standard)" : "var(--text-navigation-unread)" } })),
   Caption(detail));
 
   /** One subscription's meter on one line: a bar, then what is left (`text`); `detail` underneath. `color` is the bar's
@@ -7351,15 +7356,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     boxShadow: accent ? "inset 0 0 0 1.5px #2D7A58" : "inset 0 0 0 1px var(--border-standard)" } },
   h("img", { src, alt: "", width: Math.round(size * 0.72), height: Math.round(size * 0.72), style: { display: "block", objectFit: "contain" } }));
 
-  /** A small square for a place without its own icon: its first letter in a categorical color (blue, green, purple, amber),
+  /** A small square for a place without its own icon: its first letter, on green or ink,
    * or its image when `src` is given. */
-  const TILE_TEXT = { blue: "var(--text-categorical-blue)", green: "var(--text-categorical-green)", purple: "var(--text-categorical-purple)", amber: "var(--text-categorical-amber)" };
-  const TILE_SURFACE = { blue: "var(--surface-categorical-blue)", green: "var(--surface-categorical-green)", purple: "var(--surface-categorical-purple)", amber: "var(--surface-categorical-amber)" };
   const InitialTile = ({ label = "", color = "blue", src = null, size = 16 }) => src
     ? h("img", { src, alt: "", width: size, height: size, style: { borderRadius: 4, objectFit: "cover", flex: "none" } })
     : h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: size, height: size,
       flex: "none", borderRadius: 4, fontSize: Math.round(size * 0.56), fontWeight: 600,
-      color: TILE_TEXT[color] ?? TILE_TEXT.blue, background: TILE_SURFACE[color] ?? TILE_SURFACE.blue } },
+      color: (CATEGORICAL[color] ?? INK).color, background: (CATEGORICAL[color] ?? INK).background } },
     ((String(label).match(/[A-Za-z0-9]/g) ?? ["?"])[0]).toUpperCase());
 
   /** A mark beside a label, as a section heading shows a provider: [logo] Claude. */
@@ -7974,12 +7977,12 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
-  // Colour carries meaning only: green is good or current, amber needs a person, blue is moving, red is wrong.
+  // Colour carries meaning only: green is good or current, ink needs a person, red is wrong, gray is at rest or under way.
   // Words always stand beside it, so nothing is told by colour alone.
   // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
   const SIGNAL = {
     good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
-    moving: { tone: "blue", glyph: "refresh" }, ready: { tone: "purple", glyph: "right" },
+    moving: { ...INK, mark: "var(--text-secondary)", glyph: "refresh" }, ready: { ...INK, mark: "var(--text-secondary)", glyph: "right" },
     bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", fill: "var(--border-danger)", glyph: "alert" },
     off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
   };
@@ -7993,12 +7996,25 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { "aria-hidden": true, style: { display: "grid", color: look.mark } }, busy ? icon(ICON.loader, 12, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph], 12)), children);
   };
 
-  /** Counts as one thin bar, split by state. Say the numbers in words beside it. */
-  const SplitBar = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", gap: "2px", height: "8px", borderRadius: "var(--radius-pill)", overflow: "hidden" } },
-    ...items.filter((item) => item.count > 0).map((item) => h("span", { key: item.label, style: { flex: item.count, minWidth: "var(--space-2)", background: signal(item.tone).fill ?? signal(item.tone).mark } })));
+  // The website's bricks: Black 4 blue (#2F6FD0, its brand guide) when one went well, a soft red when it failed,
+  // so a bad week reads as a note and not an alarm. Ink needs a person, an outline is still going, and a low gray brick hasn't happened.
+  const BRICK = {
+    good: { background: BRICK_BLUE },
+    bad: { background: "color-mix(in srgb, var(--border-danger) 42%, var(--surface-panel))" },
+    moving: { background: `color-mix(in srgb, ${BRICK_BLUE} 16%, var(--surface-panel))`, boxShadow: `inset 0 0 0 1.5px ${BRICK_BLUE}` },
+    attention: { background: "var(--text-standard)" },
+    off: { background: "color-mix(in srgb, var(--text-secondary) 45%, var(--surface-panel))" },
+  };
+  const brick = (tone) => BRICK[tone] ?? BRICK.off;
+  const brickHeight = (tone) => (BRICK[tone] && tone !== "off" ? "100%" : "35%");
 
-  /** How a whole list stands: a big count per state over one bar split the same way. A state at zero is left out, and one state alone has no bar: there's nothing to compare. */
-  const SignalSummary = ({ label, items = [] }) => {
+  /** One brick for each thing counted (a goal's jobs), grouped by state: never a bar, which reads as progress. Say the numbers in words beside it. */
+  const Bricks = ({ items = [] }) => h("span", { "data-buzz-ui": "", "aria-hidden": true, style: { display: "flex", flexWrap: "wrap", alignItems: "flex-end", gap: "3px" } },
+    ...items.flatMap((item) => Array.from({ length: Math.max(0, item.count) }, (_, i) => h("span", { key: `${item.label}:${i}`, style: { display: "flex", alignItems: "flex-end", width: "1.25rem", height: "1.25rem" } },
+      h("span", { style: { display: "block", width: "100%", height: brickHeight(item.tone), borderRadius: "4px", ...brick(item.tone) } })))));
+
+  /** How a whole list stands: a big count per state. A state at zero is left out. `bricks` draws one for each thing counted, so the colours match. */
+  const SignalSummary = ({ label, items = [], bricks = false }) => {
     const shown = items.filter((item) => item.count > 0);
     if (!shown.length) return null;
     return h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-3)", minWidth: 0 } },
@@ -8006,8 +8022,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { key: item.label, style: { display: "inline-flex", alignItems: "baseline", gap: "var(--space-2)" } },
           h("span", { className: "text-title text-standard", style: { fontWeight: 600, lineHeight: 1.1 } }, item.count.toLocaleString("en-US")),
           h("span", { className: "text-body-sm text-secondary", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-1h)" } },
-            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: "var(--radius-pill)", background: signal(item.tone).mark } }), item.label)))),
-      shown.length > 1 ? h(SplitBar, { items: shown }) : null);
+            h("span", { "aria-hidden": true, style: { width: "var(--space-2)", height: "var(--space-2)", borderRadius: bricks ? "2px" : "var(--radius-pill)", ...(bricks ? brick(item.tone) : { background: signal(item.tone).mark }) } }), item.label)))),
+      bricks ? h(Bricks, { items: shown }) : null);
   };
 
   /** Something that needs this person, tinted so it's seen first. `mark` stands in for the tone's own icon (a tool's logo). */
@@ -8031,15 +8047,16 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       ...each(children).map((child, i) => h("div", { role: "listitem", key: child?.key ?? i, style: { minWidth: 0, display: "grid" } }, child)));
 
   const cardFrame = { minWidth: 0, borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)", background: "var(--surface-panel)", color: "inherit", overflow: "hidden" };
-  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `split`: how the things inside it stand (SplitBar's items); `action` is the one thing to do from here. */
-  const StatusCard = ({ mark, title, detail, status, split, action, onOpen }) =>
+  /** One thing with its own mark and state (a tool's data, a warehouse). The card opens it; `bricks`: how the things inside it stand (Bricks' items), with `foot`, one line about them; `action` is the one thing to do from here. */
+  const StatusCard = ({ mark, title, detail, status, bricks, foot, action, onOpen }) =>
     h("div", { "data-buzz-ui": "", style: { ...cardFrame, display: "flex", flexDirection: "column" } },
       h("button", { type: "button", onClick: onOpen, style: { flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-3)", minWidth: 0, padding: "var(--space-4)", paddingBottom: action ? "var(--space-2)" : "var(--space-4)", border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "start", cursor: "pointer" } },
         h("span", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, mark, status),
         h("span", { style: { display: "grid", gap: "var(--space-half)", minWidth: 0 } },
           h("strong", { className: "text-label text-standard", style: { overflowWrap: "anywhere" } }, title),
           detail ? h("span", { className: "text-body-sm text-subtle", style: { overflowWrap: "anywhere" } }, detail) : null),
-        split ? h(SplitBar, { items: split }) : null),
+        bricks || foot ? h("span", { style: { display: "grid", gap: "var(--space-2)", marginTop: "auto", minWidth: 0 } }, bricks ? h(Bricks, { items: bricks }) : null,
+          foot ? h("span", { className: "text-body-sm text-secondary", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } }, foot, h("span", { "aria-hidden": true, style: { display: "grid", flex: "none" } }, icon(ICON.right, 16))) : null) : null),
       action ? h("div", { style: { padding: "0 var(--space-4) var(--space-4)" } }, action) : null);
 
   /** A page about one thing: its mark, state and line across the top, with the one thing to do. `title` only when the page's bar doesn't already name it. */
@@ -8053,7 +8070,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
   const Change = ({ change }) => {
-    const color = change.tone === "good" ? "var(--icon-categorical-green)" : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const color = change.tone === "good" ? CATEGORICAL.green.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
     const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
     return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
       h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);
@@ -8072,7 +8089,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const plotDrawing = (plot, color, width = 2) => h("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": true, style: { position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible" } },
     h("path", { d: plot.area, fill: color, opacity: 0.12 }),
     h("path", { d: plot.line, fill: "none", stroke: color, strokeWidth: width, strokeLinecap: "round", strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" }));
-  const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)", boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
+  const plotDot = (x, y, size = 8) => h("span", { "aria-hidden": true, style: { position: "absolute", left: `${x}%`, top: `${y}%`, width: size, height: size, transform: "translate(-50%, -50%)", borderRadius: "var(--radius-pill)", background: BRICK_BLUE, boxShadow: "0 0 0 2px var(--surface-panel)", pointerEvents: "none" } });
 
   /** A picture or tile with its state in the corner: who it is and how it's going, in one look. */
   const Marked = ({ tone = "off", label, busy = false, children }) => {
@@ -8083,22 +8100,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         busy ? icon(ICON.loader, 10, { className: "motion-safe:animate-spin" }) : icon(ICON[look.glyph === "circleCheck" ? "check" : look.glyph], 10)));
   };
 
-  // Runs are the website's bricks: Black 4 blue (#2F6FD0, its brand guide) when one went well, a soft red when it failed,
-  // so a bad week reads as a note and not an alarm. One still going is a blue outline, not laid yet.
-  const BRICK = {
-    good: { background: "#2f6fd0" },
-    bad: { background: "color-mix(in srgb, var(--border-danger) 42%, var(--surface-panel))" },
-    moving: { background: "color-mix(in srgb, #2f6fd0 16%, var(--surface-panel))", boxShadow: "inset 0 0 0 1.5px #2f6fd0" },
-  };
-  /** A repeating thing's history as bars, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a short bar. */
+  /** A repeating thing's history as bricks, oldest first: `items` { id, tone, label }. Pick one to read it. What didn't happen is a low one. */
   const RunStrip = ({ label, items = [], value, onChange }) => {
     if (items.length < 2) return null;
     return h("div", { "data-buzz-ui": "", style: { display: "grid", gap: "var(--space-2)", minWidth: 0 } },
       h("div", { role: "group", "aria-label": label, style: { display: "flex", alignItems: "flex-end", gap: "3px", height: "1.5rem" } }, ...items.map((item) => {
-        const on = item.id === value, look = signal(item.tone);
+        const on = item.id === value;
         return h("button", { key: item.id, type: "button", title: item.label, "aria-label": item.label, "aria-pressed": on, onClick: () => onChange?.(item.id),
             style: { flex: "1 1 0", minWidth: 0, maxWidth: "2rem", height: "100%", padding: 0, border: 0, background: "transparent", display: "flex", alignItems: "flex-end", cursor: "pointer" } },
-          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: item.tone === "off" ? "35%" : "100%", borderRadius: "4px", background: look.fill ?? look.mark, ...BRICK[item.tone], opacity: value && !on ? 0.45 : 1 } }));
+          h("span", { "aria-hidden": true, style: { display: "block", width: "100%", height: brickHeight(item.tone), borderRadius: "4px", ...brick(item.tone), opacity: value && !on ? 0.45 : 1 } }));
       })),
       h("p", { className: "m-0 text-caption text-subtle" }, label));
   };
@@ -8117,7 +8127,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("span", { className: quiet ? "text-body text-subtle" : words ? "text-heading text-standard" : "text-title text-standard", style: { fontWeight: quiet ? undefined : 600, lineHeight: 1.15, overflowWrap: "anywhere" } }, value),
         h("span", { className: "text-caption text-subtle", style: { minHeight: "1.25rem", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 var(--space-1h)" } }, note ?? (change ? [h(Change, { key: "change", change }), h("span", { key: "than" }, change.than)] : null))),
       plot ? h("span", { style: { display: "block", marginTop: "auto", padding: "0 var(--space-4) var(--space-4)" } },
-        h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, "var(--icon-categorical-blue)"), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
+        h("span", { style: { display: "block", position: "relative", height: "2.5rem" } }, plotDrawing(plot, BRICK_BLUE), plotDot(plot.x(last), plot.y(points[last].value)))) : null);
   };
 
   /** The one number a page is about, with how it moved and one quiet line under it. */
@@ -8139,7 +8149,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           h("span", { className: item.quiet ? "text-subtle" : "text-standard", style: { minWidth: 0, overflowWrap: "anywhere" } }, item.label),
           h("span", { className: `tabular-nums whitespace-nowrap ${item.value === null ? "text-subtle" : "text-standard"}`, style: { fontWeight: item.value === null ? undefined : 500 } }, item.text)),
         h("span", { "aria-hidden": true, style: { display: "block", height: "6px", borderRadius: "var(--radius-pill)", background: "var(--surface-inset)", overflow: "hidden" } },
-          item.value > 0 && top ? h("span", { style: { display: "block", height: "100%", width: `max(${((item.value / top) * 100).toFixed(2)}%, 4px)`, borderRadius: "var(--radius-pill)", background: "var(--icon-categorical-blue)" } }) : null)))),
+          item.value > 0 && top ? h("span", { style: { display: "block", height: "100%", width: `max(${((item.value / top) * 100).toFixed(2)}%, 4px)`, borderRadius: "var(--radius-pill)", background: BRICK_BLUE } }) : null)))),
       items.length > show ? h("div", null, h(Button, { size: "sm", variant: "ghost", "aria-expanded": all, onClick: () => setAll(!all) }, all ? "Show fewer" : more(items.length))) : null);
   };
 
@@ -8165,7 +8175,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         h("div", { style: { flex: 1, minWidth: 0, display: "grid", gap: "var(--space-2)" } }, h("div", { tabIndex: 0, role: "group", "aria-label": `${label}. Use the left and right arrow keys to read each day.`, onPointerMove: point, onPointerDown: point, onPointerLeave: () => setAt(null), onKeyDown: keys, onBlur: () => setAt(null),
             style: { position: "relative", height: "11rem", cursor: "crosshair", touchAction: "pan-y" } },
           ...ticks.map((value) => h("span", { key: value, "aria-hidden": true, style: { position: "absolute", insetInline: 0, top: `${plot.y(value)}%`, borderTop: "1px solid var(--border-standard)" } })),
-          plotDrawing(plot, "var(--icon-categorical-blue)"),
+          plotDrawing(plot, BRICK_BLUE),
           seen ? h("span", { "aria-hidden": true, style: { position: "absolute", top: 0, bottom: 0, left: `${plot.x(at)}%`, borderInlineStart: "1px solid var(--text-secondary)", pointerEvents: "none" } }) : null,
           seen ? (seen.value === null ? null : plotDot(plot.x(at), plot.y(seen.value), 10)) : plotDot(plot.x(last), plot.y(points[last].value), 10),
           h("span", { role: "status", style: { position: "absolute", top: 0, left: `${at === null ? 0 : plot.x(at)}%`, transform: `translate(${at === null ? 0 : -plot.x(at)}%, -40%)`, pointerEvents: "none", zIndex: 1 } },
@@ -8180,7 +8190,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { Marked, RunStrip, SplitBar, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -16256,6 +16266,27 @@ const CHANNEL = /^[a-zA-Z0-9_-]{1,128}$/;
 const POST_KINDS = [9, 40002];
 const PRIVATE_TITLE = "Idea from a private chat";
 const errorText = (error) => error instanceof Error ? error.message : String(error);
+// Black 4 refuses an answer past its size limit instead of cutting it short. Long tickets get there before a full page does.
+const tooLarge = (error) => /result_too_large/.test(`${error?.code ?? ""}`) || /at most [\d,]+/.test(errorText(error)) && /characters/.test(errorText(error));
+const ROADMAP_PAGE = 150;
+/** One page of tickets from `offset`, asked for in smaller pieces when it's too much for one answer. `read(offset, limit)` asks once. */
+async function readRoadmapPage(read, offset = 0, want = ROADMAP_PAGE) {
+  let size = want, answer = null;
+  const items = [];
+  while (items.length < want) {
+    let next;
+    try { next = await read(offset + items.length, Math.min(size, want - items.length)); } catch (error) {
+      if (!tooLarge(error) || size <= 5) throw error;
+      size = Math.max(5, Math.floor(size / 2));
+      continue;
+    }
+    const rows = next?.items ?? [];
+    answer = next;
+    items.push(...rows.filter((row) => !items.some((held) => held.id === row.id)));
+    if (!next?.hasMore || !rows.length) break;
+  }
+  return { ...answer, items };
+}
 const columnName = (id) => COLUMNS.find((column) => column.id === id)?.label;
 const columnTone = (id) => COLUMNS.find((column) => column.id === id)?.tone ?? "neutral";
 const tag = (event, key) => event.tags.find(([name]) => name === key)?.[1];
@@ -18156,7 +18187,7 @@ function apply(ctx, mountWorkspace = null) {
       ? target.viewer.toLowerCase()
       : null;
 
-    const buildArgs = React.useCallback((offset = 0) => ({
+    const buildArgs = React.useCallback((offset = 0, limit = ROADMAP_PAGE) => ({
       ...(scopedBusinessId ? { businessId: scopedBusinessId } : {}),
       ...(quickFilter === "mine" && viewerKey ? { ownerPubkey: viewerKey } : {}),
       ...(quickFilter === "waiting_black4" ? { waitingOn: "black4" } : {}),
@@ -18165,7 +18196,7 @@ function apply(ctx, mountWorkspace = null) {
       ...(quickFilter === "blockers" ? { kind: "blocker" } : {}),
       ...(quickFilter === "internal" && isStaff ? { visibility: "internal" } : {}),
       ...(query.trim() ? { query: query.trim() } : {}),
-      limit: 150,
+      limit,
       offset,
     }), [scopedBusinessId, quickFilter, viewerKey, isStaff, query]);
 
@@ -18173,7 +18204,7 @@ function apply(ctx, mountWorkspace = null) {
       if (!identity || (!isPortfolio && !scopedBusinessId)) return;
       const attempt = ++sequence.current;
       try {
-        const res = await bridge.call(identity, "list_roadmap_items", buildArgs(0));
+        const res = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)));
         if (attempt === sequence.current) {
           setData(res);
           setError("");
@@ -18200,7 +18231,7 @@ function apply(ctx, mountWorkspace = null) {
       if (!data?.hasMore || loadingMore || !identity) return;
       setLoadingMore(true);
       try {
-        const next = await bridge.call(identity, "list_roadmap_items", buildArgs(data.items.length));
+        const next = await readRoadmapPage((offset, limit) => bridge.call(identity, "list_roadmap_items", buildArgs(offset, limit)), data.items.length);
         setData((prev) => prev ? {
           ...next,
           items: [...prev.items, ...(next.items ?? []).filter((row) => !prev.items.some((e) => e.id === row.id))],
@@ -18399,13 +18430,14 @@ function apply(ctx, mountWorkspace = null) {
                         : agentAssignee
                           ? h(ui.Avatar, { name: agentAssignee.name, picture: agentAssignee.picture, size: "tiny", shape: "squircle" })
                           : undefined,
-                      meta: [
+                      // Under the title, where they wrap: beside it they left a long title no room.
+                      chips: [
                         showBizPill ? item.businessName : "",
                         item.kind !== "task" ? itemKindLabel(item.kind) : "",
-                        item.stage !== "done" ? waitingLabel(item.waitingOn, "") : "",
+                        item.stage !== "done" && item.waitingOn !== "none" ? waitingLabel(item.waitingOn, "") : "",
                         humanOwner ? humanOwner.name : "",
                         agentAssignee ? agentAssignee.name : "",
-                      ].filter(Boolean).join(" · ") || undefined,
+                      ].filter(Boolean).map((label) => ({ label })),
                       onOpen: () => setSelected(item.id),
                     });
                   }))))
@@ -21970,11 +22002,31 @@ function workGoalTone(goal) {
   return "ok";
 }
 
-/** The form's own checks before save_goal (Platform Control checks again). */
-function workGoalFormError({ goal, measure } = {}) {
-  if (!String(goal ?? "").trim()) return "Say the goal in one line, like Grow online revenue.";
-  if (String(goal).trim().length > 200) return "Keep the goal to one short line.";
-  if (!String(measure ?? "").trim()) return "Say how you'd know it worked, like online revenue $41k to $51k a month.";
+/** A goal is written in one box. Its first line (or first sentence) is its name and the rest says how it's going to be
+ * measured, the two things save_goal keeps. Words too long for the measure go along whole, as the goal's details. */
+function workGoalFromText(text) {
+  const all = String(text ?? "").trim(), line = all.split(/\n/, 1)[0].trim();
+  const sentence = all.includes("\n") || line.length <= 80 ? null : /^(.{8,199}?[^\s.!?])[.!?]\s+(?=\S)/.exec(line);
+  let goal = sentence ? sentence[1] : line, rest = all.slice(sentence ? sentence[0].length : line.length).trim();
+  if (goal.length > 200) { rest = all; goal = `${goal.slice(0, 198).replace(/\s+\S*$/, "")}…`; }
+  const measure = rest || goal;
+  return measure.length > 500 ? { goal, measure: `${measure.slice(0, 498).replace(/\s+\S*$/, "")}…`, details: all } : { goal, measure };
+}
+
+/** What a goal says beyond its name. A goal written in one line keeps that line as its measure too: it isn't said twice. */
+function workGoalMore(goal) {
+  const more = String(goal?.description ?? "").trim();
+  return more === String(goal?.title ?? "").trim() ? "" : more;
+}
+
+/** The goal as its one box holds it. */
+const workGoalText = (goal) => [goal?.title, workGoalMore(goal)].filter(Boolean).join("\n\n");
+
+/** The form's own checks before save_goal (Platform Control checks again). `goal`: the saved goal being changed. */
+function workGoalFormError(text, goal = null) {
+  if (!String(text ?? "").trim()) return "Write the goal first, like Grow online sales to $51,000 a month.";
+  // A change keeps the goal's own document as it is, so there is nowhere to put words past its limit.
+  if (goal && workGoalFromText(text).details) return "Keep it under 500 characters. Put the rest in the goal's document in Context.";
   return "";
 }
 
@@ -22584,7 +22636,7 @@ function workJobSearchItems(data, now = Date.now()) {
   }));
 }
 
-// ---- Black 4 Jobs at a glance: a job's state as one mark and word, a list's as counts, a run as a bar ----
+// ---- Black 4 Jobs at a glance: a job's state as one mark and word, a list's as counts, a run as a brick ----
 // Pure. Colour carries meaning only: green went well, amber needs a person, blue is moving, red failed, gray is at rest.
 
 const JOB_LOOKS = Object.freeze({
@@ -22615,11 +22667,12 @@ export function jobsStanding(jobs) {
     { tone: "good", label: "on time", count: count.good }, { tone: "ready", label: "not run yet", count: count.waiting }];
 }
 
-/** A goal's card: how its jobs stand, never whether the goal itself is being met (Black 4 doesn't measure that). */
+/** A goal's card: how its jobs stand, never whether the goal itself is being met (Black 4 doesn't measure that).
+ * `bricks`: one for each job under way. `foot`: what opening the card shows. */
 export function goalLook(goal) {
-  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [], split = jobsStanding(jobs), under = split.reduce((sum, item) => sum + item.count, 0), need = split[0].count;
-  return { split, ...(need ? { tone: "attention", label: need === 1 ? "1 job needs a look" : `${need} jobs need a look` }
-    : under ? { tone: split[3].count ? "off" : "good", label: `${under} ${under === 1 ? "job" : "jobs"}` } : { tone: "off", label: workGoalSummary(goal) }) };
+  const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [], bricks = jobsStanding(jobs).filter((item) => item.count), under = bricks.reduce((sum, item) => sum + item.count, 0);
+  const need = bricks.find((item) => item.tone === "attention")?.count ?? 0;
+  return { need, bricks, label: need ? (need === 1 ? "1 job needs a look" : `${need} jobs need a look`) : "", foot: under ? (jobs.length === 1 ? "See its job" : `See its ${jobs.length} jobs`) : workGoalSummary(goal) };
 }
 
 const JOB_RUN_TONES = Object.freeze({ ok: "good", working: "moving", warning: "attention", down: "bad" });
@@ -23292,6 +23345,7 @@ function homeScreens(React, store, helpers = {}) {
   const h = React.createElement;
   const ui = buzzUi(React);
   const now = helpers.now ?? (() => Date.now());
+  const can = helpers.canOpen ?? (() => true);
 
   function useGoals(businessId) {
     useWorkStore(React, store);
@@ -23303,25 +23357,23 @@ function homeScreens(React, store, helpers = {}) {
 
   // ---- New goal / edit goal ---------------------------------------------------
   function GoalForm({ businessId, goal = null, onDone, onCancel, onUnsaved }) {
-    const [title, setTitle] = React.useState(goal?.title ?? "");
-    const [measure, setMeasure] = React.useState(goal?.description ?? "");
-    const [details, setDetails] = React.useState("");
+    const before = goal ? workGoalText(goal) : "";
+    const [text, setText] = React.useState(before);
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
-    useUnsavedText(React, onUnsaved, title !== (goal?.title ?? "") || measure !== (goal?.description ?? "") || Boolean(details.trim()));
+    useUnsavedText(React, onUnsaved, text !== before);
 
     const save = async (event) => {
       event?.preventDefault?.();
       if (saving) return;
-      const problem = workGoalFormError({ goal: title, measure });
+      const problem = workGoalFormError(text, goal);
       if (problem) { setError(problem); return; }
       setSaving(true);
       setError("");
       try {
         const saved = await store.saveGoal(businessId, {
-          goal: title,
-          measure,
-          ...(goal ? { path: goal.path, expectedRevision: goal.revision } : details.trim() ? { details } : {}),
+          ...workGoalFromText(text),
+          ...(goal ? { path: goal.path, expectedRevision: goal.revision } : {}),
         });
         onDone?.(saved);
       } catch (err) {
@@ -23336,11 +23388,8 @@ function homeScreens(React, store, helpers = {}) {
       h(ui.PanelBody, null,
         h(ui.Stack, { as: "form", gap: 4, onSubmit: save },
           h(ui.TitleBlock, { title: goal ? "Change this goal" : "New goal" }),
-          h(ui.TextField, { label: "What do you want to happen?", placeholder: "Grow online sales", rows: 2, maxLength: 200, value: title, onChange: setTitle, autoFocus: true, disabled: saving }),
-          h(ui.TextField, { label: "How will you know it worked?", placeholder: "Online sales go from $41,000 to $51,000 a month", rows: 2, value: measure, onChange: setMeasure, disabled: saving }),
-          goal
-            ? null
-            : h(ui.TextField, { label: "Anything else agents should know?", optional: true, placeholder: "The deadline, why it matters, what doesn't count", rows: 4, value: details, onChange: setDetails, disabled: saving }),
+          h(ui.TextField, { label: "What do you want to happen?", description: "Say how you'll know it worked, and anything agents should know.",
+            placeholder: "Grow online sales from $41,000 to $51,000 a month by June", rows: 5, maxLength: 5000, value: text, onChange: setText, autoFocus: true, disabled: saving }),
           error ? ui.ErrorLine(error) : null,
           h(ui.Actions, null,
             h(ui.Button, { variant: "prominent", loading: saving, onClick: save }, goal ? "Save goal" : "Add goal"),
@@ -23379,9 +23428,8 @@ function homeScreens(React, store, helpers = {}) {
     return h(ui.Subview, { header },
       h(ui.PanelBody, { narrow: true },
         h(ui.StatusHeader, { mark: h(ui.GlyphTile, { glyph: "radar", tone: "green" }), title: goal.title || goal.path }),
-        goal.description ? ui.Paragraph(goal.description)
-          : h(ui.Actions, null, h(ui.Button, { size: "text", variant: "link", onClick: onEdit }, "Say how you'll know it worked")),
-        jobs.length > 1 ? h(ui.SignalSummary, { label: "How its jobs are going", items: jobsStanding(jobs) }) : null,
+        workGoalMore(goal) ? ui.Paragraph(workGoalMore(goal)) : null,
+        jobs.length > 1 ? h(ui.SignalSummary, { label: "How its jobs are going", items: jobsStanding(jobs), bricks: true }) : null,
         jobs.length
           ? h(ui.Stack, { gap: 2 },
               h(ui.ListGroup, { label: "Jobs working on it" }, ...shown.map((job) => jobRow(job, (picked) => openTab?.("jobs", { params: { job: picked.id, from: goal.id || goal.path } })))),
@@ -23460,9 +23508,10 @@ function homeScreens(React, store, helpers = {}) {
                 key: entry.id || entry.path,
                 mark: h(ui.GlyphTile, { glyph: "radar", tone: entry.jobs?.length ? "green" : undefined }),
                 title: entry.title || entry.path,
-                detail: entry.description || undefined,
-                status: h(ui.SignalPill, { tone: look.tone }, look.label),
-                split: look.split.some((item) => item.count) ? look.split : undefined,
+                detail: workGoalMore(entry) || undefined,
+                status: look.need ? h(ui.SignalPill, { tone: "attention" }, look.label) : undefined,
+                bricks: look.bricks.length ? look.bricks : undefined,
+                foot: look.foot,
                 onOpen: () => setView({ kind: "goal", ref: entry.id || entry.path }),
               });
             }))
@@ -23478,24 +23527,24 @@ function homeScreens(React, store, helpers = {}) {
               ? h(ui.Stack, { gap: 2 },
                   h(ui.SectionTitle, { title: "Get set up in Buzz", subtitle: "Everything your team and agents need lives right here." }),
                   h(ui.ListGroup, null,
-                    h(ui.SelectRow, {
-                      avatar: h(ui.GlyphTile, { glyph: "key", tone: "blue" }),
+                    can("tools") ? h(ui.SelectRow, {
+                      avatar: h(ui.GlyphTile, { glyph: "key" }),
                       title: "Connect your tools",
                       subtitle: "Link your store, ads, email, or CRM so agents work with real data.",
                       onOpen: () => openTab("tools", { params: { view: "add" } }),
-                    }),
+                    }) : null,
                     h(ui.SelectRow, {
                       avatar: h(ui.GlyphTile, { glyph: "bulb" }),
-                      title: "Add business context",
-                      subtitle: "Upload company docs or connect SharePoint so agents know how you operate.",
+                      title: "Read your business context",
+                      subtitle: "Ask an agent to write down how you operate. It shows up here.",
                       onOpen: () => openTab("context"),
                     }),
-                    h(ui.SelectRow, {
+                    can("you") ? h(ui.SelectRow, {
                       avatar: h(ui.GlyphTile, { glyph: "user" }),
                       title: "Set up your profile and agents",
                       subtitle: "Connect personal accounts, link Buzz keys, and check your local or cloud agents.",
                       onOpen: () => openTab("you"),
-                    })))
+                    }) : null))
               : null),
 );
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Goals", glyph: "radar", actions: goals.length ? newGoal : null }) }, body);
@@ -25396,6 +25445,10 @@ const JOBS_LAST_STATE = new Map();
 // The job someone left to read a review, with its Reviews list open, so Back finds that list as they left it.
 // Kept out here because opening a review drops the job screens, and Back builds them again.
 let leftForReview = null;
+// Where a job was scrolled to when someone opened one of its conversations. Buzz draws the panel again beside the
+// new conversation, so a job drawn within a few seconds opens where it was. Any other time it opens at its top.
+let leftForTalk = null;
+const JOB_TALK_MS = 10_000;
 
 function jobsReadRemembered(businessId) {
   if (!businessId) return null;
@@ -25667,10 +25720,6 @@ function jobsScreens(React, store, helpers = {}) {
     const [logBody, setLogBody] = React.useState("");
     const [pendingThread, setPendingThread] = React.useState(null);
     const [logLinkUrl, setLogLinkUrl] = React.useState("");
-    const [resolving, setResolving] = React.useState(null); // { id, body, kind, threadUrl }
-    const [resolveNote, setResolveNote] = React.useState("");
-    const [recentResolved, setRecentResolved] = React.useState(null); // { item, note }
-    const [showResolved, setShowResolved] = React.useState(false);
     const [expandedRun, setExpandedRun] = React.useState(null);
     const [picked, setPicked] = React.useState(null); // the run picked from its bars
     const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
@@ -25685,8 +25734,10 @@ function jobsScreens(React, store, helpers = {}) {
     const restore = React.useRef(cameBack);
     const [reviewsOpen, setReviewsOpen] = React.useState(Boolean(cameBack));
     const [showBrief, setShowBrief] = React.useState(false);
-    const [allThreads, setAllThreads] = React.useState(false);
-    const [allQuestions, setAllQuestions] = React.useState(false);
+    const [talked] = React.useState(() => (leftForTalk?.businessId === businessId && leftForTalk.jobId === jobId && Date.now() - leftForTalk.at < JOB_TALK_MS ? leftForTalk : null));
+    const keepTalk = React.useRef(talked);
+    const place = React.useMemo(() => ({ top: talked?.jobId === jobId ? talked.top : 0 }), [businessId, jobId]);
+    const [allThreads, setAllThreads] = React.useState(Boolean(talked?.all));
     // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
     const [activePane, setActivePane] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -25698,7 +25749,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Opening a private job shows what its reports already said: one clear question first.
     const [opening, setOpening] = React.useState(false);
     const [sendError, setSendError] = React.useState("");
-    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || (resolving && resolveNote.trim()) || adding.trim()));
+    useUnsavedText(React, onUnsaved, Boolean((logging && (logBody.trim() || logLinkUrl.trim())) || adding.trim()));
 
     React.useEffect(() => setPendingThread(null), [currentConv?.rootId, currentConv?.channelId, businessId, jobId]);
 
@@ -25712,13 +25763,9 @@ function jobsScreens(React, store, helpers = {}) {
       setLogBody("");
       setLogLinkUrl("");
       setAdding("");
-      setResolving(null);
-      setResolveNote("");
-      setRecentResolved(null);
-      setShowResolved(false);
       setShowBrief(false);
-      setAllThreads(false);
-      setAllQuestions(false);
+      setAllThreads(Boolean(keepTalk.current?.all));
+      keepTalk.current = null;
       setExpandedRun(null);
       setPicked(null);
       setOpenNote(null);
@@ -25791,6 +25838,7 @@ function jobsScreens(React, store, helpers = {}) {
       if (!target?.channelId) return;
       const seq = ++navReqRef.current;
       setNavFailure(null);
+      leftForTalk = { businessId, jobId, top: place.top, all: allThreads, at: Date.now() };
       const jobPanelUrl = businessId && jobId
         ? panelUrlFor({ tab: "jobs", businessId, params: { job: jobId, ...(fromGoal ? { from: fromGoal } : {}) } })
         : null;
@@ -25941,51 +25989,6 @@ function jobsScreens(React, store, helpers = {}) {
         setBusy(false);
       }
     };
-    const reopenQuestion = async (item) => {
-      if (!item?.body) return;
-      setBusy(true);
-      setError("");
-      try {
-        await store.recordActivity(businessId, jobId, {
-          updateKind: item.kind === "blocker" ? "blocker" : "question",
-          body: item.body,
-          ...(item.threadUrl ? { threadUrl: item.threadUrl } : {}),
-        });
-        setRecentResolved(null);
-        toast?.({ message: "Reopened open question." });
-      } catch (err) {
-        setError(String(err?.message ?? err ?? "Black 4 couldn't reopen that item."));
-      } finally {
-        setBusy(false);
-      }
-    };
-    const confirmResolve = async (event) => {
-      event?.preventDefault?.();
-      if (!resolving?.id) return;
-      setBusy(true);
-      setError("");
-      const target = resolving;
-      const note = resolveNote.trim();
-      try {
-        await store.recordActivity(businessId, jobId, {
-          resolveUpdateId: target.id,
-          ...(note ? { updateKind: "decision", body: `Resolved: ${target.body} — ${note}` } : {}),
-          ...(target.threadUrl ? { threadUrl: target.threadUrl } : {}),
-        });
-        setResolving(null);
-        setResolveNote("");
-        setRecentResolved({ item: target, note });
-        const short = target.body.length > 56 ? `${target.body.slice(0, 55)}…` : target.body;
-        toast?.({
-          message: `Resolved: ${short}`,
-          action: { label: "Reopen", onClick: () => void reopenQuestion(target) },
-        });
-      } catch (err) {
-        setError(String(err?.message ?? err ?? "Black 4 couldn't resolve that item."));
-      } finally {
-        setBusy(false);
-      }
-    };
     const doGraduate = async () => {
       setBusy(true);
       setError("");
@@ -26114,14 +26117,12 @@ function jobsScreens(React, store, helpers = {}) {
 
     const missing = workMissingSkills(job);
     const skills = Array.isArray(job.skills) ? job.skills : [];
-    const openQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && !u.resolvedAt);
-    const shownQuestions = allQuestions || openQuestions.length <= 2 ? openQuestions : [...openQuestions].sort((a, b) => (b.kind === "blocker") - (a.kind === "blocker")).slice(0, 2);
-    const resolvedQuestions = updates.filter((u) => (u.kind === "question" || u.kind === "blocker") && Boolean(u.resolvedAt));
-    const activity = updates.filter(u => u.kind !== "question" && u.kind !== "blocker");
+    // Every update is told in order. A question or a problem is answered in its conversation, not here.
+    const activity = updates;
     const recent = activity.slice(0, 1);
     const timeline = activity.slice(1);
     const jobChannels = workJobChannels(threads, channel, session).filter((entry) => entry.name);
-    const suggestions = isProject && !fullState.error && !linkDraft && !logging && !resolving && !busy && !pendingThread
+    const suggestions = isProject && !fullState.error && !linkDraft && !logging && !busy && !pendingThread
       ? workProjectSuggestions(fullState.data, goalsData, businessId, jobId) : [];
     const threadSubtitle = item => {
       // Its last words, so the list says what each is about before anyone opens one.
@@ -26327,7 +26328,7 @@ function jobsScreens(React, store, helpers = {}) {
     const pickedRun = historyRuns.find((run) => run.id === picked) ?? null;
     const shownRun = pickedRun ?? (newestRun && !failedIsAll && !(latest && newestRun.reviewIds?.includes(latest.id)) ? newestRun : null);
     const olderRuns = runs.filter((run) => run !== newestRun);
-    const historyCount = timeline.length + olderRuns.length + resolvedQuestions.length;
+    const historyCount = timeline.length + olderRuns.length;
     const nothingYet = Boolean(isProject && full && !done && !fullState.loading && !fullState.error && !logging
       && !updates.length && !resolvedThreads.length && !links.length && !jobRev.items.length && !reports.count && !runs.length);
     const linkButton = quickLink && quickLink !== pendingThread && !nothingYet
@@ -26469,8 +26470,6 @@ function jobsScreens(React, store, helpers = {}) {
                 { id: "moving", label: "Progress" },
                 { id: "decision", label: "A decision" },
                 { id: "shipped", label: "Finished work" },
-                { id: "question", label: "A question" },
-                { id: "blocker", label: "A problem" },
               ],
             }) }),
             h(ui.Actions, null,
@@ -26482,55 +26481,8 @@ function jobsScreens(React, store, helpers = {}) {
             detail: `It won't run until ${missing.map((skill) => skill.name).join(", ")} ${missing.length === 1 ? "is" : "are"} on${missing.some((skill) => skill.missing?.length) ? ` (waiting on ${[...new Set(missing.flatMap((skill) => skill.missing ?? []))].join(", ")})` : ""}.`,
             action: h(ui.Button, { size: "sm", variant: "outline", onClick: onSkills }, "Go to Skills") })
         : null,
-      isProject && blocked && !openQuestions.length ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
+      isProject && blocked ? h(ui.Callout, { title: "This job is stuck", detail: "Someone marked it as waiting on something.",
         action: h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => change("active") }, "No longer stuck") }) : null,
-      // Open questions & blockers: full-width cards with actions cleanly below the text,
-      // resolved ones fold with the history below.
-      (openQuestions.length > 0 || resolving || recentResolved)
-        ? h(ui.Stack, { gap: 2 },
-            recentResolved
-              ? h(ui.QuietLine, { glyph: "circleCheck" },
-                  `Answered: ${jobsNoteLine(recentResolved.item.body, 80).line}`,
-                  " ",
-                  h(ui.Button, { size: "text", variant: "link", disabled: busy, onClick: () => void reopenQuestion(recentResolved.item) }, "Reopen"))
-              : null,
-            resolving
-              ? h(ui.Notice, { title: resolving.kind === "blocker" ? "Is this sorted out?" : "Is this answered?" },
-                  ui.Line(jobsNoteLine(resolving.body, 220).line),
-                  h(ui.TextField, {
-                    label: resolving.kind === "blocker" ? "What fixed it" : "Your answer",
-                    optional: true,
-                    rows: 1,
-                    maxLength: 500,
-                    value: resolveNote,
-                    onChange: setResolveNote,
-                    disabled: busy,
-                  }),
-                  h(ui.Actions, null,
-                    h(ui.Button, { size: "sm", variant: "prominent", loading: busy, onClick: confirmResolve }, "Save"),
-                    h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(null); setResolveNote(""); } }, "Cancel")))
-              : null,
-            openQuestions.length > 0
-              ? h(ui.Stack, { gap: 2 },
-                  ...shownQuestions.map((u) => {
-                    const uThread = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
-                    const note = jobsNoteLine(u.body, 220);
-                    const open = openNote === u.id;
-                    return h(React.Fragment, { key: u.id },
-                      h(ui.Callout, {
-                        eyebrow: u.kind === "blocker" ? "Problem" : "Needs your answer",
-                        title: note.line,
-                        detail: [u.agent, uThread?.label, workAgo(u.createdAt, now())].filter(Boolean).join(" · "),
-                        action: h(ui.Actions, null,
-                          h(ui.Button, { key: "resolve", size: "sm", variant: "outline", disabled: busy, onClick: () => { setResolving(u); setResolveNote(""); } }, u.kind === "blocker" ? "Sorted" : "Answer"),
-                          uThread ? h(ui.Button, { key: "thread", size: "sm", variant: "ghost", onClick: () => openThreadOrEmbed(uThread) }, uThread.label || "Thread") : null,
-                          note.more ? h(ui.Button, { key: "note", size: "sm", variant: "ghost", "aria-expanded": open, onClick: () => setOpenNote(open ? null : u.id) }, open ? "Show less" : "Show more") : null),
-                      }),
-                      open ? h(ui.ContextBox, { label: u.kind === "blocker" ? "The whole problem" : "The whole question" }, fullNote(jobsWithoutIds(u.body), session)) : null);
-                  }),
-                  shownQuestions.length < openQuestions.length ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllQuestions(true) }, `Show all ${openQuestions.length} open questions and problems`)) : null)
-              : null)
-        : null,
       quickLink && quickLink === pendingThread
         ? h(ui.Notice, { title: "Add this conversation to " + job.name + "?" },
             ui.Line("Everyone who can see this job will see a link to it."),
@@ -26581,21 +26533,10 @@ function jobsScreens(React, store, helpers = {}) {
       linkButton,
       // Everything older in one place, closed until someone wants it.
       historyCount
-        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock", defaultOpen: showResolved },
+        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock" },
             h(ui.Stack, { gap: 4 },
               timeline.length ? h(ui.ListGroup, { label: "Earlier updates" }, ...timeline.map(activityRow)) : null,
-              olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null,
-              resolvedQuestions.length ? h(ui.ListGroup, { label: "Answered questions" },
-                ...resolvedQuestions.slice(0, 10).map((u) => h(ui.ItemCard, {
-                  key: u.id,
-                  glyph: "check",
-                  tone: "green",
-                  title: jobsNoteLine(u.body, 220).line,
-                  meta: [u.agent, workAgo(u.resolvedAt ?? u.createdAt, now())].filter(Boolean).join(" · "),
-                  actions: [
-                    h(ui.Button, { key: "reopen", size: "sm", variant: "ghost", disabled: busy, onClick: () => void reopenQuestion(u) }, "Ask again"),
-                  ],
-                }))) : null))
+              olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null))
         : null,
       links.length > 0
         ? (() => {
@@ -26666,7 +26607,7 @@ function jobsScreens(React, store, helpers = {}) {
     }
 
     return h(ui.Subview, { header },
-      h(ui.PanelBody, { narrow: !compact }, briefContent));
+      h(ui.PanelBody, { narrow: !compact, place }, briefContent));
   }
 
   // ---- New job --------------------------------------------------------------------
@@ -27041,7 +26982,7 @@ function jobsScreens(React, store, helpers = {}) {
     // Counts what the tiles count: paused and finished jobs are folded away below.
     const mineCount = goalJobs.filter((job) => job.mine === true && !["paused", "done"].includes(job.status)).length;
     const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
-    const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing) }) : null;
+    const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: true }) : null;
     const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
     // The same choices in every business, a goal's jobs included.
     const whose = knowsMine ? h(ui.FilterPills, {
@@ -30186,9 +30127,6 @@ function contextScreens(React, store, helpers = {}) {
     search,
     onSearch,
     onSelectDoc,
-    onStartFoundation,
-    onCreateNew,
-    onUploadNew,
     onOpenSource,
     openTab,
     showRecent,
@@ -30242,11 +30180,6 @@ function contextScreens(React, store, helpers = {}) {
       : null;
 
     const recentDocs = [...(biz?.documents ?? [])]
-      .filter((doc) => {
-        if (filter === "internal") return contextIsInternal(doc);
-        if (filter === "customer") return !contextIsInternal(doc);
-        return true;
-      })
       .sort((a, b) => (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0))
       .slice(0, 3);
     // The index doesn't carry editor names. Only request the three recent
@@ -30260,26 +30193,16 @@ function contextScreens(React, store, helpers = {}) {
       }
     }, [businessId, recentKey]);
 
-    const selectedGroup = !search.trim() && CONTEXT_GROUP_DEFS.some(g => g.id === activeTopic) ? activeTopic : null;
-    const draft = {
-      ...(selectedGroup ? { group: selectedGroup } : {}),
-      ...(helpers.staff && filter === "internal" ? { audience: "internal" } : {}),
-    };
-    const newDocument = () => onCreateNew(draft);
-    const upload = () => onUploadNew({ ...draft, upload: true });
     const headerControls = h(ui.Stack, { gap: 2 },
       h(ui.SearchField, {
         width: "100%", value: search, label: "Search documents", placeholder: "Search documents…",
         onChange: value => { resetRecall(); onSearch(value); },
       }),
-      !recallMode && (helpers.staff && organized.internalCount > 0 || filter !== "all" || !compact)
+      // A document only staff can read says so on its own row.
+      !recallMode && !compact
         ? h(ui.Tabs, {
             variant: "segmented", label: "Filter context documents", value: filter, onChange: onFilter,
-            items: [
-              { value: "all", label: "All" },
-              ...(!compact ? [{ value: "foundations", label: "Foundations" }] : []),
-              ...(helpers.staff ? [{ value: "customer", label: "Shared" }, { value: "internal", label: "Staff" }] : []),
-            ],
+            items: [{ value: "all", label: "All" }, { value: "foundations", label: "Foundations" }],
           }) : null,
       (() => {
         const standing = sourceInfo && typeof contextSourceStanding === "function" ? contextSourceStanding(sourceInfo) : null;
@@ -30412,20 +30335,17 @@ function contextScreens(React, store, helpers = {}) {
                 const isSelected = !!openPath && selectedPath?.toLowerCase() === openPath.toLowerCase();
                 return h(ui.SelectRow, {
                   key: topic.id,
-                  avatar: h(ui.GlyphTile, { glyph: openPath ? "edit" : "plus", tone: openPath ? "blue" : undefined, label: openPath ? "Document" : "New document" }),
+                  avatar: h(ui.GlyphTile, { glyph: openPath ? "edit" : "minus", label: openPath ? "Document" : "Not written yet" }),
                   title: topic.title,
                   subtitle: doc
                     ? (compact ? (doc.description || undefined) : `${doc.path} · ${contextFormatAge(doc.updatedAt)}`)
                     : topic.coverageState === "section"
                       ? `Covered in ${topic.coveragePath}${topic.coverageHeading ? ` (${topic.coverageHeading})` : ""}`
-                      : (compact ? "Not written yet" : `Missing · ${topic.path}`),
-                  meta: doc ? "Edited " + contextFormatAge(doc.updatedAt) : topic.coverageState === "missing" ? "Start" : "Covered",
+                      : "Ask an agent to write it",
+                  meta: doc ? "Edited " + contextFormatAge(doc.updatedAt) : topic.coverageState === "missing" ? "Not written yet" : "Covered",
                   quiet: topic.coverageState === "missing",
                   selected: isSelected,
-                  onOpen: () => {
-                    if (openPath) onSelectDoc?.(openPath);
-                    else onStartFoundation?.(topic);
-                  },
+                  onOpen: openPath ? () => onSelectDoc?.(openPath) : undefined,
                 });
               }))
           : null
@@ -30471,7 +30391,7 @@ function contextScreens(React, store, helpers = {}) {
                 tone: "attention",
                 eyebrow: "Foundations",
                 title: `${foundationMissing} core topic${foundationMissing === 1 ? "" : "s"} missing`,
-                detail: "Fill in your profile, goals, and rules so every agent starts with accurate business context.",
+                detail: "Ask an agent to write them, so every agent starts out knowing your business.",
                 onOpen: () => setSelectedSection("__foundations__"),
               })
             : null,
@@ -30534,7 +30454,7 @@ function contextScreens(React, store, helpers = {}) {
       setSelectedSection(null);
     };
     if (!compact && listNavigation) listContent = h(ui.Stack, { gap: 2 }, listNavigation, listContent);
-    return { headerControls, listContent, listNavigation, recallMode, clearFilters, startNew: newDocument, upload, totalCount: organized.totalCount };
+    return { headerControls, listContent, listNavigation, recallMode, clearFilters, totalCount: organized.totalCount };
   }
 
   // ---- Main Workspace (Full Dock Page + Side Panel / Embedded Tab) ------------
@@ -30558,11 +30478,10 @@ function contextScreens(React, store, helpers = {}) {
     const [selectedBusinessId, setSelectedBusinessId] = React.useState(requestedBusinessId);
     const [selectedPath, setSelectedPath] = React.useState(initialPath);
     const [lastSave, setLastSave] = React.useState(null);
-    const [creating, setCreating] = React.useState(initialMode === "new" ? {} : null);
     const [sourceOpen, setSourceOpen] = React.useState(initialMode === "source");
     React.useEffect(() => {
-      if (lastSave && (creating || lastSave.path !== selectedPath)) setLastSave(null);
-    }, [lastSave, creating, selectedPath]);
+      if (lastSave && lastSave.path !== selectedPath) setLastSave(null);
+    }, [lastSave, selectedPath]);
     const [filter, setFilter] = React.useState("all");
     const [search, setSearch] = React.useState("");
     const [listCollapsed, setListCollapsed] = React.useState(false);
@@ -30578,12 +30497,11 @@ function contextScreens(React, store, helpers = {}) {
     }, [requestedBusinessId]);
 
     React.useEffect(() => {
-      if (initialPath) { setSelectedPath(initialPath); setCreating(null); setSourceOpen(false); }
+      if (initialPath) { setSelectedPath(initialPath); setSourceOpen(false); }
     }, [initialPath]);
 
     React.useEffect(() => {
-      if (initialMode === "new") { setCreating({}); setSourceOpen(false); }
-      else if (initialMode === "source") { setSourceOpen(true); setCreating(null); }
+      if (initialMode === "source") setSourceOpen(true);
     }, [initialMode]);
 
     const activeBusiness = contextPickBusiness(store.businesses, {
@@ -30607,7 +30525,6 @@ function contextScreens(React, store, helpers = {}) {
         const found = contextFindDoc(index.documents, initialDocRef);
         if (!found?.path) { setLinkState("missing"); return; }
         setSelectedPath(found.path);
-        setCreating(null);
         setLinkState(null);
         void store.loadDocument(businessId, found.path, { force: true }).catch(() => {});
       }).catch(() => { if (active && initialDocRef) setLinkState("failed"); });
@@ -30634,12 +30551,10 @@ function contextScreens(React, store, helpers = {}) {
       setSelectedBusinessId(nextId);
       store.rememberBusiness(nextId);
       setSelectedPath(null);
-      setCreating(null);
       setSourceOpen(false);
     };
 
     const openSource = () => {
-      setCreating(null);
       setSourceOpen(true);
     };
 
@@ -30657,7 +30572,6 @@ function contextScreens(React, store, helpers = {}) {
         editing: editingDoc,
         getParams: () => selectedPath ? { path: selectedPath } : {},
         edit: () => { if (selectedPath) setEditRequestTick((n) => n + 1); },
-        create: () => { setCreating({}); },
         toggleList: () => setListCollapsed((v) => !v),
         refresh: refreshAll,
       });
@@ -30679,30 +30593,17 @@ function contextScreens(React, store, helpers = {}) {
         })
       : null;
 
-    const startFoundation = (topic) => {
-      setCreating({
-        path: topic.path,
-        title: topic.title,
-        body: topic.template || `# ${topic.title}\n\n`,
-        note: `Created foundation topic ${topic.title} in Buzz`,
-        audience: "customer",
-      });
-    };
-
-    const { headerControls, listContent, listNavigation, recallMode, clearFilters, startNew, upload, totalCount } = useContextListPane({
+    const { headerControls, listContent, listNavigation, recallMode, clearFilters, totalCount } = useContextListPane({
       businessId,
       selectedPath,
       filter,
       onFilter: setFilter,
       search,
       onSearch: setSearch,
-      onSelectDoc: (docPath) => { setCreating(null); setSourceOpen(false); setSelectedPath(docPath); },
-      onStartFoundation: (topic) => { setSourceOpen(false); startFoundation(topic); },
-      onCreateNew: (draft) => { setSourceOpen(false); setCreating(draft); },
-      onUploadNew: (draft) => { setSourceOpen(false); setCreating(draft); },
+      onSelectDoc: (docPath) => { setSourceOpen(false); setSelectedPath(docPath); },
       onOpenSource: openSource,
       openTab,
-      showRecent: !creating && !sourceOpen && (compact ? !selectedPath : !listCollapsed),
+      showRecent: !sourceOpen && (compact ? !selectedPath : !listCollapsed),
       openExternal,
       compact,
     });
@@ -30742,23 +30643,6 @@ function contextScreens(React, store, helpers = {}) {
           openExternal,
           onCopyLink,
         })
-      : creating
-      ? h(ContextDocEditor, {
-          key: `create:${businessId}:${creating.path ?? (creating.upload ? "upload" : "blank")}`,
-          businessId,
-          initial: creating,
-          onUnsaved: setEditingDoc,
-          compact,
-          onSaved: (saved) => {
-            setCreating(null);
-            if (saved?.path) {
-              clearFilters();
-              setSelectedPath(saved.path);
-              setLastSave({ path: saved.path, group: contextDocGroup(saved) });
-            }
-          },
-          onCancel: () => setCreating(null),
-        })
       : selectedPath
         ? h(ContextDocView, {
             key: `doc:${businessId}:${selectedPath}`,
@@ -30768,7 +30652,7 @@ function contextScreens(React, store, helpers = {}) {
               ? `Saved to ${workspaceBusiness?.name || activeBusiness?.name || "business"} Context · ${lastSave.group}` : null,
             compact,
             onBack: compact ? () => setSelectedPath(null) : null,
-            onOpenDoc: (nextPath) => { setCreating(null); setSelectedPath(nextPath); },
+            onOpenDoc: (nextPath) => { setSelectedPath(nextPath); },
             onOpenFull: onOpenFull ? (p) => onOpenFull({ business: businessId, path: p }) : null,
             onCopyLink,
             openTab,
@@ -30787,9 +30671,7 @@ function contextScreens(React, store, helpers = {}) {
             }));
 
     const listActions = h(compact ? React.Fragment : ui.Actions, null,
-      compact && recallMode ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: startNew }, "New document"),
       h(ui.Menu, { label: "Context actions", items: [
-        { label: "Upload", onSelect: upload },
         { label: "Refresh", onSelect: refreshAll },
         { label: "Where Context lives", onSelect: openSource },
         ...(compact && !embedded && onOpenFull ? [{ label: "Open full page", onSelect: () => onOpenFull({ business: businessId }) }] : []),
@@ -30800,7 +30682,7 @@ function contextScreens(React, store, helpers = {}) {
         ] : []),
       ] }));
     if (compact) {
-      if (sourceOpen || creating || selectedPath) return detailNode;
+      if (sourceOpen || selectedPath) return detailNode;
       return h(ui.Subview, { header: h(ui.PanelHeader, { navigation: listNavigation, title: listNavigation ? undefined : CONTEXT_TITLE, glyph: "bulb", actions: listActions }) },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 }, businessPicker, headerControls, listContent)));
     }
@@ -30821,9 +30703,9 @@ function contextScreens(React, store, helpers = {}) {
       label: "Context documents",
       listHeader: embedded ? h(ui.Stack, { gap: 2 }, listActions, headerControls) : headerControls,
       list: listContent,
-      listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · N new · L toggle list · R refresh"),
+      listFooter: embedded ? undefined : h(ui.QuietLine, { glyph: "bulb" }, "Keys: E edit · L toggle list · R refresh"),
       detail: detailNode,
-      showing: Boolean(sourceOpen || creating || selectedPath),
+      showing: Boolean(sourceOpen || selectedPath),
       collapsed: listCollapsed,
     });
     if (embedded) return listCollapsed
@@ -38796,6 +38678,9 @@ const WORKSPACE_ROWS = [
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
+/** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
+ * Take one out of this list to give it to customers. */
+export const UNRELEASED_VIEWS = new Set(["tools", "team", "data", "company", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -38961,7 +38846,7 @@ export function workspaceCanSee(account, businessId, view) {
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
   const membership = account.businesses.find(row => row?.businessId === businessId);
-  return !!membership && membership.status !== "retired";
+  return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
 }
 
 /** A retired or unauthorized match must never turn into another company's workspace.
@@ -39570,7 +39455,7 @@ export function installWorkspace(ctx, options) {
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
-      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map").map(([id, label, glyph]) =>
+      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map" && !UNRELEASED_VIEWS.has(id)).map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
           destination: ["reviews", "reports", "roadmap"].includes(id)
             ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
@@ -39589,8 +39474,9 @@ export function installWorkspace(ctx, options) {
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
+    const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
-      if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
+      if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
       const dest = target(tab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
@@ -39613,7 +39499,7 @@ export function installWorkspace(ctx, options) {
       const helpers = { workStore: work, agents, openCoreReview, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
-        home: homeScreens(React, work).HomeView,
+        home: homeScreens(React, work, { canOpen }).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobsAccess(s.account, businessId), ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
@@ -39627,7 +39513,9 @@ export function installWorkspace(ctx, options) {
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
-          tools: toolsPermissions(s.account, businessId), data, loading: dataPermissions(s.account, businessId).loading }),
+          // Its shortcuts lead into Tools and Data, so they come and go with those screens.
+          tools: canOpen("tools") ? toolsPermissions(s.account, businessId) : { view: false, manage: false },
+          data, loading: canOpen("data") && dataPermissions(s.account, businessId).loading }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
@@ -39721,8 +39609,12 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (params.tab === "money-map" && !workspaceCanSee(s.account, s.current.businessId, params.tab)) {
-        return h(ui.EmptyState, { title: "This view is unavailable.", frame: "none" });
+      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+        // An old tab or link can still ask for a screen this person doesn't have yet.
+        return h(ui.EmptyState, UNRELEASED_VIEWS.has(params.tab)
+          ? { title: "This screen isn’t in Buzz yet", description: "You can do this on the Black 4 website.", frame: "none",
+              action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
+          : { title: "This view is unavailable.", frame: "none" });
       }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }
@@ -39764,14 +39656,14 @@ export function installWorkspace(ctx, options) {
   const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","money-map","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
-  // A chat action opens a blank editor in the reader's current workspace.
-  // The public URL never supplies a business, content, audience or save action.
+  // Links agents posted before documents were left to them. They open the Context list of the reader's workspace:
+  // the public URL never supplies a business, content, audience or save action.
   const newContext = contextUrlFor({ mode: "new" });
   const isNewContext = url => url === newContext;
   const parsePanel = value => {
     try {
       const url = new URL(typeof value === "string" ? value : value?.url);
-      if (isNewContext(url.href)) return { tab: "context", mode: "new" };
+      if (isNewContext(url.href)) return { tab: "context" };
       const linked = workspaceChatTarget(url.href);
       if (linked) return linked;
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;
@@ -39891,18 +39783,18 @@ export function installWorkspace(ctx, options) {
       }));
     } });
     ctx.conversation.registerLink?.({
-      id: "context-new", title: "Add to Context", order: -10, matches: isNewContext,
-      component: () => h(ui.LinkChip, { label: "Add to Context" }),
+      id: "context-new", title: "Context", order: -10, matches: isNewContext,
+      component: () => h(ui.LinkChip, { label: "Context" }),
     });
     ctx.conversation.registerLinkPreview({
-      id: "context-new", title: "Add to Context", order: -10, matches: isNewContext,
+      id: "context-new", title: "Context", order: -10, matches: isNewContext,
       component: function AddContextCard({ open }) {
         const s = useScope();
-        return h(ui.MessageCard, { label: "Add to Context" },
+        return h(ui.MessageCard, { label: "Context" },
           h(ui.MessageRow, {
-            avatar: h(ui.GlyphTile, { glyph: "edit", tone: "blue" }),
-            title: s.current ? "Add to " + workspaceHeading(s) + " Context" : "Add to Context",
-            subtitle: "Write a document or upload a file. You choose when to save.",
+            avatar: h(ui.GlyphTile, { glyph: "bulb" }),
+            title: s.current ? workspaceHeading(s) + " Context" : "Context",
+            subtitle: "To add a document or a file, ask an agent in this chat.",
             onOpen: () => openCard(newContext, open), openLabel: "Open",
           }));
       },
@@ -39952,7 +39844,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone asks how to add a document or upload a file to business Context in Buzz, include this plain URL on its own line so they get the Add to Context card: ${newContext} . The card opens a blank editor for their selected business. Opening it does not read or save a document. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

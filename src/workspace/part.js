@@ -6,6 +6,9 @@ const WORKSPACE_ROWS = [
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
+/** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
+ * Take one out of this list to give it to customers. */
+export const UNRELEASED_VIEWS = new Set(["tools", "team", "data", "company", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -171,7 +174,7 @@ export function workspaceCanSee(account, businessId, view) {
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
   const membership = account.businesses.find(row => row?.businessId === businessId);
-  return !!membership && membership.status !== "retired";
+  return !!membership && membership.status !== "retired" && !UNRELEASED_VIEWS.has(view);
 }
 
 /** A retired or unauthorized match must never turn into another company's workspace.
@@ -780,7 +783,7 @@ export function installWorkspace(ctx, options) {
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
-      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map").map(([id, label, glyph]) =>
+      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map" && !UNRELEASED_VIEWS.has(id)).map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
           destination: ["reviews", "reports", "roadmap"].includes(id)
             ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
@@ -799,8 +802,9 @@ export function installWorkspace(ctx, options) {
   function WorkspaceContent({ s, params, compact }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
+    const canOpen = (tab) => workspaceCanSee(s.account, businessId, tab);
     const openTab = async (tab, opts = {}) => {
-      if (!scope.valid(s) || (opts.businessId && opts.businessId !== businessId)) return;
+      if (!scope.valid(s) || !canOpen(tab) || (opts.businessId && opts.businessId !== businessId)) return;
       const clean = Object.fromEntries(Object.entries(opts.params ?? {}).filter(([,v]) => typeof v === "string"));
       const dest = target(tab, { ...clean, business: businessId });
       if ((!compact || !await beside(lookup("navigation")?.snapshot?.()?.entry?.target, dest.route.params)) && scope.valid(s)) void navigate(dest);
@@ -823,7 +827,7 @@ export function installWorkspace(ctx, options) {
       const helpers = { workStore: work, agents, openCoreReview, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
-        home: homeScreens(React, work).HomeView,
+        home: homeScreens(React, work, { canOpen }).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, skillsStore: skills, contextStore: context, peopleStore: tools, access: jobsAccess(s.account, businessId), ActivityView: activityScreens(React, activity, { openCoreReview }).ActivityView, businessName: business.name, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, {
           ...hostUi,
@@ -837,7 +841,9 @@ export function installWorkspace(ctx, options) {
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
-          tools: toolsPermissions(s.account, businessId), data, loading: dataPermissions(s.account, businessId).loading }),
+          // Its shortcuts lead into Tools and Data, so they come and go with those screens.
+          tools: canOpen("tools") ? toolsPermissions(s.account, businessId) : { view: false, manage: false },
+          data, loading: canOpen("data") && dataPermissions(s.account, businessId).loading }),
         data: dataTabScreens(React, data, { permissions: dataPermissions(s.account, businessId),
           numbers: numbersPermissions(s.account, businessId).view ? numbersScreens(React, numbers, { permissions: numbersPermissions(s.account, businessId) }) : null,
           explorer: dataPermissions(s.account, businessId).loading || dataPermissions(s.account, businessId).places ? explorerScreens(React, explorer, { query: numbersPermissions(s.account, businessId).records }) : null }).DataView,
@@ -931,8 +937,12 @@ export function installWorkspace(ctx, options) {
         : h(ui.EmptyState, { title: "This link isn’t available in this community", frame: "none" });
     }
     if (s.current) {
-      if (params.tab === "money-map" && !workspaceCanSee(s.account, s.current.businessId, params.tab)) {
-        return h(ui.EmptyState, { title: "This view is unavailable.", frame: "none" });
+      if (!workspaceCanSee(s.account, s.current.businessId, params.tab)) {
+        // An old tab or link can still ask for a screen this person doesn't have yet.
+        return h(ui.EmptyState, UNRELEASED_VIEWS.has(params.tab)
+          ? { title: "This screen isn’t in Buzz yet", description: "You can do this on the Black 4 website.", frame: "none",
+              action: h(ui.Button, { variant: "outline", onClick: () => external(`${BLACK4_PANEL_ORIGIN}/businesses/${encodeURIComponent(s.current.businessId)}`) }, "Open Black 4 on the web") }
+          : { title: "This view is unavailable.", frame: "none" });
       }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }
@@ -974,14 +984,14 @@ export function installWorkspace(ctx, options) {
   const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","money-map","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
-  // A chat action opens a blank editor in the reader's current workspace.
-  // The public URL never supplies a business, content, audience or save action.
+  // Links agents posted before documents were left to them. They open the Context list of the reader's workspace:
+  // the public URL never supplies a business, content, audience or save action.
   const newContext = contextUrlFor({ mode: "new" });
   const isNewContext = url => url === newContext;
   const parsePanel = value => {
     try {
       const url = new URL(typeof value === "string" ? value : value?.url);
-      if (isNewContext(url.href)) return { tab: "context", mode: "new" };
+      if (isNewContext(url.href)) return { tab: "context" };
       const linked = workspaceChatTarget(url.href);
       if (linked) return linked;
       if (url.origin !== BLACK4_PANEL_ORIGIN || url.pathname !== "/buzz-workspace") return null;
@@ -1101,18 +1111,18 @@ export function installWorkspace(ctx, options) {
       }));
     } });
     ctx.conversation.registerLink?.({
-      id: "context-new", title: "Add to Context", order: -10, matches: isNewContext,
-      component: () => h(ui.LinkChip, { label: "Add to Context" }),
+      id: "context-new", title: "Context", order: -10, matches: isNewContext,
+      component: () => h(ui.LinkChip, { label: "Context" }),
     });
     ctx.conversation.registerLinkPreview({
-      id: "context-new", title: "Add to Context", order: -10, matches: isNewContext,
+      id: "context-new", title: "Context", order: -10, matches: isNewContext,
       component: function AddContextCard({ open }) {
         const s = useScope();
-        return h(ui.MessageCard, { label: "Add to Context" },
+        return h(ui.MessageCard, { label: "Context" },
           h(ui.MessageRow, {
-            avatar: h(ui.GlyphTile, { glyph: "edit", tone: "blue" }),
-            title: s.current ? "Add to " + workspaceHeading(s) + " Context" : "Add to Context",
-            subtitle: "Write a document or upload a file. You choose when to save.",
+            avatar: h(ui.GlyphTile, { glyph: "bulb" }),
+            title: s.current ? workspaceHeading(s) + " Context" : "Context",
+            subtitle: "To add a document or a file, ask an agent in this chat.",
             onOpen: () => openCard(newContext, open), openLabel: "Open",
           }));
       },
@@ -1162,7 +1172,7 @@ export function installWorkspace(ctx, options) {
     // agents behave identically.
     ctx.agents?.addInstructions?.({
       id: "context-new",
-      text: `When someone asks how to add a document or upload a file to business Context in Buzz, include this plain URL on its own line so they get the Add to Context card: ${newContext} . The card opens a blank editor for their selected business. Opening it does not read or save a document. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
+      text: `When someone wants a document or a file added to business Context, do it for them: there is no new-document screen in Buzz. Ask them to paste the words or attach the file in this chat, confirm the business, then save it with your Black 4 tools. When writing a new Context document takes time, once the business is confirmed, post a short progress update with its Context list link on its own line (https://app.black4.ai/businesses/{businessId}/context). This opens the existing list. Never imply a draft is saved or visible.`,
     });
   }
   // Buzz freezes the title at registration. Retain the card ID for sidebar

@@ -654,6 +654,85 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "navigation-item-label" }, label),
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
+  // Buzz exposes Popover, NavigationItem and IconButton, but not AllPlugins.
+  // Keep focus on the same control when moving its row in the keyed list.
+  const ShortcutMenu = ({ label, rows, onChange, footer }) => {
+    const [open, setOpen] = React.useState(false);
+    const [line, setLine] = React.useState(null);
+    const list = React.useRef(null), drag = React.useRef(null), focus = React.useRef(null);
+    React.useLayoutEffect(() => {
+      const node = focus.current;
+      focus.current = null;
+      if (open && node && list.current?.contains(node)) node.focus();
+    }, [rows, open]);
+    const change = (id, over, after) => {
+      focus.current = list.current?.ownerDocument.activeElement;
+      onChange(id, over, after);
+    };
+    const key = (event, i) => {
+      const keys = ["ArrowUp", "ArrowDown", "Home", "End"];
+      if (!keys.includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const down = event.key === "ArrowDown";
+      const next = i + (down ? 1 : -1);
+      if (event.currentTarget.firstElementChild.contains(event.target) && keys.indexOf(event.key) < 2) {
+        if (rows[next]?.pinned) change(rows[i].id, rows[next].id, down);
+        return;
+      }
+      const at = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : (next + rows.length) % rows.length;
+      list.current.children[at]?.children[1].querySelector("button")?.focus();
+    };
+    const end = () => { drag.current = null; setLine(null); };
+    const move = (event, row, commit) => {
+      const id = drag.current;
+      if (!id) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const box = event.currentTarget.getBoundingClientRect();
+      const after = event.clientY >= box.top + box.height / 2;
+      if (commit) {
+        end();
+        if (id !== row.id) change(id, row.id, after);
+      } else {
+        const from = rows.find(item => item.id === id);
+        if (!from || id === row.id || (!from.pinned && !row.pinned)) return setLine(null);
+        // Unpinning always lands in alphabetical order.
+        const target = row.pinned ? row : rows.find(item => !item.pinned &&
+          from.label.localeCompare(item.label, undefined, { sensitivity: "base" }) < 0);
+        const edge = { id: target?.id ?? rows.at(-1).id, after: row.pinned ? after : !target };
+        if (line?.id !== edge.id || line.after !== edge.after) setLine(edge);
+      }
+    };
+    const pin = ["M7 3h10l-1 9 3 3v1H5v-1l3-3z", "M12 16v6"];
+    const grip = ["M9 5v.1M15 5v.1M9 12v.1M15 12v.1M9 19v.1M15 19v.1"];
+    const grid = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z";
+    return h(buzzControls.Popover, { label, title: label, side: "right", align: "start", size: "default",
+      icon: icon(grid, 16), open, onOpenChange: value => { if (!value) end(); setOpen(value); } },
+      h("div", { ref: list }, ...rows.map((row, index) => {
+        const name = (row.pinned ? "Unpin " : "Pin ") + row.label;
+        const mark = line?.id === row.id && drag.current !== row.id;
+        return h("div", { key: row.id, onKeyDown: event => key(event, index), draggable: true,
+          onDragStart: event => {
+            event.stopPropagation();
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("application/x-buzz-shortcut", row.id);
+            drag.current = row.id;
+          },
+          onDragOver: event => move(event, row, false), onDrop: event => move(event, row, true), onDragEnd: end,
+          style: { display: "grid", gridTemplateColumns: "auto minmax(0, 1fr) auto", alignItems: "center", cursor: "grab",
+            boxShadow: mark ? "inset 0 " + (line.after ? "-2px" : "2px") + " currentColor" : undefined } },
+          h("span", { style: { width: "1.75rem" } }, row.pinned ? h(buzzControls.IconButton, {
+            "aria-label": "Reorder " + row.label, title: "Drag, or use the arrow keys, to reorder", size: "sm", variant: "ghost",
+            icon: icon(grip, 16, { strokeWidth: 4 }) }) : null),
+          h("div", null, h(NavItem, { label: row.label, icon: row.icon, trailing: row.trailing,
+            onClick: () => { setOpen(false); row.onClick(); } })),
+          h(buzzControls.IconButton, { "aria-label": name, title: name, "aria-pressed": row.pinned, size: "sm", variant: "ghost",
+            icon: icon(pin, 16, { fill: row.pinned ? "currentColor" : "none" }), onClick: () => change(row.id) }));
+      })),
+      footer ? h(NavItem, { label: footer.label, icon: footer.icon, onClick: () => { setOpen(false); footer.onClick(); } }) : null);
+  };
+
   /** Tabs.tsx, variant "panel" size "sm": pick one of a few items. The
    * indicator is measured from the selected tab, as Base UI does. `fit`: each
    * tab is as wide as its words and never wraps, for four in a narrow list. */
@@ -2788,7 +2867,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,

@@ -6144,6 +6144,85 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "navigation-item-label" }, label),
       trailing == null ? null : h("span", { className: "navigation-item-trailing" }, trailing));
 
+  // Buzz exposes Popover, NavigationItem and IconButton, but not AllPlugins.
+  // Keep focus on the same control when moving its row in the keyed list.
+  const ShortcutMenu = ({ label, rows, onChange, footer }) => {
+    const [open, setOpen] = React.useState(false);
+    const [line, setLine] = React.useState(null);
+    const list = React.useRef(null), drag = React.useRef(null), focus = React.useRef(null);
+    React.useLayoutEffect(() => {
+      const node = focus.current;
+      focus.current = null;
+      if (open && node && list.current?.contains(node)) node.focus();
+    }, [rows, open]);
+    const change = (id, over, after) => {
+      focus.current = list.current?.ownerDocument.activeElement;
+      onChange(id, over, after);
+    };
+    const key = (event, i) => {
+      const keys = ["ArrowUp", "ArrowDown", "Home", "End"];
+      if (!keys.includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const down = event.key === "ArrowDown";
+      const next = i + (down ? 1 : -1);
+      if (event.currentTarget.firstElementChild.contains(event.target) && keys.indexOf(event.key) < 2) {
+        if (rows[next]?.pinned) change(rows[i].id, rows[next].id, down);
+        return;
+      }
+      const at = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : (next + rows.length) % rows.length;
+      list.current.children[at]?.children[1].querySelector("button")?.focus();
+    };
+    const end = () => { drag.current = null; setLine(null); };
+    const move = (event, row, commit) => {
+      const id = drag.current;
+      if (!id) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const box = event.currentTarget.getBoundingClientRect();
+      const after = event.clientY >= box.top + box.height / 2;
+      if (commit) {
+        end();
+        if (id !== row.id) change(id, row.id, after);
+      } else {
+        const from = rows.find(item => item.id === id);
+        if (!from || id === row.id || (!from.pinned && !row.pinned)) return setLine(null);
+        // Unpinning always lands in alphabetical order.
+        const target = row.pinned ? row : rows.find(item => !item.pinned &&
+          from.label.localeCompare(item.label, undefined, { sensitivity: "base" }) < 0);
+        const edge = { id: target?.id ?? rows.at(-1).id, after: row.pinned ? after : !target };
+        if (line?.id !== edge.id || line.after !== edge.after) setLine(edge);
+      }
+    };
+    const pin = ["M7 3h10l-1 9 3 3v1H5v-1l3-3z", "M12 16v6"];
+    const grip = ["M9 5v.1M15 5v.1M9 12v.1M15 12v.1M9 19v.1M15 19v.1"];
+    const grid = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z";
+    return h(buzzControls.Popover, { label, title: label, side: "right", align: "start", size: "default",
+      icon: icon(grid, 16), open, onOpenChange: value => { if (!value) end(); setOpen(value); } },
+      h("div", { ref: list }, ...rows.map((row, index) => {
+        const name = (row.pinned ? "Unpin " : "Pin ") + row.label;
+        const mark = line?.id === row.id && drag.current !== row.id;
+        return h("div", { key: row.id, onKeyDown: event => key(event, index), draggable: true,
+          onDragStart: event => {
+            event.stopPropagation();
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("application/x-buzz-shortcut", row.id);
+            drag.current = row.id;
+          },
+          onDragOver: event => move(event, row, false), onDrop: event => move(event, row, true), onDragEnd: end,
+          style: { display: "grid", gridTemplateColumns: "auto minmax(0, 1fr) auto", alignItems: "center", cursor: "grab",
+            boxShadow: mark ? "inset 0 " + (line.after ? "-2px" : "2px") + " currentColor" : undefined } },
+          h("span", { style: { width: "1.75rem" } }, row.pinned ? h(buzzControls.IconButton, {
+            "aria-label": "Reorder " + row.label, title: "Drag, or use the arrow keys, to reorder", size: "sm", variant: "ghost",
+            icon: icon(grip, 16, { strokeWidth: 4 }) }) : null),
+          h("div", null, h(NavItem, { label: row.label, icon: row.icon, trailing: row.trailing,
+            onClick: () => { setOpen(false); row.onClick(); } })),
+          h(buzzControls.IconButton, { "aria-label": name, title: name, "aria-pressed": row.pinned, size: "sm", variant: "ghost",
+            icon: icon(pin, 16, { fill: row.pinned ? "currentColor" : "none" }), onClick: () => change(row.id) }));
+      })),
+      footer ? h(NavItem, { label: footer.label, icon: footer.icon, onClick: () => { setOpen(false); footer.onClick(); } }) : null);
+  };
+
   /** Tabs.tsx, variant "panel" size "sm": pick one of a few items. The
    * indicator is measured from the selected tab, as Base UI does. `fit`: each
    * tab is as wide as its words and never wraps, for four in a narrow list. */
@@ -8278,7 +8357,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
-    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
+    Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
@@ -38796,6 +38875,66 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
   return { View, head: () => null, dismiss: store.dismiss, load: store.load };
 }
 
+// Match Buzz's device-local plugin pins, without writing to the shell's list.
+// Store only stable IDs. A saved pin never confers access to its destination.
+const DEFAULT_SHORTCUTS = ["context", "jobs", "reviews", "reports"];
+const SHORTCUT_KEY = "ai.black4.workspace-pins.v1";
+export function workspacePins(storage = () => globalThis.localStorage, events = globalThis.window) {
+  function read() {
+    try {
+      const value = JSON.parse(storage().getItem(SHORTCUT_KEY));
+      if (Array.isArray(value)) {
+        const known = new Set([...WORKSPACE_ROWS.map(([id]) => id), "agents"]);
+        const valid = [...new Set(value.filter(id => known.has(id)))];
+        if (valid.length || !value.length) return valid;
+      }
+    } catch { /* storage unavailable or damaged */ }
+    return DEFAULT_SHORTCUTS;
+  }
+  let current = read();
+  const listeners = new Set();
+  const update = pins => { current = pins; listeners.forEach(fn => fn()); };
+  const sync = event => { if (!event.key || event.key === SHORTCUT_KEY) update(read()); };
+  return {
+    snapshot: () => current,
+    subscribe(fn) {
+      if (!listeners.size) events?.addEventListener?.("storage", sync);
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+        if (!listeners.size) events?.removeEventListener?.("storage", sync);
+      };
+    },
+    save(pins) {
+      try { storage().setItem(SHORTCUT_KEY, JSON.stringify(pins)); } catch { /* session only */ }
+      update(pins);
+    },
+  };
+}
+
+export function workspaceShortcuts(choices, pins, save) {
+  const byId = new Map(choices.map(row => [row.id, row]));
+  const compare = (a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+  const pinned = pins.map(id => byId.get(id)).filter(Boolean);
+  const rest = choices.filter(row => !pins.includes(row.id)).sort(compare);
+  // Clicking a pin inserts it by label. Dropping in the pinned section inserts
+  // at that edge. Dropping back into the alphabetical section removes a pin.
+  function change(id, over, after) {
+    if (!byId.has(id) || id === over || (over && !byId.has(over))) return;
+    const next = pinned.map(row => row.id).filter(key => key !== id);
+    if (over && next.includes(over)) {
+      next.splice(next.indexOf(over) + (after ? 1 : 0), 0, id);
+    } else if (!pins.includes(id)) {
+      if (over) return;
+      const index = next.findIndex(key => compare(byId.get(id), byId.get(key)) < 0);
+      next.splice(index < 0 ? next.length : index, 0, id);
+    }
+    // Hidden destinations remain pinned for the next business that has them.
+    save([...next, ...pins.filter(key => !byId.has(key))]);
+  }
+  return { pinned, rows: [...pinned, ...rest].map(row => ({ ...row, pinned: pins.includes(row.id) })), change };
+}
+
 // One business workspace in Core. The URL selects a view, never grants business access.
 const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
 const panelUnwrap = contextUnwrap;
@@ -39270,11 +39409,11 @@ export function installWorkspace(ctx, options) {
   // card never empties or reshuffles. They open pages that say what to do, and
   // never fetch a business or borrow a previous selection.
   const limited = s => !s.staff && !s.current && !s.choices.length;
-  const workspaceHeading = s => {
-    if (limited(s)) return "Black 4";
-    const name = s.current?.name?.trim() || "Business";
-    return name;
+  const businessName = business => {
+    const name = business?.name?.trim();
+    return business?.businessId === "business-black4" && name === "Black4" ? "Black 4" : name;
   };
+  const workspaceHeading = s => limited(s) ? "Black 4" : businessName(s.current) || "Business";
   // Reuse Core's existing queue events. A truncated list cannot establish
   // the badge count, and a global total must never appear on a business row.
   // Whose decisions Reviews shows decides what its row counts, so opening it never shows another number.
@@ -39500,8 +39639,8 @@ export function installWorkspace(ctx, options) {
         "Open " + (business.name || "business"));
     }
     return h(ui.Popup, { label: s.current ? "Switch business" : "Select business", navigationIcon: h(ui.Glyph, { name: "people" }),
-      title: s.current?.name ? "Switch business · " + s.current.name : "Switch business", value: "", placeholder: s.current ? "Switch business" : "Select business",
-      options: s.choices.map(b => ({ id: b.businessId, label: b.name || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
+      title: s.current?.name ? "Switch business · " + businessName(s.current) : "Switch business", value: "", placeholder: s.current ? "Switch business" : "Select business",
+      options: s.choices.map(b => ({ id: b.businessId, label: businessName(b) || b.businessId, detail: b === s.current ? "Current" : undefined })).sort((a, b) => a.label.localeCompare(b.label)),
       onChange: id => {
         if (s.current?.businessId === id || editing(s)) return;
         const visit = nav?.snapshot?.()?.entry?.target;
@@ -39516,7 +39655,28 @@ export function installWorkspace(ctx, options) {
         }
       } });
   }
-  function BusinessRows({ s, Row, conversation, open }) {
+  const shortcuts = workspacePins();
+  function Shortcuts({ s, conversation, open, showRoster, choices }) {
+    const pins = React.useSyncExternalStore(shortcuts.subscribe, shortcuts.snapshot, shortcuts.snapshot);
+    const destination = id => pageFor(id) ?? (["reviews", "reports", "roadmap"].includes(id)
+      ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id));
+    const row = ({ id, label, glyph, ...props }) => ({
+      ...props, id, label, icon: h(ui.Glyph, { name: glyph }),
+      onClick: () => {
+        if (!scope.valid(s)) return;
+        if (s.current && (!pageFor(id) || (nav && ctx.panels?.register))) return launch(s, id, conversation, open);
+        return (open ?? navigate)(destination(id));
+      },
+    });
+    const available = choices.map(row);
+    if (showRoster) available.push(row({ id: "agents", label: "Team Agents", glyph: "robot" }));
+    const { pinned, rows, change } = workspaceShortcuts(available, pins, shortcuts.save);
+    return h(React.Fragment, null,
+      ...pinned.map(({ id, ...props }) => h(ui.NavItem, { key: id, ...props })),
+      h(ui.ShortcutMenu, { key: "shortcuts", label: "All Black 4", rows, onChange: change,
+        footer: row({ id: "guide", label: "How it works", glyph: "list" }) }));
+  }
+  function BusinessRows({ s, conversation, open, showRoster }) {
     const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
@@ -39545,17 +39705,17 @@ export function installWorkspace(ctx, options) {
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
+    const choices = WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
+      const count = id === "reviews" ? waiting : counts[id];
+      const title = id === "reports" && reportState?.truncated
+        ? count + " new in the latest " + reportState.reports.length + " reports" : undefined;
+      return { id, label, glyph, trailing: count ? String(count) : undefined, ...(title ? { title } : {}) };
+    });
     return h(React.Fragment, null,
       ...(s.choices.length > 1 ? [h(BusinessPicker, { key: "business", s })] : []),
-      ...WORKSPACE_ROWS.filter(([id]) => workspaceCanSee(s.account, businessId, id)).map(([id, label, glyph]) => {
-        const count = id === "reviews" ? waiting : counts[id];
-        const trailing = count ? String(count) : undefined;
-        const title = id === "reports" && reportState?.truncated
-          ? count + " new in the latest " + reportState.reports.length + " reports" : undefined;
-        const icon = h(ui.Glyph, { name: glyph });
-        return h(ui.NavItem, { key: id, label, icon, trailing, title,
-          onClick: () => launch(s, id, conversation, open) });
-      }));
+      ...(ui.ShortcutMenu ? [h(Shortcuts, { s, conversation, open, showRoster, choices })]
+        : choices.map(({ id, glyph, ...props }) => h(ui.NavItem, { key: id, ...props, icon: h(ui.Glyph, { name: glyph }),
+          onClick: () => launch(s, id, conversation, open) }))));
   }
   // Reuse the registered, guarded Core pages for the roster and the guide.
   // Only these two fixed page IDs may be embedded from a panel URL.
@@ -39588,6 +39748,11 @@ export function installWorkspace(ctx, options) {
       return !!ctx.pages.snapshot?.().some(p => p.pluginId === agentsPage.pluginId && p.id === agentsPage.pageId);
     };
     const showRoster = React.useSyncExternalStore(watchRoster, rosterReady, rosterReady);
+    // Older hosts without a popup keep the complete, directly reachable list.
+    if (ui.ShortcutMenu && s.current) return h(BusinessRows, { key: s.id, s, conversation, open, showRoster });
+    if (ui.ShortcutMenu && limited(s)) return h(Shortcuts, { key: s.id, s, conversation, open, showRoster,
+      choices: WORKSPACE_ROWS.filter(([id]) => id !== "money-map" && !UNRELEASED_VIEWS.has(id))
+        .map(([id, label, glyph]) => ({ id, label, glyph })) });
     const pageRow = (id, label, glyph) => s.current && nav && ctx.panels?.register
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });

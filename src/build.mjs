@@ -72,6 +72,7 @@ export const MODULES = [
     "src/workspace/company-billing-data.js",
     "src/workspace/company-billing-ui.js",
     "src/workspace/company-details.js",
+    "src/workspace/shortcuts.js",
     "src/workspace/part.js",
   ] },
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/context.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/reports.js", "src/reviews/past.js", "src/reviews/carry.js", "src/reviews/part.js"] },

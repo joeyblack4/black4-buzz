@@ -8,7 +8,7 @@
 Website: reviews - One plain sentence customers will understand.
 Website: new notes "Notes" - What the new feature does, in one sentence.
 Website: none
-Features: money-map, context, agents, reviews, goals, jobs, reports, skills, tools, data, numbers, company, roadmap. -->
+The feature names are in scripts/website-line.mjs. Add a new one there. -->
 
 Website:
 

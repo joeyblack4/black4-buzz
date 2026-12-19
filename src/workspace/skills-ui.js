@@ -37,7 +37,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
           name: finalName,
           ...(teamSlug ? { team: teamSlug } : {}),
           description: description.trim(),
-          body,
+          ...(isNew || initial?.body !== undefined ? { body } : {}),
           needs: skillsParseNeeds(needsText),
           ...(initial?.version ? { expectedVersion: initial.version } : {}),
           ...(note.trim() ? { note: note.trim() } : {}),
@@ -243,7 +243,7 @@ function skillsScreens(React, workStore, detailStore, helpers = {}) {
         title: item.name,
         glyph: "sparkles",
         actions: canEditCustom && onEdit
-          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body ?? "", team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading })
+          ? small("Edit", () => onEdit({ ...item, body: loaded.data?.body, team: kind === "team" ? item.team : undefined }), { disabled: Boolean(busy) || loaded.loading || !loaded.data })
           : undefined,
       }),
 

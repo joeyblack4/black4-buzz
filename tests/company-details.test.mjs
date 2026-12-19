@@ -114,3 +114,13 @@ test("a client that couldn't be added says so and keeps what was typed; one that
 test("only an agency is offered clients", async () => {
   for (const details of [{ agency: null }, { agency: undefined }]) { const b4 = agency(() => ({}), { details }); await b4.store.load("birch"); assert.doesNotMatch(await b4.page.text(), /Client/); }
 });
+
+test("saving details preserves the agency Clients section when save_business_details omits agency", async () => {
+  const b4 = agency(() => ({ businessId: "birch", name: "Birch Agency LLC", legalName: null, website: null, updatedAt: "v2", receiptId: "r" }));
+  await b4.store.load("birch");
+  assert.match(await b4.page.text(), /Add a client/);
+  await b4.page.type("Business name", "Birch Agency LLC");
+  await b4.page.click("Save");
+  await settle();
+  assert.match(await b4.page.text(), /Add a client/);
+});

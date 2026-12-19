@@ -30,6 +30,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
         busy: null,
         notice: null,
         reading: 0,
+        logReading: 0,
       });
     }
     return businesses.get(businessId);
@@ -61,6 +62,7 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
   async function loadLog(businessId, { person = "", append = false } = {}) {
     if (!businessId) return;
     const s = stateOf(businessId);
+    const read = ++s.logReading;
     s.busy = append ? "log:more" : "log";
     s.logError = null;
     if (!append) s.logPerson = person;
@@ -71,16 +73,20 @@ function companyAccessStore(call, { companyStore = null, now } = {}) {
       if (targetPerson) args.person = targetPerson;
       if (append && s.logNextBefore) args.before = s.logNextBefore;
       const res = await ask("get_access_log", args);
+      if (read !== s.logReading) return;
       const rows = Array.isArray(res?.entries) ? res.entries : [];
       s.log = append ? [...s.log, ...rows] : rows;
       s.logNextBefore = res?.nextBefore ?? null;
       s.logLoaded = true;
       s.logError = null;
     } catch (err) {
+      if (read !== s.logReading) return;
       s.logError = errText(err);
     } finally {
-      s.busy = null;
-      emit();
+      if (read === s.logReading) {
+        s.busy = null;
+        emit();
+      }
     }
   }
 

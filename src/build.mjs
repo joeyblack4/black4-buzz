@@ -26,6 +26,7 @@ export const MODULES = [
     "src/workspace/team-tab-model.js",
     "src/workspace/team-tab-data.js",
     "src/workspace/team-tab-ui.js",
+    "src/workspace/app-bridge.js",
     "src/workspace/part.js",
   ] },
   { name: "reviews", files: ["src/reviews/logos.js", "src/reviews/data.js", "src/reviews/ui.js", "src/reviews/wake.js", "src/reviews/reports.js", "src/reviews/part.js"] },

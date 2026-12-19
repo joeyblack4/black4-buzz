@@ -1,7 +1,7 @@
 // Generalized Black 4 sibling-plugin bridge (`ctx.provide("black4App", ...)`):
-// multi-plugin attach/dispose, customer & staff support, memoized snapshots for
+// independent handle disposal, customer & staff support, memoized snapshots for
 // useSyncExternalStore, active business resolution, direct vs call_tool routing,
-// readAnswer unwrapping, generation guards, tool blocklist, sign-out/stop, and
+// readAnswer unwrapping, generation guards, tool allowlist, sign-out/stop, and
 // workspace deep-linking. Fictional businesses and people only.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -9,10 +9,8 @@ import { fakeAuthKit, fakeMcp, https, freshPlugin, until } from "./fakes.mjs";
 
 const {
   createBlack4AppProvider,
-  BLACK4_APP_BLOCKED_TOOLS,
   isBlack4AppToolAllowed,
   readAnswer,
-  communityHost,
 } = await freshPlugin();
 
 function memoryStorage(t) {
@@ -52,9 +50,10 @@ function fakeReact() {
 }
 
 function createUnitBridge(overrides = {}) {
+  const current = { businessId: "biz_northwind", name: "Northwind Co", permissions: ["money-map:view"] };
   let state = {
     status: "connected",
-    account: { kind: "customer", email: "alex@northwind.example", name: "Alex Mercer" },
+    account: { kind: "customer", email: "alex@northwind.example", name: "Alex Mercer", businesses: [current] },
     businesses: [
       { businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: { communityId: "relay:wss://northwind.example.test/" } },
       { businessId: "biz_larkfield", name: "Larkfield Supply", buzzCommunity: { host: "larkfield.example.test" } },
@@ -66,7 +65,6 @@ function createUnitBridge(overrides = {}) {
   let generation = overrides.generation ?? 1;
   let listedNames = new Set(overrides.listedNames ?? ["whoami", "call_tool", "get_business_context"]);
   let origin = overrides.origin ?? "wss://northwind.example.test/";
-  let viewerKey = overrides.viewerKey ?? "a".repeat(64);
 
   const stateListeners = new Set();
   const relayListeners = new Set();
@@ -80,24 +78,21 @@ function createUnitBridge(overrides = {}) {
     return { content: [{ type: "text", text: JSON.stringify({ ok: true, tool: params.name, args: params.arguments }) }] };
   });
 
+  let visit = { current, account: state.account, origin };
   const provider = createBlack4AppProvider({
     getState: () => state,
     isConnected: () => state.status === "connected" && !signingOut && !stopped,
     getGeneration: () => generation,
     getListedNames: () => listedNames,
-    getOrigin: () => origin,
-    getViewerKey: () => viewerKey,
-    communityHostOf: communityHost,
     subscribeState: (fn) => { stateListeners.add(fn); return () => stateListeners.delete(fn); },
-    subscribeRelay: (fn) => { relayListeners.add(fn); return () => relayListeners.delete(fn); },
+    subscribeWorkspace: (fn) => { relayListeners.add(fn); return () => relayListeners.delete(fn); },
     invokeRequest,
     formatCall: (name, args) => ({ name, arguments: args, _meta: { "ai.black4/buzz-action": "person" } }),
     unwrapAnswer: readAnswer,
     readTimeoutMs: 15_000,
     writeTimeoutMs: 45_000,
     SignInPrompt: MockSignInPrompt,
-    getWorkspaceVisit: overrides.getWorkspaceVisit,
-    getWorkspaceBusinessId: overrides.getWorkspaceBusinessId,
+    getWorkspaceVisit: overrides.getWorkspaceVisit ?? (() => visit),
     openWorkspaceTarget: overrides.openWorkspaceTarget ?? ((target) => { navCalls.push(target); return true; }),
     onDispose: (fn) => { disposeCleanup = fn; },
   });
@@ -119,10 +114,7 @@ function createUnitBridge(overrides = {}) {
     setListedNames(names) { listedNames = new Set(names); },
     setOrigin(next) {
       origin = next;
-      for (const fn of [...relayListeners]) fn();
-    },
-    setViewerKey(next) {
-      viewerKey = next;
+      visit = { ...visit, origin };
       for (const fn of [...relayListeners]) fn();
     },
     emitRelayWithoutChange() {
@@ -134,7 +126,7 @@ function createUnitBridge(overrides = {}) {
 
 // ---- Unit tests for createBlack4AppProvider --------------------------------
 
-test("app-bridge: validates pluginId and version, supports multiple simultaneous plugins with independent dispose", async () => {
+test("app-bridge: validates the supported app and version, and disposes handles independently", async () => {
   const env = createUnitBridge();
 
   assert.equal(Object.isFrozen(env.provider), true);
@@ -156,18 +148,19 @@ test("app-bridge: validates pluginId and version, supports multiple simultaneous
   assert.throws(() => env.provider.attach({ pluginId: "ai.black4.money-map", version: 2 }), /version/i);
 
   const moneyMap = env.provider.attach({ pluginId: "ai.black4.money-map" });
-  const growthStudio = env.provider.attach({ pluginId: "ai.black4.growth-studio", version: 1 });
+  assert.throws(() => env.provider.attach({ pluginId: "unknown.app" }), /Unsupported/);
+  const secondHandle = env.provider.attach({ pluginId: "ai.black4.money-map", version: 1 });
   assert.equal(Object.isFrozen(moneyMap), true);
-  assert.equal(Object.isFrozen(growthStudio), true);
+  assert.equal(Object.isFrozen(secondHandle), true);
   assert.equal(moneyMap.active(), true);
-  assert.equal(growthStudio.active(), true);
+  assert.equal(secondHandle.active(), true);
   assert.equal(moneyMap.SignInPrompt, env.MockSignInPrompt);
-  assert.equal(growthStudio.SignInPrompt, env.MockSignInPrompt);
+  assert.equal(secondHandle.SignInPrompt, env.MockSignInPrompt);
 
   let moneyHits = 0;
   let growthHits = 0;
   const offMoney = moneyMap.subscribe(() => { moneyHits += 1; });
-  const offGrowth = growthStudio.subscribe(() => { growthHits += 1; });
+  const offGrowth = secondHandle.subscribe(() => { growthHits += 1; });
   assert.equal(env.stateListeners.size, 1);
   assert.equal(env.relayListeners.size, 1);
 
@@ -175,11 +168,11 @@ test("app-bridge: validates pluginId and version, supports multiple simultaneous
   assert.equal(moneyHits, 1);
   assert.equal(growthHits, 1);
 
-  // Disposing moneyMap leaves growthStudio completely intact.
+  // Disposing one handle leaves the other attached.
   moneyMap.dispose();
   moneyMap.dispose(); // idempotent
   assert.equal(moneyMap.active(), false);
-  assert.equal(growthStudio.active(), true);
+  assert.equal(secondHandle.active(), true);
   await assert.rejects(() => moneyMap.call("get_money_map", { businessId: "biz_larkfield" }), { code: "offline" });
   assert.equal(moneyMap.openWorkspace({ businessId: "biz_larkfield", tab: "tools" }), false);
 
@@ -193,15 +186,16 @@ test("app-bridge: validates pluginId and version, supports multiple simultaneous
   offLate();
   offMoney();
 
-  // growthStudio still makes MCP calls cleanly.
-  const res = await growthStudio.call("get_growth_brief", { businessId: "biz_northwind" });
+  // secondHandle still makes MCP calls cleanly.
+  assert.equal(moneyMap.snapshot().activeBusinessId, null);
+  const res = await secondHandle.call("get_money_map", { businessId: "biz_northwind" });
   assert.equal(res.ok, true);
 
   // Unsubscribing/disposing last plugin cleans up Core state & relay listeners.
   offGrowth();
   assert.equal(env.stateListeners.size, 0);
   assert.equal(env.relayListeners.size, 0);
-  growthStudio.dispose();
+  secondHandle.dispose();
 });
 
 test("app-bridge: memoized snapshot() is stable for useSyncExternalStore and resolves activeBusinessId cleanly", () => {
@@ -216,74 +210,20 @@ test("app-bridge: memoized snapshot() is stable for useSyncExternalStore and res
   assert.equal(Object.isFrozen(s1.businesses), true);
   assert.equal(Object.isFrozen(s1.businesses[0]), true);
 
-  assert.deepEqual(s1, {
-    status: "connected",
-    account: { kind: "customer", email: "alex@northwind.example", name: "Alex Mercer" },
-    businesses: [
-      { businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: { communityId: "relay:wss://northwind.example.test/" } },
-      { businessId: "biz_larkfield", name: "Larkfield Supply", buzzCommunity: { host: "larkfield.example.test" } },
-    ],
-    activeBusinessId: "biz_northwind",
-    activeBusinessName: "Northwind Co",
-    origin: "wss://northwind.example.test/",
-    viewerKey: "a".repeat(64),
-  });
-
-  // Unrelated state updates (e.g. log or cloned identical businesses) keep the exact snapshot reference.
-  env.setState({
-    log: ["connected"],
-    businesses: [
-      { businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: { communityId: "relay:wss://northwind.example.test/" } },
-      { businessId: "biz_larkfield", name: "Larkfield Supply", buzzCommunity: { host: "larkfield.example.test" } },
-    ],
-  });
-  assert.strictEqual(handle.snapshot(), s1, "structurally identical state keeps snapshot reference");
-
-  // Noisy relay emission without origin/viewer change does not spam listeners.
+  assert.deepEqual(s1.account, { name: "Alex Mercer" });
+  assert.deepEqual(s1.businesses, [{ businessId: "biz_northwind", name: "Northwind Co" }]);
+  assert.equal(s1.activeBusinessId, "biz_northwind");
+  assert.equal(s1.viewerKey, null);
+  env.setState({ log: ["connected"] });
+  assert.strictEqual(handle.snapshot(), s1);
   let hits = 0;
   handle.subscribe(() => { hits += 1; });
   env.emitRelayWithoutChange();
   assert.equal(hits, 0);
-
-  // Community switch notifies listener and resolves matching business by host.
-  env.setOrigin("wss://larkfield.example.test/");
+  env.setState({ account: { kind: "staff" } });
   assert.equal(hits, 1);
-  const s3 = handle.snapshot();
-  assert.notStrictEqual(s3, s1);
-  assert.equal(s3.activeBusinessId, "biz_larkfield");
-  assert.equal(s3.activeBusinessName, "Larkfield Supply");
-  assert.equal(s3.origin, "wss://larkfield.example.test/");
-
-  // Unmatched origin with multiple businesses yields null activeBusinessId.
-  env.setOrigin("wss://internal.example.test/");
-  assert.equal(hits, 2);
-  assert.equal(handle.snapshot().activeBusinessId, null);
-  assert.equal(handle.snapshot().activeBusinessName, null);
-
-  // Ambiguous duplicate host across 2 active businesses never guesses.
-  env.setState({
-    businesses: [
-      { businessId: "biz_a", name: "Alpha", buzzCommunity: { host: "shared.example.test" } },
-      { businessId: "biz_b", name: "Beta", buzzCommunity: { communityId: "relay:wss://shared.example.test/" } },
-    ],
-  });
-  env.setOrigin("wss://shared.example.test/");
-  assert.equal(handle.snapshot().activeBusinessId, null);
-  assert.equal(handle.snapshot().activeBusinessName, null);
-
-  // Single active business fallback (ignoring retired businesses) and `id` fallback when `businessId` missing.
-  env.setState({
-    businesses: [
-      { id: "biz_solo" },
-      { businessId: "biz_old", name: "Old Co", status: "retired", buzzCommunity: { host: "shared.example.test" } },
-    ],
-  });
-  const sSolo = handle.snapshot();
-  assert.equal(sSolo.activeBusinessId, "biz_solo");
-  assert.equal(sSolo.activeBusinessName, "biz_solo");
-  assert.equal(sSolo.businesses[0].businessId, "biz_solo");
-  assert.equal(sSolo.businesses[0].name, "biz_solo");
-
+  assert.deepEqual(handle.snapshot().businesses, []);
+  assert.equal(handle.snapshot().account, null);
   handle.dispose();
 });
 
@@ -296,7 +236,7 @@ test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps read
   const env = createUnitBridge({
     state: { account },
     getWorkspaceVisit: () => visit,
-    listedNames: ["whoami", "call_tool", "get_business_context"],
+    listedNames: ["whoami", "call_tool", "get_money_map"],
     invokeRequest: async (method, params, opts) => {
       env.mcpCalls.push({ method, params, opts });
       if (nextResponse === "pending") {
@@ -311,13 +251,14 @@ test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps read
 
   // 1. Direct call when tool is in listedNames.
   nextResponse = { content: [{ type: "text", text: JSON.stringify({ businessId: "biz_northwind", docs: [] }) }] };
-  const direct = await handle.call("get_business_context", { businessId: "biz_northwind" });
+  const direct = await handle.call("get_money_map", { businessId: "biz_northwind" });
   assert.deepEqual(direct, { businessId: "biz_northwind", docs: [] });
-  assert.equal(env.mcpCalls.at(-1).params.name, "get_business_context");
+  assert.equal(env.mcpCalls.at(-1).params.name, "get_money_map");
   assert.deepEqual(env.mcpCalls.at(-1).params.arguments, { businessId: "biz_northwind" });
   assert.deepEqual(env.mcpCalls.at(-1).params._meta, { "ai.black4/buzz-action": "person" });
   assert.equal(env.mcpCalls.at(-1).opts.timeoutMs, 15_000);
 
+  env.setListedNames(["call_tool"]);
   // 2. Fallback via call_tool when tool is outside CORE_TOOLS (e.g. get_money_map / update_money_map).
   nextResponse = { content: [{ type: "text", text: JSON.stringify({ nodes: [{ id: "n1" }], edges: [] }) }] };
   const moneyMap = await handle.call("get_money_map", { businessId: "biz_northwind" });
@@ -368,7 +309,7 @@ test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps read
   handle.dispose();
 });
 
-test("app-bridge: blocklist rejects every blocked tool, delete_*, case variants, and invalid names", async () => {
+test("app-bridge: allows only the two supported operation names", async () => {
   const env = createUnitBridge();
   const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
 
@@ -393,6 +334,9 @@ test("app-bridge: blocklist rejects every blocked tool, delete_*, case variants,
     "Set_Customer_Role",
     "sign_hardware_request",
     "renew_signin",
+    "get_business_context",
+    "get_future_tool",
+    "GET_MONEY_MAP",
     "delete_money_map",
     "DELETE_NODE",
     "delete_business",
@@ -414,9 +358,6 @@ test("app-bridge: blocklist rejects every blocked tool, delete_*, case variants,
     });
   }
   assert.equal(env.mcpCalls.length, 0, "blocked tools never reach MCP");
-  assert.ok(BLACK4_APP_BLOCKED_TOOLS.has("call_provider_mcp"));
-  assert.ok(BLACK4_APP_BLOCKED_TOOLS.has("treg_call"));
-  assert.ok(BLACK4_APP_BLOCKED_TOOLS.has("decide_review_item"));
   assert.equal(isBlack4AppToolAllowed("get_money_map"), true);
   assert.equal(isBlack4AppToolAllowed("update_money_map"), true);
 
@@ -450,7 +391,7 @@ test("app-bridge: sign-out, stop, and provider teardown invalidate active() and 
     businesses: [{ businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: null }],
   });
   assert.equal(handle.active(), true);
-  assert.equal(handle.snapshot().account.kind, "staff");
+  assert.equal(handle.snapshot().account, null);
 
   // Stopped invalidates active() and rejects call().
   env.setStopped(true);
@@ -479,17 +420,9 @@ test("app-bridge: openWorkspace resolves defaults, validates tabs, and forwards 
     extraParams: {},
   });
 
-  assert.equal(handle.openWorkspace({ businessId: "biz_larkfield", tab: "context", item: "doc_42" }), true);
-  assert.deepEqual(env.navCalls.at(-1), {
-    businessId: "biz_larkfield",
-    tab: "context",
-    params: { item: "doc_42", tab: "context", business: "biz_larkfield" },
-    extraParams: { item: "doc_42" },
-  });
-
-  // Invalid tab returns false without navigating.
+  assert.equal(handle.openWorkspace({ businessId: "biz_larkfield", tab: "context" }), false);
   assert.equal(handle.openWorkspace({ tab: "nonexistent-tab" }), false);
-  assert.equal(env.navCalls.length, 2);
+  assert.equal(env.navCalls.length, 1);
 
   handle.dispose();
 });
@@ -641,13 +574,13 @@ test("Core provides black4App for both customer and staff accounts, routes call_
     const handle = provider.attach({ pluginId: "ai.black4.money-map" });
     t.after(() => handle.dispose());
 
-    await until(() => handle.active() && handle.snapshot().businesses.length === 2, { what: `${kind} bridge connected` });
-    assert.equal(handle.snapshot().account.kind, kind);
+    await until(() => handle.active() && handle.snapshot().businesses.length === 1, { what: `${kind} bridge connected` });
+    assert.equal(handle.snapshot().account.name, `${kind} User`);
     assert.equal(handle.snapshot().account.businessPermissions, undefined);
     await assert.rejects(handle.call("update_money_map", { businessId: "biz_northwind" }), { code: "forbidden" });
     assert.equal(handle.snapshot().activeBusinessId, "biz_northwind");
     assert.equal(handle.snapshot().activeBusinessName, "Northwind Co");
-    assert.equal(handle.snapshot().viewerKey, "b".repeat(64));
+    assert.equal(handle.snapshot().viewerKey, null);
     assert.equal(typeof handle.SignInPrompt, "function");
 
     // Non-CORE_TOOLS tool goes through call_tool and unwraps cleanly.
@@ -656,33 +589,14 @@ test("Core provides black4App for both customer and staff accounts, routes call_
     assert.equal(core.recorded.at(-1).name, "call_tool");
     assert.deepEqual(core.recorded.at(-1)._meta, { "ai.black4/buzz-action": "person" });
 
-    // CORE_TOOLS tool goes directly.
-    const ctxDoc = await handle.call("get_business_context", { businessId: "biz_northwind" });
-    assert.deepEqual(ctxDoc, { direct: true, name: "get_business_context" });
-    assert.equal(core.recorded.at(-1).name, "get_business_context");
-
-    // Community switch updates snapshot and notifies subscribers.
     let changes = 0;
     handle.subscribe(() => { changes += 1; });
     core.setOrigin("wss://larkfield.example.test/");
-    assert.equal(changes, 1);
-    assert.equal(handle.snapshot().activeBusinessId, "biz_larkfield");
-    assert.equal(handle.snapshot().activeBusinessName, "Larkfield Supply");
-
+    assert.ok(changes > 0);
+    assert.equal(handle.snapshot().activeBusinessId, null);
+    assert.deepEqual(handle.snapshot().businesses, []);
+    assert.equal(handle.openWorkspace({ tab: "tools" }), false);
     await assert.rejects(handle.call("get_money_map", { businessId: "biz_larkfield" }), { code: "forbidden" });
-
-    // openWorkspace navigates to workspace page for the active business. Tools is still for Black 4 staff only.
-    const tab = kind === "staff" ? "tools" : "jobs";
-    if (kind !== "staff") for (const held of ["tools", "team", "data", "company", "you"]) assert.equal(handle.openWorkspace({ tab: held }), false, held);
-    assert.equal(handle.openWorkspace({ tab }), true);
-    assert.equal(core.openedNav.length, 1);
-    assert.deepEqual(core.openedNav[0], {
-      version: 1,
-      kind: "page",
-      pluginId: "ai.black4",
-      pageId: "workspace",
-      route: { version: 1, params: { tab, business: "biz_larkfield" } },
-    });
 
     // Stopping Core invalidates active() and rejects subsequent calls.
     core.disposeCore();
@@ -694,7 +608,7 @@ test("Core provides black4App for both customer and staff accounts, routes call_
 test("Core openWorkspace opens side panel beside active conversation when available and omits black4App for non-Core owners", async (t) => {
   const northwind = { businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: { communityId: "relay:wss://northwind.example.test/" } };
   const core = await mountCore(t, {
-    account: { kind: "customer", email: "alex@northwind.example", name: "Alex" },
+    account: { kind: "customer", email: "alex@northwind.example", name: "Alex", businesses: [{ ...northwind, permissions: ["money-map:view"] }] },
     businesses: [northwind],
     withWorkspace: true,
     navScreen: { kind: "conversation", channelId: "chan-general", inline: "root-123" },
@@ -726,7 +640,7 @@ test("Money Map requires a current workspace and grants on that account, includi
     const account = { kind: "customer", businesses: [business] };
     let visit = null;
     const env = createUnitBridge({ state: { account }, listedNames, getWorkspaceVisit: () => visit });
-    const handle = env.provider.attach({ pluginId: "ai.black4.some-app" });
+    const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
     const denied = (name, args = { businessId }) => assert.rejects(handle.call(name, args), { code: "forbidden" });
     await denied("get_money_map");
     visit = { account, current };

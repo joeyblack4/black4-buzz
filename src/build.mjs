@@ -11,6 +11,7 @@ import { BEGIN, END } from "../kit/build.mjs";
 const sharedFleet = ["src/fleet/team.js", "src/fleet/businesses.js", "src/fleet/roster.js", "src/fleet/navigation.js"];
 export const MODULES = [
   { name: "workspace", files: [
+    "src/workspace/money-map.js",
     "src/workspace/home-model.js",
     "src/workspace/home-data.js",
     "src/workspace/home-ui.js",

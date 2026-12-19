@@ -4,7 +4,7 @@ const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
-  ["roadmap", "Roadmap", "route"],
+  ["money-map", "Money Map", "route"], ["roadmap", "Roadmap", "route"],
 ];
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
@@ -141,7 +141,35 @@ function workspaceHost(input) {
  * destinations. Future per-view rules can read the membership's permissions.
  * The separate access-management screen needs an admin. The API authorizes
  * each read and write independently. */
+// Money Map is opt-in for each business, including for administrators and
+// staff. Only the signed-in account supplies grants. Platform Control must
+// still enforce current access on every operation, including agent calls.
+export function moneyMapAccess(account, businessId) {
+  if (typeof businessId !== "string" || !businessId.trim()) return null;
+  let grants;
+  if (account?.kind === "staff") {
+    const byId = account.businessPermissions;
+    if (!byId || typeof byId !== "object" || Array.isArray(byId) || !Object.hasOwn(byId, businessId)) return null;
+    grants = byId[businessId];
+  } else {
+    if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return null;
+    const rows = account.businesses.filter(row => row?.businessId === businessId);
+    if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
+    grants = rows[0].permissions;
+  }
+  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string") || !grants.includes("money-map:view")) return null;
+  return grants.includes("money-map:edit") ? "edit" : "view";
+}
+
+function requireMoneyMapAccess(account, businessId, name) {
+  const access = moneyMapAccess(account, businessId);
+  if (!access || (name !== "get_money_map" && (name !== "update_money_map" || access !== "edit"))) {
+    throw Object.assign(new Error("You don’t have permission for this Money Map action."), { code: "forbidden" });
+  }
+}
+
 export function workspaceCanSee(account, businessId, view) {
+  if (view === "money-map") return moneyMapAccess(account, businessId) !== null;
   if (!businessId) return false;
   if (account?.kind === "staff") return true;
   if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return false;
@@ -242,6 +270,7 @@ export function workspaceCall(scope, current, invoke) {
   const stale = () => new Error("Business changed. Reopen the workspace.");
   return async (name, args = {}) => {
     if (!scope.valid(current)) throw stale();
+    if (/^(get|update)_money_map$/i.test(name)) requireMoneyMapAccess(current.account, businessId, name);
     if (name === "list_businesses") return { businesses: [current.current] };
     if (name === "update_standing_work" || name === "record_job_activity") {
       if (!jobs.has(args.standingWorkId)) throw stale();
@@ -264,6 +293,7 @@ export function workspaceCall(scope, current, invoke) {
     if (!current.staff && name === "get_context_document" && contextIsInternal(input)) throw stale();
     const result = await invoke(name, input);
     if (!scope.valid(current)) throw stale();
+    if (/^(get|update)_money_map$/i.test(name)) requireMoneyMapAccess(current.account, businessId, name);
     const data = contextUnwrap(result);
     if (data?.businessId && data.businessId !== businessId) throw stale();
     if (!current.staff && name === "get_context_document" && contextIsInternal(data)) throw stale();
@@ -599,7 +629,7 @@ export function installWorkspace(ctx, options) {
       ? h(ui.NavItem, { label, icon: h(ui.Glyph, { name: glyph }), onClick: () => launch(s, id, conversation, open) })
       : h(Row, { label, icon: h(ui.Glyph, { navigation: true, name: glyph }), destination: pageFor(id) });
     return h(React.Fragment, null,
-      limited(s) ? WORKSPACE_ROWS.map(([id, label, glyph]) =>
+      limited(s) ? WORKSPACE_ROWS.filter(([id]) => id !== "money-map").map(([id, label, glyph]) =>
         h(Row, { key: id, label, icon: h(ui.Glyph, { navigation: true, name: glyph }),
           destination: ["reviews", "reports", "roadmap"].includes(id)
             ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id) }))
@@ -640,6 +670,7 @@ export function installWorkspace(ctx, options) {
         home: homeScreens(React, work).HomeView,
         jobs: jobsScreens(React, work, { ...helpers, ...threads, openChannel: threads.openChannelBesidePanel }).JobsView,
         context: contextScreens(React, context, { ...hostUi, workStore: work, staff: s.staff, businessName: business.name }).ContextWorkspace,
+        "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId), tools: {} }),
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         team: teamTabScreens(React, team, { resolveProfile: nameOf, openAgentProfile: agents.open }).TeamTabView,
       };
@@ -722,7 +753,7 @@ export function installWorkspace(ctx, options) {
     }
     if (s.current) {
       if (!workspaceCanSee(s.account, s.current.businessId, params.tab ?? "jobs")) {
-        return h(ui.EmptyState, { title: "Only a business admin can manage access", frame: "none" });
+        return h(ui.EmptyState, { title: params.tab === "money-map" ? "Money Map is unavailable." : "Only a business admin can manage access", frame: "none" });
       }
       return h(WorkspaceContent, { key: s.id, s, params, compact });
     }
@@ -738,7 +769,7 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","money-map","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

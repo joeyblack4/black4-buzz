@@ -938,3 +938,31 @@ test("clicking Reviews from Settings restores the side panel when Buzz drops it 
   assert.equal(moved.asked.length, 0);
   assert.equal(moved.opened.length, 1);
 });
+test("Money Map opens from the workspace only in the business with a named grant", async t => {
+  const sim = harness(admin);
+  let card, page;
+  const ctx = { ...sim.ctx, pages: { register(p) { page = p; } }, effect() {},
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useRef: () => ({ current: null }), useMemo: fn => fn(), useCallback: fn => fn, useReducer: () => [0, () => {}],
+      useEffect() {}, useSyncExternalStore: (_, read) => read() } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => null,
+    call: async () => ({ businesses: [a, b] }), sections: { registerCard(c) { card = c; } } });
+  t.after(scope.dispose);
+  await tick();
+  const row = () => {
+    const rows = card.component({ Row: "row" }).children[0];
+    return rows.type(rows.props).children.find(r => r.props.key === "money-map");
+  };
+  const screen = () => page.component({ route: { params: { tab: "money-map" } }, compact: true });
+  assert.equal(page.route.validate({ tab: "money-map" }), true);
+  assert.equal(row(), undefined);
+  assert.equal(screen().props.title, "Money Map is unavailable.");
+  const staffAccount = { kind: "staff", businessPermissions: { [a.businessId]: ["money-map:view"] } };
+  sim.switchTo(a, staffAccount); await tick();
+  assert.equal(row().props.label, "Money Map");
+  const node = screen();
+  assert.equal(node.type(node.props).children[0].type.name, "MoneyMap");
+  sim.switchTo(b, staffAccount); await tick();
+  assert.equal(row(), undefined);
+  assert.equal(screen().props.title, "Money Map is unavailable.");
+});

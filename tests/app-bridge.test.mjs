@@ -96,6 +96,7 @@ function createUnitBridge(overrides = {}) {
     readTimeoutMs: 15_000,
     writeTimeoutMs: 45_000,
     SignInPrompt: MockSignInPrompt,
+    getWorkspaceVisit: overrides.getWorkspaceVisit,
     getWorkspaceBusinessId: overrides.getWorkspaceBusinessId,
     openWorkspaceTarget: overrides.openWorkspaceTarget ?? ((target) => { navCalls.push(target); return true; }),
     onDispose: (fn) => { disposeCleanup = fn; },
@@ -289,7 +290,12 @@ test("app-bridge: memoized snapshot() is stable for useSyncExternalStore and res
 test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps readAnswer, throws on isError and invalid JSON, and guards generation changes", async () => {
   let nextResponse = null;
   let pendingResolve = null;
+  const current = { businessId: "biz_northwind", permissions: ["money-map:view", "money-map:edit"] };
+  const account = { kind: "customer", businesses: [current] };
+  const visit = { account, current };
   const env = createUnitBridge({
+    state: { account },
+    getWorkspaceVisit: () => visit,
     listedNames: ["whoami", "call_tool", "get_business_context"],
     invokeRequest: async (method, params, opts) => {
       env.mcpCalls.push({ method, params, opts });
@@ -335,7 +341,7 @@ test("app-bridge: call() routes direct vs call_tool, sets timeouts, unwraps read
 
   // 4. isError throws descriptive Error.
   nextResponse = { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code: "forbidden", message: "No access to this business." } }) }] };
-  await assert.rejects(() => handle.call("get_money_map", { businessId: "biz_other" }), (err) => {
+  await assert.rejects(() => handle.call("get_money_map", { businessId: "biz_northwind" }), (err) => {
     assert.match(err.message, /No access to this business/);
     assert.equal(err.serverCode, "forbidden");
     return true;
@@ -604,7 +610,7 @@ test("Core provides black4App for both customer and staff accounts, routes call_
 
   for (const kind of ["customer", "staff"]) {
     const core = await mountCore(t, {
-      account: { kind, email: `${kind}@northwind.example`, name: `${kind} User`, businesses: [northwind, larkfield] },
+      account: { kind, email: `${kind}@northwind.example`, name: `${kind} User`, businesses: [{ ...northwind, permissions: ["money-map:view"] }, larkfield] },
       businesses: [northwind, larkfield],
       initialOrigin: "wss://northwind.example.test/",
       withWorkspace: true,
@@ -690,4 +696,48 @@ test("Core openWorkspace opens side panel beside active conversation when availa
     signedIn: false,
   });
   assert.equal(other.services.get("black4App"), undefined);
+});
+
+test("Money Map requires a current workspace and grants on that account, including through call_tool", async () => {
+  const businessId = "biz_northwind";
+  const current = { businessId, permissions: ["money-map:view", "money-map:edit"] };
+  for (const listedNames of [["call_tool"], ["get_money_map", "update_money_map"]]) {
+    const business = { businessId, admin: true, permissions: ["business:view", "work:request"] };
+    const account = { kind: "customer", businesses: [business] };
+    let visit = null;
+    const env = createUnitBridge({ state: { account }, listedNames, getWorkspaceVisit: () => visit });
+    const handle = env.provider.attach({ pluginId: "ai.black4.some-app" });
+    const denied = (name, args = { businessId }) => assert.rejects(handle.call(name, args), { code: "forbidden" });
+    await denied("get_money_map");
+    visit = { account, current };
+    await denied("get_money_map");
+    await denied("update_money_map");
+    business.permissions = ["money-map:view"];
+    await denied("get_money_map", { businessId: "biz_larkfield" });
+    await denied("get_money_map", {});
+    await denied("update_money_map");
+    assert.equal(env.mcpCalls.length, 0);
+    await handle.call("get_money_map", { businessId });
+    assert.equal(env.mcpCalls.length, 1);
+    const pending = handle.call("get_money_map", { businessId });
+    visit = { account, current };
+    await assert.rejects(pending, { code: "forbidden" });
+    const revoked = handle.call("get_money_map", { businessId });
+    business.permissions = [];
+    await assert.rejects(revoked, { code: "forbidden" });
+    handle.dispose();
+  }
+});
+
+test("Money Map discards a response for another business", async () => {
+  const current = { businessId: "biz_northwind", permissions: ["money-map:view"] };
+  const account = { kind: "customer", businesses: [current] };
+  const visit = { account, current };
+  const env = createUnitBridge({
+    state: { account }, getWorkspaceVisit: () => visit,
+    invokeRequest: async () => ({ structuredContent: { data: { businessId: "biz_larkfield" } } }),
+  });
+  const handle = env.provider.attach({ pluginId: "ai.black4.money-map" });
+  await assert.rejects(handle.call("get_money_map", { businessId: current.businessId }), { code: "forbidden" });
+  handle.dispose();
 });

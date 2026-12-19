@@ -1614,9 +1614,11 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     if (!canDecide(review, item)) return null;
     const note = String(feedback ?? "").trim().slice(0, 8000);
     if (verdict !== "approved" && !note) return null;
-    const wakeOrigin = item.producer?.verified?.agentKey === true
-      ? { agent: item.producer.agentKey, root: item.threadId, executor: item.executorAgent ?? review.executorAgent,
-          buzz: item.buzz ?? review.buzz }
+    // Whom to tell. Most reviews have no thread recorded, customers are never sent one, and an agent that
+    // publishes through a person's sign-in has no verified key: the waker settles those from the posts it saw.
+    const wakeOrigin = item.producer
+      ? { agent: item.producer.verified?.agentKey === true ? item.producer.agentKey : null, name: item.producer.agent ?? null,
+          root: item.threadId, executor: item.executorAgent ?? review.executorAgent, buzz: item.buzz ?? review.buzz }
       : null;
     const receipt = { id, wakeOrigin, state: "pending", verdict, feedback: note, businessId: review.businessId, businessName: review.businessName, assetId: review.assetId,
       key: item.key, version: item.version, title: item.card?.question || item.title, deadline: now() + undoMs, message: "" };

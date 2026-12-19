@@ -794,7 +794,7 @@ function reviewScreens(React, store, bridge) {
       h(Actions, { key: "controls" },
         h(Reviewer, { key: "reviewer", review, item }),
         onOpenBeside ? h(IconButton, { key: "beside", label: "Open beside the chat", glyph: "columns", onClick: onOpenBeside }) : null,
-        onOpenFull ? h(IconButton, { key: "full-view", label: "Full view", glyph: "expand", onClick: onOpenFull }) : null,
+        onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onOpenFull }, "Full view") : null,
         h(IconButton, { key: "collapse", label: "Collapse", glyph: "up", onClick: () => { setCompose(null); setManualExpanded(false); } })),
     ];
     return h(DecisionCard, {

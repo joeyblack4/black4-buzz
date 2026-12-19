@@ -354,7 +354,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const [local, setLocal] = React.useState(() => workspaceParams?.asset
       ? { businessId: locked, assetId: workspaceParams.asset, itemKey: workspaceParams.item } : stillWaiting(lastOpen.get(locked)));
     if (locked && local) lastOpen.set(locked, local);
-    const current = locked ? { ...shared, filter: locked, entry: local, focus: !!local && shared.focus } : shared;
+    // Inside a business too: a link to one decision, or Full view from the panel, opens it across the whole page.
+    const [wide, setWide] = React.useState(!!workspaceParams?.asset);
+    const setFocus = (focus) => (locked ? setWide(focus) : setView({ focus }));
+    const current = locked ? { ...shared, filter: locked, entry: local, focus: !!local && wide } : shared;
     // Opened from a sidebar row or a notification: its business, or its item.
     const params = pageNavigation?.target?.route?.params;
     React.useEffect(() => {
@@ -389,7 +392,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const openEntry = entry => { setEntry(entry); setOpened(true); };
     const pastList = usePast(lane, current.filter, shared.past, link.status === "connected");
     const step = useStepping(current.entry, openEntry, current.filter, current.assignee, lane, null, pastList.entries);
-    const toggleList = () => { setOpened(false); setView({ focus: !focused }); };
+    const toggleList = () => { setOpened(false); setFocus(!focused); };
     surface = { kind: "page", hasEntry: !!current.entry, toggleList, next: step.next, previous: step.previous };
     React.useEffect(() => () => { surface = null; surfaceFocused = false; }, []);
     const order = work.order;
@@ -439,8 +442,8 @@ function reviewsPart(ctx, bridge, services = {}) {
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
       ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bar: bulkBar,
-        accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [focused ? listToggle : null, ...accountActions(link, true, true)],
-        onBack: narrow ? () => { setOpened(false); setView({ focus: false }); } : null })
+        accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [listToggle, ...accountActions(link, true, true)],
+        onBack: narrow ? () => { setOpened(false); setFocus(false); } : null })
       : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
     const headerBadge = link.status === "connected" && queue && !work.waiting
       ? (waitingCount > 0
@@ -502,7 +505,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const onLane = relist(setLane);
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
-    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: accountActions(link, false, true) });
+    // Opened from a chat card there is no workspace bar around this panel, so its full-page button is drawn here.
+    const widen = !workspaceBusiness && entry ? h(ui.IconButton, { key: "full-view", label: "Full view", glyph: "expand", large: true, disabled: unsaved, onClick: () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey }) }) : null;
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });

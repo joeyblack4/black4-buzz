@@ -9,7 +9,7 @@ function appsListNormalized(raw) {
 
 function appsHealthChip(app) {
   if (app?.health?.state === "failed") return { label: "Needs attention", tone: "amber" };
-  return { label: "Active", tone: "green" };
+  return { label: "Active", tone: "good" };
 }
 
 function appsRecordEntries(values) {

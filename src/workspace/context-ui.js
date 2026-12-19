@@ -748,7 +748,7 @@ function contextScreens(React, store, helpers = {}) {
         bundle
           ? h(ui.Stack, { gap: 4 },
               h(ui.StatusHeader, {
-                mark: h(ui.GlyphTile, { glyph: "robot", tone: bundle.status === "complete" ? "green" : "amber", label: "Agent bundle" }),
+                mark: h(ui.GlyphTile, { glyph: "robot", tone: bundle.status === "complete" ? "good" : "amber", label: "Agent bundle" }),
                 title: `${deliveredDocs.length} document${deliveredDocs.length === 1 ? "" : "s"} delivered`,
                 status: h(ui.SignalPill, { tone: bundle.status === "complete" ? "good" : "attention" }, bundle.status === "complete" ? "Complete" : "Incomplete"),
                 detail: bundle.status === "complete"
@@ -1142,7 +1142,7 @@ function contextScreens(React, store, helpers = {}) {
       listContent = h(ui.EmptyState, {
         glyph: "search",
         title: search.trim() ? "No matching documents" : "No documents yet",
-        description: search.trim() ? `Nothing matched "${search.trim()}".` : "Upload a file or create a document here. You can find it again by title or filename.",
+        description: search.trim() ? `Nothing matched "${search.trim()}".` : "Ask an agent in a chat to write one. It shows up here.",
         action: search.trim() ? h(ui.Button, { variant: "subtle", onClick: () => onSearch("") }, "Clear search") : null,
         frame: "none",
       });

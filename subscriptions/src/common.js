@@ -572,13 +572,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
   // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
-  // Black 4's brand guide: paper, ink, and one accent, felt green. Blue belongs to bricks and charts only.
+  // Black 4's brand guide: paper and ink, blue for what went well or is done (with bricks and charts), and felt green as a quiet accent.
   const FELT = "#2d7a58", BRICK_BLUE = "#2f6fd0";
   const TINT = {
     cyan: "var(--text-secondary)",
     amber: "var(--text-standard)",
     violet: "var(--text-secondary)",
     teal: FELT,
+    good: BRICK_BLUE,
     magenta: "var(--text-standard)",
   };
   const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
@@ -713,7 +714,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TonePill = ({ tone = "neutral", dot = false, size = "sm", active = false, srSuffix, onClick, disabled = false, loading = false, title, "aria-label": ariaLabel, children }) => {
     const solid = active && TINT[tone];
     const surface = solid
-      ? { background: TINT[tone], color: TINT[tone] === FELT ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
+      ? { background: TINT[tone], color: TINT[tone] === FELT || TINT[tone] === BRICK_BLUE ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
       : tintSurface(tone);
     const md = size === "md";
     const shared = {
@@ -916,9 +917,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Buzz's categorical tints (tokens.css: a step-3 surface under step-12
    * text, with a step-11 mark), the tones a chip, a glyph tile or a flow's
    * dot takes. Anything else draws the default. */
-  // Felt green is the only hue a word or tile carries; every other tone is ink, told apart by its icon and words.
+  // `good` is blue: done, on, shipped. `green` is the accent and says nothing about state. Every other tone is ink, told apart by its icon and words.
   const INK = { background: "var(--surface-inset)", color: "var(--text-standard)", mark: "var(--text-standard)" };
   const CATEGORICAL = {
+    good: { background: `color-mix(in srgb, ${BRICK_BLUE} 14%, var(--surface-panel))`, color: `color-mix(in srgb, ${BRICK_BLUE} 72%, var(--text-standard))`, mark: `color-mix(in srgb, ${BRICK_BLUE} 82%, var(--text-standard))` },
     green: { background: `color-mix(in srgb, ${FELT} 14%, var(--surface-panel))`, color: `color-mix(in srgb, ${FELT} 72%, var(--text-standard))`, mark: `color-mix(in srgb, ${FELT} 82%, var(--text-standard))` },
     blue: INK, amber: INK, purple: INK,
   };
@@ -2686,11 +2688,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
-  // Colour carries meaning only: green is good or current, ink needs a person, red is wrong, gray is at rest or under way.
+  // Colour carries meaning only: blue is good or current, ink needs a person, red is wrong, gray is at rest or under way.
   // Words always stand beside it, so nothing is told by colour alone.
   // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
   const SIGNAL = {
-    good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
+    good: { tone: "good", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
     moving: { ...INK, mark: "var(--text-secondary)", glyph: "refresh" }, ready: { ...INK, mark: "var(--text-secondary)", glyph: "right" },
     bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", fill: "var(--border-danger)", glyph: "alert" },
     off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
@@ -2779,7 +2781,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
   const Change = ({ change }) => {
-    const color = change.tone === "good" ? CATEGORICAL.green.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const color = change.tone === "good" ? CATEGORICAL.good.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
     const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
     return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
       h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);

@@ -29,15 +29,15 @@ const WORK_UPDATE_LABELS = Object.freeze({
 const WORK_UPDATE_TONES = Object.freeze({
   moving: "blue",
   decision: "green",
-  shipped: "green",
+  shipped: "good",
   question: "amber",
   blocker: "amber",
   note: undefined,
 });
 
 const WORK_LINK_STATUS_TONES = Object.freeze({
-  merged: "green",
-  shipped: "green",
+  merged: "good",
+  shipped: "good",
   open: "blue",
   draft: "amber",
   closed: undefined,

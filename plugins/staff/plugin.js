@@ -356,13 +356,14 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       h("span", { className: "buzz-button-label" }, icon(ICON[glyph] ?? ICON.check, large ? 18 : 16)));
 
   // ---- Semantic tint palette (light + dark adaptive via color-mix) ------------
-  // Black 4's brand guide: paper, ink, and one accent, felt green. Blue belongs to bricks and charts only.
+  // Black 4's brand guide: paper and ink, blue for what went well or is done (with bricks and charts), and felt green as a quiet accent.
   const FELT = "#2d7a58", BRICK_BLUE = "#2f6fd0";
   const TINT = {
     cyan: "var(--text-secondary)",
     amber: "var(--text-standard)",
     violet: "var(--text-secondary)",
     teal: FELT,
+    good: BRICK_BLUE,
     magenta: "var(--text-standard)",
   };
   const tintDot = (tone) => (TINT[tone] ? { background: TINT[tone] } : { background: "var(--text-secondary)" });
@@ -497,7 +498,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const TonePill = ({ tone = "neutral", dot = false, size = "sm", active = false, srSuffix, onClick, disabled = false, loading = false, title, "aria-label": ariaLabel, children }) => {
     const solid = active && TINT[tone];
     const surface = solid
-      ? { background: TINT[tone], color: TINT[tone] === FELT ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
+      ? { background: TINT[tone], color: TINT[tone] === FELT || TINT[tone] === BRICK_BLUE ? "#ffffff" : "var(--surface-panel)", border: `1px solid ${TINT[tone]}` }
       : tintSurface(tone);
     const md = size === "md";
     const shared = {
@@ -700,9 +701,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Buzz's categorical tints (tokens.css: a step-3 surface under step-12
    * text, with a step-11 mark), the tones a chip, a glyph tile or a flow's
    * dot takes. Anything else draws the default. */
-  // Felt green is the only hue a word or tile carries; every other tone is ink, told apart by its icon and words.
+  // `good` is blue: done, on, shipped. `green` is the accent and says nothing about state. Every other tone is ink, told apart by its icon and words.
   const INK = { background: "var(--surface-inset)", color: "var(--text-standard)", mark: "var(--text-standard)" };
   const CATEGORICAL = {
+    good: { background: `color-mix(in srgb, ${BRICK_BLUE} 14%, var(--surface-panel))`, color: `color-mix(in srgb, ${BRICK_BLUE} 72%, var(--text-standard))`, mark: `color-mix(in srgb, ${BRICK_BLUE} 82%, var(--text-standard))` },
     green: { background: `color-mix(in srgb, ${FELT} 14%, var(--surface-panel))`, color: `color-mix(in srgb, ${FELT} 72%, var(--text-standard))`, mark: `color-mix(in srgb, ${FELT} 82%, var(--text-standard))` },
     blue: INK, amber: INK, purple: INK,
   };
@@ -2470,11 +2472,11 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   };
 
   // ---- Figures and status at a glance (Data first; every Black 4 screen can use them) ----
-  // Colour carries meaning only: green is good or current, ink needs a person, red is wrong, gray is at rest or under way.
+  // Colour carries meaning only: blue is good or current, ink needs a person, red is wrong, gray is at rest or under way.
   // Words always stand beside it, so nothing is told by colour alone.
   // `fill`: for a solid bar or badge, where the text red is too pale in dark mode.
   const SIGNAL = {
-    good: { tone: "green", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
+    good: { tone: "good", glyph: "circleCheck" }, attention: { tone: "amber", glyph: "alert" },
     moving: { ...INK, mark: "var(--text-secondary)", glyph: "refresh" }, ready: { ...INK, mark: "var(--text-secondary)", glyph: "right" },
     bad: { background: "var(--affordance-danger)", color: "var(--text-danger)", mark: "var(--text-danger)", fill: "var(--border-danger)", glyph: "alert" },
     off: { background: "var(--surface-inset)", color: "var(--text-secondary)", mark: "var(--text-secondary)", glyph: "minus" },
@@ -2563,7 +2565,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
 
   /** A change against an earlier period: the arrow is the direction, the colour whether that's good. */
   const Change = ({ change }) => {
-    const color = change.tone === "good" ? CATEGORICAL.green.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
+    const color = change.tone === "good" ? CATEGORICAL.good.mark : change.tone === "bad" ? "var(--text-danger)" : "var(--text-secondary)";
     const way = { up: "Up ", down: "Down " }[change.direction] ?? "";
     return h("span", { role: "img", "aria-label": `${way}${change.text}`, className: "text-label-sm whitespace-nowrap", style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)", color } },
       h("span", { "aria-hidden": true, style: { display: "grid" } }, icon(ICON[change.direction === "up" ? "up" : change.direction === "down" ? "down" : "minus"], 14)), change.text);
@@ -9464,7 +9466,7 @@ const COLUMNS = [
   { id: "now", label: "Now", glyph: "circleDot", tone: "cyan" },
   { id: "next", label: "Next", glyph: "arrowRight", tone: "amber" },
   { id: "later", label: "Later", glyph: "clock", tone: "violet" },
-  { id: "done", label: "Done", glyph: "circleCheck", tone: "teal" },
+  { id: "done", label: "Done", glyph: "circleCheck", tone: "good" },
 ];
 const STAFF_FILTERS = [
   { value: "all", label: "All" },
@@ -9527,17 +9529,18 @@ const ROADMAP_PAGE = 150;
 /** One page of tickets from `offset`, asked for in smaller pieces when it's too much for one answer. `read(offset, limit)` asks once.
  * `held.size` remembers what fitted, so the next read doesn't start by being refused again. */
 async function readRoadmapPage(read, offset = 0, held = {}, want = ROADMAP_PAGE) {
-  let size = Math.min(held.size ?? want, want), answer = null;
+  let size = Math.min(held.size ?? want, want), answer = null, passed = 0;
   const items = [];
-  while (items.length < want) {
+  while (passed < want) {
     let next;
-    try { next = await read(offset + items.length, Math.min(size, want - items.length)); } catch (error) {
+    try { next = await read(offset + passed, Math.min(size, want - passed)); } catch (error) {
       if (!tooLarge(error) || size <= 5) throw error;
       size = held.size = Math.max(5, Math.floor(size / 2));
       continue;
     }
     const rows = next?.items ?? [];
     answer = next;
+    passed += rows.length; // a ticket added meanwhile shifts the list, so count what was read, not what was new
     items.push(...rows.filter((row) => !items.some((kept) => kept.id === row.id)));
     if (!next?.hasMore || !rows.length) break;
   }
@@ -10572,7 +10575,7 @@ function apply(ctx, mountWorkspace = null) {
 
   function cardMeta(card, session, demandCount = 0) {
     const items = [];
-    if (card.shippedAt) items.push(h(ui.TonePill, { key: "shipped", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`));
+    if (card.shippedAt) items.push(h(ui.TonePill, { key: "shipped", tone: "good" }, `Shipped ${formatShortDate(card.shippedAt)}`));
     if (demandCount > 0) items.push(h(ui.TonePill, {
       key: "demand", tone: "cyan", srSuffix: demandCount === 1 ? "customer" : "customers",
     }, `+${demandCount}`));
@@ -10764,9 +10767,9 @@ function apply(ctx, mountWorkspace = null) {
 
     const demandPills = [
       totalRequests > 0 && h(ui.TonePill, { key: "req", tone: "cyan" }, `+${totalRequests} ${totalRequests === 1 ? "customer request" : "customer requests"}`),
-      publishedState === "published" && h(ui.TonePill, { key: "pub", tone: "teal" }, "Published to customers"),
+      publishedState === "published" && h(ui.TonePill, { key: "pub", tone: "good" }, "Published to customers"),
       publishedState === "draft" && h(ui.TonePill, { key: "draft", tone: "amber" }, "Draft · Not published"),
-      card.shippedAt && h(ui.TonePill, { key: "ship", tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`),
+      card.shippedAt && h(ui.TonePill, { key: "ship", tone: "good" }, `Shipped ${formatShortDate(card.shippedAt)}`),
     ].filter(Boolean);
 
     const overviewBody = h(ui.PanelBody, null,
@@ -10868,9 +10871,9 @@ function apply(ctx, mountWorkspace = null) {
         {
           key: "status", label: "Status", width: "6.75rem",
           render: (card) => {
-            if (card.shippedAt) return h(ui.TonePill, { tone: "teal" }, `Shipped ${formatShortDate(card.shippedAt)}`);
+            if (card.shippedAt) return h(ui.TonePill, { tone: "good" }, `Shipped ${formatShortDate(card.shippedAt)}`);
             if (publishedIds) return publishedIds.has(card.id)
-              ? h(ui.TonePill, { tone: "teal" }, "Published")
+              ? h(ui.TonePill, { tone: "good" }, "Published")
               : ui.Caption("Draft");
             return ui.Caption(card.column === "done" ? "Done" : "Active");
           },
@@ -11008,7 +11011,7 @@ function apply(ctx, mountWorkspace = null) {
           ...done.map((card) => h(ui.BoardCard, {
             key: card.id,
             eyebrow: [
-              h(ui.TonePill, { key: "ship", tone: "teal" }, card.shippedAt ? `Shipped ${formatShortDate(card.shippedAt)}` : "Shipped"),
+              h(ui.TonePill, { key: "ship", tone: "good" }, card.shippedAt ? `Shipped ${formatShortDate(card.shippedAt)}` : "Shipped"),
               card.upvotes > 0 ? h(ui.TonePill, { key: "up", tone: "cyan" }, `+${card.upvotes}`) : null,
             ].filter(Boolean),
             title: card.title,
@@ -11308,7 +11311,7 @@ function apply(ctx, mountWorkspace = null) {
       waitText && h(ui.TonePill, { key: "wait", tone: waitingTone(item.waitingOn), dot: true }, waitText),
       item.workstream && h(ui.TonePill, { key: "ws", tone: "neutral" }, item.workstream),
       item.visibility === "internal" && h(ui.TonePill, { key: "vis", tone: "violet" }, "Black 4 internal"),
-      item.completedAt && h(ui.TonePill, { key: "done", tone: "teal" }, `Done ${formatShortDate(item.completedAt)}`),
+      item.completedAt && h(ui.TonePill, { key: "done", tone: "good" }, `Done ${formatShortDate(item.completedAt)}`),
     ].filter(Boolean);
 
     const body = h(ui.PanelBody, null,
@@ -12468,7 +12471,7 @@ function apply(ctx, mountWorkspace = null) {
         }));
     }
 
-    const publishTone = hasUnpublished ? "amber" : publishedMeta?.publication ? "teal" : "neutral";
+    const publishTone = hasUnpublished ? "amber" : publishedMeta?.publication ? "good" : "neutral";
     const publishText = hasUnpublished ? "Publish · Unsaved" : publishedMeta?.publication ? "Published" : "Publish";
 
     const header = h(ui.PanelHeader, {

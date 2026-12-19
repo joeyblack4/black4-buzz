@@ -63,6 +63,10 @@ repository keeps.
    update, with no file names or code terms. Write "Nothing you'll notice"
    when nothing visible changes. These lines become the "what's new" summary
    in the staging plugin update prompt, which links each line to its PR.
+   Fill in its **Website:** line too. black4.ai's feature carousel is built
+   from these lines once customers have the change, so a new feature gets its
+   card without anyone editing the site. Use `Website: none` for work customers
+   won't notice. No customer names.
    Write the rest of the PR so a teammate who isn't a developer can open it
    and quickly see what changed, why, and how to try it. If a screen changed,
    add a screenshot when you check staging.

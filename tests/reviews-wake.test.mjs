@@ -236,7 +236,7 @@ const reviewAs = (over) => () => { const review = bakery(); review.items = revie
 
 test("local saves and cross-device decisions use a recorded item or Buzz thread", async () => {
   for (const [label, over] of Object.entries(asLive)) {
-    const here = rig({ reviewOf: reviewAs(over) });
+    const here = rig({ agents: [{ name: "Crumb Agent", pubkey: AGENT, owner: OWNER }], reviewOf: reviewAs(over) });
     here.waker.note({ assetId: "rv_bakery" }, posted());
     await here.decide("hero");
     await here.finish();
@@ -254,7 +254,7 @@ test("local saves and cross-device decisions use a recorded item or Buzz thread"
 
 test("deciding from the Reviews list wakes your own agent when its conversation hasn't been opened since Buzz started", async () => {
   for (const [label, over] of Object.entries({ "everything recorded": {}, ...asLive })) {
-    const list = rig({ reviewOf: reviewAs(over) }); // nothing noted: no chat message has been on screen
+    const list = rig({ agents: [{ name: "Crumb Agent", pubkey: AGENT, owner: OWNER }], reviewOf: reviewAs(over) }); // nothing noted: no chat message has been on screen
     await list.decide("hero");
     await list.finish();
     const hasItemRoot = !Object.hasOwn(over, "threadId");
@@ -981,4 +981,48 @@ test("another agent starting first cannot consume the named agent's notification
   await r.advance(1500);
   assert.deepEqual(r.wakes.map(wake => wake.key), [AGENT]);
   assert.equal(r.cursor(), 7);
+});
+
+test("a reshare cannot stand in for a stopped, missing, or ambiguous local publisher", async () => {
+  const member = (pubkey, name) => ({ pubkey, name, owner: OWNER });
+  const active = member(AGENT, "Alpine");
+  for (const [label, name, agents] of [
+    ["stopped", "Original", [active, member(OTHER, "Original")]],
+    ["unknown", "Original", [active]],
+    ["unnamed", null, [active]],
+    ["duplicate", "Alpine", [active, member(OTHER, " alpine ")]],
+    ["duplicate reversed", "Alpine", [member(OTHER, " alpine "), active]],
+  ]) {
+    const producer = { agent: name, agentKey: null, verified: { agentKey: false } };
+    const r = rig({ agents, reviewOf: reviewAs({ producer }), feed: () => page([heard(7, {
+      buzz: { channel: "chan-ads", root: ROOT, agent: null }, producerAgent: name, executorAgent: "Alpine",
+    })]) });
+    r.waker.note({ assetId: "rv_bakery" }, posted(AGENT));
+    await r.decide("hero", "changes_requested", "A private note");
+    await r.finish();
+    assert.equal(r.store.receipts()[0].state, "saved");
+    assert.deepEqual(r.wakes, [], label);
+    r.seed(6);
+    await r.reader.poll();
+    await r.advance(1500);
+    assert.deepEqual(r.wakes, [], label + " via feed");
+  }
+});
+
+test("a local name match is checked again at handoff and carries no private decision details", async () => {
+  for (const duplicate of [false, true]) {
+    const agents = [{ pubkey: AGENT, owner: OWNER, name: "Crumb Agent" }];
+    const r = rig({ agents, reviewOf: reviewAs(asLive["no verified key"]) });
+    r.waker.note({ assetId: "rv_bakery" }, posted());
+    await r.decide("hero", "changes_requested", "A private note");
+    await r.advance(REVIEW_UNDO_MS);
+    if (duplicate) agents.push({ pubkey: OTHER, owner: OWNER, name: "Crumb Agent" });
+    await r.advance(1500);
+    assert.equal(r.wakes.length, duplicate ? 0 : 1);
+    if (!duplicate) {
+      assert.equal(r.wakes[0].key, AGENT);
+      assert.match(r.wakes[0].text, /review_inbox/);
+      assert.doesNotMatch(r.wakes[0].text, /Pat|private note|Change the hero|rv_bakery|Crumb|asked for changes/);
+    }
+  }
 });

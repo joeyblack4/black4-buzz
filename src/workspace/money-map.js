@@ -185,7 +185,7 @@ const MAP_MARKS = {
 // Keep the original map's stage geometry and nested ports. IDs of forms and
 // workflows are scoped to the parent since separate tools may reuse an ID.
 const MAP_STATES = { live: "Live", attention: "Attention", risk: "At risk", planned: "Planned", staged: "Staged", retiring: "Retiring" };
-const MAP_DOTS = { live: "#22b573", attention: "#e5a223", risk: "#ef5454", planned: "#94a3b8", staged: "#8975f9", retiring: "#f97316" };
+const MAP_DOTS = { live: "var(--icon-categorical-green)", attention: "var(--text-standard)", risk: "var(--text-danger)", planned: "var(--text-subtle)", staged: "var(--text-secondary)", retiring: "var(--text-secondary)" };
 const mapMark = id => Object.hasOwn(MAP_MARKS, id) ? MAP_MARKS[id] : null;
 const mapPort = (id, child) => JSON.stringify([id, child]);
 const mapTool = n => n.toolLabel || mapMark(n.tool)?.name || n.tool;
@@ -254,7 +254,7 @@ export function moneyMapScreen(React, call, { access, tools, data, loading }) {
   const button = (text, onClick, props) => h(ui.Button, { size: "sm", variant: "outline", onClick, ...props }, text);
   const label = node => Object.hasOwn(MAP_STATES, node.status) ? MAP_STATES[node.status] : "Unknown";
   const trim = (value, size) => value?.length > size ? value.slice(0, size - 1) + "…" : value;
-  const ink = "var(--text-standard)", muted = "var(--text-secondary)", accent = "var(--icon-categorical-blue)";
+  const ink = "var(--text-standard)", muted = "var(--text-secondary)", accent = "var(--text-standard)";
   const panel = "var(--surface-panel)", inset = "var(--surface-inset)", border = "var(--border-standard)";
   const text = (x, y, value, size = 12, weight = 400, fill = muted, extra) =>
     h("text", { x, y, fontSize: size, fontWeight: weight, fill, ...extra }, value);
@@ -535,6 +535,7 @@ export function moneyMapScreen(React, call, { access, tools, data, loading }) {
     const change = (set, value) => { if (!blocked) { choose(null); set(value); setCamera(null); } };
     return h(React.Fragment, null,
       h(ui.Toolbar, null,
+        ui.Caption("by Black 4"),
         maps.size > 1 ? h(ui.Native, { label: "Map", value: map.mapKey, disabled: blocked,
           options: [...maps].map(([id, label]) => ({ id, label })), onChange: id => { choose(null); clear(); expand(new Map()); setKey(id); reloadMap(); } }) : null,
         narrow ? h(ui.Native, { label: "Map view", value: filter, disabled: blocked, onChange: mode => change(setFilter, mode),

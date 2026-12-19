@@ -6,6 +6,7 @@ export const inject = ["react", "navigation"];
 export const QA_SETTINGS_CARD = "plugin-qa";
 
 export function apply(ctx, { policy = createQaPolicy() } = {}) {
+  bindBuzzUi(ctx);
   const React = ctx.react;
   const ui = buzzUi(React);
   const Settings = qaSettingsCard(React, ui, policy);

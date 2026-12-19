@@ -8,6 +8,8 @@ directory=${3:?Supply a temporary download directory}
 case "$channel" in
   staging) branch=staging; stage="staging-$target" ;;
   production) branch=stable; stage="staging-$target" ;;
+  feature-preview) branch=feature-preview; stage="feature-$target" ;;
+  feature-production) branch=feature-stable; stage="feature-$target" ;;
   hotfix-preview) branch=hotfix-preview; stage="hotfix-$target" ;;
   hotfix-production) branch=hotfix-stable; stage="hotfix-$target" ;;
   *) exit 1 ;;
@@ -22,7 +24,7 @@ checksums() {
 }
 
 # Keep the two digests in Git, independent of mutable GitHub release assets.
-if { [ "$channel" = staging ] || [ "$channel" = hotfix-preview ] || [ "$channel" = hotfix-production ]; } &&
+if { [ "$channel" = staging ] || [ "$channel" = feature-preview ] || [ "$channel" = hotfix-preview ] || [ "$channel" = hotfix-production ]; } &&
    ! git show-ref --quiet --verify "refs/tags/$stage"; then
   [ -f "$directory/$core" ] || { echo "Missing packed $core for $channel." >&2; exit 1; }
   pins=$(checksums "$directory")
@@ -34,6 +36,11 @@ test "$(git rev-parse "refs/tags/$stage^{commit}")" = "$target"
 pins=$(git for-each-ref --format='%(contents)' "refs/tags/$stage")
 hash=${pins%% *}
 [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing staging checksums." >&2; exit 1; }
+
+if [ "$channel" = feature-production ]; then
+  [[ "${TESTED_CORE:-}" = "$hash" ]] || { echo "Supply the tested Core SHA-256 from this preview." >&2; exit 1; }
+  [[ "${REVIEWER:-}" =~ [^[:space:]] ]] || { echo "An independent agent review is required." >&2; exit 1; }
+fi
 
 notes() {
   local url="https%3A//github.com/$GITHUB_REPOSITORY/releases/download/$1/$core"
@@ -52,11 +59,13 @@ download() {
   [ "$actual" = "$pins" ] || { echo "Downloads differ from the staging checksums." >&2; exit 1; }
 }
 
-if { [ "$channel" = staging ] || [ "$channel" = hotfix-preview ]; } && [ -f "$directory/$core" ]; then
+if { [ "$channel" = staging ] || [ "$channel" = feature-preview ] || [ "$channel" = hotfix-preview ]; } && [ -f "$directory/$core" ]; then
   test "$(checksums "$directory")" = "$pins"
   notes "$stage" > "$directory/notes.md"
   title="Core staging ${target:0:7}"
-  if [ "$channel" = hotfix-preview ]; then
+  if [ "$channel" = feature-preview ]; then
+    title="Core feature preview ${target:0:7}"
+  elif [ "$channel" = hotfix-preview ]; then
     title="Core hotfix preview ${target:0:7}"
   fi
   gh release create "$stage" --verify-tag --prerelease --latest=false --title "$title" \
@@ -75,7 +84,7 @@ else
 fi
 
 tag=$stage
-if [ "$channel" = production ] || [ "$channel" = hotfix-production ]; then
+if [ "$channel" = production ] || [ "$channel" = feature-production ] || [ "$channel" = hotfix-production ]; then
   # A retry after a successful upload can finish moving the production ref.
   tag=$(git tag --points-at "$target" --list "stable-????-??-??-${target:0:7}" --sort=-refname | sed -n '1p')
   if [ -z "$tag" ]; then

@@ -18,7 +18,7 @@ function companyParts(React) {
 
 /** `parts`: the sections that aren't people. Each has `View`, `head(place)` for the places inside it,
  * `load(businessId, place)` and `dismiss(businessId)`. */
-function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, viewerEmail = null, businessName = "the company" } = {}) {
+function companyTabScreens(React, store, { parts = {}, manage = false, staff = false, renew, viewerEmail = null, businessName = "the company" } = {}) {
   const h = React.createElement, ui = buzzUi(React), { small, Confirm, Problem } = companyParts(React);
   const useStore = () => React.useSyncExternalStore(store.subscribe, () => store.revision, () => store.revision);
   const ToolPicker = companyToolPicker(React), PersonAccess = companyPersonAccess(React, store, { staff, viewerEmail });
@@ -172,6 +172,10 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           yes: `Make ${next.a}`, state, loading: state.busy === `role:${person.id}`, onYes: async () => { if ((await store.setRole(businessId, person, next.id)).ok) setRole(null); }, onNo: () => fresh(null, false) }) : null),
       !person.editable ? null : h(JobTitle, { key: person.jobTitle ?? "", businessId, state, person, onDraft }),
       person.leaving ? null : h(ui.Group, null,
+        person.moneyMapAccess ? h(ui.Row, { title: "Money Map", description: "Access for this business only.",
+          trailing: h(ui.Native, { label: "Money Map access", value: person.moneyMapAccess, disabled: busy || !person.editable || !!next,
+            options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit", unavailable: person.role === "business-viewer" }],
+            onChange: value => { void store.setMoneyMapAccess(businessId, person, value); } }) }) : null,
         h(ui.SwitchRow, {
           label: "Can build agents",
           description: person.role === "business-admin"
@@ -324,6 +328,9 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
     const inside = part ? part.head(place) : place.view || place.request || place.person || place.invitation || place.agent
       ? { title: place.person ? (place.view === "tools" ? "Tools and data" : "Person") : place.invitation ? "Invitation" : place.agent ? "Agent" : "Invite", ...(place.person && place.view === "tools" ? { back: "Person", to: { person: place.person } } : { back: "People", to: {} }) } : null;
     const ready = !!state.access?.binding, notice = state.notice;
+    const email = companyEmail(viewerEmail);
+    const myAccess = staff && manage && email && !state.error && !inside && section === "people"
+      ? state.access?.staff?.find(p => companyEmail(p.email) === email)?.moneyMapAccess : null;
     // Someone who can't manage people gets no empty People tab.
     const tabs = COMPANY_SECTIONS.filter((s) => (s.id === "people" ? manage : s.id === "roles" || parts[s.id]));
     return h(React.Fragment, null,
@@ -337,6 +344,12 @@ function companyTabScreens(React, store, { parts = {}, manage = false, staff = f
           : state.lastCancelledInvite ? h(ui.Actions, null, ui.Line(notice.text, { role: "status" }), small("Undo", () => { void store.undoCancelInvitation(businessId); }, { loading: state.busy === "undo-cancel", disabled: !!state.busy }))
           : ui.Line(notice.text, { role: "status" }),
         section === "people" && state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId) }) : null,
+        ["off", "view", "edit"].includes(myAccess) ? h(ui.Group, null, h(ui.Row, {
+          title: "Your Money Map access", description: "For your staff account at " + businessName + " only.",
+          trailing: h(ui.Native, { label: "Your Money Map access", value: myAccess, disabled: !!state.busy,
+            options: [{ id: "off", label: "Off" }, { id: "view", label: "View" }, { id: "edit", label: "Edit" }],
+            onChange: async level => { if ((await store.setOwnStaffMapAccess(businessId, email, level)).ok) renew?.(); } }),
+        })) : null,
         manage ? null : ui.Line("Admins at your company invite people and change their roles."),
         section === "roles" ? h(Roles, { list: companyPeople(state.access, viewerEmail) }) : h(People, { businessId, state, place, open, openExternal, onDraft: setDraft }))));
   }

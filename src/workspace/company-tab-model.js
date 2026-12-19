@@ -51,6 +51,7 @@ export function companyPeople(access, viewerEmail = null) {
     const you = !!me && companyEmail(m.email) === me;
     const leaving = m.status === "removal_pending";
     return { id: m.id, userId: m.workosUserId, email: m.email, name: m.name?.trim() || m.email, role: m.roleSlug, roleName: companyRoleName(m.roleSlug), jobTitle: m.jobTitle?.trim() || null,
+      ...(["off", "view", "edit"].includes(m.moneyMapAccess) ? { moneyMapAccess: m.moneyMapAccess } : {}),
       buildAgents: m.roleSlug === "business-admin" ? true : typeof m.buildAgents === "boolean" ? m.buildAgents : ["business-reviewer", "business-teammate"].includes(m.roleSlug),
       you, leaving, onlyAdmin: admins.length === 1 && admins[0].id === m.id, editable: m.status === "active" && !you,
       seen: leaving ? "Being removed" : m.status !== "active" ? "Joining" : m.lastSignInAt ? `Signed in ${reviewsTabFormatAge(m.lastSignInAt)}` : "Hasn't signed in yet" };

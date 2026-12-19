@@ -125,6 +125,19 @@ function companyTabStore(call, { onChange = () => {} } = {}) {
       await ask("set_customer_role", { businessId, membershipId: person.id, role });
       s.notice = { tone: "done", text: `${person.name} is now ${companyRole(role).a}.` };
     }),
+    setOwnStaffMapAccess: (businessId, email, access) => change(businessId, "staff-map", async (s) => {
+      const member = s.access?.staff?.find(p => companyEmail(p.email) === email);
+      if (!email || !member?.moneyMapAccess || !["off", "view", "edit"].includes(access)) throw new Error("This access change is unavailable.");
+      const saved = await ask("set_money_map_access", { businessId, email, access });
+      if (saved?.businessId !== businessId || companyEmail(saved.email) !== email || saved.access !== access) throw new Error("Could not confirm access.");
+      s.notice = { tone: "done", text: "Your Money Map access has changed." };
+    }),
+    setMoneyMapAccess: (businessId, person, moneyMapAccess) => change(businessId, `money-map:${person.id}`, async (s) => {
+      if (!person.editable || !person.moneyMapAccess || !["off", "view", "edit"].includes(moneyMapAccess) ||
+          (moneyMapAccess === "edit" && person.role === "business-viewer")) throw new Error("This access change is unavailable.");
+      await ask("set_customer_role", { businessId, membershipId: person.id, moneyMapAccess });
+      s.notice = { tone: "done", text: `Money Map access updated for ${person.name}.` };
+    }),
     setBuildAgents: (businessId, person, buildAgents) => change(businessId, `build-agents:${person.id}`, async (s) => {
       await ask("set_customer_role", { businessId, membershipId: person.id, buildAgents });
       s.notice = { tone: "done", text: buildAgents ? `${person.name} can now build agents.` : `${person.name} can no longer build agents.` };

@@ -2137,7 +2137,7 @@ export function apply(ctx) {
           kind: "page",
           pluginId: ctx.pluginOwner?.id ?? "ai.black4",
           pageId: "workspace",
-          route: { version: 1, params: { tab: "team", ...(businessId ? { business: businessId } : {}) } },
+          route: { version: 1, params: { tab: "tools", ...(businessId ? { business: businessId } : {}) } },
         });
       } catch {}
     },
@@ -38991,7 +38991,8 @@ export function installWorkspace(ctx, options) {
     return h("span", { ref: own });
   }
   function Workspace({ route, navigation, compact = false, linked = false }) {
-    const s = useScope(), params = route?.params ?? navigation?.target?.route?.params ?? {};
+    const s = useScope(), asked = route?.params ?? navigation?.target?.route?.params ?? {};
+    const params = asked.tab === "team" ? { ...asked, tab: "tools" } : asked;
     // A pasted link can't silently switch businesses or fall back to an
     // unrelated document in the current workspace.
     if (linked && s.account && !s.loading && !s.error && params.business !== s.current?.businessId) {
@@ -39038,7 +39039,8 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["tools","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  // "team" is what Tools was called until 2026-12: Buzz can still have it open, or in Back.
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: BLACK4_MARK, component: Workspace });
   // A chat action opens a blank editor in the reader's current workspace.

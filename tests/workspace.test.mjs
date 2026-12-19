@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
@@ -676,6 +677,30 @@ test("every role in a business sees the same workspace, and nobody sees a busine
   assert.equal(workspaceCanSee({ kind: "customer" }, a.businessId), false);
   assert.equal(workspaceCanSee(staff, b.businessId), true);
   assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ ...a, status: "retired" }] }, a.businessId), false);
+});
+
+test("the Business tools button and old Team pages open Tools, and every page Core links to exists", async () => {
+  const sim = harness(admin);
+  let page;
+  const ctx = { ...sim.ctx,
+    react: { createElement: (type, props, ...children) => ({ type, props, children }), useRef: v => ({ current: v }),
+      useMemo: f => f(), useCallback: f => f, useSyncExternalStore: (_, read) => read() },
+    pages: { register(p) { page = p; } }, panels: { register() {} }, effect() {} };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => undefined, call: async () => ({ businesses: [a,b] }), sections: { registerCard() {} } });
+  await tick();
+  const shown = params => {
+    const node = page.component({ route: { params } }), screen = node.type(node.props);
+    return [screen.props.header.props.title, screen.children[0].props.tab, screen.children[0].props.params.tab];
+  };
+  const old = { tab: "team", business: a.businessId };
+  assert.equal(page.route.validate(old), true, "still open, or in Back, from before Tools replaced it");
+  assert.deepEqual(shown(old), ["Tools", "tools", "tools"]);
+  assert.deepEqual(shown(old), shown({ ...old, tab: "tools" }));
+  const source = await readFile(process.env.BLACK4_TEST_PLUGIN ?? new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
+  const linked = [...source.matchAll(/pageId: "workspace",\s*route: \{ version: 1, params: \{ tab: "([a-z]+)"/g)].map(match => match[1]);
+  assert.deepEqual(linked, ["tools"], "the Business tools button");
+  for (const tab of linked) assert.ok(page.route.validate({ tab }), tab);
+  scope.dispose();
 });
 
 test("Reports expansion and return use the current selection and drop cleared filters", async () => {

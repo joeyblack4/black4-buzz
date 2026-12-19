@@ -25,7 +25,7 @@ function bakery() {
 }
 
 /** The store and the waker over a scripted MCP, fake agents and a manual clock. */
-function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], agents: known = [], feed = null, linkedAsset = "rv_bakery", wakeThrows = false, rootChannel = "chan-ads", reviewOf = bakery, beforeRootRead } = {}) {
+function rig({ disk = new Map(), running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss://crumb.communities.example` }], agents: known = [], feed = null, linkedAsset = "rv_bakery", wakeThrows = false, rootChannel = "chan-ads", reviewOf = bakery, beforeRootRead } = {}) {
   let clock = 1_000_000;
   const timers = new Map();
   let serial = 0;
@@ -41,6 +41,7 @@ function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss
       return tool(answer);
     }
     if (name === "open_review") {
+      if (args.assetId === "rv_missing") throw new Error("unavailable");
       const value = reviewOf();
       const tokens = Object.fromEntries(value.items.map((item) => [item.key, { token: token(++minted), version: 1, expiresAt: new Date(clock + 15 * 60 * 1000).toISOString() }]));
       return tool(value, { decisionTokens: tokens, previews: {}, beforePreviews: {} });
@@ -54,11 +55,10 @@ function rig({ running = [{ key: AGENT, pubkey: AGENT, owner: OWNER, relay: `wss
   const agents = { snapshot: () => ({ running, agents: known }), wake: (key, wake) => { if (wakeThrows) throw new Error("queue full"); wakes.push({ key, ...wake }); } };
   const session = { readRemote: async filters => { beforeRootRead?.(); if (filters[0].authors) return [{ id: ROOT, kind: 9, pubkey: AGENT, content: "https://app.black4.ai/r/" + linkedAsset, tags: [["h", rootChannel]] }]; return [{ id: ROOT, kind: 9, pubkey: OWNER, tags: [["h", rootChannel]] }]; } };
   const relay = { snapshot: () => ({ status: "ready", session, viewer: OWNER, origin: ORIGIN }) };
-  const waker = reviewWaker({ openReview: locator => store.open(locator, { fresh: true }), agents: () => agents, relay: () => relay, setTimer, clearTimer });
-  store.onDecided((saved) => waker.decided(saved));
   // The feed's cursor on this computer: a fake localStorage.
-  const disk = new Map();
   const storage = { getItem: (key) => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value) };
+  const waker = reviewWaker({ storage: () => storage, openReview: locator => store.open(locator, { fresh: true }), agents: () => agents, relay: () => relay, setTimer, clearTimer });
+  store.onDecided((saved) => waker.decided(saved));
   const reader = reviewDecisionFeed({ call, waker, storage: () => storage });
   const cursor = () => JSON.parse(disk.get(REVIEW_FEED_SEEN_KEY) ?? "null")?.seq ?? null;
   const seed = (seq) => disk.set(REVIEW_FEED_SEEN_KEY, JSON.stringify({ v: 1, seq }));
@@ -466,8 +466,9 @@ test("the feed is read page by page while more follow, and one poll runs at a ti
   r.seed(0);
   await Promise.all([r.reader.poll(), r.reader.poll()]);
   assert.deepEqual(r.feedCalls, [{ afterSeq: 0 }, { afterSeq: 2 }], "two pages, one flight");
-  assert.equal(r.cursor(), 3);
+  assert.equal(r.cursor(), 0, "the batch has not reached the agent yet");
   await r.advance(1500);
+  assert.equal(r.cursor(), 3);
   assert.equal(r.wakes.length, 1, "one thread: one wake for all three");
   assert.match(r.wakes[0].text, /Change the price\?/);
 });
@@ -890,4 +891,94 @@ test("reviewCloudWakeText points every single and batch verdict to review_inbox 
 
   assert.match(reviewCloudWakeText([{ verdict: "approved", title: "Hero" }], ""),
     /^Approved “Hero” — check review_inbox, carry out the approved change, and report back here\.$/);
+});
+
+test("restart before handoff rechecks the original thread, then advances the feed once", async () => {
+  const disk = new Map();
+  const feed = ({ afterSeq }) => page(afterSeq < 7 ? [heard(7)] : [], { latestSeq: 7 });
+  const before = rig({ disk, feed });
+  before.seed(6);
+  await before.reader.poll();
+  before.waker.dispose();
+  await before.advance(1500);
+  assert.equal(before.wakes.length, 0);
+  assert.equal(before.cursor(), 6);
+  const after = rig({ disk, feed });
+  after.waker.note({ assetId: "rv_bakery" }, { ...posted(), channelId: "other", threadRootId: OTHER });
+  await after.reader.poll();
+  await after.advance(1500);
+  assert.deepEqual(after.wakes.map(w => [w.key, w.channel, w.root]), [[AGENT, "chan-ads", ROOT]]);
+  assert.equal(after.cursor(), 7);
+});
+
+test("restart after a direct handoff suppresses its feed echo without saving Review content", async () => {
+  const disk = new Map();
+  const before = rig({ disk });
+  before.seed(6);
+  await before.decide("hero");
+  await before.finish();
+  assert.equal(before.wakes.length, 1);
+  before.waker.dispose();
+  const after = rig({ disk, feed: () => page([heard(7, { decisionId: "d-hero" }), heard(8)]) });
+  await after.reader.poll();
+  await after.advance(1500);
+  assert.equal(after.wakes.length, 1);
+  assert.equal(after.wakes[0].text.match(/Change the hero/g).length, 1);
+  assert.equal(after.cursor(), 8);
+  assert.doesNotMatch(JSON.stringify([...disk]), /Change the hero|Crumb|Pat|Chris|chan-ads|rv_bakery/);
+});
+
+test("a refused handoff can retry on the next poll", async () => {
+  const disk = new Map();
+  const feed = () => page([heard(7)]);
+  const first = rig({ disk, feed, wakeThrows: true });
+  first.seed(6);
+  await first.reader.poll();
+  await first.advance(1500);
+  assert.equal(first.cursor(), 6);
+  const next = rig({ disk, feed });
+  await next.reader.poll();
+  await next.advance(1500);
+  assert.equal(next.wakes.length, 1);
+  assert.equal(next.cursor(), 7);
+});
+
+test("a permanent lookup failure cannot starve later items or repeat a successful delivery", async () => {
+  const r = rig({ feed: () => page([heard(7, { assetId: "rv_missing" }), heard(8)]) });
+  r.seed(6);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await r.reader.poll();
+    await r.advance(1500);
+    assert.equal(r.wakes.length, 1);
+    assert.equal(r.cursor(), attempt < 3 ? 6 : 8);
+  }
+});
+
+test("a shutdown during the publisher lookup leaves the feed for the next startup", async () => {
+  const disk = new Map();
+  const feed = ({ afterSeq }) => page(afterSeq < 7 ? [heard(7)] : [], { latestSeq: 7 });
+  const closing = rig({ disk, feed, beforeRootRead: () => closing.waker.dispose() });
+  closing.seed(6);
+  await closing.reader.poll();
+  assert.equal(closing.cursor(), 6);
+  const next = rig({ disk, feed });
+  await next.reader.poll();
+  await next.advance(1500);
+  assert.equal(next.wakes.length, 1);
+});
+
+test("another agent starting first cannot consume the named agent's notification", async () => {
+  const mine = pubkey => ({ key: pubkey, pubkey, owner: OWNER, relay: ORIGIN });
+  const running = [mine(OTHER)];
+  const r = rig({ running, feed: () => page([heard(7)]) });
+  r.seed(6);
+  await r.reader.poll();
+  await r.advance(1500);
+  assert.equal(r.cursor(), 6);
+  assert.equal(r.wakes.length, 0);
+  running.push(mine(AGENT));
+  await r.reader.poll();
+  await r.advance(1500);
+  assert.deepEqual(r.wakes.map(wake => wake.key), [AGENT]);
+  assert.equal(r.cursor(), 7);
 });

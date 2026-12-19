@@ -191,11 +191,36 @@ function reviewEventPlace(event) {
  * wakes local agents. A decision saved here can also mention a hosted publisher.
  * Both paths run in a conversation and may produce a visible reply. Only a
  * recorded thread can select that conversation. Matching posts confirm it. */
-function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS,
+function reviewWaker({ agents, relay, hosted, openReview, storage = () => globalThis.localStorage, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id), batchMs = REVIEW_WAKE_BATCH_MS,
   quietMs = REVIEW_WAKE_QUIET_MS, longestMs = REVIEW_WAKE_LONGEST_MS, now = () => Date.now(), moreToDecide = () => true, report } = {}) {
   const places = new Map();
   const batches = new Map();
   const woken = new Set();
+  // An immediate decision can also arrive on the next feed poll, even after a
+  // restart. Only retain opaque decision IDs that reached the local wake API.
+  // Disk can suppress a duplicate, never choose a recipient or conversation.
+  const deliveredKey = "ai.black4.review-local-delivered";
+  const delivered = new Set();
+  try {
+    const ids = JSON.parse(storage()?.getItem(deliveredKey) ?? "[]");
+    if (Array.isArray(ids)) for (const id of ids.slice(-REVIEW_WAKE_WOKEN)) {
+      if (typeof id === "string") delivered.add(id);
+    }
+  } catch {}
+  const pending = new Map();
+  const handled = id => pending.has(id) || woken.has(id) || delivered.has(id);
+  const finishLocal = (batch, accepted) => {
+    for (const saved of batch.decisions) {
+      const id = saved.decision.id;
+      pending.delete(id);
+      if (accepted) delivered.add(id);
+    }
+    if (accepted) {
+      while (delivered.size > REVIEW_WAKE_WOKEN) delivered.delete(delivered.values().next().value);
+      try { storage()?.setItem(deliveredKey, JSON.stringify([...delivered])); } catch {}
+    }
+    batch.finish(accepted);
+  };
   let disposed = false;
   const viewing = () => {
     try {
@@ -256,8 +281,9 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
     }
     batches.delete(id);
     const active = () => sameView(batch, closing);
-    if (!active()) return;
+    let accepted = false;
     try {
+      if (!active()) return;
       const { agent, channel, root, key } = batch.place;
       const events = await batch.session.readRemote([{ kinds: [9], ids: [root], "#h": [channel], limit: 1 }]);
       const found = events.some(event => {
@@ -266,13 +292,18 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       });
       if (!found || !active()) return;
       if (key) {
-        if (localKey(viewing(), agent) === key) await agents?.()?.wake?.(key, { channel, root, text: reviewWakeText(batch.decisions) });
+        const service = agents?.();
+        if (localKey(viewing(), agent) !== key || !service?.wake) return;
+        const result = await service.wake(key, { channel, root, text: reviewWakeText(batch.decisions) });
+        accepted = result?.status !== "dropped";
       } else {
         const host = await hostOf(agent);
         if (active() && !localKey(viewing(), agent) && batch.decisions.every(saved => eligibleHost(host, saved))) sendCloud(batch, host, active);
       }
     } catch (error) {
       report?.(Object.assign(new Error(`Could not notify the Review agent: ${plain(error?.message ?? error, 160)}`), { code: "wake" }));
+    } finally {
+      if (batch.place.key) finishLocal(batch, accepted);
     }
   };
   /** The posts of this review seen in the community on screen. */
@@ -298,7 +329,7 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
     return [...new Set(view.running.map(entry => entry?.pubkey))].filter(agent => localKey(view, agent));
   };
   const route = async (saved, once, view, feed = false) => {
-    if (!saved.wakeOrigin || !sameView(view) || !Number.isSafeInteger(saved.version) || saved.version < 1 || woken.has(once)) return;
+    if (!saved.wakeOrigin || !sameView(view) || !Number.isSafeInteger(saved.version) || saved.version < 1 || handled(once)) return;
     const { buzz } = saved.wakeOrigin;
     const verified = saved.wakeOrigin.agent;
     if (verified && (!REVIEW_WAKE_HEX.test(verified) || verified === view.viewer || (buzz?.agent && buzz.agent !== verified))) return;
@@ -316,21 +347,26 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
     const { agent } = place;
     const key = localKey(view, agent);
     if (key && !executorMatches(saved.wakeOrigin.executor, view.agents?.find(entry => entry.pubkey === agent)?.name)) return;
-    if (!sameView(view) || localKey(viewing(), agent) !== key || woken.has(once)) return;
-    woken.add(once);
-    while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
+    if (!sameView(view) || localKey(viewing(), agent) !== key || handled(once)) return;
+    if (!key) {
+      woken.add(once);
+      while (woken.size > REVIEW_WAKE_WOKEN) woken.delete(woken.values().next().value);
+    }
     const { channel, root } = place;
     const id = JSON.stringify([view.viewer, view.origin, agent, key, channel, root]);
     let batch = batches.get(id);
     if (batch && batch.session !== view.session) {
       clearTimer(batch.timer);
+      if (batch.place.key) finishLocal(batch, false);
       batch = null;
     }
     if (!batch) {
       batch = { viewer: view.viewer, origin: view.origin, session: view.session, place: { agent, key, channel, root }, decisions: [], since: now(), timer: null };
+      if (key) batch.done = new Promise(resolve => { batch.finish = resolve; });
       batches.set(id, batch);
     }
     batch.decisions.push(saved);
+    if (key) pending.set(once, batch.done);
     if (key && batch.timer !== null) return;
     let delay = batchMs;
     if (!key) {
@@ -355,13 +391,24 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       if (!saved?.decision?.id || !REVIEW_WAKE_VERBS[saved.verdict]) return;
       void route(saved, saved.decision.id, viewing()).catch(() => {});
     },
+    pending: id => pending.get(id),
+    pollGuard() {
+      const view = viewing();
+      return () => sameView(view);
+    },
     async heard(entry) {
-      if (!entry?.decisionId || woken.has(entry.decisionId) || !REVIEW_WAKE_VERBS[entry.verdict]) return;
+      if (!entry?.decisionId || handled(entry.decisionId) || !REVIEW_WAKE_VERBS[entry.verdict]) return;
       const view = viewing();
       const named = reviewWakeNamed(view.agents, view.running, entry.producerAgent, view.viewer, view.origin)
         ?? reviewWakeNamed(view.agents, view.running, entry.executorAgent, view.viewer, view.origin);
       const agent = entry.buzz?.agent || named?.pubkey;
-      if (!localKey(view, agent) || !sameView(view)) return;
+      if (!sameView(view)) return;
+      if (!localKey(view, agent)) {
+        // Another local agent may have started first. Defer only a bounded
+        // number of polls and never treat the feed as permission to wake.
+        if (REVIEW_WAKE_HEX.test(entry.buzz?.agent) && REVIEW_WAKE_HEX.test(entry.buzz?.root)) return false;
+        return;
+      }
       const review = await openReview?.({ businessId: entry.businessId, assetId: entry.assetId });
       if (!review || review.assetId !== entry.assetId || review.businessId !== entry.businessId) return;
       const item = review.items?.find(it => it.key === entry.itemKey && it.version === entry.version);
@@ -387,7 +434,8 @@ function reviewWaker({ agents, relay, hosted, openReview, setTimer = (fn, ms) =>
       disposed = true;
       for (const [id, batch] of batches) {
         clearTimer(batch.timer);
-        if (!batch.place.key) void flush(id, true);
+        if (batch.place.key) finishLocal(batch, false);
+        else void flush(id, true);
       }
       batches.clear();
       places.clear();
@@ -418,25 +466,56 @@ function reviewDecisionFeed({ call, waker, awake = () => waker?.awake?.() ?? fal
     if (latestSeq === null) return null;
     return { latestSeq, more: data.more === true, decisions: Array.isArray(data.decisions) ? data.decisions : [] };
   };
+  // A permanently inaccessible item must not hold every later page back.
+  const retries = new Map();
+  let committing = false;
   const run = async () => {
-    if (!awake()) return;
+    if (committing || !awake()) return;
+    const active = waker.pollGuard?.() ?? (() => true);
     let seq = cursor();
     if (seq === null) {
       const start = await read({});
-      if (start) remember(start.latestSeq);
+      if (start && active()) remember(start.latestSeq);
       return;
     }
+    // Keep the old cursor while Buzz is batching local notifications. On a
+    // restart the feed replays them through all the normal origin checks.
+    const startSeq = seq;
+    const handoffs = [];
     for (let page = 0; page < pages; page++) {
       const feed = await read({ afterSeq: seq });
-      if (!feed) return;
+      if (!feed || !active()) return;
       for (const entry of feed.decisions) {
-        try { await waker.heard(entry); } catch {}
+        const previous = seq;
+        let queued;
+        try {
+          const ready = await waker.heard(entry);
+          queued = ready === false ? Promise.resolve(false) : waker.pending?.(entry?.decisionId);
+        } catch { queued = Promise.resolve(false); }
+        if (!active()) return;
         seq = Math.max(seq, seqOf(entry?.seq) ?? seq);
+        if (queued) handoffs.push({ previous, seq, queued });
       }
       if (!feed.more) seq = Math.max(seq, feed.latestSeq);
-      remember(seq);
-      if (!feed.more) return;
+      if (!feed.more) break;
     }
+    const clean = through => {
+      for (const n of retries.keys()) if (n <= through) retries.delete(n);
+      remember(through);
+    };
+    if (!handoffs.length) return clean(seq);
+    committing = true;
+    void Promise.all(handoffs.map(h => h.queued)).then(results => {
+      if (!active() || cursor() !== startSeq) return;
+      let through = seq;
+      for (const [i, handoff] of handoffs.entries()) {
+        if (results[i]) continue;
+        const attempts = (retries.get(handoff.seq) ?? 0) + 1;
+        retries.set(handoff.seq, attempts);
+        if (attempts < 3) through = Math.min(through, handoff.previous);
+      }
+      clean(through);
+    }).finally(() => { committing = false; });
   };
   return {
     /** One read of everything new, on the badge's poll. Never throws. */

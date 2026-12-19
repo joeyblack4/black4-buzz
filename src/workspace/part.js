@@ -141,11 +141,19 @@ function workspaceHost(input) {
 // staff. Only the signed-in account supplies grants. Platform Control must
 // still enforce current access on every operation, including agent calls.
 export function moneyMapAccess(account, businessId) {
-  if (!businessId || !["customer", "staff"].includes(account?.kind) || !Array.isArray(account.businesses)) return null;
-  const rows = account.businesses.filter(row => row?.businessId === businessId);
-  if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
-  const grants = rows[0].permissions;
-  if (!Array.isArray(grants) || !grants.includes("money-map:view")) return null;
+  if (typeof businessId !== "string" || !businessId.trim()) return null;
+  let grants;
+  if (account?.kind === "staff") {
+    const byId = account.businessPermissions;
+    if (!byId || typeof byId !== "object" || Array.isArray(byId) || !Object.hasOwn(byId, businessId)) return null;
+    grants = byId[businessId];
+  } else {
+    if (account?.kind !== "customer" || !Array.isArray(account.businesses)) return null;
+    const rows = account.businesses.filter(row => row?.businessId === businessId);
+    if (rows.length !== 1 || (rows[0].status != null && rows[0].status !== "active")) return null;
+    grants = rows[0].permissions;
+  }
+  if (!Array.isArray(grants) || !grants.every(g => typeof g === "string") || !grants.includes("money-map:view")) return null;
   return grants.includes("money-map:edit") ? "edit" : "view";
 }
 

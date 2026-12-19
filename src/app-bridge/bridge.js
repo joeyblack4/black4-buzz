@@ -10,7 +10,8 @@ export const BLACK4_APP_TOOL_NAME_RE = /^[a-z][a-z0-9_]{1,99}$/i;
 /** Tools never exposed through the generalized sibling-plugin bridge.
  * Platform Control enforces exact staff/customer RBAC and business isolation
  * on every allowed tool; this boundary blocks tool nesting, raw provider/SQL
- * execution, review decisions, destructive deletes, and Core auth internals. */
+ * execution, review decisions, Money Map grant changes, destructive deletes,
+ * and Core auth internals. */
 export const BLACK4_APP_BLOCKED_TOOLS = new Set([
   "call_tool",
   "call_provider",
@@ -23,6 +24,8 @@ export const BLACK4_APP_BLOCKED_TOOLS = new Set([
   "record_review_decision",
   "approve_review",
   "decide_review_item",
+  "set_money_map_access",
+  "set_customer_role",
   "sign_hardware_request",
   "renew_signin",
 ]);

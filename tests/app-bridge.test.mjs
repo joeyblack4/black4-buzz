@@ -387,6 +387,10 @@ test("app-bridge: blocklist rejects every blocked tool, delete_*, case variants,
     "record_review_decision",
     "approve_review",
     "decide_review_item",
+    "set_money_map_access",
+    "SET_MONEY_MAP_ACCESS",
+    "set_customer_role",
+    "Set_Customer_Role",
     "sign_hardware_request",
     "renew_signin",
     "delete_money_map",
@@ -494,6 +498,7 @@ test("app-bridge: openWorkspace resolves defaults, validates tabs, and forwards 
 
 async function mountCore(t, {
   account,
+  bootstrap = false,
   businesses,
   listed = ["whoami", "list_businesses", "call_tool", "get_business_context"],
   signedIn = true,
@@ -522,7 +527,7 @@ async function mountCore(t, {
       }
       if (message.method === "tools/call") {
         const params = message.params;
-        if (params?.name === "whoami") return { result: { content: [{ type: "text", text: JSON.stringify({ data: account }) }] } };
+        if (params?.name === "whoami") return { result: { content: [{ type: "text", text: JSON.stringify({ data: bootstrap ? null : account }) }] } };
         if (params?.name === "list_businesses") return { result: { content: [{ type: "text", text: JSON.stringify({ data: { businesses } }) }] } };
         recorded.push(params);
         if (onToolCall) return onToolCall(params);
@@ -558,7 +563,13 @@ async function mountCore(t, {
         return undefined;
       },
     },
-    host: { request: net.request },
+    host: { request: async input => {
+      if (bootstrap && new URL(input.url).pathname === "/api/v1/client/bootstrap") {
+        return { status: 200, headers: { "content-type": "application/json" },
+          body: JSON.stringify({ viewer: { data: account }, businesses: { businesses } }) };
+      }
+      return net.request(input);
+    } },
     agents: {
       snapshot: () => ({ running: [], agents: [] }),
       addTool: () => () => {},
@@ -608,9 +619,12 @@ test("Core provides black4App for both customer and staff accounts, routes call_
   const northwind = { businessId: "biz_northwind", name: "Northwind Co", buzzCommunity: { communityId: "relay:wss://northwind.example.test/" } };
   const larkfield = { businessId: "biz_larkfield", name: "Larkfield Supply", buzzCommunity: { communityId: "relay:wss://larkfield.example.test/" } };
 
-  for (const kind of ["customer", "staff"]) {
+  for (const [kind, bootstrap] of [["customer", false], ["staff", false], ["staff", true]]) {
     const core = await mountCore(t, {
-      account: { kind, email: `${kind}@northwind.example`, name: `${kind} User`, businesses: [{ ...northwind, permissions: ["money-map:view"] }, larkfield] },
+      bootstrap,
+      account: { kind, email: `${kind}@northwind.example`, name: `${kind} User`, ...(kind === "staff"
+        ? { businesses: "all", businessPermissions: { biz_northwind: ["money-map:view"] } }
+        : { businesses: [{ ...northwind, permissions: ["money-map:view"] }, larkfield] }) },
       businesses: [northwind, larkfield],
       initialOrigin: "wss://northwind.example.test/",
       withWorkspace: true,
@@ -629,6 +643,8 @@ test("Core provides black4App for both customer and staff accounts, routes call_
 
     await until(() => handle.active() && handle.snapshot().businesses.length === 2, { what: `${kind} bridge connected` });
     assert.equal(handle.snapshot().account.kind, kind);
+    assert.equal(handle.snapshot().account.businessPermissions, undefined);
+    await assert.rejects(handle.call("update_money_map", { businessId: "biz_northwind" }), { code: "forbidden" });
     assert.equal(handle.snapshot().activeBusinessId, "biz_northwind");
     assert.equal(handle.snapshot().activeBusinessName, "Northwind Co");
     assert.equal(handle.snapshot().viewerKey, "b".repeat(64));
@@ -652,6 +668,8 @@ test("Core provides black4App for both customer and staff accounts, routes call_
     assert.equal(changes, 1);
     assert.equal(handle.snapshot().activeBusinessId, "biz_larkfield");
     assert.equal(handle.snapshot().activeBusinessName, "Larkfield Supply");
+
+    await assert.rejects(handle.call("get_money_map", { businessId: "biz_larkfield" }), { code: "forbidden" });
 
     // openWorkspace navigates to workspace page for the active business.
     assert.equal(handle.openWorkspace({ tab: "tools" }), true);

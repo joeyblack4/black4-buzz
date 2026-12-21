@@ -767,6 +767,8 @@ function reviewScreens(React, store, bridge) {
             // Only what waits shows in chat, so a card says its state once there is something to say.
             isReport ? h(Badge, { key: "state", tone: review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
             isReport ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
+            // Folding it away never hides the way back while it counts down.
+            receipt?.state === "pending" && bar !== "none" ? h(Button, { key: "undo", size: "sm", variant: "outline", onClick: () => store.undo(id) }, "Undo") : null,
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
             onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onOpenFull }, "Full view") : null,
           ].filter(Boolean),

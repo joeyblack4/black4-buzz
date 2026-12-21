@@ -2093,3 +2093,56 @@ test("an individual Undo still cancels the first decision after ticking and open
   assert.deepEqual(g.sent(), [], "Undo must remain available through the countdown");
   assert.ok(undo);
 });
+
+test("an old link to a decision isn't made current by the whole review linked beside it", async (t) => {
+  const link = (v, key) => `https://app.black4.ai/r/rv_bakery?v=${v}${key ? `&item=${key}` : ""}`;
+  const whole = [link(2, "price"), link(1, "hero"), link(2)], orders = [whole, [whole[2], whole[1], whole[0]], [whole[1], whole[2], whole[0]]];
+  for (const links of orders) {
+    const a = await app(t, { stateful: true, tool: noJobs }); a.reviews.review.version = 2;
+    const draw = await cards(a, links.join(" ")), ticked = () => a.all(draw(), (node) => node.props?.role === "checkbox" && node.props["aria-checked"]).map((node) => node.props["aria-label"]);
+    a.button(draw(), "Select all").props.onClick();
+    assert.equal(ticked().length, 1, links.join(" ")); assert.match(ticked()[0], /Change the price/); assert.match(a.label(draw()), /leaves out \d \(changed since this message\)/);
+  }
+  // Linked again at its newest version, it is what the message meant.
+  const b = await app(t, { stateful: true, tool: noJobs }); b.reviews.review.version = 2;
+  const again = await cards(b, [...whole, link(2, "hero")].join(" ")); b.button(again(), "Select all").props.onClick(); assert.ok(b.button(again(), "Approve 2"));
+});
+
+test("Select all uses the version of the explicit item link", async (t) => {
+  const whole = LINK.split("&")[0].replace("v=1", "v=2");
+  const price = whole + "&item=price", current = whole + "&item=hero";
+  for (const [label, links, expected] of [
+    ["old item alone beside price", [price, LINK], ["price"]],
+    ["whole review alone beside price", [price, whole], ["price"]],
+    ["old item and current whole review", [price, LINK, whole], ["price"]],
+    ["current whole review before old item", [price, whole, LINK], ["price"]],
+    ["explicit current item too", [price, LINK, whole, current], ["price", "hero"]],
+    ["current item and old whole review", [price, current, LINK.split("&")[0]], ["price", "hero"]],
+  ]) await t.test(label, async (t) => {
+    const a = await app(t, { stateful: true, tool: noJobs });
+    a.reviews.review.version = 2;
+    for (const item of a.reviews.review.items) item.version = 2;
+    const draw = await cards(a, links.join(" "));
+    assert.match(a.label(draw()), /Change the price\?/);
+    assert.doesNotMatch(a.label(draw()), /Change the hero\?/);
+    clock(t);
+    a.button(draw(), "Select all").props.onClick();
+    const checked = a.all(draw(), node => node.props?.role === "checkbox" && node.props["aria-checked"]).map(n => n.props["aria-label"]);
+    a.button(draw(), /^Approve [0-9]/).props.onClick();
+    await settled(draw);
+    await pass(t);
+    assert.deepEqual(decided(a).map(call => [call.args.itemKey, call.args.version]), expected.map(key => [key, 2]), JSON.stringify(checked));
+  });
+});
+
+test("a collapsed group preview keeps its individual Undo available", async (t) => {
+  const g = await group(t), { a, draw } = g;
+  clock(t);
+  a.button(draw(), "Approve").props.onClick();
+  a.button(draw(), "Collapse")?.props.onClick();
+  g.tick("price");
+  const undo = a.button(draw(), "Undo");
+  if (undo) undo.props.onClick();
+  await pass(t);
+  assert.deepEqual(g.sent(), []);
+});

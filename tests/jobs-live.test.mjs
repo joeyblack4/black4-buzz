@@ -657,3 +657,40 @@ test("a private report says who can see it, and only the person it's kept to can
   assert.equal(sent.filter((args) => args.as === "shared").length, 2);
   view.close();
 });
+
+test("both job links name the source and restore the same scrolled job on each return", async () => {
+  const url = `buzz://message?channel=alpha&id=${root("a")}`;
+  const store = jobStore({ job: { sourceThreadUrl: url },
+    threads: [{ id: "first", channelId: "alpha", url, title: "Menu photos" }] });
+  const jobState = {}, opened = [];
+  const helpers = {
+    localJobChannel: channel => channel === "alpha" ? { name: "design" } : null,
+    openChannelBesidePanel: req => { opened.push(req); return { ok: true }; },
+    Thread: () => assert.fail("no embedded conversation"),
+  };
+  const mount = async params => {
+    const view = stage(React => jobsScreens(React, store, helpers).JobsView, { businessId: "biz", params, jobState, compact: true });
+    view.draw(); await settle(); view.draw(); await settle();
+    return view;
+  };
+  for (const [i, label] of [/Started in #design · Menu photos/, /^Menu photos/, /Started in #design · Menu photos/].entries()) {
+    const view = await mount(i ? { view: "list" } : { job: "sw_1" });
+    try {
+      const body = view.draw();
+      assert.match(words(body), /Holiday menu/);
+      const scroller = all(body, "div").find(n => n.props.onScroll);
+      const el = { scrollTop: 0 };
+      scroller.props.ref(el);
+      assert.equal(el.scrollTop, i ? 100 + i - 1 : 0);
+      el.scrollTop = 100 + i;
+      scroller.props.onScroll({ target: el, currentTarget: el });
+      const link = all(body, "button").find(n => label.test(words(n)));
+      assert.ok(link, words(body));
+      link.props.onClick();
+      assert.equal(opened.length, i + 1);
+      assert.equal(opened[i].channelId, "alpha");
+      assert.equal(opened[i].messageId, root("a"));
+      assert.equal(opened[i].jobThread, true);
+    } finally { view.close(); }
+  }
+});

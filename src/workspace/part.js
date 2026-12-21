@@ -96,23 +96,61 @@ export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait
       } catch { return; }
     }
   }
-  async function openChannelBesidePanel({ channelId, messageId, panelUrl }) {
+  // A job in the shared staff workspace can originate in a staff channel
+  // even when the business has its own community. Only use a channel the
+  // current viewer actually belongs to. Never take an origin from the link.
+  function localJobChannel(channelId) {
+    const relay = ctx.relay?.snapshot?.();
+    if (!s.staff || !scope.valid(s) || workspaceHost(s.origin) !== "black4.communities.buzz.xyz" ||
+        workspaceHost(relay?.origin) !== workspaceHost(s.origin) || !relay?.viewer) return null;
+    const channel = relay.session?.channels?.get?.(channelId);
+    const membership = channel?.viewerMembership;
+    return channel && ["stream", "forum"].includes(channel.channelType) && !channel.cached &&
+      !channel.metadataCached && !channel.metadataPending && membership?.joined && membership.pubkey === relay.viewer ? channel : null;
+  }
+  const localJobSession = channelId => localJobChannel(channelId) ? ctx.relay.snapshot()?.session : null;
+  async function openChannelBesidePanel({ channelId, messageId, panelUrl, jobThread = false }) {
     const attempt = ++sequence;
     const relay = ctx.relay?.snapshot?.();
     const refusal = { ok: false, reason: "inaccessible", canOpenChannel: !!messageId };
     if (!scope.valid(s) || !relay?.viewer || !origin || !s.origin || workspaceHost(relay.origin) !== workspaceHost(s.origin)
-        || !nav?.open || !panelUrl || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(channelId || "")) return refusal;
+        || !nav?.open || (!jobThread && !panelUrl) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(channelId || "")) return refusal;
     if (messageId && !/^[a-f0-9]{64}$/i.test(messageId)) return { ...refusal, reason: "malformed_thread" };
     const root = messageId?.toLowerCase();
     // Buzz replaces the whole view when it can't open a channel. Look up an
     // unknown one the way Buzz does, and stay beside the job if it isn't there.
-    const channels = origin === s.origin ? relay.session?.channels : null;
+    const local = origin === s.origin || (jobThread && !!localJobChannel(channelId));
+    const channels = local ? relay.session?.channels : null;
     if (channels?.resolve && channels.get && !channels.get(channelId)) {
       try { await channels.resolve([channelId], { priority: "foreground" }); } catch {}
       if (attempt !== sequence || !scope.valid(s)) return { superseded: true };
       if (!channels.get(channelId)) return { ...refusal, canOpenChannel: false };
     }
     try {
+      if (jobThread) {
+        const channel = channels?.get?.(channelId);
+        if (channel?.viewerMembership && (channel.viewerMembership.pubkey !== relay.viewer ||
+            (!channel.viewerMembership.joined && channel.visibility !== "public"))) return { ...refusal, canOpenChannel: false };
+        // Use the same inline thread as chat. Leave the previous visit
+        // intact so Buzz can go Back to the job and Forward to this root.
+        const communityOrigin = local ? relay.origin : new URL(origin).origin.replace(/^wss:/, "https:");
+        if (!local) {
+          const client = ctx.reflect?.get?.("communityReader")?.snapshot?.();
+          if (!client || client.viewer !== relay.viewer ||
+              !client.memberships?.some(m => workspaceHost(m.id) === workspaceHost(origin))) {
+            return { ...refusal, canOpenChannel: false };
+          }
+        }
+        const current = ctx.relay?.snapshot?.();
+        if (current?.viewer !== relay.viewer || current?.origin !== relay.origin || !scope.valid(s)) return { superseded: true };
+        const result = await nav.open({ version: 1, kind: "conversation", channelId, ...(root ? { inline: root } : {}),
+          scope: { viewer: relay.viewer, communityOrigin } });
+        if (attempt !== sequence || result?.status === "superseded") return { superseded: true };
+        if (result !== true && result?.status !== "opened") return refusal;
+        const seen = nav.snapshot?.()?.entry?.target;
+        return !nav.snapshot || (seen?.kind === "conversation" && (seen.inlineChannel || seen.channelId) === channelId &&
+          (seen.inline ?? undefined) === root) ? { ok: true } : refusal;
+      }
       // Across communities, let Buzz check membership and open the thread
       // without carrying a panel from the previous business into the next.
       const destination = origin !== s.origin
@@ -131,7 +169,7 @@ export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait
       return { ok: true };
     } catch { return attempt === sequence && scope.valid(s) ? refusal : { superseded: true }; }
   }
-  return { openChannelBesidePanel, keepPanel, activeConversation,
+  return { openChannelBesidePanel, localJobChannel, localJobSession, keepPanel, activeConversation,
     subscribeConversation: notify => nav?.subscribe?.(notify) ?? (() => {}) };
 }
 
@@ -660,7 +698,7 @@ export function installWorkspace(ctx, options) {
     // Preserve the original URL so a different business still needs an explicit switch.
     const target = link ?? BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams(params);
     try {
-      if (live && !inline && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) {
+      if (live && !inline && !reviewLocator(link)?.only && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) {
         besideSeq += 1;
         return true;
       }
@@ -838,6 +876,17 @@ export function installWorkspace(ctx, options) {
     useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
     return null;
   }
+  const jobVisits = new WeakMap();
+  function jobVisit(s, id) {
+    if (!id) return null;
+    if (!jobVisits.has(s)) jobVisits.set(s, new Map());
+    const visits = jobVisits.get(s);
+    if (!visits.has(id)) {
+      visits.set(id, { list: { top: 0 } });
+      if (visits.size > 100) visits.delete(visits.keys().next().value);
+    }
+    return visits.get(id);
+  }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
@@ -917,7 +966,8 @@ export function installWorkspace(ctx, options) {
     const Component = tab === "reviews" ? options.getReviews?.()?.[compact ? "ReviewPanel" : "ReviewsPage"]
       : tab === "roadmap" ? options.getBoard?.() : pageFor(tab) ? CorePage : views[tab];
     if (!Component) return h(ui.Failure, { message: "This view is unavailable.", retry: scope.reload });
-    const shared = { tab, business, businessId, registerCommands, params: args, openTab,
+    const jobState = tab === "jobs" ? jobVisit(s, reviewVisit ?? nav?.snapshot?.()?.entry?.id) : null;
+    const shared = { tab, business, businessId, registerCommands, params: args, openTab, jobState,
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
@@ -936,7 +986,7 @@ export function installWorkspace(ctx, options) {
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
     const reviewPage = tab === "reviews" && !compact;
     const screen = h(Component, { ...shared, ...(reviewPage ? { reviewVisit } : {}),
-      key: JSON.stringify([args, list ? visit : 0, reviewPage ? reviewVisit : null]) });
+      key: JSON.stringify([args, list ? visit : 0, reviewPage || tab === "jobs" ? reviewVisit : null]) });
     const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
@@ -1274,7 +1324,9 @@ export function installWorkspace(ctx, options) {
       if (other) { scope.choose(s, other); void navigate(target("jobs", { job: jobId, business: businessId })); return; }
       const dest = target("jobs", { job: jobId, business: businessId });
       const screen = nav.snapshot?.()?.entry?.target;
-      if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
+      // Push a page over a linked review group. Replacing the panel here
+      // would erase the return address along with its selected decisions.
+      if ((screen?.kind !== "conversation" || reviewLocator(screen.detail?.target)?.only || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
   }
   /** Opens a link in Buzz's right column, beside the conversation it was clicked in; `open` is the host's own opener,

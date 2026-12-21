@@ -297,9 +297,9 @@ function reviewsPart(ctx, bridge, services = {}) {
    * reason for all), their countdown and Undo. `bar` takes the place of the open item's own decision bar: one Approve
    * on screen, never two. `clear` drops the picks, as any change of what is listed does.
    * `linked`: the decisions a message named, which is all Select all may take, and of those only the ones whose job is
-   * known to have no open problem. `open`: the decision on screen. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
-  function usePicks(order, connected, { all = false, linked = null, open = null } = {}) {
-    const [picked, setPicked] = React.useState(() => new Map()); // id -> the version that was on screen when it was picked
+   * known to have no open problem. `open`: the decision on screen. Manual picks may be rejected together. Approval requires every job to be clear. */
+  function usePicks(order, connected, { all = false, linked = null, open = null, visit = null } = {}) {
+    const [picked, setPicked] = React.useState(() => visit?.picked ?? new Map()); // id -> the version that was on screen when it was picked
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
@@ -342,14 +342,22 @@ function reviewsPart(ctx, bridge, services = {}) {
     const undoAll = () => { for (const receipt of pending) store.undo(receipt.id); };
     const words = bulk?.verdict === "rejected" ? { doing: "Rejecting", done: "rejected" } : { doing: "Approving", done: "approved" };
     const notes = new Map((bulk?.refused ?? []).map((id) => [id, bulk.changed?.includes(id) ? "Changed since you picked it: open it to read the new version" : `Can't be ${words.done} here: open it to see why`]));
-    // What Approve N would take along: each open problem in full, right above it, and still there while Undo is.
+    // Keep rejection available, but never silently approve a subset of the selection.
     const taking = pending.length ? order.filter((entry) => pending.some((receipt) => receipt.id === entry.id)) : chosen;
     const wrong = taking.filter((entry) => problems.standing(entry) === "blocked"), unread = taking.filter((entry) => problems.standing(entry) === "unknown").length;
     const unchecked = chosen.some((entry) => problems.standing(entry) === "checking");
-    const notice = wrong.length || unread ? h(ui.Stack, { gap: 2 },
-      ...wrong.slice(0, 3).map((entry) => h(ui.Caution, { key: entry.id, eyebrow: `Open problem · ${entry.title}`, text: problems.problem(entry).text })),
-      wrong.length > 3 ? ui.Line(`${wrong.length - 3} more of these have an open problem.`) : null,
-      unread ? ui.Caption(`${unread} of these couldn't be checked for open problems.`) : null) : null;
+    const unsafe = wrong.length + unread;
+    const removeUnsafe = () => {
+      moved();
+      setPicked(new Map(chosen.filter(entry => problems.standing(entry) === "clear").map(entry => [entry.id, entry.version])));
+    };
+    const notice = unsafe ? h(ui.Stack, { gap: 2 },
+      ...wrong.slice(0, 1).map((entry) => h(ui.Caution, { key: entry.id, eyebrow: `Open problem · ${entry.title}`, text: problems.problem(entry).text })),
+      wrong.length > 1 ? ui.Line(`${wrong.length - 1} more of these have an open problem.`) : null,
+      unread ? ui.Caption(`${unread} of these couldn't be checked for open problems.`) : null,
+      !pending.length ? ui.Caption("Review these individually before approving.") : null,
+      !pending.length && unsafe < live.size && !unchecked ? h(ui.Actions, null,
+        h(ui.Button, { size: "sm", variant: "outline", onClick: removeUnsafe }, `Deselect ${unsafe} to review separately`)) : null) : null;
     let bulkBar = null;
     if (pending.length) {
       bulkBar = h(ui.DecisionBar, { notice, status: ui.Status(`${words.doing} ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((receipt) => receipt.deadline)) - Date.now()) / 1000))} s`) },
@@ -366,12 +374,16 @@ function reviewsPart(ctx, bridge, services = {}) {
           h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice, onReach: () => ready(chosen) },
-        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen)) void decideAll("approved"); } }, `Approve ${live.size}`),
-        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
-        h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
+      bulkBar = h(ui.DecisionBar, { status: ui.Strong(live.size === 1 ? `Selected · ${chosen[0].title}` : `${live.size} selected`), notice, onReach: () => ready(chosen) },
+        h(ui.Actions, null,
+          h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", disabled: !!unsafe, loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen) && chosen.every(entry => problems.standing(entry) === "clear")) void decideAll("approved"); } }, `Approve ${live.size}`),
+          h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
+          h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear")));
     }
-    return { live, pick, pickAll, every, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
+    React.useEffect(() => {
+      if (visit) visit.picked = picked;
+    }, [picked, visit]);
+    return { live, pick, pickAll, every, notes, pending: !!pending.length, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
   }
 
   // ---- the dock page: the list beside the item, as Activity -------------------
@@ -507,10 +519,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listToggle = current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bar: bulkBar,
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [listToggle, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setFocus(false); } : null })
-      : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
+      : link.status === "connected" && queue ? empty : null;
     const headerBadge = link.status === "connected" && queue && !work.waiting
       ? (waitingCount > 0
         ? h(ui.Chip, { label: `${waitingCount} waiting`, tone: "blue" })
@@ -519,9 +531,9 @@ function reviewsPart(ctx, bridge, services = {}) {
         : following || reviewShown(work.queue ?? queue, { businessId: current.filter, goal: work.goal }).length ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
-    const listFooter = !locked && link.status === "connected" && order.length && lane === "decide"
+    const listFooter = picks.pending ? null : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
       ? ui.Caption("J / K step · A approve · C changes")
-      : null;
+      : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
     return h(ui.Page, { label: "Reviews", fill: true, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", meta: headerBadge, actions: [
       listToggle,
@@ -529,7 +541,9 @@ function reviewsPart(ctx, bridge, services = {}) {
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }));
+      h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }),
+      // Undo stays reachable even when a resize or focus mode hides the list.
+      picks.pending ? bulkBar : null);
   }
 
   /** What Select all leaves for you to pick yourself, and why. Null: it takes everything. */
@@ -539,7 +553,21 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
 
   // ---- the side panel: one item, stepping through the queue -------------------
-  function ReviewPanel({ target, workspaceBusiness, params, registerCommands }) {
+  // The host unmounts the tab while a job is open. Only the very same
+  // history entry may restore ticks, and usePicks checks their versions again.
+  const groupVisits = new Map();
+  function ReviewPanel(props) {
+    const { target } = props;
+    const entry = optional("navigation")?.snapshot?.()?.entry;
+    const key = entry?.id && entry.target?.detail?.target === target && reviewLocator(target)?.only
+      ? JSON.stringify([relayNow()?.viewer, relayNow()?.origin, entry.id, target]) : null;
+    if (key && !groupVisits.has(key)) {
+      groupVisits.set(key, { place: { top: 0 } });
+      if (groupVisits.size > 50) groupVisits.delete(groupVisits.keys().next().value);
+    }
+    return h(ReviewPanelVisit, { ...props, key: key ?? target, visit: groupVisits.get(key) });
+  }
+  function ReviewPanelVisit({ target, workspaceBusiness, params, registerCommands, visit }) {
     const locator = reviewLocator(target);
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
     // The queue opens where Reviews is (the open community's business), unless the link names one.
@@ -572,8 +600,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
     const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
     const work = useWorked(filter, link.status === "connected", assignee, only, linked);
-    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry });
-    React.useEffect(() => { picks.clear(); }, [target]); // what was picked from one message never carries into the next one's list
+    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry, visit });
+    React.useEffect(() => { if (!visit) picks.clear(); }, [target, visit]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.
     const relist = (change) => (value) => { picks.clear(); change(value); };
@@ -603,7 +631,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
-        h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
+        h(ui.PanelBody, { place: visit?.place }, h(ui.Stack, { gap: 4 },
           only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
             work.order.length > 1 && (picks.every.ready || picks.every.checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: picks.every.checking, onClick: picks.pickAll }, "Select all") : null,
             h(ui.Button, { key: "all", size: "sm", variant: "ghost", onClick: () => { picks.clear(); setOnly(null); setLinked(null); } }, "Show every review")) : null,
@@ -892,6 +920,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       problems.reset();
       lastOpen.clear();
       selections.clear();
+      groupVisits.clear();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });
       placed = { host: null, filter: null };

@@ -362,7 +362,8 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
     const textOf = (n) => Array.isArray(n) ? n.map(textOf).join(" ") : n && typeof n === "object" ? textOf(n.children) : (n == null || typeof n === "boolean") ? "" : String(n);
     const words = (n) => textOf(n).replace(/\s+/g, " ").trim();
     const buttons = (n) => Array.isArray(n) ? n.flatMap(buttons) : !n || typeof n !== "object" ? [] : [...(n.type === "button" ? [n] : []), ...buttons(n.children)];
-    const draw = () => expand(h(JobsView, { businessId: "biz-cedar", params: { job: "sw_rec" }, compact, session, openTab() {} }), "root");
+    const jobState = {};
+    const draw = (path = "root") => expand(h(JobsView, { businessId: "biz-cedar", params: { job: "sw_rec" }, compact, session, jobState, openTab() {} }), path);
 
     let tree = draw();
     const out = words(tree);
@@ -396,6 +397,11 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
     named().at(-1).props.onClick();
     assert.equal(openedThreads.at(-1)?.channelId, "ch-seo");
     assert.equal(openedThreads.at(-1)?.messageId, rootB);
+    assert.equal(openedThreads.at(-1)?.jobThread, true);
+    assert.equal(jobState.talk.jobId, "sw_rec");
+    assert.ok(jobState.talk.expandedRun);
+    draw("back");
+    assert.match(words(draw("back")), /Open the conversation in #seo-updates/);
 
     // The completion may fall outside the five or ten visible rows.
     const savedRuns = fullDetail.runs;

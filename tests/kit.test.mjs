@@ -261,10 +261,13 @@ test("kit: a frame says there is more below when the work's page is taller, that
   assert.doesNotMatch(drawn(804, 640, { live, tall }), /below/, "all of it shows");
   // The same message wraps to 709 in a panel 430 wide: its picture alone would say it fits.
   assert.match(drawn(430, 640, { live, tall }), /May be more below/);
-  assert.doesNotMatch(drawn(430, 640, { live, tall: { px: 300, width: 640 } }), /below/, "short enough however it wraps");
+  // Six paragraphs of two lines become three each: 414 high in the picture, 546 on screen, more than the width alone would say.
+  assert.match(drawn(511, 530, { live, tall: { px: 414, width: 656 } }), /May be more below/);
+  assert.match(drawn(430, 640, { live, tall: { px: 300, width: 640 } }), /May be more below/);
   // Words across the whole page: 474 high in its picture, 936 in a panel.
   assert.match(drawn(533, 580, { live, tall: { px: 474, width: 1280 } }), /May be more below/);
-  assert.doesNotMatch(drawn(390, 640, { live, tall: { px: 616, width: 390 } }), /below/, "its picture was taken this narrow");
+  assert.doesNotMatch(drawn(700, 640, { live, tall: { px: 616, width: 640 } }), /below/, "wide enough for its own margins too");
+  assert.match(drawn(650, 640, { live, tall: { px: 616, width: 640 } }), /May be more below/);
   assert.match(drawn(804, 640, { live }), /May be more below/, "no picture: not known, and not claimed");
   assert.doesNotMatch(drawn(804, 640, {}), /below/, "a picture or text scrolls in Buzz's own frame");
   assert.doesNotMatch(drawn(804, 400, { live, tall }), /Open full size/);

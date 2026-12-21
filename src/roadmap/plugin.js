@@ -1279,7 +1279,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * measured bounds, regardless of any DOM overflow clipping.
    * `live`: a page Buzz draws, out of the plugin's reach. `tall` ({ px, width }): how high and wide the content in its picture
    * is, when there is one. A frame shorter than that says there is more below. In a frame narrower than the content its words
-   * wrap taller, and without a picture nobody knows: then it says there may be, unless it is short enough to fit even so.
+   * wrap taller, and without a picture nobody knows: then it says there may be, however short it is: how far it wraps can't be worked out.
    * `onFull`: opens the work bigger, on the same thin line. */
   const Canvas = ({ label, toolbar, fit = false, compact = false, live = false, tall = null, onFull, children }) => {
     const body = React.useRef(null);
@@ -1294,8 +1294,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       return () => watch.disconnect();
     }, []);
     const [wide, high] = String(room ?? "0x0").split("x").map(Number), shown = live && high > 0;
-    const reflow = tall ? Math.max(1, tall.width / wide) : 1;
-    const more = !shown ? null : !tall ? "May be more below" : tall.px > high + 24 ? "More below: scroll" : tall.px * reflow > high + 24 ? "May be more below" : null;
+    const more = !shown ? null : !tall ? "May be more below" : tall.px > high + 24 ? "More below: scroll" : wide < tall.width + 48 ? "May be more below" : null;
     return h("figure", { "aria-label": label, style: { ...card, borderRadius: "var(--radius-container)", boxShadow: "var(--shadow-xs)", margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
       toolbar ? h("div", { style: { ...cardHeader, justifyContent: "space-between", borderBottom: "1px solid var(--border-standard)" } }, ...each(toolbar)) : null,
       h("div", { ref: body, style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)),

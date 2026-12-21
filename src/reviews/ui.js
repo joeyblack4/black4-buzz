@@ -105,7 +105,7 @@ function reviewScreens(React, store, bridge) {
   /** The maker (a Buzz identity when the review names an agent key) and what
    * set it off. `size`: the avatar's. `inline`: one line, with `children` at its
    * end; the app and the person are in Details. */
-  function Byline({ review, item, size = "small", inline = false, where, children }) {
+  function Byline({ review, item, size = "small", inline = false, originLast = false, where, children }) {
     const { maker, origin } = reviewByline(review, item);
     const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
     const name = profile?.name || maker.name;
@@ -114,7 +114,7 @@ function reviewScreens(React, store, bridge) {
     return h(BylineLine, {
       avatar: h(Avatar, { name, picture: profile?.picture, size, shape: maker.agent ? "squircle" : "circle" }),
       name, badge: maker.signed ? "Signed" : undefined,
-      inline, detail: inline ? where : madeWith(maker) || undefined,
+      inline, originLast, detail: inline ? where : madeWith(maker) || undefined,
       origin: job ? (inline ? job.name : `From the job: ${job.name}`) : origin.text, originGlyph: ORIGIN_GLYPH[job ? "job" : origin.kind],
       onOrigin: job ? (job.open ?? undefined) : canOpen ? () => bridge.openThread(origin) : undefined,
     }, children);
@@ -148,7 +148,7 @@ function reviewScreens(React, store, bridge) {
   const CANVAS = {
     /** The agent's artifact, live: the review's own preview of the work (never
      * the review application), with the platform's capture behind it while it loads. */
-    page({ review, item, link }) {
+    page({ review, item, link, onFull }) {
       const at = [review.businessId, review.assetId, item.key], live = !!bridge.browser;
       // Now and Search open live, like After, when the review carries those pages.
       const views = {
@@ -161,22 +161,24 @@ function reviewScreens(React, store, bridge) {
       const shown = has(which) ? which : "after";
       const view = views[shown];
       const loaded = usePicture(review, item, view.shot), picture = view.shot ? loaded : null;
-      const image = picture || (shown !== "after" && !view.link) ? h(CanvasImage, { src: picture, alt: view.alt }) : null;
+      // Only the capture knows how far a live page goes: Buzz draws the page itself out of the plugin's reach.
+      const [height, setHeight] = React.useState({ of: null, tall: null });
+      const image = picture || (shown !== "after" && !view.link) ? h(CanvasImage, { src: picture, alt: view.alt, onTall: view.link ? (tall) => setHeight({ of: picture, tall }) : undefined }) : null;
       const toolbar = has("before") || has("search") ? nowAfter(shown, setWhich, item.title, { before: has("before"), search: has("search") }) : null;
       // Nothing to show: one line, never a big empty frame.
       if (!view.link && !picture && !toolbar) return Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here.");
       // The live page over its capture: the capture shows until the page paints.
-      return h(Canvas, { label: view.label, toolbar, fit: live },
+      return h(Canvas, { label: view.label, toolbar, fit: live, onFull, live: !!view.link, tall: picture && height.of === picture ? height.tall : null },
         view.link ? h(ui.Layers, { key: view.link }, image, h(ui.LivePage, { View: bridge.browser, url: view.link, label: view.label }))
           : image ?? Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },
     /** An image, large, with Now / After when there is a before. */
-    media({ review, item }) {
+    media({ review, item, onFull }) {
       const before = store.hasBefore(review.businessId, review.assetId, item.key);
       const [which, setWhich] = React.useState("after");
       const shown = before ? which : "after";
       const src = usePicture(review, item, shown);
-      return h(Canvas, { label: `The work: ${item.title}`,
+      return h(Canvas, { label: `The work: ${item.title}`, onFull,
         toolbar: before ? nowAfter(shown, setWhich, item.card?.show?.label ?? item.title) : null },
         h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` }));
     },
@@ -195,10 +197,10 @@ function reviewScreens(React, store, bridge) {
       return change ?? Note(item.action || "No change was attached.");
     },
   };
-  /** Which canvas a review item gets: its artifact page, its image, else the fallback. */
-  function Work({ review, item, link }) {
-    if (link) return h(CANVAS.page, { review, item, link });
-    if (store.pictureKind(review.businessId, review.assetId, item.key) || item.card?.show?.type === "media") return h(CANVAS.media, { review, item });
+  /** Which canvas a review item gets: its artifact page, its image, else the fallback. `onFull` opens it bigger. */
+  function Work({ review, item, link, onFull }) {
+    if (link) return h(CANVAS.page, { review, item, link, onFull });
+    if (store.pictureKind(review.businessId, review.assetId, item.key) || item.card?.show?.type === "media") return h(CANVAS.media, { review, item, onFull });
     return h(CANVAS.fallback, { item });
   }
 
@@ -468,7 +470,7 @@ function reviewScreens(React, store, bridge) {
     const warnings = useCautions(review, item, onItem);
     return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection in the list to decide here.")) });
   }
-  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
+  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -558,7 +560,7 @@ function reviewScreens(React, store, bridge) {
     const ownReading = React.useRef({}), kept = reading ?? ownReading.current;
     if (id && kept.id !== id) Object.assign(kept, { id, place: { top: 0 } });
     const wrap = (title, body, bar = null, fit = false) =>
-      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit, place: id ? kept.place : undefined }, body));
+      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit, snug: fit, place: id ? kept.place : undefined }, body));
 
     if (link.status !== "connected") return wrap("Reviews", h(NotConnected, { link }));
     if (state.error) {
@@ -586,15 +588,16 @@ function reviewScreens(React, store, bridge) {
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
         reviewerProblem(review),
-        h(Byline, { review, item, size: "tiny", inline: true }, ...contextChips),
+        // Beside live work every line counts: which decision this is shares the byline's, and what it changes comes before its job.
+        h(Byline, { review, item, size: "tiny", inline: true, originLast: fit }, ...contextChips, fit ? among : null),
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
-        among,
+        fit ? null : among,
         Question(headline),
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
         plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null),
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
-        !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
-      h(Work, { review, item, link: preview }));
+        !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item), open: !fit }) : null, h(Details, { review, item })) },
+      h(Work, { review, item, link: preview, onFull }));
     return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 

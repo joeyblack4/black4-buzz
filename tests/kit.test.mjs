@@ -223,19 +223,56 @@ test("kit: a run that went well is a Black 4 blue brick, a failed one isn't the 
   assert.equal(new Set([good, bad, moving, attention, off].map((style) => style.background)).size, 5, "five looks");
 });
 
-test("kit: live work keeps its room in a short window, and the article around it never scrolls", () => {
+test("kit: live work is the main thing at every size, and the article around it never scrolls", () => {
   const h = (type, props, ...children) => ({ type, props: { ...props, children } });
   const ui = loadKit()({ createElement: h, useId: () => "id", useEffect() {}, useState: (v) => [v, () => {}] });
   const box = ui.Article({ label: "L", fit: true, heading: "h", details: "d", children: "work" });
   const [style, article] = box.props.children, css = style.props.children[0], own = `[id="${box.props.id}"] > article`;
   // Buzz draws a live page as a native layer cut off only at the window's edge: scrolled with the article, it would cover Approve.
   assert.deepEqual([...css.matchAll(/^\s*(.*?) \{[^}]*overflow: auto/gm)].map((rule) => rule[1]), [`${own} > :first-child, ${own} > :last-child`]);
-  // Whatever the heading and details hold, the work is left a share of every layout.
+  // Whatever the heading and details hold, the work is left about half of the height or more, but for a sliver of a window.
   const left = [...css.matchAll(/fit-content\((\d+)%\) minmax\(0, 1fr\) fit-content\((\d+)%\)/g)].map((m) => 100 - m[1] - m[2]);
-  assert.deepEqual(left, [30, 52, 44, 31]);
-  assert.match(css, /@container \(max-height: 30rem\) \{[\s\S]* h2 \{ order: -1;/, "in a short window the question is first, never what has to be scrolled to");
-  assert.match(css, /@container \(max-height: 30rem\)/);
+  assert.deepEqual(left, [52, 44, 58, 31]);
+  assert.match(css, /^\[id="[^"]+"\] > article > :first-child h2 \{ order: -1;/m, "the question is first at every size, never what has to be scrolled to");
+  assert.match(css, /@container \(min-width: 54rem\) \{[\s\S]* > :nth-child\(2\) \{ grid-area: 1 \/ 2 \/ -1 \/ 3; \}/, "on a wide page the work stands beside them at full height");
+  // What approving does is the hint on a closed section: it is shown at every size, never hidden to save a line.
+  assert.doesNotMatch(css, /text-caption \{[^}]*display: none/);
+  assert.match(css, /^\[id="[^"]+"\] > article > :last-child \[aria-expanded="false"\] \.text-caption \{[^}]*-webkit-line-clamp: 2/m);
   assert.deepEqual(article.props.children.map((part) => part?.props?.children[0] ?? part), ["h", "work", "d"]);
+});
+
+test("kit: a frame says there is more below when the work's page is taller, that there may be when nobody can know, and offers the full size", (t) => {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const said = (node) => (node == null || typeof node !== "object" ? String(node ?? "") : Array.isArray(node) ? node.map(said).join("") : typeof node.type === "function" ? said(node.type(node.props)) : said(node.props.children));
+  const real = globalThis.ResizeObserver;
+  t.after(() => { globalThis.ResizeObserver = real; });
+  let watched = 0;
+  globalThis.ResizeObserver = class { observe() { watched += 1; } disconnect() {} };
+  /** Draws once to measure a frame of that size, then again with what it measured. */
+  const drawn = (wide, high, props) => {
+    let height = null;
+    const React = { createElement: h, Fragment: "f", useId: () => "id", useEffect() {}, useRef: () => ({ current: { clientWidth: wide, clientHeight: high } }), useState: () => [height, (next) => { height = next; }], useLayoutEffect: (run) => run() };
+    const ui = loadKit()(React);
+    ui.Canvas({ label: "L", ...props, children: "work" });
+    return said(ui.Canvas({ label: "L", ...props, children: "work" }));
+  };
+  const live = true, tall = { px: 616, width: 640 }; // a letter 640 wide in the middle of its page
+  assert.match(drawn(804, 400, { live, tall }), /More below: scroll/);
+  assert.doesNotMatch(drawn(804, 640, { live, tall }), /below/, "all of it shows");
+  // The same message wraps to 709 in a panel 430 wide: its picture alone would say it fits.
+  assert.match(drawn(430, 640, { live, tall }), /May be more below/);
+  // Six paragraphs of two lines become three each: 414 high in the picture, 546 on screen, more than the width alone would say.
+  assert.match(drawn(511, 530, { live, tall: { px: 414, width: 656 } }), /May be more below/);
+  assert.match(drawn(430, 640, { live, tall: { px: 300, width: 640 } }), /May be more below/);
+  // Words across the whole page: 474 high in its picture, 936 in a panel.
+  assert.match(drawn(533, 580, { live, tall: { px: 474, width: 1280 } }), /May be more below/);
+  assert.doesNotMatch(drawn(700, 640, { live, tall: { px: 616, width: 640 } }), /below/, "wide enough for its own margins too");
+  assert.match(drawn(650, 640, { live, tall: { px: 616, width: 640 } }), /May be more below/);
+  assert.match(drawn(804, 640, { live }), /May be more below/, "no picture: not known, and not claimed");
+  assert.doesNotMatch(drawn(804, 640, {}), /below/, "a picture or text scrolls in Buzz's own frame");
+  assert.doesNotMatch(drawn(804, 400, { live, tall }), /Open full size/);
+  assert.match(drawn(804, 640, { live, tall, onFull() {} }), /Open full size/);
+  assert.ok(watched > 0, "it is measured again as the panel changes size");
 });
 
 test("kit: a list is counted in bricks, one each, and never as a bar of shares", () => {

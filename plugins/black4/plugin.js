@@ -6013,9 +6013,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Surface = ({ label, onFocus, onBlur, children }) =>
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
   /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
-   * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
-  const PanelBody = ({ fit = false, narrow = false, place, children }) =>
-    h("div", { "data-buzz-ui": "", ...usePlace(place), style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
+   * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred).
+   * `snug`: less above and below, for live work that needs the height. */
+  const PanelBody = ({ fit = false, snug = false, narrow = false, place, children }) =>
+    h("div", { "data-buzz-ui": "", ...usePlace(place), style: { padding: snug ? "var(--space-2) var(--space-panel-inset)" : "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
       ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
@@ -6753,8 +6754,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Who made something and what set it off, as Buzz writes a message's
    * author line: the maker's Avatar and name (and the app they used), then
    * the origin with its mark. `onOrigin` makes the origin open its thread.
-   * `inline`: the origin and `children` (chips) share the author's line. */
-  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, children }) => {
+   * `inline`: the origin and `children` (chips) share the author's line, the chips first with `originLast`. */
+  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, originLast = false, children }) => {
     const mark = originGlyph && ICON[originGlyph] ? originGlyph : null;
     const from = !origin ? null : onOrigin
       ? h(Button, { variant: "link", size: "text", title: inline ? `From ${origin}` : undefined, onClick: onOrigin }, h(Fragment, null, mark ? icon(ICON[mark], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin))
@@ -6767,17 +6768,38 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         // Badge.tsx (tone success): a fact Black 4 checked, not one the agent reported.
         badge ? h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": "success" }, badge) : null,
         detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null,
-        ...(inline ? [from ? h("span", { key: "from", style: { minWidth: 0 } }, from) : null, ...each(children)] : [])),
+        ...(inline ? [originLast ? each(children) : [], from ? h("span", { key: "from", style: { minWidth: 0 } }, from) : null, originLast ? [] : each(children)].flat() : [])),
       from && !inline ? h("span", null, from) : null));
   };
   /** The work, big: a frame that takes the panel's height (Diffs' card,
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
-   * measured bounds, regardless of any DOM overflow clipping. */
-  const Canvas = ({ label, toolbar, fit = false, compact = false, children }) =>
-    h("figure", { "aria-label": label, style: { ...card, borderRadius: "var(--radius-container)", boxShadow: "var(--shadow-xs)", margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
+   * measured bounds, regardless of any DOM overflow clipping.
+   * `live`: a page Buzz draws, out of the plugin's reach. `tall` ({ px, width }): how high and wide the content in its picture
+   * is, when there is one. A frame shorter than that says there is more below. In a frame narrower than the content its words
+   * wrap taller, and without a picture nobody knows: then it says there may be, however short it is: how far it wraps can't be worked out.
+   * `onFull`: opens the work bigger, on the same thin line. */
+  const Canvas = ({ label, toolbar, fit = false, compact = false, live = false, tall = null, onFull, children }) => {
+    const body = React.useRef(null);
+    const [room, setRoom] = React.useState(null);
+    React.useLayoutEffect(() => {
+      const node = body.current;
+      if (!node || typeof ResizeObserver !== "function") return undefined;
+      const measure = () => { const now = `${node.clientWidth}x${node.clientHeight}`; setRoom(now); };
+      measure();
+      const watch = new ResizeObserver(measure);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, []);
+    const [wide, high] = String(room ?? "0x0").split("x").map(Number), shown = live && high > 0;
+    const more = !shown ? null : !tall ? "May be more below" : tall.px > high + 24 ? "More below: scroll" : wide < tall.width + 48 ? "May be more below" : null;
+    return h("figure", { "aria-label": label, style: { ...card, borderRadius: "var(--radius-container)", boxShadow: "var(--shadow-xs)", margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
       toolbar ? h("div", { style: { ...cardHeader, justifyContent: "space-between", borderBottom: "1px solid var(--border-standard)" } }, ...each(toolbar)) : null,
-      h("div", { style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)));
+      h("div", { ref: body, style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)),
+      more || onFull ? h("div", { style: { flex: "none", display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: onFull ? "space-between" : "center", gap: "0 var(--space-3)", padding: "var(--space-half) var(--space-3)", borderTop: "1px solid var(--border-standard)" } },
+        h("span", { role: "status", className: "text-label-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } }, ...(more ? [icon(ICON.chevron, 14, { key: "mark" }), more] : [])),
+        onFull ? h(Button, { size: "text", variant: "link", onClick: onFull }, h(Fragment, null, icon(ICON.expand, 14, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-2px" } }), "Open full size")) : null) : null);
+  };
   /** Layers in the canvas, each filling it, the last on top (a live page over its capture). */
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
@@ -6828,14 +6850,34 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       return 1;
     } catch { return 1; }
   };
-  /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat). */
-  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false }) => {
+  /** How wide a picture's own content is, in its pixels: a letter in the middle of a wide page is as wide as the letter. Read
+   * from a small copy, which is enough for the edges of a block of words. The whole width when it can't be read. */
+  const contentWide = (node) => {
+    try {
+      const width = Math.min(320, node.naturalWidth), rows = Math.max(1, Math.min(1000, Math.round(node.naturalHeight / 4)));
+      const canvas = node.ownerDocument.createElement("canvas");
+      Object.assign(canvas, { width, height: rows });
+      const ink = canvas.getContext("2d", { willReadFrequently: true });
+      ink.drawImage(node, 0, 0, width, rows);
+      const { data } = ink.getImageData(0, 0, width, rows), blank = [...data.slice(-4)];
+      let left = width, right = -1;
+      for (let at = 0; at < data.length; at += 4) {
+        const x = (at / 4) % width;
+        if ((x < left || x > right) && [0, 1, 2].some((c) => Math.abs(data[at + c] - blank[c]) > 12)) { left = Math.min(left, x); right = Math.max(right, x); }
+      }
+      return right < 0 ? node.naturalWidth : Math.round((right - left + 1) * node.naturalWidth / width);
+    } catch { return node.naturalWidth; }
+  };
+  /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat).
+   * `onTall`: told how high and wide the captured page's own content is. */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false, onTall }) => {
     // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
     const [measured, setMeasured] = React.useState(null);
     const tall = !!src && measured?.src === src && measured.tall;
     const measure = (node) => {
       if (!node?.naturalWidth) return;
       const next = node.naturalHeight > node.naturalWidth * 1.4;
+      if (onTall && measured?.src !== src) onTall({ px: Math.round(node.naturalHeight * contentEnd(node)), width: contentWide(node) });
       setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next, width: node.naturalWidth, height: node.naturalHeight, end: natural ? contentEnd(node) : 1 }));
     };
     const own = natural && measured?.src === src ? measured : null;
@@ -6886,27 +6928,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
-  /** A short window (a small laptop, a panel under a tall bar): the question is set smaller and the closed sections
-   * share one line, so the work keeps the room they took. The question comes first there: it is never the part that has to be
-   * scrolled to. */
-  const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`;
+  /** The work is the main thing: the question is set small and first, and the closed sections share one line under the
+   * work, each with its hint (what approving does), so it takes what is left. With room beside it (a full page), both
+   * stand next to the work, which then has the whole height. */
+  const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`, beside = "(min-width: 54rem)", under = "(max-width: 53.99rem)";
     return `${box} { container-type: size; flex: 1; min-height: 0; }
-${box} > article { display: grid; grid-template-rows: fit-content(32%) minmax(0, 1fr) fit-content(38%); gap: var(--space-3); height: 100%; }
+${box} > article { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); height: 100%; }
 ${top}, ${end} { overflow: auto; min-height: 0; }
-@container (max-height: 30rem) {
-  ${box} > article { grid-template-rows: fit-content(28%) minmax(0, 1fr) fit-content(20%); gap: var(--space-2); }
+${top} h2 { order: -1; font-size: 1.0625rem; line-height: 1.3; }
+@container ${under} {
+  ${box} > article { grid-template-rows: fit-content(28%) minmax(0, 1fr) fit-content(20%); }
   ${box} > article:has(> :last-child [aria-expanded="true"]) { grid-template-rows: fit-content(20%) minmax(0, 1fr) fit-content(36%); }
-  ${top} h2 { order: -1; font-size: 0.9375rem; line-height: 1.3; }
-  ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-3) !important; }
-  ${end}:not(${open}) > * > * { flex: 1 1 8rem; min-width: 0; }
-  ${end} [aria-expanded="false"] .text-caption { display: none; }
+  ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-2) !important; }
+  ${end}:not(${open}) > * > * { flex: 1 1 10.5rem; min-width: 0; }
+  ${end}:not(${open}) > * > :last-child { flex: 0 1 6rem; }
 }
-@container (max-height: 18rem) {
+@container ${under} and (max-height: 34rem) {
+  ${box} > article { grid-template-rows: fit-content(22%) minmax(0, 1fr) fit-content(20%); }
+  ${top} h2 { font-size: 0.9375rem; }
+}
+@container ${under} and (max-height: 18rem) {
   ${box} > article { grid-template-rows: fit-content(45%) minmax(0, 1fr) fit-content(24%); }
-}`; };
+}
+@container ${beside} {
+  ${box} > article { grid-template: fit-content(50%) minmax(0, 1fr) / 18rem minmax(0, 1fr); gap: var(--space-3) var(--space-4); }
+  ${part} :nth-child(2) { grid-area: 1 / 2 / -1 / 3; }
+}
+${end} [aria-expanded="false"] span:has(> .text-caption) { flex-wrap: wrap; row-gap: 0 !important; }
+${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal !important; }`; };
   /** A decision's heading, its work and its details. `fit`: live work fills what the other two leave. They are capped
-   * and scroll within themselves, so the work keeps at least 30% of the height, and about half of a short one until a
-   * section is opened. The whole never scrolls: Buzz draws a live page as a native layer, cut off only at the window's
+   * and scroll within themselves, so the work keeps at least about half of the height, and the whole of it on a wide page. The whole never scrolls: Buzz draws a live page as a native layer, cut off only at the window's
    * edge, so a scrolled page would cover Approve. */
   const Article = ({ label, heading, details, fit = false, children }) => {
     const id = `b4-article-${React.useId()}`;
@@ -10525,7 +10576,7 @@ function reviewScreens(React, store, bridge) {
   /** The maker (a Buzz identity when the review names an agent key) and what
    * set it off. `size`: the avatar's. `inline`: one line, with `children` at its
    * end; the app and the person are in Details. */
-  function Byline({ review, item, size = "small", inline = false, where, children }) {
+  function Byline({ review, item, size = "small", inline = false, originLast = false, where, children }) {
     const { maker, origin } = reviewByline(review, item);
     const profile = maker.pubkey ? bridge.profile?.(maker.pubkey) : null;
     const name = profile?.name || maker.name;
@@ -10534,7 +10585,7 @@ function reviewScreens(React, store, bridge) {
     return h(BylineLine, {
       avatar: h(Avatar, { name, picture: profile?.picture, size, shape: maker.agent ? "squircle" : "circle" }),
       name, badge: maker.signed ? "Signed" : undefined,
-      inline, detail: inline ? where : madeWith(maker) || undefined,
+      inline, originLast, detail: inline ? where : madeWith(maker) || undefined,
       origin: job ? (inline ? job.name : `From the job: ${job.name}`) : origin.text, originGlyph: ORIGIN_GLYPH[job ? "job" : origin.kind],
       onOrigin: job ? (job.open ?? undefined) : canOpen ? () => bridge.openThread(origin) : undefined,
     }, children);
@@ -10568,7 +10619,7 @@ function reviewScreens(React, store, bridge) {
   const CANVAS = {
     /** The agent's artifact, live: the review's own preview of the work (never
      * the review application), with the platform's capture behind it while it loads. */
-    page({ review, item, link }) {
+    page({ review, item, link, onFull }) {
       const at = [review.businessId, review.assetId, item.key], live = !!bridge.browser;
       // Now and Search open live, like After, when the review carries those pages.
       const views = {
@@ -10581,22 +10632,24 @@ function reviewScreens(React, store, bridge) {
       const shown = has(which) ? which : "after";
       const view = views[shown];
       const loaded = usePicture(review, item, view.shot), picture = view.shot ? loaded : null;
-      const image = picture || (shown !== "after" && !view.link) ? h(CanvasImage, { src: picture, alt: view.alt }) : null;
+      // Only the capture knows how far a live page goes: Buzz draws the page itself out of the plugin's reach.
+      const [height, setHeight] = React.useState({ of: null, tall: null });
+      const image = picture || (shown !== "after" && !view.link) ? h(CanvasImage, { src: picture, alt: view.alt, onTall: view.link ? (tall) => setHeight({ of: picture, tall }) : undefined }) : null;
       const toolbar = has("before") || has("search") ? nowAfter(shown, setWhich, item.title, { before: has("before"), search: has("search") }) : null;
       // Nothing to show: one line, never a big empty frame.
       if (!view.link && !picture && !toolbar) return Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here.");
       // The live page over its capture: the capture shows until the page paints.
-      return h(Canvas, { label: view.label, toolbar, fit: live },
+      return h(Canvas, { label: view.label, toolbar, fit: live, onFull, live: !!view.link, tall: picture && height.of === picture ? height.tall : null },
         view.link ? h(ui.Layers, { key: view.link }, image, h(ui.LivePage, { View: bridge.browser, url: view.link, label: view.label }))
           : image ?? Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },
     /** An image, large, with Now / After when there is a before. */
-    media({ review, item }) {
+    media({ review, item, onFull }) {
       const before = store.hasBefore(review.businessId, review.assetId, item.key);
       const [which, setWhich] = React.useState("after");
       const shown = before ? which : "after";
       const src = usePicture(review, item, shown);
-      return h(Canvas, { label: `The work: ${item.title}`,
+      return h(Canvas, { label: `The work: ${item.title}`, onFull,
         toolbar: before ? nowAfter(shown, setWhich, item.card?.show?.label ?? item.title) : null },
         h(CanvasImage, { src, alt: `${item.title}: ${shown === "before" ? "now" : "after"}` }));
     },
@@ -10615,10 +10668,10 @@ function reviewScreens(React, store, bridge) {
       return change ?? Note(item.action || "No change was attached.");
     },
   };
-  /** Which canvas a review item gets: its artifact page, its image, else the fallback. */
-  function Work({ review, item, link }) {
-    if (link) return h(CANVAS.page, { review, item, link });
-    if (store.pictureKind(review.businessId, review.assetId, item.key) || item.card?.show?.type === "media") return h(CANVAS.media, { review, item });
+  /** Which canvas a review item gets: its artifact page, its image, else the fallback. `onFull` opens it bigger. */
+  function Work({ review, item, link, onFull }) {
+    if (link) return h(CANVAS.page, { review, item, link, onFull });
+    if (store.pictureKind(review.businessId, review.assetId, item.key) || item.card?.show?.type === "media") return h(CANVAS.media, { review, item, onFull });
     return h(CANVAS.fallback, { item });
   }
 
@@ -10888,7 +10941,7 @@ function reviewScreens(React, store, bridge) {
     const warnings = useCautions(review, item, onItem);
     return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection in the list to decide here.")) });
   }
-  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
+  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -10978,7 +11031,7 @@ function reviewScreens(React, store, bridge) {
     const ownReading = React.useRef({}), kept = reading ?? ownReading.current;
     if (id && kept.id !== id) Object.assign(kept, { id, place: { top: 0 } });
     const wrap = (title, body, bar = null, fit = false) =>
-      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit, place: id ? kept.place : undefined }, body));
+      h(Subview, { header: header(title), footer: bar }, h(PanelBody, { fit, snug: fit, place: id ? kept.place : undefined }, body));
 
     if (link.status !== "connected") return wrap("Reviews", h(NotConnected, { link }));
     if (state.error) {
@@ -11006,15 +11059,16 @@ function reviewScreens(React, store, bridge) {
     const body = h(ui.Article, { key: `${id}@${item.version}`, label: headline, fit,
       heading: h(Stack, { gap: 2 },
         reviewerProblem(review),
-        h(Byline, { review, item, size: "tiny", inline: true }, ...contextChips),
+        // Beside live work every line counts: which decision this is shares the byline's, and what it changes comes before its job.
+        h(Byline, { review, item, size: "tiny", inline: true, originLast: fit }, ...contextChips, fit ? among : null),
         reviewReplaces(review) ? Caption(reviewReplaces(review)) : null,
-        among,
+        fit ? null : among,
         Question(headline),
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
         plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null),
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
-        !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
-      h(Work, { review, item, link: preview }));
+        !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item), open: !fit }) : null, h(Details, { review, item })) },
+      h(Work, { review, item, link: preview, onFull }));
     return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
@@ -12425,10 +12479,10 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
           h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: close }, "Cancel"))) : null);
   }
 
-  /** `stuck`: nobody is doing it, so it opens by itself. */
-  function Carrier({ review, decision, stuck = false }) {
+  /** `stuck`: nobody is doing it, so it opens by itself, or says so on its line where opening would take the work's room (`open` false). */
+  function Carrier({ review, decision, stuck = false, open = true }) {
     if (!reviewStillRuns(decision)) return null;
-    return h(ui.Disclosure, { key: "carrier", title: "Who does this next", glyph: "people", defaultOpen: stuck }, h(Body, { key: `${review.businessId}/${review.assetId}`, review }));
+    return h(ui.Disclosure, { key: "carrier", title: "Who does this next", glyph: "people", defaultOpen: stuck && open, summary: stuck ? "Not finished yet" : undefined }, h(Body, { key: `${review.businessId}/${review.assetId}`, review }));
   }
   return { Carrier };
 }
@@ -12954,7 +13008,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listToggle = current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
+      // With the list open, putting it away is what makes the work bigger; the open decision stays as it is.
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, onFull: narrow || focused ? undefined : toggleList, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [listToggle, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setFocus(false); } : null })
       : link.status === "connected" && queue ? empty : null;
@@ -13044,8 +13099,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
     // Opened from a chat card there is no workspace bar around this panel, so its full-page button is drawn here.
-    const widen = !workspaceBusiness && entry ? h(ui.IconButton, { key: "full-view", label: "Full view", glyph: "expand", large: true, disabled: unsaved, onClick: () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey }) }) : null;
-    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
+    const toFull = () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey });
+    const widen = !workspaceBusiness && entry ? h(ui.IconButton, { key: "full-view", label: "Full view", glyph: "expand", large: true, disabled: unsaved, onClick: toFull }) : null;
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onFull: unsaved ? undefined : toFull, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });

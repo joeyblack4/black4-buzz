@@ -10884,7 +10884,11 @@ function reviewScreens(React, store, bridge) {
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
-  function ReviewItem({ entry, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
+  function SelectedPreview({ review, item, onItem }) {
+    const warnings = useCautions(review, item, onItem);
+    return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection in the list to decide here.")) });
+  }
+  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -10949,12 +10953,12 @@ function reviewScreens(React, store, bridge) {
       if (!onCommand) return undefined;
       return onCommand({
         // While picked items' bar stands in for this one, its keys don't decide this item.
-        approve: !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? approve : null,
-        changes: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
-        reject: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
+        approve: !bulkSelection && !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? approve : null,
+        changes: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
+        reject: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
         undo: receipt?.state === "pending" ? () => store.undo(id) : null,
       });
-    }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar]);
+    }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar, bulkSelection]);
 
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
@@ -11011,7 +11015,7 @@ function reviewScreens(React, store, bridge) {
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
-    return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -11394,6 +11398,16 @@ function reviewScreens(React, store, bridge) {
     const proposed = [];
     // Reading them took a moment: whoever moved on, changed what is picked or started a rejection meanwhile didn't mean this.
     if (!still()) return null;
+    // Detail reads can reveal a different job, or outlast the freshness
+    // window. Recheck both sources immediately before starting any countdown.
+    if (verdict === "approved" && bridge.problems) {
+      const checks = [...entries, ...ready.map(({ entry, review, item }) => ({
+        ...entry, job: reviewJobOf(review, item) ?? entry.job,
+      }))];
+      if (!bridge.problems.fresh(checks) || checks.some(entry => bridge.problems.standing(entry) !== "clear")) {
+        return { proposed: [], refused: [...ids].filter(id => !changed.includes(id)), changed };
+      }
+    }
     for (const { entry, review, item } of entries.map((entry) => ready.find((candidate) => candidate.entry === entry)).filter(Boolean)) {
       if (store.propose({ review, item, verdict, feedback })) proposed.push(entry.id); else refused.push(entry.id);
     }
@@ -12718,9 +12732,9 @@ function reviewsPart(ctx, bridge, services = {}) {
    * reason for all), their countdown and Undo. `bar` takes the place of the open item's own decision bar: one Approve
    * on screen, never two. `clear` drops the picks, as any change of what is listed does.
    * `linked`: the decisions a message named, which is all Select all may take, and of those only the ones whose job is
-   * known to have no open problem. `open`: the decision on screen. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
-  function usePicks(order, connected, { all = false, linked = null, open = null } = {}) {
-    const [picked, setPicked] = React.useState(() => new Map()); // id -> the version that was on screen when it was picked
+   * known to have no open problem. `open`: the decision on screen. Manual picks may be rejected together. Approval requires every job to be clear. */
+  function usePicks(order, connected, { all = false, linked = null, open = null, visit = null } = {}) {
+    const [picked, setPicked] = React.useState(() => visit?.picked ?? new Map()); // id -> the version that was on screen when it was picked
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
@@ -12763,14 +12777,22 @@ function reviewsPart(ctx, bridge, services = {}) {
     const undoAll = () => { for (const receipt of pending) store.undo(receipt.id); };
     const words = bulk?.verdict === "rejected" ? { doing: "Rejecting", done: "rejected" } : { doing: "Approving", done: "approved" };
     const notes = new Map((bulk?.refused ?? []).map((id) => [id, bulk.changed?.includes(id) ? "Changed since you picked it: open it to read the new version" : `Can't be ${words.done} here: open it to see why`]));
-    // What Approve N would take along: each open problem in full, right above it, and still there while Undo is.
+    // Keep rejection available, but never silently approve a subset of the selection.
     const taking = pending.length ? order.filter((entry) => pending.some((receipt) => receipt.id === entry.id)) : chosen;
     const wrong = taking.filter((entry) => problems.standing(entry) === "blocked"), unread = taking.filter((entry) => problems.standing(entry) === "unknown").length;
     const unchecked = chosen.some((entry) => problems.standing(entry) === "checking");
-    const notice = wrong.length || unread ? h(ui.Stack, { gap: 2 },
-      ...wrong.slice(0, 3).map((entry) => h(ui.Caution, { key: entry.id, eyebrow: `Open problem · ${entry.title}`, text: problems.problem(entry).text })),
-      wrong.length > 3 ? ui.Line(`${wrong.length - 3} more of these have an open problem.`) : null,
-      unread ? ui.Caption(`${unread} of these couldn't be checked for open problems.`) : null) : null;
+    const unsafe = wrong.length + unread;
+    const removeUnsafe = () => {
+      moved();
+      setPicked(new Map(chosen.filter(entry => problems.standing(entry) === "clear").map(entry => [entry.id, entry.version])));
+    };
+    const notice = unsafe ? h(ui.Stack, { gap: 2 },
+      ...wrong.slice(0, 1).map((entry) => h(ui.Caution, { key: entry.id, eyebrow: `Open problem · ${entry.title}`, text: problems.problem(entry).text })),
+      wrong.length > 1 ? ui.Line(`${wrong.length - 1} more of these have an open problem.`) : null,
+      unread ? ui.Caption(`${unread} of these couldn't be checked for open problems.`) : null,
+      !pending.length ? ui.Caption("Review these individually before approving.") : null,
+      !pending.length && unsafe < live.size && !unchecked ? h(ui.Actions, null,
+        h(ui.Button, { size: "sm", variant: "outline", onClick: removeUnsafe }, `Deselect ${unsafe} to review separately`)) : null) : null;
     let bulkBar = null;
     if (pending.length) {
       bulkBar = h(ui.DecisionBar, { notice, status: ui.Status(`${words.doing} ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((receipt) => receipt.deadline)) - Date.now()) / 1000))} s`) },
@@ -12787,12 +12809,16 @@ function reviewsPart(ctx, bridge, services = {}) {
           h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice, onReach: () => ready(chosen) },
-        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen)) void decideAll("approved"); } }, `Approve ${live.size}`),
-        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
-        h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
+      bulkBar = h(ui.DecisionBar, { status: ui.Strong(live.size === 1 ? `Selected · ${chosen[0].title}` : `${live.size} selected`), notice, onReach: () => ready(chosen) },
+        h(ui.Actions, null,
+          h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", disabled: !!unsafe, loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen) && chosen.every(entry => problems.standing(entry) === "clear")) void decideAll("approved"); } }, `Approve ${live.size}`),
+          h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
+          h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear")));
     }
-    return { live, pick, pickAll, every, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
+    React.useEffect(() => {
+      if (visit) visit.picked = picked;
+    }, [picked, visit]);
+    return { live, pick, pickAll, every, notes, pending: !!pending.length, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
   }
 
   // ---- the dock page: the list beside the item, as Activity -------------------
@@ -12928,10 +12954,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listToggle = current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bar: bulkBar,
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [listToggle, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setFocus(false); } : null })
-      : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
+      : link.status === "connected" && queue ? empty : null;
     const headerBadge = link.status === "connected" && queue && !work.waiting
       ? (waitingCount > 0
         ? h(ui.Chip, { label: `${waitingCount} waiting`, tone: "blue" })
@@ -12940,9 +12966,9 @@ function reviewsPart(ctx, bridge, services = {}) {
         : following || reviewShown(work.queue ?? queue, { businessId: current.filter, goal: work.goal }).length ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
-    const listFooter = !locked && link.status === "connected" && order.length && lane === "decide"
+    const listFooter = picks.pending ? null : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
       ? ui.Caption("J / K step · A approve · C changes")
-      : null;
+      : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
     return h(ui.Page, { label: "Reviews", fill: true, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", meta: headerBadge, actions: [
       listToggle,
@@ -12950,7 +12976,9 @@ function reviewsPart(ctx, bridge, services = {}) {
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }));
+      h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }),
+      // Undo stays reachable even when a resize or focus mode hides the list.
+      picks.pending ? bulkBar : null);
   }
 
   /** What Select all leaves for you to pick yourself, and why. Null: it takes everything. */
@@ -12960,7 +12988,21 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
 
   // ---- the side panel: one item, stepping through the queue -------------------
-  function ReviewPanel({ target, workspaceBusiness, params, registerCommands }) {
+  // The host unmounts the tab while a job is open. Only the very same
+  // history entry may restore ticks, and usePicks checks their versions again.
+  const groupVisits = new Map();
+  function ReviewPanel(props) {
+    const { target } = props;
+    const entry = optional("navigation")?.snapshot?.()?.entry;
+    const key = entry?.id && entry.target?.detail?.target === target && reviewLocator(target)?.only
+      ? JSON.stringify([relayNow()?.viewer, relayNow()?.origin, entry.id, target]) : null;
+    if (key && !groupVisits.has(key)) {
+      groupVisits.set(key, { place: { top: 0 } });
+      if (groupVisits.size > 50) groupVisits.delete(groupVisits.keys().next().value);
+    }
+    return h(ReviewPanelVisit, { ...props, key: key ?? target, visit: groupVisits.get(key) });
+  }
+  function ReviewPanelVisit({ target, workspaceBusiness, params, registerCommands, visit }) {
     const locator = reviewLocator(target);
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
     // The queue opens where Reviews is (the open community's business), unless the link names one.
@@ -12993,8 +13035,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
     const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
     const work = useWorked(filter, link.status === "connected", assignee, only, linked);
-    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry });
-    React.useEffect(() => { picks.clear(); }, [target]); // what was picked from one message never carries into the next one's list
+    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry, visit });
+    React.useEffect(() => { if (!visit) picks.clear(); }, [target, visit]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.
     const relist = (change) => (value) => { picks.clear(); change(value); };
@@ -13024,7 +13066,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
-        h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
+        h(ui.PanelBody, { place: visit?.place }, h(ui.Stack, { gap: 4 },
           only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
             work.order.length > 1 && (picks.every.ready || picks.every.checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: picks.every.checking, onClick: picks.pickAll }, "Select all") : null,
             h(ui.Button, { key: "all", size: "sm", variant: "ghost", onClick: () => { picks.clear(); setOnly(null); setLinked(null); } }, "Show every review")) : null,
@@ -13313,6 +13355,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       problems.reset();
       lastOpen.clear();
       selections.clear();
+      groupVisits.clear();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });
       placed = { host: null, filter: null };
@@ -26188,11 +26231,6 @@ const JOBS_LAST_STATE = new Map();
 // The job someone left to read a review, with its Reviews list open, so Back finds that list as they left it.
 // Kept out here because opening a review drops the job screens, and Back builds them again.
 let leftForReview = null;
-// Where a job was scrolled to when someone opened one of its conversations. Buzz draws the panel again beside the
-// new conversation, so a job drawn within a few seconds opens where it was. Any other time it opens at its top.
-let leftForTalk = null;
-const JOB_TALK_MS = 10_000;
-
 function jobsReadRemembered(businessId) {
   if (!businessId) return null;
   if (JOBS_LAST_STATE.has(businessId)) return JOBS_LAST_STATE.get(businessId);
@@ -26292,9 +26330,6 @@ function jobsScreens(React, store, helpers = {}) {
   const subscribeConversation = typeof helpers.subscribeConversation === "function" ? helpers.subscribeConversation : null;
   const Markdown = helpers.Markdown ?? null;
   const openPanelUrl = typeof helpers.openPanelUrl === "function" ? helpers.openPanelUrl : null;
-  const HostThread = typeof helpers.Thread === "function" ? helpers.Thread : null;
-  const ReviewDock = typeof helpers.ReviewDock === "function" ? helpers.ReviewDock : null;
-  const BrowserView = typeof helpers.BrowserView === "function" ? helpers.BrowserView : null;
   const toast = typeof helpers.toast === "function" ? helpers.toast : null;
   const { JobEditor, ScheduleFields } = jobEditScreens(React, store, helpers);
   const linkedRead = new Map(); // business|job -> how many conversations it had when they were read
@@ -26384,45 +26419,6 @@ function jobsScreens(React, store, helpers = {}) {
     });
   }
 
-  // ---- Embedded live Buzz thread pane beside the persistent job brief --------
-  function JobThreadPane({
-    thread,
-    session,
-    narrow = false,
-    reviewsCount = 0,
-    waitingReviews = 0,
-    onSwitchToReviews = null,
-    onOpenInChannel,
-    onClose,
-  }) {
-    const channelLabel = thread.label || (thread.name ? `#${thread.name}` : "Conversation");
-    const header = h(ui.PanelHeader, {
-      title: thread.title || channelLabel,
-      meta: ui.Caption(channelLabel),
-      navigation: narrow ? h(ui.IconButton, { label: "Back to job brief", glyph: "back", onClick: onClose }) : undefined,
-      actions: h(ui.Actions, null,
-        reviewsCount > 0 && onSwitchToReviews
-          ? h(ui.Button, { size: "sm", variant: waitingReviews > 0 ? "prominent" : "outline", onClick: onSwitchToReviews },
-              waitingReviews > 0 ? `Reviews (${waitingReviews})` : `Reviews (${reviewsCount})`)
-          : null,
-        onOpenInChannel
-          ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => onOpenInChannel(thread) }, "Open in chat")
-          : null,
-        !narrow && onClose
-          ? h(ui.IconButton, { label: "Close conversation", glyph: "x", onClick: onClose })
-          : null),
-    });
-    return h(ui.Subview, { header },
-      h(ui.Fill, null, h(HostThread, {
-        key: `${thread.channelId}:${thread.messageId}`,
-        session,
-        scope: session.scope,
-        channelId: thread.channelId,
-        channelName: (thread.name || channelLabel).replace(/^#/, ""),
-        messageId: thread.messageId,
-      })));
-  }
-
   // ---- One job ------------------------------------------------------------------
   function JobDetail({
     businessId,
@@ -26431,7 +26427,7 @@ function jobsScreens(React, store, helpers = {}) {
     compact = true,
     listHidden = false,
     onShowList = null,
-    onThreadPaneChange = null,
+    jobState = null,
     linkDraft = null,
     onClearLinkDraft,
     onUnsaved,
@@ -26463,7 +26459,9 @@ function jobsScreens(React, store, helpers = {}) {
     const [logBody, setLogBody] = React.useState("");
     const [pendingThread, setPendingThread] = React.useState(null);
     const [logLinkUrl, setLogLinkUrl] = React.useState("");
-    const [expandedRun, setExpandedRun] = React.useState(null);
+    const talked = jobState?.talk?.jobId === jobId ? jobState.talk : null;
+    const [historyOpen, setHistoryOpen] = React.useState(!!talked?.historyOpen);
+    const [expandedRun, setExpandedRun] = React.useState(talked?.expandedRun ?? null);
     const [picked, setPicked] = React.useState(null); // the run picked from its bars
     const [openNote, setOpenNote] = React.useState(null); // the one update or question shown in full
     const [allReviews, setAllReviews] = React.useState(false);
@@ -26475,14 +26473,10 @@ function jobsScreens(React, store, helpers = {}) {
       return left?.businessId === businessId && left.jobId === jobId ? left : null;
     });
     const restore = React.useRef(cameBack);
-    const [reviewsOpen, setReviewsOpen] = React.useState(Boolean(cameBack));
-    const [showBrief, setShowBrief] = React.useState(false);
-    const [talked] = React.useState(() => (leftForTalk?.businessId === businessId && leftForTalk.jobId === jobId && Date.now() - leftForTalk.at < JOB_TALK_MS ? leftForTalk : null));
-    const keepTalk = React.useRef(talked);
-    const place = React.useMemo(() => ({ top: talked?.jobId === jobId ? talked.top : 0 }), [businessId, jobId]);
+    const [reviewsOpen, setReviewsOpen] = React.useState(Boolean(cameBack || talked?.reviewsOpen));
+    const [showBrief, setShowBrief] = React.useState(!!talked?.showBrief);
+    const place = React.useMemo(() => ({ top: talked?.top ?? 0 }), [businessId, jobId]);
     const [allThreads, setAllThreads] = React.useState(Boolean(talked?.all));
-    // Unified right-hand workspace pane for Threads, Reviews, and Reports (null = auto, "closed" = collapsed).
-    const [activePane, setActivePane] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState("");
     const [navFailure, setNavFailure] = React.useState(null); // { target, reason, canOpenChannel }
@@ -26506,17 +26500,15 @@ function jobsScreens(React, store, helpers = {}) {
       setLogBody("");
       setLogLinkUrl("");
       setAdding("");
-      setShowBrief(false);
-      setAllThreads(Boolean(keepTalk.current?.all));
-      keepTalk.current = null;
-      setExpandedRun(null);
-      setPicked(null);
-      setOpenNote(null);
-      setAllReviews(restore.current?.all ?? false);
-      setReviewLane(restore.current?.lane ?? null);
+      setShowBrief(!!talked?.showBrief);
+      setHistoryOpen(!!talked?.historyOpen);
+      setAllThreads(Boolean(talked?.all));
+      setExpandedRun(talked?.expandedRun ?? null);
+      setPicked(talked?.picked ?? null);
+      setOpenNote(talked?.openNote ?? null);
+      setAllReviews(restore.current?.all ?? talked?.allReviews ?? false);
+      setReviewLane(restore.current?.lane ?? talked?.reviewLane ?? null);
       restore.current = null;
-      const pane = compact ? null : jobsReadRemembered(businessId)?.pane;
-      setActivePane(pane?.jobId === jobId ? { kind: "thread", key: pane.key } : null);
       setNavFailure(null);
       setError("");
     }, [businessId, jobId]);
@@ -26530,7 +26522,6 @@ function jobsScreens(React, store, helpers = {}) {
     const threads = workJobThreads(fullState.data, businessId, session, jobId);
     const channel = job ? workResolveChannel(job, session) : null;
     const isProject = job ? workIsProject(job) : false;
-    // Job's own reviews & reports (computed early so unified right pane can switch cleanly across Reviews, Threads & Reports).
     const jobRev = job ? workJobReviews(job.id, outputs.reviews ?? businessReviews) : { total: 0, waiting: 0, items: [] };
     const waiting = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) > 0);
     const inMotionReviews = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) === 0 && Number(rev.pendingExecution ?? 0) > 0);
@@ -26548,51 +26539,31 @@ function jobsScreens(React, store, helpers = {}) {
     // Buzz knows about a reply the moment it lands; what Black 4 saved can be hours behind.
     const replies = useWorkLiveReplies(React, session, savedThreads);
     const started = job?.sourceThreadUrl ? workResolveThread(job.sourceThreadUrl, session) : null;
-    const asked = useWorkOpening(React, session, started?.messageId ?? null);
+    const sourceSession = session ?? (started && helpers.localJobSession?.(started.channelId));
+    const asked = useWorkOpening(React, sourceSession, started?.messageId ?? null);
     const resolvedThreads = savedThreads.map((entry) => {
-      const live = replies.get(`${entry.channelId}:${entry.messageId}`) ?? null;
-      return { ...entry, live, replyAt: Math.max(entry.replyAt || 0, live?.at ?? 0),
-        canEmbed: Boolean(entry.messageId && HostThread && session) };
+      const live = replies.get(entry.key) ?? null;
+      const name = helpers.localJobChannel?.(entry.channelId)?.name || entry.name;
+      const label = name ? "#" + name.replace(/^#/, "") : entry.label;
+      return { ...entry, name, label, title: entry.hasCustomTitle ? entry.title : label,
+        live, replyAt: Math.max(entry.replyAt || 0, live?.at ?? 0) };
     }).sort((a, b) => b.replyAt - a.replyAt);
+    const source = started && resolvedThreads.find(item => item.channelId === started.channelId && item.messageId === started.messageId);
+    const sourceLabel = source?.label ?? started?.label;
+    const sourceTitle = source?.hasCustomTitle ? source.title : asked?.text ? jobsSanitizeLine(asked.text, 80) : "";
+    const sourcePlace = [sourceLabel, sourceTitle].filter(Boolean).join(" · ");
 
-    const canEmbedThread = Boolean(!compact && HostThread && session);
-    const embeddable = resolvedThreads.filter((t) => t.canEmbed);
-    let activeThread = null;
-    if (!compact && activePane?.kind !== "closed") {
-      if (activePane?.kind === "thread" && canEmbedThread) {
-        activeThread = embeddable.find((t) => t.key === activePane.key) ?? null;
-        if (!activeThread && activePane.key?.includes(":")) {
-          const [chId, msgId] = activePane.key.split(":");
-          if (chId && msgId) {
-            const parsed = workResolveThread({ channelId: chId, threadId: msgId }, session);
-            if (parsed) activeThread = { ...parsed, key: activePane.key, title: parsed.label, canEmbed: true };
-          }
-        }
-      } else if (!activePane) {
-        if (isProject && canEmbedThread && embeddable.length > 0) activeThread = embeddable[0];
-      }
-    }
-
-    const paneOpen = Boolean(activeThread);
-    React.useEffect(() => {
-      onThreadPaneChange?.(paneOpen);
-    }, [paneOpen, onThreadPaneChange]);
-
-    // Jump straight into a Buzz thread (inline with its composer) or channel while keeping
-    // this Job pinned beside it. Verifies the navigation result and surfaces Retry / Open channel
-    // on failure instead of silently dropping to the channel or doing nothing.
+    // A thread gets a native, centered Buzz visit. Back restores the job.
     const openChannelKeepJob = (target, { channelOnly = false } = {}) => {
       if (!target?.channelId) return;
       const seq = ++navReqRef.current;
       setNavFailure(null);
-      leftForTalk = { businessId, jobId, top: place.top, all: allThreads, at: Date.now() };
-      const jobPanelUrl = businessId && jobId
-        ? panelUrlFor({ tab: "jobs", businessId, params: { job: jobId, ...(fromGoal ? { from: fromGoal } : {}) } })
-        : null;
+      if (jobState) jobState.talk = { jobId, top: place.top, all: allThreads, picked, expandedRun, openNote,
+        historyOpen, showBrief, reviewsOpen, allReviews, reviewLane };
       const req = {
         channelId: target.channelId,
         ...(channelOnly ? {} : { messageId: target.messageId }),
-        panelUrl: jobPanelUrl,
+        jobThread: true,
       };
       if (openChannelBesidePanel) {
         void Promise.resolve(openChannelBesidePanel(req)).then((res) => {
@@ -26632,18 +26603,6 @@ function jobsScreens(React, store, helpers = {}) {
           openPanelUrl(workWebUrl(businessId, { jobId }));
         }
       });
-    };
-
-    const openThreadOrEmbed = (target) => {
-      if (!target?.channelId) return;
-      if (canEmbedThread && target.messageId) {
-        const key = `${target.channelId}:${target.messageId}`;
-        setActivePane({ kind: "thread", key });
-        // Back from Channels returns to the thread that was being read.
-        jobsWriteRemembered(businessId, { pane: { jobId, key } });
-        return;
-      }
-      openChannelKeepJob(target);
     };
 
     if (!job) {
@@ -26889,14 +26848,14 @@ function jobsScreens(React, store, helpers = {}) {
     const THREADS_SHOWN = 3;
     const hereKey = resolvedThreads.find((item) => currentConv?.rootId && currentConv.channelId === item.channelId && currentConv.rootId === item.messageId)?.key;
     const shownThreads = allThreads || resolvedThreads.length <= THREADS_SHOWN + 1 ? resolvedThreads
-      : resolvedThreads.filter((item, index) => index < THREADS_SHOWN || item.key === hereKey || item.key === activeThread?.key);
+      : resolvedThreads.filter((item, index) => index < THREADS_SHOWN || item.key === hereKey);
     // Progress is a dated note. It does not establish that an agent is still working.
     const activityRow = u => {
       const source = u.threadUrl ? workResolveThread(u.threadUrl, session) : null;
       const uThread = source?.messageId ? source : null;
       const uLink = workMatchUpdateLink(u, links);
       const openAction = uThread
-        ? () => openThreadOrEmbed(uThread)
+        ? () => openChannelKeepJob(uThread)
         : (uLink && openExternal ? () => openExternal(uLink.url) : undefined);
       const note = { ...jobsNoteLine(u.body, 90), line: jobsSanitizeLine(u.body, 90) };
       const open = openNote === u.id;
@@ -26947,7 +26906,7 @@ function jobsScreens(React, store, helpers = {}) {
               key: ref.key,
               title: ref.name ? `Open the conversation in ${ref.label}` : "Open the conversation",
               subtitle: ref.hasCustomTitle ? ref.title : undefined,
-              onOpen: () => openThreadOrEmbed(ref),
+              onOpen: () => openChannelKeepJob(ref),
             })),
             ...reviews.map((rev) => h(ui.SelectRow, {
               key: rev.id, title: rev.title, meta: "Review", onOpen: () => openReview(rev),
@@ -27049,9 +27008,10 @@ function jobsScreens(React, store, helpers = {}) {
     const delivers = jobsWithoutIds(full?.summary ?? "").trim();
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
       { ...jobDeliversFact({ summary: showBrief ? delivers : delivers && briefLine, write: mayEdit ? () => setEditing("edit") : undefined }), more: delivers ? briefMore : null },
-      ...jobWhyFacts({ why: jobsWithoutIds(full.why ?? "").trim(), asked, words: askedWords, place: started?.label, askedAgo: workAgo(asked?.at, now()), madeAgo: workAgo(full.createdAt, now()),
-        open: started && (openChannel || openChannelBesidePanel || (canEmbedThread && started.messageId)) ? () => openThreadOrEmbed({ ...started, title: started.label }) : undefined,
-        write: mayEdit ? () => setEditing("edit") : undefined }),
+      ...jobWhyFacts({ why: jobsWithoutIds(full.why ?? "").trim(), asked, words: askedWords, place: sourcePlace, askedAgo: workAgo(asked?.at, now()), madeAgo: workAgo(full.createdAt, now()),
+        open: started && (openChannel || openChannelBesidePanel) ? () => openChannelKeepJob({ ...started, title: sourcePlace }) : undefined,
+        write: mayEdit ? () => setEditing("edit") : undefined }).map(fact => asked?.name && fact.onOpen && sourceLabel
+          ? { ...fact, note: fact.quote ? sourceLabel : sourcePlace } : fact),
       ...(goalLabels.length ? goalLabels.map((goal, at) => ({ label: at ? "Also helps" : "Goal", value: goal.title,
         onOpen: openTab ? () => openTab("home", { businessId, params: { goal: goal.id || goal.path } }) : undefined })).slice(0, 2)
         : cameFrom ? [{ label: "Goal", value: cameFrom.title }] : [{ label: "Goal", value: "Not tied to a goal yet" }]),
@@ -27064,7 +27024,7 @@ function jobsScreens(React, store, helpers = {}) {
         note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
       // One click from the top: finding the latest conversation is what most people open a job for.
       talk ? { label: "Last talk", value: talk.title || talk.label, note: [threadSubtitle(talk), threadWhen(talk)].filter(Boolean).join(" · ") || undefined,
-        onOpen: openChannel || openChannelBesidePanel ? () => openThreadOrEmbed(talk) : openExternal && talk.url ? () => openExternal(talk.url) : undefined } : null,
+        onOpen: openChannel || openChannelBesidePanel ? () => openChannelKeepJob(talk) : openExternal && talk.url ? () => openExternal(talk.url) : undefined } : null,
     ] }) : null;
     // A run under way has nothing to read yet: the newest one that's over does.
     const newestRun = runs.find((run) => run.state !== "running") ?? runs[0] ?? null;
@@ -27102,36 +27062,23 @@ function jobsScreens(React, store, helpers = {}) {
                     h(ui.Button, { size: "sm", variant: "subtle", onClick: () => setNavFailure(null) }, "Dismiss"))))
             : null,
           h(ui.ListGroup, null,
-            ...(canEmbedThread && embeddable.length > 0
-              ? shownThreads.map((item) => {
-                  const isActive = Boolean(activeThread && activeThread.key === item.key);
-                  return h(ui.SelectRow, {
-                    key: item.key,
-                    title: item.title || item.label,
-                    subtitle: threadSubtitle(item),
-                    chips: compactChips(threadChips(item)),
-                    meta: isActive ? "Open" : threadWhen(item),
-                    selected: isActive,
-                    onOpen: () => openThreadOrEmbed(item),
-                  });
-                })
-              : shownThreads.map((item) => {
-                  const isHere = Boolean(
-                    currentConv?.channelId === item.channelId
-                    && (item.messageId ? currentConv.rootId === item.messageId : !currentConv.rootId),
-                  );
-                  return h(ui.SelectRow, {
-                    key: item.key,
-                    title: item.title || item.label,
-                    subtitle: threadSubtitle(item),
-                    meta: threadWhen(item),
-                    selected: isHere,
-                    chips: compactChips(threadChips(item, isHere)),
-                    onOpen: openChannel || openChannelBesidePanel
-                      ? () => openChannelKeepJob(item)
-                      : openExternal && item.url ? () => openExternal(item.url) : undefined,
-                  });
-                }))),
+            ...shownThreads.map((item) => {
+              const isHere = Boolean(
+                currentConv?.channelId === item.channelId
+                && (item.messageId ? currentConv.rootId === item.messageId : !currentConv.rootId),
+              );
+              return h(ui.SelectRow, {
+                key: item.key,
+                title: item.title || item.label,
+                subtitle: threadSubtitle(item),
+                meta: threadWhen(item),
+                selected: isHere,
+                chips: compactChips(threadChips(item, isHere)),
+                onOpen: openChannel || openChannelBesidePanel
+                  ? () => openChannelKeepJob(item)
+                  : openExternal && item.url ? () => openExternal(item.url) : undefined,
+              });
+            })),
           shownThreads.length < resolvedThreads.length
             ? h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "ghost", onClick: () => setAllThreads(true) }, `Show all ${resolvedThreads.length}`)) : null,
           jobChannels.length > 0 && (openChannel || openChannelBesidePanel) && resolvedThreads.some((item) => item.messageId)
@@ -27279,7 +27226,7 @@ function jobsScreens(React, store, helpers = {}) {
       linkButton,
       // Everything older in one place, closed until someone wants it.
       historyCount
-        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock" },
+        ? h(ui.Disclosure, { title: `History (${historyCount})`, glyph: "clock", defaultOpen: historyOpen, onToggle: setHistoryOpen },
             h(ui.Stack, { gap: 4 },
               timeline.length ? h(ui.ListGroup, { label: "Earlier updates" }, ...timeline.map(activityRow)) : null,
               olderRuns.length ? h(ui.ListGroup, { label: "Earlier results" }, ...olderRuns.map(runRow)) : null))
@@ -27328,29 +27275,6 @@ function jobsScreens(React, store, helpers = {}) {
                 })))) : null,
               full.instructions && !nothingYet ? h(ui.ContextBox, { label: "What the agent is told to do" }, ui.Paragraph(full.instructions)) : null))
         : null);
-
-    // Reviews always open in the production Core page. Only conversations
-    // and reports need an embedded pane beside the job brief.
-    if (activeThread) {
-      return h(ui.Split, {
-        label: `${job.name} workspace`,
-        listHeader: header,
-        list: briefContent,
-        detail: (narrow) => h(JobThreadPane, {
-          thread: activeThread,
-          session,
-          narrow,
-          reviewsCount: jobRev.total,
-          waitingReviews: waiting.length,
-          onSwitchToReviews: jobRev.items.length > 0
-            ? () => openReview(waiting[0] ?? jobRev.items[0])
-            : null,
-          onOpenInChannel: openChannel ? (t) => openChannelKeepJob({ channelId: t.channelId, messageId: t.messageId }) : null,
-          onClose: () => setActivePane({ kind: "closed" }),
-        }),
-        showing: true,
-      });
-    }
 
     return h(ui.Subview, { header },
       h(ui.PanelBody, { narrow: !compact, place }, briefContent));
@@ -27575,16 +27499,18 @@ function jobsScreens(React, store, helpers = {}) {
         h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: onNewProject }, "New job from this conversation"))));
   }
 
-  function JobsView({ businessId, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
+  function JobsView({ businessId, jobState = null, params = {}, session = null, compact = true, listCollapsed = false, openTab, openExternal, registerCommands }) {
     useWorkStore(React, store);
     useAgents();
     const currentConv = useActiveConversation();
     const businessReviews = useReviews(businessId);
-    const isListVisit = params?.view === "list" && !params?.job;
+    // Restore only this history entry. A new visit to the list starts clean.
+    const [returnTo] = React.useState(() => jobState?.talk?.jobId);
+    const isListVisit = !returnTo && params?.view === "list" && !params?.job;
     const remembered = isListVisit ? null : jobsReadRemembered(businessId);
     const hasParamFilter = Boolean(params?.type || params?.whose);
     const [view, setView] = React.useState(params?.view === "skills" ? "skills" : params?.view === "activity" && helpers.ActivityView ? "activity" : "jobs");
-    const [jobId, setJobId] = React.useState(isListVisit ? null : (compact ? (params?.job ?? null) : (params?.job ?? remembered?.jobId ?? null)));
+    const [jobId, setJobId] = React.useState(returnTo ?? (isListVisit ? null : (params?.job ?? (compact ? null : remembered?.jobId) ?? null)));
     const [filter, setFilter] = React.useState(() => jobsFilterFrom(hasParamFilter ? params : remembered ?? { whose: jobsReadRemembered(businessId)?.whose })); // { type: all|projects|recurring }
     // The goal this job was opened from, so Back returns there.
     const [from, setFrom] = React.useState(params?.job ? params?.from ?? null : null);
@@ -27594,15 +27520,7 @@ function jobsScreens(React, store, helpers = {}) {
     filterRef.current = filter;
     const [goalFilter, setGoalFilter] = React.useState(params?.goal ?? null);
     const [search, setSearch] = React.useState("");
-    const [threadPaneOpen, setThreadPaneOpen] = React.useState(false);
     const [forceShowList, setForceShowList] = React.useState(false);
-    const prevListCollapsed = React.useRef(listCollapsed);
-    React.useEffect(() => {
-      if (prevListCollapsed.current !== listCollapsed) {
-        prevListCollapsed.current = listCollapsed;
-        if (threadPaneOpen) setForceShowList((v) => !v);
-      }
-    }, [listCollapsed, threadPaneOpen]);
     const [linkDraft, setLinkDraft] = React.useState(() => (params?.linkThread ? { url: params.linkThread, channelName: params.linkChannel ?? "", title: params.linkTitle ?? "" } : null));
     const [editing, setEditing] = React.useState(false);
     const [creating, setCreating] = React.useState(() => (params?.newJob ? { goalPath: params.newJob === "1" ? null : params.newJob } : null));
@@ -27611,9 +27529,9 @@ function jobsScreens(React, store, helpers = {}) {
       setJobId(nextId);
       setFrom(null);
       setForceShowList(false);
-      if (!nextId) setThreadPaneOpen(false);
+      if (jobState?.talk && jobState.talk.jobId !== nextId) jobState.talk = null;
       if (businessId && nextId) jobsWriteRemembered(businessId, { jobId: nextId, ...filterRef.current, filter: undefined });
-    }, [businessId]);
+    }, [businessId, jobState]);
 
     const selectFilter = (patch) => {
       const next = { ...filter, ...patch };
@@ -27648,10 +27566,9 @@ function jobsScreens(React, store, helpers = {}) {
       if (hasParamFilter) setFilter(jobsFilterFrom(params));
     }, [params?.type, params?.whose]);
     React.useEffect(() => {
-      if (params?.job) { selectJob(params.job); setFrom(params.from ?? null); setView("jobs"); setCreating(null); }
+      if (returnTo || params?.job) { selectJob(returnTo ?? params.job); setFrom(params.from ?? null); setView("jobs"); setCreating(null); }
       else if (params?.view === "list") {
         setJobId(null);
-        setThreadPaneOpen(false);
         setView("jobs");
         setCreating(null);
         if (!params?.goal) setGoalFilter(null);
@@ -27812,7 +27729,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       if (jobId && view === "jobs") {
         return h(JobDetail, {
-          businessId, jobId, session, compact: true, openTab, openExternal, fromGoal: from,
+          businessId, jobId, jobState, session, compact: true, openTab, openExternal, fromGoal: from,
           linkDraft, onClearLinkDraft: () => setLinkDraft(null), onUnsaved: setEditing,
           onBack: () => {
             selectJob(null);
@@ -27877,7 +27794,7 @@ function jobsScreens(React, store, helpers = {}) {
     }
 
     // Full-screen workspace mode: Ongoing & Recurring cleanly separated, Goal labels on rows,
-    // no dangling Skill folders row, and live embedded Buzz thread split beside the Job brief.
+    // no dangling Skill folders row, and Buzz conversations open in their own visit.
     const q = search.trim().toLowerCase();
     const rawGroups = data ? workJobListGroups(data, filter.type) : [];
     const groups = rawGroups
@@ -27934,11 +27851,7 @@ function jobsScreens(React, store, helpers = {}) {
       listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }
 
-    // Auto-collapse the outer Jobs list when an embedded Buzz thread is open so the
-    // Job Brief + Live Thread split uses 100% of the screen cleanly.
-    const autoCollapseForThread = Boolean(view === "jobs" && !creating && !linkDraft && effectiveJobId && threadPaneOpen && !forceShowList);
-    const effectiveListCollapsed = Boolean(listCollapsed || autoCollapseForThread);
-
+    const effectiveListCollapsed = listCollapsed && !forceShowList;
     const detailNode = (narrow) => {
       if (creating) {
         return h(JobForm, {
@@ -27963,7 +27876,7 @@ function jobsScreens(React, store, helpers = {}) {
           compact: false,
           listHidden: effectiveListCollapsed,
           onShowList: () => setForceShowList(true),
-          onThreadPaneChange: setThreadPaneOpen,
+          jobState,
           linkDraft,
           onClearLinkDraft: () => setLinkDraft(null), onUnsaved: setEditing,
           openTab,
@@ -27995,7 +27908,7 @@ function jobsScreens(React, store, helpers = {}) {
         h(ui.PanelFrame, null, h(helpers.ActivityView, { businessId, compact: false, openTab, openExternal })));
     }
     const split = h(ui.Split, {
-      label: "Black 4 jobs",
+      label: "Black 4 jobs", place: jobState?.list,
       listHeader: counts.all > 0 || goalFilterBanner || linkDraft?.url ? listHeader : undefined,
       list: h(ui.Stack, { gap: 4 },
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
@@ -39643,23 +39556,61 @@ export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait
       } catch { return; }
     }
   }
-  async function openChannelBesidePanel({ channelId, messageId, panelUrl }) {
+  // A job in the shared staff workspace can originate in a staff channel
+  // even when the business has its own community. Only use a channel the
+  // current viewer actually belongs to. Never take an origin from the link.
+  function localJobChannel(channelId) {
+    const relay = ctx.relay?.snapshot?.();
+    if (!s.staff || !scope.valid(s) || workspaceHost(s.origin) !== "black4.communities.buzz.xyz" ||
+        workspaceHost(relay?.origin) !== workspaceHost(s.origin) || !relay?.viewer) return null;
+    const channel = relay.session?.channels?.get?.(channelId);
+    const membership = channel?.viewerMembership;
+    return channel && ["stream", "forum"].includes(channel.channelType) && !channel.cached &&
+      !channel.metadataCached && !channel.metadataPending && membership?.joined && membership.pubkey === relay.viewer ? channel : null;
+  }
+  const localJobSession = channelId => localJobChannel(channelId) ? ctx.relay.snapshot()?.session : null;
+  async function openChannelBesidePanel({ channelId, messageId, panelUrl, jobThread = false }) {
     const attempt = ++sequence;
     const relay = ctx.relay?.snapshot?.();
     const refusal = { ok: false, reason: "inaccessible", canOpenChannel: !!messageId };
     if (!scope.valid(s) || !relay?.viewer || !origin || !s.origin || workspaceHost(relay.origin) !== workspaceHost(s.origin)
-        || !nav?.open || !panelUrl || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(channelId || "")) return refusal;
+        || !nav?.open || (!jobThread && !panelUrl) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(channelId || "")) return refusal;
     if (messageId && !/^[a-f0-9]{64}$/i.test(messageId)) return { ...refusal, reason: "malformed_thread" };
     const root = messageId?.toLowerCase();
     // Buzz replaces the whole view when it can't open a channel. Look up an
     // unknown one the way Buzz does, and stay beside the job if it isn't there.
-    const channels = origin === s.origin ? relay.session?.channels : null;
+    const local = origin === s.origin || (jobThread && !!localJobChannel(channelId));
+    const channels = local ? relay.session?.channels : null;
     if (channels?.resolve && channels.get && !channels.get(channelId)) {
       try { await channels.resolve([channelId], { priority: "foreground" }); } catch {}
       if (attempt !== sequence || !scope.valid(s)) return { superseded: true };
       if (!channels.get(channelId)) return { ...refusal, canOpenChannel: false };
     }
     try {
+      if (jobThread) {
+        const channel = channels?.get?.(channelId);
+        if (channel?.viewerMembership && (channel.viewerMembership.pubkey !== relay.viewer ||
+            (!channel.viewerMembership.joined && channel.visibility !== "public"))) return { ...refusal, canOpenChannel: false };
+        // Use the same inline thread as chat. Leave the previous visit
+        // intact so Buzz can go Back to the job and Forward to this root.
+        const communityOrigin = local ? relay.origin : new URL(origin).origin.replace(/^wss:/, "https:");
+        if (!local) {
+          const client = ctx.reflect?.get?.("communityReader")?.snapshot?.();
+          if (!client || client.viewer !== relay.viewer ||
+              !client.memberships?.some(m => workspaceHost(m.id) === workspaceHost(origin))) {
+            return { ...refusal, canOpenChannel: false };
+          }
+        }
+        const current = ctx.relay?.snapshot?.();
+        if (current?.viewer !== relay.viewer || current?.origin !== relay.origin || !scope.valid(s)) return { superseded: true };
+        const result = await nav.open({ version: 1, kind: "conversation", channelId, ...(root ? { inline: root } : {}),
+          scope: { viewer: relay.viewer, communityOrigin } });
+        if (attempt !== sequence || result?.status === "superseded") return { superseded: true };
+        if (result !== true && result?.status !== "opened") return refusal;
+        const seen = nav.snapshot?.()?.entry?.target;
+        return !nav.snapshot || (seen?.kind === "conversation" && (seen.inlineChannel || seen.channelId) === channelId &&
+          (seen.inline ?? undefined) === root) ? { ok: true } : refusal;
+      }
       // Across communities, let Buzz check membership and open the thread
       // without carrying a panel from the previous business into the next.
       const destination = origin !== s.origin
@@ -39678,7 +39629,7 @@ export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait
       return { ok: true };
     } catch { return attempt === sequence && scope.valid(s) ? refusal : { superseded: true }; }
   }
-  return { openChannelBesidePanel, keepPanel, activeConversation,
+  return { openChannelBesidePanel, localJobChannel, localJobSession, keepPanel, activeConversation,
     subscribeConversation: notify => nav?.subscribe?.(notify) ?? (() => {}) };
 }
 
@@ -40207,7 +40158,7 @@ export function installWorkspace(ctx, options) {
     // Preserve the original URL so a different business still needs an explicit switch.
     const target = link ?? BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams(params);
     try {
-      if (live && !inline && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) {
+      if (live && !inline && !reviewLocator(link)?.only && ctx.panels.requestOpen?.({ channelId, ...(rootId ? { rootId } : {}), target }) === true) {
         besideSeq += 1;
         return true;
       }
@@ -40385,6 +40336,17 @@ export function installWorkspace(ctx, options) {
     useWorkRefresh(React, () => options.getReviews?.()?.refreshQueue?.(), [businessId], () => reviews.changed(businessId));
     return null;
   }
+  const jobVisits = new WeakMap();
+  function jobVisit(s, id) {
+    if (!id) return null;
+    if (!jobVisits.has(s)) jobVisits.set(s, new Map());
+    const visits = jobVisits.get(s);
+    if (!visits.has(id)) {
+      visits.set(id, { list: { top: 0 } });
+      if (visits.size > 100) visits.delete(visits.keys().next().value);
+    }
+    return visits.get(id);
+  }
   function WorkspaceContent({ s, params, compact, reviewVisit }) {
     const business = s.current, { businessId } = business;
     const { work, skills, activity, context, reviews, reports, tools, apps, data, numbers, explorer, company, companyAccess, brand, billing, details, you, sidebar } = resources(s);
@@ -40464,7 +40426,8 @@ export function installWorkspace(ctx, options) {
     const Component = tab === "reviews" ? options.getReviews?.()?.[compact ? "ReviewPanel" : "ReviewsPage"]
       : tab === "roadmap" ? options.getBoard?.() : pageFor(tab) ? CorePage : views[tab];
     if (!Component) return h(ui.Failure, { message: "This view is unavailable.", retry: scope.reload });
-    const shared = { tab, business, businessId, registerCommands, params: args, openTab,
+    const jobState = tab === "jobs" ? jobVisit(s, reviewVisit ?? nav?.snapshot?.()?.entry?.id) : null;
+    const shared = { tab, business, businessId, registerCommands, params: args, openTab, jobState,
       session: workspaceThreadOrigin(s) === s.origin ? session() : undefined, communityOrigin: s.origin,
       copyText: copy, onCopyLink: copy, openExternal: external, compact, panel: compact, embedded: true,
       ...(tab === "reviews" && compact ? { target: reviewLink({ businessId, assetId: args.asset, itemKey: args.item }) } : {}),
@@ -40483,7 +40446,7 @@ export function installWorkspace(ctx, options) {
     const list = Object.keys(args).every(k => k === "business" || k === "tab" || (k === "view" && args.view === "list"));
     const reviewPage = tab === "reviews" && !compact;
     const screen = h(Component, { ...shared, ...(reviewPage ? { reviewVisit } : {}),
-      key: JSON.stringify([args, list ? visit : 0, reviewPage ? reviewVisit : null]) });
+      key: JSON.stringify([args, list ? visit : 0, reviewPage || tab === "jobs" ? reviewVisit : null]) });
     const live = tab === "reviews" ? h(LiveQueue, { businessId, reviews }) : null;
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
@@ -40821,7 +40784,9 @@ export function installWorkspace(ctx, options) {
       if (other) { scope.choose(s, other); void navigate(target("jobs", { job: jobId, business: businessId })); return; }
       const dest = target("jobs", { job: jobId, business: businessId });
       const screen = nav.snapshot?.()?.entry?.target;
-      if ((screen?.kind !== "conversation" || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
+      // Push a page over a linked review group. Replacing the panel here
+      // would erase the return address along with its selected decisions.
+      if ((screen?.kind !== "conversation" || reviewLocator(screen.detail?.target)?.only || !await beside(screen, dest.route.params)) && scope.valid(s)) void navigate(dest);
     };
   }
   /** Opens a link in Buzz's right column, beside the conversation it was clicked in; `open` is the host's own opener,

@@ -544,6 +544,13 @@ test("a review's job opens beside the chat on screen, else on its page, and only
   target = { kind: "conversation", channelId: "one", scope: { viewer, communityOrigin: origin } };
   await scope.openBeside(review, () => plain.push(review));
   assert.deepEqual([seen.at(-1).channelId, seen.pop().detail.target, plain.length], ["one", review, 0]);
+  const group = "https://app.black4.ai/reviews?only=rv_1&pick=rv_1~a&pick=rv_1~b";
+  ctx.panels.requestOpen = () => assert.fail("must preserve the group's own history entry");
+  await scope.openBeside(group, () => assert.fail("should open beside chat"));
+  target = seen.pop();
+  assert.equal(target.detail.target, group);
+  await scope.jobOpener(a.businessId, "sw_1")();
+  assert.deepEqual(seen.pop(), page, "push a job page over the group so Back can restore it");
   viewer = "d".repeat(64);
   await scope.openBeside(review, () => plain.push(review));
   assert.deepEqual([seen.length, plain], [0, [review]]);
@@ -1125,5 +1132,43 @@ test("workspace links fit Buzz's small preview rail and keep their open and dism
     assert.ok(render(url).caption);
   }
   for (const cleanup of cleanups) cleanup?.();
+  scope.dispose();
+});
+
+test("job threads use centered history visits and prefer a verified shared channel over a different business relay", async () => {
+  const sim = harness(staff), origin = "https://black4.communities.buzz.xyz";
+  sim.switchTo({ buzzCommunity: { communityId: origin } });
+  const scope = workspaceSession(sim);
+  await tick();
+  scope.choose(scope.snapshot(), b);
+  const s = scope.snapshot(), viewer = "f".repeat(64), root = "a".repeat(64);
+  const channel = { channelType: "stream", name: "design", viewerMembership: { pubkey: viewer, joined: true } };
+  const relay = { viewer, origin, session: { channels: { get: id => id === "design" ? channel : null } } };
+  const client = { viewer, memberships: [] };
+  const ctx = { relay: { snapshot: () => relay }, reflect: { get: () => ({ snapshot: () => client }) } };
+  const job = { kind: "page", pageId: "workspace", route: { params: { job: "job1" } } };
+  const history = [job];
+  let index = 0;
+  const nav = { open(t, options) {
+    assert.ok(!options?.replace);
+    history[++index] = t;
+    return { status: "opened" };
+  }, snapshot: () => ({ entry: { target: history[index] } }) };
+  const threads = workspaceThreadNavigation(ctx, nav, scope, s);
+  const request = { jobThread: true, channelId: "design", messageId: root };
+  assert.equal(threads.localJobChannel("design")?.name, "design");
+  assert.deepEqual(await threads.openChannelBesidePanel(request), { ok: true });
+  for (let i = 0; i < 3; i++) {
+    assert.equal(history[--index], job);
+    assert.deepEqual(history[++index], { version: 1, kind: "conversation", channelId: "design", inline: root, scope: { viewer, communityOrigin: origin } });
+  }
+  index = 0;
+  channel.viewerMembership.pubkey = "someone-else";
+  assert.equal((await threads.openChannelBesidePanel(request)).ok, false);
+  assert.equal(index, 0, "no visit to an inaccessible community");
+  client.memberships.push({ id: b.buzzCommunity.communityId });
+  assert.equal((await threads.openChannelBesidePanel({ ...request, channelId: "remote" })).ok, true);
+  assert.equal(history[index].scope.communityOrigin, "https://brook.example.test");
+  assert.equal(history[index].detail, undefined);
   scope.dispose();
 });

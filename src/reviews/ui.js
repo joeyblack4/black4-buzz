@@ -464,7 +464,11 @@ function reviewScreens(React, store, bridge) {
    * previous } from the queue; `onBack`: to the queue. `onCommand` receives
    * this item's key commands while it is shown (shortcuts). */
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
-  function ReviewItem({ entry, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
+  function SelectedPreview({ review, item, onItem }) {
+    const warnings = useCautions(review, item, onItem);
+    return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection in the list to decide here.")) });
+  }
+  function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null }) {
     const link = useConnection();
     useStore();
     const [state, setState] = React.useState({ review: null, error: null });
@@ -529,12 +533,12 @@ function reviewScreens(React, store, bridge) {
       if (!onCommand) return undefined;
       return onCommand({
         // While picked items' bar stands in for this one, its keys don't decide this item.
-        approve: !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? approve : null,
-        changes: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
-        reject: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
+        approve: !bulkSelection && !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? approve : null,
+        changes: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
+        reject: !bulkSelection && !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
         undo: receipt?.state === "pending" ? () => store.undo(id) : null,
       });
-    }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar]);
+    }, [id, receipt?.state, review?.decideIn, compose, store.revision, !!bar, bulkSelection]);
 
     // What approving writes to, from the pinned request: under the title once known, else top right.
     const destination = item ? reviewDestination(item) : null;
@@ -591,7 +595,7 @@ function reviewScreens(React, store, bridge) {
       details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
-    return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bulkSelection ? h(SelectedPreview, { review, item, onItem }) : bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -974,6 +978,16 @@ function reviewScreens(React, store, bridge) {
     const proposed = [];
     // Reading them took a moment: whoever moved on, changed what is picked or started a rejection meanwhile didn't mean this.
     if (!still()) return null;
+    // Detail reads can reveal a different job, or outlast the freshness
+    // window. Recheck both sources immediately before starting any countdown.
+    if (verdict === "approved" && bridge.problems) {
+      const checks = [...entries, ...ready.map(({ entry, review, item }) => ({
+        ...entry, job: reviewJobOf(review, item) ?? entry.job,
+      }))];
+      if (!bridge.problems.fresh(checks) || checks.some(entry => bridge.problems.standing(entry) !== "clear")) {
+        return { proposed: [], refused: [...ids].filter(id => !changed.includes(id)), changed };
+      }
+    }
     for (const { entry, review, item } of entries.map((entry) => ready.find((candidate) => candidate.entry === entry)).filter(Boolean)) {
       if (store.propose({ review, item, verdict, feedback })) proposed.push(entry.id); else refused.push(entry.id);
     }

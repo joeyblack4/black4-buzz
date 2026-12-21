@@ -1124,7 +1124,7 @@ test("a workspace follow-up keeps its item across panel changes and Back clears 
 });
 
 test("the side panel decides several at once: pick, Approve 2, one Undo for both", async (t) => {
-  const a = await app(t, { stateful: true });
+  const a = await app(t, { stateful: true, tool: noJobs });
   // Mounted as Buzz mounts it, so what is picked is kept from one render to the next.
   const panel = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews" }, children: [] });
   panel(); await settle(); await settle();
@@ -1578,7 +1578,12 @@ test("Approve waits while the job is still being checked, for eight seconds at m
       t.mock.timers.tick(5000); await settled(draw); assert.deepEqual(decided(a), []); assert.ok(approve().props.disabled);
       if (ends === "never") t.mock.timers.tick(2000); else release();
       view = await settled(draw, 8);
-      assert.ok(!approve().props.disabled, "then it can be approved");
+      assert.equal(!!approve().props.disabled, several, "only individual decisions allow a warning override");
+      if (several) {
+        press(); view = await settled(draw);
+        assert.equal(a.button(view, "Undo"), null);
+        assert.ok(!a.button(view, "Reject 2").props.disabled);
+      }
       if (ends === "problem") assert.match(a.label(view), /refuses saved cards/); else assert.match(a.label(view), several ? /2 of these couldn't be checked for open problems/ : /Couldn't check its job for open problems/);
       if (ends === "never") { release(); assert.match(a.label(await settled(draw, 8)), /refuses saved cards/, "an answer that comes later still shows"); }
     });
@@ -1613,6 +1618,11 @@ test("a clear answer over a minute old is read again before anything is approved
     if (ends === "problem") assert.match(a.label(view), where === "Select all" ? /leaves out 2 with an open problem/ : /refuses saved cards/);
     if (ends === "refused") assert.match(a.label(view), /couldn't be checked|Couldn't check its job/);
     if (ends !== "clear" && where === "Select all") return void assert.equal(a.button(view, "Select all"), null, "nothing left to take");
+    if (ends !== "clear" && where === "Approve 2") {
+      assert.ok(a.button(view, where).props.disabled);
+      press(); view = await settled(draw, 8);
+      return void assert.ok(!went(), "a blocked or unknown job cannot go in a batch");
+    }
     press(); view = await settled(draw, 8); assert.ok(went(), "the next one, with it on screen, goes ahead");
   });
 });
@@ -1700,10 +1710,18 @@ test("Select all takes only decisions the message linked whose job is known to h
   assert.ok(a.button(view, "Approve 2"), "hero and price");
   assert.equal(a.button(view, "Select all"), null);
   assert.doesNotMatch(a.label(bar(a, view)), /refuses saved cards/);
-  // Picked by hand it can still go along, and says what is wrong above Approve.
+  // A manual pick must never allow bulk approval of a blocked item.
   a.find(view, (node) => node.props?.role === "checkbox" && /stuck/.test(node.props["aria-label"])).props.onClick({ stopPropagation() {} });
   view = draw();
   assert.ok(a.button(view, "Approve 3")); assert.match(a.label(bar(a, view)), /Open problem · Change stuck[\s\S]*refuses saved cards[\s\S]*Approve 3/);
+  assert.ok(a.button(view, "Approve 3").props.disabled);
+  a.button(view, "Approve 3").props.onClick({ preventDefault() {} });
+  view = await settled(draw);
+  assert.equal(a.button(view, "Undo"), null);
+  a.button(view, "Deselect 1 to review separately").props.onClick();
+  view = await settled(draw);
+  assert.ok(!a.button(view, "Approve 2").props.disabled);
+  assert.equal(decided(a).length, 0);
   // A list that doesn't say which decisions were linked can't be taken all at once.
   const b = await start(), old = await settled(open(b, "https://app.black4.ai/reviews?only=rv_bakery"));
   assert.equal(b.button(old, "Select all"), null); assert.match(b.label(old), /5 this message didn't link by itself/);
@@ -1873,4 +1891,56 @@ test("an unshelved review is back at once: after an unchanged poll, while a poll
     else assert.equal(reads.at(-1), 304, "the server's queue is what this Buzz last read");
     assert.ok(lists(view), running ? "back though a poll was running" : "back though the server said nothing changed");
   }
+});
+
+test("bulk approval belongs to the list while the open decision keeps its own warning", async t => {
+  const job = key => ({ jobId: key === "hero" ? "sw_bad" : "sw_ok", jobName: "Menu" });
+  const a = await app(t, { stateful: true, tool: jobsWith({ sw_bad: [PROBLEM], sw_ok: [] }),
+    queue: value => ({ ...value, reviews: value.reviews.map(review => ({ ...review, items: review.items.map(item => ({ ...item, job: job(item.key) })) })) }) });
+  for (const item of a.reviews.review.items) item.job = job(item.key);
+  const draw = () => a.page();
+  let view = await settled(draw);
+  const tick = title => a.find(view, node => node.props?.role === "checkbox" && node.props["aria-label"].includes(title)).props.onClick({ stopPropagation() {} });
+  tick("price"); view = await settled(draw);
+  const list = a.find(view, node => node.props?.["aria-label"] === "Decisions waiting");
+  assert.ok(list && a.button(list, "Approve 1"));
+  assert.match(a.label(list), /Selected · Change price/);
+  assert.doesNotMatch(a.label(list), /refuses saved cards/);
+  assert.match(a.label(view), /refuses saved cards/);
+  assert.equal(a.button(view, "Approve"), null);
+  tick("hero"); view = await settled(draw);
+  assert.ok(a.button(view, "Approve 2").props.disabled);
+  a.button(view, "Clear").props.onClick();
+  assert.ok(a.button(await settled(draw), "Approve"));
+  assert.equal(decided(a).length, 0);
+});
+
+test("Back restores the same message's picks, a new visit to that link starts empty", async t => {
+  let id = "original";
+  const navigation = { snapshot: () => ({ entry: { id, target: { kind: "conversation", detail: { target: BOTH } } } }),
+    subscribe: () => () => {}, open: async () => ({ status: "opened" }) };
+  const a = await app(t, { stateful: true, navigation, tool: noJobs, queue: (value, args) => ({ ...value, only: !!args.only }) });
+  const mount = path => settled(() => a.expand({ type: a.registered.panel.component, props: { target: BOTH }, children: [] }, path));
+  a.button(await mount("before"), "Select all").props.onClick();
+  assert.ok(a.button(await mount("before"), "Approve 2"));
+  assert.ok(a.button(await mount("after"), "Approve 2"));
+  id = "new";
+  assert.equal(a.button(await mount("other"), "Approve 2"), null);
+  assert.equal(decided(a).length, 0);
+});
+
+test("a job disclosed only while opening a selected decision stops the whole approval", async t => {
+  const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, only: !!args.only }) });
+  const draw = () => a.expand({ type: a.registered.panel.component, props: { target: BOTH }, children: [] });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  a.button(await settled(draw), "Select all").props.onClick();
+  const view = await settled(draw);
+  a.reviews.review.items[0].job = { jobId: "sw_new", jobName: "New job" };
+  a.button(view, "Approve 2").props.onClick({ preventDefault() {} });
+  const after = await settled(draw, 10);
+  assert.equal(a.button(after, "Undo"), null);
+  assert.match(a.label(after), /2 couldn't be approved here/);
+  t.mock.timers.tick(8100);
+  await settled(draw);
+  assert.equal(decided(a).length, 0);
 });

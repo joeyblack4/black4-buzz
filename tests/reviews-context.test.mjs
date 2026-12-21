@@ -121,7 +121,8 @@ test("a job whose latest check failed or is still going never counts as clear, a
   assert.equal(problems.standing(entry), "checking");
   assert.equal(await again([]), "clear");
   assert.equal(await again(null), "unknown"); assert.equal(await again("refused"), "unknown"); assert.equal(await again([]), "clear");
-  let go; hold = new Promise((resolve) => { go = resolve; }); now += 61_000; const reading = problems.read([entry]);
+  let go; hold = new Promise((resolve) => { go = resolve; }); now += 61_000; let drawn = 0; const reading = problems.read([entry], () => { drawn += 1; });
+  assert.equal(drawn, 1, "the screen draws again as soon as an old answer is being checked");
   await Promise.resolve(); assert.equal(problems.standing(entry), "checking"); go(); await reading; assert.equal(problems.standing(entry), "clear");
   assert.equal(await again([{ id: "b", kind: "blocker", body: "Cards refused.", createdAt: "2026-12-15T00:00:00Z" }]), "blocked");
   assert.equal(await again(null), "blocked"); assert.match(problems.problem(entry).text, /Cards refused/);

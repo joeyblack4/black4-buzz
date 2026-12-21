@@ -206,6 +206,18 @@ function reviewScreens(React, store, bridge) {
    * being read, so nobody approves past a warning that was a moment away. */
   const checkOf = (review, item) => ({ businessId: review.businessId, assetId: review.assetId, key: item.key, job: reviewJobOf(review, item) });
   const standingOf = (review, item) => bridge.problems?.standing(checkOf(review, item)) ?? "clear";
+  /** Approves what is on screen, on an answer about its job from the last minute. */
+  function useApprove(review, item, also = "") {
+    const [, redraw] = React.useState(0), shown = React.useRef(null), mounted = React.useRef(true);
+    React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+    const at = review && item ? `${review.businessId}|${review.assetId}|${item.key}@${item.version}|${also}` : null;
+    shown.current = at;
+    return () => {
+      const go = () => store.propose({ review, item, verdict: "approved" });
+      if (!bridge.problems) go();
+      else void bridge.problems.sureThen([checkOf(review, item)], go, { each: () => redraw((n) => n + 1), still: () => mounted.current && shown.current === at });
+    };
+  }
   /** What could change the answer, drawn right above Approve on every surface and never inside something that scrolls:
    * an open problem on its job, newer work on that job, another version of the same thing. Null when there is nothing.
    * Also there while the decision waits for Undo, for a problem that was read only after the click. */
@@ -319,7 +331,7 @@ function reviewScreens(React, store, bridge) {
    * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
   function Decide({ review, item, onReload, onItem, onNext, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
-    const notice = useCautions(review, item, onItem);
+    const notice = useCautions(review, item, onItem), approve = useApprove(review, item, compose ?? "");
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
     const draftKey = `${id}@${item.version}`;
@@ -411,7 +423,7 @@ function reviewScreens(React, store, bridge) {
         shelfLine,
         shelfError].filter(Boolean);
     return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms },
-      h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
+      h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
       h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
       h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
       shelfButton);
@@ -516,12 +528,13 @@ function reviewScreens(React, store, bridge) {
       }
       return undefined;
     }, [receipt?.state, shownAs]);
+    const approve = useApprove(review, item, compose ?? "");
     // Key commands for this item (the surface's shortcuts call them).
     React.useEffect(() => {
       if (!onCommand) return undefined;
       return onCommand({
         // While picked items' bar stands in for this one, its keys don't decide this item.
-        approve: !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? () => { if (standingOf(review, item) !== "checking") store.propose({ review, item, verdict: "approved" }); } : null,
+        approve: !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? approve : null,
         changes: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
         reject: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
         undo: receipt?.state === "pending" ? () => store.undo(id) : null,

@@ -312,7 +312,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     const named = order.filter((entry) => reviewIsPicked(linked, entry)), of = (standing) => named.filter((entry) => problems.standing(entry) === standing);
     const sound = of("clear"), checking = of("checking").length;
     const left = { blocked: of("blocked").length, unknown: of("unknown").length, unnamed: order.length - named.length };
-    const pickAll = () => setPicked((now) => new Set([...now, ...sound.map((entry) => entry.id)]));
+    // A list left open: what it says is clear is checked again before it is taken or approved.
+    const [, redraw] = React.useState(0), shown = React.useRef(""), each = () => redraw((n) => n + 1);
+    shown.current = `${order.map((entry) => entry.id).join(" ")}|${[...live].join(" ")}`;
+    const sure = (entries, go) => { const at = shown.current; void problems.sureThen(entries, go, { each, still: () => shown.current === at }); };
+    const pickAll = () => { const old = sound; sure(old, () => setPicked((now) => new Set([...now, ...old.map((entry) => entry.id)]))); };
     const every = { ready: !checking && sound.some((entry) => !live.has(entry.id)), checking: checking > 0, left };
     const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
     const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
@@ -357,7 +361,7 @@ function reviewsPart(ctx, bridge, services = {}) {
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
       bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice },
-        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => void decideAll("approved") }, `Approve ${live.size}`),
+        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => sure(chosen, () => void decideAll("approved")) }, `Approve ${live.size}`),
         h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
         h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
     }

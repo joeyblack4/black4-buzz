@@ -1585,6 +1585,33 @@ test("Approve waits while the job is still being checked, for eight seconds at m
   }
 });
 
+test("a clear answer over a minute old is checked again at the click: still clear it goes ahead, anything else is shown and asks again", async (t) => {
+  for (const where of ["Approve", "A", "Select all", "Approve 2"]) for (const ends of ["clear", "problem", "refused", "moved on"]) await t.test(`${where}: ${ends}`, async (t) => {
+    let updates = [], gate = null, release, reads = 0; const keys = new Map(), several = /all|2/.test(where);
+    const a = await app(t, { stateful: true, shortcuts: { register: (key) => { keys.set(key.id, key.run); } }, tool: async (message) => { if (message.params?.name !== "get_standing_work") return undefined; reads += 1; await gate; return jobsWith({ sw_1: updates })(message); },
+      queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}), reviews: value.reviews.map((review) => ({ ...review, items: review.items.map((item) => ({ ...item, job: { jobId: "sw_1", jobName: "Menu" } })) })) }) });
+    for (const item of a.reviews.review.items) item.job = { jobId: "sw_1", jobName: "Menu" };
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    const target = several ? "https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~hero&pick=rv_bakery~price" : LINK;
+    const draw = () => a.expand({ type: a.registered.panel.component, props: { target }, children: [] });
+    let view = await settled(draw);
+    if (where === "Approve 2") { a.button(view, "Select all").props.onClick(); view = await settled(draw); }
+    const press = () => (where === "A" ? keys.get("reviews.approve")() : a.button(view, where).props.onClick({ preventDefault() {} }));
+    const went = () => !!(where === "Select all" ? a.button(view, "Approve 2") : a.button(view, "Undo"));
+    const before = reads; t.mock.timers.tick(61_000); for (let i = 0; i < 3; i += 1) await settle();
+    updates = ends === "problem" ? [PROBLEM] : ends === "refused" ? null : []; gate = new Promise((resolve) => { release = resolve; });
+    press(); view = await settled(draw);
+    assert.equal(reads, before + 1); assert.ok(!went(), "never on the old answer");
+    if (where !== "Select all") assert.ok(a.button(view, where === "A" ? "Approve" : where).props.disabled, "and it shows that it is looking");
+    if (ends === "moved on") { if (several) a.find(view, (node) => node.props?.role === "checkbox" && /price/.test(node.props["aria-label"])).props.onClick({ stopPropagation() {} }); else a.button(view, "Ask for changes").props.onClick(); view = draw(); }
+    release(); view = await settled(draw, 8);
+    assert.equal(went(), ends === "clear");
+    if (ends === "problem") assert.match(a.label(view), several && where === "Select all" ? /leaves out 2 with an open problem/ : /refuses saved cards/);
+    if (ends === "refused") assert.match(a.label(view), /couldn't be checked|Couldn't check its job/);
+    if (["problem", "refused"].includes(ends) && where !== "Select all") { press(); view = await settled(draw); assert.ok(went(), "a new click, with it on screen, goes ahead"); }
+  });
+});
+
 test("Select all takes only decisions the message linked whose job is known to have no open problem", async (t) => {
   const keys = ["hero", "price", "stuck", "secret", "extra"], jobs = { hero: "sw_ok", price: "sw_ok", stuck: "sw_bad", secret: "sw_no", extra: "sw_ok" };
   const start = async () => {

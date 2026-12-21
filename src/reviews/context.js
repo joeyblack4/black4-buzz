@@ -9,8 +9,11 @@ function reviewJobDetails(call, { now = () => Date.now() } = {}) {
   let held = new Map(); // "business|job" -> { at, data, reading }
   return {
     peek: (businessId, jobId) => held.get(`${businessId}|${jobId}`)?.data ?? null,
-    /** Whether what is held came from the latest read: "reading", "sure" or "stale" (that read failed). */
-    held(businessId, jobId) { const entry = held.get(`${businessId}|${jobId}`); return entry?.reading ? "reading" : entry?.sure ? "sure" : "stale"; },
+    /** What the held answer is worth: "reading" (being read again), "sure", "old" (over a minute ago) or "failed". */
+    held(businessId, jobId) {
+      const entry = held.get(`${businessId}|${jobId}`);
+      return entry?.reading ? "reading" : !entry?.sure ? "failed" : now() - entry.at < REVIEW_JOB_KEEP_MS ? "sure" : "old";
+    },
     async read(businessId, jobId) {
       const mine = held, id = `${businessId}|${jobId}`;
       if (!mine.has(id)) mine.set(id, { at: -Infinity, data: null, sure: false, reading: null });
@@ -44,44 +47,53 @@ function reviewJobProblems(detail) {
 /** What is known about open problems behind each of these decisions, read a few jobs at a time: `standing(entry)` is
  * "clear", "blocked", "checking" or "unknown" (it couldn't be read), and `problem(entry)` the newest one. Only "clear"
  * may be taken along by Select all: what couldn't be read is never called clear. Approve waits while it is "checking",
- * for eight seconds at most: a Black 4 that doesn't answer never keeps anyone from deciding. */
+ * for eight seconds at most, however many are asked for at once: a Black 4 that doesn't answer never keeps anyone from
+ * deciding. A clear answer over a minute old still reads "clear" on screen, but `sureThen` checks it again at the click. */
 function reviewProblems({ jobs, jobDetails, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id) }) {
-  const asked = new Map(); // "business|asset|key" -> "reading", "late" (still going, no longer waited for) or "done"
+  const asked = new Map(); // "business|asset|key" -> "late" (still going, no longer waited for) or "done"
   const key = (entry) => `${entry.businessId}|${entry.assetId}|${entry.key}`;
   const jobOf = (entry) => reviewJobOf(entry) ?? jobs.peek(entry.businessId, entry.assetId);
   const detailOf = (entry) => { const job = jobOf(entry); return job ? jobDetails.peek(entry.businessId, job.id) : null; };
   const problem = (entry) => reviewJobProblems(detailOf(entry))[0] ?? null;
+  const heldOf = (entry) => { const job = jobOf(entry); return job ? jobDetails.held(entry.businessId, job.id) : null; };
+  const standing = (entry) => {
+    if (problem(entry)) return "blocked";
+    const job = jobOf(entry), held = heldOf(entry), how = asked.get(key(entry));
+    if (["reading", "old"].includes(held) && how === "late") return "unknown";
+    if (held === "reading") return "checking";
+    if (held === "sure" || held === "old" || (!job && jobs.knows(entry.businessId, entry.assetId))) return "clear";
+    return how === "done" || how === "late" ? "unknown" : "checking";
+  };
+  /** Reads what isn't known yet or is a minute old, calling `each` when that starts and as answers come. */
+  const read = async (entries, each) => {
+    const left = new Set(entries), waiting = [...left];
+    const work = async () => {
+      for (let entry = waiting.shift(); entry; entry = waiting.shift()) {
+        try {
+          const job = jobOf(entry) ?? await jobs.find(entry.businessId, entry.assetId);
+          if (job) await jobDetails.read(entry.businessId, job.id);
+        } catch { /* unknown, and said so */ }
+        left.delete(entry);
+        asked.set(key(entry), "done");
+        each?.();
+      }
+    };
+    const all = Promise.all([work(), work(), work(), work()]);
+    if (entries.some((entry) => standing(entry) === "checking")) each?.(); // a clear answer no longer counts while it is read again
+    let timer;
+    await Promise.race([all, new Promise((resolve) => { timer = setTimer(() => { for (const entry of left) asked.set(key(entry), "late"); each?.(); resolve(); }, REVIEW_CHECK_WAIT_MS); })]);
+    clearTimer(timer);
+  };
   return {
-    jobOf, problem,
-    standing(entry) {
-      if (problem(entry)) return "blocked";
-      const job = jobOf(entry), held = job ? jobDetails.held(entry.businessId, job.id) : null;
-      const how = asked.get(key(entry));
-      if (held === "reading") return how === "late" ? "unknown" : "checking";
-      if (held === "sure" || (!job && jobs.knows(entry.businessId, entry.assetId))) return "clear";
-      return how === "done" || how === "late" ? "unknown" : "checking";
-    },
-    /** Reads what isn't known yet, calling `each` as answers come. */
-    async read(entries, each) {
-      const waiting = [...entries];
-      const work = async () => {
-        for (let entry = waiting.shift(); entry; entry = waiting.shift()) {
-          const id = key(entry);
-          if (!asked.has(id)) asked.set(id, "reading");
-          const look = (async () => {
-            try {
-              const job = jobOf(entry) ?? await jobs.find(entry.businessId, entry.assetId);
-              if (job) await jobDetails.read(entry.businessId, job.id);
-            } catch { /* unknown, and said so */ }
-            asked.set(id, "done");
-            each?.();
-          })();
-          let timer;
-          await Promise.race([look, new Promise((resolve) => { timer = setTimer(() => { asked.set(id, "late"); each?.(); resolve(); }, REVIEW_CHECK_WAIT_MS); })]);
-          clearTimer(timer);
-        }
-      };
-      await Promise.all([work(), work(), work(), work()]);
+    jobOf, problem, standing, read,
+    /** Does `go` on answers from the last minute. Older clear ones are read again first: still clear, it goes ahead;
+     * anything else is on screen by then (`each`) and waits for a new click. `still()`: the same thing is still asked for. */
+    async sureThen(entries, go, { each, still = () => true } = {}) {
+      if (entries.some((entry) => standing(entry) === "checking")) return;
+      const old = entries.filter((entry) => standing(entry) === "clear" && heldOf(entry) === "old");
+      if (!old.length) { go(); return; }
+      await read(old, each);
+      if (still() && old.every((entry) => standing(entry) === "clear" && heldOf(entry) !== "old")) go();
     },
     reset() { asked.clear(); },
   };

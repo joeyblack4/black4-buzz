@@ -29,7 +29,7 @@ function threadRoot(event) {
   return refs.length === 2 && root.length === 1 && reply.length === 1 ? root[0][1] : null;
 }
 
-export function trigger(blocks, policy) {
+function parseMention(blocks) {
   if (!Array.isArray(blocks) || blocks.length < 2 || blocks.length > 3 ||
       !blocks.every(b => b?.type === "text" && typeof b.text === "string")) return null;
   const texts = blocks.map(b => b.text), context = texts[0], event = texts.at(-1);
@@ -44,20 +44,34 @@ export function trigger(blocks, policy) {
   const root = /\nThread root: ([0-9a-f]{64})\n/.exec(context)?.[1];
   const channelId = /\(#([a-f0-9-]+)\)$/.exec(channel)?.[1] ?? channel;
   if (channel !== route[1] || !uuid.test(channelId) ||
-      (policy.channel !== "person-created" && channelId !== policy.channel) ||
       !root || (history !== null && root === id) ||
-      author !== policy.person || !context.includes("--reply-to " + root + "`") ||
+      !context.includes("--reply-to " + root + "`") ||
       !content.trim()) return null;
   // Bind every byte of the rendered request to the event recovered from
   // the relay. Edits, batches and merged turns get no proof.
   try {
     const tags = JSON.parse(rawTags);
     return hash(JSON.stringify([0, author, Date.parse(time) / 1000, 9, tags, content])) === id &&
-      threadRoot({ id, tags }) === root ? { id, channel: channelId, root } : null;
+      threadRoot({ id, tags }) === root ? { id, channel: channelId, root, author } : null;
   } catch { return null; }
 }
 
-export function verifiedRequest(rows, ref, agent, now) {
+function matchesPolicy(event, policy) {
+  return event.author === policy.person &&
+    (policy.channel === "person-created" || event.channel === policy.channel);
+}
+
+export function trigger(blocks, policy) {
+  const event = parseMention(blocks);
+  if (!event || !matchesPolicy(event, policy)) return null;
+  const { id, channel, root } = event;
+  return { id, channel, root };
+}
+
+// A delayed first request still expires at five minutes. Only the same live
+// turn that already passed a complete check can continue, up to a fixed cap
+// from the signed timestamp. Never cache a signature, roster or permission.
+export function verifiedRequest(rows, ref, agent, now, continuing = false) {
   if (!Array.isArray(rows) || rows.length !== 3 || !hex.test(ref.id) ||
       !hex.test(ref.person) || !uuid.test(ref.channel) || !hex.test(ref.relay) ||
       ref.agent !== agent || agent === ref.person ||
@@ -66,7 +80,7 @@ export function verifiedRequest(rows, ref, agent, now) {
         /^[0-9a-f]{128}$/.test(e.sig) && verifyEvent(e))) return null;
   const [event, meta, roster] = [9, 39000, 39002].map(kind => rows.find(e => e.kind === kind));
   if (!event || !meta || !roster || event.id !== ref.id || event.pubkey !== ref.person ||
-      event.created_at > now + 30 || now - event.created_at > 300 ||
+      event.created_at > now + 30 || now - event.created_at > (continuing ? 900 : 300) ||
       !only(event, "h", ref.channel) || !only(event, "p", agent) ||
       !threadRoot(event) || ["auth", "relayed_from", "delegation"].some(key => tags(event, key).length)) return null;
   if (![meta, roster].every(e => e.pubkey === ref.relay && only(e, "d", ref.channel)) ||
@@ -81,7 +95,7 @@ export function verifiedRequest(rows, ref, agent, now) {
 
 // Read the live turn twice so a cancel, completion, or steer while the
 // authenticated relay query is in flight cannot authorize the outgoing call.
-export async function resolveTurn(endpoint, agent, query, now = Date.now) {
+export async function resolveTurn(endpoint, agent, query, now = Date.now, current = {}) {
   try {
     if (!/^http:\/\/127\.0\.0\.1:\d{1,5}\/[a-f0-9]{64}$/.test(endpoint)) return null;
     const read = async () => {
@@ -93,16 +107,19 @@ export async function resolveTurn(endpoint, agent, query, now = Date.now) {
     const rows = await query([{ ids: [ref.id], kinds: [9] },
       ...[39000, 39002].map(kind => ({ kinds: [kind], "#d": [ref.channel] }))]
       .map(filter => ({ ...filter, consistency: "strong", limit: 1 })));
-    const proof = verifiedRequest(rows, ref, agent, Math.floor(now() / 1000));
-    return proof && (await read())?.turn === ref.turn ? proof : null;
+    const continuing = current.turn === ref.turn && current.id === ref.id;
+    const proof = verifiedRequest(rows, ref, agent, Math.floor(now() / 1000), continuing);
+    if (!proof || (await read())?.turn !== ref.turn) return null;
+    current.turn = ref.turn;
+    current.id = ref.id;
+    return proof;
   } catch { return null; }
 }
 
 // Separate random capability per session, even when a worker serves multiple
-// sessions. A session serves one thread, and each of its prompts needs its own
-// proof. The first prompt that has none, names another thread, overlaps a
-// running one or fails closes the session to proof for good, so a late call
-// can only ever meet a later request by the same person in the same thread.
+// sessions. Keep the thread binding separate from the short-lived proof.
+// Count even unproven prompts until they settle. An overlapping or cancelled
+// turn cannot recover access by finishing out of order.
 export function broker(policy, origin, command) {
   const pending = new Map(), sessions = new Map(), active = new Map(), prompts = new Map();
   function revoke(session) {
@@ -131,33 +148,45 @@ export function broker(policy, origin, command) {
       const session = sessions.get(params.sessionId);
       if (!session) return;
       if (method === "session/prompt") {
-        const event = id == null || session.running ? null : trigger(params.prompt, policy);
-        if (!event || (session.root && session.root !== event.root)) return close(session);
-        session.root = event.root;
-        session.running = true;
-        const { root, ...request } = event;
-        active.set(session.token, { ...policy, ...request, turn: nonce() });
+        revoke(session);
+        if (id == null || prompts.has(id)) {
+          close(prompts.get(id));
+          return close(session);
+        }
+        const event = parseMention(params.prompt);
+        if (event && (!matchesPolicy(event, policy) ||
+            (session.root && (session.root !== event.root || session.channel !== event.channel)))) {
+          return close(session);
+        }
         prompts.set(id, session);
-      } else if (/steer|cancel|close|delete|load|resume/i.test(method)) {
+        session.running++;
+        if (!event || session.seen.has(event.id)) return;
+        session.root = event.root;
+        session.channel = event.channel;
+        session.seen.add(event.id);
+        if (session.running !== 1) return;
+        active.set(session.token, { ...policy, id: event.id, channel: event.channel, turn: nonce() });
+      } else if (/close|delete|load|resume/i.test(method)) {
         close(session);
+      } else if (/steer|cancel/i.test(method)) {
+        revoke(session);
       }
     },
     response({ id, method, result, error }) {
       if (method || id == null) return;
       if (pending.has(id)) {
         const sid = result?.sessionId;
-        if (typeof sid === "string" && sid) {
+        if (!error && typeof sid === "string" && sid) {
           close(sessions.get(sid));
-          sessions.set(sid, { ...pending.get(id), sid });
+          sessions.set(sid, { ...pending.get(id), sid, running: 0, seen: new Set() });
         }
         pending.delete(id);
       }
       const session = prompts.get(id);
       if (!session) return;
       prompts.delete(id);
-      session.running = false;
-      if (error || result?.stopReason === "cancelled") close(session);
-      else revoke(session);
+      session.running--;
+      revoke(session);
     },
     clear() { pending.clear(); sessions.clear(); active.clear(); prompts.clear(); },
   };

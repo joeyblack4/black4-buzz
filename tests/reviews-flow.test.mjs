@@ -610,6 +610,7 @@ test("a card in chat appears whole, and a job that doesn't answer never holds it
 test("one decision is one card, however many links a message has to it", async (t) => {
   const a = await app(t, { stateful: true });
   a.reviews.review.version = 2;
+  Object.assign(a.reviews.review.items[1], { decidable: false, status: "decided", decision: { id: "dec_price", verdict: "approved", reviewer: "Sam Rivera", executionStatus: "pending", feedback: null } });
   const count = (view) => a.all(view, (node) => node.type === "button" && a.label(node) === "Approve").length;
   const twice = (await cards(a, `First https://app.black4.ai/r/rv_bakery?v=1&item=hero then https://app.black4.ai/r/rv_bakery?v=2&item=hero and https://app.black4.ai/r/rv_bakery?v=2`))();
   assert.equal(count(twice), 1, "the old version, the new one and the whole review all ask the same thing");
@@ -682,6 +683,44 @@ test("ticking another decision never hides the Undo of the one just approved", a
   a.button(draw(), "Approve").props.onClick(); g.tick("price");
   assert.match(a.label(draw()), /Approving in 8 s/); assert.equal(g.count("Undo"), 1); assert.ok(a.button(draw(), "Approve 1"));
   a.button(draw(), "Undo").props.onClick(); await pass(t); assert.deepEqual(g.sent(), []);
+});
+
+test("one approved by itself can still be undone after another is ticked and opened", async (t) => {
+  const g = await group(t), { a, draw } = g;
+  clock(t);
+  a.button(draw(), "Approve").props.onClick(); g.tick("price"); g.number(2).props.onClick(); draw(); await settle();
+  assert.match(a.label(draw()), /Change the price\?/); assert.match(a.label(draw()), /1: Approving in 8 s Change the hero\? Undo/); assert.equal(g.count("Undo"), 1);
+  t.mock.timers.tick(3000); assert.match(a.label(draw()), /1: Approving in 5 s/);
+  a.button(draw(), "Undo").props.onClick(); await pass(t); assert.deepEqual(g.sent(), []); assert.deepEqual(g.ticked(), ["price"], "what was ticked stays ticked");
+});
+
+test("a review linked as a whole is every decision in it, so saving one never opens another", async (t) => {
+  const g = await group(t, { keys: ["hero", "price", "footer"] }), { a } = g;
+  const draw = await cards(a, "https://app.black4.ai/r/rv_bakery?v=1 and https://app.black4.ai/r/rv_bakery?v=1&item=price");
+  assert.match(a.label(draw()), /3 decisions 1 2 3/); assert.match(a.label(draw()), /leaves out 1 and 3 \(not linked by itself\)/);
+  clock(t); a.button(draw(), "Approve").props.onClick(); await pass(t);
+  assert.deepEqual(g.sent(), [["hero", "approved"]]);
+  assert.match(a.label(draw()), /2 of 3 left 1 2 3 .*Change the hero\? Approved by/); assert.equal(a.button(draw(), "Approve"), null, "nothing opens by itself");
+  a.button(draw(), "Next decision").props.onClick(); draw(); await settle(); assert.match(a.label(draw()), /Change the price\?/);
+});
+
+test("a decision that changed since the message linked it is ticked by hand, and the line about Select all fits what it can take", async (t) => {
+  const a = await app(t, { stateful: true, tool: noJobs }), [hero] = a.reviews.review.items; a.reviews.review.version = 2;
+  a.reviews.review.items.push({ ...hero, key: "footer", title: "Change footer", card: { ...hero.card, question: "Change the footer?" } });
+  const link = (key, v) => `https://app.black4.ai/r/rv_bakery?v=${v}&item=${key}`, draw = await cards(a, [link("hero", 2), link("price", 1), link("footer", 2)].join(" "));
+  const ticked = () => a.all(draw(), (node) => node.props?.role === "checkbox" && node.props["aria-checked"]).map((node) => node.props["aria-label"][7]);
+  assert.match(a.label(draw()), /Select all leaves out 2 \(changed since this message\)/);
+  a.button(draw(), "Select all").props.onClick(); assert.deepEqual(ticked(), ["1", "3"]);
+  // Nothing Select all could take: the line never talks about a button that isn't there, ticked or not.
+  const m = await group(t, { keys: ["hero", "price"], set: (by) => { for (const item of Object.values(by)) item.card.stake = { kind: "money", text: "About $400." }; } });
+  assert.equal(m.a.button(m.draw(), "Select all"), null); assert.match(m.a.label(m.draw()), /Decide one at a time: 1 and 2 \(money or risk\)/);
+  m.tick("hero"); assert.match(m.a.label(m.draw()), /Decide one at a time: 1 and 2/); assert.doesNotMatch(m.a.label(m.draw()), /Select all/);
+});
+
+test("one that changed while it was being saved says so by its number", async (t) => {
+  const g = await group(t, { keys: ["hero", "price"], reviews: { decide: ["stale_review"] } }), { a, draw } = g;
+  g.tick("price"); clock(t); a.button(draw(), "Approve 1").props.onClick(); for (let i = 0; i < 6; i += 1) await settle(); await pass(t);
+  assert.match(a.label(draw()), /2: Changed since you picked it\. Open it to read the new version\./);
 });
 
 test("one that didn't save says so by its number, and stays to be tried again", async (t) => {
@@ -2022,4 +2061,35 @@ test("a job disclosed only while opening a selected decision stops the whole app
   t.mock.timers.tick(8100);
   await settled(draw);
   assert.equal(decided(a).length, 0);
+});
+
+// Append to tests/reviews-flow.test.mjs. Uses its existing fake MCP, render helpers and clock.
+test("a whole-review link stays on its saved item even when the second item is also linked", async (t) => {
+  const a = await app(t, { stateful: true, tool: noJobs });
+  const draw = await cards(a, [LINK.split("&")[0], LINK.replace("hero", "price")].join(" "));
+  assert.match(a.label(draw()), /Change the hero\?/);
+  clock(t);
+  a.button(draw(), "Approve").props.onClick();
+  await pass(t);
+  const view = await settled(draw);
+  assert.deepEqual(decided(a).map((call) => call.args.itemKey), ["hero"]);
+  assert.doesNotMatch(a.label(view), /Change the price\?/);
+  assert.equal(a.button(view, "Approve"), null);
+  a.button(view, "Next decision").props.onClick();
+  assert.match(a.label(await settled(draw)), /Change the price\?/);
+});
+
+test("an individual Undo still cancels the first decision after ticking and opening another number", async (t) => {
+  const g = await group(t), { a, draw } = g;
+  clock(t);
+  a.button(draw(), "Approve").props.onClick();
+  g.tick("price");
+  assert.equal(g.count("Undo"), 1);
+  g.number(2).props.onClick();
+  const view = await settled(draw);
+  const undo = a.button(view, "Undo");
+  if (undo) undo.props.onClick();
+  await pass(t);
+  assert.deepEqual(g.sent(), [], "Undo must remain available through the countdown");
+  assert.ok(undo);
 });

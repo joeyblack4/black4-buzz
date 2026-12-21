@@ -833,7 +833,7 @@ export function jobWhyFacts({ why = "", asked = null, words = "", place = "", as
  * Other links may be what the job reads, not what it made, so they count only once marked shipped. Null: none yet. */
 export function jobLatestWork({ report = null, reviews = [], links = [] } = {}) {
   const at = (iso) => Date.parse(iso ?? "") || 0;
-  const of = (review) => (Number(review.pendingDecisions ?? 0) > 0 ? "Review, waiting for a decision" : Number(review.pendingExecution ?? 0) > 0 ? "Review, approved and not finished" : "Review");
+  const of = (review) => (Number(review.pendingDecisions ?? 0) > 0 ? "Review, waiting for a decision" : Number(review.pendingExecution ?? 0) > 0 ? "Review, decided and not finished" : "Review");
   const code = (link) => ["pr", "mr"].includes(link.kind) && link.status !== "closed";
   const made = [
     report ? { kind: "report", item: report, title: report.title || "Untitled report", what: "Report", at: at(report.updatedAt) } : null,
@@ -842,6 +842,20 @@ export function jobLatestWork({ report = null, reviews = [], links = [] } = {}) 
       .map((link) => ({ kind: "link", item: link, title: link.label, what: code(link) ? "Code change" : "Shipped", at: at(link.updatedAt) })),
   ].filter(Boolean);
   return made.sort((a, b) => b.at - a.at)[0] ?? null;
+}
+
+/** How a decided review ended, from its own decisions: a review can be part approved and part sent back. Null while
+ * anything waits, or when its decisions don't say. */
+export function jobReviewOutcome(items) {
+  const live = (Array.isArray(items) ? items : []).filter((item) => item && item.withdrawn !== true && !item.withdrawn?.reason && !item.decision?.withdrawn);
+  if (!live.length || live.some((item) => !item.decision?.verdict)) return null;
+  const of = (verdict) => live.filter((item) => item.decision.verdict === verdict);
+  const approved = of("approved"), back = of("changes_requested").length, rejected = of("rejected").length;
+  const open = approved.filter((item) => !["completed", "not_applicable"].includes(item.decision.executionStatus)).length;
+  if (approved.length === live.length) return `Review, approved${open ? " and not finished" : " and finished"}`;
+  if (back === live.length) return "Review, sent back for changes";
+  if (rejected === live.length) return "Review, rejected";
+  return `Review, ${[approved.length ? `${approved.length} approved${open ? ` (${open === approved.length ? "" : `${open} `}not finished)` : ""}` : "", back ? `${back} sent back for changes` : "", rejected ? `${rejected} rejected` : ""].filter(Boolean).join(", ")}`;
 }
 
 /** The person who answers for a job: its reviewer, else whoever set it up. */

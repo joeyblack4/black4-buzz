@@ -73,14 +73,14 @@ async function app(t, options = {}) {
       ...(options.legacyConversation ? {} : { registerAccessory: (value) => { if (value.id === "review-decisions") registered.accessory = value; } }),
     },
     browser: options.browser ?? { available: false },
-    ...(options.navigation || options.sidebarSections ? {
+    ...(options.navigation || options.sidebarSections || options.shortcuts ? {
       reflect: {
-        get: (name) => (name === "navigation" ? options.navigation : name === "sidebarSections" ? options.sidebarSections : undefined),
+        get: (name) => (name === "shortcuts" ? options.shortcuts : name === "navigation" ? options.navigation : name === "sidebarSections" ? options.sidebarSections : undefined),
       },
     } : {}),
     ...(options.relay ? { relay: options.relay } : {}),
     effect: (fn) => { const off = fn(); if (off) cleanups.push(off); },
-    host: { request: net.request },
+    host: { request: (input, ...rest) => options.http?.(input, reviews) ?? net.request(input, ...rest) },
   });
   // Real timers back first, so stopping the plugin clears its real poll.
   t.after(() => { t.mock.timers.reset(); for (const off of effects.splice(0)) { try { off(); } catch {} } for (const off of cleanups.reverse()) off(); });
@@ -117,11 +117,21 @@ async function app(t, options = {}) {
   const label = (node) => text(node).replace(/\s+/g, " ").trim();
   const panel = (target = LINK) => expand(registered.panel.component({ target }));
   const page = () => expand({ type: registered.page.component, props: {}, children: [] });
-  const button = (view, words) => find(view, (node) => node.type === "button" && (label(node) === words || node.props["aria-label"] === words));
-  /** The panel once its review is read (the first render asks; the next shows it). */
-  const shown = async (target) => { panel(target); await settle(); return panel(target); };
+  const button = (view, words) => find(view, (node) => node.type === "button" && (words instanceof RegExp ? words.test(label(node)) : label(node) === words || node.props["aria-label"] === words));
+  /** The panel once its review is read (the first render asks; the next shows it), and its job is checked. */
+  const shown = async (target) => { for (let i = 0; i < 3; i += 1) { panel(target); await settle(); } return panel(target); };
   return { reviews, mcp, tools, registered, panel, page, shown, button, find, all, label, text, expand };
 }
+const said = (data) => ({ result: { content: [{ type: "text", text: JSON.stringify({ data }) }] } });
+/** The business's list names the review and no job behind it, so nothing can be wrong on one. */
+const noJobs = (message) => (message.params?.name === "list_reviews" ? said({ reviews: [{ id: "rv_bakery", job: null }] }) : undefined);
+/** Jobs by id, each with its open problems (`null`: the job can't be read). */
+const jobsWith = (problems) => (message) => {
+  const id = message.params?.name === "get_standing_work" ? message.params.arguments.standingWorkId : null;
+  if (!id) return undefined;
+  if (!problems[id]) return { result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: { code: "forbidden", message: "No." } }) }] } };
+  return said({ job: { id }, threads: [], updates: problems[id].map((body, at) => ({ id: `u${at}`, kind: "blocker", body, createdAt: "2026-12-15T00:00:00Z" })) });
+};
 const decided = (a) => a.reviews.calls.filter((call) => call.name === "decide_review_item");
 
 test("a live artifact fits the panel body above the separate decision bar", async (t) => {
@@ -145,7 +155,7 @@ test("a live artifact fits the panel body above the separate decision bar", asyn
 });
 
 test("over a live page the bar is only its buttons, and everything it said is one click away in full", async (t) => {
-  const a = await app(t, { stateful: true,
+  const a = await app(t, { stateful: true, tool: noJobs,
     reviews: { preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" } },
     browser: { available: true, View: () => ({ type: "browser-view" }) },
   });
@@ -324,9 +334,7 @@ test("Review links render inline decision cards by default, respect card=0 opt-o
   const quietMessage = { id: "e".repeat(64), channelId: channel, authorId: AGENT, threadRootId: root, content: `Quiet ref: ${LINK}&card=0` };
   assert.equal(render(quietMessage), null);
   const panel = () => a.panel(LINK);
-  panel();
-  await settle();
-  await settle();
+  await a.shown(LINK);
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(panel(), "Approve").props.onClick();
   t.mock.timers.tick(8100);
@@ -481,7 +489,7 @@ test("the message card: 3+ pending links start collapsed, while already-decided 
   assert.equal(a.button(renderThree(), "Approve"), null, "the card in the chat stays as it was");
   // Several in one message open together.
   a.button(view, "Open together").props.onClick();
-  assert.deepEqual(openedFallback.slice(1), ["https://app.black4.ai/reviews?only=rv_bakery"]);
+  assert.deepEqual(openedFallback.slice(1), ["https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~hero&pick=rv_bakery~price&pick=rv_bakery~footer"], "each decision, not only its review");
 
   // Already-approved (waiting to run or done), rejected, changes-requested, or shelved reviews never draw inline cards in chat.
   const b = await app(t, { stateful: true });
@@ -567,7 +575,7 @@ test("a card in chat says what is wrong on the job before Approve, as the Review
   const card = (await cards(a, LINK))(), words = a.label(card);
   assert.ok(a.button(card, "Approve"));
   assert.match(words, /Open problem on this job/);
-  assert.ok(words.indexOf(problem) >= 0 && words.indexOf(problem) < words.indexOf("Before you decide"), "in sight, not folded away");
+  assert.ok(words.indexOf(problem) > words.indexOf("Before you decide") && words.indexOf(problem) < words.indexOf("Approve"), "right above Approve, under everything else");
 });
 
 test("a card in chat appears whole, and a job that doesn't answer never holds it for long", async (t) => {
@@ -595,7 +603,7 @@ test("deciding one of several cards leaves the others folded", async (t) => {
   const a = await app(t, { stateful: true }), [hero] = a.reviews.review.items;
   a.reviews.review.items.push({ ...hero, key: "footer", title: "Change footer", card: { ...hero.card, question: "Change the footer?" } });
   const draw = await cards(a, ["hero", "price", "footer"].map((key) => `https://app.black4.ai/r/rv_bakery?v=1&item=${key}`).join(" "));
-  a.button(draw(), "Expand").props.onClick();
+  a.button(draw(), "Expand").props.onClick(); draw(); await settle();
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(draw(), "Approve").props.onClick(); t.mock.timers.tick(8100); await settle(); await settle(); t.mock.timers.reset();
   const after = draw();
@@ -673,10 +681,10 @@ test("a waiting Review says its job has moved on since it was written, and nothi
   const b = await app(t);
   const hours = (n) => new Date(Date.now() - n * 3_600_000).toISOString();
   b.reviews.review.newerWork = { job: { id: "sw_menu", name: "Winter menu launch" }, updates: 2, latest: { text: "Two prices changed.", at: hours(2) }, review: null };
-  assert.match(b.label(await b.shown()), /2 updates since this was written[\s\S]*Since this was written\s*Winter menu launch has 2 updates since, the latest 2 hours ago\. “Two prices changed\.”/);
+  assert.match(b.label(await b.shown()), /Since this was written\s*Winter menu launch has 2 updates since, the latest 2 hours ago\. “Two prices changed\.”[\s\S]*2 updates since this was written[\s\S]*Approve/);
   const c = await app(t);
   c.reviews.review.newerWork = { job: { id: "sw_menu", name: "Weekly menu check" }, updates: 0, latest: null, review: { assetId: "rv_next", publishedAt: hours(3) } };
-  assert.match(c.label(await c.shown()), /Newer Review since this was written[\s\S]*Weekly menu check ran again and sent in another Review 3 hours ago\./);
+  assert.match(c.label(await c.shown()), /Weekly menu check ran again and sent in another Review 3 hours ago\.[\s\S]*Newer Review since this was written[\s\S]*Approve/);
   const d = await app(t);
   Object.assign(d.reviews.review.items[0], { decidable: false, status: "decided", decision: { verdict: "approved", decidedAt: hours(1) } });
   d.reviews.review.newerWork = b.reviews.review.newerWork;
@@ -1056,7 +1064,7 @@ test("the next decision opens at its top, and coming back to a decision opens it
 test("looking at Follow-up keeps the open decision, its Undo and the count", async (t) => {
   const a = await app(t, { stateful: true, queue: (queue) => ({ ...queue, blocked: followUps(2), blockedTotal: 44 }) });
   await settle();
-  a.page(); await settle(); a.page(); await settle();
+  await settled(() => a.page());
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   let view = a.page();
   assert.deepEqual(lanes(a, view), ["To decide · 2", "Not finished · 44"], "the server's count, not the two it listed");
@@ -1124,7 +1132,7 @@ test("the side panel decides several at once: pick, Approve 2, one Undo for both
   const picks = () => a.all(view, (node) => node.props?.role === "checkbox" && /^Select /.test(node.props["aria-label"] ?? ""));
   assert.equal(picks().length, 2, "every decision can be picked");
   assert.equal(a.button(view, "Approve 2"), null, "nothing to press until something is picked");
-  for (let n = 0; n < 2; n++) { picks()[n].props.onClick({ stopPropagation() {} }); view = panel(); }
+  for (let n = 0; n < 2; n++) { picks()[n].props.onClick({ stopPropagation() {} }); view = await settled(panel); }
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(view, "Approve 2").props.onClick();
   for (let n = 0; n < 6; n++) await settle();
@@ -1256,14 +1264,14 @@ test("a message's reviews open together in the side panel: just those, all of th
     const all = { reviews: [...value.reviews, { ...own, assetId: "rv_other", items: [{ ...item, key: "other", title: "Other decision" }] }], total: 3, listed: 3 };
     if (!args.only) return { ...value, ...all };
     return { ...value, ...(narrowed ? { only: true } : all) };
-  } });
-  const panel = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews?only=rv_bakery,%3Cbad%3E" }, children: [] });
+  }, tool: noJobs });
+  const panel = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews?only=rv_bakery,%3Cbad%3E&pick=rv_bakery~hero&pick=rv_bakery~price&pick=rv_other~other" }, children: [] });
   narrowed = false;
   panel(); for (let n = 0; n < 4; n++) await settle();
   assert.match(a.label(panel()), /Could not load decisions\./, "a whole queue is never shown as one message's");
   narrowed = true;
   a.button(panel(), "Try again").props.onClick();
-  for (let n = 0; n < 4; n++) await settle();
+  for (let n = 0; n < 8; n++) { await settle(); panel(); }
   const asked = a.reviews.calls.filter((call) => call.name === "review_queue").at(-1).args;
   assert.deepEqual([asked.order, asked.only, asked.kind], [["rv_bakery"], true, "review"]);
   let view = panel();
@@ -1459,7 +1467,7 @@ test("a decision made here reaches an open Decided list", async (t) => {
   const seen = [];
   const a = await app(t, { stateful: true, tool: pastTool({ review_decision_history: () => ({ businessId: "business-crumb", decisions: [], next: null }) }, seen) });
   const page = () => a.expand({ type: a.registered.page.component, props: { workspaceBusiness: { businessId: "business-crumb" } }, children: [] });
-  await settle(); page(); await settle(); page(); await settle(); page(); await settle();
+  await settle(); await settled(page);
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   a.button(page(), "Approve").props.onClick();
   lane(a, page(), "Decided").props.onClick();
@@ -1522,4 +1530,347 @@ test("Back after choosing a customer keeps the decision that opened, not the one
   assert.match(a.label(await visit("one")), /Change the hero\?/, "the first decision opens");
   await visit("two");
   assert.match(a.label(await visit("one")), /Change the hero\?/, "and Back returns to it");
+});
+
+const PROBLEM = "The payment provider refuses saved cards.";
+const bar = (a, view) => a.find(view, (node) => node.props?.["aria-label"] === "Decision");
+const settled = async (draw, times = 5) => { for (let i = 0; i < times; i += 1) { draw(); await settle(); } return draw(); };
+
+test("what could change the answer sits in the decision bar right above Approve, on every surface, and stays while Undo is there", async (t) => {
+  const start = (options = {}) => app(t, { stateful: true, tool: jobsWith({ sw_1: [PROBLEM] }), ...options });
+  const wire = (a) => { for (const item of a.reviews.review.items) item.job = { jobId: "sw_1", jobName: "Menu refresh" }; return a; };
+  const check = (a, view, where) => {
+    const strip = bar(a, view), notice = a.find(strip, (node) => node.props?.role === "status" && node.props.style?.flex === "1 0 100%");
+    assert.match(a.label(notice), new RegExp(PROBLEM.replace(".", "\\.")), where);
+    assert.equal(a.all(view, (node) => typeof node.type === "string" && node.props?.role === "status" && a.label(node).includes(PROBLEM)).length, 1, `${where}: said once`);
+    assert.equal(a.find(notice, (node) => node.props?.style?.maxBlockSize || node.props?.style?.overflowY), null, `${where}: never capped or scrolled`);
+    assert.ok(strip.children.indexOf(notice) === strip.children.findIndex((child) => a.button(child, "Approve")) - 1, `${where}: the line above the buttons`);
+    assert.doesNotMatch(a.label(a.find(view, (node) => node.type === "article") ?? {}).replace(a.label(strip), ""), /refuses saved cards/, `${where}: not in the part that scrolls`);
+  };
+  const live = { reviews: { preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" } }, browser: { available: true, View: () => ({ type: "browser-view" }) } };
+  const side = wire(await start(live)); check(side, await settled(() => side.panel()), "side panel, live page");
+  const page = wire(await start()); check(page, await settled(() => page.page()), "full page");
+  const chat = wire(await start()); check(chat, (await cards(chat, LINK))(), "chat");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  side.button(side.panel(), "Approve").props.onClick();
+  assert.ok(side.button(side.panel(), "Undo")); assert.match(side.label(bar(side, side.panel())), /refuses saved cards/, "a problem read after the click is still seen in time");
+});
+
+test("Approve waits while the job is still being checked, for eight seconds at most, and says when it couldn't be", async (t) => {
+  const slow = (key) => ({ jobId: key, jobName: "Menu" });
+  for (const where of ["side panel", "full page", "chat", "several in the panel", "several on the page"]) for (const ends of ["problem", "refused", "never"]) {
+    await t.test(`${where}: ${ends}`, async (t) => {
+      let release; const gate = new Promise((resolve) => { release = resolve; }), answers = jobsWith({ sw_1: ends === "refused" ? null : [PROBLEM] });
+      const keys = new Map();
+      const a = await app(t, { stateful: true, shortcuts: { register: (key) => { keys.set(key.id, key.run); } }, tool: (message) => (message.params?.name === "get_standing_work" ? gate.then(() => answers(message)) : undefined),
+        queue: (value) => ({ ...value, reviews: value.reviews.map((review) => ({ ...review, items: review.items.map((item) => ({ ...item, job: slow("sw_1") })) })) }) });
+      for (const item of a.reviews.review.items) item.job = slow("sw_1");
+      const several = where.startsWith("several"), words = several ? "Approve 2" : "Approve";
+      t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+      const draw = where === "chat" ? await cards(a, LINK) : /page$/.test(where) ? () => a.page() : () => a.expand({ type: a.registered.panel.component, props: { target: several ? "https://app.black4.ai/reviews" : LINK }, children: [] });
+      await settled(draw);
+      if (several) for (const at of [0, 1]) { a.all(draw(), (node) => node.props?.role === "checkbox" && /^Select /.test(node.props["aria-label"] ?? ""))[at].props.onClick({ stopPropagation() {} }); await settled(draw); }
+      t.mock.timers.tick(1500); let view = await settled(draw);
+      const approve = () => a.button(draw(), words), press = () => approve().props.onClick({ preventDefault() {} });
+      assert.ok(approve().props.disabled, "nothing to press while it is read"); press();
+      if (!several && where !== "chat") { assert.ok(keys.get("reviews.approve")); keys.get("reviews.approve")(); }
+      if (!several) assert.ok(!a.button(view, "Reject").props.disabled && !a.button(view, "Ask for changes").props.disabled, "the other answers never wait");
+      t.mock.timers.tick(5000); await settled(draw); assert.deepEqual(decided(a), []); assert.ok(approve().props.disabled);
+      if (ends === "never") t.mock.timers.tick(2000); else release();
+      view = await settled(draw, 8);
+      assert.ok(!approve().props.disabled, "then it can be approved");
+      if (ends === "problem") assert.match(a.label(view), /refuses saved cards/); else assert.match(a.label(view), several ? /2 of these couldn't be checked for open problems/ : /Couldn't check its job for open problems/);
+      if (ends === "never") { release(); assert.match(a.label(await settled(draw, 8)), /refuses saved cards/, "an answer that comes later still shows"); }
+    });
+  }
+});
+
+/** A job read, then a minute passes; the next read waits for `release`. */
+async function aged(t, target, updates = [], select = false) {
+  const keys = new Map(), job = { jobId: "sw_1", jobName: "Menu" }, now = { reads: 0, gate: null, open: null, updates: [] };
+  const a = await app(t, { stateful: true, shortcuts: { register: (key) => { keys.set(key.id, key.run); } }, tool: async (message) => { if (message.params?.name !== "get_standing_work") return undefined; now.reads += 1; await now.gate; return jobsWith({ sw_1: now.updates })(message); },
+    queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}), reviews: value.reviews.map((review) => ({ ...review, items: review.items.map((item) => ({ ...item, job })) })) }) });
+  for (const item of a.reviews.review.items) item.job = job;
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  const draw = () => a.expand({ type: a.registered.panel.component, props: { target }, children: [] });
+  let view = await settled(draw);
+  if (select) { a.button(view, "Select all").props.onClick(); view = await settled(draw); }
+  t.mock.timers.tick(61_000); for (let i = 0; i < 3; i += 1) await settle();
+  now.reads = 0; now.updates = updates; let release; now.gate = new Promise((resolve) => { release = resolve; });
+  return { a, view, draw, keys, now, release };
+}
+const BOTH = "https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~hero&pick=rv_bakery~price";
+
+test("a clear answer over a minute old is read again before anything is approved, and nothing is ever approved by itself after", async (t) => {
+  for (const where of ["Approve", "A", "Select all", "Approve 2"]) for (const [ends, updates] of [["clear", []], ["problem", [PROBLEM]], ["refused", null]]) await t.test(`${where}: ${ends}`, async (t) => {
+    const { a, draw, keys, now, release, view: first } = await aged(t, /all|2/.test(where) ? BOTH : LINK, updates, where === "Approve 2");
+    let view = first;
+    const press = () => (where === "A" ? keys.get("reviews.approve")() : a.button(view, where).props.onClick({ preventDefault() {} }));
+    const went = () => !!(where === "Select all" ? a.button(view, "Approve 2") : a.button(view, "Undo"));
+    press(); view = await settled(draw); assert.equal(now.reads, 1); assert.ok(!went(), "never on the old answer");
+    if (where !== "Select all") assert.ok(a.button(view, where === "A" ? "Approve" : where).props.disabled, "and it shows that it is looking");
+    release(); view = await settled(draw, 8); assert.ok(!went(), "the click before the answer is spent");
+    if (ends === "problem") assert.match(a.label(view), where === "Select all" ? /leaves out 2 with an open problem/ : /refuses saved cards/);
+    if (ends === "refused") assert.match(a.label(view), /couldn't be checked|Couldn't check its job/);
+    if (ends !== "clear" && where === "Select all") return void assert.equal(a.button(view, "Select all"), null, "nothing left to take");
+    press(); view = await settled(draw, 8); assert.ok(went(), "the next one, with it on screen, goes ahead");
+  });
+});
+
+test("the pointer reaching the bar reads an old answer early, so one click is enough", async (t) => {
+  for (const [words, target] of [["Approve", LINK], ["Approve 2", BOTH]]) await t.test(words, async (t) => {
+    const { a, view, draw, now, release } = await aged(t, target, [], words === "Approve 2");
+    bar(a, view).props.onPointerEnter(); release(); const ready = await settled(draw, 8);
+    assert.equal(now.reads, 1); a.button(ready, words).props.onClick({ preventDefault() {} });
+    assert.ok(a.button(await settled(draw, 8), "Undo")); assert.equal(now.reads, 1);
+    bar(a, ready).props.onPointerEnter?.(); assert.equal(now.reads, 1, "and a fresh one isn't read again");
+  });
+});
+
+test("Approve 2 still reading its reviews never lands after the person changed their mind", async (t) => {
+  for (const does of ["nothing", "rejects", "opens one", "clears", "picks again"]) await t.test(does, async (t) => {
+    const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}) }) }), own = a.reviews.handle;
+    let release; const gate = new Promise((resolve) => { release = resolve; });
+    const draw = () => a.expand({ type: a.registered.panel.component, props: { target: BOTH }, children: [] });
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    let view = await settled(draw); a.button(view, "Select all").props.onClick(); view = await settled(draw);
+    a.reviews.handle = (name, args) => (name === "open_review" ? gate.then(() => own(name, args)) : own(name, args));
+    a.button(view, "Approve 2").props.onClick({ preventDefault() {} }); view = await settled(draw); assert.equal(a.button(view, "Undo"), null);
+    const box = () => a.find(view, (node) => node.props?.role === "checkbox" && /price/.test(node.props["aria-label"])).props.onClick({ stopPropagation() {} });
+    if (does === "rejects") { a.button(view, "Reject 2").props.onClick({ preventDefault() {} }); view = draw(); a.find(view, (node) => node.type === "textarea").props.onChange({ target: { value: "Not these" } }); }
+    if (does === "opens one") a.find(view, (node) => node.props?.onClick && /^Change hero/.test(a.label(node)) && node.props.role !== "checkbox").props.onClick({ stopPropagation() {} });
+    if (does === "clears") a.button(view, "Clear").props.onClick({ preventDefault() {} });
+    if (does === "picks again") { box(); view = draw(); box(); }
+    view = await settled(draw); release(); view = await settled(draw, 10);
+    if (does === "rejects") assert.ok(a.find(view, (node) => node.type === "textarea" && node.props.value === "Not these"), "what was typed stays");
+    t.mock.timers.tick(8100); await settled(draw, 10);
+    assert.equal(decided(a).length, does === "nothing" ? 2 : 0);
+  });
+});
+
+test("deciding several takes only the versions that were picked: one that changed is left out and says so", async (whole) => {
+  const start = async (t) => {
+    const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}) }) });
+    const draw = () => a.expand({ type: a.registered.panel.component, props: { target: BOTH }, children: [] });
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    a.button(await settled(draw), "Select all").props.onClick(); await settled(draw);
+    const change = () => { const { review } = a.reviews, hero = review.items.find((item) => item.key === "hero"); review.version = 2; Object.assign(hero, { version: 2, title: "Publish a different offer", card: { ...hero.card, question: "Publish a different offer?" } }); };
+    return { a, draw, change };
+  };
+  for (const verdict of ["approved", "rejected"]) await whole.test(`while it opens them: ${verdict}`, async (t) => {
+    const { a, draw, change } = await start(t), own = a.reviews.handle; let release; const gate = new Promise((resolve) => { release = resolve; });
+    a.reviews.handle = (name, args) => (name === "open_review" ? gate.then(() => own(name, args)) : own(name, args));
+    if (verdict === "approved") a.button(draw(), "Approve 2").props.onClick({ preventDefault() {} });
+    else { a.button(draw(), "Reject 2").props.onClick({ preventDefault() {} }); a.find(draw(), (node) => node.type === "textarea").props.onChange({ target: { value: "Not now." } }); a.all(draw(), (node) => node.type === "button" && a.label(node) === "Reject 2").at(-1).props.onClick({ preventDefault() {} }); }
+    await settled(draw); change(); release();
+    assert.match(a.label(await settled(draw, 10)), /Changed since you picked it: open it to read the new version/);
+    t.mock.timers.tick(8100); await settled(draw, 12);
+    assert.deepEqual(decided(a).map((call) => [call.args.itemKey, call.args.version, call.args.verdict]), [["price", 1, verdict]]);
+  });
+  await whole.test("when the list brings the new version, its tick is gone", async (t) => {
+    const { a, change } = await start(t), draw = () => a.page(); await settled(draw);
+    const box = (view, title) => a.all(view, (node) => node.props?.role === "checkbox" && String(node.props["aria-label"]).startsWith("Select ") && String(node.props["aria-label"]).includes(title))[0];
+    for (const title of ["Change hero", "Change price"]) { box(draw(), title).props.onClick({ stopPropagation() {} }); await settled(draw); }
+    assert.ok(a.button(draw(), "Approve 2")); change();
+    a.button(draw(), "Refresh").props.onClick(); const view = await settled(draw, 12);
+    assert.equal(a.button(view, "Approve 2"), null); assert.ok(a.button(view, "Approve 1"));
+    assert.equal(box(view, "Publish a different offer").props["aria-checked"], false); assert.equal(box(view, "Change price").props["aria-checked"], true);
+    box(view, "Publish a different offer").props.onClick({ stopPropagation() {} }); assert.ok(a.button(await settled(draw), "Approve 2"), "the new version can be picked itself");
+  });
+});
+
+test("Select all takes only decisions the message linked whose job is known to have no open problem", async (t) => {
+  const keys = ["hero", "price", "stuck", "secret", "extra"], jobs = { hero: "sw_ok", price: "sw_ok", stuck: "sw_bad", secret: "sw_no", extra: "sw_ok" };
+  const start = async () => {
+    const a = await app(t, { stateful: true, tool: jobsWith({ sw_ok: [], sw_bad: [PROBLEM] }),
+      queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}), reviews: value.reviews.map((review) => ({ ...review, items: review.items.map((item) => ({ ...item, job: { jobId: jobs[item.key], jobName: "Menu" } })) })) }) });
+    const [hero] = a.reviews.review.items;
+    for (const key of ["stuck", "secret", "extra"]) a.reviews.review.items.push({ ...hero, key, title: `Change ${key}` });
+    return a;
+  };
+  const open = (a, target) => () => a.expand({ type: a.registered.panel.component, props: { target }, children: [] });
+  const linked = `https://app.black4.ai/reviews?only=rv_bakery${keys.filter((key) => key !== "extra").map((key) => `&pick=rv_bakery~${key}`).join("")}`;
+  const a = await start(), draw = open(a, linked);
+  let view = await settled(draw);
+  assert.doesNotMatch(a.label(view), /Change extra/, "a decision of the same review the message didn't link isn't in its list");
+  assert.equal(a.all(view, (node) => a.label(node) === "Open problem" && node.type === "span" && !(node.children ?? []).some((child) => child?.type && a.label(child) === "Open problem")).length, 1, "the row says so");
+  assert.match(a.label(view), /Select all leaves out 1 with an open problem, and 1 that couldn't be checked for open problems\. Open each to decide\./);
+  a.button(view, "Select all").props.onClick();
+  view = draw();
+  assert.ok(a.button(view, "Approve 2"), "hero and price");
+  assert.equal(a.button(view, "Select all"), null);
+  assert.doesNotMatch(a.label(bar(a, view)), /refuses saved cards/);
+  // Picked by hand it can still go along, and says what is wrong above Approve.
+  a.find(view, (node) => node.props?.role === "checkbox" && /stuck/.test(node.props["aria-label"])).props.onClick({ stopPropagation() {} });
+  view = draw();
+  assert.ok(a.button(view, "Approve 3")); assert.match(a.label(bar(a, view)), /Open problem · Change stuck[\s\S]*refuses saved cards[\s\S]*Approve 3/);
+  // A list that doesn't say which decisions were linked can't be taken all at once.
+  const b = await start(), old = await settled(open(b, "https://app.black4.ai/reviews?only=rv_bakery"));
+  assert.equal(b.button(old, "Select all"), null); assert.match(b.label(old), /5 this message didn't link by itself/);
+});
+
+test("Open together names only decisions the message wrote out: a gone one or a whole review never stands in for another", async (t) => {
+  const link = (key) => `https://app.black4.ai/r/rv_bakery?v=1${key ? `&item=${key}` : ""}`;
+  const start = async (extra = []) => {
+    const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}) }) }), [hero] = a.reviews.review.items;
+    for (const key of extra) a.reviews.review.items.push({ ...hero, key, title: `Change ${key}`, card: { ...hero.card, question: `Change the ${key}?` } });
+    return a;
+  };
+  /** What Open together opens, then what its Select all takes. */
+  const together = async (a, keys) => {
+    const opened = [], draw = () => a.expand(a.registered.accessory.component({ message: { content: keys.map(link).join(" ") }, open: (url) => { opened.push(url); return true; } }));
+    for (let i = 0; i < 6; i += 1) { draw(); await settle(); }
+    const view = draw(), button = a.button(view, "Open together");
+    if (!button) return { a, view, url: null };
+    button.props.onClick();
+    const panel = () => a.expand({ type: a.registered.panel.component, props: { target: opened[0] }, children: [] }), listed = await settled(panel);
+    a.button(listed, "Select all")?.props.onClick();
+    return { a, view, url: opened[0], listed: a.label(listed), taken: a.button(panel(), /^Approve \d/) ? a.label(a.button(panel(), /^Approve \d/)) : null, picked: a.all(panel(), (node) => node.props?.role === "checkbox" && node.props["aria-checked"]).map((node) => node.props["aria-label"]) };
+  };
+  // A decision taken out of its review: its card says so, and nothing opens in its place.
+  const gone = await together(await start(), ["removed", "price"]);
+  assert.match(gone.a.label(gone.view), /This decision is no longer available/); assert.doesNotMatch(gone.a.label(gone.view), /Change the hero\?/);
+  assert.equal(gone.url, null, "one decision is left, so there is nothing to open together");
+  const more = await together(await start(["footer"]), ["removed", "price", "footer"]);
+  assert.equal(more.url, "https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~price&pick=rv_bakery~footer");
+  assert.doesNotMatch(more.listed, /Change hero/); assert.equal(more.picked.length, 2);
+  // A review linked as a whole lists all of its own, but only what was written out can be taken together.
+  const whole = await together(await start(["footer"]), ["", "price"]);
+  assert.equal(whole.url, "https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery&pick=rv_bakery~price");
+  assert.match(whole.listed, /Change hero/); assert.match(whole.listed, /Change footer/); assert.match(whole.listed, /leaves out 2 this message didn't link by itself/);
+  assert.equal(whole.picked.length, 1); assert.match(whole.picked[0], /price/i);
+  // The same decision linked both ways was written out.
+  const both = await together(await start(), ["", "hero", "price"]);
+  assert.equal(both.url, "https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~hero&pick=rv_bakery~price");
+  // Once nothing in the review waits, a link to a decision that is gone is as quiet as a decided one.
+  const done = await start(); for (const item of done.reviews.review.items) Object.assign(item, { decidable: false, status: "decided", decision: { id: `d_${item.key}`, verdict: "approved", reviewer: "Sam Rivera", executionStatus: "completed", feedback: null } });
+  assert.equal((await cards(done, link("removed")))(), null);
+});
+
+test("what was picked from one message never carries into the next one's list", async (t) => {
+  const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}) }) });
+  const at = (keys) => () => a.expand({ type: a.registered.panel.component, props: { target: `https://app.black4.ai/reviews?only=rv_bakery${keys.map((key) => `&pick=rv_bakery${key}`).join("")}` }, children: [] });
+  const first = at(["~hero", "~price"]); a.button(await settled(first), "Select all").props.onClick(); assert.ok(a.button(first(), "Approve 2"));
+  const next = at(["", "~price"]); assert.equal(a.button(await settled(next), /^Approve \d/), null);
+  a.button(next(), "Select all")?.props.onClick();
+  assert.ok(a.button(next(), "Approve 1"), "only the one this message wrote out");
+});
+
+test("deciding one of a message's decisions never moves on to one it didn't link, or to another job's in the same review", async (t) => {
+  const run = async (target, jobs = {}, all = false) => {
+    const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}),
+      // Listed from the first read, before the review itself gets it below.
+      reviews: value.reviews.map((review) => (review.items.some((item) => item.key === "footer") ? review : { ...review, items: [...review.items, { ...review.items[0], key: "footer", title: "Change footer" }] })) }) }), { items } = a.reviews.review, [hero] = items;
+    items.push({ ...hero, key: "footer", title: "Change footer", card: { ...hero.card, question: "Change the footer?" } });
+    for (const item of items) if (jobs[item.key]) item.job = { jobId: jobs[item.key], jobName: jobs[item.key] };
+    const draw = () => a.expand({ type: a.registered.panel.component, props: { target }, children: [] });
+    // Showing everyone's work must not widen what a message's own list moves on to.
+    if (all) { const queue = () => a.expand({ type: a.registered.panel.component, props: { target: "https://app.black4.ai/reviews" }, children: [] });
+      a.button(await settled(queue), "All").props.onClick(); }
+    let view = await settled(draw);
+    a.find(view, (node) => node.props?.onClick && /^Change hero/.test(a.label(node)) && node.props.role !== "checkbox")?.props.onClick({ stopPropagation() {} });
+    view = await settled(draw); assert.match(a.label(view), /Change the hero\?/);
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    a.button(view, "Approve").props.onClick(); draw();
+    t.mock.timers.tick(8100); for (let i = 0; i < 4; i += 1) { await settle(); draw(); }
+    t.mock.timers.tick(1000); for (let i = 0; i < 4; i += 1) { await settle(); draw(); }
+    t.mock.timers.reset();
+    assert.deepEqual(decided(a).map((call) => call.args.itemKey), ["hero"]);
+    return a.label(draw());
+  };
+  for (const all of [false, true]) {
+    const linked = await run("https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~hero&pick=rv_bakery~footer", {}, all);
+    assert.match(linked, /Change the footer\?/); assert.doesNotMatch(linked, /Change the price\?/);
+  }
+  assert.match(await run(LINK, { hero: "sw_a", price: "sw_b", footer: "sw_a" }), /Change the footer\?/, "price is another job's");
+});
+
+test("after a decision the next one is the same review's, then the same job's, and another job's never opens by itself", async (t) => {
+  const a = await app(t, { stateful: true, tool: jobsWith({ sw_a: [], sw_b: [PROBLEM] }), queue: (value, args) => {
+    const [own] = value.reviews.length ? value.reviews : [{ businessId: "business-crumb", businessName: "Crumb & Co", items: [] }];
+    const job = (id) => ({ jobId: id, jobName: id });
+    const other = (assetId, key, id) => ({ businessId: own.businessId, businessName: own.businessName, assetId, title: key, version: 1, items: [{ key, version: 1, title: `Change ${key}`, workType: "storefront_content", age: "2h", job: job(id) }] });
+    // Another job's blocked email first: the queue's own order must not decide what comes next.
+    const others = [other("rv_email", "email", "sw_b"), ...(a?.done ? [] : [other("rv_same", "banner", "sw_a")])].filter((review) => !a?.gone?.has(review.assetId));
+    const mine = own.items.length ? [{ ...own, items: own.items.map((item) => ({ ...item, job: job("sw_a"), workType: item.key === "price" ? "pricing" : item.workType })) }] : [];
+    return { ...value, total: 9, listed: 9, reviews: [others[0], ...mine, ...others.slice(1)].filter(Boolean) };
+  } });
+  const { review } = a.reviews, [hero] = review.items, own = a.reviews.handle;
+  review.items.push({ ...hero, key: "footer", title: "Change footer", card: { ...hero.card, question: "Change the footer?" } });
+  for (const item of review.items) item.job = { jobId: "sw_a", jobName: "sw_a" };
+  const others = { rv_email: ["email", "sw_b"], rv_same: ["banner", "sw_a"] };
+  a.reviews.handle = (name, args) => {
+    const [key, job] = others[args?.assetId] ?? [];
+    if (name === "decide_review_item" && key) { a.reviews.calls.push({ name, args }); a.gone = new Set([...(a.gone ?? []), args.assetId]); return said({ next: "Saved.", decision: { id: `d_${key}`, businessId: args.businessId, assetId: args.assetId, version: args.version, itemKey: args.itemKey, feedback: null, verdict: args.verdict, reviewer: "Sam Rivera", decidedAt: new Date().toISOString(), executionStatus: "pending" } }); }
+    if (name !== "open_review" || !key) return own(name, args);
+    return { result: { structuredContent: { data: { ...review, assetId: args.assetId, title: key, focusItemKey: key, decideIn: "card", items: [{ ...hero, decidable: true, decision: null, status: "awaiting_decision", key, title: `Change ${key}`, card: { ...hero.card, question: `Change the ${key}?` }, job: { jobId: job, jobName: job } }] } }, content: [],
+      _meta: { "ai.black4/review-card": { decisionTokens: { [key]: { token: `b4rd_${key}`, version: 1, expiresAt: new Date(Date.now() + 9e5).toISOString() } }, previews: {}, beforePreviews: {} } } } };
+  };
+  const draw = () => a.expand({ type: a.registered.panel.component, props: { target: LINK }, children: [] }), asks = (view) => /Change the (\w+)\?/.exec(a.label(view))?.[1];
+  await settled(draw);
+  const decide = async () => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    a.button(draw(), "Approve").props.onClick(); draw();
+    t.mock.timers.tick(8100); for (let i = 0; i < 4; i += 1) { await settle(); draw(); }
+    t.mock.timers.tick(1000); for (let i = 0; i < 4; i += 1) { await settle(); draw(); }
+    t.mock.timers.reset();
+    return draw();
+  };
+  assert.equal(asks(draw()), "hero");
+  assert.equal(asks(await decide()), "price", "in the review's own order, whatever the queue's");
+  assert.equal(asks(await decide()), "footer");
+  assert.equal(asks(await decide()), "banner", "then the job's other review");
+  let view = await decide();
+  assert.equal(asks(view), "banner", "nothing left for this job: it stays where it is");
+  assert.equal(a.button(view, "Approve"), null);
+  a.button(view, "Next decision").props.onClick(); view = await settled(draw);
+  assert.equal(asks(view), "email", "another job's only when asked for");
+  assert.match(a.label(bar(a, view)), /refuses saved cards/);
+});
+
+test("an unshelved review is back at once: after an unchanged poll, while a poll runs, and in one customer's list", async (t) => {
+  for (const [running, listing] of [[false, false], [true, false], [false, true]]) {
+    let hold = null, reads = [];
+    const a = await app(t, { stateful: true, reviews: { shelf: true, businesses: [{ businessId: "business-crumb", businessName: "Crumb & Co", decisions: 2 }, { businessId: "business-dune", businessName: "Dune Kites", decisions: 1 }] },
+      queue: (value) => (a?.reviews.review.shelved ? { ...value, total: 0, listed: 0, reviews: [] } : value),
+      tool: (message) => {
+        const name = message.params?.name; if (!/^(un)?shelve_review$/.test(name ?? "")) return undefined;
+        a.reviews.review.shelved = name === "shelve_review" ? { by: "Mira", at: "2026-12-05T19:00:00Z", note: null } : null;
+        return said({ review: { businessId: "business-crumb", assetId: "rv_bakery", shelved: a.reviews.review.shelved }, next: "ok" });
+      },
+      http: (input, reviews) => {
+        const { pathname } = new URL(input.url), json = (value) => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(value) });
+        if (pathname === "/api/v1/client/bootstrap") return Promise.resolve(json({ viewer: { kind: "staff", email: "operator@example.test" }, businesses: { businesses: [] }, plugin: { oldest: 1 }, reviewQueue: reviews.queue({}) }));
+        if (pathname !== "/api/v1/client/queue") return null;
+        const body = JSON.stringify(reviews.queue({})), etag = `"${body.length}"`, same = input.headers["If-None-Match"] === etag;
+        reads.push(same ? 304 : 200);
+        const answer = same ? { status: 304, headers: { etag }, body: "" } : { status: 200, headers: { etag, "content-type": "application/json" }, body };
+        return hold ? new Promise((resolve) => hold.push(() => resolve(answer))) : Promise.resolve(answer);
+      } });
+    const draw = () => a.page(), lists = (view) => /Change hero/.test(a.label(a.find(view, (node) => node.type === "ul") ?? {}));
+    let view = await settled(draw);
+    a.button(view, "Refresh").props.onClick(); view = await settled(draw);
+    a.find(view, (node) => node.props?.role === "option" && /^Crumb & Co/.test(a.label(node))).props.onClick(); view = await settled(draw);
+    assert.ok(lists(view));
+    a.button(view, "Shelve whole review").props.onClick(); view = await settled(draw);
+    assert.equal(lists(view), false, "shelved");
+    if (running) { hold = []; a.button(view, "Refresh").props.onClick(); await settle(); await settle(); await settle(); assert.equal(hold.length, 1, "a poll is on its way"); }
+    let late = null;
+    if (listing) {
+      // The customer's own list is being read, and will answer with how things were before Unshelve.
+      const own = a.reviews.handle, held = [];
+      a.reviews.handle = (name, args) => { const answer = own(name, args); return name === "review_queue" && args?.businessId && late ? new Promise((resolve) => held.push(() => resolve(answer))) : answer; };
+      late = held; a.button(view, "Refresh").props.onClick(); view = await settled(draw); assert.equal(held.length, 1, "the customer's list is on its way");
+    }
+    const before = reads.length;
+    a.button(view, "Unshelve").props.onClick(); view = await settled(draw);
+    if (running) {
+      assert.equal(reads.length, before, "nothing sent on top of it");
+      const polls = hold; hold = null; polls[0](); view = await settled(draw);
+      assert.equal(reads.length, before + 1, "exactly one more read after it");
+    }
+    else if (listing) { const held = late; late = null; held[0](); view = await settled(draw); }
+    else assert.equal(reads.at(-1), 304, "the server's queue is what this Buzz last read");
+    assert.ok(lists(view), running ? "back though a poll was running" : "back though the server said nothing changed");
+  }
 });

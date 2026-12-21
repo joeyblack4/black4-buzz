@@ -696,6 +696,10 @@ function jobsScreens(React, store, helpers = {}) {
     const decidedReviews = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) === 0 && Number(rev.pendingExecution ?? 0) === 0);
     const reports = job ? reportsLatestForJob(outputs.reports, job.id) : { latest: null, count: 0, unread: 0 };
     const latest = reports.latest;
+    const newest = outputs.loading ? null : jobLatestWork({ report: latest, reviews: jobRev.items, links });
+    const decided = newest?.kind === "review" && !(Number(newest.item.pendingDecisions ?? 0) > 0) ? newest.item : null;
+    React.useEffect(() => { if (decided) void reviewsStore?.readOutcome?.(businessId, decided); }, [businessId, decided?.id, decided?.latestVersion, decided?.updatedAt, decided?.pendingExecution]);
+    const newestWhat = (decided && reviewsStore?.outcomeOf?.(businessId, decided)) || newest?.what;
 
     // Resolve and deduplicate Buzz threads (prefers titled entries, drops duplicate keys
     // and untitled channel-root stubs when specific threads exist in that channel).
@@ -1198,7 +1202,6 @@ function jobsScreens(React, store, helpers = {}) {
       }
       openExternal?.(item.url);
     };
-    const newest = outputs.loading ? null : jobLatestWork({ report: latest, reviews: jobRev.items, links });
     const openNewest = !newest ? undefined : newest.kind === "report" ? () => openReportItem(newest.item) : newest.kind === "review" ? () => openReview(newest.item)
       : openExternal ? () => openReferenceLink(newest.item) : undefined;
     const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
@@ -1217,7 +1220,7 @@ function jobsScreens(React, store, helpers = {}) {
         : { label: "Done by", value: "No agent has worked on it yet" },
       // What it made last, in one click (Rocha, 2026-12-16). Always a line, so nothing below moves when the answer comes.
       { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
-        note: newest ? [newest.what, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
+        note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
       // One click from the top: finding the latest conversation is what most people open a job for.
       talk ? { label: "Last talk", value: talk.title || talk.label, note: [threadSubtitle(talk), threadWhen(talk)].filter(Boolean).join(" · ") || undefined,
         onOpen: openChannel || openChannelBesidePanel ? () => openThreadOrEmbed(talk) : openExternal && talk.url ? () => openExternal(talk.url) : undefined } : null,

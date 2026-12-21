@@ -316,3 +316,22 @@ test("a job's newest report says its finding, never the agent's note to itself",
   assert.match(drawnWith("Sales were up 8% on last week."), /Latest report .*Weekly sales .*Sales were up 8% on last week\./);
   assert.doesNotMatch(drawnWith("Sales were up 8% on last week.") + drawnWith(null), /v14 update/);
 });
+
+test("a job says its review was partly sent back, not that it was approved, and asks once", async () => {
+  const settle = () => new Promise((done) => setImmediate(done)), asked = [];
+  const row = { id: "rv_1", title: "Win back phone orders", kind: "review", latestVersion: 1, pendingDecisions: 0, pendingExecution: 1, job: { id: "a" }, updatedAt: "2026-12-13T00:00:00Z" };
+  const item = (key, verdict, executionStatus) => ({ key, decision: { verdict, executionStatus } });
+  const call = async (name, args) => {
+    if (name === "list_reviews") return { reviews: args.kind === "report" ? [] : [row] };
+    asked.push([name, args]);
+    return { kind: "black4_review", businessId: "biz-back", assetId: "rv_1", items: [item("offer", "approved", "completed"), item("email", "changes_requested", "pending")] };
+  };
+  const reviewsStore = reviewsTabStore(call), reports = reportsStore(call);
+  await reviewsStore.load("biz-back", { filters: { job: "a" } }); await reports.load("biz-back", { who: "all", job: "a" });
+  const view = screen([job("a", "recurring")], { businessId: "biz-back", params: { job: "a" }, details: { a: { job: job("a", "recurring"), links: [], threads: [], updates: [], runs: [] } }, helpers: { reviewsStore, reportsStore: reports } });
+  assert.match(words(view.draw()), /Review, decided and not finished/, "until it is read it claims nothing");
+  await settle();
+  assert.match(words(view.draw()), /Win back phone orders.*Review, 1 approved, 1 sent back for changes/);
+  await reviewsStore.readOutcome("biz-back", row);
+  assert.deepEqual(asked, [["open_review", { businessId: "biz-back", assetId: "rv_1" }]]);
+});

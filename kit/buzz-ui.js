@@ -1079,12 +1079,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * bottom): a `status` line, then the actions. `stacked`: a field above.
    * A long status wraps in full and scrolls past a third of the window, so
    * the actions stay on screen. */
-  /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow. */
-  const DecisionBar = ({ status, stacked = false, roomy = false, children }) =>
-    h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
+  /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow.
+   * `notice`: what could change the answer, on its own line right above the buttons. Never capped or scrolled: it is
+   * there to be read before the click. `onReach`: the pointer got to the bar, a moment before any click. */
+  const DecisionBar = ({ status, notice, stacked = false, roomy = false, onReach, children }) =>
+    h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", onPointerEnter: onReach ? () => { onReach(); } : undefined, style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)" } },
       status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : roomy ? "1 1 22rem" : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
+      notice ? h("div", { role: "status", style: { flex: stacked ? undefined : "1 0 100%", minWidth: 0, display: "grid", gap: "var(--space-2)" } }, notice) : null,
       ...(children == null ? [] : [stacked ? h("div", { key: "actions", className: "grid gap-2" }, ...each(children))
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 
@@ -1385,7 +1388,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
   /** A short window (a small laptop, a panel under a tall bar): the question is set smaller and the closed sections
-   * share one line, so the work keeps the room they took. */
+   * share one line, so the work keeps the room they took. The question comes first there: it is never the part that has to be
+   * scrolled to. */
   const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`;
     return `${box} { container-type: size; flex: 1; min-height: 0; }
 ${box} > article { display: grid; grid-template-rows: fit-content(32%) minmax(0, 1fr) fit-content(38%); gap: var(--space-3); height: 100%; }
@@ -1393,10 +1397,13 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
 @container (max-height: 30rem) {
   ${box} > article { grid-template-rows: fit-content(28%) minmax(0, 1fr) fit-content(20%); gap: var(--space-2); }
   ${box} > article:has(> :last-child [aria-expanded="true"]) { grid-template-rows: fit-content(20%) minmax(0, 1fr) fit-content(36%); }
-  ${top} h2 { font-size: 0.9375rem; line-height: 1.3; }
+  ${top} h2 { order: -1; font-size: 0.9375rem; line-height: 1.3; }
   ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-3) !important; }
   ${end}:not(${open}) > * > * { flex: 1 1 8rem; min-width: 0; }
   ${end} [aria-expanded="false"] .text-caption { display: none; }
+}
+@container (max-height: 18rem) {
+  ${box} > article { grid-template-rows: fit-content(45%) minmax(0, 1fr) fit-content(24%); }
 }`; };
   /** A decision's heading, its work and its details. `fit`: live work fills what the other two leave. They are capped
    * and scroll within themselves, so the work keeps at least 30% of the height, and about half of a short one until a
@@ -2769,6 +2776,19 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
     return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
   };
 
+  /** What is wrong, right above the buttons it bears on, in Buzz's own warning colors and as few lines as it takes: it
+   * shares a narrow bar with the choice itself. Always in full. */
+  const Caution = ({ eyebrow, text, onOpen }) => {
+    const body = [
+      h("span", { key: "mark", "aria-hidden": true, style: { flex: "none", display: "grid", marginTop: "2px", color: "var(--text-warning)" } }, icon(ICON.alert, 16)),
+      h("span", { key: "words", style: { display: "grid", minWidth: 0, flex: 1 } },
+        h("span", { className: "text-caption", style: { fontWeight: 500, color: "var(--text-warning)" } }, eyebrow),
+        h("span", { className: "text-body-sm text-standard", style: { fontWeight: 500, overflowWrap: "anywhere" } }, text)),
+      onOpen ? h("span", { key: "go", "aria-hidden": true, style: { flex: "none", display: "grid", alignSelf: "center", color: "var(--text-warning)" } }, icon(ICON.right, 16)) : null];
+    const style = { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", width: "100%", minWidth: 0, padding: "var(--space-2) var(--space-3)", border: 0, borderRadius: "var(--radius-container)", background: "var(--affordance-warning)", color: "inherit", textAlign: "start", font: "inherit" };
+    return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
+  };
+
   /** Cards side by side: two beside a conversation, more when the page is wide. `min`: the narrowest a card reads well at. `fit`: a few cards fill the row. */
   const CardGrid = ({ label, min = "13rem", fit = false, children }) =>
     h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(${fit ? "auto-fit" : "auto-fill"}, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
@@ -2918,7 +2938,7 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,

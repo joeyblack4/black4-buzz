@@ -35,7 +35,8 @@ const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejecte
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
 
 /** A review link as a locator, never an authority: `{ kind: "queue",
- * businessId?, only? }` (`only`: just these reviews, as a message with several opens them) or `{ kind: "review", assetId, businessId?, itemKey?,
+ * businessId?, only?, picks? }` (`only`: just these reviews, as a message with several opens them; `picks`: which of their
+ * decisions it linked, `[{ assetId, itemKey }]`) or `{ kind: "review", assetId, businessId?, itemKey?,
  * version? }`, or null for anything but the Black 4 review surface. */
 function reviewLocator(target) {
   const safe = reviewUrl(target);
@@ -45,7 +46,9 @@ function reviewLocator(target) {
   const assetId = url.pathname.match(/^\/r\/([a-zA-Z0-9_-]+)/)?.[1];
   if (!assetId) {
     const only = [...new Set((url.searchParams.get("only") ?? "").split(",").filter((id) => /^[a-zA-Z0-9_-]{1,100}$/.test(id)))].slice(0, 50);
-    return { kind: "queue", ...(businessId ? { businessId } : {}), ...(only.length ? { only } : {}) };
+    const picks = url.searchParams.getAll("pick").map((pick) => /^([a-zA-Z0-9_-]{1,100})(?:~(.{1,200}))?$/.exec(pick)).filter((pick) => pick && only.includes(pick[1])).slice(0, 50)
+      .map(([, id, itemKey]) => (itemKey ? { assetId: id, itemKey } : { assetId: id }));
+    return { kind: "queue", ...(businessId ? { businessId } : {}), ...(only.length ? { only } : {}), ...(only.length && picks.length ? { picks } : {}) };
   }
   const version = Number(url.searchParams.get("v"));
   return { kind: "review", assetId, ...(businessId ? { businessId } : {}),
@@ -53,8 +56,38 @@ function reviewLocator(target) {
     ...(Number.isInteger(version) && version > 0 ? { version } : {}) };
 }
 
-/** The address of a panel listing just these reviews. The web's Reviews ignores `only`. */
-const reviewSetLink = (assetIds) => `${REVIEWS_HOME}?only=${[...new Set(assetIds)].slice(0, 50).map(encodeURIComponent).join(",")}`;
+/** The address of a panel listing just these decisions, `[{ assetId, itemKey? }]`: one with no key is a review linked as
+ * a whole, which lists all of its own and names none. The web's Reviews ignores both. */
+const reviewSetLink = (decisions) => { const some = decisions.slice(0, 50);
+  return `${REVIEWS_HOME}?only=${[...new Set(some.map((entry) => entry.assetId))].map(encodeURIComponent).join(",")}${some.map((entry) => `&pick=${encodeURIComponent(entry.itemKey ? `${entry.assetId}~${entry.itemKey}` : entry.assetId)}`).join("")}`; };
+
+/** Whether a message linked this very decision. */
+const reviewIsPicked = (picks, entry) => !!picks?.some((pick) => pick.assetId === entry.assetId && pick.itemKey === entry.key);
+/** A message's reviews with only the decisions it linked. A review it linked as a whole keeps all of its own. */
+function reviewPickedQueue(queue, picks) {
+  if (!queue || !picks?.length) return queue;
+  const reviews = (queue.reviews ?? []).map((review) => (picks.some((pick) => pick.assetId === review.assetId) && !picks.some((pick) => pick.assetId === review.assetId && !pick.itemKey)
+    ? { ...review, items: (review.items ?? []).filter((item) => reviewIsPicked(picks, { assetId: review.assetId, key: item.key })) } : review)).filter((review) => review.items?.length);
+  const total = reviews.reduce((sum, review) => sum + review.items.length, 0);
+  return { ...queue, reviews, total, listed: total };
+}
+
+/** What a saved decision moves on to: the same review's next open decision, else the same job's next review, else
+ * nothing. Another job's work is never put on screen by itself, with its Approve where the last one was.
+ * `jobOf(entry)`: the job behind an entry; `done(id)`: already decided here; `listed`: only what `order` holds, for a list
+ * that shows part of a review (a message's own decisions, or the ones assigned to me). */
+function reviewAfter(review, item, order, { jobOf = reviewJobOf, done = () => false, listed = false } = {}) {
+  if (!review || !item) return null;
+  const at = review.items.findIndex((entry) => entry.key === item.key);
+  const idOf = (entry) => reviewItemId(review.businessId, review.assetId, entry.key);
+  const jobId = (entry) => jobOf({ businessId: review.businessId, assetId: review.assetId, job: entry.job ?? review.job, origin: entry.origin ?? review.origin })?.id;
+  const job = jobId(item), elsewhere = (entry) => { const its = jobId(entry); return !!job && !!its && its !== job; };
+  const own = [...review.items.slice(at + 1), ...review.items.slice(0, Math.max(at, 0))].find((entry) => entry.decidable === true && !entry.decision
+    && !done(idOf(entry)) && !elsewhere(entry) && (!listed || order.some((shown) => shown.id === idOf(entry))));
+  if (own) return { businessId: review.businessId, assetId: review.assetId, itemKey: own.key };
+  const next = job ? order.find((entry) => entry.businessId === review.businessId && entry.assetId !== review.assetId && jobOf(entry)?.id === job && !done(entry.id)) : null;
+  return next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null;
+}
 
 /** The link for one item, with its business so it opens without a lookup. */
 function reviewLink({ assetId, businessId, itemKey, version } = {}) {
@@ -674,6 +707,8 @@ function reviewJobs(call, { now = () => Date.now(), keepMs = 60_000 } = {}) {
   return {
     note(businessId, assetId, job) { if (businessId && assetId && job?.id) of(businessId).jobs.set(assetId, { id: job.id, name: job.name || "Job" }); },
     peek: (businessId, assetId) => held.get(businessId)?.jobs.get(assetId) ?? null,
+    /** The list named this review, so no job there means it has none. */
+    knows: (businessId, assetId) => held.get(businessId)?.jobs.has(assetId) ?? false,
     async find(businessId, assetId) {
       const known = held, entry = of(businessId);
       if (entry.jobs.has(assetId)) return entry.jobs.get(assetId);
@@ -852,20 +887,21 @@ function reviewItemGone(review, item) {
   return Boolean(item.decision || review.shelved || item.status === "decided" || item.status === "newer_version");
 }
 
-/** The item an inline chat card targets for `locator`: exact `itemKey` when
- * named; otherwise the focus item if still pending, else the first pending item,
- * else the focus/first item (which is then recognized as gone). */
+/** The item an inline chat card targets for `locator`: exactly the named `itemKey`, never another decision in its place
+ * (a report has nothing to approve, so its own page stands in). With none named, the focus item if still pending, else
+ * the first pending item, else the focus/first item (which is then recognized as gone). */
 function reviewInlineItem(review, itemKey) {
   if (!review?.items?.length) return null;
-  if (itemKey) {
-    return review.items.find((candidate) => candidate.key === itemKey)
-      ?? review.items.find((candidate) => candidate.key === review.focusItemKey)
-      ?? review.items[0];
-  }
+  const named = itemKey ? review.items.find((candidate) => candidate.key === itemKey) : null;
+  if (named || (itemKey && !reviewIsReport(review))) return named ?? null;
   const focus = review.items.find((candidate) => candidate.key === review.focusItemKey) ?? null;
   if (focus && !reviewItemGone(review, focus)) return focus;
   return review.items.find((candidate) => !reviewItemGone(review, candidate)) ?? focus ?? review.items[0];
 }
+
+/** Whether a link names a decision its review no longer has, while the review still waits on others: the card says so. */
+const reviewLinkMissing = (review, itemKey) => !!itemKey && !!review?.items?.length && !reviewInlineItem(review, itemKey)
+  && review.items.some((item) => !reviewItemGone(review, item));
 
 /** One card steps through a review's decisions, and the next can look just like
  * the last: what was saved, and how many are left. Null until one is decided. */
@@ -1069,7 +1105,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const scope = scopeOf(asked);
     const key = scopeKey(scope);
     if (key === WHOLE) return readQueue();
-    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null };
+    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null, again: false };
     if (known.flight) return known.flight;
     const at = epoch;
     known.flight = (async () => {
@@ -1081,7 +1117,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
-      finally { known.flight = null; if (at === epoch) changed(); }
+      finally {
+        known.flight = null;
+        // The shelf changed while this was on its way, so it may be from before: once more.
+        if (at === epoch && known.again && scoped.get(key) === known) { known.again = false; readScoped(scope).catch(() => {}); }
+        if (at === epoch) changed();
+      }
     })();
     // A menu's answer makes room first: a business's own list is what its menus are read from.
     if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(([...scoped].find(([, kept]) => Object.keys(kept.scope).some((part) => part !== "businessId")) ?? [...scoped][0])[0]);
@@ -1350,6 +1391,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         for (const known of scoped.values()) known.queue = withoutReview(known.queue);
       }
       shelfStates.delete(key);
+      for (const known of scoped.values()) if (known.flight) known.again = true;
       for (const listener of [...shelfListeners]) { try { listener({ businessId: review.businessId, assetId: review.assetId, shelved: !unshelve }); } catch {} }
       changed();
       open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});

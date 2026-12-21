@@ -18,7 +18,9 @@ repository keeps.
   operations plugin — **staff-only forever**, never for customers. Always call
   this plugin **Black 4 Operations**, never "Black 4 Staff" or "the staff-only
   plugin", so humans and agents never confuse it with staff-only permissions
-  inside Black 4 Core.
+  inside Black 4 Core. Unlike Core, Black 4 Operations has a single release
+  track (always production, no staging/review gate): any green merge to `main`
+  in `black4-buzz-staff` publishes directly to production.
 
 ## Editing & building plugins
 

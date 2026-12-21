@@ -6580,9 +6580,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * the actions stay on screen. */
   /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow.
    * `notice`: what could change the answer, on its own line right above the buttons. Never capped or scrolled: it is
-   * there to be read before the click. */
-  const DecisionBar = ({ status, notice, stacked = false, roomy = false, children }) =>
-    h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
+   * there to be read before the click. `onReach`: the pointer got to the bar, a moment before any click. */
+  const DecisionBar = ({ status, notice, stacked = false, roomy = false, onReach, children }) =>
+    h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", onPointerEnter: onReach ? () => { onReach(); } : undefined, style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)" } },
       status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : roomy ? "1 1 22rem" : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
@@ -10338,7 +10338,7 @@ function reviewJobProblems(detail) {
  * "clear", "blocked", "checking" or "unknown" (it couldn't be read), and `problem(entry)` the newest one. Only "clear"
  * may be taken along by Select all: what couldn't be read is never called clear. Approve waits while it is "checking",
  * for eight seconds at most, however many are asked for at once: a Black 4 that doesn't answer never keeps anyone from
- * deciding. A clear answer over a minute old still reads "clear" on screen, but `sureThen` checks it again at the click. */
+ * deciding. A clear answer over a minute old still reads "clear" on screen, but `fresh` has it read again before anything is done with it. */
 function reviewProblems({ jobs, jobDetails, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id) }) {
   const asked = new Map(); // "business|asset|key" -> "late" (still going, no longer waited for) or "done"
   const key = (entry) => `${entry.businessId}|${entry.assetId}|${entry.key}`;
@@ -10376,14 +10376,13 @@ function reviewProblems({ jobs, jobDetails, setTimer = (fn, ms) => setTimeout(fn
   };
   return {
     jobOf, problem, standing, read,
-    /** Does `go` on answers from the last minute. Older clear ones are read again first: still clear, it goes ahead;
-     * anything else is on screen by then (`each`) and waits for a new click. `still()`: the same thing is still asked for. */
-    async sureThen(entries, go, { each, still = () => true } = {}) {
-      if (entries.some((entry) => standing(entry) === "checking")) return;
+    /** Whether these may be acted on right now. A clear answer over a minute old is read again instead (`each` as it
+     * goes), and nothing happens by itself when that comes back: the next click is made with the answer on screen. */
+    fresh(entries, each) {
+      if (entries.some((entry) => standing(entry) === "checking")) return false;
       const old = entries.filter((entry) => standing(entry) === "clear" && heldOf(entry) === "old");
-      if (!old.length) { go(); return; }
-      await read(old, each);
-      if (still() && old.every((entry) => standing(entry) === "clear" && heldOf(entry) !== "old")) go();
+      if (old.length) void read(old, each);
+      return !old.length;
     },
     reset() { asked.clear(); },
   };
@@ -10627,17 +10626,12 @@ function reviewScreens(React, store, bridge) {
    * being read, so nobody approves past a warning that was a moment away. */
   const checkOf = (review, item) => ({ businessId: review.businessId, assetId: review.assetId, key: item.key, job: reviewJobOf(review, item) });
   const standingOf = (review, item) => bridge.problems?.standing(checkOf(review, item)) ?? "clear";
-  /** Approves what is on screen, on an answer about its job from the last minute. */
-  function useApprove(review, item, also = "") {
-    const [, redraw] = React.useState(0), shown = React.useRef(null), mounted = React.useRef(true);
-    React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-    const at = review && item ? `${review.businessId}|${review.assetId}|${item.key}@${item.version}|${also}` : null;
-    shown.current = at;
-    return () => {
-      const go = () => store.propose({ review, item, verdict: "approved" });
-      if (!bridge.problems) go();
-      else void bridge.problems.sureThen([checkOf(review, item)], go, { each: () => redraw((n) => n + 1), still: () => mounted.current && shown.current === at });
-    };
+  /** `approve`: approves what is on screen, on an answer about its job from the last minute. An older one is read again and
+   * waits for the next click. `ready`: reads it early, as the pointer reaches the bar, so that is seldom needed. */
+  function useApprove(review, item) {
+    const [, redraw] = React.useState(0);
+    const ready = () => !bridge.problems || bridge.problems.fresh([checkOf(review, item)], () => redraw((n) => n + 1));
+    return { ready, approve: () => { if (ready()) store.propose({ review, item, verdict: "approved" }); } };
   }
   /** What could change the answer, drawn right above Approve on every surface and never inside something that scrolls:
    * an open problem on its job, newer work on that job, another version of the same thing. Null when there is nothing.
@@ -10752,7 +10746,7 @@ function reviewScreens(React, store, bridge) {
    * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
   function Decide({ review, item, onReload, onItem, onNext, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
-    const notice = useCautions(review, item, onItem), approve = useApprove(review, item, compose ?? "");
+    const notice = useCautions(review, item, onItem), { approve, ready } = useApprove(review, item);
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
     const draftKey = `${id}@${item.version}`;
@@ -10843,7 +10837,7 @@ function reviewScreens(React, store, bridge) {
         standing === "unknown" ? Caption("Couldn't check its job for open problems.") : null,
         shelfLine,
         shelfError].filter(Boolean);
-    return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms },
+    return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms, onReach: ready },
       h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
       h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
       h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
@@ -10949,7 +10943,7 @@ function reviewScreens(React, store, bridge) {
       }
       return undefined;
     }, [receipt?.state, shownAs]);
-    const approve = useApprove(review, item, compose ?? "");
+    const { approve } = useApprove(review, item);
     // Key commands for this item (the surface's shortcuts call them).
     React.useEffect(() => {
       if (!onCommand) return undefined;
@@ -11383,7 +11377,7 @@ function reviewScreens(React, store, bridge) {
    * for all): each is its own decision, call, token and receipt. */
   // First every review is read (for its tokens), then every approval starts
   // at once, so one Undo stops them all and nothing starts after it.
-  const decideTogether = async (ids, order, verdict = "approved", feedback = "") => {
+  const decideTogether = async (ids, order, verdict = "approved", feedback = "", still = () => true) => {
     const entries = order.filter((entry) => ids.has(entry.id));
     const ready = [];
     const refused = [];
@@ -11396,6 +11390,8 @@ function reviewScreens(React, store, bridge) {
       } catch { refused.push(entry.id); }
     }));
     const proposed = [];
+    // Reading them took a moment: whoever moved on, changed what is picked or started a rejection meanwhile didn't mean this.
+    if (!still()) return null;
     for (const { entry, review, item } of entries.map((entry) => ready.find((candidate) => candidate.entry === entry)).filter(Boolean)) {
       if (store.propose({ review, item, verdict, feedback })) proposed.push(entry.id); else refused.push(entry.id);
     }
@@ -12720,14 +12716,19 @@ function reviewsPart(ctx, bridge, services = {}) {
    * reason for all), their countdown and Undo. `bar` takes the place of the open item's own decision bar: one Approve
    * on screen, never two. `clear` drops the picks, as any change of what is listed does.
    * `linked`: the decisions a message named, which is all Select all may take, and of those only the ones whose job is
-   * known to have no open problem. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
-  function usePicks(order, connected, { all = false, linked = null } = {}) {
+   * known to have no open problem. `open`: the decision on screen. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
+  function usePicks(order, connected, { all = false, linked = null, open = null } = {}) {
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
-    const clear = () => { setPicked(new Set()); setBulkReject(null); };
+    // Moves on with anything the person does here, so an Approve N still reading its reviews never lands after they changed their mind.
+    const turn = React.useRef({ n: 0, at: null }), at = `${open?.assetId ?? ""}|${open?.itemKey ?? open?.key ?? ""}`;
+    if (turn.current.at !== at) turn.current = { n: turn.current.n + 1, at };
+    const moved = () => { turn.current.n += 1; };
+    React.useEffect(() => () => { turn.current.n += 1; }, []);
+    const clear = () => { moved(); setPicked(new Set()); setBulkReject(null); };
     // Picks that left the queue (decided) drop out of the selection.
     const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
     const chosen = order.filter((entry) => live.has(entry.id));
@@ -12735,13 +12736,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     const named = order.filter((entry) => reviewIsPicked(linked, entry)), of = (standing) => named.filter((entry) => problems.standing(entry) === standing);
     const sound = of("clear"), checking = of("checking").length;
     const left = { blocked: of("blocked").length, unknown: of("unknown").length, unnamed: order.length - named.length };
-    // A list left open: what it says is clear is checked again before it is taken or approved.
-    const [, redraw] = React.useState(0), shown = React.useRef(""), each = () => redraw((n) => n + 1);
-    shown.current = `${order.map((entry) => entry.id).join(" ")}|${[...live].join(" ")}`;
-    const sure = (entries, go) => { const at = shown.current; void problems.sureThen(entries, go, { each, still: () => shown.current === at }); };
-    const pickAll = () => { const old = sound; sure(old, () => setPicked((now) => new Set([...now, ...old.map((entry) => entry.id)]))); };
+    // In a list left open, what it says is clear is read again before it is taken or approved.
+    const [, redraw] = React.useState(0), ready = (entries) => problems.fresh(entries, () => redraw((n) => n + 1));
+    const pickAll = () => { if (!ready(sound)) return; moved(); setPicked((now) => new Set([...now, ...sound.map((entry) => entry.id)])); };
     const every = { ready: !checking && sound.some((entry) => !live.has(entry.id)), checking: checking > 0, left };
-    const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
+    const pick = (id, value) => { moved(); setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; }); };
     const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
     const [, tick] = React.useState(0);
     React.useEffect(() => {
@@ -12752,7 +12751,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const decideAll = async (verdict, feedback = "") => {
       const ids = new Set(live);
       setBulk({ ids: [], refused: [], preparing: verdict, verdict });
-      const { proposed, refused } = await decideTogether(ids, order, verdict, feedback);
+      moved();
+      const mine = turn.current.n, done = await decideTogether(ids, order, verdict, feedback, () => turn.current.n === mine);
+      if (!done) { setBulk(null); return; }
+      const { proposed, refused } = done;
       clear();
       setBulk({ ids: proposed, refused, preparing: false, verdict });
     };
@@ -12783,9 +12785,9 @@ function reviewsPart(ctx, bridge, services = {}) {
           h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice },
-        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => sure(chosen, () => void decideAll("approved")) }, `Approve ${live.size}`),
-        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
+      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice, onReach: () => ready(chosen) },
+        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen)) void decideAll("approved"); } }, `Approve ${live.size}`),
+        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
         h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
     }
     return { live, pick, pickAll, every, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
@@ -12859,7 +12861,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     };
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
-    const picks = usePicks(work.order, link.status === "connected");
+    const picks = usePicks(work.order, link.status === "connected", { open: current.entry });
     const { live, pick, notes, bar: bulkBar } = picks;
     useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || picks.editing);
     const first = work.order[0];
@@ -12989,7 +12991,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
     const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
     const work = useWorked(filter, link.status === "connected", assignee, only, linked);
-    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked });
+    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry });
     React.useEffect(() => { picks.clear(); }, [target]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.

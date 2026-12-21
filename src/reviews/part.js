@@ -297,14 +297,19 @@ function reviewsPart(ctx, bridge, services = {}) {
    * reason for all), their countdown and Undo. `bar` takes the place of the open item's own decision bar: one Approve
    * on screen, never two. `clear` drops the picks, as any change of what is listed does.
    * `linked`: the decisions a message named, which is all Select all may take, and of those only the ones whose job is
-   * known to have no open problem. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
-  function usePicks(order, connected, { all = false, linked = null } = {}) {
+   * known to have no open problem. `open`: the decision on screen. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
+  function usePicks(order, connected, { all = false, linked = null, open = null } = {}) {
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
     const [bulkReject, setBulkReject] = React.useState(null); // null, or the reason typed so far
-    const clear = () => { setPicked(new Set()); setBulkReject(null); };
+    // Moves on with anything the person does here, so an Approve N still reading its reviews never lands after they changed their mind.
+    const turn = React.useRef({ n: 0, at: null }), at = `${open?.assetId ?? ""}|${open?.itemKey ?? open?.key ?? ""}`;
+    if (turn.current.at !== at) turn.current = { n: turn.current.n + 1, at };
+    const moved = () => { turn.current.n += 1; };
+    React.useEffect(() => () => { turn.current.n += 1; }, []);
+    const clear = () => { moved(); setPicked(new Set()); setBulkReject(null); };
     // Picks that left the queue (decided) drop out of the selection.
     const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
     const chosen = order.filter((entry) => live.has(entry.id));
@@ -312,13 +317,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     const named = order.filter((entry) => reviewIsPicked(linked, entry)), of = (standing) => named.filter((entry) => problems.standing(entry) === standing);
     const sound = of("clear"), checking = of("checking").length;
     const left = { blocked: of("blocked").length, unknown: of("unknown").length, unnamed: order.length - named.length };
-    // A list left open: what it says is clear is checked again before it is taken or approved.
-    const [, redraw] = React.useState(0), shown = React.useRef(""), each = () => redraw((n) => n + 1);
-    shown.current = `${order.map((entry) => entry.id).join(" ")}|${[...live].join(" ")}`;
-    const sure = (entries, go) => { const at = shown.current; void problems.sureThen(entries, go, { each, still: () => shown.current === at }); };
-    const pickAll = () => { const old = sound; sure(old, () => setPicked((now) => new Set([...now, ...old.map((entry) => entry.id)]))); };
+    // In a list left open, what it says is clear is read again before it is taken or approved.
+    const [, redraw] = React.useState(0), ready = (entries) => problems.fresh(entries, () => redraw((n) => n + 1));
+    const pickAll = () => { if (!ready(sound)) return; moved(); setPicked((now) => new Set([...now, ...sound.map((entry) => entry.id)])); };
     const every = { ready: !checking && sound.some((entry) => !live.has(entry.id)), checking: checking > 0, left };
-    const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
+    const pick = (id, value) => { moved(); setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; }); };
     const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
     const [, tick] = React.useState(0);
     React.useEffect(() => {
@@ -329,7 +332,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const decideAll = async (verdict, feedback = "") => {
       const ids = new Set(live);
       setBulk({ ids: [], refused: [], preparing: verdict, verdict });
-      const { proposed, refused } = await decideTogether(ids, order, verdict, feedback);
+      moved();
+      const mine = turn.current.n, done = await decideTogether(ids, order, verdict, feedback, () => turn.current.n === mine);
+      if (!done) { setBulk(null); return; }
+      const { proposed, refused } = done;
       clear();
       setBulk({ ids: proposed, refused, preparing: false, verdict });
     };
@@ -360,9 +366,9 @@ function reviewsPart(ctx, bridge, services = {}) {
           h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice },
-        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => sure(chosen, () => void decideAll("approved")) }, `Approve ${live.size}`),
-        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
+      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice, onReach: () => ready(chosen) },
+        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen)) void decideAll("approved"); } }, `Approve ${live.size}`),
+        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
         h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
     }
     return { live, pick, pickAll, every, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
@@ -436,7 +442,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     };
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
-    const picks = usePicks(work.order, link.status === "connected");
+    const picks = usePicks(work.order, link.status === "connected", { open: current.entry });
     const { live, pick, notes, bar: bulkBar } = picks;
     useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || picks.editing);
     const first = work.order[0];
@@ -566,7 +572,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
     const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
     const work = useWorked(filter, link.status === "connected", assignee, only, linked);
-    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked });
+    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry });
     React.useEffect(() => { picks.clear(); }, [target]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.

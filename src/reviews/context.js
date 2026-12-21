@@ -48,7 +48,7 @@ function reviewJobProblems(detail) {
  * "clear", "blocked", "checking" or "unknown" (it couldn't be read), and `problem(entry)` the newest one. Only "clear"
  * may be taken along by Select all: what couldn't be read is never called clear. Approve waits while it is "checking",
  * for eight seconds at most, however many are asked for at once: a Black 4 that doesn't answer never keeps anyone from
- * deciding. A clear answer over a minute old still reads "clear" on screen, but `sureThen` checks it again at the click. */
+ * deciding. A clear answer over a minute old still reads "clear" on screen, but `fresh` has it read again before anything is done with it. */
 function reviewProblems({ jobs, jobDetails, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id) }) {
   const asked = new Map(); // "business|asset|key" -> "late" (still going, no longer waited for) or "done"
   const key = (entry) => `${entry.businessId}|${entry.assetId}|${entry.key}`;
@@ -86,14 +86,13 @@ function reviewProblems({ jobs, jobDetails, setTimer = (fn, ms) => setTimeout(fn
   };
   return {
     jobOf, problem, standing, read,
-    /** Does `go` on answers from the last minute. Older clear ones are read again first: still clear, it goes ahead;
-     * anything else is on screen by then (`each`) and waits for a new click. `still()`: the same thing is still asked for. */
-    async sureThen(entries, go, { each, still = () => true } = {}) {
-      if (entries.some((entry) => standing(entry) === "checking")) return;
+    /** Whether these may be acted on right now. A clear answer over a minute old is read again instead (`each` as it
+     * goes), and nothing happens by itself when that comes back: the next click is made with the answer on screen. */
+    fresh(entries, each) {
+      if (entries.some((entry) => standing(entry) === "checking")) return false;
       const old = entries.filter((entry) => standing(entry) === "clear" && heldOf(entry) === "old");
-      if (!old.length) { go(); return; }
-      await read(old, each);
-      if (still() && old.every((entry) => standing(entry) === "clear" && heldOf(entry) !== "old")) go();
+      if (old.length) void read(old, each);
+      return !old.length;
     },
     reset() { asked.clear(); },
   };

@@ -206,17 +206,12 @@ function reviewScreens(React, store, bridge) {
    * being read, so nobody approves past a warning that was a moment away. */
   const checkOf = (review, item) => ({ businessId: review.businessId, assetId: review.assetId, key: item.key, job: reviewJobOf(review, item) });
   const standingOf = (review, item) => bridge.problems?.standing(checkOf(review, item)) ?? "clear";
-  /** Approves what is on screen, on an answer about its job from the last minute. */
-  function useApprove(review, item, also = "") {
-    const [, redraw] = React.useState(0), shown = React.useRef(null), mounted = React.useRef(true);
-    React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-    const at = review && item ? `${review.businessId}|${review.assetId}|${item.key}@${item.version}|${also}` : null;
-    shown.current = at;
-    return () => {
-      const go = () => store.propose({ review, item, verdict: "approved" });
-      if (!bridge.problems) go();
-      else void bridge.problems.sureThen([checkOf(review, item)], go, { each: () => redraw((n) => n + 1), still: () => mounted.current && shown.current === at });
-    };
+  /** `approve`: approves what is on screen, on an answer about its job from the last minute. An older one is read again and
+   * waits for the next click. `ready`: reads it early, as the pointer reaches the bar, so that is seldom needed. */
+  function useApprove(review, item) {
+    const [, redraw] = React.useState(0);
+    const ready = () => !bridge.problems || bridge.problems.fresh([checkOf(review, item)], () => redraw((n) => n + 1));
+    return { ready, approve: () => { if (ready()) store.propose({ review, item, verdict: "approved" }); } };
   }
   /** What could change the answer, drawn right above Approve on every surface and never inside something that scrolls:
    * an open problem on its job, newer work on that job, another version of the same thing. Null when there is nothing.
@@ -331,7 +326,7 @@ function reviewScreens(React, store, bridge) {
    * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
   function Decide({ review, item, onReload, onItem, onNext, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
-    const notice = useCautions(review, item, onItem), approve = useApprove(review, item, compose ?? "");
+    const notice = useCautions(review, item, onItem), { approve, ready } = useApprove(review, item);
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
     const draftKey = `${id}@${item.version}`;
@@ -422,7 +417,7 @@ function reviewScreens(React, store, bridge) {
         standing === "unknown" ? Caption("Couldn't check its job for open problems.") : null,
         shelfLine,
         shelfError].filter(Boolean);
-    return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms },
+    return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms, onReach: ready },
       h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: approve }, "Approve"),
       h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
       h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
@@ -528,7 +523,7 @@ function reviewScreens(React, store, bridge) {
       }
       return undefined;
     }, [receipt?.state, shownAs]);
-    const approve = useApprove(review, item, compose ?? "");
+    const { approve } = useApprove(review, item);
     // Key commands for this item (the surface's shortcuts call them).
     React.useEffect(() => {
       if (!onCommand) return undefined;
@@ -962,7 +957,7 @@ function reviewScreens(React, store, bridge) {
    * for all): each is its own decision, call, token and receipt. */
   // First every review is read (for its tokens), then every approval starts
   // at once, so one Undo stops them all and nothing starts after it.
-  const decideTogether = async (ids, order, verdict = "approved", feedback = "") => {
+  const decideTogether = async (ids, order, verdict = "approved", feedback = "", still = () => true) => {
     const entries = order.filter((entry) => ids.has(entry.id));
     const ready = [];
     const refused = [];
@@ -975,6 +970,8 @@ function reviewScreens(React, store, bridge) {
       } catch { refused.push(entry.id); }
     }));
     const proposed = [];
+    // Reading them took a moment: whoever moved on, changed what is picked or started a rejection meanwhile didn't mean this.
+    if (!still()) return null;
     for (const { entry, review, item } of entries.map((entry) => ready.find((candidate) => candidate.entry === entry)).filter(Boolean)) {
       if (store.propose({ review, item, verdict, feedback })) proposed.push(entry.id); else refused.push(entry.id);
     }

@@ -1585,30 +1585,66 @@ test("Approve waits while the job is still being checked, for eight seconds at m
   }
 });
 
-test("a clear answer over a minute old is checked again at the click: still clear it goes ahead, anything else is shown and asks again", async (t) => {
-  for (const where of ["Approve", "A", "Select all", "Approve 2"]) for (const ends of ["clear", "problem", "refused", "moved on"]) await t.test(`${where}: ${ends}`, async (t) => {
-    let updates = [], gate = null, release, reads = 0; const keys = new Map(), several = /all|2/.test(where);
-    const a = await app(t, { stateful: true, shortcuts: { register: (key) => { keys.set(key.id, key.run); } }, tool: async (message) => { if (message.params?.name !== "get_standing_work") return undefined; reads += 1; await gate; return jobsWith({ sw_1: updates })(message); },
-      queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}), reviews: value.reviews.map((review) => ({ ...review, items: review.items.map((item) => ({ ...item, job: { jobId: "sw_1", jobName: "Menu" } })) })) }) });
-    for (const item of a.reviews.review.items) item.job = { jobId: "sw_1", jobName: "Menu" };
-    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
-    const target = several ? "https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~hero&pick=rv_bakery~price" : LINK;
-    const draw = () => a.expand({ type: a.registered.panel.component, props: { target }, children: [] });
-    let view = await settled(draw);
-    if (where === "Approve 2") { a.button(view, "Select all").props.onClick(); view = await settled(draw); }
+/** A job read, then a minute passes; the next read waits for `release`. */
+async function aged(t, target, updates = [], select = false) {
+  const keys = new Map(), job = { jobId: "sw_1", jobName: "Menu" }, now = { reads: 0, gate: null, open: null, updates: [] };
+  const a = await app(t, { stateful: true, shortcuts: { register: (key) => { keys.set(key.id, key.run); } }, tool: async (message) => { if (message.params?.name !== "get_standing_work") return undefined; now.reads += 1; await now.gate; return jobsWith({ sw_1: now.updates })(message); },
+    queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}), reviews: value.reviews.map((review) => ({ ...review, items: review.items.map((item) => ({ ...item, job })) })) }) });
+  for (const item of a.reviews.review.items) item.job = job;
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  const draw = () => a.expand({ type: a.registered.panel.component, props: { target }, children: [] });
+  let view = await settled(draw);
+  if (select) { a.button(view, "Select all").props.onClick(); view = await settled(draw); }
+  t.mock.timers.tick(61_000); for (let i = 0; i < 3; i += 1) await settle();
+  now.reads = 0; now.updates = updates; let release; now.gate = new Promise((resolve) => { release = resolve; });
+  return { a, view, draw, keys, now, release };
+}
+const BOTH = "https://app.black4.ai/reviews?only=rv_bakery&pick=rv_bakery~hero&pick=rv_bakery~price";
+
+test("a clear answer over a minute old is read again before anything is approved, and nothing is ever approved by itself after", async (t) => {
+  for (const where of ["Approve", "A", "Select all", "Approve 2"]) for (const [ends, updates] of [["clear", []], ["problem", [PROBLEM]], ["refused", null]]) await t.test(`${where}: ${ends}`, async (t) => {
+    const { a, draw, keys, now, release, view: first } = await aged(t, /all|2/.test(where) ? BOTH : LINK, updates, where === "Approve 2");
+    let view = first;
     const press = () => (where === "A" ? keys.get("reviews.approve")() : a.button(view, where).props.onClick({ preventDefault() {} }));
     const went = () => !!(where === "Select all" ? a.button(view, "Approve 2") : a.button(view, "Undo"));
-    const before = reads; t.mock.timers.tick(61_000); for (let i = 0; i < 3; i += 1) await settle();
-    updates = ends === "problem" ? [PROBLEM] : ends === "refused" ? null : []; gate = new Promise((resolve) => { release = resolve; });
-    press(); view = await settled(draw);
-    assert.equal(reads, before + 1); assert.ok(!went(), "never on the old answer");
+    press(); view = await settled(draw); assert.equal(now.reads, 1); assert.ok(!went(), "never on the old answer");
     if (where !== "Select all") assert.ok(a.button(view, where === "A" ? "Approve" : where).props.disabled, "and it shows that it is looking");
-    if (ends === "moved on") { if (several) a.find(view, (node) => node.props?.role === "checkbox" && /price/.test(node.props["aria-label"])).props.onClick({ stopPropagation() {} }); else a.button(view, "Ask for changes").props.onClick(); view = draw(); }
-    release(); view = await settled(draw, 8);
-    assert.equal(went(), ends === "clear");
-    if (ends === "problem") assert.match(a.label(view), several && where === "Select all" ? /leaves out 2 with an open problem/ : /refuses saved cards/);
+    release(); view = await settled(draw, 8); assert.ok(!went(), "the click before the answer is spent");
+    if (ends === "problem") assert.match(a.label(view), where === "Select all" ? /leaves out 2 with an open problem/ : /refuses saved cards/);
     if (ends === "refused") assert.match(a.label(view), /couldn't be checked|Couldn't check its job/);
-    if (["problem", "refused"].includes(ends) && where !== "Select all") { press(); view = await settled(draw); assert.ok(went(), "a new click, with it on screen, goes ahead"); }
+    if (ends !== "clear" && where === "Select all") return void assert.equal(a.button(view, "Select all"), null, "nothing left to take");
+    press(); view = await settled(draw, 8); assert.ok(went(), "the next one, with it on screen, goes ahead");
+  });
+});
+
+test("the pointer reaching the bar reads an old answer early, so one click is enough", async (t) => {
+  for (const [words, target] of [["Approve", LINK], ["Approve 2", BOTH]]) await t.test(words, async (t) => {
+    const { a, view, draw, now, release } = await aged(t, target, [], words === "Approve 2");
+    bar(a, view).props.onPointerEnter(); release(); const ready = await settled(draw, 8);
+    assert.equal(now.reads, 1); a.button(ready, words).props.onClick({ preventDefault() {} });
+    assert.ok(a.button(await settled(draw, 8), "Undo")); assert.equal(now.reads, 1);
+    bar(a, ready).props.onPointerEnter?.(); assert.equal(now.reads, 1, "and a fresh one isn't read again");
+  });
+});
+
+test("Approve 2 still reading its reviews never lands after the person changed their mind", async (t) => {
+  for (const does of ["nothing", "rejects", "opens one", "clears", "picks again"]) await t.test(does, async (t) => {
+    const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}) }) }), own = a.reviews.handle;
+    let release; const gate = new Promise((resolve) => { release = resolve; });
+    const draw = () => a.expand({ type: a.registered.panel.component, props: { target: BOTH }, children: [] });
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    let view = await settled(draw); a.button(view, "Select all").props.onClick(); view = await settled(draw);
+    a.reviews.handle = (name, args) => (name === "open_review" ? gate.then(() => own(name, args)) : own(name, args));
+    a.button(view, "Approve 2").props.onClick({ preventDefault() {} }); view = await settled(draw); assert.equal(a.button(view, "Undo"), null);
+    const box = () => a.find(view, (node) => node.props?.role === "checkbox" && /price/.test(node.props["aria-label"])).props.onClick({ stopPropagation() {} });
+    if (does === "rejects") { a.button(view, "Reject 2").props.onClick({ preventDefault() {} }); view = draw(); a.find(view, (node) => node.type === "textarea").props.onChange({ target: { value: "Not these" } }); }
+    if (does === "opens one") a.find(view, (node) => node.props?.onClick && /^Change hero/.test(a.label(node)) && node.props.role !== "checkbox").props.onClick({ stopPropagation() {} });
+    if (does === "clears") a.button(view, "Clear").props.onClick({ preventDefault() {} });
+    if (does === "picks again") { box(); view = draw(); box(); }
+    view = await settled(draw); release(); view = await settled(draw, 10);
+    if (does === "rejects") assert.ok(a.find(view, (node) => node.type === "textarea" && node.props.value === "Not these"), "what was typed stays");
+    t.mock.timers.tick(8100); await settled(draw, 10);
+    assert.equal(decided(a).length, does === "nothing" ? 2 : 0);
   });
 });
 

@@ -1300,9 +1300,9 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * the actions stay on screen. */
   /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow.
    * `notice`: what could change the answer, on its own line right above the buttons. Never capped or scrolled: it is
-   * there to be read before the click. */
-  const DecisionBar = ({ status, notice, stacked = false, roomy = false, children }) =>
-    h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
+   * there to be read before the click. `onReach`: the pointer got to the bar, a moment before any click. */
+  const DecisionBar = ({ status, notice, stacked = false, roomy = false, onReach, children }) =>
+    h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", onPointerEnter: onReach ? () => { onReach(); } : undefined, style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)" } },
       status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : roomy ? "1 1 22rem" : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,

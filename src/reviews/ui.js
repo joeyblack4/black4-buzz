@@ -162,13 +162,13 @@ function reviewScreens(React, store, bridge) {
       const view = views[shown];
       const loaded = usePicture(review, item, view.shot), picture = view.shot ? loaded : null;
       // Only the capture knows how far a live page goes: Buzz draws the page itself out of the plugin's reach.
-      const [height, setHeight] = React.useState({ of: null, px: 0 });
-      const image = picture || (shown !== "after" && !view.link) ? h(CanvasImage, { src: picture, alt: view.alt, onTall: view.link ? (px) => setHeight({ of: picture, px }) : undefined }) : null;
+      const [height, setHeight] = React.useState({ of: null, tall: null });
+      const image = picture || (shown !== "after" && !view.link) ? h(CanvasImage, { src: picture, alt: view.alt, onTall: view.link ? (tall) => setHeight({ of: picture, tall }) : undefined }) : null;
       const toolbar = has("before") || has("search") ? nowAfter(shown, setWhich, item.title, { before: has("before"), search: has("search") }) : null;
       // Nothing to show: one line, never a big empty frame.
       if (!view.link && !picture && !toolbar) return Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here.");
       // The live page over its capture: the capture shows until the page paints.
-      return h(Canvas, { label: view.label, toolbar, fit: live, onFull, tall: view.link && picture && height.of === picture ? height.px : 0 },
+      return h(Canvas, { label: view.label, toolbar, fit: live, onFull, live: !!view.link, tall: picture && height.of === picture ? height.tall : null },
         view.link ? h(ui.Layers, { key: view.link }, image, h(ui.LivePage, { View: bridge.browser, url: view.link, label: view.label }))
           : image ?? Note(item.capture === "pending" ? "Preparing a preview of the page." : "This page can't be shown here."));
     },

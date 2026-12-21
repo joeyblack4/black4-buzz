@@ -168,6 +168,20 @@ test("beside a chat the work opens full size from the line under it, on the same
   assert.equal(a.button(a.panel(), "Open full size"), null, "leaving would lose the note");
 });
 
+test("on the Reviews page with the list open, full size puts the list away and keeps the decision", async (t) => {
+  const a = await app(t, { stateful: true, reviews: { preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" } },
+    browser: { available: true, View: () => ({ type: "browser-view" }) } });
+  const page = async () => { for (let i = 0; i < 4; i += 1) { a.page(); await settle(); } return a.page(); };
+  let view = await page();
+  if (a.button(view, /^Show list/)) { a.button(view, /^Show list/).props.onClick(); view = await page(); }
+  assert.ok(a.button(view, "Hide list"));
+  const question = a.label(a.find(view, (node) => node.type === "h2"));
+  a.button(view, "Open full size").props.onClick(); view = await page();
+  assert.ok(a.button(view, /^Show list/));
+  assert.equal(a.button(view, "Open full size"), null, "nothing bigger to open");
+  assert.equal(a.label(a.find(view, (node) => node.type === "h2")), question);
+});
+
 test("over a live page the bar is only its buttons, and everything it said is one click away in full", async (t) => {
   const a = await app(t, { stateful: true, tool: noJobs,
     reviews: { preview: { url: "https://content.example.test/v/preview/menu.html", contentType: "text/html" } },

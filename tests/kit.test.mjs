@@ -235,29 +235,40 @@ test("kit: live work is the main thing at every size, and the article around it 
   assert.deepEqual(left, [52, 44, 58, 31]);
   assert.match(css, /^\[id="[^"]+"\] > article > :first-child h2 \{ order: -1;/m, "the question is first at every size, never what has to be scrolled to");
   assert.match(css, /@container \(min-width: 54rem\) \{[\s\S]* > :nth-child\(2\) \{ grid-area: 1 \/ 2 \/ -1 \/ 3; \}/, "on a wide page the work stands beside them at full height");
+  // What approving does is the hint on a closed section: it is shown at every size, never hidden to save a line.
+  assert.doesNotMatch(css, /text-caption \{[^}]*display: none/);
+  assert.match(css, /^\[id="[^"]+"\] > article > :last-child \[aria-expanded="false"\] \.text-caption \{[^}]*-webkit-line-clamp: 2/m);
   assert.deepEqual(article.props.children.map((part) => part?.props?.children[0] ?? part), ["h", "work", "d"]);
 });
 
-test("kit: a frame says there is more below only when the work's page is known to be taller, and offers the full size", (t) => {
+test("kit: a frame says there is more below when the work's page is taller, that there may be when nobody can know, and offers the full size", (t) => {
   const h = (type, props, ...children) => ({ type, props: { ...props, children } });
   const said = (node) => (node == null || typeof node !== "object" ? String(node ?? "") : Array.isArray(node) ? node.map(said).join("") : typeof node.type === "function" ? said(node.type(node.props)) : said(node.props.children));
   const real = globalThis.ResizeObserver;
   t.after(() => { globalThis.ResizeObserver = real; });
   let watched = 0;
   globalThis.ResizeObserver = class { observe() { watched += 1; } disconnect() {} };
-  /** Draws once to measure a frame `room` high, then again with what it measured. */
-  const drawn = (room, props) => {
-    let height = 0;
-    const React = { createElement: h, Fragment: "f", useId: () => "id", useEffect() {}, useRef: () => ({ current: { clientHeight: room } }), useState: () => [height, (next) => { height = next; }], useLayoutEffect: (run) => run() };
+  /** Draws once to measure a frame of that size, then again with what it measured. */
+  const drawn = (wide, high, props) => {
+    let height = null;
+    const React = { createElement: h, Fragment: "f", useId: () => "id", useEffect() {}, useRef: () => ({ current: { clientWidth: wide, clientHeight: high } }), useState: () => [height, (next) => { height = next; }], useLayoutEffect: (run) => run() };
     const ui = loadKit()(React);
     ui.Canvas({ label: "L", ...props, children: "work" });
     return said(ui.Canvas({ label: "L", ...props, children: "work" }));
   };
-  assert.match(drawn(400, { tall: 616 }), /More below: scroll/);
-  assert.doesNotMatch(drawn(640, { tall: 616 }), /More below/, "all of it shows");
-  assert.doesNotMatch(drawn(400, {}), /More below/, "not known, not claimed");
-  assert.doesNotMatch(drawn(400, {}), /Open full size/);
-  assert.match(drawn(640, { tall: 616, onFull() {} }), /Open full size/);
+  const live = true, tall = { px: 616, width: 640 }; // a letter 640 wide in the middle of its page
+  assert.match(drawn(804, 400, { live, tall }), /More below: scroll/);
+  assert.doesNotMatch(drawn(804, 640, { live, tall }), /below/, "all of it shows");
+  // The same message wraps to 709 in a panel 430 wide: its picture alone would say it fits.
+  assert.match(drawn(430, 640, { live, tall }), /May be more below/);
+  assert.doesNotMatch(drawn(430, 640, { live, tall: { px: 300, width: 640 } }), /below/, "short enough however it wraps");
+  // Words across the whole page: 474 high in its picture, 936 in a panel.
+  assert.match(drawn(533, 580, { live, tall: { px: 474, width: 1280 } }), /May be more below/);
+  assert.doesNotMatch(drawn(390, 640, { live, tall: { px: 616, width: 390 } }), /below/, "its picture was taken this narrow");
+  assert.match(drawn(804, 640, { live }), /May be more below/, "no picture: not known, and not claimed");
+  assert.doesNotMatch(drawn(804, 640, {}), /below/, "a picture or text scrolls in Buzz's own frame");
+  assert.doesNotMatch(drawn(804, 400, { live, tall }), /Open full size/);
+  assert.match(drawn(804, 640, { live, tall, onFull() {} }), /Open full size/);
   assert.ok(watched > 0, "it is measured again as the panel changes size");
 });
 

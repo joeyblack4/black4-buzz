@@ -1276,26 +1276,30 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
    * measured bounds, regardless of any DOM overflow clipping.
-   * `tall`: how high the work's page is, when known: a frame shorter than that says there is more below.
+   * `live`: a page Buzz draws, out of the plugin's reach. `tall` ({ px, width }): how high and wide the content in its picture
+   * is, when there is one. A frame shorter than that says there is more below. In a frame narrower than the content its words
+   * wrap taller, and without a picture nobody knows: then it says there may be, unless it is short enough to fit even so.
    * `onFull`: opens the work bigger, on the same thin line. */
-  const Canvas = ({ label, toolbar, fit = false, compact = false, tall = 0, onFull, children }) => {
+  const Canvas = ({ label, toolbar, fit = false, compact = false, live = false, tall = null, onFull, children }) => {
     const body = React.useRef(null);
-    const [room, setRoom] = React.useState(0);
+    const [room, setRoom] = React.useState(null);
     React.useLayoutEffect(() => {
       const node = body.current;
       if (!node || typeof ResizeObserver !== "function") return undefined;
-      const measure = () => setRoom(node.clientHeight);
+      const measure = () => { const now = `${node.clientWidth}x${node.clientHeight}`; setRoom(now); };
       measure();
       const watch = new ResizeObserver(measure);
       watch.observe(node);
       return () => watch.disconnect();
     }, []);
-    const more = room > 0 && tall > room + 24;
+    const [wide, high] = String(room ?? "0x0").split("x").map(Number), shown = live && high > 0;
+    const reflow = tall ? Math.max(1, tall.width / wide) : 1;
+    const more = !shown ? null : !tall ? "May be more below" : tall.px > high + 24 ? "More below: scroll" : tall.px * reflow > high + 24 ? "May be more below" : null;
     return h("figure", { "aria-label": label, style: { ...card, borderRadius: "var(--radius-container)", boxShadow: "var(--shadow-xs)", margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
       toolbar ? h("div", { style: { ...cardHeader, justifyContent: "space-between", borderBottom: "1px solid var(--border-standard)" } }, ...each(toolbar)) : null,
       h("div", { ref: body, style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)),
       more || onFull ? h("div", { style: { flex: "none", display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: onFull ? "space-between" : "center", gap: "0 var(--space-3)", padding: "var(--space-half) var(--space-3)", borderTop: "1px solid var(--border-standard)" } },
-        h("span", { role: "status", className: "text-label-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } }, ...(more ? [icon(ICON.chevron, 14, { key: "mark" }), "More below: scroll"] : [])),
+        h("span", { role: "status", className: "text-label-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } }, ...(more ? [icon(ICON.chevron, 14, { key: "mark" }), more] : [])),
         onFull ? h(Button, { size: "text", variant: "link", onClick: onFull }, h(Fragment, null, icon(ICON.expand, 14, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-2px" } }), "Open full size")) : null) : null);
   };
   /** Layers in the canvas, each filling it, the last on top (a live page over its capture). */
@@ -1348,8 +1352,26 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       return 1;
     } catch { return 1; }
   };
+  /** How wide a picture's own content is, in its pixels: a letter in the middle of a wide page is as wide as the letter. Read
+   * from a small copy, which is enough for the edges of a block of words. The whole width when it can't be read. */
+  const contentWide = (node) => {
+    try {
+      const width = Math.min(320, node.naturalWidth), rows = Math.max(1, Math.min(1000, Math.round(node.naturalHeight / 4)));
+      const canvas = node.ownerDocument.createElement("canvas");
+      Object.assign(canvas, { width, height: rows });
+      const ink = canvas.getContext("2d", { willReadFrequently: true });
+      ink.drawImage(node, 0, 0, width, rows);
+      const { data } = ink.getImageData(0, 0, width, rows), blank = [...data.slice(-4)];
+      let left = width, right = -1;
+      for (let at = 0; at < data.length; at += 4) {
+        const x = (at / 4) % width;
+        if ((x < left || x > right) && [0, 1, 2].some((c) => Math.abs(data[at + c] - blank[c]) > 12)) { left = Math.min(left, x); right = Math.max(right, x); }
+      }
+      return right < 0 ? node.naturalWidth : Math.round((right - left + 1) * node.naturalWidth / width);
+    } catch { return node.naturalWidth; }
+  };
   /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat).
-   * `onTall`: told how high the captured page's own content is. */
+   * `onTall`: told how high and wide the captured page's own content is. */
   const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false, onTall }) => {
     // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
     const [measured, setMeasured] = React.useState(null);
@@ -1357,7 +1379,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const measure = (node) => {
       if (!node?.naturalWidth) return;
       const next = node.naturalHeight > node.naturalWidth * 1.4;
-      if (onTall && measured?.src !== src) onTall(Math.round(node.naturalHeight * contentEnd(node)));
+      if (onTall && measured?.src !== src) onTall({ px: Math.round(node.naturalHeight * contentEnd(node)), width: contentWide(node) });
       setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next, width: node.naturalWidth, height: node.naturalHeight, end: natural ? contentEnd(node) : 1 }));
     };
     const own = natural && measured?.src === src ? measured : null;
@@ -1409,7 +1431,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
   /** The work is the main thing: the question is set small and first, and the closed sections share one line under the
-   * work, so it takes what is left. With room beside it (a full page), both
+   * work, each with its hint (what approving does), so it takes what is left. With room beside it (a full page), both
    * stand next to the work, which then has the whole height. */
   const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`, beside = "(min-width: 54rem)", under = "(max-width: 53.99rem)";
     return `${box} { container-type: size; flex: 1; min-height: 0; }
@@ -1421,10 +1443,9 @@ ${top} h2 { order: -1; font-size: 1.0625rem; line-height: 1.3; }
   ${box} > article:has(> :last-child [aria-expanded="true"]) { grid-template-rows: fit-content(20%) minmax(0, 1fr) fit-content(36%); }
   ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-2) !important; }
   ${end}:not(${open}) > * > * { flex: 1 1 10.5rem; min-width: 0; }
-  ${end}:not(${open}) > * > :last-child { flex-basis: 6rem; }
-  ${end} [aria-expanded="false"] .text-caption { display: none; }
+  ${end}:not(${open}) > * > :last-child { flex: 0 1 6rem; }
 }
-@container ${under} and (max-height: 30rem) {
+@container ${under} and (max-height: 34rem) {
   ${box} > article { grid-template-rows: fit-content(22%) minmax(0, 1fr) fit-content(20%); }
   ${top} h2 { font-size: 0.9375rem; }
 }
@@ -1434,9 +1455,9 @@ ${top} h2 { order: -1; font-size: 1.0625rem; line-height: 1.3; }
 @container ${beside} {
   ${box} > article { grid-template: fit-content(50%) minmax(0, 1fr) / 18rem minmax(0, 1fr); gap: var(--space-3) var(--space-4); }
   ${part} :nth-child(2) { grid-area: 1 / 2 / -1 / 3; }
-  ${end} [aria-expanded="false"] span:has(> .text-caption) { flex-wrap: wrap; }
-  ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; white-space: normal !important; }
-}`; };
+}
+${end} [aria-expanded="false"] span:has(> .text-caption) { flex-wrap: wrap; row-gap: 0 !important; }
+${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal !important; }`; };
   /** A decision's heading, its work and its details. `fit`: live work fills what the other two leave. They are capped
    * and scroll within themselves, so the work keeps at least about half of the height, and the whole of it on a wide page. The whole never scrolls: Buzz draws a live page as a native layer, cut off only at the window's
    * edge, so a scrolled page would cover Approve. */

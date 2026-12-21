@@ -2118,6 +2118,10 @@ test("Select all uses the version of the explicit item link", async (t) => {
     ["current whole review before old item", [price, whole, LINK], ["price"]],
     ["explicit current item too", [price, LINK, whole, current], ["price", "hero"]],
     ["current item and old whole review", [price, current, LINK.split("&")[0]], ["price", "hero"]],
+    ["old item and one with no version", [price, LINK, LINK.replace("v=1&", "")], ["price"]],
+    ["one with no version before the old item", [price, LINK.replace("v=1&", ""), LINK], ["price"]],
+    ["one with no version and the current item", [price, LINK.replace("v=1&", ""), current, LINK], ["price", "hero"]],
+    ["only one with no version", [price, LINK.replace("v=1&", "")], ["price", "hero"]],
   ]) await t.test(label, async (t) => {
     const a = await app(t, { stateful: true, tool: noJobs });
     a.reviews.review.version = 2;

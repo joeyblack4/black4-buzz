@@ -13303,9 +13303,10 @@ function reviewsPart(ctx, bridge, services = {}) {
     const waiting = all.filter((one) => one.entry && !one.done && one.item.decidable), of = (entry) => waiting.find((one) => one.id === entry.id);
     // Select all takes only what the message showed as it is now: a newer version than the one it linked is ticked by hand.
     const alone = (one) => reviewStandsAlone(one.item), revised = (one) => {
-      // By the message's own newest link to it: a review linked as a whole beside it says nothing about which version was meant.
-      const own = linked.filter((link) => reviewIsPicked([link], one.entry)), of = own.length ? own : [one.locator];
-      return of.every((link) => !!link.version && one.cached.version > link.version);
+      // By the newest version the message itself gives for it. A review linked as a whole beside it, or a link without a
+      // version, says nothing about which one was meant.
+      const own = linked.filter((link) => reviewIsPicked([link], one.entry)), newest = Math.max(0, ...(own.length ? own : [one.locator]).map((link) => link.version ?? 0));
+      return newest > 0 && one.cached.version > newest;
     };
     const picks = usePicks(waiting.map((one) => one.entry), true, { all: true, linked, open: shown.entry, byHand: (entry) => !!of(entry).receipt || alone(of(entry)) || revised(of(entry)),
       nameOf: (entries) => `${inWords(entries.map((entry) => of(entry).n))} selected` });

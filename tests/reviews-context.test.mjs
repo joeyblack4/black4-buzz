@@ -4,8 +4,8 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 
 const source = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
-const { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, reviewState, buzzUi, useWorkLiveReplies, reviewTalkSaid, workLiveReplies, workSaidByPerson } =
-  await import(`data:text/javascript;base64,${Buffer.from(`${source}\nexport { reviewJobDetails, reviewJobProblems, reviewJobTalk, reviewVersionOf, useWorkLiveReplies, reviewTalkSaid };`).toString("base64")}`);
+const { reviewJobDetails, reviewProblems, reviewJobProblems, reviewJobTalk, reviewVersionOf, reviewState, buzzUi, useWorkLiveReplies, reviewTalkSaid, workLiveReplies, workSaidByPerson } =
+  await import(`data:text/javascript;base64,${Buffer.from(`${source}\nexport { reviewJobDetails, reviewProblems, reviewJobProblems, reviewJobTalk, reviewVersionOf, useWorkLiveReplies, reviewTalkSaid };`).toString("base64")}`);
 const answer = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const root = (c) => c.repeat(64);
 
@@ -112,3 +112,17 @@ test("who wrote a message is looked up before it counts as a person's", async ()
   assert.deepEqual(wanted, ["pat"]);
   assert.equal(drawn.at(-1).map.get(`ch:${root("a")}`).name, "Pat");
 } });
+
+test("a job whose latest check failed or is still going never counts as clear, and its last known problem stays", async () => {
+  let now = 0, answer = [], hold = null;
+  const jobDetails = reviewJobDetails(async () => { await hold; if (!answer) throw new Error("offline"); return answer === "refused" ? { isError: true, content: [] } : { content: [{ type: "text", text: JSON.stringify({ job: { id: "j" }, updates: answer }) }] }; }, { now: () => now });
+  const entry = { businessId: "biz", assetId: "rv", key: "a", job: { jobId: "j" } }, problems = reviewProblems({ jobs: { peek: () => null, knows: () => false, find: async () => null }, jobDetails });
+  const again = async (next) => { now += 61_000; answer = next; await problems.read([entry]); return problems.standing(entry); };
+  assert.equal(problems.standing(entry), "checking");
+  assert.equal(await again([]), "clear");
+  assert.equal(await again(null), "unknown"); assert.equal(await again("refused"), "unknown"); assert.equal(await again([]), "clear");
+  let go; hold = new Promise((resolve) => { go = resolve; }); now += 61_000; const reading = problems.read([entry]);
+  await Promise.resolve(); assert.equal(problems.standing(entry), "checking"); go(); await reading; assert.equal(problems.standing(entry), "clear");
+  assert.equal(await again([{ id: "b", kind: "blocker", body: "Cards refused.", createdAt: "2026-12-15T00:00:00Z" }]), "blocked");
+  assert.equal(await again(null), "blocked"); assert.match(problems.problem(entry).text, /Cards refused/);
+});

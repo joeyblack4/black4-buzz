@@ -202,18 +202,22 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
+  /** This decision as `reviewProblems` knows it, and whether its job has an open problem: Approve waits while that is
+   * being read, so nobody approves past a warning that was a moment away. */
+  const checkOf = (review, item) => ({ businessId: review.businessId, assetId: review.assetId, key: item.key, job: reviewJobOf(review, item) });
+  const standingOf = (review, item) => bridge.problems?.standing(checkOf(review, item)) ?? "clear";
   /** What could change the answer, drawn right above Approve on every surface and never inside something that scrolls:
    * an open problem on its job, newer work on that job, another version of the same thing. Null when there is nothing.
    * Also there while the decision waits for Undo, for a problem that was read only after the click. */
   function useCautions(review, item, onItem) {
     const waiting = !!item?.decidable;
     const job = useJob(review, item), jobId = waiting ? job?.id ?? null : null, { businessId } = review;
-    const [, setTick] = React.useState(0);
+    const [, setTick] = React.useState(0), standing = waiting ? standingOf(review, item) : null;
     React.useEffect(() => {
       let live = true;
-      if (jobId && bridge.jobDetails) void bridge.jobDetails.read(businessId, jobId).then(() => { if (live) setTick((n) => n + 1); });
+      if (waiting) void bridge.problems?.read([checkOf(review, item)], () => { if (live) setTick((n) => n + 1); });
       return () => { live = false; };
-    }, [businessId, jobId, review.version]);
+    }, [businessId, review.assetId, item?.key, jobId, waiting, review.version, standing === "checking"]);
     if (!waiting) return null;
     const out = [];
     // Versions of one thing waiting side by side in one review: which this is, and the way to the other.
@@ -396,17 +400,18 @@ function reviewScreens(React, store, bridge) {
           h(Button, { key: "send", variant: compose === "rejected" ? "destructive" : "prominent", disabled: !feedback.trim(), onClick: send }, words.send),
           h(Button, { key: "cancel", variant: "outline", onClick: cancel }, "Cancel")));
     }
-    const card = item.card ?? {};
+    const card = item.card ?? {}, standing = standingOf(review, item);
     // A warning takes their room: both are said in full under Before you decide, open right above the bar.
     const terms = !hideTerms && !notice;
     const status = [progress ? h(ChipRow, null, h(Chip, { key: "saved", glyph: "circleCheck", tone: "good", label: progress.saved }), h(Chip, { key: "left", label: progress.left })) : null,
         // No stake and no facts: no line (the header already names the business).
         terms && (card.stake?.text || card.facts?.length) ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
         item.action && terms ? ui.Permits(item.action) : null,
+        standing === "unknown" ? Caption("Couldn't check its job for open problems.") : null,
         shelfLine,
         shelfError].filter(Boolean);
     return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms },
-      h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
+      h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", loading: standing === "checking", title: standing === "checking" ? "Checking its job for open problems" : undefined, onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
       h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
       h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
       shelfButton);
@@ -516,7 +521,7 @@ function reviewScreens(React, store, bridge) {
       if (!onCommand) return undefined;
       return onCommand({
         // While picked items' bar stands in for this one, its keys don't decide this item.
-        approve: !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? () => store.propose({ review, item, verdict: "approved" }) : null,
+        approve: !bar && review && item && !receipt && !compose && store.canDecide(review, item) ? () => { if (standingOf(review, item) !== "checking") store.propose({ review, item, verdict: "approved" }); } : null,
         changes: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("changes_requested") : null,
         reject: !bar && review && item && !receipt && store.canDecide(review, item) ? () => setCompose("rejected") : null,
         undo: receipt?.state === "pending" ? () => store.undo(id) : null,
@@ -665,9 +670,7 @@ function reviewScreens(React, store, bridge) {
       if (!asking) return undefined;
       let live = true;
       const show = () => { if (live) setWhole(asking); }, timer = setTimeout(show, INLINE_JOB_WAIT_MS);
-      const told = reviewJobOf(review, item);
-      void Promise.resolve(told ?? bridge.jobs?.find(review.businessId, review.assetId))
-        .then((job) => (job && bridge.jobDetails ? bridge.jobDetails.read(review.businessId, job.id) : null)).then(show, show);
+      void Promise.resolve(bridge.problems?.read([checkOf(review, item)])).then(show, show);
       return () => { live = false; clearTimeout(timer); };
     }, [asking]);
     const onFullView = openFullView ? () => openFullView(review, item) : open;
@@ -681,7 +684,11 @@ function reviewScreens(React, store, bridge) {
           openLabel: "Full view",
         }));
     }
-    if (!review || !item) {
+    if (review && !item) {
+      return reviewLinkMissing(review, locator?.itemKey) ? h(MessageCard, { label: "Black 4 review" },
+        h(MessageRow, { title: review.title || "A Black 4 review", subtitle: "This decision is no longer available" })) : null;
+    }
+    if (!review) {
       // Avoid flashing a loading skeleton for already-approved links not in the pending queue.
       const queued = reviewOrder(store.queue).some((entry) => entry.assetId === locator?.assetId && (!locator?.itemKey || entry.key === locator.itemKey));
       if (!queued) return null;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
+import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -155,6 +155,38 @@ test("the business card replaces the extra primary pin and keeps basic navigatio
   sim.switchTo(a,admin);
   await tick();
   assert.deepEqual(cards.map(c => c.title), [a.name]);
+  scope.dispose();
+});
+
+test("All Features pins the seven available customer shortcuts for admins and members", async () => {
+  const sim = harness(admin);
+  let card, registered = [{ pluginId: "ai.black4", id: "black4-agents" }];
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore: (_, read) => read(), useReducer: () => [0, () => {}], useEffect() {},
+  };
+  (buzzUi.hosts ??= new WeakMap()).set(react, { Popover: () => null, IconButton: () => null });
+  const ctx = { ...sim.ctx, react, pages: { register() {}, snapshot: () => registered }, effect() {} };
+  const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a] }), lookup: () => null,
+    sections: { registerCard: c => { card = c; } } });
+  const render = () => {
+    const business = card.component({ Row: "row" });
+    const shortcuts = business.type(business.props).children.at(-1);
+    return shortcuts.type(shortcuts.props).children;
+  };
+  const labels = rows => rows.map(row => row.props.label);
+  const seven = ["Context", "Jobs", "Reviews", "Reports", "Goals", "Roadmap", "Team Agents"];
+  for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }] }]) {
+    sim.switchTo(a, person);
+    await tick();
+    const sidebar = render();
+    assert.deepEqual(labels(sidebar), [...seven, "All Features"]);
+    const menu = sidebar.at(-1).props;
+    assert.deepEqual(menu.rows.filter(row => row.pinned).map(row => row.label), seven);
+    assert.equal(menu.footer.label, "How it works");
+  }
+  registered = [];
+  assert.deepEqual(labels(render()), [...seven.slice(0, -1), "All Features"]);
   scope.dispose();
 });
 

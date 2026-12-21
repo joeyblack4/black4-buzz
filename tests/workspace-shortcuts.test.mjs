@@ -7,6 +7,22 @@ const choices = ["context", "jobs", "reports", "reviews", "tools", "agents", "da
 const ids = rows => rows.map(r => r.id);
 const defaults = ["context", "jobs", "reviews", "reports"];
 
+test("customer defaults follow the account until the device has a saved layout", () => {
+  const saved = new Map();
+  const storage = () => ({ getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) });
+  const pins = workspacePins(storage);
+  const customer = { kind: "customer" };
+  const seven = [...defaults, "home", "roadmap", "agents"];
+  assert.deepEqual(pins.snapshot(customer), seven);
+  assert.equal(pins.snapshot(customer), pins.snapshot(customer));
+  assert.deepEqual(pins.snapshot({ kind: "staff" }), defaults);
+  assert.equal(saved.size, 0);
+  for (const layout of [defaults, ["reports", "jobs"], []]) {
+    pins.save(layout);
+    assert.deepEqual(workspacePins(storage).snapshot(customer), layout);
+  }
+});
+
 test("Black 4 pins survive reopening and an empty choice, independently of shell pins", () => {
   const saved = new Map([["plugin-pins", "unchanged"]]);
   const storage = () => ({ getItem: key => saved.get(key), setItem: (k, v) => saved.set(k, v) });

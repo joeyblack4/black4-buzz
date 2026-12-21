@@ -39482,6 +39482,7 @@ function companyDetailsScreens(React, store, { manage = false, openBusiness = nu
 // Match Buzz's device-local plugin pins, without writing to the shell's list.
 // Store only stable IDs. A saved pin never confers access to its destination.
 const DEFAULT_SHORTCUTS = ["context", "jobs", "reviews", "reports"];
+const CUSTOMER_SHORTCUTS = [...DEFAULT_SHORTCUTS, "home", "roadmap", "agents"];
 const SHORTCUT_KEY = "ai.black4.workspace-pins.v1";
 export function workspacePins(storage = () => globalThis.localStorage, events = globalThis.window) {
   function read() {
@@ -39493,14 +39494,15 @@ export function workspacePins(storage = () => globalThis.localStorage, events = 
         if (valid.length || !value.length) return valid;
       }
     } catch { /* storage unavailable or damaged */ }
-    return DEFAULT_SHORTCUTS;
+    return null;
   }
   let current = read();
   const listeners = new Set();
   const update = pins => { current = pins; listeners.forEach(fn => fn()); };
   const sync = event => { if (!event.key || event.key === SHORTCUT_KEY) update(read()); };
   return {
-    snapshot: () => current,
+    // Resolve defaults at render time so changing accounts never writes a layout.
+    snapshot: account => current ?? (account?.kind === "customer" ? CUSTOMER_SHORTCUTS : DEFAULT_SHORTCUTS),
     subscribe(fn) {
       if (!listeners.size) events?.addEventListener?.("storage", sync);
       listeners.add(fn);
@@ -40262,7 +40264,8 @@ export function installWorkspace(ctx, options) {
   }
   const shortcuts = workspacePins();
   function Shortcuts({ s, conversation, open, showRoster, choices }) {
-    const pins = React.useSyncExternalStore(shortcuts.subscribe, shortcuts.snapshot, shortcuts.snapshot);
+    const readPins = () => shortcuts.snapshot(s.account);
+    const pins = React.useSyncExternalStore(shortcuts.subscribe, readPins, readPins);
     const destination = id => pageFor(id) ?? (["reviews", "reports", "roadmap"].includes(id)
       ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id));
     const row = ({ id, label, glyph, ...props }) => ({

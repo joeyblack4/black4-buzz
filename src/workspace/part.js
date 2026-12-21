@@ -721,7 +721,8 @@ export function installWorkspace(ctx, options) {
   }
   const shortcuts = workspacePins();
   function Shortcuts({ s, conversation, open, showRoster, choices }) {
-    const pins = React.useSyncExternalStore(shortcuts.subscribe, shortcuts.snapshot, shortcuts.snapshot);
+    const readPins = () => shortcuts.snapshot(s.account);
+    const pins = React.useSyncExternalStore(shortcuts.subscribe, readPins, readPins);
     const destination = id => pageFor(id) ?? (["reviews", "reports", "roadmap"].includes(id)
       ? { version: 1, kind: "page", pluginId: "ai.black4", pageId: id === "roadmap" ? "board" : id } : target(id));
     const row = ({ id, label, glyph, ...props }) => ({

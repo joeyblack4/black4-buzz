@@ -1648,6 +1648,37 @@ test("Approve 2 still reading its reviews never lands after the person changed t
   });
 });
 
+test("deciding several takes only the versions that were picked: one that changed is left out and says so", async (whole) => {
+  const start = async (t) => {
+    const a = await app(t, { stateful: true, tool: noJobs, queue: (value, args) => ({ ...value, ...(args.only ? { only: true } : {}) }) });
+    const draw = () => a.expand({ type: a.registered.panel.component, props: { target: BOTH }, children: [] });
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+    a.button(await settled(draw), "Select all").props.onClick(); await settled(draw);
+    const change = () => { const { review } = a.reviews, hero = review.items.find((item) => item.key === "hero"); review.version = 2; Object.assign(hero, { version: 2, title: "Publish a different offer", card: { ...hero.card, question: "Publish a different offer?" } }); };
+    return { a, draw, change };
+  };
+  for (const verdict of ["approved", "rejected"]) await whole.test(`while it opens them: ${verdict}`, async (t) => {
+    const { a, draw, change } = await start(t), own = a.reviews.handle; let release; const gate = new Promise((resolve) => { release = resolve; });
+    a.reviews.handle = (name, args) => (name === "open_review" ? gate.then(() => own(name, args)) : own(name, args));
+    if (verdict === "approved") a.button(draw(), "Approve 2").props.onClick({ preventDefault() {} });
+    else { a.button(draw(), "Reject 2").props.onClick({ preventDefault() {} }); a.find(draw(), (node) => node.type === "textarea").props.onChange({ target: { value: "Not now." } }); a.all(draw(), (node) => node.type === "button" && a.label(node) === "Reject 2").at(-1).props.onClick({ preventDefault() {} }); }
+    await settled(draw); change(); release();
+    assert.match(a.label(await settled(draw, 10)), /Changed since you picked it: open it to read the new version/);
+    t.mock.timers.tick(8100); await settled(draw, 12);
+    assert.deepEqual(decided(a).map((call) => [call.args.itemKey, call.args.version, call.args.verdict]), [["price", 1, verdict]]);
+  });
+  await whole.test("when the list brings the new version, its tick is gone", async (t) => {
+    const { a, change } = await start(t), draw = () => a.page(); await settled(draw);
+    const box = (view, title) => a.all(view, (node) => node.props?.role === "checkbox" && String(node.props["aria-label"]).startsWith("Select ") && String(node.props["aria-label"]).includes(title))[0];
+    for (const title of ["Change hero", "Change price"]) { box(draw(), title).props.onClick({ stopPropagation() {} }); await settled(draw); }
+    assert.ok(a.button(draw(), "Approve 2")); change();
+    a.button(draw(), "Refresh").props.onClick(); const view = await settled(draw, 12);
+    assert.equal(a.button(view, "Approve 2"), null); assert.ok(a.button(view, "Approve 1"));
+    assert.equal(box(view, "Publish a different offer").props["aria-checked"], false); assert.equal(box(view, "Change price").props["aria-checked"], true);
+    box(view, "Publish a different offer").props.onClick({ stopPropagation() {} }); assert.ok(a.button(await settled(draw), "Approve 2"), "the new version can be picked itself");
+  });
+});
+
 test("Select all takes only decisions the message linked whose job is known to have no open problem", async (t) => {
   const keys = ["hero", "price", "stuck", "secret", "extra"], jobs = { hero: "sw_ok", price: "sw_ok", stuck: "sw_bad", secret: "sw_no", extra: "sw_ok" };
   const start = async () => {

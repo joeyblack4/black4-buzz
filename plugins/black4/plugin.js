@@ -11381,11 +11381,13 @@ function reviewScreens(React, store, bridge) {
     const entries = order.filter((entry) => ids.has(entry.id));
     const ready = [];
     const refused = [];
+    const changed = []; // a newer version came in: not what was picked, and not what the list said
     await Promise.all(entries.map(async (entry) => {
       try {
         const review = await store.open({ businessId: entry.businessId, assetId: entry.assetId });
         const item = review.items.find((candidate) => candidate.key === entry.key);
-        if (item && store.canDecide(review, item)) ready.push({ entry, review, item });
+        if (item && item.version !== entry.version) changed.push(entry.id);
+        else if (item && store.canDecide(review, item)) ready.push({ entry, review, item });
         else refused.push(entry.id);
       } catch { refused.push(entry.id); }
     }));
@@ -11395,7 +11397,7 @@ function reviewScreens(React, store, bridge) {
     for (const { entry, review, item } of entries.map((entry) => ready.find((candidate) => candidate.entry === entry)).filter(Boolean)) {
       if (store.propose({ review, item, verdict, feedback })) proposed.push(entry.id); else refused.push(entry.id);
     }
-    return { proposed, refused };
+    return { proposed, refused, changed };
   };
 
   return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, rowTile, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords, rowMark };
@@ -12718,7 +12720,7 @@ function reviewsPart(ctx, bridge, services = {}) {
    * `linked`: the decisions a message named, which is all Select all may take, and of those only the ones whose job is
    * known to have no open problem. `open`: the decision on screen. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
   function usePicks(order, connected, { all = false, linked = null, open = null } = {}) {
-    const [picked, setPicked] = React.useState(() => new Set());
+    const [picked, setPicked] = React.useState(() => new Map()); // id -> the version that was on screen when it was picked
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
@@ -12728,9 +12730,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (turn.current.at !== at) turn.current = { n: turn.current.n + 1, at };
     const moved = () => { turn.current.n += 1; };
     React.useEffect(() => () => { turn.current.n += 1; }, []);
-    const clear = () => { moved(); setPicked(new Set()); setBulkReject(null); };
-    // Picks that left the queue (decided) drop out of the selection.
-    const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
+    const clear = () => { moved(); setPicked(new Map()); setBulkReject(null); };
+    // Picks that left the queue (decided) drop out of the selection, and so does one whose newer version came in.
+    const live = new Set([...picked].filter(([id, version]) => order.some((entry) => entry.id === id && entry.version === version)).map(([id]) => id));
     const chosen = order.filter((entry) => live.has(entry.id));
     useProblems(all ? order : chosen, connected);
     const named = order.filter((entry) => reviewIsPicked(linked, entry)), of = (standing) => named.filter((entry) => problems.standing(entry) === standing);
@@ -12738,9 +12740,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const left = { blocked: of("blocked").length, unknown: of("unknown").length, unnamed: order.length - named.length };
     // In a list left open, what it says is clear is read again before it is taken or approved.
     const [, redraw] = React.useState(0), ready = (entries) => problems.fresh(entries, () => redraw((n) => n + 1));
-    const pickAll = () => { if (!ready(sound)) return; moved(); setPicked((now) => new Set([...now, ...sound.map((entry) => entry.id)])); };
+    const pickAll = () => { if (!ready(sound)) return; moved(); setPicked((now) => new Map([...now, ...sound.map((entry) => [entry.id, entry.version])])); };
     const every = { ready: !checking && sound.some((entry) => !live.has(entry.id)), checking: checking > 0, left };
-    const pick = (id, value) => { moved(); setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; }); };
+    const pick = (id, value) => { moved(); setPicked((now) => { const next = new Map(now), entry = order.find((one) => one.id === id); if (value && entry) next.set(id, entry.version); else next.delete(id); return next; }); };
     const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
     const [, tick] = React.useState(0);
     React.useEffect(() => {
@@ -12754,13 +12756,13 @@ function reviewsPart(ctx, bridge, services = {}) {
       moved();
       const mine = turn.current.n, done = await decideTogether(ids, order, verdict, feedback, () => turn.current.n === mine);
       if (!done) { setBulk(null); return; }
-      const { proposed, refused } = done;
+      const { proposed, refused, changed } = done;
       clear();
-      setBulk({ ids: proposed, refused, preparing: false, verdict });
+      setBulk({ ids: proposed, refused: [...refused, ...changed], changed, preparing: false, verdict });
     };
     const undoAll = () => { for (const receipt of pending) store.undo(receipt.id); };
     const words = bulk?.verdict === "rejected" ? { doing: "Rejecting", done: "rejected" } : { doing: "Approving", done: "approved" };
-    const notes = new Map((bulk?.refused ?? []).map((id) => [id, `Can't be ${words.done} here: open it to see why`]));
+    const notes = new Map((bulk?.refused ?? []).map((id) => [id, bulk.changed?.includes(id) ? "Changed since you picked it: open it to read the new version" : `Can't be ${words.done} here: open it to see why`]));
     // What Approve N would take along: each open problem in full, right above it, and still there while Undo is.
     const taking = pending.length ? order.filter((entry) => pending.some((receipt) => receipt.id === entry.id)) : chosen;
     const wrong = taking.filter((entry) => problems.standing(entry) === "blocked"), unread = taking.filter((entry) => problems.standing(entry) === "unknown").length;

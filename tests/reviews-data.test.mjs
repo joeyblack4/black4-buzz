@@ -564,7 +564,7 @@ test("bulk reject: one reason, sent with each picked item as its own decision; n
   const { decideTogether } = reviewScreens(React, store, { use: () => ({ status: "connected" }) });
   const order = reviewOrder(QUEUE).filter((entry) => entry.businessId === "business-crumb");
   const ids = new Set(order.map((entry) => entry.id));
-  assert.deepEqual(await decideTogether(ids, order, "rejected", "  "), { proposed: [], refused: [...ids] }, "a rejection needs words");
+  assert.deepEqual(await decideTogether(ids, order, "rejected", "  "), { proposed: [], refused: [...ids], changed: [] }, "a rejection needs words");
   const { proposed, refused } = await decideTogether(ids, order, "rejected", "Not this season.");
   assert.deepEqual([proposed.length, refused.length], [2, 0]);
   await advance(8000);

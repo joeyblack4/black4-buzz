@@ -961,11 +961,13 @@ function reviewScreens(React, store, bridge) {
     const entries = order.filter((entry) => ids.has(entry.id));
     const ready = [];
     const refused = [];
+    const changed = []; // a newer version came in: not what was picked, and not what the list said
     await Promise.all(entries.map(async (entry) => {
       try {
         const review = await store.open({ businessId: entry.businessId, assetId: entry.assetId });
         const item = review.items.find((candidate) => candidate.key === entry.key);
-        if (item && store.canDecide(review, item)) ready.push({ entry, review, item });
+        if (item && item.version !== entry.version) changed.push(entry.id);
+        else if (item && store.canDecide(review, item)) ready.push({ entry, review, item });
         else refused.push(entry.id);
       } catch { refused.push(entry.id); }
     }));
@@ -975,7 +977,7 @@ function reviewScreens(React, store, bridge) {
     for (const { entry, review, item } of entries.map((entry) => ready.find((candidate) => candidate.entry === entry)).filter(Boolean)) {
       if (store.propose({ review, item, verdict, feedback })) proposed.push(entry.id); else refused.push(entry.id);
     }
-    return { proposed, refused };
+    return { proposed, refused, changed };
   };
 
   return { useStore, useConnection, NotConnected, ReviewItem, InlineReviewCard, QueueList, QueueFilters, QueueLanes, Work, Decide, Byline, decideTogether, rowTile, approveTogether: (ids, order) => decideTogether(ids, order, "approved"), receiptWords, rowMark };

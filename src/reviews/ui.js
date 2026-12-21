@@ -468,7 +468,7 @@ function reviewScreens(React, store, bridge) {
   /** `accountActions`: what the surface adds to the item's header (the side panel: Sign out). */
   function SelectedPreview({ review, item, onItem }) {
     const warnings = useCautions(review, item, onItem);
-    return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection in the list to decide here.")) });
+    return h(DecisionBar, { notice: h(Stack, { gap: 2 }, warnings, Caption("Clear the selection to decide only this one.")) });
   }
   function ReviewItem({ entry, bulkSelection = false, step, embedded = false, onBack, onItem, onCommand, onSaved, onUnsaved, bar = null, accountActions = [], reading = null, onFull }) {
     const link = useConnection();
@@ -653,7 +653,9 @@ function reviewScreens(React, store, bridge) {
    * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed.
    * A collapsed card opens beside the chat (`openBeside`); Full view goes
    * straight to the page (Joey, 2026-12-15). */
-  function InlineReviewCard({ url, open, openFullView, openBeside, defaultCollapsed = false }) {
+  /** `grouped`: it is one of a message's decisions, under their card. `bar`: "picking" while some of them are ticked, so
+   * the group's bar is the only one to press; "none" while that bar holds this one's Undo; else its own. */
+  function InlineReviewCard({ url, open, openFullView, openBeside, defaultCollapsed = false, grouped = false, bar = "own" }) {
     useStore();
     const link = useConnection();
     const locator = reviewLocator(url);
@@ -765,6 +767,8 @@ function reviewScreens(React, store, bridge) {
             // Only what waits shows in chat, so a card says its state once there is something to say.
             isReport ? h(Badge, { key: "state", tone: review.report?.read ? "neutral" : "info" }, badgeText) : (receipt ? h(Badge, { key: "state", tone: isPositiveState ? "success" : "neutral" }, badgeText) : null),
             isReport ? h(Button, { key: "done", size: "sm", variant: "prominent", onClick: () => void store.markReport(review, "done") }, "Done") : null,
+            // Folding it away never hides the way back while it counts down.
+            receipt?.state === "pending" && bar !== "none" ? h(Button, { key: "undo", size: "sm", variant: "outline", onClick: () => store.undo(id) }, "Undo") : null,
             h(Button, { key: "expand", size: "sm", variant: "outline", "aria-expanded": false, onClick: expandInline }, "Expand"),
             onOpenFull ? h(Button, { key: "full-view", size: "sm", variant: "ghost", onClick: onOpenFull }, "Full view") : null,
           ].filter(Boolean),
@@ -772,12 +776,12 @@ function reviewScreens(React, store, bridge) {
     }
 
     const told = asking ? reviewJobOf(review, item) ?? bridge.jobs?.peek(review.businessId, review.assetId) : null;
-    if (asking && whole !== asking && !receipt && !(told && bridge.jobDetails?.peek(review.businessId, told.id))) {
+    if (asking && whole !== asking && !receipt && !(told && bridge.jobDetails?.peek(review.businessId, told.id)) && standingOf(review, item) === "checking") {
       return h(MessageCard, { label: "Loading Black 4 decision" }, h(MessageRow, { title: headline, loading: true }));
     }
     const at = review.items.indexOf(item);
     // Once one is decided, the bar below counts what is left.
-    const among = !isReport && review.items.length > 1 && !reviewProgress(review) ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
+    const among = !grouped && !isReport && review.items.length > 1 && !reviewProgress(review) ? Caption(`Decision ${at + 1} of ${review.items.length}${review.title ? ` in ${review.title}` : ""}`) : null;
     const replaced = reviewReplaces(review);
     const metaChips = [
       card.stake?.text ? h(Chip, { key: "stake", glyph: STAKE_GLYPH[card.stake?.kind] ?? null, label: card.stake.text }) : null,
@@ -804,7 +808,7 @@ function reviewScreens(React, store, bridge) {
       header,
       footer: isReport
         ? h(ReportBar, { review })
-        : h(Decide, { review, item, compose, setCompose, progress: reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideTerms: true }),
+        : bar === "none" ? null : bar === "picking" ? h(SelectedPreview, { review, item }) : h(Decide, { review, item, compose, setCompose, progress: grouped ? null : reviewProgress(review), onReload: () => setRevision((n) => n + 1), autoFocus: false, hideDecidedStatus: true, hideTerms: true }),
     },
       h(Stack, { gap: 2 },
         replaced ? Caption(replaced) : null,

@@ -1286,13 +1286,13 @@ function buzzUi(React, { nativeSelect = false } = {}) {
     const [room, setRoom] = React.useState(null);
     React.useLayoutEffect(() => {
       const node = body.current;
-      if (!node || typeof ResizeObserver !== "function") return undefined;
+      if (!live || !node || typeof ResizeObserver !== "function") return undefined; // only live work says how much is below
       const measure = () => { const now = `${node.clientWidth}x${node.clientHeight}`; setRoom(now); };
       measure();
       const watch = new ResizeObserver(measure);
       watch.observe(node);
       return () => watch.disconnect();
-    }, []);
+    }, [live]);
     const [wide, high] = String(room ?? "0x0").split("x").map(Number), shown = live && high > 0;
     const more = !shown ? null : !tall ? "May be more below" : tall.px > high + 24 ? "More below: scroll" : wide < tall.width + 48 ? "May be more below" : null;
     return h("figure", { "aria-label": label, style: { ...card, borderRadius: "var(--radius-container)", boxShadow: "var(--shadow-xs)", margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
@@ -1433,7 +1433,7 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** The work is the main thing: the question is set small and first, and the closed sections share one line under the
    * work, each with its hint (what approving does), so it takes what is left. With room beside it (a full page), both
    * stand next to the work, which then has the whole height. */
-  const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`, beside = "(min-width: 54rem)", under = "(max-width: 53.99rem)";
+  const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`, beside = "(width >= 54rem)", under = "(width < 54rem)";
     return `${box} { container-type: size; flex: 1; min-height: 0; }
 ${box} > article { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); height: 100%; }
 ${top}, ${end} { overflow: auto; min-height: 0; }
@@ -1489,12 +1489,33 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, width: "100%", display: "grid" } }, ...each(children));
+  /** Several things in one message's card, one shown at a time: a numbered button for each, then `action`; above
+   * them back, next and the card's own icon `tools`. `items`: `{ id, name, state, mark, off, picked, onPick }`. `state` says in words what its `mark` (an
+   * ICON name) shows; one with `onPick` has a checkbox instead of a mark; `off` can't be opened any more. */
+  const NumberStrip = ({ label, items, value, onChange, tools, action }) => {
+    const open = items.filter((item) => !item.off), at = items.findIndex((item) => item.id === value);
+    const near = (step) => { for (let n = at + step; n >= 0 && n < items.length; n += step) if (!items[n].off) return items[n].id; return null; };
+    const step = (name, glyph, to) => h(IconButton, { label: name, glyph, disabled: to === null, onClick: () => onChange(to) });
+    const line = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-1) var(--space-2)", minWidth: 0 };
+    return h("div", { role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
+      h("div", { style: { ...line, justifyContent: "space-between" } }, Strong(label),
+        h("span", { style: { display: "inline-flex" } }, open.length > 1 ? [h(Fragment, { key: "steps" }, step("Previous decision", "back", near(-1)), step("Next decision", "arrowRight", near(1)))] : null, ...each(tools))),
+      h("div", { style: line },
+        ...items.map((item, n) => h("span", { key: item.id, style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)" } },
+          item.onPick ? h(Checkbox, { size: "sm", checked: !!item.picked, label: `Select ${n + 1}: ${item.name}`, onCheckedChange: item.onPick })
+            : item.mark ? h("span", { title: item.state, className: "text-secondary", style: { display: "grid" } }, icon(ICON[item.mark] ?? ICON.check, 14)) : null,
+          h(Button, { size: "sm", shape: "control", variant: item.id === value ? "subtle" : "ghost", disabled: !!item.off, title: [item.name, item.state].filter(Boolean).join(" · "),
+            "aria-label": [`${n + 1}: ${item.name}`, item.state, item.id === value ? "shown below" : null].filter(Boolean).join(", "), onClick: () => onChange(item.id) }, String(n + 1)))),
+        action ? h("span", { style: { marginInlineStart: "auto" } }, action) : null));
+  };
   /** One row in a message's card: the question, its live state, Open or custom actions. */
   /** A table cell's identity: the avatar held beside its lines (as MessageRow lays out its avatar), never wrapped above them. */
   const AvatarCell = ({ avatar, children }) =>
     h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
       avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
       h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
+  /** A quiet line inside a message's card, lined up with its rows. */
+  const MessageNote = ({ children }) => h("div", { role: "status", className: "text-caption text-subtle", style: { padding: "0 var(--space-3) var(--space-2)", overflowWrap: "anywhere" } }, ...each(children));
   const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, expands = true, actions }) => {
     const media = thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
       : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null;
@@ -2992,7 +3013,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
 
   return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,

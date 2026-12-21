@@ -113,7 +113,7 @@ function Notifications({ enabled, change }) {
 | `Checkbox` | `Checkbox` | A checkbox the row names. |
 | `ChoiceCards` | `RadioGroup` + `Radio` (variant `card`) | One choice among a few, each a card with a title and one line (who an agent works for). |
 | `SelectRow`, `ListGroup`, `Split` | Activity's `MessageListRow` in a `NavigationCard`; Inbox's workspace | A list row with an optional Checkbox beside it; a titled list; the list beside the preview. |
-| `MessageCard`, `MessageRow`, `Surface` | Diffs' `DiffMessage` card | One card under a message, its rows; a panel surface that knows it has focus. |
+| `MessageCard`, `NumberStrip`, `MessageNote`, `MessageRow`, `Surface` | Diffs' `DiffMessage` card | One card under a message, its rows; a panel surface that knows it has focus. |
 | `AvatarCell` | `MessageRow`'s avatar column | A table cell's identity: the avatar beside its lines, never wrapped above them. |
 | `Title`, `Heading`, `Paragraph`, `Caption`, `Strong`, `Lines`, `Line`, `Pre` | Buzz's type roles | Page title, section heading, body, muted small text, a row's emphasised line, stacked lines, a status or alert line, pre-formatted text. |
 | `AgentBrowse`, `AgentGrid`, `AgentCard`, `CardMark` | Agents page (`AgentsPage`, `AgentCard`, the Bestie mark) | A page of agents laid out as Buzz's Agents page: header tab, tabs, the card grid, a mark on a card. |

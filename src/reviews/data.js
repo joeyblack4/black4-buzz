@@ -899,6 +899,9 @@ function reviewInlineItem(review, itemKey) {
   return review.items.find((candidate) => !reviewItemGone(review, candidate)) ?? focus ?? review.items[0];
 }
 
+/** Whether a decision is one to pick by hand: money, spend or a risk is at stake, or its agent never said what is. */
+const reviewStandsAlone = (item) => !["none", "customers"].includes(item?.card?.stake?.kind) || item.card.affects === "spend";
+
 /** Whether a link names a decision its review no longer has, while the review still waits on others: the card says so. */
 const reviewLinkMissing = (review, itemKey) => !!itemKey && !!review?.items?.length && !reviewInlineItem(review, itemKey)
   && review.items.some((item) => !reviewItemGone(review, item));

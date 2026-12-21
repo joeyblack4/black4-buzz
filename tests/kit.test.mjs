@@ -64,7 +64,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     // How Agents Work
     "Hero", "FlowStrip", "Accordion", "RosterTable",
     // Reviews
-    "ChangeTable", "Checkbox", "ChoiceCards", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageRow", "SelectRow", "Skeleton",
+    "ChangeTable", "Checkbox", "ChoiceCards", "Chip", "ChipRow", "DecisionBar", "DecisionCard", "DiffText", "Frame", "ListGroup", "MediaPair", "MessageCard", "MessageNote", "MessageRow", "NumberStrip", "SelectRow", "Skeleton",
     "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "ViewSwitch", "QuietLine", "Question", "Permits", "Article", "Layers", "LivePage",
     // Fleet / Command Center
     "StatusDot", "StatusBadge", "QuotaMeter", "QuotaMeters", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
@@ -234,7 +234,7 @@ test("kit: live work is the main thing at every size, and the article around it 
   const left = [...css.matchAll(/fit-content\((\d+)%\) minmax\(0, 1fr\) fit-content\((\d+)%\)/g)].map((m) => 100 - m[1] - m[2]);
   assert.deepEqual(left, [52, 44, 58, 31]);
   assert.match(css, /^\[id="[^"]+"\] > article > :first-child h2 \{ order: -1;/m, "the question is first at every size, never what has to be scrolled to");
-  assert.match(css, /@container \(min-width: 54rem\) \{[\s\S]* > :nth-child\(2\) \{ grid-area: 1 \/ 2 \/ -1 \/ 3; \}/, "on a wide page the work stands beside them at full height");
+  assert.match(css, /@container \(width >= 54rem\) \{[\s\S]* > :nth-child\(2\) \{ grid-area: 1 \/ 2 \/ -1 \/ 3; \}/, "on a wide page the work stands beside them at full height");
   // What approving does is the hint on a closed section: it is shown at every size, never hidden to save a line.
   assert.doesNotMatch(css, /text-caption \{[^}]*display: none/);
   assert.match(css, /^\[id="[^"]+"\] > article > :last-child \[aria-expanded="false"\] \.text-caption \{[^}]*-webkit-line-clamp: 2/m);

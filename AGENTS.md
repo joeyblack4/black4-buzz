@@ -2,11 +2,23 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-18
+Updated: 2026-12-21
 
 Read [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first. They
 cover what each plugin does, how builds and releases work, and the rules this
 repository keeps.
+
+## Naming & terminology
+
+- **Black 4 Core** (`ai.black4`, `plugins/black4/`): the customer-and-staff plugin
+  that everyone installs. Some views and actions inside Core are gated to
+  **staff only** based on the signed-in account's role.
+- **Black 4 Operations** (`ai.black4.staff`, formerly *Black 4 Staff*, live source
+  in private `joeyblack4/black4-buzz-staff`): Black 4's separate internal
+  operations plugin — **staff-only forever**, never for customers. Always call
+  this plugin **Black 4 Operations**, never "Black 4 Staff" or "the staff-only
+  plugin", so humans and agents never confuse it with staff-only permissions
+  inside Black 4 Core.
 
 ## Editing & building plugins
 

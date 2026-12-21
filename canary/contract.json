@@ -531,7 +531,7 @@
       }
     },
     "ai.black4.staff": {
-      "title": "Black 4 Staff",
+      "title": "Black 4 Operations",
       "dir": "plugins/staff",
       "inject": [
         "react",

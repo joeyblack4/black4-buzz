@@ -1054,7 +1054,7 @@ test("black4Staff.call allows Context MCP tools for Staff and still refuses non-
   assert.throws(() => staffBridge.call("delete_crm_contact", { id: "x" }), /unavailable/i);
 });
 
-test("Black 4 Staff moved: staff on the old Git copy get one card, and Update installs the private release", async (t) => {
+test("Black 4 Operations moved: staff on the old Git copy get one card, and Update installs the private release", async (t) => {
   const black4 = server({ kind: "staff", listed: ["whoami", "find_tools", "call_tool"] });
   const sha = "a".repeat(64);
   const releaseUrl = "https://api.black4.ai/api/v1/agent-hosts/buzz/staff-plugin/download/tok.sig/black4-staff.json";
@@ -1082,7 +1082,7 @@ test("Black 4 Staff moved: staff on the old Git copy get one card, and Update in
     },
   });
   await until(() => shown.length === 1, { what: "the moved card" });
-  assert.equal(shown[0].title, "Black 4 Staff moved");
+  assert.equal(shown[0].title, "Black 4 Operations moved");
   pick("move");
   await until(() => installs.length === 1, { what: "the install request" });
   assert.deepEqual({ ...installs[0] }, { id: "ai.black4.staff", url: releaseUrl, sha256: sha });

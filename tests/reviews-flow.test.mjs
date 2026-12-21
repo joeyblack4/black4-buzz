@@ -1632,7 +1632,7 @@ test("after a decision the next one is the same review's, then the same job's, a
 });
 
 test("an unshelved review is back at once: after an unchanged poll, while a poll runs, and in one customer's list", async (t) => {
-  for (const running of [false, true]) {
+  for (const [running, listing] of [[false, false], [true, false], [false, true]]) {
     let hold = null, reads = [];
     const a = await app(t, { stateful: true, reviews: { shelf: true, businesses: [{ businessId: "business-crumb", businessName: "Crumb & Co", decisions: 2 }, { businessId: "business-dune", businessName: "Dune Kites", decisions: 1 }] },
       queue: (value) => (a?.reviews.review.shelved ? { ...value, total: 0, listed: 0, reviews: [] } : value),
@@ -1658,13 +1658,21 @@ test("an unshelved review is back at once: after an unchanged poll, while a poll
     a.button(view, "Shelve whole review").props.onClick(); view = await settled(draw);
     assert.equal(lists(view), false, "shelved");
     if (running) { hold = []; a.button(view, "Refresh").props.onClick(); await settle(); await settle(); await settle(); assert.equal(hold.length, 1, "a poll is on its way"); }
+    let late = null;
+    if (listing) {
+      // The customer's own list is being read, and will answer with how things were before Unshelve.
+      const own = a.reviews.handle, held = [];
+      a.reviews.handle = (name, args) => { const answer = own(name, args); return name === "review_queue" && args?.businessId && late ? new Promise((resolve) => held.push(() => resolve(answer))) : answer; };
+      late = held; a.button(view, "Refresh").props.onClick(); view = await settled(draw); assert.equal(held.length, 1, "the customer's list is on its way");
+    }
     const before = reads.length;
     a.button(view, "Unshelve").props.onClick(); view = await settled(draw);
     if (running) {
       assert.equal(reads.length, before, "nothing sent on top of it");
-      const late = hold; hold = null; late[0](); view = await settled(draw);
+      const polls = hold; hold = null; polls[0](); view = await settled(draw);
       assert.equal(reads.length, before + 1, "exactly one more read after it");
     }
+    else if (listing) { const held = late; late = null; held[0](); view = await settled(draw); }
     else assert.equal(reads.at(-1), 304, "the server's queue is what this Buzz last read");
     assert.ok(lists(view), running ? "back though a poll was running" : "back though the server said nothing changed");
   }

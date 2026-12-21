@@ -1084,3 +1084,46 @@ test("Core opens its built-in Money Map only for staff with a named business gra
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
 });
+
+test("workspace links fit Buzz's small preview rail and keep their open and dismiss actions", async () => {
+  const sim = harness();
+  const previews = [], effects = [];
+  const SmallCard = () => null, dismiss = async () => {};
+  const title = "Campaign scorecard and revised targets for the rest of the quarter";
+  const ctx = { ...sim.ctx, effect() {}, pages: { register() {} }, panels: { register() {} },
+    conversation: { ui: { SmallCard }, registerLinkPreview(p) { previews.push(p); } },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useSyncExternalStore: (_, read) => read(), useState: value => [value, () => {}],
+      useEffect: fn => effects.push(fn), useReducer: () => [0, () => {}] } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => null, sections: { registerCard() {} },
+    call: async name => name === "list_businesses" ? { businesses: [a] }
+      : name === "get_business_context" ? { documents: [{ id: "note", title, path: "internal/plan.md" }] } : {} });
+  await tick();
+  let opened = 0;
+  const render = url => {
+    let card = previews.find(p => p.matches(url)).component({ url, dismiss, open() { opened++; return true; } });
+    while (card.type !== SmallCard && typeof card.type === "function") card = card.type(card.props);
+    assert.equal(card.type, SmallCard);
+    assert.equal(card.props.url, url);
+    assert.equal(card.props.dismiss, dismiss);
+    return card.props;
+  };
+  const base = "https://app.black4.ai/businesses/alpine";
+  const doc = base + "/context?doc=note";
+  assert.equal(render(doc).loading, true);
+  const cleanups = effects.splice(0).map(fn => fn());
+  await tick();
+  const loaded = render(doc);
+  assert.equal(loaded.title, title);
+  assert.equal(loaded.caption, "Staff only · alpine · Internal");
+  assert.equal(loaded.loading, false);
+  assert.equal(loaded.open(), true);
+  await loaded.action.props.onClick();
+  assert.equal(opened, 2);
+  for (const url of [base + "?zoom=jobs&item=job%3Aone", base + "?zoom=work&item=goal%3Agoals%2Fone.md",
+    "https://app.black4.ai/context?mode=new", "https://app.black4.ai/businesses/other/context?doc=note"]) {
+    assert.ok(render(url).caption);
+  }
+  for (const cleanup of cleanups) cleanup?.();
+  scope.dispose();
+});

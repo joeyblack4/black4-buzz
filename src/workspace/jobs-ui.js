@@ -2170,7 +2170,7 @@ function jobsScreens(React, store, helpers = {}) {
   }
 
   // ---- A Black 4 job or goal link in a conversation -----------------------------------
-  function WorkLinkCard({ url, onOpen }) {
+  function WorkLinkCard({ url, onOpen, preview }) {
     useWorkStore(React, store);
     const matched = workMatchUrl(url);
     const businessId = matched?.businessId ?? null;
@@ -2204,14 +2204,14 @@ function jobsScreens(React, store, helpers = {}) {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
     }
+    const project = job && workIsProject(job);
+    const glyph = project || matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar";
+    const loading = Boolean((state.loading && !data) || (missing && checked !== missing));
+    if (preview) return preview({ title, caption: subtitle, glyph, loading });
     return h(ui.MessageCard, { label: "Black 4" },
       h(ui.MessageRow, {
-        // The same picture the job has in the Jobs list.
-        avatar: h(ui.GlyphTile, job && workIsProject(job) ? { glyph: "sparkles", tone: "blue" }
-          : { glyph: matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar" }),
-        title,
-        subtitle,
-        loading: Boolean((state.loading && !data) || (missing && checked !== missing)),
+        avatar: h(ui.GlyphTile, { glyph, tone: project ? "blue" : undefined }),
+        title, subtitle, loading,
         onOpen,
         openLabel: "Open",
       }));

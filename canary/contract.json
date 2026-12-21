@@ -153,6 +153,8 @@
         "conversation.registerLinkPreview",
         "conversation.registerLinkPreview(0).component(0).url",
         "conversation.registerLinkPreview(0).component(0).open",
+        "conversation.registerLinkPreview(0).component(0).dismiss",
+        "conversation.ui.SmallCard",
         "conversation.ui.Markdown",
         "conversation.ui.Thread",
         "conversation.ui.DocumentEditor",

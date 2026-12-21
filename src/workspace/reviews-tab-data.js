@@ -118,5 +118,23 @@ function reviewsTabStore(call, { sync, changes = null } = {}) {
   };
 
 
-  return { load, stateOf, changed: (businessId) => changes?.(businessId, "reviews") ?? null, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+  // How each decided review ended. The list says how many decisions still need an agent, not which way they went.
+  const outcomes = new Map(); // "business|review|state" -> words, or null while it is read or when it can't say
+  const outcomeKey = (businessId, review) => `${businessId}|${review.id}|${review.latestVersion ?? ""}|${review.updatedAt ?? ""}|${review.pendingExecution ?? 0}`;
+  const readOutcome = async (businessId, review) => {
+    if (!businessId || !review?.id || Number(review.pendingDecisions ?? 0) > 0) return;
+    const key = outcomeKey(businessId, review);
+    if (outcomes.has(key)) return;
+    if (outcomes.size > 100) outcomes.clear();
+    outcomes.set(key, null);
+    try {
+      const raw = await call("open_review", { businessId, assetId: review.id }), data = panelUnwrap(raw);
+      if (raw?.isError || data?.kind !== "black4_review" || data.businessId !== businessId || data.assetId !== review.id) throw new Error("Couldn't read this review.");
+      outcomes.set(key, jobReviewOutcome(data.items));
+      emit();
+    } catch { outcomes.delete(key); } // asked again the next time it is shown
+  };
+  const outcomeOf = (businessId, review) => (review?.id ? outcomes.get(outcomeKey(businessId, review)) ?? null : null);
+
+  return { load, stateOf, readOutcome, outcomeOf, changed: (businessId) => changes?.(businessId, "reviews") ?? null, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
 }

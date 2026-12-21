@@ -38,6 +38,41 @@ function reviewJobProblems(detail) {
     .map((update) => ({ id: update.id, text: jobsNoteLine(update.body).line, at: update.createdAt ?? null, by: plain(update.agent ?? "", 80), threadUrl: update.threadUrl ?? null }));
 }
 
+/** What is known about open problems behind each of these decisions, read a few jobs at a time: `standing(entry)` is
+ * "clear", "blocked", "checking" or "unknown" (it couldn't be read), and `problem(entry)` the newest one. Only "clear"
+ * may be taken along by Select all: what couldn't be read is never called clear. */
+function reviewProblems({ jobs, jobDetails }) {
+  const settled = new Set(); // "business|asset" asked and answered, whatever the answer
+  const key = (entry) => `${entry.businessId}|${entry.assetId}|${entry.key}`;
+  const jobOf = (entry) => reviewJobOf(entry) ?? jobs.peek(entry.businessId, entry.assetId);
+  const detailOf = (entry) => { const job = jobOf(entry); return job ? jobDetails.peek(entry.businessId, job.id) : null; };
+  const problem = (entry) => reviewJobProblems(detailOf(entry))[0] ?? null;
+  return {
+    jobOf, problem,
+    standing(entry) {
+      if (problem(entry)) return "blocked";
+      if (detailOf(entry) || (!jobOf(entry) && jobs.knows(entry.businessId, entry.assetId))) return "clear";
+      return settled.has(key(entry)) ? "unknown" : "checking";
+    },
+    /** Reads what isn't known yet, calling `each` as answers come. */
+    async read(entries, each) {
+      const waiting = [...entries];
+      const work = async () => {
+        for (let entry = waiting.shift(); entry; entry = waiting.shift()) {
+          try {
+            const job = jobOf(entry) ?? await jobs.find(entry.businessId, entry.assetId);
+            if (job) await jobDetails.read(entry.businessId, job.id);
+          } catch { /* unknown, and said so */ }
+          settled.add(key(entry));
+          each?.();
+        }
+      };
+      await Promise.all([work(), work(), work(), work()]);
+    },
+    reset() { settled.clear(); },
+  };
+}
+
 /** The job's conversations, leaving out the one the review itself was sent from (the maker's line opens that).
  * `source`: the one the job was started from. It is often about something else by now, so it is quoted last. */
 function reviewJobTalk(detail, { businessId, jobId, threadId, session } = {}) {

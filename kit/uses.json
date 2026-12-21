@@ -366,6 +366,7 @@
     "--active-tab-width",
     "--affordance-danger",
     "--affordance-success",
+    "--affordance-warning",
     "--agent-artwork-blur",
     "--agent-artwork-grayscale",
     "--agent-artwork-opacity",
@@ -428,6 +429,7 @@
     "--text-secondary",
     "--text-standard",
     "--text-subtle",
+    "--text-warning",
     "--transform-origin",
     "--type-weight-medium"
   ],

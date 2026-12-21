@@ -68,7 +68,7 @@ test("kit: each part draws with Buzz's classes, and Pill draws Buzz's popup or t
     "Split", "Surface", "Avatar", "Byline", "Canvas", "CanvasImage", "ViewSwitch", "QuietLine", "Question", "Permits", "Article", "Layers", "LivePage",
     // Fleet / Command Center
     "StatusDot", "StatusBadge", "QuotaMeter", "QuotaMeters", "Kbd", "ActivityStrip", "AttentionLane", "DataTable", "CommandPalette", "CommandWorkspace", "RailRow",
-    "BackButton", "PanelFrame", "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());
+    "BackButton", "PanelFrame", "AvatarStack", "CommunityTile", "TileGrid", "AvatarCell", "LeftMeter", "LogoTile", "InitialTile", "CardNote", "Caution", "IconLabel", "ListSection", "ListRow", "ToneText", "CenteredScroll", "DotLabel"].sort());
   // A variant Buzz does not style draws the default, never an unstyled control.
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-variant"], "subtle");
   assert.equal(ui.Button({ variant: "glassy", size: "xl", shape: "round", children: "B" }).props["data-size"], "md");
@@ -232,7 +232,8 @@ test("kit: live work keeps its room in a short window, and the article around it
   assert.deepEqual([...css.matchAll(/^\s*(.*?) \{[^}]*overflow: auto/gm)].map((rule) => rule[1]), [`${own} > :first-child, ${own} > :last-child`]);
   // Whatever the heading and details hold, the work is left a share of every layout.
   const left = [...css.matchAll(/fit-content\((\d+)%\) minmax\(0, 1fr\) fit-content\((\d+)%\)/g)].map((m) => 100 - m[1] - m[2]);
-  assert.deepEqual(left, [30, 52, 44]);
+  assert.deepEqual(left, [30, 52, 44, 31]);
+  assert.match(css, /@container \(max-height: 30rem\) \{[\s\S]* h2 \{ order: -1;/, "in a short window the question is first, never what has to be scrolled to");
   assert.match(css, /@container \(max-height: 30rem\)/);
   assert.deepEqual(article.props.children.map((part) => part?.props?.children[0] ?? part), ["h", "work", "d"]);
 });

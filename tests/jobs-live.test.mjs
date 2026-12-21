@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobDeliversFact, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
-  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobDeliversFact, jobLatestWork, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
+const { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobDeliversFact, jobLatestWork, jobReviewOutcome, homeScreens, jobsScreens, reportsStore, reportsScreens } = new Function(["kit/buzz-ui.js", ...["home-model", "home-data", "reviews-tab-model", "reports-tab-model", "reports-tab-data", "reports-tab-ui", "context-model", "context-data", "home-ui", "job-edit-model", "job-edit-ui", "job-look-model", "jobs-ui"].map((name) => `src/workspace/${name}.js`)]
+  .map((path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/^import .*$/gm, "").replace(/^export /gm, "")).concat("const panelUnwrap = contextUnwrap; return { workStore, useWorkStore, workLiveReplies, workWorthQuoting, jobWorkedBy, jobOwnerName, jobWhyFacts, jobDeliversFact, jobLatestWork, jobReviewOutcome, homeScreens, jobsScreens, reportsStore, reportsScreens };").join("\n"))();
 const later = () => { let done; const wait = new Promise((resolve) => { done = resolve; }); return { wait, done }; };
 const goals = (...titles) => ({ businessId: "biz", goals: titles.map((title) => ({ id: title, path: `goals/${title}.md`, title, description: "A number", revision: 1, jobs: [] })), unlinkedJobs: [] });
 
@@ -393,10 +393,24 @@ test("a job's latest work is the newest thing it made, never something it only r
   assert.deepEqual([jobLatestWork({ report, reviews: [review()] })].map(({ kind, title, what, item }) => [kind, title, what, item.id]), [["review", "Publish the menu page", "Review", "v"]]);
   assert.equal(jobLatestWork({ report: { ...report, updatedAt: "2026-12-16T10:00:00Z" }, reviews: [review()] }).kind, "report");
   assert.equal(jobLatestWork({ reviews: [review({ pendingDecisions: 2 })] }).what, "Review, waiting for a decision");
-  assert.equal(jobLatestWork({ reviews: [review({ pendingExecution: 1 })] }).what, "Review, approved and not finished");
+  assert.equal(jobLatestWork({ reviews: [review({ pendingExecution: 1 })] }).what, "Review, decided and not finished", "the list doesn't say which way");
   assert.equal(jobLatestWork({ reviews: [review()], links: [link()] }).what, "Code change");
   for (const over of [{ kind: "doc" }, { kind: "link" }, { status: "closed" }, { url: "javascript:alert(1)" }]) assert.equal(jobLatestWork({ reviews: [review()], links: [link(over)] }).kind, "review", JSON.stringify(over));
   assert.equal(jobLatestWork({ links: [link({ kind: "doc", status: "shipped" })] }).what, "Shipped");
+});
+
+test("a decided review is worded by its own decisions, never approved when part of it was sent back", () => {
+  const item = (verdict, executionStatus = "pending", over = {}) => ({ decision: verdict ? { verdict, executionStatus } : null, ...over });
+  const says = (...items) => jobReviewOutcome(items);
+  assert.equal(says(item("approved", "completed"), item("changes_requested")), "Review, 1 approved, 1 sent back for changes");
+  assert.equal(says(item("approved", "completed"), item("approved"), item("changes_requested"), item("rejected")), "Review, 2 approved (1 not finished), 1 sent back for changes, 1 rejected");
+  assert.equal(says(item("approved"), item("changes_requested")), "Review, 1 approved (not finished), 1 sent back for changes");
+  assert.equal(says(item("approved"), item("approved", "completed")), "Review, approved and not finished");
+  assert.equal(says(item("approved", "completed")), "Review, approved and finished");
+  assert.equal(says(item("changes_requested")), "Review, sent back for changes");
+  assert.equal(says(item("rejected")), "Review, rejected");
+  assert.equal(says(item("approved"), item(null)), null, "something still waits"); assert.equal(says(), null); assert.equal(jobReviewOutcome(null), null);
+  assert.equal(says(item("changes_requested"), item(null, null, { withdrawn: { reason: "Replaced" } })), "Review, sent back for changes");
 });
 
 test("who did the last work, and who answers for it, are never mixed up", () => {

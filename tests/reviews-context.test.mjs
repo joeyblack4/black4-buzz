@@ -10,7 +10,7 @@ const answer = (value) => ({ content: [{ type: "text", text: JSON.stringify(valu
 const root = (c) => c.repeat(64);
 
 test("the review does not subscribe to or quote conversations on its job", () => {
-  const context = source.slice(source.indexOf("function JobContext("), source.indexOf("function OtherVersion("));
+  const context = source.slice(source.indexOf("function useCautions("), source.indexOf("function BeforeDeciding("));
   assert.match(context, /reviewJobProblems/);
   assert.doesNotMatch(context, /useWorkLiveReplies|reviewTalkSaid|Also said/);
 });

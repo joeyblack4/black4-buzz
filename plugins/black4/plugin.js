@@ -1740,15 +1740,20 @@ export function apply(ctx) {
     update({ waiting: Number.isFinite(total) ? Math.max(0, Math.trunc(total)) : null });
     if (queue?.kind === "black4_review_queue") onQueue(queue);
   };
+  // A refresh someone asked for (Unshelve, the Refresh button) is owed a whole answer that started after they asked:
+  // "nothing changed" is only about the server's queue, and the list here may have been changed since.
+  let queueAsked = 0;
+  let queueAnswered = 0;
   const pollQueue = async () => {
     if (stopped || state.status !== "connected" || queueFlight) return;
     const attempt = generation;
+    const asked = queueAsked;
     let unchanged = false;
     let queue = null;
     const flight = queueFlight = (async () => {
       try {
         const syncRes = await clientSync.get("/api/v1/client/queue", { timeoutMs: QUEUE_TIMEOUT_MS });
-        if (syncRes?.notModified) {
+        if (syncRes?.notModified && asked === queueAnswered) {
           unchanged = true;
           return;
         }
@@ -1770,7 +1775,10 @@ export function apply(ctx) {
     if (queueFlight === flight) queueFlight = null;
     if (attempt !== generation || stopped || state.status !== "connected") return;
     if (unchanged) onQuietQueue(); else noteQueue(queue);
+    if (queue) queueAnswered = asked;
     clearTimeout(queueTimer);
+    // Asked again while this one ran: one more read, however many asked.
+    if (queueAsked > asked) return void pollQueue();
     queueTimer = setTimeout(pollQueue, QUEUE_POLL_MS);
   };
 
@@ -2774,7 +2782,7 @@ export function apply(ctx) {
       return result;
     },
     queue: { subscribe: (listener) => { queueListeners.add(listener); return () => queueListeners.delete(listener); },
-      unchanged: (listener) => { quietListeners.add(listener); return () => quietListeners.delete(listener); }, refresh: () => { clearTimeout(queueTimer); void pollQueue(); } },
+      unchanged: (listener) => { quietListeners.add(listener); return () => quietListeners.delete(listener); }, refresh: () => { queueAsked += 1; clearTimeout(queueTimer); void pollQueue(); } },
     // The community open in Buzz (its relay's host), and word when it changes.
     community: {
       host: () => { try { return communityHost(ctx.relay?.snapshot?.()?.origin); } catch { return ""; } },
@@ -6570,12 +6578,15 @@ function buzzUi(React, { nativeSelect = false } = {}) {
    * bottom): a `status` line, then the actions. `stacked`: a field above.
    * A long status wraps in full and scrolls past a third of the window, so
    * the actions stay on screen. */
-  /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow. */
-  const DecisionBar = ({ status, stacked = false, roomy = false, children }) =>
+  /** `roomy`: the status is sentences to read before choosing, so it takes its own line before it gets narrow.
+   * `notice`: what could change the answer, on its own line right above the buttons. Never capped or scrolled: it is
+   * there to be read before the click. */
+  const DecisionBar = ({ status, notice, stacked = false, roomy = false, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": "Decision", style: { flex: "0 0 auto", display: "flex", flexDirection: stacked ? "column" : "row", flexWrap: "wrap",
         alignItems: stacked ? "stretch" : "center", justifyContent: "space-between", gap: "var(--space-2) var(--space-3)",
         padding: "var(--space-3) var(--space-panel-inset)", borderTop: "1px solid var(--border-standard)", background: "var(--surface-panel)", boxShadow: "var(--shadow-xs)" } },
       status ? h("div", { "aria-live": "polite", style: { minWidth: 0, flex: stacked ? undefined : roomy ? "1 1 22rem" : "1 1 8rem", maxBlockSize: "min(16rem, 34vh)", overflowY: "auto" } }, status) : null,
+      notice ? h("div", { role: "status", style: { flex: stacked ? undefined : "1 0 100%", minWidth: 0, display: "grid", gap: "var(--space-2)" } }, notice) : null,
       ...(children == null ? [] : [stacked ? h("div", { key: "actions", className: "grid gap-2" }, ...each(children))
         : h("div", { key: "actions", className: "flex flex-wrap items-center gap-2" }, ...each(children))]));
 
@@ -6876,7 +6887,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
   /** A short window (a small laptop, a panel under a tall bar): the question is set smaller and the closed sections
-   * share one line, so the work keeps the room they took. */
+   * share one line, so the work keeps the room they took. The question comes first there: it is never the part that has to be
+   * scrolled to. */
   const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`;
     return `${box} { container-type: size; flex: 1; min-height: 0; }
 ${box} > article { display: grid; grid-template-rows: fit-content(32%) minmax(0, 1fr) fit-content(38%); gap: var(--space-3); height: 100%; }
@@ -6884,10 +6896,13 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
 @container (max-height: 30rem) {
   ${box} > article { grid-template-rows: fit-content(28%) minmax(0, 1fr) fit-content(20%); gap: var(--space-2); }
   ${box} > article:has(> :last-child [aria-expanded="true"]) { grid-template-rows: fit-content(20%) minmax(0, 1fr) fit-content(36%); }
-  ${top} h2 { font-size: 0.9375rem; line-height: 1.3; }
+  ${top} h2 { order: -1; font-size: 0.9375rem; line-height: 1.3; }
   ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-3) !important; }
   ${end}:not(${open}) > * > * { flex: 1 1 8rem; min-width: 0; }
   ${end} [aria-expanded="false"] .text-caption { display: none; }
+}
+@container (max-height: 18rem) {
+  ${box} > article { grid-template-rows: fit-content(45%) minmax(0, 1fr) fit-content(24%); }
 }`; };
   /** A decision's heading, its work and its details. `fit`: live work fills what the other two leave. They are capped
    * and scroll within themselves, so the work keeps at least 30% of the height, and about half of a short one until a
@@ -8260,6 +8275,19 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
     return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
   };
 
+  /** What is wrong, right above the buttons it bears on, in Buzz's own warning colors and as few lines as it takes: it
+   * shares a narrow bar with the choice itself. Always in full. */
+  const Caution = ({ eyebrow, text, onOpen }) => {
+    const body = [
+      h("span", { key: "mark", "aria-hidden": true, style: { flex: "none", display: "grid", marginTop: "2px", color: "var(--text-warning)" } }, icon(ICON.alert, 16)),
+      h("span", { key: "words", style: { display: "grid", minWidth: 0, flex: 1 } },
+        h("span", { className: "text-caption", style: { fontWeight: 500, color: "var(--text-warning)" } }, eyebrow),
+        h("span", { className: "text-body-sm text-standard", style: { fontWeight: 500, overflowWrap: "anywhere" } }, text)),
+      onOpen ? h("span", { key: "go", "aria-hidden": true, style: { flex: "none", display: "grid", alignSelf: "center", color: "var(--text-warning)" } }, icon(ICON.right, 16)) : null];
+    const style = { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", width: "100%", minWidth: 0, padding: "var(--space-2) var(--space-3)", border: 0, borderRadius: "var(--radius-container)", background: "var(--affordance-warning)", color: "inherit", textAlign: "start", font: "inherit" };
+    return onOpen ? h("button", { type: "button", "data-buzz-ui": "", onClick: onOpen, style: { ...style, cursor: "pointer" } }, ...body) : h("div", { "data-buzz-ui": "", style }, ...body);
+  };
+
   /** Cards side by side: two beside a conversation, more when the page is wide. `min`: the narrowest a card reads well at. `fit`: a few cards fill the row. */
   const CardGrid = ({ label, min = "13rem", fit = false, children }) =>
     h("div", { role: "list", "aria-label": label, "data-buzz-ui": "", style: { display: "grid", gridTemplateColumns: `repeat(${fit ? "auto-fit" : "auto-fill"}, minmax(min(${min}, 100%), 1fr))`, gap: "var(--space-3)" } },
@@ -8409,7 +8437,7 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
         rows: points.map((row, i) => ({ id: i, cells: { day: h("span", { className: "text-body-sm text-standard" }, row.label), value: h("span", { className: `text-body-sm tabular-nums ${row.value === null ? "text-subtle" : "text-standard"}` }, row.value === null ? missing : text(row.value)) } })).reverse() })));
   };
 
-  return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
+  return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
     Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
@@ -8499,7 +8527,8 @@ const REVIEW_VERDICTS = Object.freeze(["approved", "changes_requested", "rejecte
 const REVIEWS_HOME = "https://app.black4.ai/reviews";
 
 /** A review link as a locator, never an authority: `{ kind: "queue",
- * businessId?, only? }` (`only`: just these reviews, as a message with several opens them) or `{ kind: "review", assetId, businessId?, itemKey?,
+ * businessId?, only?, picks? }` (`only`: just these reviews, as a message with several opens them; `picks`: which of their
+ * decisions it linked, `[{ assetId, itemKey }]`) or `{ kind: "review", assetId, businessId?, itemKey?,
  * version? }`, or null for anything but the Black 4 review surface. */
 function reviewLocator(target) {
   const safe = reviewUrl(target);
@@ -8509,7 +8538,9 @@ function reviewLocator(target) {
   const assetId = url.pathname.match(/^\/r\/([a-zA-Z0-9_-]+)/)?.[1];
   if (!assetId) {
     const only = [...new Set((url.searchParams.get("only") ?? "").split(",").filter((id) => /^[a-zA-Z0-9_-]{1,100}$/.test(id)))].slice(0, 50);
-    return { kind: "queue", ...(businessId ? { businessId } : {}), ...(only.length ? { only } : {}) };
+    const picks = url.searchParams.getAll("pick").map((pick) => /^([a-zA-Z0-9_-]{1,100})~(.{1,200})$/.exec(pick)).filter((pick) => pick && only.includes(pick[1])).slice(0, 50)
+      .map(([, id, itemKey]) => ({ assetId: id, itemKey }));
+    return { kind: "queue", ...(businessId ? { businessId } : {}), ...(only.length ? { only } : {}), ...(only.length && picks.length ? { picks } : {}) };
   }
   const version = Number(url.searchParams.get("v"));
   return { kind: "review", assetId, ...(businessId ? { businessId } : {}),
@@ -8517,8 +8548,36 @@ function reviewLocator(target) {
     ...(Number.isInteger(version) && version > 0 ? { version } : {}) };
 }
 
-/** The address of a panel listing just these reviews. The web's Reviews ignores `only`. */
-const reviewSetLink = (assetIds) => `${REVIEWS_HOME}?only=${[...new Set(assetIds)].slice(0, 50).map(encodeURIComponent).join(",")}`;
+/** The address of a panel listing just these decisions, `[{ assetId, itemKey? }]`. The web's Reviews ignores both. */
+const reviewSetLink = (decisions) => { const some = decisions.slice(0, 50);
+  return `${REVIEWS_HOME}?only=${[...new Set(some.map((entry) => entry.assetId))].map(encodeURIComponent).join(",")}${some.filter((entry) => entry.itemKey).map((entry) => `&pick=${encodeURIComponent(`${entry.assetId}~${entry.itemKey}`)}`).join("")}`; };
+
+/** Whether a message linked this very decision. */
+const reviewIsPicked = (picks, entry) => !!picks?.some((pick) => pick.assetId === entry.assetId && pick.itemKey === entry.key);
+/** A message's reviews with only the decisions it linked. A review it linked as a whole keeps all of its own. */
+function reviewPickedQueue(queue, picks) {
+  if (!queue || !picks?.length) return queue;
+  const reviews = (queue.reviews ?? []).map((review) => (picks.some((pick) => pick.assetId === review.assetId)
+    ? { ...review, items: (review.items ?? []).filter((item) => reviewIsPicked(picks, { assetId: review.assetId, key: item.key })) } : review)).filter((review) => review.items?.length);
+  const total = reviews.reduce((sum, review) => sum + review.items.length, 0);
+  return { ...queue, reviews, total, listed: total };
+}
+
+/** What a saved decision moves on to: the same review's next open decision, else the same job's next review, else
+ * nothing. Another job's work is never put on screen by itself, with its Approve where the last one was.
+ * `jobOf(entry)`: the job behind an entry; `done(id)`: already decided here. */
+function reviewAfter(review, item, order, { jobOf = reviewJobOf, done = () => false, assignee = REVIEW_ASSIGNEE_ALL } = {}) {
+  if (!review || !item) return null;
+  const at = review.items.findIndex((entry) => entry.key === item.key);
+  const idOf = (entry) => reviewItemId(review.businessId, review.assetId, entry.key);
+  // Under "Assigned to me" only what that list holds: a teammate's decision in the same review isn't yours to be shown.
+  const own = [...review.items.slice(at + 1), ...review.items.slice(0, Math.max(at, 0))].find((entry) => entry.decidable === true && !entry.decision
+    && !done(idOf(entry)) && (assignee !== REVIEW_ASSIGNEE_MINE || order.some((listed) => listed.id === idOf(entry))));
+  if (own) return { businessId: review.businessId, assetId: review.assetId, itemKey: own.key };
+  const job = jobOf({ businessId: review.businessId, assetId: review.assetId, job: item.job ?? review.job, origin: item.origin ?? review.origin })?.id;
+  const next = job ? order.find((entry) => entry.businessId === review.businessId && entry.assetId !== review.assetId && jobOf(entry)?.id === job && !done(entry.id)) : null;
+  return next ? { businessId: next.businessId, assetId: next.assetId, itemKey: next.key } : null;
+}
 
 /** The link for one item, with its business so it opens without a lookup. */
 function reviewLink({ assetId, businessId, itemKey, version } = {}) {
@@ -9138,6 +9197,8 @@ function reviewJobs(call, { now = () => Date.now(), keepMs = 60_000 } = {}) {
   return {
     note(businessId, assetId, job) { if (businessId && assetId && job?.id) of(businessId).jobs.set(assetId, { id: job.id, name: job.name || "Job" }); },
     peek: (businessId, assetId) => held.get(businessId)?.jobs.get(assetId) ?? null,
+    /** The list named this review, so no job there means it has none. */
+    knows: (businessId, assetId) => held.get(businessId)?.jobs.has(assetId) ?? false,
     async find(businessId, assetId) {
       const known = held, entry = of(businessId);
       if (entry.jobs.has(assetId)) return entry.jobs.get(assetId);
@@ -9533,7 +9594,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
     const scope = scopeOf(asked);
     const key = scopeKey(scope);
     if (key === WHOLE) return readQueue();
-    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null };
+    const known = scoped.get(key) ?? { scope, queue: null, error: null, flight: null, again: false };
     if (known.flight) return known.flight;
     const at = epoch;
     known.flight = (async () => {
@@ -9545,7 +9606,12 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         if (at === epoch) { known.queue = squared(data); known.error = null; }
         return data;
       } catch (error) { if (at === epoch) known.error = error; throw error; }
-      finally { known.flight = null; if (at === epoch) changed(); }
+      finally {
+        known.flight = null;
+        // The shelf changed while this was on its way, so it may be from before: once more.
+        if (at === epoch && known.again && scoped.get(key) === known) { known.again = false; readScoped(scope).catch(() => {}); }
+        if (at === epoch) changed();
+      }
     })();
     // A menu's answer makes room first: a business's own list is what its menus are read from.
     if (scoped.size >= 12 && !scoped.has(key)) scoped.delete(([...scoped].find(([, kept]) => Object.keys(kept.scope).some((part) => part !== "businessId")) ?? [...scoped][0])[0]);
@@ -9814,6 +9880,7 @@ function reviewData(call, { now = () => Date.now(), setTimer = (fn, ms) => setTi
         for (const known of scoped.values()) known.queue = withoutReview(known.queue);
       }
       shelfStates.delete(key);
+      for (const known of scoped.values()) if (known.flight) known.again = true;
       for (const listener of [...shelfListeners]) { try { listener({ businessId: review.businessId, assetId: review.assetId, shelved: !unshelve }); } catch {} }
       changed();
       open({ assetId: review.assetId, businessId: review.businessId }, { fresh: true }).catch(() => {});
@@ -10258,6 +10325,41 @@ function reviewJobProblems(detail) {
     .map((update) => ({ id: update.id, text: jobsNoteLine(update.body).line, at: update.createdAt ?? null, by: plain(update.agent ?? "", 80), threadUrl: update.threadUrl ?? null }));
 }
 
+/** What is known about open problems behind each of these decisions, read a few jobs at a time: `standing(entry)` is
+ * "clear", "blocked", "checking" or "unknown" (it couldn't be read), and `problem(entry)` the newest one. Only "clear"
+ * may be taken along by Select all: what couldn't be read is never called clear. */
+function reviewProblems({ jobs, jobDetails }) {
+  const settled = new Set(); // "business|asset" asked and answered, whatever the answer
+  const key = (entry) => `${entry.businessId}|${entry.assetId}|${entry.key}`;
+  const jobOf = (entry) => reviewJobOf(entry) ?? jobs.peek(entry.businessId, entry.assetId);
+  const detailOf = (entry) => { const job = jobOf(entry); return job ? jobDetails.peek(entry.businessId, job.id) : null; };
+  const problem = (entry) => reviewJobProblems(detailOf(entry))[0] ?? null;
+  return {
+    jobOf, problem,
+    standing(entry) {
+      if (problem(entry)) return "blocked";
+      if (detailOf(entry) || (!jobOf(entry) && jobs.knows(entry.businessId, entry.assetId))) return "clear";
+      return settled.has(key(entry)) ? "unknown" : "checking";
+    },
+    /** Reads what isn't known yet, calling `each` as answers come. */
+    async read(entries, each) {
+      const waiting = [...entries];
+      const work = async () => {
+        for (let entry = waiting.shift(); entry; entry = waiting.shift()) {
+          try {
+            const job = jobOf(entry) ?? await jobs.find(entry.businessId, entry.assetId);
+            if (job) await jobDetails.read(entry.businessId, job.id);
+          } catch { /* unknown, and said so */ }
+          settled.add(key(entry));
+          each?.();
+        }
+      };
+      await Promise.all([work(), work(), work(), work()]);
+    },
+    reset() { settled.clear(); },
+  };
+}
+
 /** The job's conversations, leaving out the one the review itself was sent from (the maker's line opens that).
  * `source`: the one the job was started from. It is often about something else by now, so it is quoted last. */
 function reviewJobTalk(detail, { businessId, jobId, threadId, session } = {}) {
@@ -10492,55 +10594,44 @@ function reviewScreens(React, store, bridge) {
     return h(CANVAS.fallback, { item });
   }
 
-  /** The job moved on after this was written: one line under the question, which must stay in view above a live page.
-   * The job's own page has its threads, files and Reviews. */
-  function NewerWork({ review }) {
-    const newer = reviewNewerWork(review, workAgo);
-    if (!newer) return null;
-    const open = bridge.openJob?.(review.businessId, newer.job.id);
-    return h(Actions, null,
-      h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
-      open ? h(Button, { size: "text", variant: "link", onClick: open }, "See the job") : null);
-  }
-  // Only show blockers recorded on the job. Other conversations can be unrelated to this decision.
-  function JobContext({ review, item, line = false, loud = false }) {
-    const job = useJob(review, item), jobId = job?.id ?? null, { businessId } = review;
+  /** What could change the answer, drawn right above Approve on every surface and never inside something that scrolls:
+   * an open problem on its job, newer work on that job, another version of the same thing. Null when there is nothing.
+   * Also there while the decision waits for Undo, for a problem that was read only after the click. */
+  function useCautions(review, item, onItem) {
+    const waiting = !!item?.decidable;
+    const job = useJob(review, item), jobId = waiting ? job?.id ?? null : null, { businessId } = review;
     const [, setTick] = React.useState(0);
     React.useEffect(() => {
       let live = true;
       if (jobId && bridge.jobDetails) void bridge.jobDetails.read(businessId, jobId).then(() => { if (live) setTick((n) => n + 1); });
       return () => { live = false; };
     }, [businessId, jobId, review.version]);
-    const session = bridge.session?.() ?? null;
-    const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null;
-    const threads = detail ? reviewJobTalk(detail, { businessId, jobId, session, threadId: item.threadId ?? item.origin?.threadId ?? null }) : [];
-    const problems = reviewJobProblems(detail);
-    if (!problems.length) return null;
-    const open = (thread) => bridge.openTalk?.(thread, { businessId, assetId: review.assetId, itemKey: item.key }) ?? null;
-    const [problem] = problems, where = problem?.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;
-    const openProblem = (where && open(where)) || job?.open || undefined;
-    if (line && !loud) {
-      const words = problem.text.length > 76 ? problem.text.slice(0, 75).trimEnd() + "…" : problem.text;
-      return h(Actions, null,
-        h(Chip, { glyph: "alert", tone: "amber", label: "Open problem" }),
-        openProblem ? h(Button, { size: "text", variant: "link", onClick: openProblem }, words) : Caption(words));
-    }
-    return h(ui.Callout, { tone: "attention", eyebrow: problems.length > 1 ? `${problems.length} open problems on this job` : "Open problem on this job", title: problem.text,
-      detail: [problem.by, workAgo(problem.at)].filter(Boolean).join(" · ") || undefined, onOpen: openProblem });
-  }
-  /** Versions of one thing waiting side by side in one review: which this is, and the way to the other. */
-  function OtherVersion({ review, item, onItem }) {
-    if (!item.decidable) return null;
+    if (!waiting) return null;
+    const out = [];
+    // Versions of one thing waiting side by side in one review: which this is, and the way to the other.
     const mine = reviewVersionOf(item, review.items.filter((entry) => entry.decidable));
-    if (!mine) return null;
-    const [other] = mine.others;
-    return h(Actions, null,
-      h(Chip, { glyph: "alert", tone: "amber", label: `Version ${mine.version}. Version ${other.version} is waiting too` }),
-      onItem ? h(Button, { size: "text", variant: "link", onClick: () => onItem(other.key) }, `See “${other.title}”`) : null);
+    if (mine) out.push(h(Actions, { key: "version" },
+      h(Chip, { glyph: "alert", tone: "amber", label: `Version ${mine.version}. Version ${mine.others[0].version} is waiting too` }),
+      onItem ? h(Button, { size: "text", variant: "link", title: `See “${mine.others[0].title}”`, onClick: () => onItem(mine.others[0].key) }, "See it") : null));
+    // The job moved on after this was written. The job's own page has its threads, files and Reviews.
+    const newer = reviewNewerWork(review, workAgo), seeJob = newer ? bridge.openJob?.(businessId, newer.job.id) : null;
+    if (newer) out.push(h(Actions, { key: "newer" },
+      h(Chip, { glyph: "alert", tone: "amber", label: newer.short }),
+      seeJob ? h(Button, { size: "text", variant: "link", onClick: seeJob }, "See the job") : null));
+    // Only blockers recorded on the job. Other conversations can be unrelated to this decision.
+    const detail = jobId ? bridge.jobDetails?.peek(businessId, jobId) ?? null : null, problems = reviewJobProblems(detail), [problem] = problems;
+    if (problem) {
+      const threads = reviewJobTalk(detail, { businessId, jobId, session: bridge.session?.() ?? null, threadId: item.threadId ?? item.origin?.threadId ?? null });
+      const where = problem.threadUrl ? threads.find((thread) => thread.url === problem.threadUrl) : null;
+      out.push(h(ui.Caution, { key: "problem", text: problem.text,
+        eyebrow: [problems.length > 1 ? `${problems.length} open problems on this job` : "Open problem on this job", problem.by, workAgo(problem.at)].filter(Boolean).join(" · "),
+        onOpen: (where && bridge.openTalk?.(where, { businessId, assetId: review.assetId, itemKey: item.key })) || job?.open || undefined }));
+    }
+    return out.length ? out : null;
   }
   /** Why now, the stake, and what each answer does: the same on every Review. `open`: shown without a click.
    * Once decided it is the reason it came up, closed, without the answers nobody gave. */
-  function BeforeDeciding({ review, item, open = false, context = false }) {
+  function BeforeDeciding({ review, item, open = false }) {
     const newer = item.decidable ? reviewNewerWork(review, workAgo) : null;
     const rows = [...(newer ? [["Since this was written", [newer.text, newer.latest ? `“${newer.latest}”` : ""].filter(Boolean).join(" ")]] : []), ...reviewBeforeDeciding(item)];
     const past = item.decision && !item.decision.withdrawn ? item.decision : null;
@@ -10548,8 +10639,7 @@ function reviewScreens(React, store, bridge) {
     return h(Disclosure, { key: past ? "decided" : "deciding", title: past ? "Why this came up" : "Before you decide", glyph: "decisions", defaultOpen: open && !past,
         // Closed, it still says what approving does.
         summary: past || !item.decidable ? undefined : `If you approve: ${rows.find(([title]) => title === "If you approve")[1]}` },
-      h(Stack, { gap: 3 }, context ? h(JobContext, { review, item }) : null,
-        h(Group, null, ...said.map(([title, description]) => h(Row, { key: title, title, description })))));
+      h(Group, null, ...said.map(([title, description]) => h(Row, { key: title, title, description }))));
   }
 
   /** Evidence, provenance and the pinned request: one closed disclosure. */
@@ -10613,9 +10703,11 @@ function reviewScreens(React, store, bridge) {
   const drafts = new Map();
   /** `hideTerms`: Before you decide is on screen beside the bar and holds the stake and what approving allows, so the
    * bar is only its buttons and the work gets the room.
+   * `onNext`: after a decision saved here with nothing left in its review or job, the way to the next one.
    * The bar at the bottom: Approve, Ask for changes, Reject; then Undo; then the receipt. */
-  function Decide({ review, item, onReload, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
+  function Decide({ review, item, onReload, onItem, onNext, autoFocus, compose, setCompose, onUnsaved, progress = null, hideDecidedStatus = false, hideTerms = false }) {
     useStore();
+    const notice = useCautions(review, item, onItem);
     const id = reviewItemId(review.businessId, review.assetId, item.key);
     const receipt = store.receipt(id);
     const draftKey = `${id}@${item.version}`;
@@ -10635,7 +10727,7 @@ function reviewScreens(React, store, bridge) {
     if (receipt?.state === "pending") {
       const left = Math.max(1, Math.ceil((receipt.deadline - Date.now()) / 1000));
       const words = { approved: "Approving", changes_requested: "Asking for changes", rejected: "Rejecting" }[receipt.verdict];
-      return h(DecisionBar, { status: Status(`${words} in ${left} s`) },
+      return h(DecisionBar, { status: Status(`${words} in ${left} s`), notice },
         h(Button, { key: "undo", variant: "outline", shape: "capsule", autoFocus: true, onClick: () => store.undo(id) }, "Undo"));
     }
     if (receipt?.state === "sending") return h(DecisionBar, { status: Status("Saving…") });
@@ -10677,6 +10769,7 @@ function reviewScreens(React, store, bridge) {
           // The agent's own report runs long and technical: one click away.
           follow?.note ? h(Disclosure, { key: id, title: "What the agent reported" }, Note(follow.note)) : null, shelfLine, shelfError) },
         decision?.feedback ? Caption(decision.feedback) : null,
+        onNext ? h(Button, { key: "next", variant: "outline", shape: "capsule", onClick: onNext }, "Next decision") : null,
         review.shelved ? shelfButton : null);
     }
     if (!store.canDecide(review, item)) {
@@ -10696,13 +10789,15 @@ function reviewScreens(React, store, bridge) {
           h(Button, { key: "cancel", variant: "outline", onClick: cancel }, "Cancel")));
     }
     const card = item.card ?? {};
+    // A warning takes their room: both are said in full under Before you decide, open right above the bar.
+    const terms = !hideTerms && !notice;
     const status = [progress ? h(ChipRow, null, h(Chip, { key: "saved", glyph: "circleCheck", tone: "good", label: progress.saved }), h(Chip, { key: "left", label: progress.left })) : null,
         // No stake and no facts: no line (the header already names the business).
-        !hideTerms && (card.stake?.text || card.facts?.length) ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
-        item.action && !hideTerms ? ui.Permits(item.action) : null,
+        terms && (card.stake?.text || card.facts?.length) ? h(QuietLine, { glyph: STAKE_GLYPH[card.stake?.kind] ?? null }, card.stake?.text || card.facts.join(" · ")) : null,
+        item.action && terms ? ui.Permits(item.action) : null,
         shelfLine,
         shelfError].filter(Boolean);
-    return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, roomy: !!item.action && !hideTerms },
+    return h(DecisionBar, { status: status.length ? h(Stack, { gap: 2 }, ...status) : null, notice, roomy: !!item.action && terms },
       h(Button, { key: "approve", variant: "prominent", shape: "capsule", autoFocus, "aria-keyshortcuts": "A", onClick: () => store.propose({ review, item, verdict: "approved" }) }, "Approve"),
       h(Button, { key: "changes", variant: "outline", shape: "capsule", "aria-keyshortcuts": "C", onClick: () => setCompose("changes_requested") }, "Ask for changes"),
       h(Button, { key: "reject", variant: "ghost", shape: "capsule", onClick: () => setCompose("rejected") }, "Reject"),
@@ -10793,7 +10888,7 @@ function reviewScreens(React, store, bridge) {
     }, [bar, isReport, review?.businessId, review?.assetId, review?.version]);
     const id = review && item ? reviewItemId(review.businessId, review.assetId, item.key) : null;
     const receipt = id ? store.receipt(id) : null;
-    // A saved decision moves on to the next waiting item by itself: only when
+    // A saved decision moves on by itself, only within its own review and job (`step.after`), and only when
     // this item's own decision saves while it is shown, never on arriving at an
     // item already decided.
     const shownAs = item ? `${id}@${item.version}` : null;
@@ -10802,8 +10897,8 @@ function reviewScreens(React, store, bridge) {
       const saved = receipt?.state === "saved";
       const was = savedRef.current;
       savedRef.current = { shownAs, saved };
-      if (saved && was.shownAs === shownAs && !was.saved && step?.next) {
-        const timer = setTimeout(() => { onSaved?.(id); step.next(); }, 900);
+      if (saved && was.shownAs === shownAs && !was.saved && step?.after?.(review, item)) {
+        const timer = setTimeout(() => { onSaved?.(id); step.after(review, item)?.(); }, 900);
         return () => clearTimeout(timer);
       }
       return undefined;
@@ -10871,14 +10966,11 @@ function reviewScreens(React, store, bridge) {
         among,
         Question(headline),
         // Its agent withdrew it (often for a newer one): the reason, so nobody wonders why there is nothing to press.
-        plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null,
-        !isReport && item.decidable ? h(OtherVersion, { review, item, onItem }) : null,
-        !isReport && item.decidable ? h(NewerWork, { review }) : null,
-        !isReport && item.decidable ? h(JobContext, { key: `context-${id}`, review, item, line: fit }) : null),
-      details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit, context: fit && item.decidable }) : null,
+        plain(item.withdrawn?.reason, 280) ? h(ui.Callout, { tone: "attention", eyebrow: ["Taken back by its agent", workAgo(item.withdrawn.at)].filter(Boolean).join(" · "), title: plain(item.withdrawn.reason, 280) }) : null),
+      details: h(Stack, { gap: 2 }, !isReport ? h(BeforeDeciding, { review, item, open: !fit }) : null,
         !isReport && bridge.Carrier ? h(bridge.Carrier, { review, decision: receipt?.decision ?? item.decision, stuck: !!followUpOf(review, item) }) : null, h(Details, { review, item })) },
       h(Work, { review, item, link: preview }));
-    return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
+    return wrap(review.businessName, body, bar ?? (isReport ? h(ReportBar, { review }) : h(Decide, { review, item, compose, setCompose, onUnsaved, onItem, onNext: receipt?.state === "saved" && !step?.after?.(review, item) ? step?.rest : null, hideTerms: fit, onReload: () => setRevision((n) => n + 1) })), fit);
   }
 
   /** Inline hero preview for a chat DecisionCard. Never mounts a native
@@ -11088,13 +11180,9 @@ function reviewScreens(React, store, bridge) {
         replaced ? Caption(replaced) : null,
         among,
         Title(headline),
-        !isReport ? h(OtherVersion, { review, item }) : null,
-        !isReport ? h(NewerWork, { review }) : null,
-        // Approve is right here, so what could change the answer is too.
-        !isReport && item.decidable ? h(JobContext, { key: `context-${id}`, review, item, line: true, loud: true }) : null,
         metaChips.length ? h(ChipRow, null, ...metaChips) : null),
       h(InlineWork, { review, item, open: onOpenFull }),
-      !isReport ? h(BeforeDeciding, { review, item, context: item.decidable }) : null,
+      !isReport ? h(BeforeDeciding, { review, item }) : null,
       h(Details, { review, item }));
   }
 
@@ -11192,8 +11280,8 @@ function reviewScreens(React, store, bridge) {
   }
 
   /** The decisions waiting, grouped by business. Selection is explicit.
-   * Approved work has its own list (`lane: "follow"`). */
-  function QueueList({ queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false }) {
+   * Approved work has its own list (`lane: "follow"`). `standing(entry)`: "blocked" where its job has an open problem. */
+  function QueueList({ standing, queue, selectedId, onOpen, picked, onPick, filter, onFilter, notes, goal = REVIEW_ALL_GOALS, goals, onGoal, job, jobs, onJob, label, labels, onLabel, assignee = REVIEW_ASSIGNEE_ALL, onAssignee, filters = true, lane = "decide", onLane, exact = false }) {
     useStore();
     const groups = reviewGroups(queue).filter((group) => !filter || group.businessId === filter)
       .map((group) => ({ ...group, items: group.items.filter((entry) => reviewServes(entry, goal) && reviewMatchesAssignee(entry, assignee)) })).filter((group) => group.items.length);
@@ -11219,7 +11307,7 @@ function reviewScreens(React, store, bridge) {
           // Under "Assigned to me" every row is yours; only a list of everyone's says whose each one is.
           const assigned = assignee === REVIEW_ASSIGNEE_MINE && entry.assignedToMe ? "" : reviewAssigneeLabel(entry);
           return h(SelectRow, { key: entry.id, title: row.title, subtitle: notes?.get(entry.id) || receiptWords(receipt) || row.line, meta: reviewAgeWords(entry.age),
-            chips: assigned || version ? [version ? { label: `Version ${version.version} of ${Math.max(version.version, version.others[0].version)}`, tone: "amber" } : null,
+            chips: assigned || version || standing?.(entry) === "blocked" ? [standing?.(entry) === "blocked" ? { label: "Open problem", glyph: "alert", tone: "amber" } : null, version ? { label: `Version ${version.version} of ${Math.max(version.version, version.others[0].version)}`, tone: "amber" } : null,
               assigned ? { label: assigned, glyph: "people", tone: entry.assignedToMe ? "blue" : undefined } : null].filter(Boolean) : undefined,
             avatar: rowTile(row),
             // The queue's own picture only: one that came with an opened review would push the rows below it down.
@@ -12398,6 +12486,7 @@ function reviewsPart(ctx, bridge, services = {}) {
   const businessNames = new Map();
   const jobs = reviewJobs(bridge.call);
   const jobDetails = reviewJobDetails(bridge.call);
+  const problems = reviewProblems({ jobs, jobDetails });
   const relayNow = () => { try { return (services.relay ?? service("relay"))()?.snapshot?.() ?? null; } catch { return null; } };
   /** Opens one of a job's conversations with the review kept beside it; null where this Buzz can't open it. */
   const openTalk = (thread, { assetId, itemKey }) => {
@@ -12460,10 +12549,11 @@ function reviewsPart(ctx, bridge, services = {}) {
   // business, one for what is chosen. Until that one arrives, what is loaded is
   // narrowed by each review's own goals; a job or label waits for its answer,
   // so a list never shows (or approves) work from outside it.
-  const worked = (businessId, assignee = view.assignee, only = null) => {
+  const worked = (businessId, assignee = view.assignee, only = null, linked = null) => {
     // Named reviews are the whole list: no menu narrows them, and the business's queue never stands in for them.
+    // Of those, only the decisions the message linked (`linked`).
     if (only) {
-      const scope = { only }, queue = store.scopedQueue(scope), error = queue ? null : store.scopedError(scope);
+      const scope = { only }, queue = reviewPickedQueue(store.scopedQueue(scope), linked), error = queue ? null : store.scopedError(scope);
       return { choices: { goals: null, jobs: null, labels: null }, goal: REVIEW_ALL_GOALS, job: REVIEW_ANY, label: REVIEW_ANY, scope, queue, waiting: !queue, error, exact: !!queue,
         order: queue ? reviewShown(queue) : [] };
     }
@@ -12488,8 +12578,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     return { choices, goal, job, label, scope, queue, waiting, error: waiting ? store.scopedError(scope) : null, exact: !!exact, order: queue ? reviewShown(queue, { businessId, goal, assignee }) : [] };
   };
   /** Asks for the answers `worked` reads, while a surface shows them. */
-  const useWorked = (businessId, connected, assignee = view.assignee, only = null) => {
-    const work = worked(businessId, assignee, only);
+  const useWorked = (businessId, connected, assignee = view.assignee, only = null, linked = null) => {
+    const work = worked(businessId, assignee, only, linked);
     React.useEffect(() => {
       if (!connected) return;
       if (only) { store.readScoped(work.scope).catch(() => {}); return; }
@@ -12527,10 +12617,11 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   /** Next, previous and the position for `entry`, in what the filters show.
    * On the Follow-up list (`lane: "follow"`) an item there steps through that
-   * list; a decision left open still steps to the next decision. */
-  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null, pastEntries = []) {
+   * list; a decision left open still steps to the next decision. `after(review, item)`: what opens the decision a saved
+   * one moves on to by itself, null when its review and job have none left. */
+  function useStepping(entry, setEntry, businessId = null, assignee = view.assignee, lane = "decide", only = null, pastEntries = [], linked = null) {
     useStore();
-    const work = worked(businessId, assignee, only);
+    const work = worked(businessId, assignee, only, linked);
     const follow = lane === "follow" ? reviewFollowUps(work.queue, { businessId, goal: work.goal, assignee }) : null;
     // Follow-up and the past lists step through themselves.
     const laneOrder = follow ? [...follow.stuck.entries, ...follow.open.entries] : reviewIsPast(lane) ? pastEntries : [];
@@ -12542,7 +12633,24 @@ function reviewsPart(ctx, bridge, services = {}) {
     const upcoming = step.next ? { businessId: step.next.businessId, assetId: step.next.assetId, itemKey: step.next.key } : null;
     // Out of as many as the tab counts: the server lists only the first of a long queue.
     const total = order === work.order && assignee === REVIEW_ASSIGNEE_ALL && work.exact ? Math.max(work.queue?.total ?? 0, order.length) : order.length;
-    return { position: step.found ? step.index + 1 : 0, total, next: go(step.next), previous: go(step.previous), upcoming };
+    const after = (review, item) => {
+      const target = reviewAfter(review, item, work.order, { jobOf: problems.jobOf, assignee: only ? REVIEW_ASSIGNEE_ALL : assignee,
+        done: (id) => ["pending", "sending", "saved"].includes(store.receipt(id)?.state) });
+      return target ? () => setEntry(target) : null;
+    };
+    // Whatever still waits, when asked for: the next one, else the first (the last in the list was decided before the others).
+    const rest = go(step.next ?? work.order.find((candidate) => candidate.assetId !== entry?.assetId || candidate.key !== entry?.itemKey));
+    return { position: step.found ? step.index + 1 : 0, total, next: go(step.next), previous: go(step.previous), upcoming, after, rest };
+  }
+
+  /** Reads the open problems behind `entries` while a surface shows them. */
+  function useProblems(entries, connected) {
+    const [, setTick] = React.useState(0), wanted = entries.map((entry) => entry.id).join(" ");
+    React.useEffect(() => {
+      let live = true;
+      if (connected && entries.length) void problems.read(entries, () => { if (live) setTick((n) => n + 1); });
+      return () => { live = false; };
+    }, [wanted, connected]);
   }
 
   /** A queue read on demand, for surfaces opened before the badge's first read. */
@@ -12559,8 +12667,10 @@ function reviewsPart(ctx, bridge, services = {}) {
 
   /** Deciding several at once, the same in the page and the side panel: what is picked, Approve N and Reject N (one
    * reason for all), their countdown and Undo. `bar` takes the place of the open item's own decision bar: one Approve
-   * on screen, never two. `clear` drops the picks, as any change of what is listed does. */
-  function usePicks(order) {
+   * on screen, never two. `clear` drops the picks, as any change of what is listed does.
+   * `linked`: the decisions a message named, which is all Select all may take, and of those only the ones whose job is
+   * known to have no open problem. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
+  function usePicks(order, connected, { all = false, linked = null } = {}) {
     const [picked, setPicked] = React.useState(() => new Set());
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
@@ -12569,7 +12679,13 @@ function reviewsPart(ctx, bridge, services = {}) {
     const clear = () => { setPicked(new Set()); setBulkReject(null); };
     // Picks that left the queue (decided) drop out of the selection.
     const live = new Set([...picked].filter((id) => order.some((entry) => entry.id === id)));
-    const pickAll = () => setPicked(new Set(order.map((entry) => entry.id)));
+    const chosen = order.filter((entry) => live.has(entry.id));
+    useProblems(all ? order : chosen, connected);
+    const named = order.filter((entry) => reviewIsPicked(linked, entry)), of = (standing) => named.filter((entry) => problems.standing(entry) === standing);
+    const sound = of("clear"), checking = of("checking").length;
+    const left = { blocked: of("blocked").length, unknown: of("unknown").length, unnamed: order.length - named.length };
+    const pickAll = () => setPicked((now) => new Set([...now, ...sound.map((entry) => entry.id)]));
+    const every = { ready: !checking && sound.some((entry) => !live.has(entry.id)), checking: checking > 0, left };
     const pick = (id, value) => setPicked((now) => { const next = new Set(now); if (value) next.add(id); else next.delete(id); return next; });
     const pending = (bulk?.ids ?? []).map((id) => store.receipt(id)).filter((receipt) => receipt?.state === "pending");
     const [, tick] = React.useState(0);
@@ -12588,9 +12704,16 @@ function reviewsPart(ctx, bridge, services = {}) {
     const undoAll = () => { for (const receipt of pending) store.undo(receipt.id); };
     const words = bulk?.verdict === "rejected" ? { doing: "Rejecting", done: "rejected" } : { doing: "Approving", done: "approved" };
     const notes = new Map((bulk?.refused ?? []).map((id) => [id, `Can't be ${words.done} here: open it to see why`]));
+    // What Approve N would take along: each open problem in full, right above it, and still there while Undo is.
+    const taking = pending.length ? order.filter((entry) => pending.some((receipt) => receipt.id === entry.id)) : chosen;
+    const wrong = taking.filter((entry) => problems.standing(entry) === "blocked"), unread = taking.filter((entry) => problems.standing(entry) === "unknown").length;
+    const notice = wrong.length || unread ? h(ui.Stack, { gap: 2 },
+      ...wrong.slice(0, 3).map((entry) => h(ui.Caution, { key: entry.id, eyebrow: `Open problem · ${entry.title}`, text: problems.problem(entry).text })),
+      wrong.length > 3 ? ui.Line(`${wrong.length - 3} more of these have an open problem.`) : null,
+      unread ? ui.Caption(`${unread} of these couldn't be checked for open problems.`) : null) : null;
     let bulkBar = null;
     if (pending.length) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Status(`${words.doing} ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((receipt) => receipt.deadline)) - Date.now()) / 1000))} s`) },
+      bulkBar = h(ui.DecisionBar, { notice, status: ui.Status(`${words.doing} ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((receipt) => receipt.deadline)) - Date.now()) / 1000))} s`) },
         h(ui.Button, { key: "undo", variant: "outline", autoFocus: true, onClick: undoAll }, "Undo"));
     } else if (bulk?.refused?.length && !live.size) {
       bulkBar = h(ui.DecisionBar, { status: ui.Line(`${bulk.refused.length} couldn't be ${words.done} here.`) },
@@ -12604,12 +12727,12 @@ function reviewsPart(ctx, bridge, services = {}) {
           h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`) },
+      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice },
         h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved", onClick: () => void decideAll("approved") }, `Approve ${live.size}`),
         h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => setBulkReject("") }, `Reject ${live.size}`),
         h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
     }
-    return { live, pick, pickAll, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
+    return { live, pick, pickAll, every, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
   }
 
   // ---- the dock page: the list beside the item, as Activity -------------------
@@ -12680,7 +12803,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     };
     // The first waiting item is open from the start: one less click per session.
     const work = useWorked(current.filter, link.status === "connected", current.assignee);
-    const picks = usePicks(work.order);
+    const picks = usePicks(work.order, link.status === "connected");
     const { live, pick, notes, bar: bulkBar } = picks;
     useReviewRoute(registerCommands, locked, showing ? current.entry : null, lane, unsaved || picks.editing);
     const first = work.order[0];
@@ -12727,7 +12850,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       message: "Could not load decisions.", retry: () => store.readScoped({ businessId: locked }).catch(() => {}) });
     else if (!queue) list = h(ui.Skeleton, { layout: "list" });
     else if (work.waiting) list = narrowing(work);
-    else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
+    else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: openEntry,
       selectedId: !current.entry ? null : lane === "follow" ? reviewItemId(current.entry.businessId, current.entry.assetId, current.entry.itemKey)
         : here.found ? order[here.index].id : null,
       picked: live, onPick: pick, notes, filter: current.filter, onFilter, ...menusOf(work, onNarrow), assignee: current.assignee, onAssignee, filters: false, exact: work.exact });
@@ -12770,6 +12893,12 @@ function reviewsPart(ctx, bridge, services = {}) {
       h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }));
   }
 
+  /** What Select all leaves for you to pick yourself, and why. Null: it takes everything. */
+  const leftOut = ({ blocked, unknown, unnamed }) => {
+    const why = [blocked ? `${blocked} with an open problem` : "", unknown ? `${unknown} that couldn't be checked for open problems` : "", unnamed ? `${unnamed} this message didn't link by itself` : ""].filter(Boolean);
+    return why.length ? ui.Caption(`Select all leaves out ${why.join(", and ")}. Open ${blocked + unknown + unnamed === 1 ? "it" : "each"} to decide.`) : null;
+  };
+
   // ---- the side panel: one item, stepping through the queue -------------------
   function ReviewPanel({ target, workspaceBusiness, params, registerCommands }) {
     const locator = reviewLocator(target);
@@ -12779,6 +12908,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const filter = workspaceBusiness?.businessId ?? chosen;
     // A message with several reviews opens just those, until the person asks for everything.
     const [only, setOnly] = React.useState(locator?.only ?? null);
+    const [linked, setLinked] = React.useState(locator?.picks ?? null);
     const [lane, setLane] = React.useState(laneOf(params?.lane));
     const [unsaved, setUnsaved] = React.useState(false);
     React.useEffect(() => {
@@ -12786,6 +12916,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       setEntry(next?.kind === "review" ? next : null);
       if (next?.kind === "queue") setFilter(next.businessId ?? view.filter);
       setOnly(next?.only ?? null);
+      setLinked(next?.picks ?? null);
     }, [target]);
     const current = useView();
     const assignee = current.assignee;
@@ -12800,9 +12931,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const { link, queue: fullQueue, error, retry } = useQueue();
     const queue = workspaceBusiness ? store.scopedQueue({ businessId: filter }) : fullQueue;
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
-    const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries);
-    const work = useWorked(filter, link.status === "connected", assignee, only);
-    const picks = usePicks(work.order);
+    const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
+    const work = useWorked(filter, link.status === "connected", assignee, only, linked);
+    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked });
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.
     const relist = (change) => (value) => { picks.clear(); change(value); };
@@ -12818,14 +12949,14 @@ function reviewsPart(ctx, bridge, services = {}) {
       else if (pastList.on) list = h(ui.Stack, { gap: 4 }, h(PastFilters, { lane, filters: current.past, onFilters: (next) => setView({ past: next }) }),
         h(PastList, { lane, pastList, filters: current.past, onFilters: (next) => setView({ past: next }), selected: entry,
           onOpen: (chosen) => setEntry({ businessId: chosen.businessId, assetId: chosen.assetId, itemKey: chosen.key }) }));
-      else if (only) list = work.waiting ? narrowing(work) : h(QueueList, { queue: work.queue, onOpen: setEntry, filters: false, picked: picks.live, onPick: picks.pick, notes: picks.notes });
+      else if (only) list = work.waiting ? narrowing(work) : h(QueueList, { standing: problems.standing, queue: work.queue, onOpen: setEntry, filters: false, picked: picks.live, onPick: picks.pick, notes: picks.notes });
       else if (error && !queue) list = h(ui.Failure, { message: plain(error.message, 300), retry, retryLabel: "Try again" });
       else if (!queue && workspaceBusiness && store.scopedError({ businessId: filter })) list = h(ui.Failure, {
         message: "Could not load decisions.", retry: () => store.readScoped({ businessId: filter }).catch(() => {}) });
       else if (!queue) list = h(ui.Skeleton, { layout: "list" });
       else if (work.waiting) list = h(ui.Stack, { gap: 4 }, h(QueueFilters, { queue, filter, onFilter: workspaceBusiness ? null : relist(setFilter), counting: true,
         ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })) }), narrowing(work));
-      else list = h(QueueList, { queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact });
+      else list = h(QueueList, { standing: problems.standing, queue: work.queue ?? queue, lane, onLane, onOpen: setEntry, filter, onFilter: workspaceBusiness ? null : relist(setFilter), ...menusOf(work, onNarrow), assignee, onAssignee: relist((next) => setView({ assignee: next })), picked: picks.live, onPick: picks.pick, notes: picks.notes, exact: work.exact });
       // The whole queue's total, else the server's total for what is shown.
       const waiting = (only || assignee === REVIEW_ASSIGNEE_ALL) && work.exact ? work.queue?.total : work.order.length;
       const follow = reviewFollowUps(work.queue ?? queue, { businessId: filter, goal: work.goal, assignee }).total;
@@ -12834,8 +12965,9 @@ function reviewsPart(ctx, bridge, services = {}) {
         actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
         h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
           only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
-            work.order.length > 1 && picks.live.size < work.order.length ? h(ui.Button, { key: "every", size: "sm", variant: "outline", onClick: picks.pickAll }, "Select all") : null,
+            work.order.length > 1 && (picks.every.ready || picks.every.checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: picks.every.checking, onClick: picks.pickAll }, "Select all") : null,
             h(ui.Button, { key: "all", size: "sm", variant: "ghost", onClick: () => { picks.clear(); setOnly(null); } }, "Show every review")) : null,
+          only && link.status === "connected" && work.order.length > 1 && !picks.every.checking ? leftOut(picks.every.left) : null,
           !only && link.status === "connected" && queue ? h(QueueLanes, { lane, onLane, waiting: waiting ?? 0, follow, counting: work.waiting, past: !!filter }) : null, list)));
     }
     surface = { next: step.next, previous: step.previous };
@@ -12983,7 +13115,8 @@ function reviewsPart(ctx, bridge, services = {}) {
       const cached = locator?.assetId ? store.peek(locator) : null;
       return !(cached && reviewIsReport(cached, reviewInlineItem(cached, locator?.itemKey)));
     });
-    const together = reviewSetLink(decisionUrls.map((url) => reviewLocator(url).assetId));
+    // Each by its own decision, so a review with more of them never brings along one this message didn't link.
+    const together = reviewSetLink(decisionUrls.map((url) => { const { locator, item } = known(url); return { assetId: locator.assetId, itemKey: item?.key ?? locator.itemKey }; }));
     return h(ui.Stack, { gap: 2 },
       decisionUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${decisionUrls.length} decisions` }, h(ui.MessageRow, {
         avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${decisionUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
@@ -13112,6 +13245,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       carry.reset();
       jobs.reset();
       jobDetails.reset();
+      problems.reset();
       lastOpen.clear();
       selections.clear();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
@@ -23111,7 +23245,7 @@ export function jobWhyFacts({ why = "", asked = null, words = "", place = "", as
  * Other links may be what the job reads, not what it made, so they count only once marked shipped. Null: none yet. */
 export function jobLatestWork({ report = null, reviews = [], links = [] } = {}) {
   const at = (iso) => Date.parse(iso ?? "") || 0;
-  const of = (review) => (Number(review.pendingDecisions ?? 0) > 0 ? "Review, waiting for a decision" : Number(review.pendingExecution ?? 0) > 0 ? "Review, approved and not finished" : "Review");
+  const of = (review) => (Number(review.pendingDecisions ?? 0) > 0 ? "Review, waiting for a decision" : Number(review.pendingExecution ?? 0) > 0 ? "Review, decided and not finished" : "Review");
   const code = (link) => ["pr", "mr"].includes(link.kind) && link.status !== "closed";
   const made = [
     report ? { kind: "report", item: report, title: report.title || "Untitled report", what: "Report", at: at(report.updatedAt) } : null,
@@ -23120,6 +23254,20 @@ export function jobLatestWork({ report = null, reviews = [], links = [] } = {}) 
       .map((link) => ({ kind: "link", item: link, title: link.label, what: code(link) ? "Code change" : "Shipped", at: at(link.updatedAt) })),
   ].filter(Boolean);
   return made.sort((a, b) => b.at - a.at)[0] ?? null;
+}
+
+/** How a decided review ended, from its own decisions: a review can be part approved and part sent back. Null while
+ * anything waits, or when its decisions don't say. */
+export function jobReviewOutcome(items) {
+  const live = (Array.isArray(items) ? items : []).filter((item) => item && item.withdrawn !== true && !item.withdrawn?.reason && !item.decision?.withdrawn);
+  if (!live.length || live.some((item) => !item.decision?.verdict)) return null;
+  const of = (verdict) => live.filter((item) => item.decision.verdict === verdict);
+  const approved = of("approved"), back = of("changes_requested").length, rejected = of("rejected").length;
+  const open = approved.filter((item) => !["completed", "not_applicable"].includes(item.decision.executionStatus)).length;
+  if (approved.length === live.length) return `Review, approved${open ? " and not finished" : " and finished"}`;
+  if (back === live.length) return "Review, sent back for changes";
+  if (rejected === live.length) return "Review, rejected";
+  return `Review, ${[approved.length ? `${approved.length} approved${open ? ` (${open === approved.length ? "" : `${open} `}not finished)` : ""}` : "", back ? `${back} sent back for changes` : "", rejected ? `${rejected} rejected` : ""].filter(Boolean).join(", ")}`;
 }
 
 /** The person who answers for a job: its reviewer, else whoever set it up. */
@@ -26324,6 +26472,10 @@ function jobsScreens(React, store, helpers = {}) {
     const decidedReviews = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) === 0 && Number(rev.pendingExecution ?? 0) === 0);
     const reports = job ? reportsLatestForJob(outputs.reports, job.id) : { latest: null, count: 0, unread: 0 };
     const latest = reports.latest;
+    const newest = outputs.loading ? null : jobLatestWork({ report: latest, reviews: jobRev.items, links });
+    const decided = newest?.kind === "review" && !(Number(newest.item.pendingDecisions ?? 0) > 0) ? newest.item : null;
+    React.useEffect(() => { if (decided) void reviewsStore?.readOutcome?.(businessId, decided); }, [businessId, decided?.id, decided?.latestVersion, decided?.updatedAt, decided?.pendingExecution]);
+    const newestWhat = (decided && reviewsStore?.outcomeOf?.(businessId, decided)) || newest?.what;
 
     // Resolve and deduplicate Buzz threads (prefers titled entries, drops duplicate keys
     // and untitled channel-root stubs when specific threads exist in that channel).
@@ -26826,7 +26978,6 @@ function jobsScreens(React, store, helpers = {}) {
       }
       openExternal?.(item.url);
     };
-    const newest = outputs.loading ? null : jobLatestWork({ report: latest, reviews: jobRev.items, links });
     const openNewest = !newest ? undefined : newest.kind === "report" ? () => openReportItem(newest.item) : newest.kind === "review" ? () => openReview(newest.item)
       : openExternal ? () => openReferenceLink(newest.item) : undefined;
     const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
@@ -26845,7 +26996,7 @@ function jobsScreens(React, store, helpers = {}) {
         : { label: "Done by", value: "No agent has worked on it yet" },
       // What it made last, in one click (Rocha, 2026-12-16). Always a line, so nothing below moves when the answer comes.
       { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
-        note: newest ? [newest.what, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
+        note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
       // One click from the top: finding the latest conversation is what most people open a job for.
       talk ? { label: "Last talk", value: talk.title || talk.label, note: [threadSubtitle(talk), threadWhen(talk)].filter(Boolean).join(" · ") || undefined,
         onOpen: openChannel || openChannelBesidePanel ? () => openThreadOrEmbed(talk) : openExternal && talk.url ? () => openExternal(talk.url) : undefined } : null,
@@ -31616,7 +31767,25 @@ function reviewsTabStore(call, { sync, changes = null } = {}) {
   };
 
 
-  return { load, stateOf, changed: (businessId) => changes?.(businessId, "reviews") ?? null, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+  // How each decided review ended. The list says how many decisions still need an agent, not which way they went.
+  const outcomes = new Map(); // "business|review|state" -> words, or null while it is read or when it can't say
+  const outcomeKey = (businessId, review) => `${businessId}|${review.id}|${review.latestVersion ?? ""}|${review.updatedAt ?? ""}|${review.pendingExecution ?? 0}`;
+  const readOutcome = async (businessId, review) => {
+    if (!businessId || !review?.id || Number(review.pendingDecisions ?? 0) > 0) return;
+    const key = outcomeKey(businessId, review);
+    if (outcomes.has(key)) return;
+    if (outcomes.size > 100) outcomes.clear();
+    outcomes.set(key, null);
+    try {
+      const raw = await call("open_review", { businessId, assetId: review.id }), data = panelUnwrap(raw);
+      if (raw?.isError || data?.kind !== "black4_review" || data.businessId !== businessId || data.assetId !== review.id) throw new Error("Couldn't read this review.");
+      outcomes.set(key, jobReviewOutcome(data.items));
+      emit();
+    } catch { outcomes.delete(key); } // asked again the next time it is shown
+  };
+  const outcomeOf = (businessId, review) => (review?.id ? outcomes.get(outcomeKey(businessId, review)) ?? null : null);
+
+  return { load, stateOf, readOutcome, outcomeOf, changed: (businessId) => changes?.(businessId, "reviews") ?? null, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
 }
 
 // ---- Black 4 Reports: what jobs tell you, apart from the Reviews you decide ----

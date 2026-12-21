@@ -28011,7 +28011,7 @@ function jobsScreens(React, store, helpers = {}) {
   }
 
   // ---- A Black 4 job or goal link in a conversation -----------------------------------
-  function WorkLinkCard({ url, onOpen }) {
+  function WorkLinkCard({ url, onOpen, preview }) {
     useWorkStore(React, store);
     const matched = workMatchUrl(url);
     const businessId = matched?.businessId ?? null;
@@ -28045,14 +28045,14 @@ function jobsScreens(React, store, helpers = {}) {
       title = "Skills";
       subtitle = "Which skill folders this business's agents get";
     }
+    const project = job && workIsProject(job);
+    const glyph = project || matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar";
+    const loading = Boolean((state.loading && !data) || (missing && checked !== missing));
+    if (preview) return preview({ title, caption: subtitle, glyph, loading });
     return h(ui.MessageCard, { label: "Black 4" },
       h(ui.MessageRow, {
-        // The same picture the job has in the Jobs list.
-        avatar: h(ui.GlyphTile, job && workIsProject(job) ? { glyph: "sparkles", tone: "blue" }
-          : { glyph: matched.params?.view === "skills" ? "sparkles" : isJob ? "clock" : "radar" }),
-        title,
-        subtitle,
-        loading: Boolean((state.loading && !data) || (missing && checked !== missing)),
+        avatar: h(ui.GlyphTile, { glyph, tone: project ? "blue" : undefined }),
+        title, subtitle, loading,
         onOpen,
         openLabel: "Open",
       }));
@@ -31622,7 +31622,7 @@ function contextScreens(React, store, helpers = {}) {
   }
 
   // ---- Rich In-Chat Link Card -------------------------------------------------
-  function ContextLinkCard({ url, onOpenPanel }) {
+  function ContextLinkCard({ url, onOpenPanel, preview }) {
     useStoreTick();
     const [failed, setFailed] = React.useState(false);
     const visit = async () => {
@@ -31643,15 +31643,19 @@ function contextScreens(React, store, helpers = {}) {
     const found = docRef ? contextFindDoc(biz?.documents ?? [], docRef) : null;
     const bizName = helpers.businessName || biz?.business?.name || "Black 4";
     const title = found?.title || (docRef ? "Context document" : bizName + " Context");
+    // Keep the audience first in the caption. A badge beside the title can
+    // squeeze it out entirely when Buzz also shows the remove control.
     const subtitle = found
-      ? [bizName, contextDocGroup(found), contextIsInternal(found) ? "Staff only" : null].filter(Boolean).join(" · ")
+      ? [contextIsInternal(found) ? "Staff only" : null, bizName, contextDocGroup(found)].filter(Boolean).join(" · ")
       : docRef ? bizName : "Browse existing documents";
+    const loading = Boolean(docRef && !found && (!biz || biz.loading));
+    if (preview) return preview({ title, glyph: "bulb", loading, visit,
+      caption: failed ? "Couldn't open the side panel. Try again." : subtitle });
 
     return h(ui.MessageCard, { label: "Black 4 Context" },
       h(ui.MessageRow, {
         avatar: h(ui.GlyphTile, { glyph: "bulb", tone: "blue" }),
-        title, subtitle,
-        loading: Boolean(docRef && !found && (!biz || biz.loading)),
+        title, subtitle, loading,
         onOpen: visit,
         onActivate: visit,
         activateLabel: `Open ${title} in side panel`,
@@ -40656,7 +40660,20 @@ export function installWorkspace(ctx, options) {
       }, [s, choice, url, viewer, title]);
       return h("span", { ref: marker }, title || labels[ref.tab]);
     }
-    function ItemPreview({ s, url, open, tab }) {
+    // Buzz clips link previews to a fixed rail. Its SmallCard reserves one
+    // line each for title and caption, even while a document is loading.
+    const SmallCard = ctx.conversation.ui?.SmallCard;
+    function smallPreview(url, open, dismiss) {
+      if (!SmallCard) return null;
+      return ({ title, caption, glyph, loading, visit = open }) => h(SmallCard, {
+        url, title, caption, loading, dismiss,
+        icon: glyph ? h(ui.Glyph, { name: glyph, size: 20 }) : undefined,
+        // The host needs a synchronous answer even when opening beside chat is async.
+        open: () => visit() !== false,
+        action: h(ui.Button, { size: "sm", variant: "outline", onClick: () => visit() }, "Open"),
+      });
+    }
+    function ItemPreview({ s, url, open, tab, preview }) {
       const res = resources(s);
       const { work, context } = res;
       React.useEffect(() => {
@@ -40674,22 +40691,24 @@ export function installWorkspace(ctx, options) {
         return store.subscribe(saveTitle);
       }, [s, url, tab]);
       const Card = tab === "context" ? res.contextLinkCard(s.current.name) : res.workLinkCard();
-      return h(Card, { url, onOpen: () => open(), onOpenPanel: () => open() });
+      return h(Card, { url, onOpen: open, onOpenPanel: open, preview });
     }
-    ctx.conversation.registerLinkPreview({ ...reference, component: function BusinessLink({ url, open }) {
+    ctx.conversation.registerLinkPreview({ ...reference, component: function BusinessLink({ url, open, dismiss }) {
       const s = useScope(), ref = workspaceChatTarget(url);
       if (!ref) return null;
       const visit = () => openCard(url, open);
+      const preview = smallPreview(url, visit, dismiss);
       if (s.current?.businessId === ref.business && scope.valid(s) && workspaceCanSee(s.account, ref.business)) {
-        return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab });
+        return h(ItemPreview, { key: s.id, s, url, open: visit, tab: ref.tab, preview });
       }
       const choice = s.choices.find(b => b.businessId === ref.business);
       const viewer = ctx.relay?.snapshot?.()?.viewer;
       const allowed = viewer && choice && scope.valid(s) && workspaceCanSee(s.account, ref.business);
+      const title = allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab];
+      const subtitle = choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open");
+      if (preview) return preview({ title, caption: subtitle, loading: s.loading });
       return h(ui.MessageCard, { label: "Black 4" }, h(ui.MessageRow, {
-        title: allowed ? h(PickerTitle, { s, choice, url, viewer }) : labels[ref.tab], loading: s.loading,
-        subtitle: choice?.name || (s.account ? "Open in the matching community" : "Connect to Black 4 to open"),
-        openLabel: "Open", onOpen: visit,
+        title, subtitle, loading: s.loading, openLabel: "Open", onOpen: visit,
       }));
     } });
     ctx.conversation.registerLink?.({
@@ -40698,14 +40717,17 @@ export function installWorkspace(ctx, options) {
     });
     ctx.conversation.registerLinkPreview({
       id: "context-new", title: "Context", order: -10, matches: isNewContext,
-      component: function AddContextCard({ open }) {
+      component: function AddContextCard({ open, dismiss }) {
         const s = useScope();
+        const title = s.current ? workspaceHeading(s) + " Context" : "Context";
+        const subtitle = "To add a document or a file, ask an agent in this chat.";
+        const visit = () => openCard(newContext, open);
+        const preview = smallPreview(newContext, visit, dismiss);
+        if (preview) return preview({ title, caption: subtitle, glyph: "bulb" });
         return h(ui.MessageCard, { label: "Context" },
           h(ui.MessageRow, {
             avatar: h(ui.GlyphTile, { glyph: "bulb" }),
-            title: s.current ? workspaceHeading(s) + " Context" : "Context",
-            subtitle: "To add a document or a file, ask an agent in this chat.",
-            onOpen: () => openCard(newContext, open), openLabel: "Open",
+            title, subtitle, onOpen: visit, openLabel: "Open",
           }));
       },
     });

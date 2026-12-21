@@ -1751,7 +1751,7 @@ function contextScreens(React, store, helpers = {}) {
   }
 
   // ---- Rich In-Chat Link Card -------------------------------------------------
-  function ContextLinkCard({ url, onOpenPanel }) {
+  function ContextLinkCard({ url, onOpenPanel, preview }) {
     useStoreTick();
     const [failed, setFailed] = React.useState(false);
     const visit = async () => {
@@ -1772,15 +1772,19 @@ function contextScreens(React, store, helpers = {}) {
     const found = docRef ? contextFindDoc(biz?.documents ?? [], docRef) : null;
     const bizName = helpers.businessName || biz?.business?.name || "Black 4";
     const title = found?.title || (docRef ? "Context document" : bizName + " Context");
+    // Keep the audience first in the caption. A badge beside the title can
+    // squeeze it out entirely when Buzz also shows the remove control.
     const subtitle = found
-      ? [bizName, contextDocGroup(found), contextIsInternal(found) ? "Staff only" : null].filter(Boolean).join(" · ")
+      ? [contextIsInternal(found) ? "Staff only" : null, bizName, contextDocGroup(found)].filter(Boolean).join(" · ")
       : docRef ? bizName : "Browse existing documents";
+    const loading = Boolean(docRef && !found && (!biz || biz.loading));
+    if (preview) return preview({ title, glyph: "bulb", loading, visit,
+      caption: failed ? "Couldn't open the side panel. Try again." : subtitle });
 
     return h(ui.MessageCard, { label: "Black 4 Context" },
       h(ui.MessageRow, {
         avatar: h(ui.GlyphTile, { glyph: "bulb", tone: "blue" }),
-        title, subtitle,
-        loading: Boolean(docRef && !found && (!biz || biz.loading)),
+        title, subtitle, loading,
         onOpen: visit,
         onActivate: visit,
         activateLabel: `Open ${title} in side panel`,

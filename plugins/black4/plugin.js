@@ -11145,7 +11145,7 @@ function reviewScreens(React, store, bridge) {
   /** Buzz-native decision card rendered inside a chat message for pending
    * decisions only: already-approved, rejected, changes-requested, shelved, or
    * superseded items render nothing in chat (their inline link chip still opens
-   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed.
+   * Reviews on click). Multiple pending decisions share a numbered group.
    * A collapsed card opens beside the chat (`openBeside`); Full view goes
    * straight to the page (Joey, 2026-12-15). */
   /** `grouped`: it is one of a message's decisions, under their card. `bar`: "picking" while some of them are ticked, so
@@ -12526,8 +12526,8 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
-/** Start inline chat review cards collapsed when a message carries this many or more review links. */
-const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
+/** Keep a stack of reports folded without collapsing a decision beside them. */
+const INLINE_REPORT_COLLAPSE_THRESHOLD = 3;
 /** How long a message's decisions wait for each other before the ones that are in show as a group. */
 const REVIEW_GROUP_WAIT_MS = 1500;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
@@ -13392,7 +13392,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     // The decisions that waited when they were first seen here, and how the other cards started: deciding one never
     // changes another's number, opens another or takes the group apart.
     const kept = React.useRef({ for: null }), words = urls.join(" ");
-    if (kept.current.for !== words) kept.current = { for: words, waited: new Set(), collapsed: null };
+    if (kept.current.for !== words) kept.current = { for: words, waited: new Set(), reportsCollapsed: null };
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
     if (!connected) return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
     const queued = (locator) => reviewOrder(store.queue).some((entry) => entry.assetId === locator?.assetId && (!locator.itemKey || entry.key === locator.itemKey));
@@ -13401,16 +13401,17 @@ function reviewsPart(ctx, bridge, services = {}) {
     if (!ready) return urls.some(waits) ? h(ui.MessageCard, { label: "Loading Black 4 decisions" }, h(ui.MessageRow, { title: label, loading: true })) : null;
     const { waited } = kept.current, isReport = (url) => { const { cached, item } = linkNow(url); return !!item && reviewIsReport(cached, item); };
     const idOf = (url) => linkNow(url).id;
-    const links = urls.length > 1 ? urls.flatMap((url) => linkEach(url, waited)) : urls;
+    // One link can cover several decisions. Expand whole reviews before counting distinct pending items.
+    const links = urls.flatMap((url) => linkEach(url, waited));
     for (const url of links) if (waits(url) && !isReport(url)) waited.add(url);
-    const group = urls.length > 1 ? reviewOncePerDecision(links.filter((url) => waited.has(url) && !isReport(url) && !(linkNow(url).cached && !linkNow(url).item)), idOf) : [];
+    const group = reviewOncePerDecision(links.filter((url) => waited.has(url) && !isReport(url) && !(linkNow(url).cached && !linkNow(url).item)), idOf);
     const grouped = group.length > 1, inGroup = new Set(group.map((url) => idOf(url) ?? url));
     const cards = reviewOncePerDecision((grouped ? links : urls).filter((url) => {
       const { locator, cached, item, done } = linkNow(url);
       if (!locator?.assetId || (grouped && inGroup.has(idOf(url) ?? url))) return false;
       return item ? !done : !cached || reviewLinkMissing(cached, locator.itemKey);
     }), idOf);
-    kept.current.collapsed ??= cards.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
+    kept.current.reportsCollapsed ??= cards.filter(isReport).length >= INLINE_REPORT_COLLAPSE_THRESHOLD;
     const grouping = grouped && group.some((url) => !linkNow(url).done);
     if (!cards.length && !grouping) return null;
     // Only a key written in this message names a decision, and its version. The one a card shows for a review linked as a
@@ -13421,7 +13422,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       ...cards.map((url) => h(InlineReviewCard, {
       key: url,
       url,
-      defaultCollapsed: kept.current.collapsed,
+      defaultCollapsed: kept.current.reportsCollapsed && isReport(url),
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
       openBeside: () => openBeside(url, open),

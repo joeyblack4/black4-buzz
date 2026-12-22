@@ -16,7 +16,7 @@ const hex = (c) => c.repeat(64), origin = "wss://larkfield.example", viewer = he
 const thread = (rootId = hex("a"), channelId = "sales") => ({ communityOrigin: origin, channelId, rootId });
 const source = (kind, ref, over = {}) => ({ kind, ref, at, open: true, private: false, url: null, ...over });
 const row = (id, over = {}) => ({ id, thread: thread(), title: null, goalPath: null, jobId: null, pin: null, pinnedMode: "default", statusLine: null, nextStep: null, state: "waiting", proactive: false, sources: [source("mention", hex("1"))], updatedAt: at, ...over });
-const settings = { buzz: { mutedChannels: [] }, goalOrder: [], pulse: { tools: [], everyMinutes: 60 }, routes: [], pinned: { on: false, mode: "check_in", hour: 8, timezone: "America/Los_Angeles" }, runner: { jobId: null }, sharing: { teammates: false }, done: { autoClear: true, offerNote: true } };
+const settings = { buzz: { mutedChannels: [] }, goalOrder: [], pulse: { tools: [], everyMinutes: 60 }, routes: [], pinned: { on: false, mode: "check_in", hour: 8, timezone: "America/Los_Angeles" }, prioritize: { on: false, cadence: "morning" }, runner: { jobId: null }, sharing: { teammates: false }, done: { autoClear: true, offerNote: true } };
 const inboxItem = (over = {}) => ({ id: "i", channelId: "sales", rootId: hex("a"), messageId: hex("1"), latestMessageId: hex("2"), authorId: hex("b"), unreadCount: 0,
   messages: [{ id: hex("1"), createdAt: seconds, mentioned: true }, { id: hex("2"), createdAt: seconds + 5, mentioned: false }], ...over });
 const queue = (items, count = items.length) => ({ kind: "black4_review_queue", businesses: [{ businessId: "larkfield", decisions: count }],
@@ -829,4 +829,27 @@ test("an agent's answer shows on a job that has no row of its own", async () => 
   made.poke(); await made.run();
   const text = await page.text();
   assert.match(text, /Ada: Nudge received/); assert.doesNotMatch(text, /Agent asked/);
+});
+
+test("prioritizing makes the same private job, keeps the goal order on screen, and saves how often", async () => {
+  const { store, named } = rig([row("r", { impact: "high", impactReason: "Holds up the spring launch" })], { made: { job: { id: "sw_check" } } }); await store.load("larkfield");
+  const { page } = screen(store);
+  assert.match(await page.text(), /High impact/);
+  await page.click("Work settings");
+  assert.doesNotMatch(await page.text(), /How often/);
+  await toggle(page, "Prioritize Work automatically");
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { prioritize: { on: true, cadence: "morning" }, goalOrder: ["goals/growth.md"], runner: { jobId: "sw_check" } });
+  await page.choose("How often to prioritize", "Twice a day"); await tick();
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { prioritize: { on: true, cadence: "twice_daily" } });
+  await toggle(page, "Gmail");
+  assert.equal(named("create_standing_work").length, 1, "one job does both");
+  await toggle(page, "Prioritize Work automatically");
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { prioritize: { on: false, cadence: "twice_daily" } });
+});
+
+test("within a goal, what the person's own run judged comes before the rest, and pins stay", () => {
+  const goals = { goals: [{ path: "g/a", title: "A", jobs: [] }] }, of = (id, over) => row(id, { thread: thread(id.padEnd(64, "0")), goalPath: "g/a", ...over });
+  const groups = myWorkGroups({ rows: [of("low", { impact: "low", sources: [source("review", "rv/x")] }), of("plain"), of("high", { impact: "high" }), of("pin", { pin: 0, impact: "low" })], data: goals, now });
+  const sorted = myWorkSort(groups, "impact", () => 1, goals.goals);
+  assert.deepEqual([sorted.waiting, sorted.pinned].map((list) => list.map((item) => item.id)), [["high", "plain", "low"], ["pin"]]);
 });

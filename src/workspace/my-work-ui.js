@@ -2,6 +2,7 @@
 
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const MY_WORK_CHECKS = { slack: "Direct messages and mentions you haven't answered.", gmail: "Emails that ask you something and that you haven't answered." };
+const MY_WORK_CADENCES = [{ id: "morning", label: "Every morning" }, { id: "twice_daily", label: "Twice a day" }, { id: "every_2h", label: "Every 2 hours" }];
 const MY_WORK_MODE_TAGS = { check_in: "Daily", next_step: "Auto" };
 /** One line per item or the whole card: kept on this computer. */
 const MY_WORK_DENSITY = "ai.black4.work-density";
@@ -23,7 +24,8 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const paths = goals.map((goal) => goal.path);
     // Goals this list doesn't have now keep their place after the ones it does.
     const moveGoal = (path, by) => { const next = myWorkMove(paths, path, by); if (next) void act.settings({ goalOrder: [...next, ...settings.goalOrder.filter((other) => !paths.includes(other))].slice(0, 100) }); };
-    const mode = settings.pinned?.mode ?? "check_in";
+    const mode = settings.pinned?.mode ?? "check_in", stopped = ["paused", "done"].includes(checkJob?.status) ? checkJob.id : null;
+    const reread = (saving) => void saving.then(() => goalsStore.loadGoals(businessId, { force: true })).catch(() => {});
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Work settings", navigation: h(ui.BackButton, { label: "Work", onClick: close }) }) },
       h(ui.PanelBody, { narrow: true },
         ui.Caption("Changes save as you make them, and follow you to your other computers."),
@@ -41,7 +43,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
                 : ui.Note("No channel by that name.")))),
         settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
           h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
-            disabled: state.toolBusy === true, onCheckedChange: (on) => void act.tool(kind, on, ["paused", "done"].includes(checkJob?.status) ? checkJob.id : null).then(() => goalsStore.loadGoals(businessId, { force: true })).catch(() => {}) }))),
+            disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.tool(kind, on, stopped)) }))),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
           settings.pulse.tools.length ? ui.Note(myWorkChecked(checkJob)) : null) : null,
         h(ui.Section, { title: "Pinned threads and jobs" },
@@ -51,6 +53,12 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
             trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
               options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null),
+        settings.prioritize && settings.runner && goals.length ? h(ui.Section, { title: "Priorities" },
+          h(ui.Group, null, h(ui.SwitchRow, { label: "Prioritize Work automatically", description: "Your own Claude judges what matters most for your goals, in their order. It never moves pins, marks anything done or replies.",
+            checked: settings.prioritize.on, disabled: state.toolBusy === true, onCheckedChange: (on) => reread(act.prioritize(on, stopped, paths)) }),
+            settings.prioritize.on ? h(ui.Row, { title: "How often", trailing: h(ui.Popup, { label: "How often to prioritize", value: settings.prioritize.cadence, options: MY_WORK_CADENCES,
+              onChange: (cadence) => void act.settings({ prioritize: { ...settings.prioritize, cadence } }) }) }) : null),
+          settings.prioritize.on ? ui.Note(`Sort by Goal impact to see it. ${myWorkChecked(checkJob)}`) : null) : null,
         // Shown once Black 4 can keep the order.
         settings.goalOrder && goals.length > 1 ? h(ui.Section, { title: "Goal order" },
           ui.Note("Most important first. Sorting Work by goal impact follows this order."),
@@ -190,7 +198,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
       const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
       const chips = [ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
-        row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null, item.job ? { label: "Job", title: (item.asks ?? item.job).name } : null,
+        row?.impact === "high" ? { label: "High impact", title: row.impactReason ?? "Judged by your own Claude" } : null, row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null, item.job ? { label: "Job", title: (item.asks ?? item.job).name } : null,
         ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread && !myWorkTools(row).length ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },

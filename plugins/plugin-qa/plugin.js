@@ -1890,8 +1890,9 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
 
   /** One Buzz-native Kanban or triage card: crisp hairline border, blue border when
    * selected, dashed treatment for `variant="private"`, optional `eyebrow`,
-   * 3-line summary, pill `meta`, and non-nested `trailing` action. */
-  const BoardCard = ({ title, eyebrow, summary, meta, trailing, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
+   * 3-line summary, pill `meta`, and non-nested `trailing` action. `whole`: the
+   * summary wraps in full. `onKeyDown` hears keys pressed anywhere on the card. */
+  const BoardCard = ({ title, eyebrow, summary, meta, trailing, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
     const isPrivate = variant === "private";
     const cardBorder = selected
       ? `1.5px solid ${BRICK_BLUE}`
@@ -1903,7 +1904,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
       : "var(--surface-panel)";
     const titleColor = isPrivate ? `color-mix(in srgb, ${TINT.violet} 74%, var(--text-standard))` : undefined;
     return h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? `2px solid ${BRICK_BLUE}` : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
-        draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop },
+        draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop, onKeyDown },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { background: cardBg, borderRadius: "var(--radius-container)", border: cardBorder,
             boxShadow: selected ? "var(--shadow-sm)" : undefined, overflow: "hidden" } },
@@ -1918,7 +1919,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
                   isPrivate ? icon(ICON.alert, 13, { style: { flex: "none" } }) : null,
                   title),
                 summary ? h("span", { className: "text-body-sm text-subtle",
-                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", lineHeight: 1.42 } }, summary) : null,
+                  style: { overflowWrap: "anywhere", lineHeight: 1.42, ...(whole ? {} : { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" }) } }, summary) : null,
                 meta ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "0.1875rem", gap: "0.375rem" } }, ...each(meta)) : null))),
           trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlockStart: "0.625rem", paddingInlineEnd: "0.625rem" } }, ...each(trailing)) : null)));
   };

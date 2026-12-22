@@ -151,7 +151,7 @@ test("a job's long notes are one line each until opened, and its reviews are nam
   assert.doesNotMatch(now, /run_id|##|\*\*/, "no raw note on the page");
   // One closed line on the job: Reviews is where they are decided.
   assert.match(now, /Reviews 1 to decide · 1 not finished/);
-  assert.match(now, /Latest work Publish the menu Review, waiting for a decision/);
+  assert.match(now, /Open review Publish the menu Waiting for a decision/);
   assert.equal(now.match(/Publish the menu|Restore the redirect|Old titles/g).length, 1, "only the newest is named before Reviews is opened");
   press(view.draw(), "Reviews");
   now = words(view.draw());
@@ -334,4 +334,57 @@ test("a job says its review was partly sent back, not that it was approved, and 
   assert.match(words(view.draw()), /Win back phone orders.*Review, 1 approved, 1 sent back for changes/);
   await reviewsStore.readOutcome("biz-back", row);
   assert.deepEqual(asked, [["open_review", { businessId: "biz-back", assetId: "rv_1" }]]);
+});
+
+for (const compact of [true, false]) {
+  test(`Jobs counts a waiting job once and keeps its run status (${compact ? "panel" : "page"})`, () => {
+    const businessId = `bakery-${compact}`;
+    const jobs = [job("bread", "recurring"), job("menu", "project"), job("stock", "recurring", { health: "late" }), job("plain", "project")];
+    // Server counts include Reviews beyond the first page of cards.
+    const queue = { businessId, truncated: true, reviews: [], jobs: [{ id: "bread", reviews: 2 }, { id: "menu", reviews: 1 },
+      { id: "stock", reviews: 1 }, { id: "plain", reviews: 0 }] };
+    const reviewQueue = { subscribe: () => () => {}, scopedQueue: () => queue, readScoped: async () => queue };
+    const view = screen(jobs, { businessId, compact, helpers: { reviewQueue } });
+    const data = { goals: [{ jobs }], unlinkedJobs: [jobs[0]] };
+    assert.equal(jobsAttention(businessId, data, queue), 3);
+    assert.match(words(view.draw()), /Needs attention 3 .*Running late.*1 review pending.*Job menu.*1 review pending.*Job bread.*2 reviews pending.*Ongoing Job plain/);
+    press(view.draw(), "Recurring");
+    assert.doesNotMatch(words(view.draw()), /Job menu/);
+    queue.jobs = [];
+    assert.equal(jobsAttention(businessId, data, queue), 1);
+    assert.match(words(view.draw()), /Needs attention 1 .*Recurring Job bread/);
+    queue.businessId = "elsewhere";
+    queue.jobs = [{ id: "bread", reviews: 2 }];
+    assert.doesNotMatch(words(view.draw()), /reviews pending/);
+    assert.equal(jobsAttention(businessId, data, queue), 1);
+  });
+}
+
+test("a waiting Review stays directly reachable above newer work and opens the right asset", () => {
+  const menu = job("menu", "project");
+  const review = (id, title, pendingDecisions, day) => ({ id, title, pendingDecisions, job: { id: menu.id }, updatedAt: `2026-12-${day}T00:00:00Z` });
+  const reviews = [review("a", "Confirm prices", 3, 10), review("b", "New packaging", 0, 11),
+    { ...review("c", "Old prices", 1, 12), voided: true }, { ...review("d", "Stock report", 1, 13), kind: "report" }];
+  const view = screen([menu], { params: { job: menu.id }, reviews, details: { menu: { job: menu, links: [], threads: [], updates: [], runs: [] } } });
+  assert.match(words(view.draw()), /Open review Confirm prices 3 decisions pending.*Latest work New packaging/);
+  press(view.draw(), "Confirm prices");
+  assert.deepEqual(view.opened, ["a"]);
+  reviews[0].pendingDecisions = 0;
+  assert.doesNotMatch(words(view.draw()), /Waiting for a decision|decisions pending/);
+});
+
+test("the direct link prioritizes a decision in this viewer's queue, and survives a newer report", () => {
+  const sweep = job("daily", "recurring");
+  const row = (id, title, pendingDecisions, day) => ({ id, title, pendingDecisions, job: { id: sweep.id }, updatedAt: `2026-12-${day}T00:00:00Z` });
+  const reviews = [row("other", "Holiday hours", 1, 15), row("mine", "Weekend prices", 1, 10)];
+  const report = { ...row("report", "Sales report", 0, 18), kind: "report" };
+  const view = screen([sweep], { businessId: "shop", params: { job: sweep.id }, reviews, details: { daily: { job: sweep } },
+    helpers: { reviewQueue: { subscribe: () => () => {}, scopedQueue: () => ({ businessId: "shop", reviews: [{ assetId: "mine" }] }), readScoped: async () => {} },
+      reportsStore: { subscribe: () => () => {}, load: async () => {}, stateOf: () => ({ loaded: true, reports: [report] }) } } });
+  assert.match(words(view.draw()), /Open review Weekend prices Waiting for a decision.*Latest work Sales report/);
+  for (const review of reviews) review.pendingDecisions = 0;
+  reviews[1].pendingExecution = 1;
+  assert.match(words(view.draw()), /Open review Weekend prices Decided and not finished.*Latest work Sales report/);
+  press(view.draw(), "Weekend prices");
+  assert.deepEqual(view.opened, ["mine"]);
 });

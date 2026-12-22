@@ -394,9 +394,19 @@ export function jobsOnlyMine(jobs, whose, { goal = false } = {}) {
   return whose === "mine" || (!goal && jobs.some((job) => job.mine === true && !["paused", "done"].includes(job.status)));
 }
 
+// The business queue counts Reviews this viewer can decide per job, including those beyond
+// the displayed cards. Never infer these counts from the first page of business history.
+function jobsWithReviews(businessId, data, queue) {
+  if (!data || !businessId || queue?.businessId !== businessId || !Array.isArray(queue.jobs)) return data;
+  const counts = new Map(queue.jobs.filter(row => row?.id && Number.isInteger(row.reviews) && row.reviews > 0).map(row => [row.id, row.reviews]));
+  if (!counts.size) return data;
+  const mark = jobs => jobs?.map(job => counts.has(job?.id) ? { ...job, waitingReviews: counts.get(job.id) } : job);
+  return { ...data, goals: data.goals?.map(goal => ({ ...goal, jobs: mark(goal.jobs) })), unlinkedJobs: mark(data.unlinkedJobs) };
+}
+
 /** How many jobs need attention among the ones Jobs opens on, so its row never counts what the list then hides. */
-export function jobsAttention(businessId, data) {
-  const jobs = workAllJobs(data);
+export function jobsAttention(businessId, data, queue) {
+  const jobs = workAllJobs(jobsWithReviews(businessId, data, queue));
   return jobs.filter((job) => workNeedsAttention(job) && (job.mine === true || !jobsOnlyMine(jobs, jobsReadRemembered(businessId)?.whose))).length;
 }
 const JOBS_WHOSE_LISTENERS = new Set();
@@ -466,12 +476,6 @@ function jobsScreens(React, store, helpers = {}) {
     useWorkRefresh(React, refresh, deps, () => (reviewsStore ?? reportsStore)?.changed?.(businessId));
     React.useEffect(() => helpers.onReviewDecided?.(() => { void Promise.resolve(refresh()).catch(() => {}); }), deps);
   }
-  function useReviews(businessId) {
-    const [, setTick] = React.useState(0);
-    React.useEffect(() => { const off = reviewsStore?.subscribe(() => setTick((n) => n + 1)); setTick((n) => n + 1); return off; }, []);
-    useLiveReviews(businessId, () => businessId && reviewsStore ? reviewsStore.load(businessId, { force: true, quiet: true }) : null, [businessId]);
-    return businessId && reviewsStore ? (reviewsStore.stateOf(businessId)?.reviews ?? []) : [];
-  }
 
   // One job's own outputs: its reports (newest first) and the changes it asked people to decide.
   // Read per job, so a busy business's other work never pushes them out of the list.
@@ -516,12 +520,11 @@ function jobsScreens(React, store, helpers = {}) {
     ?? h(ui.GlyphTile, workIsProject(job) ? { glyph: "sparkles", tone: "blue" } : { glyph: "clock" }));
 
   // `live`: the newest message in this job's conversation, when the reader is in it.
-  function jobRow(job, onOpen, selected = false, businessReviews = [], live = null) {
+  function jobRow(job, onOpen, selected = false, live = null) {
     const said = live && live.at > (Date.parse(job.latestUpdate?.createdAt ?? "") || 0) ? live : null;
     const look = jobLook(job);
-    const jobRev = workJobReviews(job.id, businessReviews);
     const chips = [];
-    if (jobRev.waiting > 0) chips.push({ label: jobRev.waiting === 1 ? "1 review for you" : `${jobRev.waiting} reviews for you`, tone: "amber" });
+    if (job.waitingReviews) chips.push({ label: job.waitingReviews === 1 ? "1 review pending" : `${job.waitingReviews} reviews pending`, tone: "amber" });
     return h(ui.SelectRow, {
       key: job.id,
       avatar: jobMark(job),
@@ -557,7 +560,6 @@ function jobsScreens(React, store, helpers = {}) {
     useWorkStore(React, store);
     useAgents();
     const currentConv = useActiveConversation();
-    const businessReviews = useReviews(businessId);
     const outputs = useJobOutputs(businessId, jobId);
     useWorkRefresh(React, () => store.loadJob(businessId, jobId, { quiet: true }), [businessId, jobId], () => store.changed?.(businessId));
     const goalsData = store.goals(businessId).data;
@@ -638,7 +640,7 @@ function jobsScreens(React, store, helpers = {}) {
     const threads = workJobThreads(fullState.data, businessId, session, jobId);
     const channel = job ? workResolveChannel(job, session) : null;
     const isProject = job ? workIsProject(job) : false;
-    const jobRev = job ? workJobReviews(job.id, outputs.reviews ?? businessReviews) : { total: 0, waiting: 0, items: [] };
+    const jobRev = job ? workJobReviews(job.id, outputs.reviews) : { total: 0, waiting: 0, items: [] };
     const waiting = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) > 0);
     const inMotionReviews = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) === 0 && Number(rev.pendingExecution ?? 0) > 0);
     const decidedReviews = jobRev.items.filter((rev) => Number(rev.pendingDecisions ?? 0) === 0 && Number(rev.pendingExecution ?? 0) === 0);
@@ -1122,7 +1124,17 @@ function jobsScreens(React, store, helpers = {}) {
       : openExternal ? () => openReferenceLink(newest.item) : undefined;
     const askedWords = asked?.text ? jobsNoteLine(asked.text, 320).line : "";
     const delivers = jobsWithoutIds(full?.summary ?? "").trim();
+    // Keep the next decision reachable even when a newer report or update wins Latest work.
+    const queue = helpers.reviewQueue?.scopedQueue({ businessId });
+    const available = new Set(queue?.businessId === businessId ? queue.reviews?.map(row => row.assetId) : []);
+    const pending = waiting.find(review => available.has(review.id)) ?? waiting[0];
+    const otherReview = !pending && newest?.kind !== "review" ? inMotionReviews[0] ?? decidedReviews[0] : null;
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
+      pending ? { label: "Open review", value: pending.title || "Untitled review",
+        note: pending.pendingDecisions > 1 ? `${pending.pendingDecisions} decisions pending` : "Waiting for a decision",
+        onOpen: () => openReview(pending) } : otherReview ? {
+        label: "Open review", value: otherReview.title || "Untitled review",
+        note: otherReview.pendingExecution > 0 ? "Decided and not finished" : "Decided", onOpen: () => openReview(otherReview) } : null,
       { ...jobDeliversFact({ summary: showBrief ? delivers : delivers && briefLine, write: mayEdit ? () => setEditing("edit") : undefined }), more: delivers ? briefMore : null },
       ...jobWhyFacts({ why: jobsWithoutIds(full.why ?? "").trim(), asked, words: askedWords, place: sourcePlace, askedAgo: workAgo(asked?.at, now()), madeAgo: workAgo(full.createdAt, now()),
         open: started && (openChannel || openChannelBesidePanel) ? () => openChannelKeepJob({ ...started, title: sourcePlace }) : undefined,
@@ -1135,8 +1147,8 @@ function jobsScreens(React, store, helpers = {}) {
       workedBy ? { label: "Done by", avatar: worker ? agentAvatar(worker) : undefined, value: workedBy.name, chip: { label: "Agent", glyph: "robot" },
         note: workedBy.at ? `Last worked on it ${workAgo(workedBy.at, now())}` : undefined, onOpen: worker ? () => agents.open(worker.pubkey) : undefined }
         : { label: "Done by", value: "No agent has worked on it yet" },
-      // What it made last, in one click (Rocha, 2026-12-16). Always a line, so nothing below moves when the answer comes.
-      { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
+      // Keep the newest output when it differs from the pending Review above.
+      pending && newest?.item === pending ? null : { label: "Latest work", value: newest?.title ?? (outputs.loading ? "Looking…" : outputs.error ? "Couldn't check" : "Nothing to open yet"),
         note: newest ? [newestWhat, newest.at ? workAgo(newest.at, now()) : null].filter(Boolean).join(" · ") : undefined, onOpen: openNewest },
       // One click from the top: finding the latest conversation is what most people open a job for.
       talk ? { label: "Last talk", value: talk.title || talk.label, note: [threadSubtitle(talk), threadWhen(talk)].filter(Boolean).join(" · ") || undefined,
@@ -1258,6 +1270,7 @@ function jobsScreens(React, store, helpers = {}) {
       // What it delivers is the first fact; without it, the start of the instructions stands in.
       briefLine && !delivers ? h(ui.Stack, { gap: 2 }, ui.Paragraph(showBrief ? brief : briefLine), briefMore ? h(ui.Actions, null, briefMore) : null) : null,
       facts,
+      reviewsSection,
       // What went wrong last time comes before when it runs next.
       recurringStatus?.latestAttempt ? h(ui.Callout, {
         tone: recurringStatus.latestAttempt.alert ? "bad" : recurringStatus.latestAttempt.value === "In progress" ? "moving" : "off",
@@ -1301,7 +1314,6 @@ function jobsScreens(React, store, helpers = {}) {
         : null,
       recent.length ? h(ui.Section, { title: "Latest update", glyph: "circleDot" }, h(ui.ListGroup, null, ...recent.map(activityRow))) : null,
       isProject ? conversations : null,
-      isProject ? reviewsSection : null,
       nothingYet
         ? h(ui.Stack, { gap: 4 },
             full.instructions && jobsNoteLine(full.instructions, 4000).line !== brief
@@ -1338,7 +1350,6 @@ function jobsScreens(React, store, helpers = {}) {
       shownRun ? h(ui.Section, { title: pickedRun && pickedRun !== newestRun ? "This run" : "Latest result", glyph: "circleCheck" }, h(ui.ListGroup, null, runRow(shownRun)))
         : !runs.length && fullState.loading ? h(ui.Skeleton, { layout: "item" }) : null,
       isProject ? null : conversations,
-      isProject ? null : reviewsSection,
       linkButton,
       // Everything older in one place, closed until someone wants it.
       historyCount
@@ -1619,7 +1630,13 @@ function jobsScreens(React, store, helpers = {}) {
     useWorkStore(React, store);
     useAgents();
     const currentConv = useActiveConversation();
-    const businessReviews = useReviews(businessId);
+    const queue = helpers.reviewQueue;
+    const [, redraw] = React.useState(0);
+    React.useEffect(() => queue?.subscribe(() => redraw(n => n + 1)), [queue]);
+    const readQueue = () => businessId && queue?.readScoped({ businessId });
+    useLiveReviews(businessId, readQueue, [businessId, queue]);
+    const reviewError = queue?.scopedError?.({ businessId });
+    const reviewWarning = reviewError ? h(ui.Failure, { message: "Couldn’t check which jobs need review.", retry: () => readQueue().catch(() => {}) }) : null;
     // Restore only this history entry. A new visit to the list starts clean.
     const [returnTo] = React.useState(() => jobState?.talk?.jobId);
     const isListVisit = !returnTo && params?.view === "list" && !params?.job;
@@ -1742,7 +1759,7 @@ function jobsScreens(React, store, helpers = {}) {
     }
 
     const state = store.goals(businessId);
-    const data = state.data;
+    const data = jobsWithReviews(businessId, state.data, queue?.scopedQueue({ businessId }));
     const activeGoal = goalFilter ? workFindGoal(data, goalFilter) : null;
     const activeGoalJobIds = activeGoal && Array.isArray(activeGoal.jobs)
       ? new Set(activeGoal.jobs.map((j) => j.id))
@@ -1759,7 +1776,7 @@ function jobsScreens(React, store, helpers = {}) {
     const matchesWhose = (job) => !onlyMine || job.mine === true;
     const counts = jobsFilterCounts(goalJobs);
     // Counts what the tiles count: paused and finished jobs are folded away below.
-    const mineCount = goalJobs.filter((job) => job.mine === true && !["paused", "done"].includes(job.status)).length;
+    const mineCount = goalJobs.filter((job) => job.mine === true && (workNeedsAttention(job) || !["paused", "done"].includes(job.status))).length;
     const standing = goalJobs.filter((job) => matchesWhose(job) && (filter.type === "all" || (filter.type === "projects") === workIsProject(job)));
     const summary = standing.length > 2 ? h(ui.SignalSummary, { label: "How these jobs are going", items: jobsStanding(standing), bricks: true }) : null;
     const newJob = creating ? null : h(ui.Button, { size: "sm", variant: "outline", onClick: () => setCreating({ goalPath: null }) }, "New job");
@@ -1881,7 +1898,7 @@ function jobsScreens(React, store, helpers = {}) {
       }
       const body = h(ui.PanelBody, null,
         state.data && state.error ? staleLine(() => void store.loadGoals(businessId, { force: true }).catch(() => {})) : null,
-        goalFilterBanner,
+        goalFilterBanner, reviewWarning,
         counts.all > 0
           ? h(ui.Stack, { gap: 4 }, summary, h(ui.Stack, { gap: 2 },
               counts.all > 4 ? h(ui.SearchField, { width: "100%", label: "Search jobs", placeholder: "Search jobs", value: search, onChange: setSearch }) : null,
@@ -1902,7 +1919,7 @@ function jobsScreens(React, store, helpers = {}) {
               : listGroups(groups, (job) => jobRow(job, (picked) => {
                   selectJob(picked.id);
                   keepPanel?.(panelUrlFor({ tab: "jobs", businessId, params: routeParamsFor(picked.id) }));
-                }, false, businessReviews,
+                }, false,
                 currentConv?.rootId && groups[0]?.key === "related" && groups[0].jobs.includes(job)
                   ? here.get(`${currentConv.channelId}:${currentConv.rootId}`) : null)),
         counts.all ? skillsLink : null);
@@ -1938,7 +1955,7 @@ function jobsScreens(React, store, helpers = {}) {
               h(ui.Button, { size: "sm", variant: "prominent", onClick: () => setCreating({ goalPath: null, kind: "project", thread: linkDraft }) }, "New job"),
               h(ui.Button, { size: "sm", variant: "outline", onClick: () => setLinkDraft(null) }, "Cancel")))
         : null,
-      summary,
+      summary, reviewWarning,
       counts.all > 4
         ? h(ui.SearchField, { width: "100%", label: "Search jobs", placeholder: "Search jobs", value: search, onChange: setSearch })
         : null,
@@ -1962,7 +1979,6 @@ function jobsScreens(React, store, helpers = {}) {
         job,
         (picked) => { setCreating(null); setView("jobs"); selectJob(picked.id); },
         view === "jobs" && !creating && job.id === effectiveJobId,
-        businessReviews,
       ));
       listNode = h(ui.Stack, { gap: 4 }, listNode, skillsLink);
     }

@@ -41,7 +41,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
                 : ui.Note("No channel by that name.")))),
         settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
           h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
-            disabled: state.toolBusy === true, onCheckedChange: (on) => void act.tool(kind, on) }))),
+            disabled: state.toolBusy === true, onCheckedChange: (on) => void act.tool(kind, on, ["paused", "done"].includes(checkJob?.status) ? checkJob.id : null).then(() => goalsStore.loadGoals(businessId, { force: true })).catch(() => {}) }))),
           ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
           settings.pulse.tools.length ? ui.Note(myWorkChecked(checkJob)) : null) : null,
         h(ui.Section, { title: "Pinned threads and jobs" },
@@ -191,7 +191,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
       const chips = [ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
         row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null, item.job ? { label: "Job", title: (item.asks ?? item.job).name } : null,
-        ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread ? { label: "No thread yet" } : null,
+        ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread && !myWorkTools(row).length ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
         ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),

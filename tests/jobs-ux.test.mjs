@@ -445,4 +445,15 @@ test("a saved next step says what happens now and who it waits on; whatever was 
   assert.match(page({ nextStep: step("Pick the cover photo.", "Robin") }), /Waiting on Robin Pick the cover photo/);
   assert.match(page({ nextStep: step("Draft the titles.") }), /Next step Draft the titles/);
   assert.doesNotMatch(page({ status: "done", health: "done", nextStep: step("Draft the titles.") }), /Next step/);
+  assert.doesNotMatch(page({ status: "paused", health: "paused", nextStep: step("Draft the titles.") }), /Next step/);
+
+  // Either one opens the conversation it was said in.
+  for (const [who, label] of [[null, "Draft the titles."], ["Robin", "Draft the titles."]]) {
+    const went = [], url = `buzz://message?channel=11111111-2222-4333-8444-555555555555&id=${"b".repeat(64)}`;
+    const one = job("one", "project", { nextStep: step("Draft the titles.", who, { threadUrl: url }) });
+    const view = screen([one], { params: { job: one.id }, details: { one: { job: one, links: [], threads: [], updates: [], runs: [] } }, helpers: { openChannel: (...args) => went.push(JSON.stringify(args)) } });
+    press(view.draw(), label);
+    assert.equal(went.length, 1);
+    assert.match(went[0], /11111111-2222-4333-8444-555555555555/);
+  }
 });

@@ -1157,13 +1157,15 @@ function jobsScreens(React, store, helpers = {}) {
     const available = new Set(queue?.businessId === businessId ? queue.reviews?.map(row => row.assetId) : []);
     const pending = waiting.find(review => available.has(review.id)) ?? waiting[0];
     const otherReview = !pending && newest?.kind !== "review" ? inMotionReviews[0] ?? decidedReviews[0] : null;
-    const heldUp = workHeldUpOn(job), heldThread = heldUp?.threadUrl ? workResolveThread(heldUp.threadUrl, session) : null;
+    const heldUp = workHeldUpOn(job), nextStep = !heldUp && job.nextStep?.text && !done && job.status !== "paused" ? job.nextStep : null;
+    const stepUrl = (heldUp ?? nextStep)?.threadUrl, stepThread = stepUrl ? workResolveThread(stepUrl, session) : null;
+    const openStep = stepThread?.messageId && (openChannel || openChannelBesidePanel) ? () => openChannelKeepJob(stepThread) : undefined;
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
       // Where the work stopped, and the way to the conversation that moves it on.
       heldUp ? { label: workHeldUpLabel(heldUp), value: jobsSanitizeLine(heldUp.body, 200) || "Open the conversation to see why",
         note: [heldUp.agent, workAgo(heldUp.createdAt, now())].filter(Boolean).join(" · ") || undefined,
-        onOpen: heldThread?.messageId && (openChannel || openChannelBesidePanel) ? () => openChannelKeepJob(heldThread) : undefined }
-        : job.nextStep?.text && !done ? { label: "Next step", value: jobsSanitizeLine(job.nextStep.text, 200), note: workAgo(job.nextStep.at, now()) || undefined } : null,
+        onOpen: openStep }
+        : nextStep ? { label: "Next step", value: jobsSanitizeLine(nextStep.text, 200), note: workAgo(nextStep.at, now()) || undefined, onOpen: openStep } : null,
       pending ? { label: "Open review", value: pending.title || "Untitled review",
         note: pending.pendingDecisions > 1 ? `${pending.pendingDecisions} decisions pending` : "Waiting for a decision",
         onOpen: () => openReview(pending) } : otherReview ? {

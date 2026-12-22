@@ -781,16 +781,23 @@ export function installWorkspace(ctx, options) {
   }
   function BusinessRows({ s, conversation, open, showRoster }) {
     const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
+    const reviewQueue = options.getReviews?.()?.store;
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-      const offs = [work.subscribe(tick), reports.subscribe(tick), tools.subscribe(tick), dataStore.subscribe(tick), jobsWhoseSubscribe(tick)];
+      const offs = [reviewQueue?.subscribe(tick), work.subscribe(tick), reports.subscribe(tick), tools.subscribe(tick), dataStore.subscribe(tick), jobsWhoseSubscribe(tick)];
       tick(); // a read another screen made may have landed between the draw and this
       void work.loadGoals(businessId).catch(() => {});
       void reports.load(businessId).catch(() => {});
       return () => offs.forEach(off => off?.());
-    }, [businessId]);
-    const waiting = React.useSyncExternalStore(watchCounts,
-      () => queueAccount === s.account ? countsByBusiness.get(businessId)?.[mineOnly() ? "mine" : "count"] : undefined, () => undefined);
+    }, [businessId, reviewQueue]);
+    const countFor = key => queueAccount === s.account ? countsByBusiness.get(businessId)?.[key] : undefined;
+    const waiting = React.useSyncExternalStore(watchCounts, () => countFor(mineOnly() ? "mine" : "count"), () => undefined);
+    // Only request job counts if the badge found decisions here. Core refreshes this
+    // business along with the badge after that, even when the Jobs page is closed.
+    const hasReviews = React.useSyncExternalStore(watchCounts, () => countFor("count") > 0, () => false);
+    React.useEffect(() => {
+      if (hasReviews && reviewQueue && !reviewQueue.scopedQueue({ businessId })) void reviewQueue.readScoped({ businessId }).catch(() => {});
+    }, [businessId, reviewQueue, hasReviews]);
     const data = work.goals(businessId)?.data;
     const reportState = reports.stateOf(businessId);
     const toolsState = tools.stateOf(businessId);
@@ -804,7 +811,7 @@ export function installWorkspace(ctx, options) {
       : 0) + (Array.isArray(dataState?.loading?.exportLinks)
       ? dataState.loading.exportLinks.filter((link) => link && dataExportTone(link) === "attention").length
       : 0);
-    const counts = { jobs: data && jobsAttention(businessId, data),
+    const counts = { jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
@@ -912,7 +919,7 @@ export function installWorkspace(ctx, options) {
         if (job) options.getReviews?.()?.noteJob?.(businessId, asset || locator?.assetId, job);
         openTab("reviews", { params: { asset: asset || locator?.assetId, item: locator?.itemKey } });
       };
-      const helpers = { workStore: work, agents, openCoreReview, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
+      const helpers = { workStore: work, agents, openCoreReview, reviewQueue: options.getReviews?.()?.store, onReviewDecided: (fn) => options.getReviews?.()?.onDecided?.(fn), reviewMark: (review) => options.getReviews?.()?.rowMark?.(review), reviewsStore: reviews, reportsStore: reports,
         Thread: hostUi.Thread, Markdown: hostUi.Markdown, BrowserView: pageView(ctx.browser), openExternal: external, toast: lookup?.("toast") };
       return {
         home: homeScreens(React, work, { canOpen }).HomeView,

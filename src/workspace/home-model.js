@@ -115,7 +115,7 @@ function workMissingSkills(job) {
 }
 
 function workNeedsAttention(job) {
-  return job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
+  return job?.waitingReviews > 0 || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }
 
 function workCounts(data) {
@@ -432,7 +432,7 @@ function workResolveChannel(job, session) {
 function workJobReviews(jobId, reviews = []) {
   if (!jobId || !Array.isArray(reviews)) return { total: 0, waiting: 0, items: [] };
   const matched = reviews.filter((review) => {
-    if (!review || review.voided) return false;
+    if (!review?.id || review.voided || review.kind === "report") return false;
     const producerJobId = review.producer?.job?.jobId ?? review.job?.id ?? review.job?.jobId ?? null;
     return producerJobId === jobId;
   });
@@ -442,8 +442,7 @@ function workJobReviews(jobId, reviews = []) {
     if (aWait !== bWait) return aWait - bWait;
     return (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0);
   });
-  // Reports wait on nobody's decision: only reviews count as waiting.
-  const waiting = matched.reduce((sum, review) => sum + (review.kind === "report" ? 0 : Number(review.pendingDecisions ?? 0)), 0);
+  const waiting = matched.reduce((sum, review) => sum + Number(review.pendingDecisions ?? 0), 0);
   return { total: matched.length, waiting, items: matched };
 }
 

@@ -35,11 +35,12 @@ export const myWorkCheckJob = (businessId) => ({
 });
 /** What the last check came to, in words. */
 export function myWorkChecked(job) {
-  const run = job?.lastRun;
+  if (["paused", "done"].includes(job?.status)) return "The job that checks these was stopped, so nothing is being checked. Turn a tool off and on to start it again.";
+  const run = job?.lastResult;
   if (!run) return "Not checked yet. Checks start once your agent sets them up on your computer, and run only while it's on.";
   if (run.state === "running") return "Checking now.";
-  const ago = workAgo(run.finishedAt ?? run.startedAt) ?? "just now";
-  return `${["succeeded", "partial"].includes(run.state) ? `Last checked ${ago}.` : `The last check, ${ago}, didn't finish.`} Checks run only while the computer that does them is on.`;
+  const ago = workAgo(run.at) ?? "just now";
+  return `${["done", "no_action"].includes(run.state) ? `Last checked ${ago}.` : `The last check, ${ago}, didn't finish.`} Checks run only while the computer that does them is on.`;
 }
 
 const myWorkKey = (thread) => thread ? `${thread.channelId}:${thread.rootId}` : null;

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+import { myWorkChecked, myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -780,6 +780,33 @@ test("a tool stays off when its job can't be made, and a save that fails doesn't
   await toggle(page, "Slack");
   assert.equal(named("create_standing_work").length, 2, "the refused one, then one that every later try uses");
   assert.deepEqual(named("save_my_work_settings").at(-1).settings.runner, { jobId: "sw_check" });
+});
+
+test("Settings says how the last check went, as Black 4 lists it with the goals", () => {
+  const checked = (over) => myWorkChecked(job("check", over)), last = (state) => ({ lastResult: { state, at: old, runId: "run_1" } });
+  assert.match(checked({ lastResult: null }), /^Not checked yet/);
+  for (const state of ["done", "no_action"]) assert.match(checked(last(state)), /^Last checked .+\. Checks run only while/, state);
+  assert.match(checked(last("failed")), /didn't finish/);
+  assert.equal(checked(last("running")), "Checking now.");
+  assert.match(checked({ ...last("done"), status: "done" }), /was stopped/);
+});
+
+test("a check job that was stopped is replaced when a tool is turned on again", async () => {
+  const made = { job: { id: "sw_new" } }, stopped = { ...noJobs, goals: () => ({ data: { unlinkedJobs: [job("sw_old", { status: "done" })] } }) };
+  const { store, named } = rig([], { made }); await store.load("larkfield");
+  await store.actions("larkfield").settings({ runner: { jobId: "sw_old" }, pulse: { tools: ["gmail"], everyMinutes: 60 } });
+  const { page } = screen(store, { goalsStore: stopped });
+  await page.click("Work settings");
+  assert.match(await page.text(), /was stopped/);
+  await toggle(page, "Slack");
+  assert.equal(named("create_standing_work").length, 1);
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { pulse: { tools: ["gmail", "slack"], everyMinutes: 60 }, runner: { jobId: "sw_new" } });
+});
+
+test("an item from a tool isn't said to be missing a thread", async () => {
+  const { store } = rig([row("s", { title: "Sample order", thread: null, sources: [source("slack", "c1", { private: true, url: "https://example.com/c1" })] })]); await store.load("larkfield");
+  const text = await screen(store).page.text();
+  assert.match(text, /Slack/); assert.doesNotMatch(text, /No thread yet/);
 });
 
 test("the job that checks tools is never on the list it feeds", () => {

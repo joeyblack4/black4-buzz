@@ -135,6 +135,22 @@ export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {
     goals: choices((item) => item.goal && { id: item.goal.path, label: item.goal.title }), jobs: choices((item) => item.job && { id: item.job.id, label: item.job.name }) };
 }
 
+/** When something last happened on an item: the last message in its thread, what is open on it, or its job. */
+export function myWorkAt(item, live = null) {
+  const open = item.row?.sources.filter((source) => source.open).map((source) => source.at) ?? [];
+  const times = open.length || live?.at ? open : item.job ? [item.job.latestUpdate?.createdAt, item.job.nextStep?.at, item.job.updatedAt, item.job.createdAt] : [item.row?.updatedAt];
+  return Math.max(live?.at ?? 0, ...times.map((at) => Date.parse(at) || 0));
+}
+/** Waiting and Moving by when something last happened. Pinned keeps the person's own order. */
+export function myWorkSort(groups, sort, atOf) {
+  const way = sort === "oldest" ? 1 : -1, by = (list) => [...list].sort((a, b) => way * (atOf(a) - atOf(b)));
+  return { ...groups, waiting: by(groups.waiting), moving: by(groups.moving) };
+}
+
+/** The channels a person can turn on and off for Work, by name. Direct messages always count. */
+export const myWorkChannels = (channels, muted = []) => (channels ?? []).filter((channel) => channel?.id && channel.name && channel.channelType !== "dm" && !channel.archived)
+  .map((channel) => ({ id: channel.id, name: `#${String(channel.name).replace(/^#/, "")}`, on: !muted.includes(channel.id) })).sort((a, b) => a.name.localeCompare(b.name));
+
 /** The pinned order with `id` moved one step, or dropped just before `before`; null when nothing moves. */
 export function myWorkMove(ids, id, to) {
   const from = ids.indexOf(id);

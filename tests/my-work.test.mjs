@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -16,7 +16,7 @@ const hex = (c) => c.repeat(64), origin = "wss://larkfield.example", viewer = he
 const thread = (rootId = hex("a"), channelId = "sales") => ({ communityOrigin: origin, channelId, rootId });
 const source = (kind, ref, over = {}) => ({ kind, ref, at, open: true, private: false, url: null, ...over });
 const row = (id, over = {}) => ({ id, thread: thread(), title: null, goalPath: null, jobId: null, pin: null, pinnedMode: "default", statusLine: null, nextStep: null, state: "waiting", proactive: false, sources: [source("mention", hex("1"))], updatedAt: at, ...over });
-const settings = { buzz: { mutedChannels: [] }, pulse: { tools: [], everyMinutes: 60 }, routes: [], pinned: { on: false, mode: "check_in", hour: 8, timezone: "America/Los_Angeles" }, runner: { jobId: null }, sharing: { teammates: false }, done: { autoClear: true, offerNote: true } };
+const settings = { buzz: { mutedChannels: [] }, goalOrder: [], pulse: { tools: [], everyMinutes: 60 }, routes: [], pinned: { on: false, mode: "check_in", hour: 8, timezone: "America/Los_Angeles" }, runner: { jobId: null }, sharing: { teammates: false }, done: { autoClear: true, offerNote: true } };
 const inboxItem = (over = {}) => ({ id: "i", channelId: "sales", rootId: hex("a"), messageId: hex("1"), latestMessageId: hex("2"), authorId: hex("b"), unreadCount: 0,
   messages: [{ id: hex("1"), createdAt: seconds, mentioned: true }, { id: hex("2"), createdAt: seconds + 5, mentioned: false }], ...over });
 const queue = (items, count = items.length) => ({ kind: "black4_review_queue", businesses: [{ businessId: "larkfield", decisions: count }],
@@ -92,7 +92,7 @@ test("goal, job and status narrow the lists together, and the counts follow the 
   assert.deepEqual(by({ status: "proactive" }), [[], ["plain"], []]);
   assert.deepEqual(by({ goal: "goals/growth.md" }), [[], ["w"], ["job:quiet"]]);
   assert.deepEqual(by({ goal: "goals/growth.md", job: "held" }), [[], ["w"], []]);
-  assert.deepEqual(myWorkFilter(groups, { job: "held" }).counts, { all: 1, waiting: 1, moving: 0, proactive: 0 });
+  assert.deepEqual(myWorkFilter(groups, { job: "held" }).counts, { any: 4, all: 1, waiting: 1, moving: 0, proactive: 0 });
 });
 
 test("a pinned row moves one step or to where it is dropped", () => {
@@ -142,10 +142,11 @@ function rig(rows, { fail = {}, session, reviews = null } = {}) {
   const store = myWorkStore(async (name, args) => { calls.push([name, structuredClone(args)]); if (fail[name]) throw fail[name];
     if (name === "save_my_work_settings") {
       // As Black 4 does: each section sent is whole, and the others stay.
-      for (const [section, value] of Object.entries(args.settings)) assert.deepEqual(Object.keys(value).sort(), Object.keys(settings[section]).sort(), `${section} is sent whole`);
+      for (const [section, value] of Object.entries(args.settings)) assert.deepEqual(Array.isArray(value) ? [] : Object.keys(value).sort(), Object.keys(settings[section]).sort(), `${section} is sent whole`);
       answer.settings = { ...answer.settings, ...args.settings };
       return structuredClone({ settings: answer.settings });
     }
+    if (args.change?.action === "mode") answer.rows = answer.rows.map((one) => one.id === args.change.id ? { ...one, pinnedMode: args.change.pinnedMode } : one);
     if (args.change?.action === "done") answer.rows = answer.rows.filter((one) => one.id !== args.change.id);
     return structuredClone(answer); }, { now: () => now, later: (fn, ms) => { timers.push(fn); waits.push(ms); return () => {}; } });
   const run = async () => { while (timers.length) { timers.shift()(); await tick(); } };
@@ -347,7 +348,8 @@ test("the pinned default and one item's own choice save, and the pinned row says
   await page.choose("Daily choice for Spring prices", "Daily check-in"); await tick();
   assert.deepEqual(named("change_my_work")[0].change, { action: "mode", id: "p", pinnedMode: "check_in" });
   await page.click("Work");
-  assert.match(await page.text(), /Auto next step/);
+  const text = await page.text();
+  assert.match(text, /Spring prices[^]*Daily check-in/); assert.doesNotMatch(text, /Auto next step \|/, "its own choice, not the default");
 });
 
 test("two quick changes both land, and a refusal goes back to what Black 4 has and says why", async () => {
@@ -397,4 +399,83 @@ test("newest first goes by the last message in the thread, and pins keep their o
   const first = await order(); assert.ok(first.every((place) => place >= 0) && first[2] < first[3]);
   await page.choose("Sort", "Oldest first");
   const next = await order(); assert.ok(next[0] < next[1] && next[3] < next[2] && next[1] < next[3]);
+});
+
+const heldJob = (id, waitingOn, over = {}) => job(id, { nextStep: { text: "Approve the list", waitingOn, at }, ...over });
+const me = { email: "alex@larkfield.example", names: ["Alex Reed"] };
+
+test("a job held up on this person waits on them, and one held up on someone else doesn't", () => {
+  const is = (one, who = me) => myWorkHeld(one, who);
+  assert.equal(is(heldJob("a", "Alex")), true);
+  assert.equal(is(heldJob("a", "Alex to pick a date")), true);
+  assert.equal(is(heldJob("a", "Alexandra")), false);
+  assert.equal(is(heldJob("a", "Sam")), false);
+  assert.equal(is(heldJob("a", "Alex", { mine: false })), false, "another Alex's job");
+  assert.equal(is(heldJob("a", "Alex Reed", { mine: false })), true, "named in full");
+  assert.equal(is(heldJob("a", "Lex", { assigneeEmail: me.email, assigneeName: "Lex Reed" }), { email: me.email, names: [] }), true, "the name Black 4 has for them");
+  const asked = (over) => job("q", { latestUpdate: { kind: "question", body: "Which?", createdAt: at }, ...over });
+  assert.equal(is(asked()), true);
+  assert.equal(is(asked({ assigneeEmail: "sam@larkfield.example" })), false, "asked of whoever has the job");
+  assert.equal(is(heldJob("a", "Alex", { status: "paused" })), false);
+});
+
+test("a job waiting on this person shows once under Waiting on you and says what for", async () => {
+  const jobs = { unlinkedJobs: [heldJob("mine", "Alex"), heldJob("theirs", "Sam"), heldJob("rowed", "Alex")] };
+  const groups = myWorkGroups({ rows: [row("r", { jobId: "rowed" })], data: jobs, now, me });
+  assert.deepEqual([groups.waiting, groups.moving].map((list) => list.map((item) => item.id)), [["r", "job:mine"], []]);
+  assert.equal(myWorkFilter(groups, { status: "waiting" }).counts.waiting, 2);
+  assert.equal(myWorkFilter(groups, { status: "moving" }).waiting.length, 0);
+  const { store } = rig([]); await store.load("larkfield");
+  const text = await screen(store, { me: () => me, goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: jobs }) } }).page.text();
+  assert.match(text, /Job mine/); assert.match(text, /Waiting on Alex: Approve the list/);
+  assert.equal(text.split("Approve the list").length - 1, 2, "said once on each of the two jobs waiting on them");
+});
+
+test("a job filter goes once nothing in Work has that job, but not while the jobs are still loading", async () => {
+  const { store } = rig([row("r", { title: "Spring prices" })]);
+  await store.load("larkfield");
+  const view = store.stateOf("larkfield").view;
+  view.filter = { ...view.filter, job: "sw_gone", goal: "goals/gone.md" };
+  let loaded = null;
+  const { page } = screen(store, { goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: loaded }) } });
+  const early = await page.text();
+  assert.match(early, /Nothing here with these filters/); assert.doesNotMatch(early, /sw_gone|Nothing is waiting on you/);
+  assert.equal(store.stateOf("larkfield").view.filter.job, "sw_gone");
+  loaded = data;
+  assert.match(await page.text(), /Spring prices/);
+  assert.deepEqual([view.filter.job, view.filter.goal], ["", ""]);
+});
+
+test("with no known time an item comes last either way, and equal times never swap", () => {
+  const item = (id, time) => ({ id, time, goals: [] }), list = [item("b", 5), item("none", 0), item("a", 5), item("c", 9)];
+  const ids = (sort, waiting = list) => myWorkSort({ pinned: [], waiting, moving: [] }, sort, (one) => one.time).waiting.map((one) => one.id);
+  assert.deepEqual(ids("newest"), ["c", "a", "b", "none"]);
+  assert.deepEqual(ids("oldest"), ["a", "b", "c", "none"]);
+  assert.deepEqual(ids("newest", [...list].reverse()), ["c", "a", "b", "none"]);
+});
+
+test("goal impact goes by the highest goal, then what it unblocks, then the newest, with no goal last", () => {
+  const goals = { goals: [{ path: "g/a", title: "A", jobs: [job("both", { updatedAt: at, goalPaths: ["g/a", "g/b"] })] }, { path: "g/b", title: "B", jobs: [] }] };
+  const of = (id, over) => row(id, { thread: thread(id.padEnd(64, "0")), ...over }), review = [source("review", "rv/x")];
+  const rows = [of("dm"), of("loose", { sources: review }), of("a1", { goalPath: "g/a" }), of("b1", { goalPath: "g/b" }), of("b2", { goalPath: "g/b", sources: review }), of("multi", { jobId: "both" }), of("pin", { pin: 0 })];
+  const groups = myWorkGroups({ rows, data: goals, now });
+  const sorted = (order) => myWorkSort(groups, "impact", (item) => ["a1"].includes(item.id) ? 2 : 1, myWorkGoalOrder(goals, order));
+  assert.deepEqual(sorted([]).waiting.map((item) => item.id), ["a1", "multi", "b2", "b1", "loose", "dm"]);
+  const flipped = sorted(["g/b"]);
+  assert.deepEqual(flipped.waiting.map((item) => item.id), ["b2", "b1", "multi", "a1", "loose", "dm"]);
+  assert.equal(flipped.waiting[2].goal.title, "B", "it shows the goal that put it there");
+  assert.deepEqual(flipped.pinned.map((item) => item.id), ["pin"]);
+  assert.deepEqual(myWorkFilter(flipped, { goal: "g/a" }).waiting.map((item) => item.id), ["multi", "a1"], "a job on two goals is under both");
+});
+
+test("the goal order saves, keeps goals it can't show, and isn't offered until Black 4 can keep it", async () => {
+  const goals = { goals: [{ path: "g/a", title: "Growth", jobs: [] }, { path: "g/b", title: "Retention", jobs: [] }] }, goalsStore = { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: goals }) };
+  const { store, named } = rig([row("r")]);
+  await store.load("larkfield");
+  await store.actions("larkfield").settings({ goalOrder: ["g/hidden"] });
+  const { page } = screen(store, { goalsStore });
+  await page.click("Work settings"); await page.click("Move Retention up"); await tick();
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { goalOrder: ["g/b", "g/a", "g/hidden"] });
+  delete store.stateOf("larkfield").list.settings.goalOrder;
+  assert.doesNotMatch(await page.text(), /Goal order/);
 });

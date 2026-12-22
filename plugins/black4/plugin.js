@@ -39730,6 +39730,8 @@ export function myWorkCounts(row) {
 
 /** Where it stands and what's next. The thread itself first, then its job, then its Review. */
 export function myWorkLine(row, { live = null, job = null, now = Date.now() } = {}) {
+  // A job held up on someone already says what for.
+  if (!row && job && !live && workHeldUpOn(job)) return jobsWhyAttention(job, now);
   const next = jobsSanitizeLine(row?.nextStep || job?.nextStep?.text, 200);
   const said = live?.text ? `${live.name ? `${live.name}: ` : ""}${jobsSanitizeLine(live.text, 200)}` : "";
   const stands = said || jobsSanitizeLine(row?.statusLine, 200) || (job ? jobsWhyAttention(job, now) || jobsSanitizeLine(job.latestUpdate?.body, 200) : "");
@@ -39746,6 +39748,18 @@ function myWorkJob(row, jobs) {
   return jobs.find((job) => { const link = workParseBuzzLink(job.sourceThreadUrl); return link?.channelId === row.thread.channelId && link.messageId === row.thread.rootId; }) ?? null;
 }
 
+const myWorkFold = (text) => String(text ?? "").trim().toLowerCase();
+/** Whether a job is held up on this person: its next step names them, or it asked something and is theirs. A job says who
+ * by name only, so a first name counts just on a job of their own. `me`: their email, and their names here. */
+export function myWorkHeld(job, me, jobs = [job]) {
+  const held = workHeldUpOn(job);
+  if (!held || !me) return false;
+  const email = myWorkFold(me.email), assigned = (one) => !!email && myWorkFold(one.assigneeEmail) === email;
+  if (held.kind !== "waiting") return assigned(job) || (job.mine === true && !job.assigneeEmail && !job.assigneeName);
+  const who = myWorkFold(held.who), names = [...(me.names ?? []), ...jobs.filter(assigned).map((one) => one.assigneeName)].map(myWorkFold).filter(Boolean);
+  return who === email || names.includes(who) || (job.mine === true && names.some((name) => (who.match(/[\p{L}\p{N}'-]+/gu) ?? []).includes(name.split(/\s+/)[0])));
+}
+
 /** Jobs of this person's that should be moving and aren't, and that wait on no one's answer. */
 function myWorkStalled(jobs, now) {
   return jobs.filter((job) => {
@@ -39758,35 +39772,38 @@ function myWorkStalled(jobs, now) {
 
 /** The three lists. A job with a row of its own is drawn there and nowhere else. `originOf(channelId)`: the community a
  * job's thread is in, which its link doesn't say. */
-export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null }) {
-  const jobs = workAllJobs(data), goalOf = (path, job) => {
-    const goal = path ? workFindGoal(data, path) : null;
-    return goal ? { path: goal.path, title: goal.title } : (([first]) => first?.path ? { path: first.path, title: first.title } : null)(workGoalLabelsForJob(data, job));
+export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null, me = null }) {
+  // `goals`: every goal an item moves, the one it names first; `goal`: the one drawn on it.
+  const jobs = workAllJobs(data), goalsOf = (path, job) => {
+    const goals = [path ? workFindGoal(data, path) : null, ...workGoalLabelsForJob(data, job)].filter((goal) => goal?.path).map(({ path, title }) => ({ path, title }));
+    const unique = [...new Map(goals.map((goal) => [goal.path, goal])).values()];
+    return { goals: unique, goal: unique[0] ?? null };
   };
-  const items = rows.map((row) => { const job = myWorkJob(row, jobs); return { id: row.id, row, job, thread: row.thread, title: row.title, goal: goalOf(row.goalPath, job) }; });
+  const items = rows.map((row) => { const job = myWorkJob(row, jobs); return { id: row.id, row, job, thread: row.thread, title: row.title, ...goalsOf(row.goalPath, job) }; });
   const held = new Set(items.map((item) => item.job?.id).filter(Boolean));
   const threadOf = (job) => { const link = workParseBuzzLink(job.nextStep?.threadUrl ?? job.sourceThreadUrl); const communityOrigin = link?.messageId ? originOf(link.channelId) : null; return communityOrigin ? { communityOrigin, channelId: link.channelId, rootId: link.messageId } : null; };
+  const ofJob = (job, more) => ({ id: `job:${job.id}`, row: null, job, title: job.name, ...goalsOf(null, job), thread: threadOf(job), ...more });
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
-    waiting: items.filter((item) => item.row.pin === null && item.row.state !== "moving"),
-    moving: [...items.filter((item) => item.row.pin === null && item.row.state === "moving"), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id))
-      .map((job) => ({ id: `job:${job.id}`, row: null, job, title: job.name, goal: goalOf(null, job), thread: threadOf(job) }))],
+    waiting: [...items.filter((item) => item.row.pin === null && item.row.state !== "moving"),
+      ...jobs.filter((job) => !held.has(job.id) && myWorkHeld(job, me, jobs)).map((job) => ofJob(job, { waits: true }))],
+    moving: [...items.filter((item) => item.row.pin === null && item.row.state === "moving"), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id)).map((job) => ofJob(job))],
   };
 }
 
 /** The rows a filter leaves, how many each status has within the goal and job picked, and the goals and jobs to pick from. */
 export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {}) {
   const all = [...groups.pinned, ...groups.waiting, ...groups.moving];
-  const fits = (item) => (!goal || item.goal?.path === goal) && (!job || item.job?.id === job);
+  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job);
   // A pinned row is in both of its lists: it counts as waiting while something on it is open.
-  const waits = (item) => !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
+  const waits = (item) => item.waits === true || !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
   const proactive = (item) => item.row?.proactive === true;
   const within = { all: () => true, waiting: waits, moving: (item) => !waits(item), proactive }[status] ?? (() => true);
   const keep = (list) => list.filter((item) => fits(item) && within(item));
-  const fitting = all.filter(fits), choices = (of) => [...new Map(all.map(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
+  const fitting = all.filter(fits), choices = (of) => [...new Map(all.flatMap(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
   return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), moving: keep(groups.moving),
-    counts: { all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
-    goals: choices((item) => item.goal && { id: item.goal.path, label: item.goal.title }), jobs: choices((item) => item.job && { id: item.job.id, label: item.job.name }) };
+    counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
+    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => item.job && { id: item.job.id, label: item.job.name }) };
 }
 
 /** When something last happened on an item: the last message in its thread, what is open on it, or its job. */
@@ -39795,9 +39812,21 @@ export function myWorkAt(item, live = null) {
   const times = open.length || live?.at ? open : item.job ? [item.job.latestUpdate?.createdAt, item.job.nextStep?.at, item.job.updatedAt, item.job.createdAt] : [item.row?.updatedAt];
   return Math.max(live?.at ?? 0, ...times.map((at) => Date.parse(at) || 0));
 }
-/** Waiting and Moving by when something last happened. Pinned keeps the person's own order. */
-export function myWorkSort(groups, sort, atOf) {
-  const way = sort === "oldest" ? 1 : -1, by = (list) => [...list].sort((a, b) => way * (atOf(a) - atOf(b)));
+/** The business's goals, the person's own order first and the rest as Black 4 lists them. */
+export function myWorkGoalOrder(data, order = []) {
+  const goals = (Array.isArray(data?.goals) ? data.goals : []).filter((goal) => goal?.path), place = (goal) => { const at = order.indexOf(goal.path); return at < 0 ? order.length : at; };
+  return goals.map(({ path, title }) => ({ path, title })).sort((a, b) => place(a) - place(b));
+}
+/** Within one goal: 0 unblocks something (a Review to decide, a job that needs attention), 1 is work on a job or goal, 2 is anything else. */
+const myWorkTier = (item) => item.row?.sources.some((source) => source.open && source.kind === "review") || (item.job && workNeedsAttention(item.job)) ? 0 : item.job || item.goals.length ? 1 : 2;
+/** Waiting and Moving, each in its own order. Pinned keeps the person's. "impact": the highest goal an item moves, then
+ * what it unblocks, then the newest; no goal comes last. `goals`: highest first. An item with no known time comes last. */
+export function myWorkSort(groups, sort, atOf, goals = []) {
+  const newest = (a, b, way = -1) => { const [x, y] = [atOf(a), atOf(b)]; return (!x || !y ? (x ? -1 : y ? 1 : 0) : way * (x - y)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); };
+  const rank = new Map(goals.map((goal, at) => [goal.path, at])), rankOf = (goal) => goal ? rank.get(goal.path) ?? goals.length : goals.length + 1;
+  // The goal that put it there is the one drawn on it.
+  const top = (item) => item.goals.length < 2 ? item : { ...item, goal: item.goals.reduce((best, goal) => rankOf(goal) < rankOf(best) ? goal : best) };
+  const by = (list) => sort === "impact" ? list.map(top).sort((a, b) => rankOf(a.goal) - rankOf(b.goal) || myWorkTier(a) - myWorkTier(b) || newest(a, b)) : [...list].sort((a, b) => newest(a, b, sort === "oldest" ? 1 : -1));
   return { ...groups, waiting: by(groups.waiting), moving: by(groups.moving) };
 }
 
@@ -40057,12 +40086,12 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, feedsHere = () => true,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, feedsHere = () => true, me = () => null,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
   /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
-  function MyWorkSettings({ businessId, state, pinned, titleOf, close }) {
+  function MyWorkSettings({ businessId, state, pinned, goals, titleOf, close }) {
     const [query, setQuery] = React.useState("");
     const act = store.actions(businessId), settings = store.settingsOf(state), muted = settings.buzz?.mutedChannels ?? [];
     let known = []; try { known = session()?.channels?.list?.()?.channels ?? []; } catch {}
@@ -40070,11 +40099,14 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const wanted = query.trim().toLowerCase(), shown = channels.filter((channel) => !wanted || channel.name.toLowerCase().includes(wanted));
     // Channels this Buzz can't show, in another community or left since, keep their choice.
     const flip = (id, on) => act.settings({ buzz: { ...settings.buzz, mutedChannels: on ? muted.filter((other) => other !== id) : [...new Set([...muted, id])] } });
+    const paths = goals.map((goal) => goal.path);
+    // Goals this list doesn't have now keep their place after the ones it does.
+    const moveGoal = (path, by) => { const next = myWorkMove(paths, path, by); if (next) void act.settings({ goalOrder: [...next, ...settings.goalOrder.filter((other) => !paths.includes(other))].slice(0, 100) }); };
     const mode = settings.pinned?.mode ?? "check_in";
     return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Work settings", navigation: h(ui.BackButton, { label: "Work", onClick: close }) }) },
       h(ui.PanelBody, { narrow: true },
         ui.Caption("Changes save as you make them, and follow you to your other computers."),
-        state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
+        state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice, h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
         h(ui.Section, { title: "What feeds Work" },
           h(ui.Group, null,
             h(ui.Row, { title: "Buzz mentions and direct messages", description: "Always on. They stay here after you read them, until you reply or mark them done." }),
@@ -40093,6 +40125,12 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
             trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
               options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null),
+        // Shown once Black 4 can keep the order.
+        settings.goalOrder && goals.length > 1 ? h(ui.Section, { title: "Goal order" },
+          ui.Note("Most important first. Sorting Work by goal impact follows this order."),
+          h(ui.Group, null, ...goals.map((goal, at) => h(ui.Row, { key: goal.path, title: goal.title, trailing: h(React.Fragment, null,
+            h(ui.IconButton, { label: `Move ${goal.title} up`, glyph: "up", disabled: at === 0, onClick: () => moveGoal(goal.path, -1) }),
+            h(ui.IconButton, { label: `Move ${goal.title} down`, glyph: "down", disabled: at === goals.length - 1, onClick: () => moveGoal(goal.path, 1) })) })))) : null,
         h(ui.Section, { title: "Clearing" },
           h(ui.Group, null, h(ui.SwitchRow, { label: "Clear items by themselves", description: "When you've replied or the Review is decided. Pinned items stay.", checked: settings.done?.autoClear !== false,
             onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) })))));
@@ -40118,13 +40156,22 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     const state = store.stateOf(businessId), act = store.actions(businessId);
     // Opening a thread draws this panel again, so the filters and the place in the list are kept outside it.
-    const { filter } = state.view, setFilter = (next) => { state.view = { filter: next, place: { top: 0 } }; tick(); };
+    let { filter } = state.view; const setFilter = (next) => { state.view = { filter: next, place: { top: 0 } }; tick(); };
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
-    const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
+    const data = goalsStore.goals(businessId)?.data, groups = myWorkGroups({ rows: state.list.rows, data, originOf, me: me() });
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null, atOf = (item) => myWorkAt(item, wordsOf(item)?.live);
-    const shown = myWorkFilter(myWorkSort(groups, filter.sort, atOf), filter), pinnedIds = groups.pinned.map((item) => item.id);
+    const goals = myWorkGoalOrder(data, store.settingsOf(state)?.goalOrder), sorted = () => myWorkSort(groups, filter.sort, atOf, goals);
+    let shown = myWorkFilter(sorted(), filter);
+    const gone = (part) => filter[part] && !shown[`${part}s`].some((choice) => choice.id === filter[part]);
+    // A goal or job with nothing left in Work would hide everything else, so its filter goes with it.
+    if (data && (gone("goal") || gone("job"))) {
+      state.view.filter = filter = { ...filter, goal: gone("goal") ? "" : filter.goal, job: gone("job") ? "" : filter.job };
+      shown = myWorkFilter(sorted(), filter);
+    }
+    const picks = (part) => [{ id: "", label: `All ${part}s` }, ...shown[`${part}s`], ...(gone(part) ? [{ id: filter[part], label: `Chosen ${part}` }] : [])];
+    const pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
     /** Who a direct conversation is with. */
     const peopleIn = (id) => { try { const known = session()?.profiles?.snapshot?.(); return (session()?.channels?.get?.(id)?.participants ?? []).filter((key) => key !== viewer()).map((key) => known?.get?.(key)?.name).filter(Boolean).join(", "); } catch { return ""; } };
@@ -40145,7 +40192,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
-    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, titleOf, close: () => { state.view.settings = false; tick(); } });
+    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     const card = (item) => {
@@ -40196,16 +40243,16 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
-        h(ui.Pill, { label: "Goal", value: filter.goal, options: [{ id: "", label: "All goals" }, ...shown.goals], onChange: (goal) => set({ goal }) }),
-        h(ui.Pill, { label: "Job", value: filter.job, options: [{ id: "", label: "All jobs" }, ...shown.jobs], onChange: (job) => set({ job }) }),
-        h(ui.Pill, { label: "Sort", value: filter.sort, options: [{ id: "newest", label: "Newest first" }, { id: "oldest", label: "Oldest first" }], onChange: (sort) => set({ sort }) })),
+        h(ui.Pill, { label: "Goal", value: filter.goal, options: picks("goal"), onChange: (goal) => set({ goal }) }),
+        h(ui.Pill, { label: "Job", value: filter.job, options: picks("job"), onChange: (job) => set({ job }) }),
+        h(ui.Pill, { label: "Sort", value: filter.sort, options: [{ id: "newest", label: "Newest first" }, { id: "oldest", label: "Oldest first" }, { id: "impact", label: "Goal impact" }], onChange: (sort) => set({ sort }) })),
       h(ui.PanelBody, { place: state.view.place }, h(ui.Stack, { gap: 4 },
-        state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
+        state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice, h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
         state.undo ? h(ui.ContextBox, { label: "Done" }, ui.Note(`“${state.undo.title}” is done. It comes back only if something new happens.`),
           h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => act.undo() }, "Undo"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
         list("Pinned", shown.pinned), list("Waiting on you", shown.waiting, "attention"), list("Should be moving", shown.moving),
-        any ? null : h(ui.EmptyState, { title: counts.all ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
-          description: counts.all ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
+        any ? null : h(ui.EmptyState, { title: counts.any ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
+          description: counts.any ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
           action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
         state.list.more ? ui.Note("Only the newest 200 are shown.") : null)));
   }
@@ -41236,7 +41283,8 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, feedsHere: () => myWorkFeeds(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          origin: s.origin, session, feedsHere: () => myWorkFeeds(s),
+          me: () => { const now = ctx.relay?.snapshot?.(), known = now?.session?.profiles?.snapshot?.()?.get?.(now.viewer); return { email: s.account?.email, names: known?.name && !known.nameIsFallback ? [known.name] : [] }; }, viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
           openThread: ({ communityOrigin, channelId, rootId }) => {

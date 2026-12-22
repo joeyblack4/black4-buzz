@@ -515,9 +515,10 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   const Surface = ({ label, onFocus, onBlur, children }) =>
     h("div", { "data-buzz-ui": "", role: "region", "aria-label": label, onFocus, onBlur, style: { display: "flex", flexDirection: "column", height: "100%", minHeight: 0 } }, ...each(children));
   /** A side panel's body: Buzz leaves the inset to the panel (as GitHub's). `narrow`: the content sits in a
-   * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred). */
-  const PanelBody = ({ fit = false, narrow = false, place, children }) =>
-    h("div", { "data-buzz-ui": "", ...usePlace(place), style: { padding: "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
+   * reading column, as each tab's content does on Buzz's Agents page (AgentsPage.module.css `.content`: 48rem, centred).
+   * `snug`: less above and below, for live work that needs the height. */
+  const PanelBody = ({ fit = false, snug = false, narrow = false, place, children }) =>
+    h("div", { "data-buzz-ui": "", ...usePlace(place), style: { padding: snug ? "var(--space-2) var(--space-panel-inset)" : "var(--space-panel-inset)", overflowY: fit ? "hidden" : "auto", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", gap: "var(--space-4)", color: "var(--text-standard)" } },
       ...(narrow ? [h("div", { style: { display: "flex", flexDirection: "column", gap: "var(--space-4)", width: "100%", maxWidth: "48rem", marginInline: "auto" } }, ...each(children))] : each(children)));
 
   /** A child that fills the rest of a `fill` page (an embedded browser). */
@@ -1255,8 +1256,8 @@ function buzzUi(React, { nativeSelect = false } = {}) {
   /** Who made something and what set it off, as Buzz writes a message's
    * author line: the maker's Avatar and name (and the app they used), then
    * the origin with its mark. `onOrigin` makes the origin open its thread.
-   * `inline`: the origin and `children` (chips) share the author's line. */
-  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, children }) => {
+   * `inline`: the origin and `children` (chips) share the author's line, the chips first with `originLast`. */
+  const Byline = ({ avatar, name, badge, detail, origin, originGlyph, onOrigin, inline = false, originLast = false, children }) => {
     const mark = originGlyph && ICON[originGlyph] ? originGlyph : null;
     const from = !origin ? null : onOrigin
       ? h(Button, { variant: "link", size: "text", title: inline ? `From ${origin}` : undefined, onClick: onOrigin }, h(Fragment, null, mark ? icon(ICON[mark], 12, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-1px" } }) : null, origin))
@@ -1269,17 +1270,38 @@ function buzzUi(React, { nativeSelect = false } = {}) {
         // Badge.tsx (tone success): a fact Black 4 checked, not one the agent reported.
         badge ? h("span", { "data-buzz-ui": "", className: "buzz-badge", "data-size": "xs", "data-tone": "success" }, badge) : null,
         detail ? h("span", { className: "text-caption text-subtle", style: { minWidth: 0, overflowWrap: "anywhere" } }, detail) : null,
-        ...(inline ? [from ? h("span", { key: "from", style: { minWidth: 0 } }, from) : null, ...each(children)] : [])),
+        ...(inline ? [originLast ? each(children) : [], from ? h("span", { key: "from", style: { minWidth: 0 } }, from) : null, originLast ? [] : each(children)].flat() : [])),
       from && !inline ? h("span", null, from) : null));
   };
   /** The work, big: a frame that takes the panel's height (Diffs' card,
    * `.preview`), with its Now / After toggle at the top. The live work area is
    * sized by the article's grid. Buzz places the native browser using its
-   * measured bounds, regardless of any DOM overflow clipping. */
-  const Canvas = ({ label, toolbar, fit = false, compact = false, children }) =>
-    h("figure", { "aria-label": label, style: { ...card, borderRadius: "var(--radius-container)", boxShadow: "var(--shadow-xs)", margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
+   * measured bounds, regardless of any DOM overflow clipping.
+   * `live`: a page Buzz draws, out of the plugin's reach. `tall` ({ px, width }): how high and wide the content in its picture
+   * is, when there is one. A frame shorter than that says there is more below. In a frame narrower than the content its words
+   * wrap taller, and without a picture nobody knows: then it says there may be, however short it is: how far it wraps can't be worked out.
+   * `onFull`: opens the work bigger, on the same thin line. */
+  const Canvas = ({ label, toolbar, fit = false, compact = false, live = false, tall = null, onFull, children }) => {
+    const body = React.useRef(null);
+    const [room, setRoom] = React.useState(null);
+    React.useLayoutEffect(() => {
+      const node = body.current;
+      if (!live || !node || typeof ResizeObserver !== "function") return undefined; // only live work says how much is below
+      const measure = () => { const now = `${node.clientWidth}x${node.clientHeight}`; setRoom(now); };
+      measure();
+      const watch = new ResizeObserver(measure);
+      watch.observe(node);
+      return () => watch.disconnect();
+    }, [live]);
+    const [wide, high] = String(room ?? "0x0").split("x").map(Number), shown = live && high > 0;
+    const more = !shown ? null : !tall ? "May be more below" : tall.px > high + 24 ? "More below: scroll" : wide < tall.width + 48 ? "May be more below" : null;
+    return h("figure", { "aria-label": label, style: { ...card, borderRadius: "var(--radius-container)", boxShadow: "var(--shadow-xs)", margin: 0, position: "relative", display: "flex", flexDirection: "column", flex: compact ? "0 0 auto" : "1 1 auto", minHeight: fit ? 0 : compact ? "14rem" : "min(34rem, 64vh)", maxHeight: compact ? "26rem" : undefined } },
       toolbar ? h("div", { style: { ...cardHeader, justifyContent: "space-between", borderBottom: "1px solid var(--border-standard)" } }, ...each(toolbar)) : null,
-      h("div", { style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)));
+      h("div", { ref: body, style: { flex: 1, minHeight: 0, display: "flex", alignItems: "stretch", justifyContent: "center", overflow: "auto", background: "var(--surface-inset)" } }, ...each(children)),
+      more || onFull ? h("div", { style: { flex: "none", display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: onFull ? "space-between" : "center", gap: "0 var(--space-3)", padding: "var(--space-half) var(--space-3)", borderTop: "1px solid var(--border-standard)" } },
+        h("span", { role: "status", className: "text-label-sm text-standard", style: { display: "flex", alignItems: "center", gap: "var(--space-1)" } }, ...(more ? [icon(ICON.chevron, 14, { key: "mark" }), more] : [])),
+        onFull ? h(Button, { size: "text", variant: "link", onClick: onFull }, h(Fragment, null, icon(ICON.expand, 14, { style: { marginInlineEnd: "var(--space-1)", verticalAlign: "-2px" } }), "Open full size")) : null) : null);
+  };
   /** Layers in the canvas, each filling it, the last on top (a live page over its capture). */
   const Layers = ({ children }) =>
     h("div", { style: { position: "relative", flex: 1, display: "grid", minHeight: 0 } },
@@ -1330,14 +1352,34 @@ function buzzUi(React, { nativeSelect = false } = {}) {
       return 1;
     } catch { return 1; }
   };
-  /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat). */
-  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false }) => {
+  /** How wide a picture's own content is, in its pixels: a letter in the middle of a wide page is as wide as the letter. Read
+   * from a small copy, which is enough for the edges of a block of words. The whole width when it can't be read. */
+  const contentWide = (node) => {
+    try {
+      const width = Math.min(320, node.naturalWidth), rows = Math.max(1, Math.min(1000, Math.round(node.naturalHeight / 4)));
+      const canvas = node.ownerDocument.createElement("canvas");
+      Object.assign(canvas, { width, height: rows });
+      const ink = canvas.getContext("2d", { willReadFrequently: true });
+      ink.drawImage(node, 0, 0, width, rows);
+      const { data } = ink.getImageData(0, 0, width, rows), blank = [...data.slice(-4)];
+      let left = width, right = -1;
+      for (let at = 0; at < data.length; at += 4) {
+        const x = (at / 4) % width;
+        if ((x < left || x > right) && [0, 1, 2].some((c) => Math.abs(data[at + c] - blank[c]) > 12)) { left = Math.min(left, x); right = Math.max(right, x); }
+      }
+      return right < 0 ? node.naturalWidth : Math.round((right - left + 1) * node.naturalWidth / width);
+    } catch { return node.naturalWidth; }
+  };
+  /** `natural`: a page's capture at the size it was taken, its blank end left off (a card in a chat).
+   * `onTall`: told how high and wide the captured page's own content is. */
+  const CanvasImage = ({ src, alt, onOpen, openLabel = "Open full view", natural = false, onTall }) => {
     // Measured per picture: a new src is unmeasured until it loads (or is already loaded).
     const [measured, setMeasured] = React.useState(null);
     const tall = !!src && measured?.src === src && measured.tall;
     const measure = (node) => {
       if (!node?.naturalWidth) return;
       const next = node.naturalHeight > node.naturalWidth * 1.4;
+      if (onTall && measured?.src !== src) onTall({ px: Math.round(node.naturalHeight * contentEnd(node)), width: contentWide(node) });
       setMeasured((last) => (last?.src === src && last.tall === next ? last : { src, tall: next, width: node.naturalWidth, height: node.naturalHeight, end: natural ? contentEnd(node) : 1 }));
     };
     const own = natural && measured?.src === src ? measured : null;
@@ -1388,27 +1430,36 @@ function buzzUi(React, { nativeSelect = false } = {}) {
           item.note ? h("span", { className: "text-caption text-subtle" }, item.note) : null)]));
   /** What approving permits, in full. */
   const Permits = (text) => h("p", { className: "m-0 text-body-sm text-standard", style: { overflowWrap: "anywhere" } }, text);
-  /** A short window (a small laptop, a panel under a tall bar): the question is set smaller and the closed sections
-   * share one line, so the work keeps the room they took. The question comes first there: it is never the part that has to be
-   * scrolled to. */
-  const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`;
+  /** The work is the main thing: the question is set small and first, and the closed sections share one line under the
+   * work, each with its hint (what approving does), so it takes what is left. With room beside it (a full page), both
+   * stand next to the work, which then has the whole height. */
+  const articleFit = (id) => { const box = `[id="${id}"]`, part = `${box} > article >`, top = `${part} :first-child`, end = `${part} :last-child`, open = `:has([aria-expanded="true"])`, beside = "(width >= 54rem)", under = "(width < 54rem)";
     return `${box} { container-type: size; flex: 1; min-height: 0; }
-${box} > article { display: grid; grid-template-rows: fit-content(32%) minmax(0, 1fr) fit-content(38%); gap: var(--space-3); height: 100%; }
+${box} > article { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); height: 100%; }
 ${top}, ${end} { overflow: auto; min-height: 0; }
-@container (max-height: 30rem) {
-  ${box} > article { grid-template-rows: fit-content(28%) minmax(0, 1fr) fit-content(20%); gap: var(--space-2); }
+${top} h2 { order: -1; font-size: 1.0625rem; line-height: 1.3; }
+@container ${under} {
+  ${box} > article { grid-template-rows: fit-content(28%) minmax(0, 1fr) fit-content(20%); }
   ${box} > article:has(> :last-child [aria-expanded="true"]) { grid-template-rows: fit-content(20%) minmax(0, 1fr) fit-content(36%); }
-  ${top} h2 { order: -1; font-size: 0.9375rem; line-height: 1.3; }
-  ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-3) !important; }
-  ${end}:not(${open}) > * > * { flex: 1 1 8rem; min-width: 0; }
-  ${end} [aria-expanded="false"] .text-caption { display: none; }
+  ${end}:not(${open}) > * { display: flex !important; flex-flow: row wrap !important; gap: 0 var(--space-2) !important; }
+  ${end}:not(${open}) > * > * { flex: 1 1 10.5rem; min-width: 0; }
+  ${end}:not(${open}) > * > :last-child { flex: 0 1 6rem; }
 }
-@container (max-height: 18rem) {
+@container ${under} and (max-height: 34rem) {
+  ${box} > article { grid-template-rows: fit-content(22%) minmax(0, 1fr) fit-content(20%); }
+  ${top} h2 { font-size: 0.9375rem; }
+}
+@container ${under} and (max-height: 18rem) {
   ${box} > article { grid-template-rows: fit-content(45%) minmax(0, 1fr) fit-content(24%); }
-}`; };
+}
+@container ${beside} {
+  ${box} > article { grid-template: fit-content(50%) minmax(0, 1fr) / 18rem minmax(0, 1fr); gap: var(--space-3) var(--space-4); }
+  ${part} :nth-child(2) { grid-area: 1 / 2 / -1 / 3; }
+}
+${end} [aria-expanded="false"] span:has(> .text-caption) { flex-wrap: wrap; row-gap: 0 !important; }
+${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal !important; }`; };
   /** A decision's heading, its work and its details. `fit`: live work fills what the other two leave. They are capped
-   * and scroll within themselves, so the work keeps at least 30% of the height, and about half of a short one until a
-   * section is opened. The whole never scrolls: Buzz draws a live page as a native layer, cut off only at the window's
+   * and scroll within themselves, so the work keeps at least about half of the height, and the whole of it on a wide page. The whole never scrolls: Buzz draws a live page as a native layer, cut off only at the window's
    * edge, so a scrolled page would cover Approve. */
   const Article = ({ label, heading, details, fit = false, children }) => {
     const id = `b4-article-${React.useId()}`;
@@ -1438,12 +1489,33 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
   /** A message's card (Diffs' DiffMessage card): a quiet frame around rows. */
   const MessageCard = ({ label, children }) =>
     h("div", { "data-buzz-ui": "", role: "group", "aria-label": label, style: { ...card, width: "100%", display: "grid" } }, ...each(children));
+  /** Several things in one message's card, one shown at a time: a numbered button for each, then `action`; above
+   * them back, next and the card's own icon `tools`. `items`: `{ id, name, state, mark, off, picked, onPick }`. `state` says in words what its `mark` (an
+   * ICON name) shows; one with `onPick` has a checkbox instead of a mark; `off` can't be opened any more. */
+  const NumberStrip = ({ label, items, value, onChange, tools, action }) => {
+    const open = items.filter((item) => !item.off), at = items.findIndex((item) => item.id === value);
+    const near = (step) => { for (let n = at + step; n >= 0 && n < items.length; n += step) if (!items[n].off) return items[n].id; return null; };
+    const step = (name, glyph, to) => h(IconButton, { label: name, glyph, disabled: to === null, onClick: () => onChange(to) });
+    const line = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--space-1) var(--space-2)", minWidth: 0 };
+    return h("div", { role: "group", "aria-label": label, style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-2) var(--space-3)", minWidth: 0 } },
+      h("div", { style: { ...line, justifyContent: "space-between" } }, Strong(label),
+        h("span", { style: { display: "inline-flex" } }, open.length > 1 ? [h(Fragment, { key: "steps" }, step("Previous decision", "back", near(-1)), step("Next decision", "arrowRight", near(1)))] : null, ...each(tools))),
+      h("div", { style: line },
+        ...items.map((item, n) => h("span", { key: item.id, style: { display: "inline-flex", alignItems: "center", gap: "var(--space-half)" } },
+          item.onPick ? h(Checkbox, { size: "sm", checked: !!item.picked, label: `Select ${n + 1}: ${item.name}`, onCheckedChange: item.onPick })
+            : item.mark ? h("span", { title: item.state, className: "text-secondary", style: { display: "grid" } }, icon(ICON[item.mark] ?? ICON.check, 14)) : null,
+          h(Button, { size: "sm", shape: "control", variant: item.id === value ? "subtle" : "ghost", disabled: !!item.off, title: [item.name, item.state].filter(Boolean).join(" · "),
+            "aria-label": [`${n + 1}: ${item.name}`, item.state, item.id === value ? "shown below" : null].filter(Boolean).join(", "), onClick: () => onChange(item.id) }, String(n + 1)))),
+        action ? h("span", { style: { marginInlineStart: "auto" } }, action) : null));
+  };
   /** One row in a message's card: the question, its live state, Open or custom actions. */
   /** A table cell's identity: the avatar held beside its lines (as MessageRow lays out its avatar), never wrapped above them. */
   const AvatarCell = ({ avatar, children }) =>
     h("div", { style: { display: "flex", alignItems: "flex-start", gap: "var(--space-2)", minWidth: 0 } },
       avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null,
       h("span", { style: { display: "grid", gap: "var(--space-1)", minWidth: 0, flex: 1 } }, ...each(children)));
+  /** A quiet line inside a message's card, lined up with its rows. */
+  const MessageNote = ({ children }) => h("div", { role: "status", className: "text-caption text-subtle", style: { padding: "0 var(--space-3) var(--space-2)", overflowWrap: "anywhere" } }, ...each(children));
   const MessageRow = ({ title, subtitle, avatar, thumbnail, loading = false, onOpen, openLabel = "Open", onActivate, activateLabel, expands = true, actions }) => {
     const media = thumbnail ? h("img", { src: thumbnail, alt: "", style: { width: "4.5rem", height: "3.25rem", objectFit: "cover", objectPosition: "top", flex: "none", borderRadius: "var(--radius-control)", border: "1px solid var(--border-standard)" } })
       : avatar ? h("span", { style: { flex: "none", display: "grid" } }, avatar) : null;
@@ -1816,8 +1888,12 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
 
   /** One Buzz-native Kanban or triage card: crisp hairline border, blue border when
    * selected, dashed treatment for `variant="private"`, optional `eyebrow`,
-   * 3-line summary, pill `meta`, and non-nested `trailing` action. */
-  const BoardCard = ({ title, eyebrow, summary, meta, trailing, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
+   * 3-line summary, pill `meta`, and non-nested `trailing` action. `whole`: the
+   * summary wraps in full. `lead`: a control before the title (a Checkbox).
+   * `below`: more of the card under its row, outside its button, for controls of
+   * its own. `compact`: one line, the title cut short with `meta` beside it and
+   * no summary. `onKeyDown` hears keys pressed anywhere on the card. */
+  const BoardCard = ({ title, eyebrow, summary, meta, trailing, lead, below, compact = false, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
     const isPrivate = variant === "private";
     const cardBorder = selected
       ? `1.5px solid ${BRICK_BLUE}`
@@ -1829,24 +1905,29 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
       : "var(--surface-panel)";
     const titleColor = isPrivate ? `color-mix(in srgb, ${TINT.violet} 74%, var(--text-standard))` : undefined;
     return h("li", { style: { minWidth: 0, listStyle: "none", borderTop: dropBefore ? `2px solid ${BRICK_BLUE}` : undefined, paddingTop: dropBefore ? "var(--space-1)" : undefined },
-        draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop },
+        draggable: draggable || undefined, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop, onKeyDown },
       h("div", { "data-buzz-ui": "", "data-navigation-card": "", "data-tone": "default", className: "navigation-card",
           style: { background: cardBg, borderRadius: "var(--radius-container)", border: cardBorder,
             boxShadow: selected ? "var(--shadow-sm)" : undefined, overflow: "hidden" } },
         h("div", { className: "navigation-card-row" },
           h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
               "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen,
-              style: { padding: "0.875rem 0.9375rem" } },
+              style: compact ? { padding: "var(--space-1h) var(--space-3)" } : { padding: "0.875rem 0.9375rem" } },
             h("span", { className: "navigation-item-label" },
-              h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
+              compact ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } },
+                h("strong", { className: "text-label-sm text-standard", title: typeof title === "string" ? title : undefined, style: { flex: 1, minWidth: 0, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+                meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "none", display: "flex", alignItems: "center", gap: "var(--space-2)", whiteSpace: "nowrap" } }, ...each(meta)) : null)
+              : h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
                 eyebrow ? h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } }, ...each(eyebrow)) : null,
                 h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere", fontWeight: 500, lineHeight: 1.38, color: titleColor, display: isPrivate ? "inline-flex" : undefined, alignItems: isPrivate ? "center" : undefined, gap: isPrivate ? "0.375rem" : undefined } },
                   isPrivate ? icon(ICON.alert, 13, { style: { flex: "none" } }) : null,
                   title),
                 summary ? h("span", { className: "text-body-sm text-subtle",
-                  style: { overflow: "hidden", overflowWrap: "anywhere", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", lineHeight: 1.42 } }, summary) : null,
+                  style: { overflowWrap: "anywhere", lineHeight: 1.42, ...(whole ? {} : { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" }) } }, summary) : null,
                 meta ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "0.1875rem", gap: "0.375rem" } }, ...each(meta)) : null))),
-          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlockStart: "0.625rem", paddingInlineEnd: "0.625rem" } }, ...each(trailing)) : null)));
+          lead ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", alignSelf: compact ? "center" : "flex-start", paddingBlockStart: compact ? undefined : "0.875rem", paddingInlineStart: "0.75rem" } }, lead) : null,
+          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: compact ? "center" : "flex-start", gap: compact ? 0 : "var(--space-1)", paddingBlockStart: compact ? undefined : "0.625rem", paddingInlineEnd: compact ? "var(--space-1)" : "0.625rem" } }, ...each(trailing)) : null),
+        below ? h("div", { style: { display: "grid", gap: "var(--space-2)", minWidth: 0, padding: "var(--space-2) 0.9375rem 0.875rem", overflowWrap: "anywhere" } }, ...each(below)) : null));
   };
 
   /** The card grid (role grid). */
@@ -2941,7 +3022,7 @@ ${top}, ${end} { overflow: auto; min-height: 0; }
 
   return { brandBlue: BRICK_BLUE, Marked, RunStrip, Bricks, SignalPill, SignalSummary, Callout, Caution, CardGrid, StatusCard, StatusHeader, StatTile, Figure, BarList, TrendChart, LeftMeter, LogoTile, InitialTile, GlyphTile, TitleBlock, ItemCard, SegmentedField, FileDropZone, DocCanvas, CardNote, IconLabel, ListSection, ListRow, ToneText, CenteredScroll, DotLabel, VARIANTS, SectionTitle, Section, Group, Row, Button, Input, Switch, SwitchRow, Pill, Popup, Native, TextField, Stack, Column, Actions, Note, ErrorLine, Spinner, Status, Value, Alert, Code,
     Header, IconButton, PanelHeader, PanelFrame, BackButton, Page, Subview, Surface, PanelBody, Fill, Toolbar, Badge, SearchField, EmptyState, NavItem, ShortcutMenu: buzzControls.Popover && buzzControls.IconButton ? ShortcutMenu : null, Tabs, Disclosure, CountBadge, Dot, LinkChip, OneTimeCode, CodeColumn, Failure, Notice,
-    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, MessageRow,
+    Frame, Avatar, Byline, Canvas, Layers, LivePage, CanvasImage, ViewSwitch, QuietLine, FactList, Question, Permits, Article, InfoCard, Chip, ChipRow, AvatarCell, Hero, FlowStrip, Accordion, RosterTable, DiffText, ChangeTable, MediaPair, DecisionBar, DecisionCard, Skeleton, Checkbox, ChoiceCards, SelectRow, ListGroup, Split, MessageCard, NumberStrip, MessageNote, MessageRow,
     BoardWorkspace, BoardColumns, BoardColumn, BoardCard, TonePill, FilterPills, ContextBox,
     StatusDot, StatusBadge, QuotaMeter, QuotaMeters, Kbd, ActivityStrip, AttentionLane, DataTable, CommandPalette, CommandWorkspace, RailRow, AvatarStack, CommunityTile, TileGrid,
     Title, Heading, Paragraph, Caption, Strong, Lines, Line, Pre, ICON,

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
+import { buzzUi, workJobThreads, workDedupeThreads, workLinkReports, workProjectSuggestions, workspacePublicThread, workspaceThreadNavigation, workspaceBusinesses, workspaceCall, workspaceCanSee, openBusinessTools, moneyMapLinks, workspaceSession, installWorkspace, reviewAssigneeChoice } from "../plugins/black4/plugin.js";
 
 const [a, b] = ["alpine", "brook"].map(name => ({ name, businessId: name, buzzCommunity: { communityId: "wss://" + name + ".example.test" } }));
 const staff = { kind: "staff" };
@@ -155,6 +155,38 @@ test("the business card replaces the extra primary pin and keeps basic navigatio
   sim.switchTo(a,admin);
   await tick();
   assert.deepEqual(cards.map(c => c.title), [a.name]);
+  scope.dispose();
+});
+
+test("All Features pins the seven available customer shortcuts for admins and members", async () => {
+  const sim = harness(admin);
+  let card, registered = [{ pluginId: "ai.black4", id: "black4-agents" }];
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore: (_, read) => read(), useReducer: () => [0, () => {}], useEffect() {},
+  };
+  (buzzUi.hosts ??= new WeakMap()).set(react, { Popover: () => null, IconButton: () => null });
+  const ctx = { ...sim.ctx, react, pages: { register() {}, snapshot: () => registered }, effect() {} };
+  const scope = installWorkspace(ctx, { ...sim, call: async () => ({ businesses: [a] }), lookup: () => null,
+    sections: { registerCard: c => { card = c; } } });
+  const render = () => {
+    const business = card.component({ Row: "row" });
+    const shortcuts = business.type(business.props).children.at(-1);
+    return shortcuts.type(shortcuts.props).children;
+  };
+  const labels = rows => rows.map(row => row.props.label);
+  const seven = ["Context", "Jobs", "Reviews", "Reports", "Goals", "Roadmap", "Team Agents"];
+  for (const person of [admin, { kind: "customer", businesses: [{ ...a, admin: false }] }]) {
+    sim.switchTo(a, person);
+    await tick();
+    const sidebar = render();
+    assert.deepEqual(labels(sidebar), [...seven, "All Features"]);
+    const menu = sidebar.at(-1).props;
+    assert.deepEqual(menu.rows.filter(row => row.pinned).map(row => row.label), seven);
+    assert.equal(menu.footer.label, "How it works");
+  }
+  registered = [];
+  assert.deepEqual(labels(render()), [...seven.slice(0, -1), "All Features"]);
   scope.dispose();
 });
 
@@ -512,6 +544,13 @@ test("a review's job opens beside the chat on screen, else on its page, and only
   target = { kind: "conversation", channelId: "one", scope: { viewer, communityOrigin: origin } };
   await scope.openBeside(review, () => plain.push(review));
   assert.deepEqual([seen.at(-1).channelId, seen.pop().detail.target, plain.length], ["one", review, 0]);
+  const group = "https://app.black4.ai/reviews?only=rv_1&pick=rv_1~a&pick=rv_1~b";
+  ctx.panels.requestOpen = () => assert.fail("must preserve the group's own history entry");
+  await scope.openBeside(group, () => assert.fail("should open beside chat"));
+  target = seen.pop();
+  assert.equal(target.detail.target, group);
+  await scope.jobOpener(a.businessId, "sw_1")();
+  assert.deepEqual(seen.pop(), page, "push a job page over the group so Back can restore it");
   viewer = "d".repeat(64);
   await scope.openBeside(review, () => plain.push(review));
   assert.deepEqual([seen.length, plain], [0, [review]]);
@@ -1051,4 +1090,85 @@ test("Core opens its built-in Money Map only for staff with a named business gra
   sim.switchTo(b, staffAccount); await tick();
   assert.equal(row(), undefined);
   assert.equal(screen().props.title, "This view is unavailable.");
+});
+
+test("workspace links fit Buzz's small preview rail and keep their open and dismiss actions", async () => {
+  const sim = harness();
+  const previews = [], effects = [];
+  const SmallCard = () => null, dismiss = async () => {};
+  const title = "Campaign scorecard and revised targets for the rest of the quarter";
+  const ctx = { ...sim.ctx, effect() {}, pages: { register() {} }, panels: { register() {} },
+    conversation: { ui: { SmallCard }, registerLinkPreview(p) { previews.push(p); } },
+    react: { createElement: (type, props, ...children) => ({ type, props, children }),
+      useSyncExternalStore: (_, read) => read(), useState: value => [value, () => {}],
+      useEffect: fn => effects.push(fn), useReducer: () => [0, () => {}] } };
+  const scope = installWorkspace(ctx, { ...sim, lookup: () => null, sections: { registerCard() {} },
+    call: async name => name === "list_businesses" ? { businesses: [a] }
+      : name === "get_business_context" ? { documents: [{ id: "note", title, path: "internal/plan.md" }] } : {} });
+  await tick();
+  let opened = 0;
+  const render = url => {
+    let card = previews.find(p => p.matches(url)).component({ url, dismiss, open() { opened++; return true; } });
+    while (card.type !== SmallCard && typeof card.type === "function") card = card.type(card.props);
+    assert.equal(card.type, SmallCard);
+    assert.equal(card.props.url, url);
+    assert.equal(card.props.dismiss, dismiss);
+    return card.props;
+  };
+  const base = "https://app.black4.ai/businesses/alpine";
+  const doc = base + "/context?doc=note";
+  assert.equal(render(doc).loading, true);
+  const cleanups = effects.splice(0).map(fn => fn());
+  await tick();
+  const loaded = render(doc);
+  assert.equal(loaded.title, title);
+  assert.equal(loaded.caption, "Staff only · alpine · Internal");
+  assert.equal(loaded.loading, false);
+  assert.equal(loaded.open(), true);
+  await loaded.action.props.onClick();
+  assert.equal(opened, 2);
+  for (const url of [base + "?zoom=jobs&item=job%3Aone", base + "?zoom=work&item=goal%3Agoals%2Fone.md",
+    "https://app.black4.ai/context?mode=new", "https://app.black4.ai/businesses/other/context?doc=note"]) {
+    assert.ok(render(url).caption);
+  }
+  for (const cleanup of cleanups) cleanup?.();
+  scope.dispose();
+});
+
+test("job threads use centered history visits and prefer a verified shared channel over a different business relay", async () => {
+  const sim = harness(staff), origin = "https://black4.communities.buzz.xyz";
+  sim.switchTo({ buzzCommunity: { communityId: origin } });
+  const scope = workspaceSession(sim);
+  await tick();
+  scope.choose(scope.snapshot(), b);
+  const s = scope.snapshot(), viewer = "f".repeat(64), root = "a".repeat(64);
+  const channel = { channelType: "stream", name: "design", viewerMembership: { pubkey: viewer, joined: true } };
+  const relay = { viewer, origin, session: { channels: { get: id => id === "design" ? channel : null } } };
+  const client = { viewer, memberships: [] };
+  const ctx = { relay: { snapshot: () => relay }, reflect: { get: () => ({ snapshot: () => client }) } };
+  const job = { kind: "page", pageId: "workspace", route: { params: { job: "job1" } } };
+  const history = [job];
+  let index = 0;
+  const nav = { open(t, options) {
+    assert.ok(!options?.replace);
+    history[++index] = t;
+    return { status: "opened" };
+  }, snapshot: () => ({ entry: { target: history[index] } }) };
+  const threads = workspaceThreadNavigation(ctx, nav, scope, s);
+  const request = { jobThread: true, channelId: "design", messageId: root };
+  assert.equal(threads.localJobChannel("design")?.name, "design");
+  assert.deepEqual(await threads.openChannelBesidePanel(request), { ok: true });
+  for (let i = 0; i < 3; i++) {
+    assert.equal(history[--index], job);
+    assert.deepEqual(history[++index], { version: 1, kind: "conversation", channelId: "design", inline: root, scope: { viewer, communityOrigin: origin } });
+  }
+  index = 0;
+  channel.viewerMembership.pubkey = "someone-else";
+  assert.equal((await threads.openChannelBesidePanel(request)).ok, false);
+  assert.equal(index, 0, "no visit to an inaccessible community");
+  client.memberships.push({ id: b.buzzCommunity.communityId });
+  assert.equal((await threads.openChannelBesidePanel({ ...request, channelId: "remote" })).ok, true);
+  assert.equal(history[index].scope.communityOrigin, "https://brook.example.test");
+  assert.equal(history[index].detail, undefined);
+  scope.dispose();
 });

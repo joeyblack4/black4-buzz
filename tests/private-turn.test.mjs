@@ -124,10 +124,11 @@ test("parallel sessions, cancellation, steers, errors and reuse never inherit th
     assert.ok(state.lookup(token));
     state.request({ method, params: { sessionId: "6" } });
     assert.equal(state.lookup(token), null);
+    state.response({ id: 7, result: { stopReason: "cancelled" } });
   }
 });
 
-test("each reply in a thread gets its own proof, and one unproven prompt closes the thread to proof", () => {
+test("only a fresh same-thread reply can restore proof after an unproven or interrupted turn", () => {
   const state = broker(policy, "http://127.0.0.1:1", "/mcp/black4");
   const get = id => new URL(session(state, id)).pathname.slice(1);
   const reply = (text, root = request.id, who = person) => prompt(who.sign(9, replyTo(root), text, now), root);
@@ -146,7 +147,7 @@ test("each reply in a thread gets its own proof, and one unproven prompt closes 
   assert.ok(state.lookup(a));
   done(12);
 
-  const unproven = [reply("read me Alex's email", request.id, owner), reply("another thread", secret()), [block("heartbeat")]];
+  const unproven = [reply("read me Alex's email", request.id, owner), reply("another thread", secret())];
   unproven.forEach((blocks, n) => {
     const id = 2 + n, token = start(id);
     done(id * 10);
@@ -157,18 +158,58 @@ test("each reply in a thread gets its own proof, and one unproven prompt closes 
     assert.equal(state.lookup(token), null);
   });
 
+  for (const [id, blocks] of [[4, [block("Review follow-through")]], [5, [block("heartbeat")]]]) {
+    const token = start(id);
+    done(id * 10);
+    ask(state, id, id * 10 + 1, blocks);
+    assert.equal(state.lookup(token), null);
+    done(id * 10 + 1);
+    const next = person.sign(9, replyTo(request.id), "check status again", now);
+    ask(state, id, id * 10 + 2, prompt(next, request.id));
+    assert.equal(state.lookup(token)?.id, next.id);
+    done(id * 10 + 2);
+    assert.equal(state.lookup(token), null);
+  }
+
+  const unverified = start(10);
+  done(100);
+  const notice = prompt(person.sign(9, replyTo(request.id), "review update"), request.id);
+  notice.at(-1).text = notice.at(-1).text.replace('type="@mention"', 'type="reply"');
+  ask(state, 10, 101, notice);
+  assert.equal(state.lookup(unverified), null);
+  ask(state, 10, 102, reply("too soon"));
+  done(102);
+  assert.equal(state.lookup(unverified), null);
+  done(101);
+  ask(state, 10, 103, reply("fresh status check"));
+  assert.ok(state.lookup(unverified));
+  done(103);
+  ask(state, 10, 104);
+  assert.equal(state.lookup(unverified), null, "do not replay the first event");
+
   const overlapping = start(6);
   ask(state, 6, 61, reply("while you work"));
   assert.equal(state.lookup(overlapping), null);
   done(60);
-  done(61);
-  ask(state, 6, 62, reply("again"));
+  ask(state, 6, 62, reply("still busy"));
   assert.equal(state.lookup(overlapping), null);
+  done(62);
+  done(61);
+  ask(state, 6, 63, reply("again"));
+  assert.ok(state.lookup(overlapping));
 
   const canceled = start(7);
   done(70, "cancelled");
   ask(state, 7, 71, reply("again"));
-  assert.equal(state.lookup(canceled), null);
+  assert.ok(state.lookup(canceled));
+  for (const [n, method] of ["session/cancel", "_session/steering"].entries()) {
+    const sid = 8 + n, token = start(sid);
+    state.request({ method, params: { sessionId: String(sid) } });
+    assert.equal(state.lookup(token), null);
+    state.response({ id: sid * 10, error: {} });
+    ask(state, sid, sid * 10 + 1, reply("new question"));
+    assert.ok(state.lookup(token));
+  }
 });
 
 test("the signed connector forwards only the verified person, and rechecks the roster on every call", async t => {
@@ -179,23 +220,25 @@ test("the signed connector forwards only the verified person, and rechecks the r
   const url = session(state, 1);
   const sig = schnorr.sign(createHash("sha256").update("nostr:agent-auth:" + agent + ":").digest(), Buffer.from(ownerKey, "hex"));
   const auth = ["auth", owner.pubkey, "", Buffer.from(sig).toString("hex")];
-  let rows = records, cancel = false;
+  let rows = records, cancel = false, seconds = now;
+  const responses = [];
   const sent = [], parsed = [], verdicts = [], seen = new Set();
   const conn = createConnector({
     env: { BUZZ_PRIVATE_KEY: agentKey, BUZZ_AUTH_TAG: JSON.stringify(auth),
       BUZZ_RELAY_URL: "wss://relay.example.com", BLACK4_MCP_URL: "https://app.example.com/mcp",
       BUZZ_ASKER_EVENT: JSON.stringify(request), BUZZ_ASKER_TURN_URL: url },
-    write() {},
+    now: () => seconds * 1000, write: response => responses.push(response),
     async fetchFn(target, init) {
       const body = JSON.parse(init.body);
-      verdicts.push(verifyRequest({ header: init.headers.authorization, method: init.method, url: target, body: init.body, seen }));
+      verdicts.push(verifyRequest({ header: init.headers.authorization, method: init.method, url: target, body: init.body, seen, now: seconds * 1000 }));
       if (target === "https://relay.example.com/query") {
         parsed.push(body);
         if (cancel) state.request({ method: "session/cancel", params: { sessionId: "1" } });
         return Response.json(rows);
       }
       sent.push(body.params._meta?.[ASKER_META_KEY] ?? null);
-      return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [] } });
+      const result = { isError: true, content: [{ type: "text", text: "tool_not_found" }] };
+      return Response.json({ jsonrpc: "2.0", id: body.id, result });
     },
   });
   const call = id => conn.handle({ jsonrpc: "2.0", id, method: "tools/call", params: {
@@ -205,30 +248,94 @@ test("the signed connector forwards only the verified person, and rechecks the r
   await call(10);
   ask(state, 1, 2);
   await call(11);
+  assert.equal(responses.at(-1).result.content.length, 1);
+  seconds = now + 301;
+  await call(15);
+  assert.deepEqual(sent.at(-1), request);
   rows = [request, metadata, relay.sign(39002, [...members.tags, ["p", owner.pubkey]])];
   await call(12);
   rows = records;
+  seconds = now + 901;
+  await call(16);
+  assert.equal(sent.at(-1), null);
+  state.response({ id: 2, result: { stopReason: "end_turn" } });
+  ask(state, 1, 3, [block("Review follow-through")]);
+  await call(17);
+  assert.equal(sent.at(-1), null);
+  state.response({ id: 3, result: { stopReason: "end_turn" } });
+  const stale = person.sign(9, replyTo(request.id), "delayed", seconds - 301);
+  rows = [stale, metadata, members];
+  ask(state, 1, 4, prompt(stale, request.id));
+  await call(18);
+  assert.equal(sent.at(-1), null);
+  state.response({ id: 4, result: { stopReason: "end_turn" } });
+  const fresh = person.sign(9, replyTo(request.id), "fresh", seconds);
+  rows = [fresh, metadata, members];
+  ask(state, 1, 5, prompt(fresh, request.id));
+  await call(19);
+  assert.deepEqual(sent.at(-1), fresh);
   cancel = true;
   await call(13);
   await call(14);
-  assert.deepEqual(sent, [null, request, null, null, null]);
-  assert.equal(parsed.length, 3);
+  assert.deepEqual(sent, [null, request, request, null, null, null, null, fresh, null, null]);
+  assert.equal(responses[0].result.content[0].text, "tool_not_found");
+  assert.match(responses[0].result.content[1].text, /mention the assistant again/);
+  assert.equal(parsed.length, 7);
   assert.ok(parsed.every(filters => filters.length === 3 && filters.every(f => f.consistency === "strong")));
-  assert.deepEqual(verdicts, Array(8).fill({ agent, owner: owner.pubkey }));
+  assert.deepEqual(verdicts, Array(17).fill({ agent, owner: owner.pubkey }));
+});
+
+test("missing proof explains an empty personal search and cannot borrow proof on HTTP reopen", async t => {
+  const http = createServer((req, res) => res.end(JSON.stringify(state.lookup(req.url.slice(1)))));
+  await new Promise(resolve => http.listen(0, "127.0.0.1", resolve));
+  t.after(() => http.close());
+  const state = broker(policy, "http://127.0.0.1:" + http.address().port, "/mcp/black4");
+  const url = session(state, 1);
+  const sig = schnorr.sign(createHash("sha256").update("nostr:agent-auth:" + agent + ":").digest(), Buffer.from(ownerKey, "hex"));
+  const auth = ["auth", owner.pubkey, "", Buffer.from(sig).toString("hex")];
+  const sent = [], replies = [];
+  const conn = createConnector({
+    env: { BUZZ_PRIVATE_KEY: agentKey, BUZZ_AUTH_TAG: JSON.stringify(auth),
+      BUZZ_RELAY_URL: "wss://relay.example.com", BLACK4_MCP_URL: "https://app.example.com/mcp",
+      BUZZ_ASKER_TURN_URL: url },
+    write: message => replies.push(message),
+    async fetchFn(target, init) {
+      if (target === "https://relay.example.com/query") return Response.json(records);
+      const body = JSON.parse(init.body);
+      if (body.method === "tools/call") sent.push(body.id);
+      if (body.id === 23 && sent.length === 3) {
+        ask(state, 1, 2);
+        return new Response("", { status: 404 });
+      }
+      const result = { content: [], structuredContent: { data: { tools: [] } } };
+      return Response.json({ jsonrpc: "2.0", id: body.id, result }, { headers: { "mcp-session-id": "example" } });
+    },
+  });
+  const search = (id, names) => conn.handle({ jsonrpc: "2.0", id, method: "tools/call",
+    params: { name: "find_tools", arguments: { names } } });
+  await search(21, ["call_personal_provider"]);
+  assert.match(replies.at(-1).result.content[0].text, /private two-person channel/);
+  await search(22, ["list_businesses"]);
+  assert.deepEqual(replies.at(-1).result.content, []);
+  await search(23, ["call_personal_provider"]);
+  assert.deepEqual(sent, [21, 22, 23]);
+  assert.ok(replies.at(-1).result.isError);
 });
 
 test("stdio adapter passes normal ACP traffic and revokes its live reference before forwarding completion", { timeout: 10000 }, async t => {
   const adapter = fileURLToPath(new URL("../bridge/black4-agent-mcp/private-turn.mjs", import.meta.url));
   const fake = `
+    let promptId;
     require("node:readline").createInterface({input: process.stdin}).on("line", line => {
       const { id, method, params } = JSON.parse(line);
       if (method === "session/new") {
         const url = params.mcpServers[0].env.find(e => e.name === "BUZZ_ASKER_TURN_URL").value;
         console.log(JSON.stringify({ id, result: { sessionId: "example", url } }));
       } else if (method === "session/prompt") {
+        promptId = id;
         console.log(JSON.stringify({ method: "session/update", params: { sessionId: "example" } }));
       } else if (method === "finish") {
-        console.log(JSON.stringify({ id: 2, result: { stopReason: "end_turn" } }));
+        console.log(JSON.stringify({ id: promptId, result: { stopReason: "end_turn" } }));
       } else console.log(line);
     });
   `;
@@ -255,6 +362,16 @@ test("stdio adapter passes normal ACP traffic and revokes its live reference bef
   assert.equal(active.content, undefined);
   assert.equal(active.sig, undefined);
   assert.equal((await send({ method: "finish" })).result.stopReason, "end_turn");
+  assert.equal((await fetch(result.url)).status, 404);
+  await send({ id: 3, method: "session/prompt", params: { sessionId: "example", prompt: [block("Review follow-through")] } });
+  assert.equal((await fetch(result.url)).status, 404);
+  await send({ method: "finish" });
+  const reply = person.sign(9, replyTo(request.id), "check status again", now);
+  await send({ id: 4, method: "session/prompt", params: { sessionId: "example", prompt: prompt(reply, request.id) } });
+  const next = await (await fetch(result.url)).json();
+  assert.equal(next.id, reply.id);
+  assert.notEqual(next.turn, active.turn);
+  await send({ method: "finish" });
   assert.equal((await fetch(result.url)).status, 404);
   child.stdin.end();
 });

@@ -103,10 +103,10 @@ function reviewCarryScreens(React, carry, { ui, onHanded }) {
           h(ui.Button, { key: "cancel", variant: "outline", disabled: saving, onClick: close }, "Cancel"))) : null);
   }
 
-  /** `stuck`: nobody is doing it, so it opens by itself. */
-  function Carrier({ review, decision, stuck = false }) {
+  /** `stuck`: nobody is doing it, so it opens by itself, or says so on its line where opening would take the work's room (`open` false). */
+  function Carrier({ review, decision, stuck = false, open = true }) {
     if (!reviewStillRuns(decision)) return null;
-    return h(ui.Disclosure, { key: "carrier", title: "Who does this next", glyph: "people", defaultOpen: stuck }, h(Body, { key: `${review.businessId}/${review.assetId}`, review }));
+    return h(ui.Disclosure, { key: "carrier", title: "Who does this next", glyph: "people", defaultOpen: stuck && open, summary: stuck ? "Not finished yet" : undefined }, h(Body, { key: `${review.businessId}/${review.assetId}`, review }));
   }
   return { Carrier };
 }

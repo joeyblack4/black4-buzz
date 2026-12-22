@@ -142,3 +142,12 @@ test("how the agent stands, and when it matters", () => {
   for (const [decision, runs] of [[{ verdict: "approved", executionStatus: "blocked" }, true], [{ verdict: "approved" }, true], [{ verdict: "approved", executionStatus: "completed" }, false],
     [{ verdict: "approved", executionStatus: "pending", withdrawn: true }, false], [{ verdict: "rejected" }, false], [null, false]]) assert.equal(reviewStillRuns(decision), runs);
 });
+
+test("work nobody has finished opens who does it, unless that would take the room of the work beside it: then its line says so", () => {
+  const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+  const { Carrier } = plugin.reviewCarryScreens({ createElement: h }, {}, { ui: { Disclosure: "disclosure" } });
+  const at = (props) => { const { defaultOpen, summary } = Carrier({ review: { businessId: "b", assetId: "a" }, decision: { verdict: "approved" }, ...props }).props; return [defaultOpen, summary]; };
+  assert.deepEqual(at({ stuck: true }), [true, "Not finished yet"]);
+  assert.deepEqual(at({ stuck: true, open: false }), [false, "Not finished yet"]);
+  assert.deepEqual(at({}), [false, undefined]);
+});

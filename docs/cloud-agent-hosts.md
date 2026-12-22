@@ -88,17 +88,26 @@ private stream, add only the assistant and mention it, asking it to check
 connection status without opening any mail. Keep the channel private for its entire lifetime, including
 after the test. If the community prevents adding the assistant, stop and check
 the agent's invitation policy. Do not add other people to work around it.
-Reply in the same thread and check that it still works. Check that an unapproved
+Reply in the same thread and check that it still works. In a test fixture,
+complete a Review wake without a direct mention, then ask for connection
+status again in the original thread. The wake itself gets no personal access.
+The new mention should work without reconnecting. Check that an unapproved
 app stays pending and a different sender and a three-member test stream get no
 personal tools.
 
-Each unambiguous, directly addressed message from the person can supply proof,
-at the top level or as a reply. The connector checks the signed message, channel
-and roster with a strong relay read for each tool call. Edits, merged requests,
-an unreachable relay, requests older than five minutes and changed membership
-supply no proof. A message without proof, a canceled or failed turn, or a message
-sent while the assistant is still working on another closes that thread to proof:
-the person starts a new thread to continue. The check cannot withdraw a call already sent or control
-later invitations, saved outputs or the destination of a manually shared reply.
+Each direct mention from the assigned person needs its own signed event.
+The first successful verification must occur within five minutes of that
+message. The same uninterrupted turn can continue for up to fifteen minutes
+from the signed timestamp. Every call checks the signed message, channel and
+roster again with a strong relay read. Edits, merged requests, an unreachable
+relay and changed membership supply no proof.
+
+Completion, cancellation, steering, errors and overlapping prompts revoke
+access immediately. After all prompts finish, a new mention in the same thread
+can qualify independently. A conflicting sender, thread or channel on a valid
+mention closes the session to proof. Start a fresh thread in the same private
+channel if needed. Missing proof alone says nothing about provider connection
+status. The check cannot withdraw a call already sent or control later
+invitations, saved outputs or the destination of a manually shared reply.
 Never log message bodies, credential headers or the session reference URL.
 Before upgrading Buzz or Claude, repeat the handoff test on the pinned binaries.

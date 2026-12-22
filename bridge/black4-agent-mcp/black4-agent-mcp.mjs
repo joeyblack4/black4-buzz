@@ -48,6 +48,10 @@ export const DEFAULT_URL = "https://api.black4.ai/mcp";
 export const STATUS_TOOL = "black4_status";
 export const ASKER_META_KEY = "ai.black4/asker";
 const ASKER_METHODS = new Set(["tools/call", "resources/read"]);
+const PERSONAL_TOOLS = new Set(["list_personal_connections", "call_personal_provider"]);
+const PRIVATE_REQUEST_HINT = "Black 4 could not verify who asked for personal access on this turn. " +
+  "This does not establish a disconnected account. Ask the person to mention the assistant again " +
+  "in their private two-person channel. Do not use a business connection as a substitute.";
 const TURN_SCOPED_AUTH_CODES = new Set(["asker_required", "asker_invalid"]);
 const VERSION = "1.0.0";
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -221,6 +225,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     ? parseAskerEvent(askerEventEnvRaw, "BUZZ_ASKER_EVENT", log)
     : null;
   const turnUrl = env.BUZZ_ASKER_TURN_URL;
+  const verifiedTurn = {};
   const hostOwnsAsker = Boolean(turnUrl || askerEventFile || askerEventEnvRaw || env.BUZZ_ASKER_STRIP_MODEL_META === "1");
 
   /** Read the current turn's host-provided asker event, or null when none is active. */
@@ -261,7 +266,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
       return message;
     }
     const askerEvent = turnUrl
-      ? await resolveTurn(turnUrl, Buffer.from(schnorr.getPublicKey(secret)).toString("hex"), queryRelay, now)
+      ? await resolveTurn(turnUrl, Buffer.from(schnorr.getPublicKey(secret)).toString("hex"), queryRelay, now, verifiedTurn)
       : readHostAsker();
     const hasObjectParams = Boolean(message.params && typeof message.params === "object" && !Array.isArray(message.params));
     const baseParams = hasObjectParams ? message.params : {};
@@ -375,7 +380,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
    * Idempotent protocol reads retry up to twice on transient 502/503/504 or
    * socket reset so API revision cutovers do not derail active agent turns.
    * A 404 on a stateful session silently re-opens the session and retries once. */
-  async function post(message, { passThrough = true, reopened = false } = {}) {
+  async function post(message, { passThrough = true, reopened = false, originalAsker } = {}) {
     if (setupProblem) return { kind: "setup" };
     if (message?.method === "initialize" && !reopened && message.params && typeof message.params === "object") {
       initParams = message.params;
@@ -383,6 +388,11 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     // Inject/strip host-enforced _meta["ai.black4/asker"] before serializing so
     // the NIP-98 payload SHA-256 signs the exact outbound bytes.
     const outbound = await applyHostAsker(message);
+    // A request queued before a session reopen must never gain a later
+    // prompt's authority, even if both requests came from the same person.
+    const privateCall = turnUrl && ASKER_METHODS.has(outbound.method);
+    const askerId = privateCall && outbound.params?._meta?.[ASKER_META_KEY]?.id;
+    if (privateCall && reopened && askerId !== originalAsker) return { kind: "cancelled" };
     // A trailing newline on reopen/retry keeps valid JSON while giving a
     // distinct SHA-256 payload so same-second retries never trip replay checks.
     const body = Buffer.from(JSON.stringify(outbound) + (reopened ? "\n" : ""));
@@ -392,7 +402,25 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
     const id = message.method && message.id !== undefined ? message.id : undefined;
     if (id !== undefined) inflight.set(id, controller);
     const collected = [];
-    const emit = (m) => { if (passThrough) write(m); collected.push(m); };
+    // Keep the server's refusal and audit trail. Explain the local absence of
+    // proof only for an explicit personal request on an opted-in runner.
+    const { name, arguments: args } = outbound.params ?? {};
+    const unverified = privateCall && outbound.method === "tools/call" && !askerId;
+    const personal = PERSONAL_TOOLS.has(name === "call_tool" ? args?.name : name);
+    const discovery = name === "find_tools" && (PERSONAL_TOOLS.has(args?.query) ||
+      (Array.isArray(args?.names) && args.names.some(tool => PERSONAL_TOOLS.has(tool))));
+    const emit = (m) => {
+      if (unverified && (personal || discovery) && m?.id === id) {
+        const empty = discovery && m.result?.structuredContent?.data?.tools?.length === 0;
+        if ((empty || m.result?.isError) && Array.isArray(m.result.content)) {
+          m = { ...m, result: { ...m.result, content: [...m.result.content, { type: "text", text: PRIVATE_REQUEST_HINT }] } };
+        } else if (m.error && typeof m.error.message === "string") {
+          m = { ...m, error: { ...m.error, message: m.error.message + " " + PRIVATE_REQUEST_HINT } };
+        }
+      }
+      if (passThrough) write(m);
+      collected.push(m);
+    };
     try {
       let res;
       let sentSessionId;
@@ -433,7 +461,7 @@ export function createConnector({ env = process.env, write, fetchFn = fetch, log
         if (controller.signal.aborted) return { kind: controller.signal.reason?.message === "timeout" ? "timeout" : "cancelled" };
         if (opened.kind !== "ok") return opened;
         clearTimeout(timer);
-        return await post(message, { passThrough, reopened: true });
+        return await post(message, { passThrough, reopened: true, originalAsker: askerId });
       }
       if (res.status === 401 || res.status === 403) {
         const { message: detail, code } = await serverReply(res);

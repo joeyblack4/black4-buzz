@@ -9,8 +9,10 @@
  * Buzz has no optional inject. */
 const REVIEWS_INJECT = Object.freeze(["react", "pages", "panels", "conversation"]);
 const REVIEWS_PAGE = "reviews";
-/** Start inline chat review cards collapsed when a message carries this many or more review links. */
-const INLINE_REVIEW_COLLAPSE_THRESHOLD = 3;
+/** Keep a stack of reports folded without collapsing a decision beside them. */
+const INLINE_REPORT_COLLAPSE_THRESHOLD = 3;
+/** How long a message's decisions wait for each other before the ones that are in show as a group. */
+const REVIEW_GROUP_WAIT_MS = 1500;
 /** The page's route: { business?, asset?, item? } (a sidebar row, a notification). */
 const REVIEWS_ROUTE = Object.freeze({ version: 1, validate: (params) => !!params && typeof params === "object" && !Array.isArray(params)
   && Object.entries(params).every(([key, value]) => ["business", "asset", "item"].includes(key) && typeof value === "string" && value.length <= 200) });
@@ -33,16 +35,16 @@ function reviewCardLink(target) {
   return url.pathname.startsWith("/r/") && url.searchParams.get("card") !== "0" ? safe : null;
 }
 
-/** Review links that render inline cards, in message order, once each (all `/r/...` links except `card=0`, up to 12). */
+/** Review links that render inline cards, in message order, once each (all `/r/...` links except `card=0`).
+ * From up to 12 reviews, each read once; every decision linked in those is kept, so none is left out unsaid. */
 function reviewCardLinksIn(text) {
-  const out = [];
-  for (const url of reviewLinksIn(text)) {
-    if (reviewCardLink(url)) {
-      out.push(url);
-      if (out.length >= 12) break;
-    }
-  }
-  return out;
+  const reviews = new Set();
+  return reviewLinksIn(text).filter((url) => {
+    if (!reviewCardLink(url)) return false;
+    const { pathname } = new URL(url);
+    if (reviews.size < 12) reviews.add(pathname);
+    return reviews.has(pathname);
+  });
 }
 
 /** One link for each decision. A review sent twice, or its old version beside the new, is one thing to decide: the newest
@@ -296,10 +298,10 @@ function reviewsPart(ctx, bridge, services = {}) {
   /** Deciding several at once, the same in the page and the side panel: what is picked, Approve N and Reject N (one
    * reason for all), their countdown and Undo. `bar` takes the place of the open item's own decision bar: one Approve
    * on screen, never two. `clear` drops the picks, as any change of what is listed does.
-   * `linked`: the decisions a message named, which is all Select all may take, and of those only the ones whose job is
-   * known to have no open problem. `open`: the decision on screen. Anything else is picked by hand, and the bar says what is wrong before Approve N. */
-  function usePicks(order, connected, { all = false, linked = null, open = null } = {}) {
-    const [picked, setPicked] = React.useState(() => new Map()); // id -> the version that was on screen when it was picked
+   * `linked`: the only decisions Select all may take, and of those only the ones whose job is known to have no open problem. `byHand(entry)`: one Select all never takes. `nameOf(entries)`: what the bar calls the
+   * picked ones, on a card whose boxes are right above it (so no Clear). `open`: the decision on screen. Manual picks may be rejected together. Approval requires every job to be clear. */
+  function usePicks(order, connected, { all = false, linked = null, open = null, visit = null, byHand = () => false, nameOf = null } = {}) {
+    const [picked, setPicked] = React.useState(() => visit?.picked ?? new Map()); // id -> the version that was on screen when it was picked
     // { ids, refused, preparing, verdict } for the last Approve N or Reject N: its countdown and what it couldn't do.
     const [bulk, setBulk] = React.useState(null);
     // Reject N asks why first: one reason, sent with each.
@@ -314,7 +316,7 @@ function reviewsPart(ctx, bridge, services = {}) {
     const live = new Set([...picked].filter(([id, version]) => order.some((entry) => entry.id === id && entry.version === version)).map(([id]) => id));
     const chosen = order.filter((entry) => live.has(entry.id));
     useProblems(all ? order : chosen, connected);
-    const named = order.filter((entry) => reviewIsPicked(linked, entry)), of = (standing) => named.filter((entry) => problems.standing(entry) === standing);
+    const named = order.filter((entry) => reviewIsPicked(linked, entry) && !byHand(entry)), of = (standing) => named.filter((entry) => problems.standing(entry) === standing);
     const sound = of("clear"), checking = of("checking").length;
     const left = { blocked: of("blocked").length, unknown: of("unknown").length, unnamed: order.length - named.length };
     // In a list left open, what it says is clear is read again before it is taken or approved.
@@ -342,14 +344,22 @@ function reviewsPart(ctx, bridge, services = {}) {
     const undoAll = () => { for (const receipt of pending) store.undo(receipt.id); };
     const words = bulk?.verdict === "rejected" ? { doing: "Rejecting", done: "rejected" } : { doing: "Approving", done: "approved" };
     const notes = new Map((bulk?.refused ?? []).map((id) => [id, bulk.changed?.includes(id) ? "Changed since you picked it: open it to read the new version" : `Can't be ${words.done} here: open it to see why`]));
-    // What Approve N would take along: each open problem in full, right above it, and still there while Undo is.
+    // Keep rejection available, but never silently approve a subset of the selection.
     const taking = pending.length ? order.filter((entry) => pending.some((receipt) => receipt.id === entry.id)) : chosen;
     const wrong = taking.filter((entry) => problems.standing(entry) === "blocked"), unread = taking.filter((entry) => problems.standing(entry) === "unknown").length;
     const unchecked = chosen.some((entry) => problems.standing(entry) === "checking");
-    const notice = wrong.length || unread ? h(ui.Stack, { gap: 2 },
-      ...wrong.slice(0, 3).map((entry) => h(ui.Caution, { key: entry.id, eyebrow: `Open problem · ${entry.title}`, text: problems.problem(entry).text })),
-      wrong.length > 3 ? ui.Line(`${wrong.length - 3} more of these have an open problem.`) : null,
-      unread ? ui.Caption(`${unread} of these couldn't be checked for open problems.`) : null) : null;
+    const unsafe = wrong.length + unread;
+    const removeUnsafe = () => {
+      moved();
+      setPicked(new Map(chosen.filter(entry => problems.standing(entry) === "clear").map(entry => [entry.id, entry.version])));
+    };
+    const notice = unsafe ? h(ui.Stack, { gap: 2 },
+      ...wrong.slice(0, 1).map((entry) => h(ui.Caution, { key: entry.id, eyebrow: `Open problem · ${entry.title}`, text: problems.problem(entry).text })),
+      wrong.length > 1 ? ui.Line(`${wrong.length - 1} more of these have an open problem.`) : null,
+      unread ? ui.Caption(`${unread} of these couldn't be checked for open problems.`) : null,
+      !pending.length ? ui.Caption("Review these individually before approving.") : null,
+      !pending.length && unsafe < live.size && !unchecked ? h(ui.Actions, null,
+        h(ui.Button, { size: "sm", variant: "outline", onClick: removeUnsafe }, `Deselect ${unsafe} to review separately`)) : null) : null;
     let bulkBar = null;
     if (pending.length) {
       bulkBar = h(ui.DecisionBar, { notice, status: ui.Status(`${words.doing} ${pending.length} in ${Math.max(1, Math.ceil((Math.min(...pending.map((receipt) => receipt.deadline)) - Date.now()) / 1000))} s`) },
@@ -366,12 +376,16 @@ function reviewsPart(ctx, bridge, services = {}) {
           h(ui.Button, { key: "send", variant: "destructive", disabled: !bulkReject.trim(), loading: bulk?.preparing === "rejected", onClick: send }, `Reject ${live.size}`),
           h(ui.Button, { key: "cancel", variant: "outline", onClick: () => setBulkReject(null) }, "Cancel")));
     } else if (live.size) {
-      bulkBar = h(ui.DecisionBar, { status: ui.Strong(`${live.size} selected`), notice, onReach: () => ready(chosen) },
-        h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen)) void decideAll("approved"); } }, `Approve ${live.size}`),
-        h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
-        h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear"));
+      bulkBar = h(ui.DecisionBar, { status: ui.Strong(nameOf ? nameOf(chosen) : live.size === 1 ? `Selected · ${chosen[0].title}` : `${live.size} selected`), notice, onReach: () => ready(chosen) },
+        h(ui.Actions, null,
+          h(ui.Button, { key: "approve", variant: "prominent", shape: "capsule", disabled: !!unsafe, loading: bulk?.preparing === "approved" || unchecked, title: unchecked ? "Checking their jobs for open problems" : undefined, onClick: () => { if (ready(chosen) && chosen.every(entry => problems.standing(entry) === "clear")) void decideAll("approved"); } }, `Approve ${live.size}`),
+          h(ui.Button, { key: "reject", variant: "outline", shape: "capsule", onClick: () => { moved(); setBulkReject(""); } }, `Reject ${live.size}`),
+          nameOf ? null : h(ui.Button, { key: "clear", variant: "ghost", shape: "capsule", onClick: clear }, "Clear")));
     }
-    return { live, pick, pickAll, every, notes, bar: bulkBar, clear, editing: !!bulkReject?.trim() };
+    React.useEffect(() => {
+      if (visit) visit.picked = picked;
+    }, [picked, visit]);
+    return { live, pick, pickAll, every, notes, pending: !!pending.length, undoing: new Set(pending.map((receipt) => receipt.id)), bar: bulkBar, clear, editing: !!bulkReject?.trim() };
   }
 
   // ---- the dock page: the list beside the item, as Activity -------------------
@@ -507,10 +521,11 @@ function reviewsPart(ctx, bridge, services = {}) {
     const listToggle = current.entry ? h(ui.Button, { key: "list", size: "sm", variant: "outline", shape: "capsule", "aria-keyshortcuts": "L", "aria-pressed": !focused,
         onClick: toggleList }, focused ? (pastList.on ? "Show list" : `Show list (${lane === "follow" ? following : waitingCount})`) : "Hide list") : null;
     const detail = current.entry
-      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bar: bulkBar,
+      // With the list open, putting it away is what makes the work bigger; the open decision stays as it is.
+      ? narrow => h(ReviewItem, { key: "item", embedded: !!locked, entry: current.entry, onFull: narrow || focused ? undefined : toggleList, reading: readingOf(current.filter ?? ""), step, onItem: (itemKey) => openEntry({ ...current.entry, itemKey }), onCommand, onUnsaved: setUnsaved, bulkSelection: !!bulkBar,
         accountActions: !locked ? [] : narrow ? accountActions(link, true, true) : [listToggle, ...accountActions(link, true, true)],
         onBack: narrow ? () => { setOpened(false); setFocus(false); } : null })
-      : link.status === "connected" && queue ? (bulkBar ? h(ui.Subview, { header: null, footer: bulkBar }, h(ui.PanelBody, null, empty)) : empty) : null;
+      : link.status === "connected" && queue ? empty : null;
     const headerBadge = link.status === "connected" && queue && !work.waiting
       ? (waitingCount > 0
         ? h(ui.Chip, { label: `${waitingCount} waiting`, tone: "blue" })
@@ -519,9 +534,9 @@ function reviewsPart(ctx, bridge, services = {}) {
         : following || reviewShown(work.queue ?? queue, { businessId: current.filter, goal: work.goal }).length ? null : h(ui.Badge, { tone: "success" }, "All caught up"))
       : null;
     // Shortcuts are for the people who live in this page, not for a first visit.
-    const listFooter = !locked && link.status === "connected" && order.length && lane === "decide"
+    const listFooter = picks.pending ? null : bulkBar ?? (!locked && link.status === "connected" && order.length && lane === "decide"
       ? ui.Caption("J / K step · A approve · C changes")
-      : null;
+      : null);
     // Inside a business the workspace header already says Reviews and whose: no second bar.
     return h(ui.Page, { label: "Reviews", fill: true, header: locked ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions", meta: headerBadge, actions: [
       listToggle,
@@ -529,7 +544,9 @@ function reviewsPart(ctx, bridge, services = {}) {
       h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh }),
     ] }),
       onFocus: focusIn, onBlur: focusOut },
-      h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }));
+      h(ui.Split, { key: "split", place: placeOf(`${current.filter ?? ""}/${lane}`), label: { follow: "Approved work to follow up", decided: "Past decisions", shelved: "Shelved reviews" }[lane] ?? "Decisions waiting", list, listHeader, listFooter, detail, showing, collapsed: focused }),
+      // Undo stays reachable even when a resize or focus mode hides the list.
+      picks.pending ? bulkBar : null);
   }
 
   /** What Select all leaves for you to pick yourself, and why. Null: it takes everything. */
@@ -539,7 +556,21 @@ function reviewsPart(ctx, bridge, services = {}) {
   };
 
   // ---- the side panel: one item, stepping through the queue -------------------
-  function ReviewPanel({ target, workspaceBusiness, params, registerCommands }) {
+  // The host unmounts the tab while a job is open. Only the very same
+  // history entry may restore ticks, and usePicks checks their versions again.
+  const groupVisits = new Map();
+  function ReviewPanel(props) {
+    const { target } = props;
+    const entry = optional("navigation")?.snapshot?.()?.entry;
+    const key = entry?.id && entry.target?.detail?.target === target && reviewLocator(target)?.only
+      ? JSON.stringify([relayNow()?.viewer, relayNow()?.origin, entry.id, target]) : null;
+    if (key && !groupVisits.has(key)) {
+      groupVisits.set(key, { place: { top: 0 } });
+      if (groupVisits.size > 50) groupVisits.delete(groupVisits.keys().next().value);
+    }
+    return h(ReviewPanelVisit, { ...props, key: key ?? target, visit: groupVisits.get(key) });
+  }
+  function ReviewPanelVisit({ target, workspaceBusiness, params, registerCommands, visit }) {
     const locator = reviewLocator(target);
     const [entry, setEntry] = React.useState(locator?.kind === "review" ? locator : null);
     // The queue opens where Reviews is (the open community's business), unless the link names one.
@@ -572,8 +603,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const pastList = usePast(lane, only ? null : filter, current.past, link.status === "connected");
     const step = useStepping(entry, setEntry, filter, assignee, lane, only, pastList.entries, linked);
     const work = useWorked(filter, link.status === "connected", assignee, only, linked);
-    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry });
-    React.useEffect(() => { picks.clear(); }, [target]); // what was picked from one message never carries into the next one's list
+    const picks = usePicks(work.order, link.status === "connected", { all: !!only, linked, open: entry, visit });
+    React.useEffect(() => { if (!visit) picks.clear(); }, [target, visit]); // what was picked from one message never carries into the next one's list
     useReviewRoute(registerCommands, workspaceBusiness?.businessId, entry, lane, unsaved || picks.editing);
     // What is picked belongs to the list on screen.
     const relist = (change) => (value) => { picks.clear(); change(value); };
@@ -581,8 +612,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     const onNarrow = (kind) => relist((id) => choose(kind, filter, id));
     let body;
     // Opened from a chat card there is no workspace bar around this panel, so its full-page button is drawn here.
-    const widen = !workspaceBusiness && entry ? h(ui.IconButton, { key: "full-view", label: "Full view", glyph: "expand", large: true, disabled: unsaved, onClick: () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey }) }) : null;
-    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
+    const toFull = () => openFullView(target, null, { ...entry, businessId: entry.businessId ?? store.peek(entry)?.businessId }, { key: entry.itemKey });
+    const widen = !workspaceBusiness && entry ? h(ui.IconButton, { key: "full-view", label: "Full view", glyph: "expand", large: true, disabled: unsaved, onClick: toFull }) : null;
+    if (entry) body = h(ReviewItem, { embedded: !!workspaceBusiness, entry, step, onFull: unsaved ? undefined : toFull, onItem: (itemKey) => setEntry({ ...entry, itemKey }), onBack: () => setEntry(null), onCommand, onUnsaved: setUnsaved, accountActions: [...accountActions(link, false, true), widen] });
     else {
       let list;
       if (link.status !== "connected") list = h(NotConnected, { link });
@@ -603,7 +635,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       body = h(ui.Subview, { header: workspaceBusiness ? null : h(ui.PanelHeader, { title: "Reviews", glyph: "decisions",
         meta: waiting ? h(ui.Chip, { label: `${waiting} waiting`, tone: "blue" }) : null,
         actions: [accountActions(link, false, true)[0] ?? h(ui.IconButton, { key: "refresh", label: "Refresh", glyph: "refresh", large: true, onClick: refresh })] }), footer: lane === "decide" ? picks.bar : null },
-        h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
+        h(ui.PanelBody, { place: visit?.place }, h(ui.Stack, { gap: 4 },
           only && link.status === "connected" ? h(ui.Actions, null, ui.Strong("From this message"),
             work.order.length > 1 && (picks.every.ready || picks.every.checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: picks.every.checking, onClick: picks.pickAll }, "Select all") : null,
             h(ui.Button, { key: "all", size: "sm", variant: "ghost", onClick: () => { picks.clear(); setOnly(null); setLinked(null); } }, "Show every review")) : null,
@@ -725,57 +757,162 @@ function reviewsPart(ctx, bridge, services = {}) {
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
     return null;
   }
+  /** What a link opens, as far as it is known here. `done`: nothing left to decide. */
+  const linkNow = (url) => {
+    const locator = reviewLocator(url), cached = locator?.assetId ? store.peek(locator) : null, item = cached ? reviewInlineItem(cached, locator.itemKey) : null;
+    const id = item ? reviewItemId(cached.businessId, cached.assetId, item.key) : null, receipt = id ? store.receipt(id) : null;
+    return { url, locator, cached, item, id, receipt, done: !!item && (receipt ? receipt.state === "saved" : reviewItemGone(cached, item)) };
+  };
+  /** A review linked as a whole is each decision still waiting in it (and any `kept`), so saving one never puts another in
+   * its place. Unread, or a report, it stays the one link it is. */
+  const linkEach = (url, kept) => {
+    const { locator, cached, item } = linkNow(url);
+    if (locator?.itemKey || !item || reviewIsReport(cached, item)) return [url];
+    return cached.items.map((one) => { const link = new URL(url); link.searchParams.set("item", one.key); return link.href; }).filter((link) => kept.has(link) || !linkNow(link).done);
+  };
+  const inWords = (list) => (list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list.at(-1)}` : String(list[0] ?? ""));
+  /** Numbers in order, with four or more in a row said as "1 to 4", so 24 of them stay one short line. */
+  const inNumbers = (list) => {
+    const runs = [];
+    for (const n of list) { const run = runs.at(-1); if (run?.at(-1) === n - 1) run.push(n); else runs.push([n]); }
+    return inWords(runs.flatMap((run) => (run.length > 3 ? [`${run[0]} to ${run.at(-1)}`] : run)));
+  };
+  /** A message's decisions as one card, so none of it leaves the chat: a number for each, the one chosen under them, and
+   * Approve or Reject for the ones ticked. Nothing starts ticked, nothing moves on by itself, and what is ticked is the
+   * version shown here. One with an open problem on its job, or that couldn't be checked, has no box: it is decided on its own. */
+  function ReviewGroup({ urls, linked, open }) {
+    useStore();
+    // Settled as it opens: saving the first one never puts the next in its place.
+    const [chosen, setChosen] = React.useState(() => urls.find((url) => !linkNow(url).done) ?? urls[0]);
+    const all = urls.map((url, n) => { const now = linkNow(url), { cached, item } = now;
+      return { ...now, n: n + 1, name: item ? reviewHeadline({ question: item.card?.question, title: item.title, reviewTitle: cached.title }) : "A Black 4 review",
+        entry: item ? { id: now.id, version: item.version, businessId: cached.businessId, assetId: cached.assetId, key: item.key, title: item.title, job: reviewJobOf(cached, item) } : null }; });
+    const shown = all.find((one) => one.url === chosen) ?? all.find((one) => !one.done) ?? all[0];
+    const waiting = all.filter((one) => one.entry && !one.done && one.item.decidable), of = (entry) => waiting.find((one) => one.id === entry.id);
+    // Select all takes every box here, money and risk too, which the card names before Approve. Only a newer version than the
+    // message linked is left to be ticked by hand.
+    const alone = (one) => reviewStandsAlone(one.item), revised = (one) => {
+      // By the newest version the message itself gives for it. When none of its own links has one, by the version of the
+      // link it is shown from, which a review linked as a whole may give.
+      const own = linked.filter((link) => link.version && reviewIsPicked([link], one.entry)), newest = Math.max(0, ...(own.length ? own : [one.locator]).map((link) => link.version ?? 0));
+      return newest > 0 && one.cached.version > newest;
+    };
+    const picks = usePicks(waiting.map((one) => one.entry), true, { all: true, linked: waiting.map(({ entry }) => ({ assetId: entry.assetId, itemKey: entry.key })), open: shown.entry, byHand: (entry) => !!of(entry).receipt || revised(of(entry)),
+      nameOf: (entries) => `${inNumbers(entries.map((entry) => of(entry).n))} selected` });
+    const standing = (one) => problems.standing(one.entry);
+    // One approved by itself keeps its Undo here once another is on screen.
+    const elsewhere = all.filter((one) => one.receipt?.state === "pending" && one.id !== shown.id && !picks.undoing.has(one.id)), [, tick] = React.useState(0);
+    React.useEffect(() => {
+      if (!elsewhere.length) return undefined;
+      const timer = setInterval(() => tick((n) => n + 1), 250);
+      return () => clearInterval(timer);
+    }, [elsewhere.length > 0]);
+    const items = all.map((one) => {
+      const base = { id: one.url, name: one.name }, state = one.receipt?.state;
+      if (one.done) return { ...base, off: true, mark: "circleCheck", state: reviewState(one.item, one.receipt).text };
+      if (!one.entry) return { ...base, mark: "alert", state: "Not read yet" };
+      if (["failed", "unknown", "conflict"].includes(state)) return { ...base, mark: "alert", state: state === "failed" ? "Didn't save" : state === "unknown" ? "Couldn't confirm it saved" : "Changed" };
+      if (state || !one.item.decidable) return { ...base, mark: "clock", state: reviewState(one.item, one.receipt).text };
+      const how = standing(one);
+      if (how === "clear" || picks.live.has(one.id)) return { ...base, picked: picks.live.has(one.id), onPick: (value) => picks.pick(one.id, value) };
+      return { ...base, mark: how === "checking" ? "clock" : "alert", state: { checking: "Checking its job for open problems", blocked: "Open problem on its job", unknown: "Couldn't check its job for open problems" }[how] };
+    });
+    // What Select all leaves, by number, so nobody has to work out which one the warning is about.
+    const free = waiting.filter((one) => !one.receipt), some = (list, why) => (list.length ? `${inNumbers(list.map((one) => one.n))} (${why})` : null);
+    const clear = free.filter((one) => standing(one) === "clear"), takes = clear.some((one) => !revised(one));
+    const left = [some(free.filter((one) => standing(one) === "blocked"), "open problem"), some(free.filter((one) => standing(one) === "unknown"), "couldn't be checked"), some(clear.filter(revised), "changed since this message")].filter(Boolean);
+    // What to look at before approving them together, said before and after they are ticked.
+    const careful = free.filter((one) => alone(one) && (standing(one) === "clear" || picks.live.has(one.id)));
+    const care = [some(careful.filter((one) => one.item.card?.stake?.kind), "money or risk"), some(careful.filter((one) => !one.item.card?.stake?.kind), "stake not stated")].filter(Boolean);
+    const checking = free.some((one) => standing(one) === "checking"), notes = all.flatMap((one) => { const said = one.done || !one.id ? null : one.receipt?.state === "failed" ? "Didn't save. Open it to try again." : one.receipt?.state === "unknown" ? "Couldn't confirm it saved. Open it to check." : one.receipt?.state === "conflict" ? "Changed since you picked it. Open it to read the new version." : one.receipt ? null : picks.notes.get(one.id);
+      return said ? [h(ui.MessageNote, { key: one.id }, `${one.n}: ${said}`)] : []; });
+    const next = all.slice(shown.n).find((one) => !one.done) ?? all.find((one) => !one.done), togo = all.filter((one) => !one.done).length;
+    // One the message named opens by its own name; the rest of a review it linked as a whole open as that review, once.
+    const named = all.filter((one) => !one.done).map(({ locator, entry }) => ({ assetId: locator.assetId, itemKey: !entry ? locator.itemKey : reviewIsPicked(linked, entry) ? entry.key : undefined }));
+    const together = reviewSetLink(named.filter((one, n) => named.findIndex((other) => other.assetId === one.assetId && other.itemKey === one.itemKey) === n));
+    return h(ui.Stack, { gap: 2 },
+      h(ui.MessageCard, { label: `${all.length} decisions` },
+        h(ui.NumberStrip, { label: togo === all.length ? `${all.length} decisions` : `${togo} of ${all.length} left`, items, value: shown.url, onChange: setChosen,
+          action: free.length > 1 && !picks.pending && (picks.every.ready || checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: checking, onClick: picks.pickAll }, "Select all") : null,
+          tools: togo > 1 ? [h(ui.IconButton, { key: "together", label: "Open together beside the chat", glyph: "columns", onClick: () => openBeside(together, open) })] : null }),
+        free.length > 1 && !checking && left.length ? h(ui.MessageNote, null, `${takes ? "Select all leaves out" : "Decide one at a time:"} ${left.join(", ")}.`) : null,
+        careful.length ? h(ui.MessageNote, null, `Look at ${careful.length === 1 ? "this" : "these"} before you approve: ${care.join(", ")}.`) : null,
+        ...notes,
+        ...elsewhere.map((one) => h(ui.MessageRow, { key: `undo:${one.id}`, title: `${one.n}: ${reviewState(one.item, one.receipt).text} in ${Math.max(1, Math.ceil((one.receipt.deadline - Date.now()) / 1000))} s`, subtitle: one.name,
+          actions: [h(ui.Button, { key: "undo", size: "sm", variant: "outline", onClick: () => store.undo(one.id) }, "Undo")] })),
+        shown.done && next ? h(ui.MessageRow, { key: "done", title: shown.name, subtitle: reviewState(shown.item, shown.receipt).text,
+          actions: [h(ui.Button, { key: "next", size: "sm", variant: "outline", onClick: () => setChosen(next.url) }, "Next decision")] }) : null,
+        picks.bar),
+      shown.done ? null : h(InlineReviewCard, { key: shown.url, url: shown.url, grouped: true,
+        bar: picks.undoing.has(shown.id) ? "none" : picks.live.size && !shown.receipt ? "picking" : "own", open: () => open?.(shown.url),
+        openFullView: (review, item) => openFullView(shown.url, () => open?.(shown.url), review, item), openBeside: () => openBeside(shown.url, open) }));
+  }
+  /** Reads every review a message links, so its decisions can be drawn as one card. `ready`: they are all in, or it has
+   * been long enough that the ones that are shouldn't wait. `failed`: why one couldn't be read. */
+  function useLinked(urls, connected) {
+    const [failed, setFailed] = React.useState(() => new Map()), [late, setLate] = React.useState(false);
+    const several = urls.length > 1, read = urls.map((url) => (linkNow(url).cached ? 1 : 0)).join("");
+    React.useEffect(() => {
+      if (!connected || !several) return undefined;
+      let live = true;
+      for (const url of urls) if (!linkNow(url).cached) store.open(reviewLocator(url)).catch((error) => { if (live) setFailed((now) => new Map(now).set(url, error?.code ?? "failed")); });
+      return () => { live = false; };
+    }, [urls.join(" "), connected, read]);
+    React.useEffect(() => {
+      if (!connected || !several) return undefined;
+      const timer = setTimeout(() => setLate(true), REVIEW_GROUP_WAIT_MS);
+      return () => clearTimeout(timer);
+    }, [connected, several]);
+    return { failed, ready: !several || late || urls.every((url) => linkNow(url).cached || failed.has(url)) };
+  }
   /** Subscribed decision cards rendered ONLY for messages that contain expandable `/r/...` links. */
   function ReviewMessageCardBody({ allUrls, urls, message, open }) {
     useStore();
-    const link = useConnection();
+    const link = useConnection(), connected = link.status === "connected", { failed, ready } = useLinked(urls, connected);
     React.useEffect(() => {
       for (const url of allUrls) waker.note(reviewLocator(url), message);
     }, [message?.id, message?.content, message?.authorId, message?.channelId, message?.threadRootId]);
+    // The decisions that waited when they were first seen here, and how the other cards started: deciding one never
+    // changes another's number, opens another or takes the group apart.
+    const kept = React.useRef({ for: null }), words = urls.join(" ");
+    if (kept.current.for !== words) kept.current = { for: words, waited: new Set(), reportsCollapsed: null };
     const label = urls.length === 1 ? "Black 4 decision" : `${urls.length} Black 4 decisions`;
-    if (link.status !== "connected") return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
-    const known = (url) => { const locator = reviewLocator(url), cached = locator?.assetId ? store.peek(locator) : null, item = cached ? reviewInlineItem(cached, locator.itemKey) : null;
-      return { locator, cached, item, id: item ? reviewItemId(cached.businessId, cached.assetId, item.key) : null }; };
-    const visibleUrls = reviewOncePerDecision(urls.filter((url) => {
-      const { locator, cached, item, id } = known(url);
-      if (!locator?.assetId) return false;
-      if (!item) return !cached || reviewLinkMissing(cached, locator.itemKey);
-      const receipt = store.receipt(id);
-      if (receipt?.state === "saved") return false;
-      if (receipt) return true;
-      return !reviewItemGone(cached, item);
-    }), (url) => known(url).id);
-    // How they start is settled once they have all loaded: deciding one never opens the rest and moves the chat.
-    const asked = React.useRef({ for: null, collapsed: false }), all = urls.join(" ");
-    if (asked.current.for !== all && urls.every((url) => known(url).cached)) asked.current = { for: all, collapsed: visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD };
-    if (!visibleUrls.length) return null;
-    const defaultCollapsed = asked.current.for === all ? asked.current.collapsed : visibleUrls.length >= INLINE_REVIEW_COLLAPSE_THRESHOLD;
-    const decisionUrls = visibleUrls.filter((url) => {
-      const locator = reviewLocator(url);
-      const cached = locator?.assetId ? store.peek(locator) : null;
-      const item = cached ? reviewInlineItem(cached, locator.itemKey) : null;
-      return !cached || (!!item && !reviewIsReport(cached, item));
-    });
-    // Only a key written in this message names a decision, and only those can be approved together. The one a card shows
-    // for a review linked as a whole is our choice, not the message's.
-    const written = urls.map((url) => reviewLocator(url)).filter((locator) => locator?.itemKey);
-    const together = reviewSetLink(decisionUrls.map((url) => { const { locator, item } = known(url);
-      return { assetId: locator.assetId, itemKey: locator.itemKey ?? written.find((one) => one.assetId === locator.assetId && one.itemKey === item?.key)?.itemKey }; }));
+    if (!connected) return h(ui.MessageCard, { label }, h(NotConnected, { link, compact: true }));
+    const queued = (locator) => reviewOrder(store.queue).some((entry) => entry.assetId === locator?.assetId && (!locator.itemKey || entry.key === locator.itemKey));
+    const waits = (url) => { const { locator, cached, item, done } = linkNow(url);
+      return item ? !done : !!locator?.assetId && !cached && (failed.has(url) ? failed.get(url) !== "elsewhere" : queued(locator)); };
+    if (!ready) return urls.some(waits) ? h(ui.MessageCard, { label: "Loading Black 4 decisions" }, h(ui.MessageRow, { title: label, loading: true })) : null;
+    const { waited } = kept.current, isReport = (url) => { const { cached, item } = linkNow(url); return !!item && reviewIsReport(cached, item); };
+    const idOf = (url) => linkNow(url).id;
+    // One link can cover several decisions. Expand whole reviews before counting distinct pending items.
+    const links = urls.flatMap((url) => linkEach(url, waited));
+    for (const url of links) if (waits(url) && !isReport(url)) waited.add(url);
+    const group = reviewOncePerDecision(links.filter((url) => waited.has(url) && !isReport(url) && !(linkNow(url).cached && !linkNow(url).item)), idOf);
+    const grouped = group.length > 1, inGroup = new Set(group.map((url) => idOf(url) ?? url));
+    const cards = reviewOncePerDecision((grouped ? links : urls).filter((url) => {
+      const { locator, cached, item, done } = linkNow(url);
+      if (!locator?.assetId || (grouped && inGroup.has(idOf(url) ?? url))) return false;
+      return item ? !done : !cached || reviewLinkMissing(cached, locator.itemKey);
+    }), idOf);
+    kept.current.reportsCollapsed ??= cards.filter(isReport).length >= INLINE_REPORT_COLLAPSE_THRESHOLD;
+    const grouping = grouped && group.some((url) => !linkNow(url).done);
+    if (!cards.length && !grouping) return null;
+    // Only a key written in this message names a decision, and its version. The one a card shows for a review linked as a
+    // whole is our choice, not the message's.
+    const linked = urls.map((url) => reviewLocator(url)).filter((locator) => locator?.itemKey);
     return h(ui.Stack, { gap: 2 },
-      decisionUrls.length > 1 ? h(ui.MessageCard, { key: "together", label: `${decisionUrls.length} decisions` }, h(ui.MessageRow, {
-        avatar: h(ui.GlyphTile, { glyph: "decisions", tone: "blue" }), title: `${decisionUrls.length} decisions`, subtitle: "Open them beside the chat to approve several at once.",
-        onOpen: () => openBeside(together, open), openLabel: "Open together" })) : null,
-      ...visibleUrls.map((url) => h(InlineReviewCard, {
+      grouping ? h(ReviewGroup, { key: `group:${words}`, urls: group, linked, open }) : null,
+      ...cards.map((url) => h(InlineReviewCard, {
       key: url,
       url,
-      defaultCollapsed,
+      defaultCollapsed: kept.current.reportsCollapsed && isReport(url),
       open: () => open?.(url),
       openFullView: (review, item) => openFullView(url, () => open?.(url), review, item),
       openBeside: () => openBeside(url, open),
     })));
   }
   /** Buzz-native decision cards for pending `/r/...` review links (unless opted
-   * out with `card=0`): 1–2 pending cards start expanded, 3+ start collapsed.
+   * out with `card=0`): two or more decisions share one card (ReviewGroup).
    * Already-decided or shelved reviews are never attached as inline cards.
    * Zero-hook fast path for messages with no `/r/` links so plain chat never
    * subscribes to the global Reviews or connection store. */
@@ -892,6 +1029,7 @@ function reviewsPart(ctx, bridge, services = {}) {
       problems.reset();
       lastOpen.clear();
       selections.clear();
+      groupVisits.clear();
       seen.started = false; seen.waiting.clear(); seen.blocked.clear();
       setView({ entry: null, filter: null, community: null, past: REVIEW_PAST_START });
       placed = { host: null, filter: null };

@@ -99,7 +99,7 @@ function Notifications({ enabled, change }) {
 | `Page`, `Subview`, `PanelBody`, `Toolbar`, `Fill` | `Panel` and Shared notes' page; `PanelSubview` | A dock page's surface; a drill-in whose bar stays put; a panel's inset body; a bar above a body; an embedded browser's space. |
 | `NavItem`, `CountBadge`, `Dot`, `Badge` | `NavigationItem`, `CountBadge`, Activity's unread dot, `Badge` | A row that opens something; a count; something waiting without a count; a metadata pill (`neutral` or `success`). |
 | `SearchField` | `SearchField` (`InputGroup`) | Search icon, native search input and clear button. |
-| `BoardWorkspace`, `BoardColumns`, `BoardColumn`, `BoardCard` | Buzz's inset/panel surfaces and `NavigationCard` | A four-column Kanban board beside a card inspector, with raised cards and column counts. |
+| `BoardWorkspace`, `BoardColumns`, `BoardColumn`, `BoardCard` | Buzz's inset/panel surfaces and `NavigationCard` | A four-column Kanban board beside a card inspector, with raised cards and column counts. `BoardCard` also draws as one line (`compact`), with a Checkbox before it (`lead`) and controls under it (`below`). |
 | `EmptyState`, `Failure`, `Notice` | `EmptyState`, relay-staff's failure, `.notice` | Nothing here; something broke (with Retry); something needs a person. |
 | `Tabs`, `Disclosure` | `Tabs` (panel), `Accordion` (form) | Pick one of a few items (`fit`: each as wide as its words, for four in a narrow list); a section that opens. |
 | `OneTimeCode`, `CodeColumn` | Pairing's code | A code to confirm elsewhere, with its Copy button. |

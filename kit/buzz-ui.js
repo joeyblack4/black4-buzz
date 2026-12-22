@@ -1888,8 +1888,11 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   /** One Buzz-native Kanban or triage card: crisp hairline border, blue border when
    * selected, dashed treatment for `variant="private"`, optional `eyebrow`,
    * 3-line summary, pill `meta`, and non-nested `trailing` action. `whole`: the
-   * summary wraps in full. `onKeyDown` hears keys pressed anywhere on the card. */
-  const BoardCard = ({ title, eyebrow, summary, meta, trailing, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
+   * summary wraps in full. `lead`: a control before the title (a Checkbox).
+   * `below`: more of the card under its row, outside its button, for controls of
+   * its own. `compact`: one line, the title cut short with `meta` beside it and
+   * no summary. `onKeyDown` hears keys pressed anywhere on the card. */
+  const BoardCard = ({ title, eyebrow, summary, meta, trailing, lead, below, compact = false, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
     const isPrivate = variant === "private";
     const cardBorder = selected
       ? `1.5px solid ${BRICK_BLUE}`
@@ -1908,9 +1911,12 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
         h("div", { className: "navigation-card-row" },
           h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
               "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen,
-              style: { padding: "0.875rem 0.9375rem" } },
+              style: compact ? { padding: "var(--space-1h) var(--space-3)" } : { padding: "0.875rem 0.9375rem" } },
             h("span", { className: "navigation-item-label" },
-              h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
+              compact ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } },
+                h("strong", { className: "text-label-sm text-standard", title: typeof title === "string" ? title : undefined, style: { flex: 1, minWidth: 0, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+                meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "none", display: "flex", alignItems: "center", gap: "var(--space-2)", whiteSpace: "nowrap" } }, ...each(meta)) : null)
+              : h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
                 eyebrow ? h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } }, ...each(eyebrow)) : null,
                 h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere", fontWeight: 500, lineHeight: 1.38, color: titleColor, display: isPrivate ? "inline-flex" : undefined, alignItems: isPrivate ? "center" : undefined, gap: isPrivate ? "0.375rem" : undefined } },
                   isPrivate ? icon(ICON.alert, 13, { style: { flex: "none" } }) : null,
@@ -1918,7 +1924,9 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
                 summary ? h("span", { className: "text-body-sm text-subtle",
                   style: { overflowWrap: "anywhere", lineHeight: 1.42, ...(whole ? {} : { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" }) } }, summary) : null,
                 meta ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "0.1875rem", gap: "0.375rem" } }, ...each(meta)) : null))),
-          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlockStart: "0.625rem", paddingInlineEnd: "0.625rem" } }, ...each(trailing)) : null)));
+          lead ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", alignSelf: compact ? "center" : "flex-start", paddingBlockStart: compact ? undefined : "0.875rem", paddingInlineStart: "0.75rem" } }, lead) : null,
+          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: compact ? "center" : "flex-start", gap: compact ? 0 : "var(--space-1)", paddingBlockStart: compact ? undefined : "0.625rem", paddingInlineEnd: compact ? "var(--space-1)" : "0.625rem" } }, ...each(trailing)) : null),
+        below ? h("div", { style: { display: "grid", gap: "var(--space-2)", minWidth: 0, padding: "var(--space-2) 0.9375rem 0.875rem", overflowWrap: "anywhere" } }, ...each(below)) : null));
   };
 
   /** The card grid (role grid). */

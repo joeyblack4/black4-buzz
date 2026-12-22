@@ -199,6 +199,70 @@ export function myWorkSort(groups, sort, atOf, goals = []) {
   return { ...groups, waiting: by(groups.waiting), moving: by(groups.moving) };
 }
 
+// ---- Moving threads along from the list ----
+/** How many threads one push asks about. */
+const MY_WORK_PUSH = 10;
+/** A thread that was just nudged can be picked again once someone answers, or after this long. */
+const MY_WORK_NUDGED_MS = 60 * 60 * 1000;
+const MY_WORK_NUDGE = "Please take the next safe step on this thread, or tell me the one decision you need from me. Normal Black 4 Review rules still apply.";
+
+/** The agents that can answer in a channel, by name. Buzz's own agent list says when one that runs on
+ * this computer is stopped or being deleted. */
+export function myWorkAgentsIn(channel, profiles, { agents = [], running = [] } = {}) {
+  const on = new Set(running.map((agent) => agent.pubkey)), off = new Set(agents.filter((agent) => agent.deleting || (agent.place === "here" && !on.has(agent.pubkey))).map((agent) => agent.pubkey));
+  return (channel?.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) }))
+    .filter(({ pubkey, profile }) => profile?.isAgent === true && !(profile.archived || profile.deleted || profile.removed) && profile.name && !profile.nameIsFallback && !off.has(pubkey))
+    .map(({ pubkey, profile }) => ({ pubkey, name: profile.name })).sort((a, b) => a.name.localeCompare(b.name) || (a.pubkey < b.pubkey ? -1 : 1));
+}
+/** Who has written in a thread and who has been mentioned in it, the latest first. */
+export function myWorkTalk(events) {
+  const latest = [...events].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
+  return { wrote: [...new Set(latest.map((event) => event.pubkey))], named: [...new Set(latest.flatMap((event) => (event.tags ?? []).filter((tag) => tag[0] === "p").map((tag) => tag[1])))] };
+}
+/** The agent a thread's work is with: its job's agent, else the last to answer there, else the last one mentioned there.
+ * A job's agent is the one it is assigned to, or the one Jobs shows under Done by. A job says it only by name, so two
+ * agents of that name leave it to the thread. */
+export function myWorkAgentFor(item, agents, talk = null) {
+  const job = item.asks ?? item.job;
+  for (const wanted of [job?.assigneeName, job && jobWorkedBy(job, null, [job.latestUpdate])?.name].map(myWorkFold).filter(Boolean)) {
+    const named = agents.filter((agent) => myWorkFold(agent.name) === wanted);
+    if (named.length === 1) return named[0];
+  }
+  const first = (keys) => keys?.map((key) => agents.find((agent) => agent.pubkey === key)).find(Boolean);
+  return first(talk?.wrote) ?? first(talk?.named) ?? null;
+}
+/** Whether an agent may be asked to carry on by itself: nothing on the thread waits for a decision, and its job is running. */
+export const myWorkPushable = (item) => !!item.thread && !item.row?.sources.some((source) => source.open && source.kind === "review")
+  && [item.job, item.asks].filter(Boolean).every((job) => !["paused", "done"].includes(job.status) && !(job.waitingReviews > 0));
+/** The people a message names with an @, so Buzz tells them. A name two people share tells neither. */
+export function myWorkNamed(text, people) {
+  let rest = String(text).toLowerCase();
+  const found = [], names = new Map();
+  for (const person of people) { const name = myWorkFold(person.name); if (name) names.set(name, [...(names.get(name) ?? []), person.pubkey]); }
+  const letter = (char) => !!char && /[\p{L}\p{N}_-]/u.test(char);
+  for (const [name, keys] of [...names].sort((a, b) => b[0].length - a[0].length)) {
+    for (let at = rest.indexOf(`@${name}`); at >= 0; at = rest.indexOf(`@${name}`, at + 1)) {
+      if (letter(rest[at - 1]) || letter(rest[at + name.length + 1])) continue;
+      if (keys.length === 1 && !found.includes(keys[0])) found.push(keys[0]);
+      rest = rest.slice(0, at) + " ".repeat(name.length + 1) + rest.slice(at + name.length + 1);
+    }
+  }
+  return found;
+}
+/** A message in an item's own thread. A direct conversation has no thread to answer in. */
+export const myWorkMessage = (thread, text, people = []) => ({ kind: 9, content: text, tags: [["h", thread.channelId], ...(myWorkWhole(thread) ? [] : [["e", thread.rootId, "", "reply"]]), ...people.map((key) => ["p", key])] });
+/** "Nudge 3 agents (@Ada ×2, @Bo, @Cy)?" */
+export function myWorkAsk(agents) {
+  const times = new Map();
+  for (const agent of agents) times.set(agent.pubkey, { name: agent.name, count: (times.get(agent.pubkey)?.count ?? 0) + 1 });
+  return `Nudge ${times.size} ${times.size === 1 ? "agent" : "agents"} (${[...times.values()].map(({ name, count }) => `@${name}${count > 1 ? ` ×${count}` : ""}`).join(", ")})?`;
+}
+/** "just now" as "now", "3 hours ago" as "3h" */
+export function myWorkShortAgo(at, now = Date.now()) {
+  const minutes = Math.max(0, Math.floor((now - at) / 60_000));
+  return minutes < 1 ? "now" : minutes < 60 ? `${minutes}m` : minutes < 24 * 60 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / (24 * 60))}d`;
+}
+
 /** The channels a person can turn on and off for Work, by name. Direct messages always count. */
 export const myWorkChannels = (channels, muted = []) => (channels ?? []).filter((channel) => channel?.id && channel.name && channel.channelType !== "dm" && !channel.archived)
   .map((channel) => ({ id: channel.id, name: `#${String(channel.name).replace(/^#/, "")}`, on: !muted.includes(channel.id) })).sort((a, b) => a.name.localeCompare(b.name));

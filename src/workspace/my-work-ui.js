@@ -1,9 +1,12 @@
 // ---- Black 4 Work: the panel that stays open beside the thread it opened ----
 
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
+const MY_WORK_MODE_TAGS = { check_in: "Daily", next_step: "Auto" };
+/** One line per item or the whole card: kept on this computer. */
+const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, feedsHere = () => true, me = () => null,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, feedsHere = () => true, me = () => null,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -53,11 +56,35 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
             onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) })))));
   }
 
+  /** Answers a thread, or asks an agent there to carry on, without opening it. What is typed is kept outside the panel. */
+  function MyWorkReply({ businessId, state, item, title, agents, agent, people, redraw }) {
+    const { drafts } = state.view, words = drafts.get(item.id) ?? "", text = words.trim(), sent = state.posts.get(item.id)?.state;
+    // One that failed is tried again or dropped first, so a thread never gets it twice.
+    const busy = sent === "sending" || sent === "failed";
+    const asking = agents.length && state.view.ask?.id === item.id ? state.view.ask : null, chosen = agents.find((one) => one.pubkey === asking?.agent) ?? agent ?? agents[0];
+    const send = async (message) => {
+      state.view.ask = null;
+      await store.post(businessId, [item.id], { ...message, thread: item.thread, draft: words }, buzzNow);
+    };
+    const reply = () => { if (text && !busy) void send({ kind: "reply", text, people: myWorkNamed(text, people) }); };
+    return h(React.Fragment, null,
+      h(ui.Input, { "aria-label": `Reply to ${title}`, placeholder: "Quick reply to thread...", value: words, maxLength: 4000, disabled: sent === "sending",
+        onChange: (event) => { drafts.set(item.id, event.target.value); redraw(); },
+        onKeyDown: (event) => { if (event.key !== "Enter" || event.nativeEvent?.isComposing) return; event.preventDefault(); if (!asking) reply(); } }),
+      asking ? h(ui.Actions, null,
+        h(ui.Popup, { label: "Agent to ask", value: chosen.pubkey, options: agents.map((one) => ({ id: one.pubkey, label: one.name })), onChange: (id) => { state.view.ask = { id: item.id, agent: id }; redraw(); } }),
+        h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.ask = null; redraw(); } }, "Cancel"),
+        h(ui.Button, { size: "sm", disabled: busy, onClick: () => send({ kind: "ask", text: `@${chosen.name} ${text || MY_WORK_NUDGE}`, people: [...new Set([chosen.pubkey, ...myWorkNamed(text, people)])] }) }, `Ask ${chosen.name}`))
+        : h(ui.Actions, null, h(ui.Button, { size: "sm", disabled: busy || !text, onClick: reply }, sent === "sending" ? "Sending" : "Send"),
+          agents.length ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { state.view.ask = { id: item.id, agent: (agent ?? agents[0]).pubkey }; redraw(); } }, "Ask agent") : null),
+      asking ? ui.Note(text ? "Sends what you wrote to this agent, in the thread." : `Asks: “${MY_WORK_NUDGE}”`) : null);
+  }
+
   function MyWorkView({ businessId }) {
     useFeed();
     const version = () => store.version();
     React.useSyncExternalStore(store.subscribe, version, version);
-    const [, tick] = React.useReducer ? React.useReducer((n) => n + 1, 0) : [0, () => {}];
+    const [draws, tick] = React.useReducer ? React.useReducer((n) => n + 1, 0) : [0, () => {}];
     const [picked, setPicked] = React.useState(null);
     const [problem, setProblem] = React.useState(null);
     const [drag, setDrag] = React.useState(null);
@@ -73,7 +100,10 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     const state = store.stateOf(businessId), act = store.actions(businessId);
     // Opening a thread draws this panel again, so the filters and the place in the list are kept outside it.
-    let { filter } = state.view; const setFilter = (next) => { state.view = { filter: next, place: { top: 0 } }; tick(); };
+    let { filter } = state.view; const setFilter = (next) => { Object.assign(state.view, { filter: next, place: { top: 0 }, confirm: false }); tick(); };
+    // Every hook runs before the first return: what the last draw found to look up is read here.
+    const lookup = React.useRef([]);
+    React.useEffect(() => { if (lookup.current.length) void store.look(businessId, lookup.current, buzzNow); }, [businessId, version(), draws]);
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
@@ -107,10 +137,47 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       if (review) openReview(review.ref); else if (link) openExternal(link); else if (item.job) openJob(item.job.id);
       else setProblem({ id: item.id, text: "This has no thread yet." });
     };
+    const toggle = (id) => { if (!state.view.more.delete(id)) state.view.more.add(id); tick(); };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
     if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
+
+    // ---- Moving threads along ----
+    const now = Date.now(), live = session(), canPost = myWorkCanPost(live), rosters = new Map(), compact = (contextReadStorage(MY_WORK_DENSITY) ?? state.view.density) === "compact";
+    const setCompact = (on) => { state.view.density = on ? "compact" : "detailed"; contextWriteStorage(MY_WORK_DENSITY, state.view.density); tick(); };
+    /** Who is in an item's channel, and which of them are agents that can answer. None where this Buzz can't post. */
+    const rosterOf = (item) => {
+      const id = item.thread?.channelId;
+      if (!id || !canPost || away(item)) return null;
+      if (!rosters.has(id)) {
+        let channel, profiles; try { channel = live.channels?.get?.(id); profiles = live.profiles?.snapshot?.(); } catch {}
+        rosters.set(id, !channel || channel.readOnly || channel.archived ? null : { agents: myWorkAgentsIn(channel, profiles, buzzAgents() ?? {}),
+          people: (channel.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) })).filter(({ profile }) => profile?.name && !profile.nameIsFallback).map(({ pubkey, profile }) => ({ pubkey, name: profile.name })) });
+      }
+      return rosters.get(id);
+    };
+    const agentOf = (item) => { const roster = rosterOf(item); return roster?.agents.length ? myWorkAgentFor(item, roster.agents, state.talk.get(myWorkKey(item.thread))) : null; };
+    /** What was last posted from here on an item, until someone answers it. */
+    const postOf = (item) => {
+      const post = state.posts.get(item.id), last = item.thread ? wordsOf(item)?.live : null;
+      return post?.state === "sent" && (now - post.at > MY_WORK_NUDGED_MS || (last && last.pubkey !== viewer() && last.at >= post.at)) ? null : post ?? null;
+    };
+    /** The person wrote there last, a moment ago: from here before a restart, or in the thread itself. */
+    const justAsked = (item) => { const last = wordsOf(item)?.live; return !!last && last.pubkey === viewer() && now - last.at < MY_WORK_NUDGED_MS; };
+    const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
+    lookup.current = canPost ? [...shown.moving.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
+    // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
+    const { picked: ticked, more } = state.view, chosen = [...pushable.values()].filter(({ item }) => ticked.has(item.id)).slice(0, MY_WORK_PUSH);
+    const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; tick(); };
+    const push = () => {
+      state.view.confirm = false; ticked.clear();
+      // Two jobs in one thread get one message.
+      const threads = new Map();
+      for (const { item, agent } of chosen) { const key = myWorkKey(item.thread); threads.set(key, { agent, thread: item.thread, ids: [...(threads.get(key)?.ids ?? []), item.id] }); }
+      for (const { agent, thread, ids } of threads.values()) void store.post(businessId, ids, { kind: "push", thread, text: `@${agent.name} ${MY_WORK_NUDGE}`, people: [agent.pubkey] }, buzzNow);
+      tick();
+    };
 
     const card = (item) => {
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
@@ -121,21 +188,37 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
+        ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
         ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
           : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
         ...(pinned ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") },
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
         ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
+      const post = postOf(item), said = post && { sending: { label: "Sending" }, sent: { label: post.kind === "reply" ? "Reply sent" : "Agent asked" } }[post.state], wide = more.has(item.id), roster = rosterOf(item);
+      if (said) chips.unshift(said);
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.asks ?? item.job });
-      return h(ui.BoardCard, { key: item.id, title, whole: true, selected: !!isOpen(item), onOpen: () => open(item),
-        summary: problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line,
-        meta: chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip })),
-        trailing: [...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
+      const reviews = row?.sources.filter((source) => source.open && source.kind === "review").length ?? 0, replying = roster && (wide || (!compact && isOpen(item)));
+      const detail = chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip }));
+      const quiet = said ? said.label : reviews ? h(ui.Chip, { label: `${reviews} ${reviews === 1 ? "review" : "reviews"}`, tone: "amber" }) : atOf(item) ? myWorkShortAgo(atOf(item), now) : null;
+      const summary = problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line;
+      const below = [compact && wide ? h(React.Fragment, { key: "detail" }, ui.Note(line), h(ui.Actions, null, ...detail)) : null,
+        compact && problem?.id === item.id ? h(React.Fragment, { key: "problem" }, ui.Alert(problem.text)) : null,
+        post?.state === "failed" ? h(React.Fragment, { key: "failed" }, ui.Alert(`Not sent. ${post.error}`), h(ui.Actions, null,
+          h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id, buzzNow) }, "Dismiss"))) : null,
+        replying ? h(MyWorkReply, { key: "reply", businessId, state, item, title, agents: roster.agents, agent: agentOf(item), people: roster.people, redraw: tick }) : null].filter(Boolean);
+      const one = pushable.get(item.id), on = chosen.some((other) => other.item.id === item.id);
+      return h(ui.BoardCard, { key: item.id, title, whole: true, compact, selected: !!isOpen(item), onOpen: () => open(item),
+        lead: one ? h(ui.Checkbox, { size: "sm", checked: on, disabled: !on && chosen.length >= MY_WORK_PUSH, label: `Pick ${title}`, onCheckedChange: (next) => tickOne(item.id, next) }) : undefined,
+        summary: compact ? undefined : summary, below: below.length ? below : undefined,
+        meta: compact ? [pinned ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
+        trailing: [...(compact ? [h(ui.IconButton, { key: "more", label: `${wide ? "Hide" : "Show"} details for ${title}`, glyph: wide ? "down" : "right", "aria-expanded": wide, onClick: () => toggle(item.id) })] : []),
+          ...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
         ...(pinned ? {
-          onKeyDown: (event) => { if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); move(item, event.key === "ArrowUp" ? -1 : 1); },
-          draggable: true, dropBefore: drag?.over === item.id && drag.id !== item.id,
+          onKeyDown: (event) => { if (event.target?.tagName === "INPUT" || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); move(item, event.key === "ArrowUp" ? -1 : 1); },
+          // While a reply is open, dragging would take the place of selecting its words.
+          draggable: !replying, dropBefore: drag?.over === item.id && drag.id !== item.id,
           onDragStart: (event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("application/x-black4-work", item.id); setDrag({ id: item.id, over: null }); },
           onDragOver: (event) => { if (!drag) return; event.preventDefault(); if (drag.over !== item.id) setDrag({ ...drag, over: item.id }); },
           onDrop: (event) => {
@@ -155,6 +238,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
+        h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
         h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
@@ -171,7 +255,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         any ? null : h(ui.EmptyState, { title: counts.any ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
           description: counts.any ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
           action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
-        state.list.more ? ui.Note("Only the newest 200 are shown.") : null)));
+        state.list.more ? ui.Note("Only the newest 200 are shown.") : null)),
+      chosen.length ? state.view.confirm
+        ? h(ui.DecisionBar, { status: myWorkAsk(chosen.map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", onClick: push }, "Send"))
+        : h(ui.DecisionBar, { status: h(React.Fragment, null, `${chosen.length} selected`, chosen.length >= MY_WORK_PUSH ? h(React.Fragment, null, " ", ui.Caption(`Up to ${MY_WORK_PUSH} at a time`)) : null) },
+          h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { ticked.clear(); tick(); } }, "Clear"), h(ui.Button, { size: "sm", onClick: () => { state.view.confirm = true; tick(); } }, "Push forward →")) : null);
   }
   return { MyWorkView };
 }

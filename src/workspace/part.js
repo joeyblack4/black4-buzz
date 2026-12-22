@@ -836,7 +836,7 @@ export function installWorkspace(ctx, options) {
       ? dataState.loading.exportLinks.filter((link) => link && dataExportTone(link) === "attention").length
       : 0);
     const counts = { // The same number the Waiting filter shows.
-      work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s) })).counts.waiting || undefined : undefined,
+      work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s), runner: myWork.settingsOf(myWork.stateOf(businessId))?.runner?.jobId ?? null })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,

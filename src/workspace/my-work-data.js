@@ -55,7 +55,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** The person's settings, with what they just changed on top until Black 4 has it. */
   const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, ask: null } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), watched: new Map(), checkJob: null, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, ask: null } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -131,8 +131,26 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       return saved;
     });
   };
+  /** Turns one of the person's own tools on or off for Work. The first one on makes the private job that checks them; if
+   * saving it then fails, the next try uses that same job. */
+  const saveTool = async (businessId, kind, on) => {
+    const state = stateOf(businessId), before = settingsOf(state);
+    if (!before || state.toolBusy) return false;
+    state.toolBusy = true; state.notice = null; emit();
+    try {
+      let jobId = before.runner?.jobId ?? state.checkJob;
+      if (on && !jobId) {
+        jobId = (await ask("create_standing_work", myWorkCheckJob(businessId)))?.job?.id;
+        if (!jobId) throw new Error("Black 4 couldn't make the job that checks your tools.");
+        state.checkJob = jobId;
+      }
+      const pulse = settingsOf(state).pulse, tools = pulse.tools.filter((other) => other !== kind);
+      return await saveSettings(businessId, { pulse: { ...pulse, tools: on ? [...tools, kind] : tools }, ...(on && jobId !== before.runner?.jobId ? { runner: { jobId } } : {}) });
+    } catch (error) { state.notice = myWorkProblem(error); return false; } finally { state.toolBusy = false; emit(); }
+  };
   const actions = (businessId) => ({
     settings: (sections) => saveSettings(businessId, sections),
+    tool: (kind, on) => saveTool(businessId, kind, on),
     done: (row, title) => change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => other.id !== row.id), done: { id: row.id, title } }),
     undo: () => { const last = stateOf(businessId).undo; return last ? change(businessId, { action: "undo", id: last.id }) : Promise.resolve(false); },
     dismiss: () => { stateOf(businessId).undo = null; stateOf(businessId).notice = null; emit(); },
@@ -155,7 +173,8 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** The words of each open thread, and when the person last wrote in it. A thread is read by itself once; after that one
    * read brings everything new in all of them. What Buzz couldn't read is asked for again on the next pass. */
   const readWords = async (state, session, origin, viewer, open) => {
-    const threads = (state.list?.rows ?? []).map((row) => row.thread).filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin));
+    // A job can be listed with no row of its own; its thread is read too, so an agent's answer there shows.
+    const threads = [...new Map([...(state.list?.rows ?? []).map((row) => row.thread), ...state.watched.values()].filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()];
     if (!threads.length || !session?.readRemote) return;
     let untitled = false;
     const began = now(), inIt = (thread) => (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
@@ -248,6 +267,9 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** Reads who wrote last in each thread, so a nudge goes to the agent that is working there. */
   const look = async (businessId, threads, here) => {
     const state = stateOf(businessId), { session, origin } = here() ?? {};
+    const rowed = new Set((state.list?.rows ?? []).map((row) => myWorkKey(row.thread))), fresh = threads.filter((thread) => !rowed.has(myWorkKey(thread)) && !state.watched.has(myWorkKey(thread)));
+    for (const thread of fresh) state.watched.set(myWorkKey(thread), thread);
+    if (fresh.length) feeds.get(businessId)?.poke();
     if (!session?.readRemote || state.looking) return;
     const lastAt = (thread) => state.words.get(myWorkKey(thread))?.live?.at ?? 0;
     const due = [...new Map(threads.filter((thread) => workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()]

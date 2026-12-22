@@ -136,10 +136,11 @@ test("customers don't have Work yet", () => {
 });
 
 const tick = async (n = 12) => { for (let i = 0; i < n; i += 1) await new Promise((done) => setImmediate(done)); };
-function rig(rows, { fail = {}, session, reviews = null, clock = () => now } = {}) {
+function rig(rows, { fail = {}, made = null, session, reviews = null, clock = () => now } = {}) {
   const calls = [], timers = [], waits = [];
   const answer = { rows, more: false, settings };
   const store = myWorkStore(async (name, args) => { calls.push([name, structuredClone(args)]); if (fail[name]) throw fail[name];
+    if (name === "create_standing_work") return structuredClone(made);
     if (name === "save_my_work_settings") {
       // As Black 4 does: each section sent is whole, and the others stay.
       for (const [section, value] of Object.entries(args.settings)) assert.deepEqual(Array.isArray(value) ? [] : Object.keys(value).sort(), Object.keys(settings[section]).sort(), `${section} is sent whole`);
@@ -742,4 +743,63 @@ test("two jobs in one thread are asked about and sent as one message", async () 
 test("an agent in a direct conversation is found when Buzz lists its people as participants", () => {
   assert.deepEqual(myWorkAgentsIn({ participants: [ada, sam] }, agentProfiles).map((agent) => agent.name), ["Ada"]);
   assert.deepEqual(myWorkAgentsIn({ members: [viewer, ada], participants: [ada] }, agentProfiles).map((agent) => agent.name), ["Ada"], "once");
+});
+
+// ---- The person's own tools ----
+const toolRig = async (over = {}) => {
+  const made = rig([], over);
+  await made.store.load("larkfield");
+  return { ...made, page: screen(made.store).page };
+};
+
+test("turning on a tool makes one private job of the person's own, and the next tool uses the same one", async () => {
+  const { store, named, page } = await toolRig({ made: { job: { id: "sw_check" } } });
+  await page.click("Work settings");
+  assert.match(await page.text(), /only you see them in Work/);
+  await toggle(page, "Slack"); await toggle(page, "Gmail");
+  const [made, ...others] = named("create_standing_work");
+  assert.deepEqual(others, []);
+  assert.deepEqual([made.private, made.sendTo, made.approval, made.businessIds, made.schedule], [true, ["me"], "review", ["larkfield"], undefined]);
+  assert.match(made.instructions, /Never send, reply/);
+  assert.ok(made.instructions.length <= 8000);
+  assert.deepEqual(named("save_my_work_settings").map((args) => args.settings), [{ pulse: { tools: ["slack"], everyMinutes: 60 }, runner: { jobId: "sw_check" } }, { pulse: { tools: ["slack", "gmail"], everyMinutes: 60 } }]);
+  assert.match(await page.text(), /Not checked yet/);
+  await toggle(page, "Slack");
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { pulse: { tools: ["gmail"], everyMinutes: 60 } });
+  assert.equal(store.settingsOf(store.stateOf("larkfield")).runner.jobId, "sw_check");
+});
+
+test("a tool stays off when its job can't be made, and a save that fails doesn't make a second job", async () => {
+  const fail = { create_standing_work: new Error("Black 4 is away") }, { named, page } = await toolRig({ fail, made: { job: { id: "sw_check" } } });
+  await page.click("Work settings"); await toggle(page, "Slack");
+  assert.equal(named("save_my_work_settings").length, 0);
+  assert.match(await page.text(), /That didn't save[^]*Black 4 is away/);
+  delete fail.create_standing_work; fail.save_my_work_settings = new Error("Black 4 is away");
+  await toggle(page, "Slack");
+  delete fail.save_my_work_settings;
+  await toggle(page, "Slack");
+  assert.equal(named("create_standing_work").length, 2, "the refused one, then one that every later try uses");
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings.runner, { jobId: "sw_check" });
+});
+
+test("the job that checks tools is never on the list it feeds", () => {
+  const jobs = { unlinkedJobs: [job("check", { health: "failed" }), job("quiet")] };
+  assert.deepEqual(myWorkGroups({ rows: [], data: jobs, now, runner: "check" }).moving.map((item) => item.id), ["job:quiet"]);
+});
+
+test("an agent's answer shows on a job that has no row of its own", async () => {
+  const link = `buzz://message?channel=sales&id=${hex("c")}`, events = [said("1", ada, 1, "c")], world = posting(events);
+  const made = rig([], { session: world.session, clock: Date.now });
+  await made.store.load("larkfield");
+  const { page } = screen(made.store, { session: () => world.session, viewer: () => viewer, goalsStore: { ...noJobs, goals: () => ({ data: { unlinkedJobs: [job("alone", { sourceThreadUrl: link })] } }) } });
+  made.follow(); await made.run();
+  await page.settle(); await tick(); await made.run();
+  assert.match(await page.text(), /Ada: Working on it/);
+  checks(await page.settle())[0].onClick({ stopPropagation() {} });
+  await page.click("Push forward →"); await page.click("Send"); await tick(); await made.run();
+  assert.match(await page.text(), /Agent asked/);
+  events.push(event(hex("9"), ada, Math.floor(Date.now() / 1000) + 5, "Nudge received", [["h", "sales"], ["e", hex("c"), "", "reply"]]));
+  made.poke(); await made.run();
+  const text = await page.text();
+  assert.match(text, /Ada: Nudge received/); assert.doesNotMatch(text, /Agent asked/);
 });

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, myWorkAgentsIn, myWorkAgentFor, myWorkPushable, myWorkNamed, myWorkMessage, myWorkAsk, myWorkShortAgo, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -136,7 +136,7 @@ test("customers don't have Work yet", () => {
 });
 
 const tick = async (n = 12) => { for (let i = 0; i < n; i += 1) await new Promise((done) => setImmediate(done)); };
-function rig(rows, { fail = {}, session, reviews = null } = {}) {
+function rig(rows, { fail = {}, session, reviews = null, clock = () => now } = {}) {
   const calls = [], timers = [], waits = [];
   const answer = { rows, more: false, settings };
   const store = myWorkStore(async (name, args) => { calls.push([name, structuredClone(args)]); if (fail[name]) throw fail[name];
@@ -148,7 +148,7 @@ function rig(rows, { fail = {}, session, reviews = null } = {}) {
     }
     if (args.change?.action === "mode") answer.rows = answer.rows.map((one) => one.id === args.change.id ? { ...one, pinnedMode: args.change.pinnedMode } : one);
     if (args.change?.action === "done") answer.rows = answer.rows.filter((one) => one.id !== args.change.id);
-    return structuredClone(answer); }, { now: () => now, later: (fn, ms) => { timers.push(fn); waits.push(ms); return () => {}; } });
+    return structuredClone(answer); }, { now: clock, later: (fn, ms) => { timers.push(fn); waits.push(ms); return () => {}; } });
   const run = async () => { while (timers.length) { timers.shift()(); await tick(); } };
   let poke;
   const follow = () => store.follow("larkfield", { buzz: () => ({ session, origin, viewer }), queue: () => reviews, pings: () => true, watch: (fn) => { poke = fn; return []; } });
@@ -508,4 +508,154 @@ test("a job waiting on this person joins the row its thread already has", async 
   assert.equal(text.split("Approve the list").length - 1, 2, "once on the thread, once on the job with no thread");
   const quiet = myWorkGroups({ rows: [row("r", { jobId: "else" })], data: { unlinkedJobs: [job("still", { sourceThreadUrl: link })] }, now, me });
   assert.deepEqual(quiet.moving, [], "nor is a quiet one listed beside its thread");
+});
+
+// ---- Moving threads along from the list ----
+const ada = hex("5"), bo = hex("6"), sam = hex("b"), agentProfiles = new Map([[ada, { name: "Ada", isAgent: true }], [bo, { name: "Bo", isAgent: true }], [sam, { name: "Sam" }], [viewer, { name: "Rae" }]]);
+/** A Buzz that can post. As the real outbox does: an empty message, one to someone outside the channel and a retry of one it doesn't hold are refused. */
+function posting(events, { fails = 0, members = [viewer, sam, ada, bo] } = {}) {
+  const base = buzz(events), channel = { id: "sales", name: "sales", members }, sent = [], tries = [];
+  let held = [];
+  const attempt = (id) => { tries.push(id); const item = held.find((one) => one.event.id === id); if (fails > 0) { fails -= 1; item.delivery = "failed"; item.error = "The relay is away"; } else { sent.push(item.event); held = held.filter((one) => one !== item); } };
+  return { sent, tries, session: { ...base, channels: { list: () => ({ channels: [channel] }), get: (id) => id === "sales" ? channel : undefined }, profiles: { ensure: async () => {}, snapshot: () => agentProfiles },
+    outbox: { supports: (kind) => kind === 9, snapshot: () => held,
+      send(input) {
+        assert.ok(input.content.trim(), "a message has words");
+        for (const [name, key] of input.tags) if (name === "p") assert.ok(members.includes(key), "everyone addressed is a member");
+        const id = `m${sent.length + held.length + 1}`; held.push({ event: { ...input, id }, delivery: "sending" }); attempt(id); return id; },
+      retry(id) { assert.ok(["failed", "unknown"].includes(held.find((one) => one.event.id === id)?.delivery), "only a failed one is tried again"); attempt(id); } },
+    channelWrites: { delivered: async (id) => { const item = held.find((one) => one.event.id === id); if (item) throw new Error(item.error); if (!sent.some((one) => one.id === id)) throw new Error("not confirmed"); } } } };
+}
+const said = (id, who, when, root, more = []) => event(hex(id), who, seconds + when, "Working on it", [["h", "sales"], ["e", hex(root), "", "reply"], ...more]);
+const moving = (id, root, over = {}) => row(id, { title: `Thread ${id}`, state: "moving", sources: [], thread: thread(hex(root)), ...over });
+const noJobs = { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: null }) };
+const checks = (nodes) => nodes.filter((node) => node.props?.role === "checkbox").map((node) => node.props);
+async function list(rows, world, over = {}) {
+  const made = rig(rows, { session: world.session, clock: Date.now });
+  await made.store.load("larkfield");
+  const { page, opened } = screen(made.store, { session: () => world.session, viewer: () => viewer, goalsStore: noJobs, ...over });
+  await page.settle(); await tick();
+  return { ...made, page, opened };
+}
+
+test("a nudge goes to the job's agent, else the last to answer, else the last one mentioned", () => {
+  const agents = myWorkAgentsIn({ members: [viewer, sam, ada, bo] }, agentProfiles);
+  assert.deepEqual(agents.map((agent) => agent.name), ["Ada", "Bo"], "people are never nudged");
+  const item = { thread: thread(), row: row("m", { sources: [] }), job: null };
+  assert.equal(myWorkAgentFor({ ...item, job: { assigneeName: "bo" } }, agents, { wrote: [ada], named: [] }).name, "Bo");
+  assert.equal(myWorkAgentFor(item, agents, { wrote: [sam, ada], named: [bo] }).name, "Ada");
+  assert.equal(myWorkAgentFor(item, agents, { wrote: [sam], named: [viewer, bo] }).name, "Bo");
+  assert.equal(myWorkAgentFor(item, agents, { wrote: [sam], named: [] }), null);
+  assert.equal(myWorkAgentFor({ ...item, job: { assigneeName: "Ada" } }, [{ pubkey: ada, name: "Ada" }, { pubkey: bo, name: "Ada" }], null), null, "two of one name");
+  const known = { agents: [{ pubkey: ada, place: "here" }, { pubkey: bo, place: "elsewhere" }], running: [] };
+  assert.deepEqual(myWorkAgentsIn({ members: [ada, bo] }, agentProfiles, known).map((agent) => agent.name), ["Bo"], "one stopped on this computer can't answer");
+});
+
+test("nothing with an open Review, or whose job is paused or done, can be pushed", () => {
+  const item = { thread: thread(), row: row("m", { sources: [] }), job: { status: "active" } };
+  assert.equal(myWorkPushable(item), true);
+  assert.equal(myWorkPushable({ ...item, row: row("m", { sources: [source("review", "rv0/send")] }) }), false);
+  for (const job of [{ status: "paused" }, { status: "done" }, { status: "active", waitingReviews: 1 }]) assert.equal(myWorkPushable({ ...item, job }), false, JSON.stringify(job));
+  assert.equal(myWorkPushable({ ...item, asks: { status: "paused" } }), false);
+  assert.equal(myWorkPushable({ ...item, thread: null }), false);
+});
+
+test("a message goes in the item's own thread and tells only the people it names", () => {
+  assert.deepEqual(myWorkMessage(thread(), "Hi", [ada]).tags, [["h", "sales"], ["e", hex("a"), "", "reply"], ["p", ada]]);
+  assert.deepEqual(myWorkMessage(thread("dm", "dm"), "Hi").tags, [["h", "dm"]], "a direct conversation has no thread");
+  const people = [{ name: "Ada", pubkey: ada }, { name: "Ada Lane", pubkey: bo }, { name: "Sam", pubkey: sam }, { name: "Sam", pubkey: viewer }];
+  assert.deepEqual(myWorkNamed("@ada lane, can you?", people), [bo], "the longest name wins");
+  assert.deepEqual(myWorkNamed("mail x@ada or @adam", people), []);
+  assert.deepEqual(myWorkNamed("@Sam?", people), [], "two people share it");
+  assert.equal(myWorkAsk([{ pubkey: ada, name: "Ada" }, { pubkey: bo, name: "Bo" }, { pubkey: ada, name: "Ada" }]), "Nudge 2 agents (@Ada ×2, @Bo)?");
+  assert.deepEqual([0, 5 * 60_000, 3 * 3600_000, 75 * 3600_000].map((ms) => myWorkShortAgo(now - ms, now)), ["now", "5m", "3h", "3d"]);
+});
+
+test("Push forward asks first, then posts one nudge in each thread picked, and nowhere else", async () => {
+  const world = posting([said("1", ada, 1, "c"), said("2", bo, 2, "d"), said("3", sam, 3, "e")]);
+  const { page } = await list([moving("one", "c"), moving("two", "d"), moving("people", "e"), row("wait", { title: "Thread wait", thread: thread(hex("8")) })], world);
+  assert.deepEqual(checks(await page.settle()).map((box) => box["aria-label"]).sort(), ["Pick Thread one", "Pick Thread two"], "not the one with no agent, nor what waits on the person");
+  for (const label of ["Pick Thread one", "Pick Thread two"]) checks(await page.settle()).find((box) => box["aria-label"] === label).onClick({ stopPropagation() {} });
+  assert.match(await page.text(), /2 selected/);
+  await page.click("Push forward →");
+  assert.match(await page.text(), /Nudge 2 agents \(@(Ada, @Bo|Bo, @Ada)\)\?/);
+  assert.equal(world.sent.length, 0, "nothing goes before Send");
+  await page.click("Send"); await tick();
+  assert.deepEqual(world.sent.map(({ kind, content, tags }) => [kind, content.split(" ")[0], tags.find((tag) => tag[0] === "e")[1], tags.find((tag) => tag[0] === "p")[1]]).sort(), [[9, "@Ada", hex("c"), ada], [9, "@Bo", hex("d"), bo]]);
+  assert.match(world.sent[0].content, /Normal Black 4 Review rules still apply\.$/);
+  assert.match(await page.text(), /Agent asked/);
+  assert.equal(checks(await page.settle()).length, 0, "just nudged, so not offered again");
+});
+
+test("a nudge that fails says so on its row, and Retry sends that same one", async () => {
+  const world = posting([said("1", ada, 1, "c")], { fails: 1 });
+  const { page } = await list([moving("one", "c")], world);
+  checks(await page.settle())[0].onClick({ stopPropagation() {} });
+  await page.click("Push forward →"); await page.click("Send"); await tick();
+  assert.match(await page.text(), /Not sent\. The relay is away/);
+  assert.equal(checks(await page.settle()).length, 0, "a second one can't go while the first may still");
+  await page.click("Retry"); await tick();
+  assert.deepEqual(world.tries, ["m1", "m1"]); assert.equal(world.sent.length, 1);
+  assert.match(await page.text(), /Agent asked/);
+});
+
+test("no more than 10 at a time, and what a filter hides isn't sent", async () => {
+  const roots = [..."0123456789cd"], world = posting(roots.map((root, i) => event(`${root}1`.padEnd(64, "0"), ada, seconds + i, "On it", [["h", "sales"], ["e", hex(root), "", "reply"]])));
+  const { page, store } = await list(roots.map((root) => moving(root, root)), world);
+  for (let i = 0; i < roots.length; i += 1) { const box = checks(await page.settle()).find((one) => !one["aria-checked"] && !one.disabled); if (box) box.onClick({ stopPropagation() {} }); }
+  assert.match(await page.text(), /10 selected[^]*Up to 10 at a time/);
+  assert.equal(checks(await page.settle()).filter((box) => box.disabled).length, 2);
+  store.stateOf("larkfield").view.filter = { status: "waiting", goal: "", job: "", sort: "newest" };
+  assert.doesNotMatch(await page.text(), /selected/);
+});
+
+test("compact shows one line each, opens the detail in place, and is remembered", async () => {
+  const kept = new Map(), was = globalThis.localStorage;
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key) } });
+  try {
+    const world = posting([said("1", ada, 1, "c")]);
+    const { page, opened } = await list([moving("one", "c", { statusLine: "Quiet for a week" }), row("rev", { title: "Two to decide", thread: null, sources: [source("review", "rv0/a"), source("review", "rv1/b")] })], world);
+    assert.match(await page.text(), /Quiet for a week/);
+    await page.click("Compact view");
+    const text = await page.text();
+    assert.doesNotMatch(text, /Quiet for a week/); assert.match(text, /2 reviews/);
+    await page.click("Show details for Thread one");
+    assert.match(await page.text(), /Quiet for a week/); assert.deepEqual(opened, [], "the thread stays closed");
+    assert.ok((await page.settle()).some((node) => node.props?.placeholder === "Quick reply to thread..."));
+    assert.equal(kept.get("ai.black4.work-density"), "compact");
+    await page.click("Detailed view");
+    assert.equal(kept.get("ai.black4.work-density"), "detailed");
+  } finally { if (was === undefined) delete globalThis.localStorage; else Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: was }); }
+});
+
+test("a reply or an ask goes from the list, a failed one keeps its words, and a Buzz that can't post offers neither", async () => {
+  const world = posting([said("1", ada, 1, "c")], { fails: 1 });
+  const { page } = await list([row("w", { title: "Pick a price", thread: thread(hex("c")) })], world);
+  const press = async (label) => { const hit = (await page.settle()).find((node) => node.props?.role === "menuitem" && JSON.stringify(node.props.children).includes(label)); hit.props.onClick(); };
+  const box = async () => (await page.settle()).find((node) => node.props?.placeholder === "Quick reply to thread...")?.props;
+  assert.equal(await box(), undefined);
+  await press("Reply from here");
+  (await box()).onChange({ target: { value: "Go with 40, @Sam" } });
+  await page.click("Send"); await tick();
+  assert.match(await page.text(), /Not sent/); assert.equal((await box()).value, "Go with 40, @Sam");
+  await page.click("Retry"); await tick();
+  assert.deepEqual([world.sent.length, world.sent[0].content, world.sent[0].tags.at(-1)], [1, "Go with 40, @Sam", ["p", sam]]);
+  (await box()).onChange({ target: { value: "" } });
+  await page.click("Ask agent"); await page.choose("Agent to ask", "Bo"); await page.click("Ask Bo"); await tick();
+  assert.match(world.sent[1].content, /^@Bo Please take the next safe step/); assert.deepEqual(world.sent[1].tags.at(-1), ["p", bo]);
+  const old = posting([said("1", ada, 1, "c")]); delete old.session.outbox.send;
+  const plainList = await list([moving("one", "c")], old);
+  assert.equal(checks(await plainList.page.settle()).length, 0);
+  assert.doesNotMatch(await plainList.page.text(), /Reply from here/);
+});
+
+test("nothing is posted after the person moves to another community", async () => {
+  const world = posting([said("1", ada, 1, "c")]);
+  let here = { session: world.session, origin };
+  const { page } = await list([moving("one", "c")], world, { here: () => here });
+  checks(await page.settle())[0].onClick({ stopPropagation() {} });
+  await page.click("Push forward →");
+  here = { session: world.session, origin: "wss://brook.example" };
+  await page.click("Send"); await tick();
+  assert.equal(world.sent.length, 0); assert.match(await page.text(), /Open this thread's Buzz community first/);
 });

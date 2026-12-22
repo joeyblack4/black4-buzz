@@ -962,7 +962,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, feedsHere: () => myWorkFeeds(s),
+          origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s),
           me: () => myWorkMe(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,

@@ -1,5 +1,6 @@
 // ---- Black 4 Work: the list Black 4 keeps, and what feeds it while Buzz is open ----
-// Mentions are saved as Buzz shows them, so reading a thread never loses one. Nothing here wakes an agent or posts.
+// Mentions are saved as Buzz shows them, so reading a thread never loses one. It posts only what the person
+// presses Send on, in the item's own thread, through Buzz's outbox.
 
 const MY_WORK_SETTLE_MS = 1500;
 /** A busy inbox reads the threads again no sooner than this. */
@@ -10,6 +11,10 @@ const MY_WORK_EVERY_MS = 60_000;
 const MY_WORK_READ = 60;
 /** Buzz refuses a read with more filters than this. */
 const MY_WORK_FILTERS = 4;
+/** Who is working in a thread is read again after this long. */
+const MY_WORK_TALK_MS = 10 * 60_000;
+/** Whether this Buzz lets a plugin post and hear how it went. */
+const myWorkCanPost = (session) => typeof session?.outbox?.send === "function" && typeof session.outbox.retry === "function" && session.outbox.supports?.(9) === true && typeof session.channelWrites?.delivered === "function";
 /** The most messages one catch-up read brings; a full one may have missed some. */
 const MY_WORK_CATCH_UP = 500;
 
@@ -43,7 +48,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** The person's settings, with what they just changed on top until Black 4 has it. */
   const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 } } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, ask: null } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -232,6 +237,54 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       for (const off of feed.off) { try { off?.(); } catch {} }
     };
   };
+  // ---- Moving threads along ----
+  /** Reads who wrote last in each thread, so a nudge goes to the agent that is working there. */
+  const look = async (businessId, threads, here) => {
+    const state = stateOf(businessId), { session, origin } = here() ?? {};
+    if (!session?.readRemote || state.looking) return;
+    const lastAt = (thread) => state.words.get(myWorkKey(thread))?.live?.at ?? 0;
+    const due = [...new Map(threads.filter((thread) => workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()]
+      .filter((thread) => { const known = state.talk.get(myWorkKey(thread)); return !known || known.at < lastAt(thread) || now() - known.readAt > MY_WORK_TALK_MS; }).slice(0, MY_WORK_READ);
+    if (!due.length) return;
+    state.looking = true;
+    try {
+      await Promise.resolve(session.profiles?.ensure?.([...new Set(due.flatMap((thread) => session.channels?.get?.(thread.channelId)?.members ?? []))])).catch(() => {});
+      for (let at = 0; at < due.length; at += MY_WORK_FILTERS - 1) {
+        const some = due.slice(at, at + MY_WORK_FILTERS - 1), roots = some.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), asOf = some.map(lastAt);
+        let events = null;
+        try {
+          events = [...await session.readRemote([...some.map((thread) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 40 })),
+            ...(roots.length ? [{ kinds: [9], ids: roots, limit: roots.length }] : [])])];
+        } catch { /* Read again later; until then these can't be picked. */ }
+        some.forEach((thread, index) => {
+          const said = events?.filter((event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId) && (myWorkWhole(thread) || event.id === thread.rootId || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId)));
+          state.talk.set(myWorkKey(thread), { ...(said ? myWorkTalk(said) : { wrote: [], named: [] }), at: asOf[index], readAt: now() });
+        });
+      }
+    } finally { state.looking = false; emit(); }
+  };
+  /** Posts one message in a thread and says on each of `ids` how it went. Buzz keeps a message it couldn't send, so a
+   * retry sends that same one again and never a second. */
+  const post = async (businessId, ids, message, here) => {
+    const state = stateOf(businessId);
+    if (ids.some((id) => state.posts.get(id)?.state === "sending")) return false;
+    let eventId = message.eventId ?? null;
+    const at = Math.floor(now() / 1000) * 1000, mark = (next) => { for (const id of ids) state.posts.set(id, { ...message, ids, eventId, at, error: null, ...next }); emit(); };
+    mark({ state: "sending" });
+    try {
+      const { session, origin } = here() ?? {}, outbox = session?.outbox;
+      if (!session || workspaceHost(origin) !== workspaceHost(message.thread.communityOrigin)) throw new Error("Open this thread's Buzz community first.");
+      if (!myWorkCanPost(session)) throw new Error("This Buzz can't post from Work. Update Buzz and try again.");
+      if (!eventId) eventId = outbox.send(myWorkMessage(message.thread, message.text, message.people));
+      else if (["failed", "unknown"].includes(outbox.snapshot().find((item) => item.event.id === eventId)?.delivery)) outbox.retry(eventId);
+      await session.channelWrites.delivered(eventId, undefined, false, false);
+    } catch (error) { mark({ state: "failed", error: workErrorText(error) }); return false; }
+    mark({ state: "sent" });
+    feeds.get(businessId)?.poke(true);
+    return true;
+  };
+  const retryPost = (businessId, id, here) => { const last = stateOf(businessId).posts.get(id); return last?.state === "failed" ? post(businessId, last.ids, last, here) : Promise.resolve(false); };
+  const dropPost = (businessId, id) => { const { posts } = stateOf(businessId); for (const other of posts.get(id)?.ids ?? []) posts.delete(other); emit(); };
   const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
-  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions };
+  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };
 }

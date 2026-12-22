@@ -7387,8 +7387,11 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
   /** One Buzz-native Kanban or triage card: crisp hairline border, blue border when
    * selected, dashed treatment for `variant="private"`, optional `eyebrow`,
    * 3-line summary, pill `meta`, and non-nested `trailing` action. `whole`: the
-   * summary wraps in full. `onKeyDown` hears keys pressed anywhere on the card. */
-  const BoardCard = ({ title, eyebrow, summary, meta, trailing, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
+   * summary wraps in full. `lead`: a control before the title (a Checkbox).
+   * `below`: more of the card under its row, outside its button, for controls of
+   * its own. `compact`: one line, the title cut short with `meta` beside it and
+   * no summary. `onKeyDown` hears keys pressed anywhere on the card. */
+  const BoardCard = ({ title, eyebrow, summary, meta, trailing, lead, below, compact = false, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
     const isPrivate = variant === "private";
     const cardBorder = selected
       ? `1.5px solid ${BRICK_BLUE}`
@@ -7407,9 +7410,12 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
         h("div", { className: "navigation-card-row" },
           h("button", { type: "button", "data-variant": "row", "data-multiline": "", "data-buzz-ui": "", className: "navigation-item",
               "data-selected": selected ? "" : undefined, "aria-current": selected ? "true" : undefined, onClick: onOpen,
-              style: { padding: "0.875rem 0.9375rem" } },
+              style: compact ? { padding: "var(--space-1h) var(--space-3)" } : { padding: "0.875rem 0.9375rem" } },
             h("span", { className: "navigation-item-label" },
-              h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
+              compact ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } },
+                h("strong", { className: "text-label-sm text-standard", title: typeof title === "string" ? title : undefined, style: { flex: 1, minWidth: 0, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
+                meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "none", display: "flex", alignItems: "center", gap: "var(--space-2)", whiteSpace: "nowrap" } }, ...each(meta)) : null)
+              : h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
                 eyebrow ? h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } }, ...each(eyebrow)) : null,
                 h("strong", { className: "text-label-sm text-standard", style: { minWidth: 0, overflowWrap: "anywhere", fontWeight: 500, lineHeight: 1.38, color: titleColor, display: isPrivate ? "inline-flex" : undefined, alignItems: isPrivate ? "center" : undefined, gap: isPrivate ? "0.375rem" : undefined } },
                   isPrivate ? icon(ICON.alert, 13, { style: { flex: "none" } }) : null,
@@ -7417,7 +7423,9 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
                 summary ? h("span", { className: "text-body-sm text-subtle",
                   style: { overflowWrap: "anywhere", lineHeight: 1.42, ...(whole ? {} : { overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical" }) } }, summary) : null,
                 meta ? h("span", { className: "flex flex-wrap items-center gap-1", style: { marginBlockStart: "0.1875rem", gap: "0.375rem" } }, ...each(meta)) : null))),
-          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: "flex-start", gap: "var(--space-1)", paddingBlockStart: "0.625rem", paddingInlineEnd: "0.625rem" } }, ...each(trailing)) : null)));
+          lead ? h("span", { style: { order: -1, flex: "none", display: "grid", placeItems: "center", alignSelf: compact ? "center" : "flex-start", paddingBlockStart: compact ? undefined : "0.875rem", paddingInlineStart: "0.75rem" } }, lead) : null,
+          trailing ? h("span", { style: { flex: "none", display: "flex", alignItems: compact ? "center" : "flex-start", gap: compact ? 0 : "var(--space-1)", paddingBlockStart: compact ? undefined : "0.625rem", paddingInlineEnd: compact ? "var(--space-1)" : "0.625rem" } }, ...each(trailing)) : null),
+        below ? h("div", { style: { display: "grid", gap: "var(--space-2)", minWidth: 0, padding: "var(--space-2) 0.9375rem 0.875rem", overflowWrap: "anywhere" } }, ...each(below)) : null));
   };
 
   /** The card grid (role grid). */
@@ -39853,6 +39861,66 @@ export function myWorkSort(groups, sort, atOf, goals = []) {
   return { ...groups, waiting: by(groups.waiting), moving: by(groups.moving) };
 }
 
+// ---- Moving threads along from the list ----
+/** How many threads one push asks about. */
+const MY_WORK_PUSH = 10;
+/** A thread that was just nudged can be picked again once someone answers, or after this long. */
+const MY_WORK_NUDGED_MS = 60 * 60 * 1000;
+const MY_WORK_NUDGE = "Please take the next safe step on this thread, or tell me the one decision you need from me. Normal Black 4 Review rules still apply.";
+
+/** The agents that can answer in a channel, by name. Buzz's own agent list says when one that runs on
+ * this computer is stopped or being deleted. */
+export function myWorkAgentsIn(channel, profiles, { agents = [], running = [] } = {}) {
+  const on = new Set(running.map((agent) => agent.pubkey)), off = new Set(agents.filter((agent) => agent.deleting || (agent.place === "here" && !on.has(agent.pubkey))).map((agent) => agent.pubkey));
+  return (channel?.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) }))
+    .filter(({ pubkey, profile }) => profile?.isAgent === true && profile.name && !profile.nameIsFallback && !off.has(pubkey))
+    .map(({ pubkey, profile }) => ({ pubkey, name: profile.name })).sort((a, b) => a.name.localeCompare(b.name) || (a.pubkey < b.pubkey ? -1 : 1));
+}
+/** Who has written in a thread and who has been mentioned in it, the latest first. */
+export function myWorkTalk(events) {
+  const latest = [...events].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
+  return { wrote: [...new Set(latest.map((event) => event.pubkey))], named: [...new Set(latest.flatMap((event) => (event.tags ?? []).filter((tag) => tag[0] === "p").map((tag) => tag[1])))] };
+}
+/** The agent a thread's work is with: the one its job is assigned to, else the last to answer there, else the last one
+ * mentioned there. A job names its agent only by name, so two agents of that name leave it to the thread. */
+export function myWorkAgentFor(item, agents, talk = null) {
+  const wanted = myWorkFold((item.asks ?? item.job)?.assigneeName), named = wanted ? agents.filter((agent) => myWorkFold(agent.name) === wanted) : [];
+  if (named.length === 1) return named[0];
+  const first = (keys) => keys?.map((key) => agents.find((agent) => agent.pubkey === key)).find(Boolean);
+  return first(talk?.wrote) ?? first(talk?.named) ?? null;
+}
+/** Whether an agent may be asked to carry on by itself: nothing on the thread waits for a decision, and its job is running. */
+export const myWorkPushable = (item) => !!item.thread && !item.row?.sources.some((source) => source.open && source.kind === "review")
+  && [item.job, item.asks].filter(Boolean).every((job) => !["paused", "done"].includes(job.status) && !(job.waitingReviews > 0));
+/** The people a message names with an @, so Buzz tells them. A name two people share tells neither. */
+export function myWorkNamed(text, people) {
+  let rest = String(text).toLowerCase();
+  const found = [], names = new Map();
+  for (const person of people) { const name = myWorkFold(person.name); if (name) names.set(name, [...(names.get(name) ?? []), person.pubkey]); }
+  const letter = (char) => !!char && /[\p{L}\p{N}_-]/u.test(char);
+  for (const [name, keys] of [...names].sort((a, b) => b[0].length - a[0].length)) {
+    for (let at = rest.indexOf(`@${name}`); at >= 0; at = rest.indexOf(`@${name}`, at + 1)) {
+      if (letter(rest[at - 1]) || letter(rest[at + name.length + 1])) continue;
+      if (keys.length === 1 && !found.includes(keys[0])) found.push(keys[0]);
+      rest = rest.slice(0, at) + " ".repeat(name.length + 1) + rest.slice(at + name.length + 1);
+    }
+  }
+  return found;
+}
+/** A message in an item's own thread. A direct conversation has no thread to answer in. */
+export const myWorkMessage = (thread, text, people = []) => ({ kind: 9, content: text, tags: [["h", thread.channelId], ...(myWorkWhole(thread) ? [] : [["e", thread.rootId, "", "reply"]]), ...people.map((key) => ["p", key])] });
+/** "Nudge 3 agents (@Ada ×2, @Bo, @Cy)?" */
+export function myWorkAsk(agents) {
+  const times = new Map();
+  for (const agent of agents) times.set(agent.pubkey, { name: agent.name, count: (times.get(agent.pubkey)?.count ?? 0) + 1 });
+  return `Nudge ${times.size} ${times.size === 1 ? "agent" : "agents"} (${[...times.values()].map(({ name, count }) => `@${name}${count > 1 ? ` ×${count}` : ""}`).join(", ")})?`;
+}
+/** "just now" as "now", "3 hours ago" as "3h" */
+export function myWorkShortAgo(at, now = Date.now()) {
+  const minutes = Math.max(0, Math.floor((now - at) / 60_000));
+  return minutes < 1 ? "now" : minutes < 60 ? `${minutes}m` : minutes < 24 * 60 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / (24 * 60))}d`;
+}
+
 /** The channels a person can turn on and off for Work, by name. Direct messages always count. */
 export const myWorkChannels = (channels, muted = []) => (channels ?? []).filter((channel) => channel?.id && channel.name && channel.channelType !== "dm" && !channel.archived)
   .map((channel) => ({ id: channel.id, name: `#${String(channel.name).replace(/^#/, "")}`, on: !muted.includes(channel.id) })).sort((a, b) => a.name.localeCompare(b.name));
@@ -39868,7 +39936,8 @@ export function myWorkMove(ids, id, to) {
 }
 
 // ---- Black 4 Work: the list Black 4 keeps, and what feeds it while Buzz is open ----
-// Mentions are saved as Buzz shows them, so reading a thread never loses one. Nothing here wakes an agent or posts.
+// Mentions are saved as Buzz shows them, so reading a thread never loses one. It posts only what the person
+// presses Send on, in the item's own thread, through Buzz's outbox.
 
 const MY_WORK_SETTLE_MS = 1500;
 /** A busy inbox reads the threads again no sooner than this. */
@@ -39879,6 +39948,10 @@ const MY_WORK_EVERY_MS = 60_000;
 const MY_WORK_READ = 60;
 /** Buzz refuses a read with more filters than this. */
 const MY_WORK_FILTERS = 4;
+/** Who is working in a thread is read again after this long. */
+const MY_WORK_TALK_MS = 10 * 60_000;
+/** Whether this Buzz lets a plugin post and hear how it went. */
+const myWorkCanPost = (session) => typeof session?.outbox?.send === "function" && typeof session.outbox.retry === "function" && session.outbox.supports?.(9) === true && typeof session.channelWrites?.delivered === "function";
 /** The most messages one catch-up read brings; a full one may have missed some. */
 const MY_WORK_CATCH_UP = 500;
 
@@ -39912,7 +39985,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** The person's settings, with what they just changed on top until Black 4 has it. */
   const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 } } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, ask: null } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -40101,16 +40174,67 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       for (const off of feed.off) { try { off?.(); } catch {} }
     };
   };
+  // ---- Moving threads along ----
+  /** Reads who wrote last in each thread, so a nudge goes to the agent that is working there. */
+  const look = async (businessId, threads, here) => {
+    const state = stateOf(businessId), { session, origin } = here() ?? {};
+    if (!session?.readRemote || state.looking) return;
+    const lastAt = (thread) => state.words.get(myWorkKey(thread))?.live?.at ?? 0;
+    const due = [...new Map(threads.filter((thread) => workspaceHost(thread.communityOrigin) === workspaceHost(origin)).map((thread) => [myWorkKey(thread), thread])).values()]
+      .filter((thread) => { const known = state.talk.get(myWorkKey(thread)); return !known || known.at < lastAt(thread) || now() - known.readAt > MY_WORK_TALK_MS; }).slice(0, MY_WORK_READ);
+    if (!due.length) return;
+    state.looking = true;
+    try {
+      await Promise.resolve(session.profiles?.ensure?.([...new Set(due.flatMap((thread) => session.channels?.get?.(thread.channelId)?.members ?? []))])).catch(() => {});
+      for (let at = 0; at < due.length; at += MY_WORK_FILTERS - 1) {
+        const some = due.slice(at, at + MY_WORK_FILTERS - 1), roots = some.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), asOf = some.map(lastAt);
+        let events = null;
+        try {
+          events = [...await session.readRemote([...some.map((thread) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 40 })),
+            ...(roots.length ? [{ kinds: [9], ids: roots, limit: roots.length }] : [])])];
+        } catch { /* Read again later; until then these can't be picked. */ }
+        some.forEach((thread, index) => {
+          const said = events?.filter((event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId) && (myWorkWhole(thread) || event.id === thread.rootId || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId)));
+          state.talk.set(myWorkKey(thread), { ...(said ? myWorkTalk(said) : { wrote: [], named: [] }), at: asOf[index], readAt: now() });
+        });
+      }
+    } finally { state.looking = false; emit(); }
+  };
+  /** Posts one message in a thread and says on each of `ids` how it went. Buzz keeps a message it couldn't send, so a
+   * retry sends that same one again and never a second. */
+  const post = async (businessId, ids, message, here) => {
+    const state = stateOf(businessId);
+    if (ids.some((id) => state.posts.get(id)?.state === "sending")) return false;
+    let eventId = message.eventId ?? null;
+    const at = Math.floor(now() / 1000) * 1000, mark = (next) => { for (const id of ids) state.posts.set(id, { ...message, ids, eventId, at, error: null, ...next }); emit(); };
+    mark({ state: "sending" });
+    try {
+      const { session, origin } = here() ?? {}, outbox = session?.outbox;
+      if (!session || workspaceHost(origin) !== workspaceHost(message.thread.communityOrigin)) throw new Error("Open this thread's Buzz community first.");
+      if (!myWorkCanPost(session)) throw new Error("This Buzz can't post from Work. Update Buzz and try again.");
+      if (!eventId) eventId = outbox.send(myWorkMessage(message.thread, message.text, message.people));
+      else if (["failed", "unknown"].includes(outbox.snapshot().find((item) => item.event.id === eventId)?.delivery)) outbox.retry(eventId);
+      await session.channelWrites.delivered(eventId, undefined, false, false);
+    } catch (error) { mark({ state: "failed", error: workErrorText(error) }); return false; }
+    mark({ state: "sent" });
+    feeds.get(businessId)?.poke(true);
+    return true;
+  };
+  const retryPost = (businessId, id, here) => { const last = stateOf(businessId).posts.get(id); return last?.state === "failed" ? post(businessId, last.ids, last, here) : Promise.resolve(false); };
+  const dropPost = (businessId, id) => { const { posts } = stateOf(businessId); for (const other of posts.get(id)?.ids ?? []) posts.delete(other); emit(); };
   const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
-  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions };
+  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };
 }
 
 // ---- Black 4 Work: the panel that stays open beside the thread it opened ----
 
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
+const MY_WORK_MODE_TAGS = { check_in: "Daily", next_step: "Auto" };
+/** One line per item or the whole card: kept on this computer. */
+const MY_WORK_DENSITY = "ai.black4.work-density";
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, feedsHere = () => true, me = () => null,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, here: buzzNow = () => ({ session: session(), origin }), agents: buzzAgents = () => null, feedsHere = () => true, me = () => null,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -40160,11 +40284,35 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
             onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) })))));
   }
 
+  /** Answers a thread, or asks an agent there to carry on, without opening it. What is typed is kept outside the panel. */
+  function MyWorkReply({ businessId, state, item, title, agents, agent, people, redraw }) {
+    const { drafts } = state.view, words = drafts.get(item.id) ?? "", text = words.trim(), sent = state.posts.get(item.id)?.state;
+    // One that failed is tried again or dropped first, so a thread never gets it twice.
+    const busy = sent === "sending" || sent === "failed";
+    const asking = state.view.ask?.id === item.id ? state.view.ask : null, chosen = agents.find((one) => one.pubkey === asking?.agent) ?? agent ?? agents[0];
+    const send = async (message) => {
+      state.view.ask = null;
+      if (await store.post(businessId, [item.id], { ...message, thread: item.thread }, buzzNow) && (drafts.get(item.id) ?? "") === words) { drafts.delete(item.id); redraw(); }
+    };
+    const reply = () => { if (text && !busy) void send({ kind: "reply", text, people: myWorkNamed(text, people) }); };
+    return h(React.Fragment, null,
+      h(ui.Input, { "aria-label": `Reply to ${title}`, placeholder: "Quick reply to thread...", value: words, maxLength: 4000, disabled: sent === "sending",
+        onChange: (event) => { drafts.set(item.id, event.target.value); redraw(); },
+        onKeyDown: (event) => { if (event.key !== "Enter" || event.nativeEvent?.isComposing) return; event.preventDefault(); if (!asking) reply(); } }),
+      asking ? h(ui.Actions, null,
+        h(ui.Popup, { label: "Agent to ask", value: chosen.pubkey, options: agents.map((one) => ({ id: one.pubkey, label: one.name })), onChange: (id) => { state.view.ask = { id: item.id, agent: id }; redraw(); } }),
+        h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.ask = null; redraw(); } }, "Cancel"),
+        h(ui.Button, { size: "sm", disabled: busy, onClick: () => send({ kind: "ask", text: `@${chosen.name} ${text || MY_WORK_NUDGE}`, people: [...new Set([chosen.pubkey, ...myWorkNamed(text, people)])] }) }, `Ask ${chosen.name}`))
+        : h(ui.Actions, null, h(ui.Button, { size: "sm", disabled: busy || !text, onClick: reply }, sent === "sending" ? "Sending" : "Send"),
+          agents.length ? h(ui.Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => { state.view.ask = { id: item.id, agent: (agent ?? agents[0]).pubkey }; redraw(); } }, "Ask agent") : null),
+      asking ? ui.Note(text ? "Sends what you wrote to this agent, in the thread." : `Asks: “${MY_WORK_NUDGE}”`) : null);
+  }
+
   function MyWorkView({ businessId }) {
     useFeed();
     const version = () => store.version();
     React.useSyncExternalStore(store.subscribe, version, version);
-    const [, tick] = React.useReducer ? React.useReducer((n) => n + 1, 0) : [0, () => {}];
+    const [draws, tick] = React.useReducer ? React.useReducer((n) => n + 1, 0) : [0, () => {}];
     const [picked, setPicked] = React.useState(null);
     const [problem, setProblem] = React.useState(null);
     const [drag, setDrag] = React.useState(null);
@@ -40180,7 +40328,10 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     const state = store.stateOf(businessId), act = store.actions(businessId);
     // Opening a thread draws this panel again, so the filters and the place in the list are kept outside it.
-    let { filter } = state.view; const setFilter = (next) => { state.view = { filter: next, place: { top: 0 } }; tick(); };
+    let { filter } = state.view; const setFilter = (next) => { Object.assign(state.view, { filter: next, place: { top: 0 }, confirm: false }); tick(); };
+    // Every hook runs before the first return: what the last draw found to look up is read here.
+    const lookup = React.useRef([]);
+    React.useEffect(() => { if (lookup.current.length) void store.look(businessId, lookup.current, buzzNow); }, [businessId, version(), draws]);
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
@@ -40214,10 +40365,45 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       if (review) openReview(review.ref); else if (link) openExternal(link); else if (item.job) openJob(item.job.id);
       else setProblem({ id: item.id, text: "This has no thread yet." });
     };
+    const toggle = (id) => { if (!state.view.more.delete(id)) state.view.more.add(id); tick(); };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
     if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
+
+    // ---- Moving threads along ----
+    const now = Date.now(), live = session(), canPost = myWorkCanPost(live), rosters = new Map(), compact = (contextReadStorage(MY_WORK_DENSITY) ?? state.view.density) === "compact";
+    const setCompact = (on) => { state.view.density = on ? "compact" : "detailed"; contextWriteStorage(MY_WORK_DENSITY, state.view.density); tick(); };
+    /** Who is in an item's channel, and which of them are agents that can answer. None where this Buzz can't post. */
+    const rosterOf = (item) => {
+      const id = item.thread?.channelId;
+      if (!id || !canPost || away(item)) return null;
+      if (!rosters.has(id)) {
+        let channel, profiles; try { channel = live.channels?.get?.(id); profiles = live.profiles?.snapshot?.(); } catch {}
+        rosters.set(id, !channel || channel.readOnly || channel.archived ? null : { agents: myWorkAgentsIn(channel, profiles, buzzAgents() ?? {}),
+          people: (channel.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) })).filter(({ profile }) => profile?.name && !profile.nameIsFallback).map(({ pubkey, profile }) => ({ pubkey, name: profile.name })) });
+      }
+      return rosters.get(id);
+    };
+    const agentOf = (item) => { const roster = rosterOf(item); return roster?.agents.length ? myWorkAgentFor(item, roster.agents, state.talk.get(myWorkKey(item.thread))) : null; };
+    /** What was last posted from here on an item, until someone answers it. */
+    const postOf = (item) => {
+      const post = state.posts.get(item.id), last = item.thread ? wordsOf(item)?.live : null;
+      return post?.state === "sent" && (now - post.at > MY_WORK_NUDGED_MS || (last && last.pubkey !== viewer() && last.at >= post.at)) ? null : post ?? null;
+    };
+    const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
+    lookup.current = canPost ? [...shown.moving.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
+    // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
+    const { picked: ticked, more } = state.view, chosen = [...pushable.values()].filter(({ item }) => ticked.has(item.id)).slice(0, MY_WORK_PUSH);
+    const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; tick(); };
+    const push = () => {
+      state.view.confirm = false; ticked.clear();
+      // Two jobs in one thread get one message.
+      const threads = new Map();
+      for (const { item, agent } of chosen) { const key = myWorkKey(item.thread); threads.set(key, { agent, thread: item.thread, ids: [...(threads.get(key)?.ids ?? []), item.id] }); }
+      for (const { agent, thread, ids } of threads.values()) void store.post(businessId, ids, { kind: "push", thread, text: `@${agent.name} ${MY_WORK_NUDGE}`, people: [agent.pubkey] }, buzzNow);
+      tick();
+    };
 
     const card = (item) => {
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
@@ -40228,21 +40414,37 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
+        ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
         ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
           : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
         ...(pinned ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") },
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
         ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
+      const post = postOf(item), said = post && { sending: { label: "Sending" }, sent: { label: post.kind === "reply" ? "Reply sent" : "Agent asked" } }[post.state], wide = more.has(item.id), roster = rosterOf(item);
+      if (said) chips.unshift(said);
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.asks ?? item.job });
-      return h(ui.BoardCard, { key: item.id, title, whole: true, selected: !!isOpen(item), onOpen: () => open(item),
-        summary: problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line,
-        meta: chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip })),
-        trailing: [...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
+      const reviews = row?.sources.filter((source) => source.open && source.kind === "review").length ?? 0, replying = roster && (wide || (!compact && isOpen(item)));
+      const detail = chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip }));
+      const quiet = said ? said.label : reviews ? h(ui.Chip, { label: `${reviews} ${reviews === 1 ? "review" : "reviews"}`, tone: "amber" }) : atOf(item) ? myWorkShortAgo(atOf(item), now) : null;
+      const summary = problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line;
+      const below = [compact && wide ? h(React.Fragment, { key: "detail" }, ui.Note(line), h(ui.Actions, null, ...detail)) : null,
+        compact && problem?.id === item.id ? h(React.Fragment, { key: "problem" }, ui.Alert(problem.text)) : null,
+        post?.state === "failed" ? h(React.Fragment, { key: "failed" }, ui.Alert(`Not sent. ${post.error}`), h(ui.Actions, null,
+          h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id) }, "Dismiss"))) : null,
+        replying ? h(MyWorkReply, { key: "reply", businessId, state, item, title, agents: roster.agents, agent: agentOf(item), people: roster.people, redraw: tick }) : null].filter(Boolean);
+      const one = pushable.get(item.id), on = chosen.some((other) => other.item.id === item.id);
+      return h(ui.BoardCard, { key: item.id, title, whole: true, compact, selected: !!isOpen(item), onOpen: () => open(item),
+        lead: one ? h(ui.Checkbox, { size: "sm", checked: on, disabled: !on && chosen.length >= MY_WORK_PUSH, label: `Pick ${title}`, onCheckedChange: (next) => tickOne(item.id, next) }) : undefined,
+        summary: compact ? undefined : summary, below: below.length ? below : undefined,
+        meta: compact ? [pinned ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
+        trailing: [...(compact ? [h(ui.IconButton, { key: "more", label: `${wide ? "Hide" : "Show"} details for ${title}`, glyph: wide ? "down" : "right", "aria-expanded": wide, onClick: () => toggle(item.id) })] : []),
+          ...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
         ...(pinned ? {
-          onKeyDown: (event) => { if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); move(item, event.key === "ArrowUp" ? -1 : 1); },
-          draggable: true, dropBefore: drag?.over === item.id && drag.id !== item.id,
+          onKeyDown: (event) => { if (event.target?.tagName === "INPUT" || !event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return; event.preventDefault(); move(item, event.key === "ArrowUp" ? -1 : 1); },
+          // While a reply is open, dragging would take the place of selecting its words.
+          draggable: !replying, dropBefore: drag?.over === item.id && drag.id !== item.id,
           onDragStart: (event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("application/x-black4-work", item.id); setDrag({ id: item.id, over: null }); },
           onDragOver: (event) => { if (!drag) return; event.preventDefault(); if (drag.over !== item.id) setDrag({ ...drag, over: item.id }); },
           onDrop: (event) => {
@@ -40262,6 +40464,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
+        h(ui.IconButton, { label: compact ? "Detailed view" : "Compact view", glyph: compact ? "expand" : "list", onClick: () => setCompact(!compact) }),
         h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
@@ -40278,7 +40481,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         any ? null : h(ui.EmptyState, { title: counts.any ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
           description: counts.any ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
           action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
-        state.list.more ? ui.Note("Only the newest 200 are shown.") : null)));
+        state.list.more ? ui.Note("Only the newest 200 are shown.") : null)),
+      chosen.length ? state.view.confirm
+        ? h(ui.DecisionBar, { status: myWorkAsk(chosen.map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", onClick: push }, "Send"))
+        : h(ui.DecisionBar, { status: h(React.Fragment, null, `${chosen.length} selected`, chosen.length >= MY_WORK_PUSH ? h(React.Fragment, null, " ", ui.Caption(`Up to ${MY_WORK_PUSH} at a time`)) : null) },
+          h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { ticked.clear(); tick(); } }, "Clear"), h(ui.Button, { size: "sm", onClick: () => { state.view.confirm = true; tick(); } }, "Push forward →")) : null);
   }
   return { MyWorkView };
 }
@@ -41309,7 +41516,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, feedsHere: () => myWorkFeeds(s),
+          origin: s.origin, session, here: () => ctx.relay?.snapshot?.(), agents: () => ctx.agents?.snapshot?.(), feedsHere: () => myWorkFeeds(s),
           me: () => myWorkMe(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, workspaceCanSee } from "../plugins/black4/plugin.js";
+import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens };`);
@@ -50,6 +50,7 @@ test("a row closes when the person answers or the Review is decided, never from 
   assert.deepEqual(closed({ queue: null }), []);
   assert.deepEqual(closed({ answered: new Map([[`sales:${hex("a")}`, Date.parse(at) + 1000]]) }), ["mention"]);
   assert.deepEqual(closed({ answered: new Map([[`sales:${hex("a")}`, Date.parse(at) - 1000]]) }), [], "an answer from before they were asked");
+  assert.deepEqual(closed({ answered: new Map([[`sales:${hex("a")}`, Date.parse(at)]]) }), ["mention"], "their own message never waits on them");
 });
 
 test("two questions and a Review on one thread are one row with counts", () => {
@@ -97,6 +98,31 @@ test("a pinned row moves one step or to where it is dropped", () => {
   assert.equal(myWorkMove(ids, "c", 1), null);
   assert.deepEqual(myWorkMove(ids, "c", "a"), ["c", "a", "b"]);
   assert.deepEqual(myWorkMove(ids, "a", null), ["b", "c", "a"]);
+});
+
+test("the inbox is heard once Buzz connects, and moves to a new session", () => {
+  let session = null, changed, pokes = 0; const live = new Set(), made = (name) => ({ unread: { subscribeInbox: () => { live.add(name); return () => live.delete(name); } } });
+  const off = myWorkInbox(() => session, (fn) => { changed = fn; return () => { changed = null; }; }, () => { pokes += 1; });
+  assert.deepEqual([...live], []);
+  session = made("one"); changed(); changed();
+  assert.deepEqual([[...live], pokes], [["one"], 1]);
+  session = made("two"); changed();
+  assert.deepEqual([...live], ["two"]);
+  off();
+  assert.deepEqual([[...live], changed], [[], null]);
+});
+
+test("a thread in this community opens here, even for a business whose own community is another", async () => {
+  const s = { origin, staff: true, current: { businessId: "brook", buzzCommunity: { communityId: "relay:wss://brook.example" } } }, went = [];
+  let entry = null;
+  const nav = { open: async (target) => { went.push(target); entry = { target }; return { status: "opened" }; }, snapshot: () => ({ entry }) };
+  const ctx = { relay: { snapshot: () => ({ viewer, origin, session: {} }) } };
+  const open = (options) => workspaceThreadNavigation(ctx, nav, { valid: () => true }, s, options).openChannelBesidePanel({ channelId: "sales", messageId: hex("a"), panelUrl: "https://app.black4.ai/buzz-workspace?tab=work&business=brook" });
+  assert.deepEqual(await open({ origin }), { ok: true });
+  assert.equal(went[0].scope.communityOrigin, origin);
+  assert.ok(went[0].detail.target.includes("tab=work"), "with Work still beside it");
+  await open({});
+  assert.equal(went[1].scope.communityOrigin, "wss://brook.example", "other screens still go to the business's own");
 });
 
 test("customers don't have Work yet", () => {
@@ -165,6 +191,17 @@ test("a row opens its thread, a Review with none opens in Reviews, and another c
   await press("In a thread"); await press("No thread");
   assert.deepEqual(opened, [["thread", hex("a")], ["review", "rv0/send"]]);
   assert.match(await page.text(), /↗ Opens in Brook/);
+});
+
+test("pinning a stalled job keeps the community its thread is in", async () => {
+  const { store, named } = rig([]);
+  await store.load("larkfield");
+  const stalled = { unlinkedJobs: [job("quiet", { sourceThreadUrl: `buzz://message?channel=ops&id=${hex("c")}` })] };
+  const { page } = screen(store, { originOf: () => "wss://brook.example", goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: stalled }) } });
+  assert.match(await page.text(), /↗ Opens in Brook/);
+  const menu = (await page.settle()).find((node) => node.props?.role === "menuitem" && JSON.stringify(node.props.children).includes("Pin to top"));
+  menu.props.onClick(); await tick();
+  assert.deepEqual(named("change_my_work")[0].change.thread, { communityOrigin: "wss://brook.example", channelId: "ops", rootId: hex("c") });
 });
 
 test("before the server has Work, the panel says so in words", async () => {

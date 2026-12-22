@@ -3,7 +3,7 @@
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, session = () => undefined, openThread, openReview, openJob, openExternal,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -30,7 +30,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
-    const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data });
+    const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
     const shown = myWorkFilter(groups, filter), pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null;
@@ -63,14 +63,14 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob(item.job.id) }] : []),
         ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin to top", onSelect: () => act.pin(row) }]
-          : [{ label: "Pin to top", onSelect: () => act.pinJob(item.job, item.thread && { communityOrigin: origin, ...item.thread }, item.goal?.path ?? null) }]),
+          : [{ label: "Pin to top", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
         ...(pinned ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") },
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
         ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.job });
       return h(ui.BoardCard, { key: item.id, title, whole: true, selected: !!isOpen(item), onOpen: () => open(item),
         summary: problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line,
-        meta: chips.map((chip) => h(ui.Chip, { key: chip.label, ...chip })),
+        meta: chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip })),
         trailing: [...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
         ...(pinned ? {

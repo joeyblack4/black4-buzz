@@ -49,7 +49,7 @@ export function myWorkReviews(queue, { placeOf = () => null, at }) {
     kind: "review", ref: `${entry.assetId}/${entry.key}`, activity: `v${entry.version ?? 1}`, at }));
 }
 
-/** What no longer waits. A Review has left the queue; the person has since written in that thread. `answered` maps a
+/** What no longer waits. A Review has left the queue; the person has written in that thread since, or wrote it themselves. `answered` maps a
  * thread to when they last did. The queue closes nothing unless it listed everything it counts. */
 export function myWorkClosed(rows, { queue = null, businessId, answered = new Map(), at }) {
   const listed = queue ? reviewListed(queue) : [];
@@ -58,7 +58,7 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
   return rows.flatMap((row) => row.sources.filter((source) => source.open).flatMap((source) => {
     if (source.kind === "review") return whole && !waiting.has(source.ref) ? [{ kind: source.kind, ref: source.ref, at }] : [];
     const said = ["mention", "reply"].includes(source.kind) && row.thread ? answered.get(myWorkKey(row.thread)) : null;
-    return said && said > Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
+    return said && said >= Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
   }));
 }
 
@@ -95,15 +95,16 @@ function myWorkStalled(jobs, now) {
   });
 }
 
-/** The three lists. A job with a row of its own is drawn there and nowhere else. */
-export function myWorkGroups({ rows = [], data = null, now = Date.now() }) {
+/** The three lists. A job with a row of its own is drawn there and nowhere else. `originOf(channelId)`: the community a
+ * job's thread is in, which its link doesn't say. */
+export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null }) {
   const jobs = workAllJobs(data), goalOf = (path, job) => {
     const goal = path ? workFindGoal(data, path) : null;
     return goal ? { path: goal.path, title: goal.title } : (([first]) => first?.path ? { path: first.path, title: first.title } : null)(workGoalLabelsForJob(data, job));
   };
   const items = rows.map((row) => { const job = myWorkJob(row, jobs); return { id: row.id, row, job, thread: row.thread, title: row.title, goal: goalOf(row.goalPath, job) }; });
   const held = new Set(items.map((item) => item.job?.id).filter(Boolean));
-  const threadOf = (job) => { const link = workParseBuzzLink(job.nextStep?.threadUrl ?? job.sourceThreadUrl); return link?.messageId ? { channelId: link.channelId, rootId: link.messageId } : null; };
+  const threadOf = (job) => { const link = workParseBuzzLink(job.nextStep?.threadUrl ?? job.sourceThreadUrl); const communityOrigin = link?.messageId ? originOf(link.channelId) : null; return communityOrigin ? { communityOrigin, channelId: link.channelId, rootId: link.messageId } : null; };
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
     waiting: items.filter((item) => item.row.pin === null && item.row.state !== "moving"),

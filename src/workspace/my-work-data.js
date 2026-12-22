@@ -14,6 +14,23 @@ function myWorkProblem(error) {
   return code === "unknown_tool" || /unknown tool|tool .*not found/i.test(text) ? "Work isn't on Black 4's server yet." : text;
 }
 
+/** Hears the inbox of whichever session Buzz has now. The first draw can come before Buzz has connected, and a reconnect
+ * brings a new session. */
+export function myWorkInbox(session, subscribe, poke) {
+  let held = null, off = null;
+  const attach = () => {
+    const now = session() ?? null;
+    if (now === held) return;
+    const late = off; held = now; off = null;
+    try { late?.(); } catch {}
+    off = now?.unread?.subscribeInbox?.(poke) ?? null;
+    if (now) poke();
+  };
+  const stop = subscribe?.(attach);
+  attach();
+  return () => { stop?.(); off?.(); off = null; };
+}
+
 function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_MS,
   later = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); } } = {}) {
   let revision = 0, turn = 0;

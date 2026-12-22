@@ -50,9 +50,8 @@ function workspaceThreadOrigin(s) {
 
 // The inline conversation and its workspace belong to the same visit.
 // A second requestOpen would replace the visit and discard the reply composer.
-export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait = (ms) => new Promise((done) => setTimeout(done, ms)) } = {}) {
+export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait = (ms) => new Promise((done) => setTimeout(done, ms)), origin = workspaceThreadOrigin(s) } = {}) {
   let sequence = 0;
-  const origin = workspaceThreadOrigin(s);
   const currentVisit = () => {
     const t = nav?.snapshot?.()?.entry?.target;
     if (t?.kind !== "conversation" || !scope.valid(s)) return null;
@@ -797,7 +796,7 @@ export function installWorkspace(ctx, options) {
         buzz: () => { const now = here(); return { session: now?.session, origin: now ? s.origin : null, viewer: now?.viewer }; },
         queue: () => reviewQueue?.scopedQueue({ businessId }) ?? null,
         pings: () => home ? businessId === home : workspaceThreadOrigin(s) === s.origin,
-        watch: (poke) => [here()?.session?.unread?.subscribeInbox?.(poke), reviewQueue?.subscribe(poke)],
+        watch: (poke) => [myWorkInbox(() => here()?.session, ctx.relay?.subscribe, poke), reviewQueue?.subscribe(poke)],
       });
     }, [businessId, sees, s]);
     return { myWork, version, sees };
@@ -932,6 +931,8 @@ export function installWorkspace(ctx, options) {
     const views = React.useMemo(() => {
       const hostUi = ctx.conversation?.ui ?? {}, may = companyPermissions(s.account, businessId);
       const threads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown });
+      // A Work row says which community its thread is in, so one in this community opens here whatever the business's own is.
+      const workThreads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, origin: s.origin });
       const openReportChannel = ({ channelId, messageId }, request = {}) => {
         if (request.businessId !== businessId) return { ok: false };
         return threads.openChannelBesidePanel({ channelId, messageId,
@@ -959,16 +960,16 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          origin: s.origin, session, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
-          active: () => threads.activeConversation(), subscribeActive: threads.subscribeConversation,
+          active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
           openThread: ({ communityOrigin, channelId, rootId }) => {
             const messageId = rootId === channelId ? undefined : rootId;
             if (communityOrigin && workspaceHost(communityOrigin) !== workspaceHost(s.origin)) {
               try { return Promise.resolve(nav.open(fleetOpenTarget({ communityId: communityOrigin, channelId, threadId: messageId }, ctx.relay?.snapshot?.()?.viewer))).then((r) => ({ ok: r === true || r?.status === "opened" })); }
               catch { return Promise.resolve({ ok: false }); }
             }
-            return threads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
+            return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,

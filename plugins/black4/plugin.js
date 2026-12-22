@@ -39703,7 +39703,7 @@ export function myWorkReviews(queue, { placeOf = () => null, at }) {
     kind: "review", ref: `${entry.assetId}/${entry.key}`, activity: `v${entry.version ?? 1}`, at }));
 }
 
-/** What no longer waits. A Review has left the queue; the person has since written in that thread. `answered` maps a
+/** What no longer waits. A Review has left the queue; the person has written in that thread since, or wrote it themselves. `answered` maps a
  * thread to when they last did. The queue closes nothing unless it listed everything it counts. */
 export function myWorkClosed(rows, { queue = null, businessId, answered = new Map(), at }) {
   const listed = queue ? reviewListed(queue) : [];
@@ -39712,7 +39712,7 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
   return rows.flatMap((row) => row.sources.filter((source) => source.open).flatMap((source) => {
     if (source.kind === "review") return whole && !waiting.has(source.ref) ? [{ kind: source.kind, ref: source.ref, at }] : [];
     const said = ["mention", "reply"].includes(source.kind) && row.thread ? answered.get(myWorkKey(row.thread)) : null;
-    return said && said > Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
+    return said && said >= Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
   }));
 }
 
@@ -39749,15 +39749,16 @@ function myWorkStalled(jobs, now) {
   });
 }
 
-/** The three lists. A job with a row of its own is drawn there and nowhere else. */
-export function myWorkGroups({ rows = [], data = null, now = Date.now() }) {
+/** The three lists. A job with a row of its own is drawn there and nowhere else. `originOf(channelId)`: the community a
+ * job's thread is in, which its link doesn't say. */
+export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null }) {
   const jobs = workAllJobs(data), goalOf = (path, job) => {
     const goal = path ? workFindGoal(data, path) : null;
     return goal ? { path: goal.path, title: goal.title } : (([first]) => first?.path ? { path: first.path, title: first.title } : null)(workGoalLabelsForJob(data, job));
   };
   const items = rows.map((row) => { const job = myWorkJob(row, jobs); return { id: row.id, row, job, thread: row.thread, title: row.title, goal: goalOf(row.goalPath, job) }; });
   const held = new Set(items.map((item) => item.job?.id).filter(Boolean));
-  const threadOf = (job) => { const link = workParseBuzzLink(job.nextStep?.threadUrl ?? job.sourceThreadUrl); return link?.messageId ? { channelId: link.channelId, rootId: link.messageId } : null; };
+  const threadOf = (job) => { const link = workParseBuzzLink(job.nextStep?.threadUrl ?? job.sourceThreadUrl); const communityOrigin = link?.messageId ? originOf(link.channelId) : null; return communityOrigin ? { communityOrigin, channelId: link.channelId, rootId: link.messageId } : null; };
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
     waiting: items.filter((item) => item.row.pin === null && item.row.state !== "moving"),
@@ -39805,6 +39806,23 @@ const MY_WORK_READ = 40;
 function myWorkProblem(error) {
   const code = error?.serverCode ?? error?.code, text = workErrorText(error);
   return code === "unknown_tool" || /unknown tool|tool .*not found/i.test(text) ? "Work isn't on Black 4's server yet." : text;
+}
+
+/** Hears the inbox of whichever session Buzz has now. The first draw can come before Buzz has connected, and a reconnect
+ * brings a new session. */
+export function myWorkInbox(session, subscribe, poke) {
+  let held = null, off = null;
+  const attach = () => {
+    const now = session() ?? null;
+    if (now === held) return;
+    const late = off; held = now; off = null;
+    try { late?.(); } catch {}
+    off = now?.unread?.subscribeInbox?.(poke) ?? null;
+    if (now) poke();
+  };
+  const stop = subscribe?.(attach);
+  attach();
+  return () => { stop?.(); off?.(); off = null; };
 }
 
 function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_MS,
@@ -39966,7 +39984,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, session = () => undefined, openThread, openReview, openJob, openExternal,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -39993,7 +40011,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
-    const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data });
+    const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
     const shown = myWorkFilter(groups, filter), pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null;
@@ -40026,14 +40044,14 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob(item.job.id) }] : []),
         ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin to top", onSelect: () => act.pin(row) }]
-          : [{ label: "Pin to top", onSelect: () => act.pinJob(item.job, item.thread && { communityOrigin: origin, ...item.thread }, item.goal?.path ?? null) }]),
+          : [{ label: "Pin to top", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
         ...(pinned ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") },
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
         ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.job });
       return h(ui.BoardCard, { key: item.id, title, whole: true, selected: !!isOpen(item), onOpen: () => open(item),
         summary: problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line,
-        meta: chips.map((chip) => h(ui.Chip, { key: chip.label, ...chip })),
+        meta: chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip })),
         trailing: [...(row ? [h(ui.IconButton, { key: "done", label: `Mark ${title} done`, glyph: "check", onClick: () => act.done(row, title) })] : []),
           h(ui.Menu, { key: "menu", label: `More for ${title}`, items: menu, variant: "ghost" })],
         ...(pinned ? {
@@ -40191,9 +40209,8 @@ function workspaceThreadOrigin(s) {
 
 // The inline conversation and its workspace belong to the same visit.
 // A second requestOpen would replace the visit and discard the reply composer.
-export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait = (ms) => new Promise((done) => setTimeout(done, ms)) } = {}) {
+export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait = (ms) => new Promise((done) => setTimeout(done, ms)), origin = workspaceThreadOrigin(s) } = {}) {
   let sequence = 0;
-  const origin = workspaceThreadOrigin(s);
   const currentVisit = () => {
     const t = nav?.snapshot?.()?.entry?.target;
     if (t?.kind !== "conversation" || !scope.valid(s)) return null;
@@ -40938,7 +40955,7 @@ export function installWorkspace(ctx, options) {
         buzz: () => { const now = here(); return { session: now?.session, origin: now ? s.origin : null, viewer: now?.viewer }; },
         queue: () => reviewQueue?.scopedQueue({ businessId }) ?? null,
         pings: () => home ? businessId === home : workspaceThreadOrigin(s) === s.origin,
-        watch: (poke) => [here()?.session?.unread?.subscribeInbox?.(poke), reviewQueue?.subscribe(poke)],
+        watch: (poke) => [myWorkInbox(() => here()?.session, ctx.relay?.subscribe, poke), reviewQueue?.subscribe(poke)],
       });
     }, [businessId, sees, s]);
     return { myWork, version, sees };
@@ -41073,6 +41090,8 @@ export function installWorkspace(ctx, options) {
     const views = React.useMemo(() => {
       const hostUi = ctx.conversation?.ui ?? {}, may = companyPermissions(s.account, businessId);
       const threads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown });
+      // A Work row says which community its thread is in, so one in this community opens here whatever the business's own is.
+      const workThreads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, origin: s.origin });
       const openReportChannel = ({ channelId, messageId }, request = {}) => {
         if (request.businessId !== businessId) return { ok: false };
         return threads.openChannelBesidePanel({ channelId, messageId,
@@ -41100,16 +41119,16 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          origin: s.origin, session, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
-          active: () => threads.activeConversation(), subscribeActive: threads.subscribeConversation,
+          active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
           openThread: ({ communityOrigin, channelId, rootId }) => {
             const messageId = rootId === channelId ? undefined : rootId;
             if (communityOrigin && workspaceHost(communityOrigin) !== workspaceHost(s.origin)) {
               try { return Promise.resolve(nav.open(fleetOpenTarget({ communityId: communityOrigin, channelId, threadId: messageId }, ctx.relay?.snapshot?.()?.viewer))).then((r) => ({ ok: r === true || r?.status === "opened" })); }
               catch { return Promise.resolve({ ok: false }); }
             }
-            return threads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
+            return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
           } }).MyWorkView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,

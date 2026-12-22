@@ -39873,7 +39873,7 @@ const MY_WORK_NUDGE = "Please take the next safe step on this thread, or tell me
 export function myWorkAgentsIn(channel, profiles, { agents = [], running = [] } = {}) {
   const on = new Set(running.map((agent) => agent.pubkey)), off = new Set(agents.filter((agent) => agent.deleting || (agent.place === "here" && !on.has(agent.pubkey))).map((agent) => agent.pubkey));
   return (channel?.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) }))
-    .filter(({ pubkey, profile }) => profile?.isAgent === true && profile.name && !profile.nameIsFallback && !off.has(pubkey))
+    .filter(({ pubkey, profile }) => profile?.isAgent === true && !(profile.archived || profile.deleted || profile.removed) && profile.name && !profile.nameIsFallback && !off.has(pubkey))
     .map(({ pubkey, profile }) => ({ pubkey, name: profile.name })).sort((a, b) => a.name.localeCompare(b.name) || (a.pubkey < b.pubkey ? -1 : 1));
 }
 /** Who has written in a thread and who has been mentioned in it, the latest first. */
@@ -39881,11 +39881,15 @@ export function myWorkTalk(events) {
   const latest = [...events].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
   return { wrote: [...new Set(latest.map((event) => event.pubkey))], named: [...new Set(latest.flatMap((event) => (event.tags ?? []).filter((tag) => tag[0] === "p").map((tag) => tag[1])))] };
 }
-/** The agent a thread's work is with: the one its job is assigned to, else the last to answer there, else the last one
- * mentioned there. A job names its agent only by name, so two agents of that name leave it to the thread. */
+/** The agent a thread's work is with: its job's agent, else the last to answer there, else the last one mentioned there.
+ * A job's agent is the one it is assigned to, or the one Jobs shows under Done by. A job says it only by name, so two
+ * agents of that name leave it to the thread. */
 export function myWorkAgentFor(item, agents, talk = null) {
-  const wanted = myWorkFold((item.asks ?? item.job)?.assigneeName), named = wanted ? agents.filter((agent) => myWorkFold(agent.name) === wanted) : [];
-  if (named.length === 1) return named[0];
+  const job = item.asks ?? item.job;
+  for (const wanted of [job?.assigneeName, job && jobWorkedBy(job, null, [job.latestUpdate])?.name].map(myWorkFold).filter(Boolean)) {
+    const named = agents.filter((agent) => myWorkFold(agent.name) === wanted);
+    if (named.length === 1) return named[0];
+  }
   const first = (keys) => keys?.map((key) => agents.find((agent) => agent.pubkey === key)).find(Boolean);
   return first(talk?.wrote) ?? first(talk?.named) ?? null;
 }
@@ -39950,8 +39954,10 @@ const MY_WORK_READ = 60;
 const MY_WORK_FILTERS = 4;
 /** Who is working in a thread is read again after this long. */
 const MY_WORK_TALK_MS = 10 * 60_000;
+/** How many times to go on waiting for a message Buzz is still sending. Each wait is about 15 seconds. */
+const MY_WORK_WAITS = 8;
 /** Whether this Buzz lets a plugin post and hear how it went. */
-const myWorkCanPost = (session) => typeof session?.outbox?.send === "function" && typeof session.outbox.retry === "function" && session.outbox.supports?.(9) === true && typeof session.channelWrites?.delivered === "function";
+const myWorkCanPost = (session) => ["send", "retry", "recovery", "acknowledge", "dismiss", "snapshot"].every((name) => typeof session?.outbox?.[name] === "function") && session.outbox.supports?.(9) === true && typeof session.channelWrites?.delivered === "function";
 /** The most messages one catch-up read brings; a full one may have missed some. */
 const MY_WORK_CATCH_UP = 500;
 
@@ -40200,28 +40206,68 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       }
     } finally { state.looking = false; emit(); }
   };
-  /** Posts one message in a thread and says on each of `ids` how it went. Buzz keeps a message it couldn't send, so a
-   * retry sends that same one again and never a second. */
+  /** The session to post with, only while this thread's community is the one on screen. */
+  const postable = (thread, here) => {
+    const { session, origin } = here() ?? {};
+    if (!session || workspaceHost(origin) !== workspaceHost(thread.communityOrigin)) throw new Error("Open this thread's Buzz community first.");
+    if (!myWorkCanPost(session)) throw new Error("This Buzz can't post from Work. Update Buzz and try again.");
+    return session;
+  };
+  const heldIn = (session, eventId) => session.outbox.snapshot().find((item) => item.event.id === eventId);
+  /** Waits until Buzz knows how a message went. Buzz stops waiting before the message does, so one still on its way is waited for again. */
+  const settled = async (session, eventId, here) => {
+    for (let tries = 1; ; tries += 1) {
+      try { return await session.channelWrites.delivered(eventId, undefined, false, false); } catch (error) {
+        const how = heldIn(session, eventId)?.delivery;
+        if (how === "accepted" || how === "seen") return;
+        if (how !== "sending" || tries >= MY_WORK_WAITS || here()?.session !== session) throw error;
+      }
+    }
+  };
+  /** Posts one message in a thread and says on each of `ids` how it went. Buzz keeps each thread's message until this
+   * hears it arrived, so a retry sends that same one, and a second can't go while the first still might, even after a restart. */
   const post = async (businessId, ids, message, here) => {
     const state = stateOf(businessId);
     if (ids.some((id) => state.posts.get(id)?.state === "sending")) return false;
-    let eventId = message.eventId ?? null;
-    const at = Math.floor(now() / 1000) * 1000, mark = (next) => { for (const id of ids) state.posts.set(id, { ...message, ids, eventId, at, error: null, ...next }); emit(); };
+    let sending = { ...message, ids, eventId: message.eventId ?? null };
+    const at = Math.floor(now() / 1000) * 1000, mark = (next) => { for (const id of ids) state.posts.set(id, { ...sending, at, error: null, ...next }); emit(); };
     mark({ state: "sending" });
     try {
-      const { session, origin } = here() ?? {}, outbox = session?.outbox;
-      if (!session || workspaceHost(origin) !== workspaceHost(message.thread.communityOrigin)) throw new Error("Open this thread's Buzz community first.");
-      if (!myWorkCanPost(session)) throw new Error("This Buzz can't post from Work. Update Buzz and try again.");
-      if (!eventId) eventId = outbox.send(myWorkMessage(message.thread, message.text, message.people));
-      else if (["failed", "unknown"].includes(outbox.snapshot().find((item) => item.event.id === eventId)?.delivery)) outbox.retry(eventId);
-      await session.channelWrites.delivered(eventId, undefined, false, false);
+      const session = postable(message.thread, here), { outbox } = session, recovery = { key: `black4-work:${myWorkKey(message.thread)}`, value: "" };
+      const left = await outbox.recovery(recovery.key);
+      if (left && left.event.id !== sending.eventId) {
+        if (left.delivery === "accepted" || left.delivery === "seen") await outbox.acknowledge(left.event.id);
+        else { sending = { ...sending, text: left.event.content, draft: null, eventId: left.event.id }; throw new Error("An earlier message to this thread hasn't gone through. Retry sends that one."); }
+      }
+      if (!sending.eventId) sending.eventId = outbox.send(myWorkMessage(message.thread, message.text, message.people), recovery);
+      else if (["failed", "unknown"].includes(heldIn(session, sending.eventId)?.delivery)) outbox.retry(sending.eventId);
+      await settled(session, sending.eventId, here);
+      await Promise.resolve(outbox.acknowledge(sending.eventId)).catch(() => {});
     } catch (error) { mark({ state: "failed", error: workErrorText(error) }); return false; }
+    for (const id of ids) if (sending.draft && state.view.drafts.get(id) === sending.draft) state.view.drafts.delete(id);
     mark({ state: "sent" });
     feeds.get(businessId)?.poke(true);
     return true;
   };
   const retryPost = (businessId, id, here) => { const last = stateOf(businessId).posts.get(id); return last?.state === "failed" ? post(businessId, last.ids, last, here) : Promise.resolve(false); };
-  const dropPost = (businessId, id) => { const { posts } = stateOf(businessId); for (const other of posts.get(id)?.ids ?? []) posts.delete(other); emit(); };
+  /** Gives up on a message that didn't go. Buzz drops it first, so it can't arrive later beside another. */
+  const dropPost = async (businessId, id, here) => {
+    const { posts } = stateOf(businessId), last = posts.get(id);
+    if (last?.state !== "failed") return;
+    const mark = (next) => { for (const other of last.ids) { if (next) posts.set(other, { ...last, ...next }); else posts.delete(other); } emit(); };
+    if (!last.eventId) return mark(null);
+    mark({ state: "sending" });
+    try {
+      const session = postable(last.thread, here), { outbox } = session;
+      if (await session.channelWrites.delivered(last.eventId, undefined, false, false).then(() => true, () => false)) {
+        await Promise.resolve(outbox.acknowledge(last.eventId)).catch(() => {});
+        return mark({ state: "sent" });
+      }
+      await outbox.dismiss(last.eventId, { key: `black4-work:${myWorkKey(last.thread)}`, value: "" });
+      if (heldIn(session, last.eventId)) throw new Error("Buzz is still trying to send it. Try again in a moment.");
+      mark(null);
+    } catch (error) { mark({ state: "failed", error: workErrorText(error) }); }
+  };
   const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
   return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };
 }
@@ -40289,10 +40335,10 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const { drafts } = state.view, words = drafts.get(item.id) ?? "", text = words.trim(), sent = state.posts.get(item.id)?.state;
     // One that failed is tried again or dropped first, so a thread never gets it twice.
     const busy = sent === "sending" || sent === "failed";
-    const asking = state.view.ask?.id === item.id ? state.view.ask : null, chosen = agents.find((one) => one.pubkey === asking?.agent) ?? agent ?? agents[0];
+    const asking = agents.length && state.view.ask?.id === item.id ? state.view.ask : null, chosen = agents.find((one) => one.pubkey === asking?.agent) ?? agent ?? agents[0];
     const send = async (message) => {
       state.view.ask = null;
-      if (await store.post(businessId, [item.id], { ...message, thread: item.thread }, buzzNow) && (drafts.get(item.id) ?? "") === words) { drafts.delete(item.id); redraw(); }
+      await store.post(businessId, [item.id], { ...message, thread: item.thread, draft: words }, buzzNow);
     };
     const reply = () => { if (text && !busy) void send({ kind: "reply", text, people: myWorkNamed(text, people) }); };
     return h(React.Fragment, null,
@@ -40391,7 +40437,9 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const post = state.posts.get(item.id), last = item.thread ? wordsOf(item)?.live : null;
       return post?.state === "sent" && (now - post.at > MY_WORK_NUDGED_MS || (last && last.pubkey !== viewer() && last.at >= post.at)) ? null : post ?? null;
     };
-    const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
+    /** The person wrote there last, a moment ago: from here before a restart, or in the thread itself. */
+    const justAsked = (item) => { const last = wordsOf(item)?.live; return !!last && last.pubkey === viewer() && now - last.at < MY_WORK_NUDGED_MS; };
+    const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
     lookup.current = canPost ? [...shown.moving.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
     const { picked: ticked, more } = state.view, chosen = [...pushable.values()].filter(({ item }) => ticked.has(item.id)).slice(0, MY_WORK_PUSH);
@@ -40431,7 +40479,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const below = [compact && wide ? h(React.Fragment, { key: "detail" }, ui.Note(line), h(ui.Actions, null, ...detail)) : null,
         compact && problem?.id === item.id ? h(React.Fragment, { key: "problem" }, ui.Alert(problem.text)) : null,
         post?.state === "failed" ? h(React.Fragment, { key: "failed" }, ui.Alert(`Not sent. ${post.error}`), h(ui.Actions, null,
-          h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id) }, "Dismiss"))) : null,
+          h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id, buzzNow) }, "Dismiss"))) : null,
         replying ? h(MyWorkReply, { key: "reply", businessId, state, item, title, agents: roster.agents, agent: agentOf(item), people: roster.people, redraw: tick }) : null].filter(Boolean);
       const one = pushable.get(item.id), on = chosen.some((other) => other.item.id === item.id);
       return h(ui.BoardCard, { key: item.id, title, whole: true, compact, selected: !!isOpen(item), onOpen: () => open(item),

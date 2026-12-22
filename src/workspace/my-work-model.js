@@ -211,7 +211,7 @@ const MY_WORK_NUDGE = "Please take the next safe step on this thread, or tell me
 export function myWorkAgentsIn(channel, profiles, { agents = [], running = [] } = {}) {
   const on = new Set(running.map((agent) => agent.pubkey)), off = new Set(agents.filter((agent) => agent.deleting || (agent.place === "here" && !on.has(agent.pubkey))).map((agent) => agent.pubkey));
   return (channel?.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) }))
-    .filter(({ pubkey, profile }) => profile?.isAgent === true && profile.name && !profile.nameIsFallback && !off.has(pubkey))
+    .filter(({ pubkey, profile }) => profile?.isAgent === true && !(profile.archived || profile.deleted || profile.removed) && profile.name && !profile.nameIsFallback && !off.has(pubkey))
     .map(({ pubkey, profile }) => ({ pubkey, name: profile.name })).sort((a, b) => a.name.localeCompare(b.name) || (a.pubkey < b.pubkey ? -1 : 1));
 }
 /** Who has written in a thread and who has been mentioned in it, the latest first. */
@@ -219,11 +219,15 @@ export function myWorkTalk(events) {
   const latest = [...events].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
   return { wrote: [...new Set(latest.map((event) => event.pubkey))], named: [...new Set(latest.flatMap((event) => (event.tags ?? []).filter((tag) => tag[0] === "p").map((tag) => tag[1])))] };
 }
-/** The agent a thread's work is with: the one its job is assigned to, else the last to answer there, else the last one
- * mentioned there. A job names its agent only by name, so two agents of that name leave it to the thread. */
+/** The agent a thread's work is with: its job's agent, else the last to answer there, else the last one mentioned there.
+ * A job's agent is the one it is assigned to, or the one Jobs shows under Done by. A job says it only by name, so two
+ * agents of that name leave it to the thread. */
 export function myWorkAgentFor(item, agents, talk = null) {
-  const wanted = myWorkFold((item.asks ?? item.job)?.assigneeName), named = wanted ? agents.filter((agent) => myWorkFold(agent.name) === wanted) : [];
-  if (named.length === 1) return named[0];
+  const job = item.asks ?? item.job;
+  for (const wanted of [job?.assigneeName, job && jobWorkedBy(job, null, [job.latestUpdate])?.name].map(myWorkFold).filter(Boolean)) {
+    const named = agents.filter((agent) => myWorkFold(agent.name) === wanted);
+    if (named.length === 1) return named[0];
+  }
   const first = (keys) => keys?.map((key) => agents.find((agent) => agent.pubkey === key)).find(Boolean);
   return first(talk?.wrote) ?? first(talk?.named) ?? null;
 }

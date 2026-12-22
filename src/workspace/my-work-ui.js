@@ -61,10 +61,10 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const { drafts } = state.view, words = drafts.get(item.id) ?? "", text = words.trim(), sent = state.posts.get(item.id)?.state;
     // One that failed is tried again or dropped first, so a thread never gets it twice.
     const busy = sent === "sending" || sent === "failed";
-    const asking = state.view.ask?.id === item.id ? state.view.ask : null, chosen = agents.find((one) => one.pubkey === asking?.agent) ?? agent ?? agents[0];
+    const asking = agents.length && state.view.ask?.id === item.id ? state.view.ask : null, chosen = agents.find((one) => one.pubkey === asking?.agent) ?? agent ?? agents[0];
     const send = async (message) => {
       state.view.ask = null;
-      if (await store.post(businessId, [item.id], { ...message, thread: item.thread }, buzzNow) && (drafts.get(item.id) ?? "") === words) { drafts.delete(item.id); redraw(); }
+      await store.post(businessId, [item.id], { ...message, thread: item.thread, draft: words }, buzzNow);
     };
     const reply = () => { if (text && !busy) void send({ kind: "reply", text, people: myWorkNamed(text, people) }); };
     return h(React.Fragment, null,
@@ -163,7 +163,9 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const post = state.posts.get(item.id), last = item.thread ? wordsOf(item)?.live : null;
       return post?.state === "sent" && (now - post.at > MY_WORK_NUDGED_MS || (last && last.pubkey !== viewer() && last.at >= post.at)) ? null : post ?? null;
     };
-    const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
+    /** The person wrote there last, a moment ago: from here before a restart, or in the thread itself. */
+    const justAsked = (item) => { const last = wordsOf(item)?.live; return !!last && last.pubkey === viewer() && now - last.at < MY_WORK_NUDGED_MS; };
+    const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
     lookup.current = canPost ? [...shown.moving.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
     const { picked: ticked, more } = state.view, chosen = [...pushable.values()].filter(({ item }) => ticked.has(item.id)).slice(0, MY_WORK_PUSH);
@@ -203,7 +205,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const below = [compact && wide ? h(React.Fragment, { key: "detail" }, ui.Note(line), h(ui.Actions, null, ...detail)) : null,
         compact && problem?.id === item.id ? h(React.Fragment, { key: "problem" }, ui.Alert(problem.text)) : null,
         post?.state === "failed" ? h(React.Fragment, { key: "failed" }, ui.Alert(`Not sent. ${post.error}`), h(ui.Actions, null,
-          h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id) }, "Dismiss"))) : null,
+          h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id, buzzNow) }, "Dismiss"))) : null,
         replying ? h(MyWorkReply, { key: "reply", businessId, state, item, title, agents: roster.agents, agent: agentOf(item), people: roster.people, redraw: tick }) : null].filter(Boolean);
       const one = pushable.get(item.id), on = chosen.some((other) => other.item.id === item.id);
       return h(ui.BoardCard, { key: item.id, title, whole: true, compact, selected: !!isOpen(item), onOpen: () => open(item),

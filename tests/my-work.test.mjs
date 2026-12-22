@@ -513,18 +513,26 @@ test("a job waiting on this person joins the row its thread already has", async 
 // ---- Moving threads along from the list ----
 const ada = hex("5"), bo = hex("6"), sam = hex("b"), agentProfiles = new Map([[ada, { name: "Ada", isAgent: true }], [bo, { name: "Bo", isAgent: true }], [sam, { name: "Sam" }], [viewer, { name: "Rae" }]]);
 /** A Buzz that can post. As the real outbox does: an empty message, one to someone outside the channel and a retry of one it doesn't hold are refused. */
-function posting(events, { fails = 0, members = [viewer, sam, ada, bo] } = {}) {
+function posting(events, { fails = 0, stuck = false, members = [viewer, sam, ada, bo] } = {}) {
   const base = buzz(events), channel = { id: "sales", name: "sales", members }, sent = [], tries = [];
   let held = [];
-  const attempt = (id) => { tries.push(id); const item = held.find((one) => one.event.id === id); if (fails > 0) { fails -= 1; item.delivery = "failed"; item.error = "The relay is away"; } else { sent.push(item.event); held = held.filter((one) => one !== item); } };
-  return { sent, tries, session: { ...base, channels: { list: () => ({ channels: [channel] }), get: (id) => id === "sales" ? channel : undefined }, profiles: { ensure: async () => {}, snapshot: () => agentProfiles },
+  const find = (id) => held.find((one) => one.event.id === id);
+  const attempt = (id) => { tries.push(id); const item = find(id); if (world.stuck) return; if (fails > 0) { fails -= 1; item.delivery = "failed"; item.error = "The relay is away"; } else { sent.push(item.event); item.delivery = "seen"; } };
+  const world = { sent, tries, stuck, held: () => held, settle: (id, delivery) => { const item = find(id); item.delivery = delivery; if (delivery === "seen") sent.push(item.event); }, session: { ...base, channels: { list: () => ({ channels: [channel] }), get: (id) => id === "sales" ? channel : undefined }, profiles: { ensure: async () => {}, snapshot: () => agentProfiles },
     outbox: { supports: (kind) => kind === 9, snapshot: () => held,
-      send(input) {
+      recovery: async (key) => held.find((one) => one.recovery.key === key),
+      async acknowledge(id) { const item = find(id); if (item && !["accepted", "seen"].includes(item.delivery)) throw new Error("Confirm delivery before completing this message"); held = held.filter((one) => one !== item); },
+      // One being sent stays; another's message can't be dropped.
+      async dismiss(id, owner) { const item = find(id); if (!item || item.delivery === "sending") return; assert.equal(owner?.key, item.recovery.key); held = held.filter((one) => one !== item); },
+      send(input, recovery) {
+        if (held.some((one) => one.recovery.key === recovery.key)) throw new Error("Recover the earlier message before sending another");
         assert.ok(input.content.trim(), "a message has words");
         for (const [name, key] of input.tags) if (name === "p") assert.ok(members.includes(key), "everyone addressed is a member");
-        const id = `m${sent.length + held.length + 1}`; held.push({ event: { ...input, id }, delivery: "sending" }); attempt(id); return id; },
+        const id = `m${tries.length + 1}`; held.push({ event: { ...input, id }, recovery, delivery: "sending" }); attempt(id); return id; },
       retry(id) { assert.ok(["failed", "unknown"].includes(held.find((one) => one.event.id === id)?.delivery), "only a failed one is tried again"); attempt(id); } },
-    channelWrites: { delivered: async (id) => { const item = held.find((one) => one.event.id === id); if (item) throw new Error(item.error); if (!sent.some((one) => one.id === id)) throw new Error("not confirmed"); } } } };
+    // It gives up after a while on one still being sent, as Buzz's does.
+    channelWrites: { delivered: async (id) => { if (sent.some((one) => one.id === id)) return; throw new Error(find(id)?.error ?? "Still waiting for confirmation"); } } } };
+  return world;
 }
 const said = (id, who, when, root, more = []) => event(hex(id), who, seconds + when, "Working on it", [["h", "sales"], ["e", hex(root), "", "reply"], ...more]);
 const moving = (id, root, over = {}) => row(id, { title: `Thread ${id}`, state: "moving", sources: [], thread: thread(hex(root)), ...over });
@@ -543,6 +551,7 @@ test("a nudge goes to the job's agent, else the last to answer, else the last on
   assert.deepEqual(agents.map((agent) => agent.name), ["Ada", "Bo"], "people are never nudged");
   const item = { thread: thread(), row: row("m", { sources: [] }), job: null };
   assert.equal(myWorkAgentFor({ ...item, job: { assigneeName: "bo" } }, agents, { wrote: [ada], named: [] }).name, "Bo");
+  assert.equal(myWorkAgentFor({ ...item, job: { assigneeName: "Sam", lastResult: { agent: "Bo", at } } }, agents, { wrote: [ada], named: [] }).name, "Bo", "the one Jobs shows under Done by, not the person who owns it");
   assert.equal(myWorkAgentFor(item, agents, { wrote: [sam, ada], named: [bo] }).name, "Ada");
   assert.equal(myWorkAgentFor(item, agents, { wrote: [sam], named: [viewer, bo] }).name, "Bo");
   assert.equal(myWorkAgentFor(item, agents, { wrote: [sam], named: [] }), null);
@@ -640,7 +649,7 @@ test("a reply or an ask goes from the list, a failed one keeps its words, and a 
   assert.match(await page.text(), /Not sent/); assert.equal((await box()).value, "Go with 40, @Sam");
   await page.click("Retry"); await tick();
   assert.deepEqual([world.sent.length, world.sent[0].content, world.sent[0].tags.at(-1)], [1, "Go with 40, @Sam", ["p", sam]]);
-  (await box()).onChange({ target: { value: "" } });
+  assert.equal((await box()).value, "", "what was sent isn't left to send again");
   await page.click("Ask agent"); await page.choose("Agent to ask", "Bo"); await page.click("Ask Bo"); await tick();
   assert.match(world.sent[1].content, /^@Bo Please take the next safe step/); assert.deepEqual(world.sent[1].tags.at(-1), ["p", bo]);
   const old = posting([said("1", ada, 1, "c")]); delete old.session.outbox.send;
@@ -658,4 +667,41 @@ test("nothing is posted after the person moves to another community", async () =
   here = { session: world.session, origin: "wss://brook.example" };
   await page.click("Send"); await tick();
   assert.equal(world.sent.length, 0); assert.match(await page.text(), /Open this thread's Buzz community first/);
+});
+
+test("a nudge Buzz is still sending can't be dropped and sent again beside itself", async () => {
+  const world = posting([said("1", ada, 1, "c")], { stuck: true });
+  const { page, store } = await list([moving("one", "c")], world);
+  checks(await page.settle())[0].onClick({ stopPropagation() {} });
+  await page.click("Push forward →"); await page.click("Send"); await tick(40);
+  assert.match(await page.text(), /Not sent\. Still waiting/);
+  await page.click("Dismiss"); await tick(40);
+  assert.match(await page.text(), /still trying to send it/); assert.equal(checks(await page.settle()).length, 0);
+  // After a restart Work has forgotten it, but Buzz hasn't: another isn't sent, and the first can be tried again.
+  store.stateOf("larkfield").posts.clear(); world.settle("m1", "failed"); world.stuck = false;
+  checks(await page.settle())[0].onClick({ stopPropagation() {} });
+  await page.click("Push forward →"); await page.click("Send"); await tick(40);
+  assert.match(await page.text(), /An earlier message to this thread hasn't gone through/);
+  await page.click("Retry"); await tick(40);
+  assert.deepEqual(world.sent.map((one) => one.id), ["m1"]); assert.deepEqual(world.held(), []);
+});
+
+test("Dismiss finds a nudge that did arrive, and really drops one that didn't", async () => {
+  for (const [arrived, says, sends] of [[true, /Agent asked/, 1], [false, /Thread one/, 0]]) {
+    const world = posting([said("1", ada, 1, "c")], { fails: 1 });
+    const { page } = await list([moving("one", "c")], world);
+    checks(await page.settle())[0].onClick({ stopPropagation() {} });
+    await page.click("Push forward →"); await page.click("Send"); await tick();
+    if (arrived) world.settle("m1", "seen");
+    await page.click("Dismiss"); await tick();
+    assert.match(await page.text(), says); assert.equal(world.sent.length, sends); assert.deepEqual(world.held(), []);
+    assert.equal(checks(await page.settle()).length, arrived ? 0 : 1);
+  }
+});
+
+test("a thread the person just wrote in isn't offered for a nudge", async () => {
+  const fresh = Math.floor(Date.now() / 1000) - 60, world = posting([said("1", ada, 1, "c"), event(hex("9"), viewer, fresh, "@Ada carry on", [["h", "sales"], ["e", hex("c"), "", "reply"], ["p", ada]])]);
+  const { page, follow, run } = await list([moving("one", "c")], world);
+  follow(); await run();
+  assert.equal(checks(await page.settle()).length, 0);
 });

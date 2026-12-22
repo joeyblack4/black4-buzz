@@ -1,7 +1,8 @@
-// Black 4 Staff moved out of this public repository into its own private release
-// (black4-buzz-staff), served to signed-in staff by Platform Control as a
-// checksum-pinned download. A staff Buzz still on the old Git copy gets one card
-// saying so, and its button installs the new release over the old one in place.
+// Black 4 Operations (`ai.black4.staff`, formerly Black 4 Staff) moved out of this
+// public repository into its own private release (black4-buzz-staff), served to
+// signed-in staff by Platform Control as a checksum-pinned download. A staff Buzz
+// still on the old Git copy gets one card saying so, and its button installs the
+// new release over the old one in place.
 
 export const STAFF_PLUGIN_ID = "ai.black4.staff";
 export const STAFF_MOVE_SEEN_KEY = "ai.black4.staff-move-seen";
@@ -17,7 +18,7 @@ export function staffReleaseSource(body) {
   return Object.freeze({ id: STAFF_PLUGIN_ID, url: url.href, sha256: body.sha256 });
 }
 
-/** The newest Black 4 Staff release for this signed-in staff member (`GET /v1/agent-hosts/buzz/staff-plugin`).
+/** The newest Black 4 Operations release for this signed-in staff member (`GET /v1/agent-hosts/buzz/staff-plugin`).
  * Throws Platform Control's own words when it refuses. */
 export async function fetchStaffPluginRelease({ request, session, apiOrigin = "https://api.black4.ai", timeoutMs = 12_000 } = {}) {
   if (typeof request !== "function" || typeof session?.accessToken !== "function") throw new Error("This Buzz can't reach Black 4.");
@@ -32,15 +33,15 @@ export async function fetchStaffPluginRelease({ request, session, apiOrigin = "h
     if (response.status === 401 && !retried) return ask(true);
     let body;
     try { body = JSON.parse(response.body ?? ""); } catch { body = null; }
-    if (response.status !== 200) throw new Error(body?.message || `Black 4 didn't return the Staff release (HTTP ${response.status}).`);
+    if (response.status !== 200) throw new Error(body?.message || `Black 4 didn't return the Black 4 Operations release (HTTP ${response.status}).`);
     const source = staffReleaseSource(body);
-    if (!source) throw new Error("Black 4 returned a Staff release this Buzz can't verify.");
+    if (!source) throw new Error("Black 4 returned a Black 4 Operations release this Buzz can't verify.");
     return source;
   };
   return ask(false);
 }
 
-/** True when Black 4 Staff is installed here from Git (the old public copy) and this Buzz can install the new release. */
+/** True when Black 4 Operations (`ai.black4.staff`) is installed here from Git (the old public copy) and this Buzz can install the new release. */
 export function staffNeedsMove(installer) {
   try {
     return Array.isArray(installer?.sources) && installer.sources.includes("url")
@@ -49,7 +50,7 @@ export function staffNeedsMove(installer) {
   } catch { return false; }
 }
 
-/** The "Black 4 Staff moved" card: shown while `eligible()` (a staff sign-in) and the old copy is installed,
+/** The "Black 4 Operations moved" card: shown while `eligible()` (a staff sign-in) and the old copy is installed,
  * at most once a day after it's closed. */
 export function createStaffMove({ installer, notices, fetchRelease, eligible, storage, now = () => Date.now(), onError = () => {} }) {
   let showing = null;
@@ -84,8 +85,8 @@ export function createStaffMove({ installer, notices, fetchRelease, eligible, st
     let shown;
     try {
       shown = notices.show({
-        title: "Black 4 Staff moved",
-        description: "Black 4 Staff now comes from its own private release, with the new Black 4 side panel. Update once to switch; after that it updates itself.",
+        title: "Black 4 Operations moved",
+        description: "Black 4 Operations (formerly Black 4 Staff) now comes from its own private release. Update once to switch; after that it updates itself.",
         actions: [{ id: "move", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
       }, { signal: controller.signal });
     } catch { showing = null; return; }

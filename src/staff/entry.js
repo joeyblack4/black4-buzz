@@ -35,7 +35,7 @@ export function apply(ctx) {
       fleet?.offer();
       if (!updates) {
         updates = createUpdateWatch({
-          pluginId: "ai.black4.staff", label: "Black 4 Staff",
+          pluginId: "ai.black4.staff", label: "Black 4 Operations",
           updates: lookup("pluginInstaller")?.updates, notices: lookup("notices"),
           storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
         });

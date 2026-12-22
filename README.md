@@ -2,7 +2,7 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-06
+Updated: 2026-12-21
 
 Black 4 runs its AI workforce in [Buzz](https://github.com/block/buzz-app).
 Buzz stays stock, so it can be updated at any time; everything Black 4 adds is
@@ -11,13 +11,13 @@ a plugin in this repository, one folder each under `plugins/`:
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
 | **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
-| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff` | Black 4 staff only. Command Center, Subscriptions, Waiting on you, Roadmap, and Black 4 machines. |
+| **Black 4 Operations** (`ai.black4.staff`, formerly *Black 4 Staff*) | `plugins/staff` | Black 4 internal operations (staff-only forever, never for customers). Command Center, Black 4 Admin, Subscriptions, Waiting on you, and Black 4 machines. Live releases ship from private `joeyblack4/black4-buzz-staff`. |
 | **Black 4 Plugin QA** (`ai.black4.plugin-qa`) | `plugins/plugin-qa` | Black 4 staff only. Lets allowlisted agents test plugins and chats inside hard limits. Off by default; installed from this folder, not offered to customers. |
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
 There are no other Black 4 plugins. The old per-provider subscription plugins
 (Claude, Codex, Gemini, Grok Sub Plugin) and the standalone Roadmap are gone:
-Local Subscriptions carries every provider, and Roadmap is part of Staff. Buzz
+Local Subscriptions carries every provider, and Roadmap is part of Black 4 Operations. Buzz
 records the plugin on each agent, so move an agent made with an old plugin to
 the matching **· Local subscription** type before removing the old plugin.
 
@@ -30,8 +30,8 @@ Settings → Black 4) lets anyone send roadmap requests or product feedback
 straight to Black 4 without installing Roadmap. When an agent posts a
 **Black 4 feedback draft**, replying **Send to Black 4** sends that draft as
 written, with your own sign-in, and shows the receipt under your reply.
-Staff can add **Black 4 Staff** from **Settings → Black 4** after signing in.
-The Staff plugin adds **Black 4 hardware** to the New agent dialog and retains the
+Staff can add **Black 4 Operations** (formerly *Black 4 Staff*; staff-only forever) from **Settings → Black 4** after signing in.
+The Black 4 Operations plugin adds **Black 4 hardware** to the New agent dialog and retains the
 existing machine agent type. Customer accounts stay scoped to their business and
 the community open in Buzz. Platform Control enforces business access on every host request.
 
@@ -56,7 +56,7 @@ Terminal, Node, Tailscale or an SSH key.
    on Reviews (a dot marks the Reviews entry), on review previews in messages
    and in the Black 4 hardware form. You should see **Connected**, your email *(staff)* if you are staff, and a
    number of agent tools. **Agent access** says **Linked**.
-4. **New agent** (staff). Install **Black 4 Staff**, then go to
+4. **New agent** (staff). Install **Black 4 Operations**, then go to
    **Agents → New agent → Black 4 hardware**.
    Give it a name, choose what it runs (Claude Code if unsure) and its
    **Audience** (Staff, unless it is a customer's account manager), then **Create**. If the machine isn't signed in to that harness
@@ -278,7 +278,7 @@ it on Windows yet.
    - `b4qa_act`: click and type on screen.
    - `b4qa_chat_send` and `b4qa_chat_read`: send a test message and read the test agents' replies.
    - `b4qa_check`: mark a job check pass, fail or not checked.
-4. **Test staging builds.** Staff test against the staging Core build (customers get production). `b4qa_audit_plugin` reports where each plugin was installed from (a release link, a Git branch or a local folder), so a run can confirm it is testing the build you meant. Elevated Mode is part of Plugin QA, not the Black 4 Staff plugin, which this work does not need.
+4. **Test staging builds.** Staff test against the staging Core build (customers get production). `b4qa_audit_plugin` reports where each plugin was installed from (a release link, a Git branch or a local folder), so a run can confirm it is testing the build you meant. Elevated Mode is part of Plugin QA, not the Black 4 Operations plugin, which this work does not need.
 5. **To test against a job**, name the Black 4 job, for example "test Core against the Reviews UX job". The driver reads the job's goals, instructions, decisions and linked PRs with Black 4's own tools and turns them into checks. It passes those to `b4qa_session_start`, marks each one as it goes, and posts the scorecard to the job with `record_job_activity`.
    - Every run still checks whether the plugin breaks (errors, failed screens, layout problems, broken tools). The job adds a second section: does the plugin do what the job says.
    - The plugin never contacts Black 4 itself, so this adds no permissions.
@@ -440,7 +440,7 @@ is not limited.
 
 `plugins/black4/plugin.js` ends with a fenced Black 4 hardware part: the
 hosted agent type and its form, sign-in and Settings tab. It is offered only
-after Black 4 Staff is installed and `whoami` reports a staff account, and withdrawn when a connected account
+after Black 4 Operations is installed and `whoami` reports a staff account, and withdrawn when a connected account
 is not staff or the person signs out (a dropped connection changes nothing). It registers in its own
 child scope, because Buzz has no call to remove an agent type: disposing that
 scope withdraws it. While it is withdrawn, an existing hardware agent shows in
@@ -492,7 +492,7 @@ yet.
 
 ## Roadmap
 
-Roadmap is part of **Black 4 Staff**. Join the
+Roadmap is part of **Black 4 Operations** (legacy public copy). Join the
 community's `#roadmap` channel. The board uses that channel's Canvas, with
 four columns: **Now**, **Next**, **Later**, and **Done**. A second channel with
 the same name must be renamed before Roadmap can pick a destination.

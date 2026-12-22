@@ -1202,10 +1202,11 @@ export function stockUpdateChecks({ installer, request, storage = (() => { try {
   };
 }
 
-// Black 4 Staff moved out of this public repository into its own private release
-// (black4-buzz-staff), served to signed-in staff by Platform Control as a
-// checksum-pinned download. A staff Buzz still on the old Git copy gets one card
-// saying so, and its button installs the new release over the old one in place.
+// Black 4 Operations (`ai.black4.staff`, formerly Black 4 Staff) moved out of this
+// public repository into its own private release (black4-buzz-staff), served to
+// signed-in staff by Platform Control as a checksum-pinned download. A staff Buzz
+// still on the old Git copy gets one card saying so, and its button installs the
+// new release over the old one in place.
 
 export const STAFF_PLUGIN_ID = "ai.black4.staff";
 export const STAFF_MOVE_SEEN_KEY = "ai.black4.staff-move-seen";
@@ -1221,7 +1222,7 @@ export function staffReleaseSource(body) {
   return Object.freeze({ id: STAFF_PLUGIN_ID, url: url.href, sha256: body.sha256 });
 }
 
-/** The newest Black 4 Staff release for this signed-in staff member (`GET /v1/agent-hosts/buzz/staff-plugin`).
+/** The newest Black 4 Operations release for this signed-in staff member (`GET /v1/agent-hosts/buzz/staff-plugin`).
  * Throws Platform Control's own words when it refuses. */
 export async function fetchStaffPluginRelease({ request, session, apiOrigin = "https://api.black4.ai", timeoutMs = 12_000 } = {}) {
   if (typeof request !== "function" || typeof session?.accessToken !== "function") throw new Error("This Buzz can't reach Black 4.");
@@ -1236,15 +1237,15 @@ export async function fetchStaffPluginRelease({ request, session, apiOrigin = "h
     if (response.status === 401 && !retried) return ask(true);
     let body;
     try { body = JSON.parse(response.body ?? ""); } catch { body = null; }
-    if (response.status !== 200) throw new Error(body?.message || `Black 4 didn't return the Staff release (HTTP ${response.status}).`);
+    if (response.status !== 200) throw new Error(body?.message || `Black 4 didn't return the Black 4 Operations release (HTTP ${response.status}).`);
     const source = staffReleaseSource(body);
-    if (!source) throw new Error("Black 4 returned a Staff release this Buzz can't verify.");
+    if (!source) throw new Error("Black 4 returned a Black 4 Operations release this Buzz can't verify.");
     return source;
   };
   return ask(false);
 }
 
-/** True when Black 4 Staff is installed here from Git (the old public copy) and this Buzz can install the new release. */
+/** True when Black 4 Operations (`ai.black4.staff`) is installed here from Git (the old public copy) and this Buzz can install the new release. */
 export function staffNeedsMove(installer) {
   try {
     return Array.isArray(installer?.sources) && installer.sources.includes("url")
@@ -1253,7 +1254,7 @@ export function staffNeedsMove(installer) {
   } catch { return false; }
 }
 
-/** The "Black 4 Staff moved" card: shown while `eligible()` (a staff sign-in) and the old copy is installed,
+/** The "Black 4 Operations moved" card: shown while `eligible()` (a staff sign-in) and the old copy is installed,
  * at most once a day after it's closed. */
 export function createStaffMove({ installer, notices, fetchRelease, eligible, storage, now = () => Date.now(), onError = () => {} }) {
   let showing = null;
@@ -1288,8 +1289,8 @@ export function createStaffMove({ installer, notices, fetchRelease, eligible, st
     let shown;
     try {
       shown = notices.show({
-        title: "Black 4 Staff moved",
-        description: "Black 4 Staff now comes from its own private release, with the new Black 4 side panel. Update once to switch; after that it updates itself.",
+        title: "Black 4 Operations moved",
+        description: "Black 4 Operations (formerly Black 4 Staff) now comes from its own private release. Update once to switch; after that it updates itself.",
         actions: [{ id: "move", label: "Update now", prominent: true }, { id: "later", label: "Later" }],
       }, { signal: controller.signal });
     } catch { showing = null; return; }
@@ -2045,7 +2046,7 @@ export function apply(ctx) {
     const direct = account?.kind === "staff" && extension ? doorTransport({
       request: (input) => {
         assertScope();
-        if (staffExtension !== extension) throw new Error("Black 4 Staff disconnected.");
+        if (staffExtension !== extension) throw new Error("Black 4 Operations disconnected.");
         return extension.request(input);
       },
       sign: (input) => { assertScope(); return signHardware(input); },
@@ -2814,8 +2815,8 @@ export function apply(ctx) {
   });
   ctx.effect(() => () => reviews.dispose());
 
-  // Black 4 Staff ships from its own private release now (src/updates/staff-move.js):
-  // staff still on the old Git copy get one "Black 4 Staff moved" card.
+  // Black 4 Operations (`ai.black4.staff`) ships from its own private release now (src/updates/staff-move.js):
+  // staff still on the old Git copy get one "Black 4 Operations moved" card.
   const staffRelease = () => fetchStaffPluginRelease({ request: hostRequest, session, apiOrigin: API_ORIGIN });
   const isStaffSignedIn = () => !signingOut && !stopped && state.status === "connected" && state.account?.kind === "staff";
   if (ctx.pluginOwner?.id === "ai.black4") {
@@ -2825,7 +2826,7 @@ export function apply(ctx) {
       fetchRelease: staffRelease,
       eligible: isStaffSignedIn,
       storage: (() => { try { return globalThis.localStorage; } catch { return undefined; } })(),
-      onError: (error) => console.warn("[black4] Black 4 Staff move:", String(error?.message ?? error).slice(0, 200)),
+      onError: (error) => console.warn("[black4] Black 4 Operations move:", String(error?.message ?? error).slice(0, 200)),
     });
     listeners.add(staffMove.check);
     let offStaffStatus;
@@ -2841,7 +2842,7 @@ export function apply(ctx) {
   // machine type on Staff's behalf because Buzz saves its plugin ID on every agent.
   if (ctx.pluginOwner?.id === "ai.black4") ctx.provide?.("black4Staff", Object.freeze({
     attach(extension) {
-      if (staffExtension) throw new Error("Black 4 Staff is already connected.");
+      if (staffExtension) throw new Error("Black 4 Operations is already connected.");
       staffExtension = extension;
       businessWorkspace?.syncCard();
       applyHostScope();
@@ -2884,7 +2885,7 @@ export function apply(ctx) {
             "approve_review",
           ]);
           if (typeof name !== "string" || !/^[a-z][a-z0-9_]{1,99}$/i.test(name) || STAFF_BLOCKED_TOOLS.has(name) || /^delete_/i.test(name))
-            throw new Error("That tool is unavailable in Black 4 Staff.");
+            throw new Error("That tool is unavailable in Black 4 Operations.");
           const timeoutMs = /^(list_|get_|read_|whoami$)/.test(name) ? LINK_TIMEOUT_MS : CALL_TIMEOUT_MS;
           if (listedNames.has(name) || !listedNames.has("call_tool"))
             return request("tools/call", screenCall(name, args), { timeoutMs });
@@ -2907,7 +2908,7 @@ export function apply(ctx) {
           if (started !== generation) throw new Error("Black 4 sign-in changed. Try again.");
           return readAnswer(result);
         },
-        // The newest Black 4 Staff release ({ id, url, sha256 }) for Staff's own update checks.
+        // The newest Black 4 Operations release ({ id, url, sha256 }) for its own update checks.
         staffPluginRelease() {
           staffOnly();
           return staffRelease();
@@ -3951,9 +3952,9 @@ export const SUBSCRIPTION_HARNESSES = [{
 }];
 const STAFF_PLUGIN = {
   pluginId: "ai.black4.staff",
-  pluginName: "Black 4 Staff",
-  title: "Black 4 Staff",
-  description: "Command Center, Waiting on you, Roadmap, and Black 4 machines.",
+  pluginName: "Black 4 Operations",
+  title: "Black 4 Operations",
+  description: "Black 4 internal operations (staff only). Command Center, Black 4 Admin, Waiting on you, Subscriptions, and Black 4 machines.",
   source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/staff" },
 };
 export const FIRST_AGENT_NAME = "Black 4 agent";

@@ -1,4 +1,4 @@
-// Black 4 Staff moved to its own private release: what Core trusts and when it asks.
+// Black 4 Operations (`ai.black4.staff`) moved to its own private release: what Core trusts and when it asks.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { staffReleaseSource, staffNeedsMove, createStaffMove, fetchStaffPluginRelease, STAFF_MOVE_REMIND_MS } from "../plugins/black4/plugin.js";
@@ -30,7 +30,7 @@ test("the release fetch retries once on 401 and passes on Platform Control's ref
   assert.equal(calls, 2);
   assert.deepEqual(tokens, [false, true]);
   assert.equal(release.url, good.url);
-  await assert.rejects(fetchStaffPluginRelease({ session, request: async () => ({ status: 403, body: JSON.stringify({ message: "Black 4 Staff is only available to signed-in Black 4 staff." }) }) }), /only available to signed-in Black 4 staff/);
+  await assert.rejects(fetchStaffPluginRelease({ session, request: async () => ({ status: 403, body: JSON.stringify({ message: "Black 4 Operations is only available to signed-in Black 4 staff." }) }) }), /only available to signed-in Black 4 staff/);
 });
 
 test("the card shows only for staff on the Git copy, at most daily, and goes when the move lands", async () => {

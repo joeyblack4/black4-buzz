@@ -20,7 +20,7 @@ const artifactBase = `https://raw.githubusercontent.com/joeyblack4/black4-buzz/$
 const plugins = [
   { directory: "black4", id: "ai.black4", install: "automatic" },
   { directory: "subscriptions", id: "ai.black4.subscriptions", install: "recommend" },
-  // Black 4 Staff stays on Buzz's Git-backed updates. The old per-provider
+  // Black 4 Operations (`ai.black4.staff`) ships from its own private release. The old per-provider
   // plugins are deleted (#136), so the policy carries only these two.
 ];
 

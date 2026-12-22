@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkGoalOrder, myWorkHeld, myWorkInbox, myWorkReviewTimes, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -481,4 +481,31 @@ test("the goal order saves, keeps goals it can't show, and isn't offered until B
   assert.deepEqual(named("save_my_work_settings").at(-1).settings, { goalOrder: ["g/b", "g/a", "g/hidden"] });
   delete store.stateOf("larkfield").list.settings.goalOrder;
   assert.doesNotMatch(await page.text(), /Goal order/);
+});
+
+test("a Review is as old as it has waited, not as when Work first saw it", async () => {
+  const rows = [row("old", { title: "Waiting since the 16th", thread: null, sources: [source("review", "rv0/send")] }), row("mid", { title: "Waiting since the 19th", thread: null, sources: [source("review", "rv1/send")] }), row("lost", { title: "Not in the queue", thread: null, sources: [source("review", "rv7/send")] })];
+  const reviews = queue([{ waitingSince: "2026-12-16T17:00:00.000Z" }, { waitingSince: "2026-12-19T20:00:00.000Z" }]), since = myWorkReviewTimes(reviews);
+  const groups = myWorkGroups({ rows, now }), ids = (sort) => myWorkSort(groups, sort, (item) => myWorkAt(item, null, since)).waiting.map((item) => item.id);
+  assert.deepEqual([ids("newest"), ids("oldest")], [["mid", "old", "lost"], ["old", "mid", "lost"]]);
+  assert.equal(myWorkAt(groups.waiting[0], { at: Date.parse(at) }, since), Date.parse(at), "a newer message in its thread still counts");
+  const { store, follow, run } = rig(rows, { reviews }); follow(); await run();
+  const text = await screen(store).page.text();
+  assert.match(text.slice(text.indexOf("Waiting since the 16th")), /^[^]*?\d+ days? ago/); assert.doesNotMatch(text, /just now \|/);
+});
+
+test("a job waiting on this person joins the row its thread already has", async () => {
+  const link = `buzz://message?channel=sales&id=${hex("a")}`, at2 = (id, over) => heldJob(id, "Alex", over);
+  const jobs = { goals: [{ path: "g/a", title: "A", jobs: [at2("talk", { nextStep: { text: "Approve the list", waitingOn: "Alex", at, threadUrl: link } })] }], unlinkedJobs: [job("own", { sourceThreadUrl: link, updatedAt: at }), at2("alone")] };
+  const groups = myWorkGroups({ rows: [row("r", { title: "Spring prices", state: "moving" })], data: jobs, now, me });
+  assert.deepEqual([groups.waiting, groups.moving].map((list) => list.map((item) => item.id)), [["r", "job:alone"], []]);
+  const [item] = groups.waiting;
+  assert.deepEqual([item.job.id, item.asks.id, item.goal.title], ["own", "talk", "A"]);
+  assert.equal(myWorkFilter(groups, { job: "talk" }).waiting.length, 1);
+  assert.equal(myWorkFilter(groups, {}).counts.waiting, 2);
+  const { store } = rig([row("r", { title: "Spring prices" })]); await store.load("larkfield");
+  const text = await screen(store, { me: () => me, goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: jobs }) } }).page.text();
+  assert.equal(text.split("Approve the list").length - 1, 2, "once on the thread, once on the job with no thread");
+  const quiet = myWorkGroups({ rows: [row("r", { jobId: "else" })], data: { unlinkedJobs: [job("still", { sourceThreadUrl: link })] }, now, me });
+  assert.deepEqual(quiet.moving, [], "nor is a quiet one listed beside its thread");
 });

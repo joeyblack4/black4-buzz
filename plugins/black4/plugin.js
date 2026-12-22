@@ -39661,6 +39661,8 @@ const MY_WORK_HEX = /^[0-9a-f]{64}$/;
 const MY_WORK_BATCH = 100;
 /** A project job nobody has touched for this long should be moving. */
 const MY_WORK_QUIET_MS = 3 * 24 * 60 * 60 * 1000;
+/** One direct conversation. */
+const MY_WORK_DM = "dm:";
 const MY_WORK_NO_NEXT = "No next step recorded yet. Open the thread or ask an agent.";
 const MY_WORK_TOOL_WORDS = Object.freeze({ slack: "Slack", gmail: "Gmail", clickup: "ClickUp", hubspot: "HubSpot" });
 const MY_WORK_OWN = new Set(["mention", "reply", "review", "job"]);
@@ -39673,7 +39675,7 @@ const myWorkKey = (thread) => thread ? `${thread.channelId}:${thread.rootId}` : 
 const myWorkWhole = (thread) => thread.rootId === thread.channelId;
 const myWorkIso = (seconds) => new Date(seconds * 1000).toISOString();
 
-/** What Buzz's Activity shows waiting on the person: every mention, and every message in a direct one, whether or not
+/** What Buzz's Activity shows waiting on the person: every mention, and each direct conversation once, whether or not
  * it has been read. Muted channels show only their mentions, as in Activity. */
 export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), muted = new Set() } = {}) {
   const out = [];
@@ -39683,13 +39685,14 @@ export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), mu
     const channel = channels.get(item.channelId), dm = channel?.channelType === "dm";
     const rootId = dm && !item.threadOnly ? item.channelId : item.rootId ?? item.messageId;
     if (!rootId) continue;
-    for (const message of Array.isArray(item.messages) ? item.messages : []) {
-      if (!MY_WORK_HEX.test(message?.id) || !Number.isFinite(message.createdAt)) continue;
+    const messages = (Array.isArray(item.messages) ? item.messages : []).filter((message) => MY_WORK_HEX.test(message?.id) && Number.isFinite(message.createdAt));
+    // A direct conversation waits once, on its latest message, however many came before it.
+    const waiting = dm ? messages.sort((x, y) => y.createdAt - x.createdAt || (y.id > x.id ? 1 : -1)).slice(0, 1) : messages.filter((message) => message.mentioned);
+    for (const message of waiting) {
       // The inbox names one author, so only that one can be told from the person's own message.
       if (message.id === item.latestMessageId && item.authorId === viewer) continue;
-      if (!dm && !message.mentioned) continue;
       out.push({ thread: { communityOrigin: origin, channelId: item.channelId, rootId }, title: null, goalPath: null, jobId: null,
-        kind: dm ? "reply" : "mention", ref: message.id, activity: message.id, at: myWorkIso(message.createdAt) });
+        kind: dm ? "reply" : "mention", ref: dm ? `${MY_WORK_DM}${rootId}` : message.id, activity: message.id, at: myWorkIso(message.createdAt) });
     }
   }
   return out;
@@ -39711,6 +39714,8 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
   const waiting = new Set(listed.map((entry) => `${entry.assetId}/${entry.key}`));
   return rows.flatMap((row) => row.sources.filter((source) => source.open).flatMap((source) => {
     if (source.kind === "review") return whole && !waiting.has(source.ref) ? [{ kind: source.kind, ref: source.ref, at }] : [];
+    // The first version kept every direct message by itself.
+    if (source.kind === "reply" && !source.ref.startsWith(MY_WORK_DM)) return [{ kind: source.kind, ref: source.ref, at }];
     const said = ["mention", "reply"].includes(source.kind) && row.thread ? answered.get(myWorkKey(row.thread)) : null;
     return said && said >= Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
   }));
@@ -39718,7 +39723,8 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
 
 /** "2 open · 1 review" */
 export function myWorkCounts(row) {
-  const open = row.sources.filter((source) => source.open), reviews = open.filter((source) => source.kind === "review").length, asks = open.length - reviews;
+  // A direct conversation is one thing waiting, and its title already says so.
+  const open = row.sources.filter((source) => source.open && source.kind !== "reply"), reviews = open.filter((source) => source.kind === "review").length, asks = open.length - reviews;
   return [asks ? `${asks} open` : "", reviews ? `${reviews} ${reviews === 1 ? "review" : "reviews"}` : ""].filter(Boolean).join(" · ");
 }
 
@@ -39920,7 +39926,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const began = now(), inIt = (thread) => (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
       && (myWorkWhole(thread) || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId));
     const hear = async (some, events, titles = new Map()) => {
-      await Promise.resolve(session.profiles?.ensure?.([...new Set(events.map((event) => event.pubkey))])).catch(() => {});
+      await Promise.resolve(session.profiles?.ensure?.([...new Set([...events.map((event) => event.pubkey), ...some.filter(myWorkWhole).flatMap((thread) => session.channels?.get?.(thread.channelId)?.participants ?? [])])])).catch(() => {});
       for (const thread of some) {
         const key = myWorkKey(thread), said = events.filter(inIt(thread)), was = state.words.get(key);
         const last = said.reduce((best, event) => !best || event.created_at > best.created_at || (event.created_at === best.created_at && event.id > best.id) ? event : best, null);
@@ -40009,7 +40015,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -40040,8 +40046,10 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
     const shown = myWorkFilter(groups, filter), pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
+    /** Who a direct conversation is with. */
+    const peopleIn = (id) => { try { const known = session()?.profiles?.snapshot?.(); return (session()?.channels?.get?.(id)?.participants ?? []).filter((key) => key !== viewer()).map((key) => known?.get?.(key)?.name).filter(Boolean).join(", "); } catch { return ""; } };
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null;
-    const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? `Direct message${wordsOf(item)?.live?.name ? ` with ${wordsOf(item).live.name}` : ""}`
+    const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? [`Direct message`, peopleIn(item.thread.channelId) || wordsOf(item)?.live?.name].filter(Boolean).join(" with ")
       : item.thread && channelName(item.thread.channelId) ? `Thread in ${channelName(item.thread.channelId)}` : "Buzz thread");
     const away = (item) => !!item.thread?.communityOrigin && workspaceHost(item.thread.communityOrigin) !== workspaceHost(origin);
 
@@ -41145,7 +41153,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          origin: s.origin, session, viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
           openThread: ({ communityOrigin, channelId, rootId }) => {

@@ -125,7 +125,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const began = now(), inIt = (thread) => (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
       && (myWorkWhole(thread) || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId));
     const hear = async (some, events, titles = new Map()) => {
-      await Promise.resolve(session.profiles?.ensure?.([...new Set(events.map((event) => event.pubkey))])).catch(() => {});
+      await Promise.resolve(session.profiles?.ensure?.([...new Set([...events.map((event) => event.pubkey), ...some.filter(myWorkWhole).flatMap((thread) => session.channels?.get?.(thread.channelId)?.participants ?? [])])])).catch(() => {});
       for (const thread of some) {
         const key = myWorkKey(thread), said = events.filter(inIt(thread)), was = state.words.get(key);
         const last = said.reduce((best, event) => !best || event.created_at > best.created_at || (event.created_at === best.created_at && event.id > best.id) ? event : best, null);

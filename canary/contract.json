@@ -314,6 +314,7 @@
         "communityReader.snapshot=>.viewer",
         "relay.snapshot=>.session.channels.get=>.viewerMembership.pubkey",
         "relay.snapshot=>.session.channels.get=>.viewerMembership.joined",
+        "relay.snapshot=>.session.channels.get=>.participants",
         "shortcuts.register",
         "notifications.register",
         "notifications.register=>.submit",

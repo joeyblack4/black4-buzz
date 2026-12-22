@@ -31,8 +31,8 @@ test("a mention is kept after it is read, and nothing said in it goes to Black 4
 test("a direct message waits as one conversation; the person's own last word doesn't, and a muted channel shows only mentions", () => {
   const channels = new Map([["dm", { id: "dm", channelType: "dm" }]]);
   const dm = inboxItem({ channelId: "dm", rootId: undefined });
-  assert.deepEqual(myWorkMentions({ items: [dm] }, { origin, viewer, channels }).map((item) => [item.kind, item.thread.rootId]), [["reply", "dm"], ["reply", "dm"]]);
-  assert.deepEqual(myWorkMentions({ items: [{ ...dm, authorId: viewer }] }, { origin, viewer, channels }).map((item) => item.ref), [hex("1")]);
+  assert.deepEqual(myWorkMentions({ items: [dm] }, { origin, viewer, channels }).map((item) => [item.kind, item.ref, item.activity]), [["reply", "dm:dm", hex("2")]], "once, on its latest message");
+  assert.deepEqual(myWorkMentions({ items: [{ ...dm, authorId: viewer }] }, { origin, viewer, channels }), []);
   assert.deepEqual(myWorkMentions({ items: [inboxItem()] }, { origin, viewer, muted: new Set(["sales"]) }), []);
 });
 
@@ -273,6 +273,19 @@ test("when Buzz can't read the threads, the panel says so and asks again", async
   assert.match(await screen(store).page.text(), /Couldn't read some threads in Buzz/);
   down = false; poke(); await run(); await tick();
   assert.match(await screen(store).page.text(), /Spring prices/);
+});
+
+test("a direct conversation says who it is with and what they last said, with no count of messages", async () => {
+  const dm = { communityOrigin: origin, channelId: "dm1", rootId: "dm1" }, sam = hex("b"), rows = [row("d", { thread: dm, sources: [source("reply", "dm:dm1"), source("reply", hex("7")), source("reply", hex("8"))] })];
+  const base = buzz([event(hex("9"), sam, seconds, "Can you send the deck?", [["h", "dm1"]])]);
+  const session = { ...base, unread: { inbox: () => ({ items: [] }) }, channels: { list: () => ({ channels: [] }), get: () => ({ channelType: "dm", participants: [viewer, sam] }) } };
+  const { store, named, run, follow } = rig(rows, { session });
+  follow(); await run(); await tick();
+  const text = await screen(store, { session: () => session, viewer: () => viewer }).page.text();
+  assert.match(text, /Direct message with Sam/);
+  assert.match(text, /Sam: Can you send the deck\? · Next: reply/);
+  assert.doesNotMatch(text, /\d open/);
+  assert.deepEqual(named("sync_my_work").at(-1).closed.map((item) => item.ref), [hex("7"), hex("8")], "the old one-by-one messages go");
 });
 
 test("a title Buzz couldn't bring is asked for again", async () => {

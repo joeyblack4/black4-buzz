@@ -654,16 +654,19 @@ test("a message's decisions are decided together in the chat: nothing ticked at 
   assert.equal(g.number(2).props.disabled, true); assert.match(g.number(2).props["aria-label"], /^2: Change the price\?, Approved by/);
 });
 
-test("Select all in chat leaves money, risk, spend, an unstated stake and open problems to be decided by hand, and says which", async (t) => {
+test("Select all in chat ticks every box, names the ones with money, risk or no stated stake, and leaves out open problems", async (t) => {
   const g = await group(t, { keys: ["hero", "price", "risk", "spend", "bare", "stuck", "lost"], problems: { sw_ok: [], sw_bad: ["The payment provider refuses saved cards."], sw_gone: null }, set: (by) => {
     by.price.card.stake = { kind: "money", text: "About $400." }; by.risk.card.stake = { kind: "risk", text: "Customers may be charged twice." }; by.spend.card.affects = "spend"; delete by.bare.card.stake;
     by.stuck.job = { jobId: "sw_bad", jobName: "Checkout" }; by.lost.job = { jobId: "sw_gone", jobName: "Old job" };
   } }), { a, draw } = g;
   assert.deepEqual(g.boxes().map((name) => name[0]), ["1", "2", "3", "4", "5"], "one with an open problem, or that couldn't be checked, can't be ticked at all");
-  assert.match(a.label(draw()), /Select all leaves out 6 \(open problem\), 7 \(couldn't be checked\), 2, 3 and 4 \(money or risk\), 5 \(stake not stated\)\./);
+  assert.match(a.label(draw()), /Select all leaves out 6 \(open problem\), 7 \(couldn't be checked\)\./);
+  const care = /Look at these before you approve: 2, 3 and 4 \(money or risk\), 5 \(stake not stated\)\./; assert.match(a.label(draw()), care);
   a.button(draw(), "Select all").props.onClick();
-  assert.deepEqual(g.ticked(), ["hero"]);
-  g.tick("price"); assert.deepEqual(g.ticked(), ["hero", "price"], "ticked by hand, it can be"); assert.ok(a.button(draw(), "Approve 2"));
+  assert.deepEqual(g.ticked(), ["hero", "price", "risk", "spend", "bare"]); assert.match(a.label(draw()), /1 to 5 selected/); assert.match(a.label(draw()), care, "still said beside Approve");
+  assert.deepEqual(g.sent(), [], "ticking sends nothing"); clock(t);
+  a.button(draw(), "Approve 5").props.onClick(); for (let i = 0; i < 6; i += 1) await settle(); await pass(t);
+  assert.deepEqual(g.sent().map(([key]) => key).sort(), ["bare", "hero", "price", "risk", "spend"]);
 });
 
 test("a ticked decision that changes is dropped, never approved as something else", async (t) => {
@@ -697,7 +700,11 @@ test("one approved by itself can still be undone after another is ticked and ope
 test("a review linked as a whole is every decision in it, so saving one never opens another", async (t) => {
   const g = await group(t, { keys: ["hero", "price", "footer"] }), { a } = g;
   const draw = await cards(a, "https://app.black4.ai/r/rv_bakery?v=1 and https://app.black4.ai/r/rv_bakery?v=1&item=price");
-  assert.match(a.label(draw()), /3 decisions 1 2 3/); assert.match(a.label(draw()), /leaves out 1 and 3 \(not linked by itself\)/);
+  assert.match(a.label(draw()), /3 decisions 1 2 3/); assert.doesNotMatch(a.label(draw()), /leaves out/);
+  const ticks = () => a.all(draw(), (node) => node.props?.role === "checkbox" && node.props["aria-checked"]).length;
+  a.button(draw(), "Select all").props.onClick(); assert.equal(ticks(), 3, "the ones only the whole review brought in too");
+  for (const box of a.all(draw(), (node) => node.props?.role === "checkbox")) box.props.onClick({ stopPropagation() {} });
+  assert.equal(ticks(), 0);
   clock(t); a.button(draw(), "Approve").props.onClick(); await pass(t);
   assert.deepEqual(g.sent(), [["hero", "approved"]]);
   assert.match(a.label(draw()), /2 of 3 left 1 2 3 .*Change the hero\? Approved by/); assert.equal(a.button(draw(), "Approve"), null, "nothing opens by itself");
@@ -712,9 +719,30 @@ test("a decision that changed since the message linked it is ticked by hand, and
   assert.match(a.label(draw()), /Select all leaves out 2 \(changed since this message\)/);
   a.button(draw(), "Select all").props.onClick(); assert.deepEqual(ticked(), ["1", "3"]);
   // Nothing Select all could take: the line never talks about a button that isn't there, ticked or not.
+  const old = await cards(a, [link("hero", 1), link("price", 1)].join(" "));
+  assert.equal(a.button(old(), "Select all"), null); assert.match(a.label(old()), /Decide one at a time: 1 and 2 \(changed since this message\)/); assert.doesNotMatch(a.label(old()), /Select all/);
+  // All of them money: they can still be taken together.
   const m = await group(t, { keys: ["hero", "price"], set: (by) => { for (const item of Object.values(by)) item.card.stake = { kind: "money", text: "About $400." }; } });
-  assert.equal(m.a.button(m.draw(), "Select all"), null); assert.match(m.a.label(m.draw()), /Decide one at a time: 1 and 2 \(money or risk\)/);
-  m.tick("hero"); assert.match(m.a.label(m.draw()), /Decide one at a time: 1 and 2/); assert.doesNotMatch(m.a.label(m.draw()), /Select all/);
+  m.a.button(m.draw(), "Select all").props.onClick(); assert.deepEqual(m.ticked(), ["hero", "price"]); assert.match(m.a.label(m.draw()), /before you approve: 1 and 2 \(money or risk\)/);
+});
+
+test("24 in one message, 19 with money or risk and five linked only through their review, are ticked together and sent only by Approve", async (t) => {
+  const keys = ["hero", "price", ...Array.from({ length: 22 }, (_, n) => `step${n + 3}`)], named = keys.slice(0, 19);
+  const g = await group(t, { keys, set: (by) => { for (const key of named) by[key].card.stake = { kind: key === "hero" ? "risk" : "money", text: "About $400." }; } }), { a } = g;
+  const draw = await cards(a, [...named.map((key) => `https://app.black4.ai/r/rv_bakery?v=1&item=${key}`), "https://app.black4.ai/r/rv_bakery?v=1"].join(" "));
+  assert.match(a.label(draw()), /24 decisions/); assert.match(a.label(draw()), /Look at these before you approve: 1 to 19 \(money or risk\)\./); assert.doesNotMatch(a.label(draw()), /leaves out|one at a time/);
+  a.button(draw(), "Select all").props.onClick();
+  clock(t); await pass(t);
+  assert.ok(a.button(draw(), "Approve 24")); assert.match(a.label(draw()), /1 to 24 selected/); assert.match(a.label(draw()), /1 to 19 \(money or risk\)/); assert.deepEqual(g.sent(), [], "Select all sends nothing");
+  a.button(draw(), "Approve 24").props.onClick(); for (let i = 0; i < 6; i += 1) await settle();
+  assert.deepEqual(g.sent(), [], "nor does Approve, until its Undo has passed"); await pass(t); await pass(t);
+  assert.deepEqual(g.sent().map(([key]) => key).sort(), [...keys].sort());
+});
+
+test("a message keeps every decision linked in its first 12 reviews", async (t) => {
+  const a = await app(t);
+  const many = a.registered.accessory.component({ message: { content: Array.from({ length: 14 }, (_, n) => `https://app.black4.ai/r/rv_${n}?v=1&item=a https://app.black4.ai/r/rv_${n}?v=1&item=b`).join(" ") }, open: () => true });
+  assert.equal(many.props.urls.length, 24); assert.ok(many.props.urls.every((url) => !/rv_1[23]\b/.test(url)));
 });
 
 test("one that changed while it was being saved says so by its number", async (t) => {
@@ -2113,7 +2141,8 @@ test("Select all uses the version of the explicit item link", async (t) => {
   const price = whole + "&item=price", current = whole + "&item=hero";
   for (const [label, links, expected] of [
     ["old item alone beside price", [price, LINK], ["price"]],
-    ["whole review alone beside price", [price, whole], ["price"]],
+    ["whole review alone beside price", [price, whole], ["price", "hero"]],
+    ["old whole review alone beside price", [price, LINK.split("&")[0]], ["price"]],
     ["old item and current whole review", [price, LINK, whole], ["price"]],
     ["current whole review before old item", [price, whole, LINK], ["price"]],
     ["explicit current item too", [price, LINK, whole, current], ["price", "hero"]],

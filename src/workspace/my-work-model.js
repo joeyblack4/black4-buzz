@@ -206,11 +206,13 @@ const MY_WORK_PUSH = 10;
 const MY_WORK_NUDGED_MS = 60 * 60 * 1000;
 const MY_WORK_NUDGE = "Please take the next safe step on this thread, or tell me the one decision you need from me. Normal Black 4 Review rules still apply.";
 
+/** Everyone in a channel. A direct conversation can list its people as participants instead. */
+const myWorkMembers = (channel) => [...new Set([...(channel?.members ?? []), ...(channel?.participants ?? [])])];
 /** The agents that can answer in a channel, by name. Buzz's own agent list says when one that runs on
  * this computer is stopped or being deleted. */
 export function myWorkAgentsIn(channel, profiles, { agents = [], running = [] } = {}) {
   const on = new Set(running.map((agent) => agent.pubkey)), off = new Set(agents.filter((agent) => agent.deleting || (agent.place === "here" && !on.has(agent.pubkey))).map((agent) => agent.pubkey));
-  return (channel?.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) }))
+  return myWorkMembers(channel).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) }))
     .filter(({ pubkey, profile }) => profile?.isAgent === true && !(profile.archived || profile.deleted || profile.removed) && profile.name && !profile.nameIsFallback && !off.has(pubkey))
     .map(({ pubkey, profile }) => ({ pubkey, name: profile.name })).sort((a, b) => a.name.localeCompare(b.name) || (a.pubkey < b.pubkey ? -1 : 1));
 }

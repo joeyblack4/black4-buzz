@@ -153,7 +153,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       if (!rosters.has(id)) {
         let channel, profiles; try { channel = live.channels?.get?.(id); profiles = live.profiles?.snapshot?.(); } catch {}
         rosters.set(id, !channel || channel.readOnly || channel.archived ? null : { agents: myWorkAgentsIn(channel, profiles, buzzAgents() ?? {}),
-          people: (channel.members ?? []).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) })).filter(({ profile }) => profile?.name && !profile.nameIsFallback).map(({ pubkey, profile }) => ({ pubkey, name: profile.name })) });
+          people: myWorkMembers(channel).map((pubkey) => ({ pubkey, profile: profiles?.get?.(pubkey) })).filter(({ profile }) => profile?.name && !profile.nameIsFallback).map(({ pubkey, profile }) => ({ pubkey, name: profile.name })) });
       }
       return rosters.get(id);
     };
@@ -170,12 +170,12 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
     const { picked: ticked, more } = state.view, chosen = [...pushable.values()].filter(({ item }) => ticked.has(item.id)).slice(0, MY_WORK_PUSH);
     const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; tick(); };
+    // Two jobs in one thread get one message, to the agent of the first.
+    const nudges = new Map();
+    for (const { item, agent } of chosen) { const key = myWorkKey(item.thread), nudge = nudges.get(key); if (nudge) nudge.ids.push(item.id); else nudges.set(key, { agent, thread: item.thread, ids: [item.id] }); }
     const push = () => {
       state.view.confirm = false; ticked.clear();
-      // Two jobs in one thread get one message.
-      const threads = new Map();
-      for (const { item, agent } of chosen) { const key = myWorkKey(item.thread); threads.set(key, { agent, thread: item.thread, ids: [...(threads.get(key)?.ids ?? []), item.id] }); }
-      for (const { agent, thread, ids } of threads.values()) void store.post(businessId, ids, { kind: "push", thread, text: `@${agent.name} ${MY_WORK_NUDGE}`, people: [agent.pubkey] }, buzzNow);
+      for (const { agent, thread, ids } of nudges.values()) void store.post(businessId, ids, { kind: "push", thread, text: `@${agent.name} ${MY_WORK_NUDGE}`, people: [agent.pubkey] }, buzzNow);
       tick();
     };
 
@@ -257,7 +257,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
         state.list.more ? ui.Note("Only the newest 200 are shown.") : null)),
       chosen.length ? state.view.confirm
-        ? h(ui.DecisionBar, { status: myWorkAsk(chosen.map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", onClick: push }, "Send"))
+        ? h(ui.DecisionBar, { status: myWorkAsk([...nudges.values()].map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", onClick: push }, "Send"))
         : h(ui.DecisionBar, { status: h(React.Fragment, null, `${chosen.length} selected`, chosen.length >= MY_WORK_PUSH ? h(React.Fragment, null, " ", ui.Caption(`Up to ${MY_WORK_PUSH} at a time`)) : null) },
           h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { ticked.clear(); tick(); } }, "Clear"), h(ui.Button, { size: "sm", onClick: () => { state.view.confirm = true; tick(); } }, "Push forward →")) : null);
   }

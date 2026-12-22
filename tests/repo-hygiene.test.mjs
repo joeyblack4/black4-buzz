@@ -23,7 +23,7 @@ test("Python bytecode is ignored and none of it is tracked", () => {
 });
 
 test("no plugin opens a page with window.open: Buzz ignores it, so the button does nothing", () => {
-  for (const name of ["black4", "staff", "subscriptions"]) {
+  for (const name of ["black4", "plugin-qa", "subscriptions"]) {
     const text = readFileSync(new URL(`../plugins/${name}/plugin.js`, import.meta.url), "utf8").replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, "");
     assert.doesNotMatch(text, /\b(?:window|globalThis)\.open\s*(?:\?\.)?\(/, `${name}: use openLink`);
   }

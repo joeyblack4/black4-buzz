@@ -18,7 +18,7 @@ const whoami = (message) => message.method === "tools/list"
 
 /** The plugin on a test host. `module` reuses a plugin module (one Buzz run)
  * across harnesses; `opens` scripts what navigation.open answers. */
-import { STAFF_HOSTS } from "../plugins/staff/plugin.js";
+import { STAFF_HOSTS } from "./staff-client.mjs";
 
 async function harness(t, { signedIn = false, polls = ["authorization_pending", "authorization_pending", "authorization_pending", "ok"], module, browser = true, opens = () => ({ status: "opened" }), owner, revision = "test", relay = true, navigation, authkit: sharedAuthkit, services = {} } = {}) {
   if (!globalThis.__b4device) deviceStorage(t);

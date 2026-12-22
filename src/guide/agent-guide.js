@@ -28,7 +28,7 @@ const AGENT_GUIDE_STEPS = Object.freeze([
     screen: "jobs",
     glyph: "clock",
     title: "Jobs",
-    body: "Recurring or ongoing work your agents handle.",
+    body: "Recurring or on-demand work your agents handle.",
   },
   {
     screen: "agents",
@@ -59,7 +59,7 @@ const AGENT_GUIDE_TONES = Object.freeze(["blue", "green", "amber", "purple", "bl
 // Labels alternate above and below the line, so neighbours never meet in a narrow window.
 const AGENT_GUIDE_FLOW = Object.freeze([
   { title: "Context & Goals", detail: "notes and targets", pack: "fuzzies-3", name: "Context & Goals", glyph: "edit", tone: "blue" },
-  { title: "Jobs & Agents", detail: "scheduled or ongoing", pack: "buzzies-1", name: "Jobs & Agents", glyph: "clock", tone: "amber", below: true },
+  { title: "Jobs & Agents", detail: "scheduled or on-demand", pack: "buzzies-1", name: "Jobs & Agents", glyph: "clock", tone: "amber", below: true },
   { title: "Reports", detail: "updates to read", pack: "fuzzies-7", name: "Reports", glyph: "inbox", tone: "green" },
   { title: "Reviews", detail: "you say yes", pack: "fuzzies-6", name: "Reviews", glyph: "check", tone: "purple", below: true },
 ]);
@@ -84,7 +84,7 @@ const AGENT_GUIDE_QUESTIONS = Object.freeze([
   },
   {
     question: "How do Context, Goals and Jobs fit together?",
-    answer: "Context holds the playbooks, notes and files your business works from. Goals name the outcomes you want to reach. Jobs are the recurring or ongoing work agents run using that Context to move those Goals forward.",
+    answer: "Context holds the playbooks, notes and files your business works from. Goals name the outcomes you want to reach. Jobs are the recurring or on-demand work agents run using that Context to move those Goals forward.",
   },
   {
     question: "If Sam asks my agent something, whose access does it use?",

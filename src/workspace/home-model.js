@@ -114,8 +114,16 @@ function workMissingSkills(job) {
   return (Array.isArray(job?.skills) ? job.skills : []).filter((skill) => skill?.state && skill.state !== "on");
 }
 
+/** The update a job is held up on: its newest one, when an agent asked something or hit a problem and nothing has
+ * been said since. Null once it is resolved, once anything newer is logged, or when the job is paused or done.
+ * Black 4 can't read the conversation itself, so a wait nobody logged isn't known here. */
+function workHeldUpOn(job) {
+  const latest = job?.latestUpdate;
+  return latest?.body && ["question", "blocker"].includes(latest.kind) && !latest.resolvedAt && !["paused", "done"].includes(job.status) ? latest : null;
+}
+
 function workNeedsAttention(job) {
-  return job?.waitingReviews > 0 || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
+  return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }
 
 function workCounts(data) {
@@ -234,7 +242,7 @@ function workAttention(data) {
   return items;
 }
 
-/** A goal's job health in a few words ("2 ongoing · 3 on time · 1 late"). */
+/** A goal's job health in a few words ("2 on-demand · 3 on time · 1 late"). */
 function workGoalSummary(goal) {
   const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [];
   const atWork = jobs.filter((job) => !["paused", "done"].includes(job.status)).length;
@@ -512,7 +520,7 @@ function workBriefSummary(job, max = 220) {
   return text.replace(/[\s,;:–—-]+$/, "").trim();
 }
 
-/** Jobs by kind, Ongoing then Recurring. The API still calls an ongoing job a "project". */
+/** Jobs by kind, On-demand then Recurring. The API calls an on-demand job a "project". */
 function workJobListGroups(data, filter = "all") {
   const all = workAllJobs(data);
   const keep = (job) => filter === "attention" ? workNeedsAttention(job)
@@ -543,7 +551,7 @@ function workJobListGroups(data, filter = "all") {
   const both = [...projects, ...recurring];
   return [
     { key: "attention", label: "Needs attention", jobs: both.filter(workNeedsAttention).sort(byHealth) },
-    { key: "projects", label: "Ongoing", jobs: projects.filter(working) },
+    { key: "projects", label: "On-demand", jobs: projects.filter(working) },
     { key: "recurring", label: "Recurring", jobs: recurring.filter(working) },
     { key: "rest", label: "Paused and finished", jobs: both.filter(atRest), folded: true },
   ].filter((group) => group.jobs.length);

@@ -543,9 +543,13 @@ opens the Black 4 Reviews website. Its source is `src/reviews/`, stamped into
 scope, so a fault there is one line in **Settings → Black 4** and never stops the
 MCP connection or the agent tools.
 
-Every pending `/r/...` Review link renders an inline decision card by default
-(1–2 pending start expanded and 3+ start collapsed). Once a review is decided,
-shelved, or superseded, its inline card disappears and the link still opens
+In chat, one pending decision opens on its own. Two or more share one
+numbered card with checkboxes, whether the message links a whole Review
+or lists the decisions individually. A link to a specific item includes only
+that item. **Select all** checks eligible decisions. Choose **Approve** or
+**Reject** separately. Reports keep their own cards.
+
+Once every decision is resolved, the card disappears and the links still open
 Reviews. Append `card=0` to show only the clickable link. After a decision,
 the plugin can notify the verified review agent in the original thread. When
 the publisher runs on Black 4 cloud or hardware, the thread reply names the

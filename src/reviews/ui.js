@@ -650,7 +650,7 @@ function reviewScreens(React, store, bridge) {
   /** Buzz-native decision card rendered inside a chat message for pending
    * decisions only: already-approved, rejected, changes-requested, shelved, or
    * superseded items render nothing in chat (their inline link chip still opens
-   * Reviews on click). 1–2 pending cards start expanded; 3+ start collapsed.
+   * Reviews on click). Multiple pending decisions share a numbered group.
    * A collapsed card opens beside the chat (`openBeside`); Full view goes
    * straight to the page (Joey, 2026-12-15). */
   /** `grouped`: it is one of a message's decisions, under their card. `bar`: "picking" while some of them are ticked, so

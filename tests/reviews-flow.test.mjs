@@ -621,11 +621,12 @@ test("one decision is one card, however many links a message has to it", async (
 });
 
 /** Several decisions in one message, each with its job: what is ticked, and what was sent. */
-async function group(t, { keys = ["hero", "price", "footer", "hours"], problems = { sw_ok: [] }, set = () => {}, ...options } = {}) {
+async function group(t, { whole = false, keys = ["hero", "price", "footer", "hours"], problems = { sw_ok: [] }, set = () => {}, ...options } = {}) {
   const a = await app(t, { stateful: true, tool: jobsWith(problems), ...options }), [hero] = a.reviews.review.items;
   a.reviews.review.items = keys.map((key) => ({ ...structuredClone(hero), key, title: `Change ${key}`, card: { ...structuredClone(hero.card), question: `Change the ${key}?` }, job: { jobId: "sw_ok", jobName: "Menu refresh" } }));
   set(Object.fromEntries(a.reviews.review.items.map((item) => [item.key, item])));
-  const draw = await cards(a, keys.map((key) => `https://app.black4.ai/r/rv_bakery?v=1&item=${key}`).join(" "));
+  const draw = await cards(a, whole ? "https://app.black4.ai/r/rv_bakery?v=1&card=1"
+    : keys.map((key) => `https://app.black4.ai/r/rv_bakery?v=1&item=${key}`).join(" "));
   const boxes = () => a.all(draw(), (node) => node.props?.role === "checkbox"), box = (key) => boxes().find((node) => node.props["aria-label"].includes(`the ${key}?`));
   const number = (n) => a.find(draw(), (node) => node.type === "button" && String(node.props["aria-label"] ?? "").startsWith(`${n}: `));
   return { a, draw, box, number, boxes: () => boxes().map((node) => node.props["aria-label"].replace(/^Select /, "")), ticked: () => boxes().filter((node) => node.props["aria-checked"]).map((node) => node.props["aria-label"].match(/the (\w+)\?/)[1]),
@@ -695,6 +696,38 @@ test("one approved by itself can still be undone after another is ticked and ope
   assert.match(a.label(draw()), /Change the price\?/); assert.match(a.label(draw()), /1: Approving in 8 s Change the hero\? Undo/); assert.equal(g.count("Undo"), 1);
   t.mock.timers.tick(3000); assert.match(a.label(draw()), /1: Approving in 5 s/);
   a.button(draw(), "Undo").props.onClick(); await pass(t); assert.deepEqual(g.sent(), []); assert.deepEqual(g.ticked(), ["price"], "what was ticked stays ticked");
+});
+
+test("one link to a review with two pending decisions starts with the same boxes as two item links", async (t) => {
+  const keys = ["hero", "price"];
+  const single = await group(t, { keys, whole: true }), separate = await group(t, { keys });
+  assert.equal(single.boxes().length, 2);
+  assert.deepEqual(single.boxes(), separate.boxes());
+  assert.deepEqual(single.ticked(), []);
+  assert.equal(single.count("Select all"), 1);
+  assert.ok(single.a.button(single.draw(), OPEN_TOGETHER));
+});
+
+test("one review link with three decisions supports Select all and Undo without approving on selection", async (t) => {
+  const keys = ["hero", "price", "footer"];
+  const g = await group(t, { keys, whole: true }), { a, draw } = g;
+  assert.match(a.label(draw()), /3 decisions 1 2 3/);
+  clock(t);
+  a.button(draw(), "Select all").props.onClick();
+  assert.deepEqual(g.ticked(), keys);
+  await pass(t);
+  assert.deepEqual(g.sent(), []);
+  a.button(draw(), "Approve 3").props.onClick();
+  await settle();
+  a.button(draw(), "Undo").props.onClick();
+  await pass(t);
+  assert.deepEqual(g.sent(), []);
+  g.tick("price");
+  g.tick("footer");
+  a.button(draw(), "Approve 2").props.onClick();
+  await settle();
+  await pass(t);
+  assert.deepEqual(g.sent(), [["price", "approved"], ["footer", "approved"]]);
 });
 
 test("a review linked as a whole is every decision in it, so saving one never opens another", async (t) => {

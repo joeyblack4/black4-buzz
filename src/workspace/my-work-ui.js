@@ -3,9 +3,46 @@
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, feedsHere = () => true,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
+
+  /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
+  function MyWorkSettings({ businessId, state, pinned, titleOf, close }) {
+    const [query, setQuery] = React.useState("");
+    const act = store.actions(businessId), settings = store.settingsOf(state), muted = settings.buzz?.mutedChannels ?? [];
+    let known = []; try { known = session()?.channels?.list?.()?.channels ?? []; } catch {}
+    const channels = myWorkChannels(known, muted), off = channels.filter((channel) => !channel.on).length;
+    const wanted = query.trim().toLowerCase(), shown = channels.filter((channel) => !wanted || channel.name.toLowerCase().includes(wanted));
+    // Channels this Buzz can't show, in another community or left since, keep their choice.
+    const flip = (id, on) => act.settings({ buzz: { ...settings.buzz, mutedChannels: on ? muted.filter((other) => other !== id) : [...new Set([...muted, id])] } });
+    const mode = settings.pinned?.mode ?? "check_in";
+    return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Work settings", navigation: h(ui.BackButton, { label: "Work", onClick: close }) }) },
+      h(ui.PanelBody, { narrow: true },
+        ui.Caption("Changes save as you make them, and follow you to your other computers."),
+        state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
+        h(ui.Section, { title: "What feeds Work" },
+          h(ui.Group, null,
+            h(ui.Row, { title: "Buzz mentions and direct messages", description: "Always on. They stay here after you read them, until you reply or mark them done." }),
+            h(ui.Row, { title: "Reviews and job alerts", description: "Always on. Reviews waiting for your decision, and your jobs that have stopped moving." })),
+          !feedsHere() ? ui.Note("Mentions in this Buzz community don't go to this business's Work. To choose its channels, open the business's own community.")
+            : !channels.length ? ui.Note("Buzz hasn't loaded your channels yet.")
+            : h(ui.Disclosure, { title: "Channels", summary: off ? `${off} of ${channels.length} off` : `All ${channels.length} on` }, h(ui.Stack, { gap: 2 },
+              ui.Note("Turning one off stops new mentions from there. What's already in Work stays."),
+              channels.length > 8 ? h(ui.SearchField, { label: "Find a channel", placeholder: "Find a channel", value: query, onChange: setQuery }) : null,
+              shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
+                : ui.Note("No channel by that name.")))),
+        h(ui.Section, { title: "Pinned threads and jobs" },
+          h(ui.ChoiceCards, { label: "What happens to pinned items", value: mode, onChange: (next) => act.settings({ pinned: { ...settings.pinned, mode: next } }),
+            options: [{ id: "check_in", title: MY_WORK_MODES.check_in, description: "An agent asks where it stands in the thread." }, { id: "next_step", title: MY_WORK_MODES.next_step, description: "An agent does the next piece of work each day." }] }),
+          ui.Note("The daily run isn't built yet, so no agent acts on this today. Your choice shows on each pinned item."),
+          pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
+            trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
+              options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null),
+        h(ui.Section, { title: "Clearing" },
+          h(ui.Group, null, h(ui.SwitchRow, { label: "Clear items by themselves", description: "When you've replied or the Review is decided. Pinned items stay.", checked: settings.done?.autoClear !== false,
+            onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) })))));
+  }
 
   function MyWorkView({ businessId }) {
     useFeed();
@@ -32,11 +69,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
     const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
-    const shown = myWorkFilter(groups, filter), pinnedIds = groups.pinned.map((item) => item.id);
+    const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null, atOf = (item) => myWorkAt(item, wordsOf(item)?.live);
+    const shown = myWorkFilter(myWorkSort(groups, filter.sort, atOf), filter), pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
     /** Who a direct conversation is with. */
     const peopleIn = (id) => { try { const known = session()?.profiles?.snapshot?.(); return (session()?.channels?.get?.(id)?.participants ?? []).filter((key) => key !== viewer()).map((key) => known?.get?.(key)?.name).filter(Boolean).join(", "); } catch { return ""; } };
-    const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null;
     const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? [`Direct message`, peopleIn(item.thread.channelId) || wordsOf(item)?.live?.name].filter(Boolean).join(" with ")
       : item.thread && channelName(item.thread.channelId) ? `Thread in ${channelName(item.thread.channelId)}` : "Buzz thread");
     const away = (item) => !!item.thread?.communityOrigin && workspaceHost(item.thread.communityOrigin) !== workspaceHost(origin);
@@ -54,12 +91,14 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
+    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, titleOf, close: () => { state.view.settings = false; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     const card = (item) => {
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
-      const mode = row?.pinnedMode === "default" || !row ? state.list.settings?.pinned?.mode : row.pinnedMode;
-      const chips = [row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
+      const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
+      const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
+      const chips = [ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
         row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null, item.job ? { label: "Job", title: item.job.name } : null,
         ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
@@ -97,13 +136,15 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const pill = (value, label) => ({ value, label: `${label} ${counts[value]}` });
 
     return h(React.Fragment, null,
-      h(ui.Toolbar, { flush: true, trailing: h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }) },
+      h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
+        h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
         h(ui.Pill, { label: "Goal", value: filter.goal, options: [{ id: "", label: "All goals" }, ...shown.goals], onChange: (goal) => set({ goal }) }),
-        h(ui.Pill, { label: "Job", value: filter.job, options: [{ id: "", label: "All jobs" }, ...shown.jobs], onChange: (job) => set({ job }) })),
+        h(ui.Pill, { label: "Job", value: filter.job, options: [{ id: "", label: "All jobs" }, ...shown.jobs], onChange: (job) => set({ job }) }),
+        h(ui.Pill, { label: "Sort", value: filter.sort, options: [{ id: "newest", label: "Newest first" }, { id: "oldest", label: "Oldest first" }], onChange: (sort) => set({ sort }) })),
       h(ui.PanelBody, { place: state.view.place }, h(ui.Stack, { gap: 4 },
         state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
         state.undo ? h(ui.ContextBox, { label: "Done" }, ui.Note(`“${state.undo.title}” is done. It comes back only if something new happens.`),
@@ -111,7 +152,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         list("Pinned", shown.pinned), list("Waiting on you", shown.waiting, "attention"), list("Should be moving", shown.moving),
         any ? null : h(ui.EmptyState, { title: counts.all ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
           description: counts.all ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
-          action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => setFilter({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
+          action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
         state.list.more ? ui.Note("Only the newest 200 are shown.") : null)));
   }
   return { MyWorkView };

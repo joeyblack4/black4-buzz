@@ -40,8 +40,10 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   let revision = 0, turn = 0;
   const listeners = new Set(), states = new Map(), feeds = new Map(), queues = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  /** The person's settings, with what they just changed on top until Black 4 has it. */
+  const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), sent: new Map(), view: { filter: { status: "all", goal: "", job: "" }, place: { top: 0 } } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), sent: new Map(), changing: null, saving: 0, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 } } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -96,7 +98,29 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       } finally { emit(); }
     });
   };
+  /** Saves the sections given, each one whole. Reads in between don't undo what is on screen. */
+  const saveSettings = (businessId, sections) => {
+    const state = stateOf(businessId);
+    if (!state.list) return Promise.resolve(false);
+    state.changing = { ...state.changing, ...sections }; state.saving += 1; state.notice = null;
+    emit();
+    return queued(businessId, async () => {
+      let saved = false;
+      try {
+        const { settings } = await ask("save_my_work_settings", { businessId, settings: sections }) ?? {};
+        if (!settings) throw new Error("Black 4 couldn't read your Work settings.");
+        state.list = { ...state.list, settings }; saved = true;
+      } catch (error) { state.notice = myWorkProblem(error); }
+      state.saving -= 1;
+      // After a refusal the screen goes back to what Black 4 has.
+      if (!state.saving) state.changing = null;
+      emit();
+      if (saved) feeds.get(businessId)?.poke();
+      return saved;
+    });
+  };
   const actions = (businessId) => ({
+    settings: (sections) => saveSettings(businessId, sections),
     done: (row, title) => change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => other.id !== row.id), done: { id: row.id, title } }),
     undo: () => { const last = stateOf(businessId).undo; return last ? change(businessId, { action: "undo", id: last.id }) : Promise.resolve(false); },
     dismiss: () => { stateOf(businessId).undo = null; stateOf(businessId).notice = null; emit(); },
@@ -160,7 +184,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const { session, origin, viewer } = feed.buzz(), state = stateOf(businessId);
     if (!state.list) await load(businessId);
     if (!state.list || feed.closed) return;
-    const queue = feed.queue(), at = new Date(now()).toISOString(), muted = new Set(state.list.settings?.buzz?.mutedChannels ?? []);
+    const queue = feed.queue(), at = new Date(now()).toISOString(), muted = new Set(settingsOf(state)?.buzz?.mutedChannels ?? []);
     let mentions = [];
     if (session && origin) {
       const channels = new Map((session.channels?.list?.()?.channels ?? []).map((channel) => [channel.id, channel]));
@@ -181,17 +205,19 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   const follow = (businessId, sources) => {
     let feed = feeds.get(businessId);
     if (!feed) {
-      feed = { ...sources, users: 0, closed: false, cancel: null, running: null, again: false, ranAt: -Infinity, off: [] };
-      feed.poke = () => {
-        if (feed.closed || feed.cancel) return;
+      feed = { ...sources, users: 0, closed: false, cancel: null, running: null, again: false, soon: false, ranAt: -Infinity, off: [] };
+      // `soon`: the person asked, so it doesn't wait its turn.
+      feed.poke = (soon = false) => {
+        if (feed.closed || (feed.cancel && !soon)) return;
+        feed.cancel?.();
         feed.cancel = later(() => {
           feed.cancel = null;
-          if (feed.running) { feed.again = true; return; }
+          if (feed.running) { feed.again = true; feed.soon ||= soon; return; }
           feed.ranAt = now();
-          feed.running = collect(businessId, feed).catch(() => {}).finally(() => { feed.running = null; if (feed.again) { feed.again = false; feed.poke(); } });
-        }, Math.max(settleMs, feed.ranAt + MY_WORK_GAP_MS - now()));
+          feed.running = collect(businessId, feed).catch(() => {}).finally(() => { feed.running = null; if (feed.again) { const next = feed.soon; feed.again = feed.soon = false; feed.poke(next); } });
+        }, soon ? 0 : Math.max(settleMs, feed.ranAt + MY_WORK_GAP_MS - now()));
       };
-      feed.off = sources.watch(feed.poke);
+      feed.off = sources.watch(() => feed.poke());
       feeds.set(businessId, feed);
       feed.poke();
     }
@@ -205,6 +231,6 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       for (const off of feed.off) { try { off?.(); } catch {} }
     };
   };
-  const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(); };
-  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, load, sync, follow, refresh, actions };
+  const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
+  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions };
 }

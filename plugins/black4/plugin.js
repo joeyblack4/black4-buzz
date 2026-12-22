@@ -39789,6 +39789,22 @@ export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {
     goals: choices((item) => item.goal && { id: item.goal.path, label: item.goal.title }), jobs: choices((item) => item.job && { id: item.job.id, label: item.job.name }) };
 }
 
+/** When something last happened on an item: the last message in its thread, what is open on it, or its job. */
+export function myWorkAt(item, live = null) {
+  const open = item.row?.sources.filter((source) => source.open).map((source) => source.at) ?? [];
+  const times = open.length || live?.at ? open : item.job ? [item.job.latestUpdate?.createdAt, item.job.nextStep?.at, item.job.updatedAt, item.job.createdAt] : [item.row?.updatedAt];
+  return Math.max(live?.at ?? 0, ...times.map((at) => Date.parse(at) || 0));
+}
+/** Waiting and Moving by when something last happened. Pinned keeps the person's own order. */
+export function myWorkSort(groups, sort, atOf) {
+  const way = sort === "oldest" ? 1 : -1, by = (list) => [...list].sort((a, b) => way * (atOf(a) - atOf(b)));
+  return { ...groups, waiting: by(groups.waiting), moving: by(groups.moving) };
+}
+
+/** The channels a person can turn on and off for Work, by name. Direct messages always count. */
+export const myWorkChannels = (channels, muted = []) => (channels ?? []).filter((channel) => channel?.id && channel.name && channel.channelType !== "dm" && !channel.archived)
+  .map((channel) => ({ id: channel.id, name: `#${String(channel.name).replace(/^#/, "")}`, on: !muted.includes(channel.id) })).sort((a, b) => a.name.localeCompare(b.name));
+
 /** The pinned order with `id` moved one step, or dropped just before `before`; null when nothing moves. */
 export function myWorkMove(ids, id, to) {
   const from = ids.indexOf(id);
@@ -39841,8 +39857,10 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   let revision = 0, turn = 0;
   const listeners = new Set(), states = new Map(), feeds = new Map(), queues = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
+  /** The person's settings, with what they just changed on top until Black 4 has it. */
+  const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), sent: new Map(), view: { filter: { status: "all", goal: "", job: "" }, place: { top: 0 } } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), sent: new Map(), changing: null, saving: 0, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 } } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -39897,7 +39915,29 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       } finally { emit(); }
     });
   };
+  /** Saves the sections given, each one whole. Reads in between don't undo what is on screen. */
+  const saveSettings = (businessId, sections) => {
+    const state = stateOf(businessId);
+    if (!state.list) return Promise.resolve(false);
+    state.changing = { ...state.changing, ...sections }; state.saving += 1; state.notice = null;
+    emit();
+    return queued(businessId, async () => {
+      let saved = false;
+      try {
+        const { settings } = await ask("save_my_work_settings", { businessId, settings: sections }) ?? {};
+        if (!settings) throw new Error("Black 4 couldn't read your Work settings.");
+        state.list = { ...state.list, settings }; saved = true;
+      } catch (error) { state.notice = myWorkProblem(error); }
+      state.saving -= 1;
+      // After a refusal the screen goes back to what Black 4 has.
+      if (!state.saving) state.changing = null;
+      emit();
+      if (saved) feeds.get(businessId)?.poke();
+      return saved;
+    });
+  };
   const actions = (businessId) => ({
+    settings: (sections) => saveSettings(businessId, sections),
     done: (row, title) => change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => other.id !== row.id), done: { id: row.id, title } }),
     undo: () => { const last = stateOf(businessId).undo; return last ? change(businessId, { action: "undo", id: last.id }) : Promise.resolve(false); },
     dismiss: () => { stateOf(businessId).undo = null; stateOf(businessId).notice = null; emit(); },
@@ -39961,7 +40001,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const { session, origin, viewer } = feed.buzz(), state = stateOf(businessId);
     if (!state.list) await load(businessId);
     if (!state.list || feed.closed) return;
-    const queue = feed.queue(), at = new Date(now()).toISOString(), muted = new Set(state.list.settings?.buzz?.mutedChannels ?? []);
+    const queue = feed.queue(), at = new Date(now()).toISOString(), muted = new Set(settingsOf(state)?.buzz?.mutedChannels ?? []);
     let mentions = [];
     if (session && origin) {
       const channels = new Map((session.channels?.list?.()?.channels ?? []).map((channel) => [channel.id, channel]));
@@ -39982,17 +40022,19 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   const follow = (businessId, sources) => {
     let feed = feeds.get(businessId);
     if (!feed) {
-      feed = { ...sources, users: 0, closed: false, cancel: null, running: null, again: false, ranAt: -Infinity, off: [] };
-      feed.poke = () => {
-        if (feed.closed || feed.cancel) return;
+      feed = { ...sources, users: 0, closed: false, cancel: null, running: null, again: false, soon: false, ranAt: -Infinity, off: [] };
+      // `soon`: the person asked, so it doesn't wait its turn.
+      feed.poke = (soon = false) => {
+        if (feed.closed || (feed.cancel && !soon)) return;
+        feed.cancel?.();
         feed.cancel = later(() => {
           feed.cancel = null;
-          if (feed.running) { feed.again = true; return; }
+          if (feed.running) { feed.again = true; feed.soon ||= soon; return; }
           feed.ranAt = now();
-          feed.running = collect(businessId, feed).catch(() => {}).finally(() => { feed.running = null; if (feed.again) { feed.again = false; feed.poke(); } });
-        }, Math.max(settleMs, feed.ranAt + MY_WORK_GAP_MS - now()));
+          feed.running = collect(businessId, feed).catch(() => {}).finally(() => { feed.running = null; if (feed.again) { const next = feed.soon; feed.again = feed.soon = false; feed.poke(next); } });
+        }, soon ? 0 : Math.max(settleMs, feed.ranAt + MY_WORK_GAP_MS - now()));
       };
-      feed.off = sources.watch(feed.poke);
+      feed.off = sources.watch(() => feed.poke());
       feeds.set(businessId, feed);
       feed.poke();
     }
@@ -40006,8 +40048,8 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       for (const off of feed.off) { try { off?.(); } catch {} }
     };
   };
-  const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(); };
-  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, load, sync, follow, refresh, actions };
+  const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
+  return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions };
 }
 
 // ---- Black 4 Work: the panel that stays open beside the thread it opened ----
@@ -40015,9 +40057,46 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null, feedsHere = () => true,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
+
+  /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
+  function MyWorkSettings({ businessId, state, pinned, titleOf, close }) {
+    const [query, setQuery] = React.useState("");
+    const act = store.actions(businessId), settings = store.settingsOf(state), muted = settings.buzz?.mutedChannels ?? [];
+    let known = []; try { known = session()?.channels?.list?.()?.channels ?? []; } catch {}
+    const channels = myWorkChannels(known, muted), off = channels.filter((channel) => !channel.on).length;
+    const wanted = query.trim().toLowerCase(), shown = channels.filter((channel) => !wanted || channel.name.toLowerCase().includes(wanted));
+    // Channels this Buzz can't show, in another community or left since, keep their choice.
+    const flip = (id, on) => act.settings({ buzz: { ...settings.buzz, mutedChannels: on ? muted.filter((other) => other !== id) : [...new Set([...muted, id])] } });
+    const mode = settings.pinned?.mode ?? "check_in";
+    return h(ui.Subview, { header: h(ui.PanelHeader, { title: "Work settings", navigation: h(ui.BackButton, { label: "Work", onClick: close }) }) },
+      h(ui.PanelBody, { narrow: true },
+        ui.Caption("Changes save as you make them, and follow you to your other computers."),
+        state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
+        h(ui.Section, { title: "What feeds Work" },
+          h(ui.Group, null,
+            h(ui.Row, { title: "Buzz mentions and direct messages", description: "Always on. They stay here after you read them, until you reply or mark them done." }),
+            h(ui.Row, { title: "Reviews and job alerts", description: "Always on. Reviews waiting for your decision, and your jobs that have stopped moving." })),
+          !feedsHere() ? ui.Note("Mentions in this Buzz community don't go to this business's Work. To choose its channels, open the business's own community.")
+            : !channels.length ? ui.Note("Buzz hasn't loaded your channels yet.")
+            : h(ui.Disclosure, { title: "Channels", summary: off ? `${off} of ${channels.length} off` : `All ${channels.length} on` }, h(ui.Stack, { gap: 2 },
+              ui.Note("Turning one off stops new mentions from there. What's already in Work stays."),
+              channels.length > 8 ? h(ui.SearchField, { label: "Find a channel", placeholder: "Find a channel", value: query, onChange: setQuery }) : null,
+              shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
+                : ui.Note("No channel by that name.")))),
+        h(ui.Section, { title: "Pinned threads and jobs" },
+          h(ui.ChoiceCards, { label: "What happens to pinned items", value: mode, onChange: (next) => act.settings({ pinned: { ...settings.pinned, mode: next } }),
+            options: [{ id: "check_in", title: MY_WORK_MODES.check_in, description: "An agent asks where it stands in the thread." }, { id: "next_step", title: MY_WORK_MODES.next_step, description: "An agent does the next piece of work each day." }] }),
+          ui.Note("The daily run isn't built yet, so no agent acts on this today. Your choice shows on each pinned item."),
+          pinned.length ? h(ui.Group, null, ...pinned.map((item) => h(ui.Row, { key: item.id, title: titleOf(item), description: item.job ? "Job" : "Thread",
+            trailing: h(ui.Popup, { label: `Daily choice for ${titleOf(item)}`, value: item.row.pinnedMode ?? "default", onChange: (next) => act.mode(item.row, next),
+              options: [{ id: "default", label: `Same as above` }, ...Object.entries(MY_WORK_MODES).map(([id, label]) => ({ id, label }))] }) }))) : null),
+        h(ui.Section, { title: "Clearing" },
+          h(ui.Group, null, h(ui.SwitchRow, { label: "Clear items by themselves", description: "When you've replied or the Review is decided. Pinned items stay.", checked: settings.done?.autoClear !== false,
+            onCheckedChange: (autoClear) => act.settings({ done: { ...settings.done, autoClear } }) })))));
+  }
 
   function MyWorkView({ businessId }) {
     useFeed();
@@ -40044,11 +40123,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
     const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
-    const shown = myWorkFilter(groups, filter), pinnedIds = groups.pinned.map((item) => item.id);
+    const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null, atOf = (item) => myWorkAt(item, wordsOf(item)?.live);
+    const shown = myWorkFilter(myWorkSort(groups, filter.sort, atOf), filter), pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
     /** Who a direct conversation is with. */
     const peopleIn = (id) => { try { const known = session()?.profiles?.snapshot?.(); return (session()?.channels?.get?.(id)?.participants ?? []).filter((key) => key !== viewer()).map((key) => known?.get?.(key)?.name).filter(Boolean).join(", "); } catch { return ""; } };
-    const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null;
     const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? [`Direct message`, peopleIn(item.thread.channelId) || wordsOf(item)?.live?.name].filter(Boolean).join(" with ")
       : item.thread && channelName(item.thread.channelId) ? `Thread in ${channelName(item.thread.channelId)}` : "Buzz thread");
     const away = (item) => !!item.thread?.communityOrigin && workspaceHost(item.thread.communityOrigin) !== workspaceHost(origin);
@@ -40066,12 +40145,14 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
+    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, titleOf, close: () => { state.view.settings = false; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     const card = (item) => {
       const { row } = item, title = titleOf(item), pinned = row?.pin != null, at = pinnedIds.indexOf(item.id);
-      const mode = row?.pinnedMode === "default" || !row ? state.list.settings?.pinned?.mode : row.pinnedMode;
-      const chips = [row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
+      const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
+      const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
+      const chips = [ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
         row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null, item.job ? { label: "Job", title: item.job.name } : null,
         ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
@@ -40109,13 +40190,15 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const pill = (value, label) => ({ value, label: `${label} ${counts[value]}` });
 
     return h(React.Fragment, null,
-      h(ui.Toolbar, { flush: true, trailing: h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }) },
+      h(ui.Toolbar, { flush: true, trailing: h(React.Fragment, null, h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }),
+        h(ui.IconButton, { label: "Work settings", glyph: "settings", onClick: () => { state.view.settings = true; tick(); } })) },
         ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
         h(ui.Pill, { label: "Goal", value: filter.goal, options: [{ id: "", label: "All goals" }, ...shown.goals], onChange: (goal) => set({ goal }) }),
-        h(ui.Pill, { label: "Job", value: filter.job, options: [{ id: "", label: "All jobs" }, ...shown.jobs], onChange: (job) => set({ job }) })),
+        h(ui.Pill, { label: "Job", value: filter.job, options: [{ id: "", label: "All jobs" }, ...shown.jobs], onChange: (job) => set({ job }) }),
+        h(ui.Pill, { label: "Sort", value: filter.sort, options: [{ id: "newest", label: "Newest first" }, { id: "oldest", label: "Oldest first" }], onChange: (sort) => set({ sort }) })),
       h(ui.PanelBody, { place: state.view.place }, h(ui.Stack, { gap: 4 },
         state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
         state.undo ? h(ui.ContextBox, { label: "Done" }, ui.Note(`“${state.undo.title}” is done. It comes back only if something new happens.`),
@@ -40123,7 +40206,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         list("Pinned", shown.pinned), list("Waiting on you", shown.waiting, "attention"), list("Should be moving", shown.moving),
         any ? null : h(ui.EmptyState, { title: counts.all ? "Nothing here with these filters" : "Nothing is waiting on you", frame: "none",
           description: counts.all ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
-          action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => setFilter({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
+          action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
         state.list.more ? ui.Note("Only the newest 200 are shown.") : null)));
   }
   return { MyWorkView };
@@ -40975,6 +41058,7 @@ export function installWorkspace(ctx, options) {
   }
   /** Keeps Work's list fed while the sidebar or the panel draws it. A community's mentions go to the business it belongs
    * to; Black 4's own shared community has none mapped, so there they go to Black 4's own list. */
+  const myWorkFeeds = (s) => workspaceHost(s.origin) === "black4.communities.buzz.xyz" ? s.current.businessId === "business-black4" : workspaceThreadOrigin(s) === s.origin;
   function useMyWork(s) {
     const { businessId } = s.current, { myWork } = resources(s), sees = workspaceCanSee(s.account, businessId, "work");
     const reviewQueue = options.getReviews?.()?.store;
@@ -40983,12 +41067,11 @@ export function installWorkspace(ctx, options) {
       if (!sees) return undefined;
       const relay = () => ctx.relay?.snapshot?.();
       const here = () => { const now = relay(); return scope.valid(s) && workspaceHost(now?.origin) === workspaceHost(s.origin) ? now : null; };
-      const home = workspaceHost(s.origin) === "black4.communities.buzz.xyz" ? "business-black4" : null;
       if (reviewQueue && !reviewQueue.scopedQueue({ businessId })) void reviewQueue.readScoped({ businessId }).catch(() => {});
       return myWork.follow(businessId, {
         buzz: () => { const now = here(); return { session: now?.session, origin: now ? s.origin : null, viewer: now?.viewer }; },
         queue: () => reviewQueue?.scopedQueue({ businessId }) ?? null,
-        pings: () => home ? businessId === home : workspaceThreadOrigin(s) === s.origin,
+        pings: () => myWorkFeeds(s),
         watch: (poke) => [myWorkInbox(() => here()?.session, ctx.relay?.subscribe, poke), reviewQueue?.subscribe(poke)],
       });
     }, [businessId, sees, s]);
@@ -41153,7 +41236,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          origin: s.origin, session, feedsHere: () => myWorkFeeds(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
           openThread: ({ communityOrigin, channelId, rootId }) => {

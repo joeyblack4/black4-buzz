@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { drawn } from "./drawn.mjs";
-import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkChannels, myWorkAt, myWorkSort, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
 writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
@@ -16,7 +16,7 @@ const hex = (c) => c.repeat(64), origin = "wss://larkfield.example", viewer = he
 const thread = (rootId = hex("a"), channelId = "sales") => ({ communityOrigin: origin, channelId, rootId });
 const source = (kind, ref, over = {}) => ({ kind, ref, at, open: true, private: false, url: null, ...over });
 const row = (id, over = {}) => ({ id, thread: thread(), title: null, goalPath: null, jobId: null, pin: null, pinnedMode: "default", statusLine: null, nextStep: null, state: "waiting", proactive: false, sources: [source("mention", hex("1"))], updatedAt: at, ...over });
-const settings = { buzz: { mutedChannels: [] }, pinned: { mode: "check_in" } };
+const settings = { buzz: { mutedChannels: [] }, pulse: { tools: [], everyMinutes: 60 }, routes: [], pinned: { on: false, mode: "check_in", hour: 8, timezone: "America/Los_Angeles" }, runner: { jobId: null }, sharing: { teammates: false }, done: { autoClear: true, offerNote: true } };
 const inboxItem = (over = {}) => ({ id: "i", channelId: "sales", rootId: hex("a"), messageId: hex("1"), latestMessageId: hex("2"), authorId: hex("b"), unreadCount: 0,
   messages: [{ id: hex("1"), createdAt: seconds, mentioned: true }, { id: hex("2"), createdAt: seconds + 5, mentioned: false }], ...over });
 const queue = (items, count = items.length) => ({ kind: "black4_review_queue", businesses: [{ businessId: "larkfield", decisions: count }],
@@ -140,6 +140,12 @@ function rig(rows, { fail = {}, session, reviews = null } = {}) {
   const calls = [], timers = [], waits = [];
   const answer = { rows, more: false, settings };
   const store = myWorkStore(async (name, args) => { calls.push([name, structuredClone(args)]); if (fail[name]) throw fail[name];
+    if (name === "save_my_work_settings") {
+      // As Black 4 does: each section sent is whole, and the others stay.
+      for (const [section, value] of Object.entries(args.settings)) assert.deepEqual(Object.keys(value).sort(), Object.keys(settings[section]).sort(), `${section} is sent whole`);
+      answer.settings = { ...answer.settings, ...args.settings };
+      return structuredClone({ settings: answer.settings });
+    }
     if (args.change?.action === "done") answer.rows = answer.rows.filter((one) => one.id !== args.change.id);
     return structuredClone(answer); }, { now: () => now, later: (fn, ms) => { timers.push(fn); waits.push(ms); return () => {}; } });
   const run = async () => { while (timers.length) { timers.shift()(); await tick(); } };
@@ -307,4 +313,88 @@ test("opening a thread draws the panel again with the same filter and place", as
   const again = await screen(store).page.settle();
   assert.equal(pill(again).props["aria-pressed"], true);
   assert.equal(store.stateOf("larkfield").view.place.top, 480);
+});
+
+const toggle = async (page, label) => { const nodes = await page.settle(), hit = nodes.find((node) => node.props?.role === "switch" && node.props["aria-label"] === label); assert.ok(hit, `a ${label} switch`); hit.props.onClick(); await tick(); };
+const withChannels = { ...buzz([]), channels: { list: () => ({ channels: [{ id: "sales", name: "sales", channelType: "stream" }, { id: "ads", name: "ads", channelType: "stream" }, { id: "dm1", name: "Sam", channelType: "dm" }] }), get: () => ({ name: "sales" }) } };
+
+test("the channels to pick from leave out direct messages", () => {
+  assert.deepEqual(myWorkChannels(withChannels.channels.list().channels, ["sales"]), [{ id: "ads", name: "#ads", on: true }, { id: "sales", name: "#sales", on: false }]);
+});
+
+test("a channel turned off in Settings stops feeding Work, and one this Buzz can't show keeps its choice", async () => {
+  const { store, named, run, follow } = rig([row("r")], { session: withChannels });
+  await store.load("larkfield");
+  await store.actions("larkfield").settings({ buzz: { mutedChannels: ["elsewhere"] } });
+  const { page } = screen(store, { session: () => withChannels });
+  await page.click("Work settings"); await page.expand("Channels");
+  await toggle(page, "#sales");
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { buzz: { mutedChannels: ["elsewhere", "sales"] } });
+  follow(); await run();
+  assert.deepEqual(named("sync_my_work").flatMap((args) => args.seen), []);
+  await toggle(page, "#sales"); await run();
+  assert.deepEqual(named("save_my_work_settings").at(-1).settings, { buzz: { mutedChannels: ["elsewhere"] } });
+  assert.equal(named("sync_my_work").flatMap((args) => args.seen).length, 1, "back on, it feeds Work again");
+});
+
+test("the pinned default and one item's own choice save, and the pinned row says so", async () => {
+  const { store, named } = rig([row("p", { title: "Spring prices", pin: 0 })]);
+  await store.load("larkfield");
+  const { page } = screen(store);
+  await page.click("Work settings"); await page.pick("Auto next step"); await tick();
+  assert.deepEqual(named("save_my_work_settings")[0].settings, { pinned: { on: false, mode: "next_step", hour: 8, timezone: "America/Los_Angeles" } });
+  assert.match(await page.text(), /The daily run isn't built yet/);
+  await page.choose("Daily choice for Spring prices", "Daily check-in"); await tick();
+  assert.deepEqual(named("change_my_work")[0].change, { action: "mode", id: "p", pinnedMode: "check_in" });
+  await page.click("Work");
+  assert.match(await page.text(), /Auto next step/);
+});
+
+test("two quick changes both land, and a refusal goes back to what Black 4 has and says why", async () => {
+  const { store, named } = rig([row("r")]);
+  await store.load("larkfield");
+  const act = store.actions("larkfield"), state = store.stateOf("larkfield");
+  const first = act.settings({ buzz: { mutedChannels: ["sales"] } }), read = store.load("larkfield"), second = act.settings({ done: { autoClear: false, offerNote: true } });
+  assert.deepEqual([store.settingsOf(state).buzz.mutedChannels, store.settingsOf(state).done.autoClear], [["sales"], false], "on screen at once");
+  await Promise.all([first, read, second]);
+  assert.deepEqual([state.list.settings.buzz.mutedChannels, state.list.settings.done.autoClear, state.changing], [["sales"], false, null]);
+  assert.equal(named("save_my_work_settings").length, 2);
+  const bad = rig([row("r")], { fail: { save_my_work_settings: new Error("Black 4 is away") } });
+  await bad.store.load("larkfield");
+  const { page } = screen(bad.store);
+  await page.click("Work settings"); await toggle(page, "Clear items by themselves");
+  assert.match(await page.text(), /Black 4 is away/);
+  assert.equal(bad.store.settingsOf(bad.store.stateOf("larkfield")).done.autoClear, true);
+});
+
+test("Settings stays open when the panel is drawn again, and says when this community feeds another list", async () => {
+  const { store } = rig([row("r", { title: "Spring prices" })]);
+  await store.load("larkfield");
+  await screen(store).page.click("Work settings");
+  const again = screen(store, { feedsHere: () => false }).page, text = await again.text();
+  assert.match(text, /What feeds Work/); assert.match(text, /don't go to this business's Work/);
+  await again.click("Work");
+  assert.match(await again.text(), /Spring prices/);
+});
+
+test("Refresh reads the threads at once", async () => {
+  const { store, waits, run, follow } = rig([row("r")], { session: buzz([]) });
+  follow(); await run();
+  await store.refresh("larkfield"); await run();
+  assert.deepEqual(waits, [1500, 0]);
+});
+
+test("newest first goes by the last message in the thread, and pins keep their own order", async () => {
+  const early = "2026-12-20T10:00:00.000Z", rows = [row("p2", { title: "Second pin", pin: 1, thread: thread(hex("c")) }), row("p1", { title: "First pin", pin: 0, thread: thread(hex("d")), sources: [source("mention", hex("5"), { at: early })] }),
+    row("new", { title: "Asked today", thread: thread(hex("e")) }), row("busy", { title: "Asked before, busy now", sources: [source("mention", hex("6"), { at: early })] }), row("old", { title: "Asked before", thread: thread(hex("8")), sources: [source("mention", hex("7"), { at: early })] })];
+  const groups = myWorkGroups({ rows, now }), live = (item) => item.id === "busy" ? { at: Date.parse(at) + 1000 } : null;
+  const ids = (sort) => { const out = myWorkSort(groups, sort, (item) => myWorkAt(item, live(item))); return [out.pinned, out.waiting].map((list) => list.map((item) => item.id)); };
+  assert.deepEqual(ids("newest"), [["p1", "p2"], ["busy", "new", "old"]]);
+  assert.deepEqual(ids("oldest"), [["p1", "p2"], ["old", "new", "busy"]]);
+  const { store } = rig(rows); await store.load("larkfield");
+  const { page } = screen(store);
+  const order = async () => { const text = await page.text(); return ["First pin", "Second pin", "Asked today", "Asked before |"].map((title) => text.indexOf(title)); };
+  const first = await order(); assert.ok(first.every((place) => place >= 0) && first[2] < first[3]);
+  await page.choose("Sort", "Oldest first");
+  const next = await order(); assert.ok(next[0] < next[1] && next[3] < next[2] && next[1] < next[3]);
 });

@@ -73,8 +73,9 @@ export function myWorkLine(row, { live = null, job = null, now = Date.now() } = 
   const next = jobsSanitizeLine(row?.nextStep || job?.nextStep?.text, 200);
   const said = live?.text ? `${live.name ? `${live.name}: ` : ""}${jobsSanitizeLine(live.text, 200)}` : "";
   const stands = said || jobsSanitizeLine(row?.statusLine, 200) || (job ? jobsWhyAttention(job, now) || jobsSanitizeLine(job.latestUpdate?.body, 200) : "");
-  const review = row?.sources?.some((source) => source.open && source.kind === "review");
-  const what = next || (review ? "decide the Review" : row?.sources?.some((source) => source.open) ? "reply" : "");
+  // Several Reviews on one thread can belong to different jobs, so no one job's next step speaks for them.
+  const reviews = row?.sources?.filter((source) => source.open && source.kind === "review").length ?? 0;
+  const what = (reviews > 1 && !row?.nextStep ? `decide ${reviews} Reviews` : next) || (reviews ? "decide the Review" : row?.sources?.some((source) => source.open) ? "reply" : "");
   return [stands, what ? `Next: ${what}` : ""].filter(Boolean).join(" · ") || MY_WORK_NO_NEXT;
 }
 

@@ -39661,6 +39661,8 @@ const MY_WORK_HEX = /^[0-9a-f]{64}$/;
 const MY_WORK_BATCH = 100;
 /** A project job nobody has touched for this long should be moving. */
 const MY_WORK_QUIET_MS = 3 * 24 * 60 * 60 * 1000;
+/** One direct conversation. */
+const MY_WORK_DM = "dm:";
 const MY_WORK_NO_NEXT = "No next step recorded yet. Open the thread or ask an agent.";
 const MY_WORK_TOOL_WORDS = Object.freeze({ slack: "Slack", gmail: "Gmail", clickup: "ClickUp", hubspot: "HubSpot" });
 const MY_WORK_OWN = new Set(["mention", "reply", "review", "job"]);
@@ -39673,7 +39675,7 @@ const myWorkKey = (thread) => thread ? `${thread.channelId}:${thread.rootId}` : 
 const myWorkWhole = (thread) => thread.rootId === thread.channelId;
 const myWorkIso = (seconds) => new Date(seconds * 1000).toISOString();
 
-/** What Buzz's Activity shows waiting on the person: every mention, and every message in a direct one, whether or not
+/** What Buzz's Activity shows waiting on the person: every mention, and each direct conversation once, whether or not
  * it has been read. Muted channels show only their mentions, as in Activity. */
 export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), muted = new Set() } = {}) {
   const out = [];
@@ -39683,13 +39685,14 @@ export function myWorkMentions(inbox, { origin, viewer, channels = new Map(), mu
     const channel = channels.get(item.channelId), dm = channel?.channelType === "dm";
     const rootId = dm && !item.threadOnly ? item.channelId : item.rootId ?? item.messageId;
     if (!rootId) continue;
-    for (const message of Array.isArray(item.messages) ? item.messages : []) {
-      if (!MY_WORK_HEX.test(message?.id) || !Number.isFinite(message.createdAt)) continue;
+    const messages = (Array.isArray(item.messages) ? item.messages : []).filter((message) => MY_WORK_HEX.test(message?.id) && Number.isFinite(message.createdAt));
+    // A direct conversation waits once, on its latest message, however many came before it.
+    const waiting = dm ? messages.sort((x, y) => y.createdAt - x.createdAt || (y.id > x.id ? 1 : -1)).slice(0, 1) : messages.filter((message) => message.mentioned);
+    for (const message of waiting) {
       // The inbox names one author, so only that one can be told from the person's own message.
       if (message.id === item.latestMessageId && item.authorId === viewer) continue;
-      if (!dm && !message.mentioned) continue;
       out.push({ thread: { communityOrigin: origin, channelId: item.channelId, rootId }, title: null, goalPath: null, jobId: null,
-        kind: dm ? "reply" : "mention", ref: message.id, activity: message.id, at: myWorkIso(message.createdAt) });
+        kind: dm ? "reply" : "mention", ref: dm ? `${MY_WORK_DM}${rootId}` : message.id, activity: message.id, at: myWorkIso(message.createdAt) });
     }
   }
   return out;
@@ -39711,6 +39714,8 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
   const waiting = new Set(listed.map((entry) => `${entry.assetId}/${entry.key}`));
   return rows.flatMap((row) => row.sources.filter((source) => source.open).flatMap((source) => {
     if (source.kind === "review") return whole && !waiting.has(source.ref) ? [{ kind: source.kind, ref: source.ref, at }] : [];
+    // The first version kept every direct message by itself.
+    if (source.kind === "reply" && !source.ref.startsWith(MY_WORK_DM)) return [{ kind: source.kind, ref: source.ref, at }];
     const said = ["mention", "reply"].includes(source.kind) && row.thread ? answered.get(myWorkKey(row.thread)) : null;
     return said && said >= Date.parse(source.at) ? [{ kind: source.kind, ref: source.ref, at: new Date(said).toISOString() }] : [];
   }));
@@ -39718,7 +39723,8 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
 
 /** "2 open · 1 review" */
 export function myWorkCounts(row) {
-  const open = row.sources.filter((source) => source.open), reviews = open.filter((source) => source.kind === "review").length, asks = open.length - reviews;
+  // A direct conversation is one thing waiting, and its title already says so.
+  const open = row.sources.filter((source) => source.open && source.kind !== "reply"), reviews = open.filter((source) => source.kind === "review").length, asks = open.length - reviews;
   return [asks ? `${asks} open` : "", reviews ? `${reviews} ${reviews === 1 ? "review" : "reviews"}` : ""].filter(Boolean).join(" · ");
 }
 
@@ -39727,8 +39733,9 @@ export function myWorkLine(row, { live = null, job = null, now = Date.now() } = 
   const next = jobsSanitizeLine(row?.nextStep || job?.nextStep?.text, 200);
   const said = live?.text ? `${live.name ? `${live.name}: ` : ""}${jobsSanitizeLine(live.text, 200)}` : "";
   const stands = said || jobsSanitizeLine(row?.statusLine, 200) || (job ? jobsWhyAttention(job, now) || jobsSanitizeLine(job.latestUpdate?.body, 200) : "");
-  const review = row?.sources?.some((source) => source.open && source.kind === "review");
-  const what = next || (review ? "decide the Review" : row?.sources?.some((source) => source.open) ? "reply" : "");
+  // Several Reviews on one thread can belong to different jobs, so no one job's next step speaks for them.
+  const reviews = row?.sources?.filter((source) => source.open && source.kind === "review").length ?? 0;
+  const what = (reviews > 1 && !row?.nextStep ? `decide ${reviews} Reviews` : next) || (reviews ? "decide the Review" : row?.sources?.some((source) => source.open) ? "reply" : "");
   return [stands, what ? `Next: ${what}` : ""].filter(Boolean).join(" · ") || MY_WORK_NO_NEXT;
 }
 
@@ -39800,8 +39807,12 @@ const MY_WORK_SETTLE_MS = 1500;
 const MY_WORK_GAP_MS = 15_000;
 /** An open panel reads the list again this often, for what was changed on another computer. */
 const MY_WORK_EVERY_MS = 60_000;
-/** How many threads this Buzz reads the words of at once. */
-const MY_WORK_READ = 40;
+/** How many threads one pass reads for the first time. The rest follow on the next. */
+const MY_WORK_READ = 60;
+/** Buzz refuses a read with more filters than this. */
+const MY_WORK_FILTERS = 4;
+/** The most messages one catch-up read brings; a full one may have missed some. */
+const MY_WORK_CATCH_UP = 500;
 
 function myWorkProblem(error) {
   const code = error?.serverCode ?? error?.code, text = workErrorText(error);
@@ -39831,7 +39842,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   const listeners = new Set(), states = new Map(), feeds = new Map(), queues = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), places: new Map(), sent: new Map() });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), sent: new Map(), view: { filter: { status: "all", goal: "", job: "" }, place: { top: 0 } } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -39906,25 +39917,45 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const events = await session.readRemote([{ kinds: [9], ids: missing, limit: missing.length }]);
     for (const event of events) { const at = place(event); if (at) state.places.set(event.id, { communityOrigin: origin, channelId: at.channel, rootId: at.root }); }
   };
-  /** The words of each open thread, and when the person last wrote in it. */
-  const readWords = async (state, session, origin, viewer) => {
-    const answered = new Map(), threads = (state.list?.rows ?? []).map((row) => row.thread).filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin)).slice(0, MY_WORK_READ);
-    if (!threads.length || !session?.readRemote) return answered;
-    const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
-    const roots = threads.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId);
-    const [opening, latest, own] = await Promise.all([roots.length ? session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }]) : [],
-      session.readRemote(threads.map((thread) => about(thread))), viewer ? session.readRemote(threads.map((thread) => about(thread, { authors: [viewer] }))) : []]);
-    await Promise.resolve(session.profiles?.ensure?.([...new Set([...latest, ...opening].map((event) => event.pubkey))])).catch(() => {});
-    const said = workLiveReplies([...latest], session), first = new Map(opening.map((event) => [event.id, event]));
-    for (const thread of threads) {
-      const key = myWorkKey(thread), inIt = (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
-        && (myWorkWhole(thread) || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId));
-      const reply = myWorkWhole(thread) ? workLiveReplies(latest.filter(inIt), session).values().next().value : said.get(key);
-      const opened = first.get(thread.rootId);
-      state.words.set(key, { title: jobsSanitizeLine(opened?.content, 100), live: reply ?? null });
-      for (const event of own) if (event.pubkey === viewer && inIt(event)) answered.set(key, Math.max(answered.get(key) ?? 0, event.created_at * 1000));
+  /** The words of each open thread, and when the person last wrote in it. A thread is read by itself once; after that one
+   * read brings everything new in all of them. What Buzz couldn't read is asked for again on the next pass. */
+  const readWords = async (state, session, origin, viewer, open) => {
+    const threads = (state.list?.rows ?? []).map((row) => row.thread).filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin));
+    if (!threads.length || !session?.readRemote) return;
+    let untitled = false;
+    const began = now(), inIt = (thread) => (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
+      && (myWorkWhole(thread) || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId));
+    const hear = async (some, events, titles = new Map()) => {
+      await Promise.resolve(session.profiles?.ensure?.([...new Set([...events.map((event) => event.pubkey), ...some.filter(myWorkWhole).flatMap((thread) => session.channels?.get?.(thread.channelId)?.participants ?? [])])])).catch(() => {});
+      for (const thread of some) {
+        const key = myWorkKey(thread), said = events.filter(inIt(thread)), was = state.words.get(key);
+        const last = said.reduce((best, event) => !best || event.created_at > best.created_at || (event.created_at === best.created_at && event.id > best.id) ? event : best, null);
+        const live = last ? workLiveReplies([last], session).values().next().value ?? null : null;
+        state.words.set(key, { title: titles.get(thread.rootId) ?? was?.title ?? "", live: live && !(was?.live?.at > live.at) ? live : was?.live ?? null, stale: untitled });
+        for (const event of said) if (viewer && event.pubkey === viewer) state.answered.set(key, Math.max(state.answered.get(key) ?? 0, event.created_at * 1000));
+      }
+    };
+    let failed = false, known = threads.filter((thread) => state.words.get(myWorkKey(thread))?.stale === false);
+    if (known.length) {
+      try {
+        const news = await session.readRemote([{ kinds: [9], "#h": [...new Set(known.map((thread) => thread.channelId))], since: Math.max(0, Math.floor(state.heardAt / 1000) - 60), limit: MY_WORK_CATCH_UP }]);
+        if (news.length >= MY_WORK_CATCH_UP) { for (const words of state.words.values()) words.stale = true; known = []; }
+        else { await hear(known, news); state.heardAt = began; }
+      } catch { failed = true; }
     }
-    return answered;
+    const first = threads.filter((thread) => !known.includes(thread)).slice(0, MY_WORK_READ), pairs = [];
+    if (!known.length) state.heardAt = began;
+    for (let at = 0; at < first.length; at += MY_WORK_FILTERS / 2) pairs.push(first.slice(at, at + MY_WORK_FILTERS / 2));
+    const roots = first.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), titles = new Map();
+    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, jobsSanitizeLine(event.content, 100)); } catch { failed = untitled = true; }
+    const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
+    for (let at = 0; at < pairs.length && open(); at += 3) {
+      await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {
+        try { await hear(pair, [...await session.readRemote(pair.flatMap((thread) => [about(thread), ...(viewer ? [about(thread, { authors: [viewer] })] : [])]))], titles); } catch { failed = true; }
+      }));
+      emit();
+    }
+    state.unheard = failed;
   };
   const collect = async (businessId, feed) => {
     const { session, origin, viewer } = feed.buzz(), state = stateOf(businessId);
@@ -39941,9 +39972,9 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
     }
     await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
-    const answered = session && origin ? await readWords(state, session, origin, viewer).catch(() => new Map()) : new Map();
+    if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
-    const closed = myWorkClosed(state.list.rows, { queue, businessId, answered, at });
+    const closed = myWorkClosed(state.list.rows, { queue, businessId, answered: state.answered, at });
     if (closed.length) await sync(businessId, [], closed); else emit();
   };
   /** Keeps a business's list fed while anything draws it. `buzz()` is the session on screen, `queue()` its Reviews,
@@ -39984,7 +40015,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -39993,7 +40024,6 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const version = () => store.version();
     React.useSyncExternalStore(store.subscribe, version, version);
     const [, tick] = React.useReducer ? React.useReducer((n) => n + 1, 0) : [0, () => {}];
-    const [filter, setFilter] = React.useState({ status: "all", goal: "", job: "" });
     const [picked, setPicked] = React.useState(null);
     const [problem, setProblem] = React.useState(null);
     const [drag, setDrag] = React.useState(null);
@@ -40008,14 +40038,18 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     }, [businessId]);
 
     const state = store.stateOf(businessId), act = store.actions(businessId);
+    // Opening a thread draws this panel again, so the filters and the place in the list are kept outside it.
+    const { filter } = state.view, setFilter = (next) => { state.view = { filter: next, place: { top: 0 } }; tick(); };
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
     const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
     const shown = myWorkFilter(groups, filter), pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
+    /** Who a direct conversation is with. */
+    const peopleIn = (id) => { try { const known = session()?.profiles?.snapshot?.(); return (session()?.channels?.get?.(id)?.participants ?? []).filter((key) => key !== viewer()).map((key) => known?.get?.(key)?.name).filter(Boolean).join(", "); } catch { return ""; } };
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null;
-    const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? `Direct message${wordsOf(item)?.live?.name ? ` with ${wordsOf(item).live.name}` : ""}`
+    const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? [`Direct message`, peopleIn(item.thread.channelId) || wordsOf(item)?.live?.name].filter(Boolean).join(" with ")
       : item.thread && channelName(item.thread.channelId) ? `Thread in ${channelName(item.thread.channelId)}` : "Buzz thread");
     const away = (item) => !!item.thread?.communityOrigin && workspaceHost(item.thread.communityOrigin) !== workspaceHost(origin);
 
@@ -40043,8 +40077,8 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob(item.job.id) }] : []),
-        ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin to top", onSelect: () => act.pin(row) }]
-          : [{ label: "Pin to top", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
+        ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
+          : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
         ...(pinned ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") },
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
         ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
@@ -40076,13 +40110,13 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }) },
-        ui.Caption(state.error ? `Couldn't update. ${state.error}` : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
+        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
         h(ui.Pill, { label: "Goal", value: filter.goal, options: [{ id: "", label: "All goals" }, ...shown.goals], onChange: (goal) => set({ goal }) }),
         h(ui.Pill, { label: "Job", value: filter.job, options: [{ id: "", label: "All jobs" }, ...shown.jobs], onChange: (job) => set({ job }) })),
-      h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
+      h(ui.PanelBody, { place: state.view.place }, h(ui.Stack, { gap: 4 },
         state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
         state.undo ? h(ui.ContextBox, { label: "Done" }, ui.Note(`“${state.undo.title}” is done. It comes back only if something new happens.`),
           h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => act.undo() }, "Undo"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,
@@ -41119,7 +41153,7 @@ export function installWorkspace(ctx, options) {
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
-          origin: s.origin, session, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          origin: s.origin, session, viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
           openThread: ({ communityOrigin, channelId, rootId }) => {

@@ -3,7 +3,7 @@
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
 const myWorkHostName = (origin) => { const host = workspaceHost(origin).split(".")[0] ?? ""; return host ? host.charAt(0).toUpperCase() + host.slice(1) : "another community"; };
 
-function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal,
+function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshReviews = () => {}, origin, originOf = () => origin, session = () => undefined, openThread, openReview, openJob, openExternal, viewer = () => null,
   active = () => null, subscribeActive = () => () => {} } = {}) {
   const h = React.createElement, ui = buzzUi(React);
 
@@ -12,7 +12,6 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const version = () => store.version();
     React.useSyncExternalStore(store.subscribe, version, version);
     const [, tick] = React.useReducer ? React.useReducer((n) => n + 1, 0) : [0, () => {}];
-    const [filter, setFilter] = React.useState({ status: "all", goal: "", job: "" });
     const [picked, setPicked] = React.useState(null);
     const [problem, setProblem] = React.useState(null);
     const [drag, setDrag] = React.useState(null);
@@ -27,14 +26,18 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     }, [businessId]);
 
     const state = store.stateOf(businessId), act = store.actions(businessId);
+    // Opening a thread draws this panel again, so the filters and the place in the list are kept outside it.
+    const { filter } = state.view, setFilter = (next) => { state.view = { filter: next, place: { top: 0 } }; tick(); };
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
     const groups = myWorkGroups({ rows: state.list.rows, data: goalsStore.goals(businessId)?.data, originOf });
     const shown = myWorkFilter(groups, filter), pinnedIds = groups.pinned.map((item) => item.id);
     const channelName = (id) => { let channel; try { channel = session()?.channels?.get?.(id); } catch {} return channel?.channelType === "dm" ? null : channel?.name ? `#${String(channel.name).replace(/^#/, "")}` : null; };
+    /** Who a direct conversation is with. */
+    const peopleIn = (id) => { try { const known = session()?.profiles?.snapshot?.(); return (session()?.channels?.get?.(id)?.participants ?? []).filter((key) => key !== viewer()).map((key) => known?.get?.(key)?.name).filter(Boolean).join(", "); } catch { return ""; } };
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null;
-    const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? `Direct message${wordsOf(item)?.live?.name ? ` with ${wordsOf(item).live.name}` : ""}`
+    const titleOf = (item) => item.title || wordsOf(item)?.title || (item.thread && myWorkWhole(item.thread) ? [`Direct message`, peopleIn(item.thread.channelId) || wordsOf(item)?.live?.name].filter(Boolean).join(" with ")
       : item.thread && channelName(item.thread.channelId) ? `Thread in ${channelName(item.thread.channelId)}` : "Buzz thread");
     const away = (item) => !!item.thread?.communityOrigin && workspaceHost(item.thread.communityOrigin) !== workspaceHost(origin);
 
@@ -62,8 +65,8 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob(item.job.id) }] : []),
-        ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin to top", onSelect: () => act.pin(row) }]
-          : [{ label: "Pin to top", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
+        ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
+          : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
         ...(pinned ? [{ label: mode === "next_step" ? "Switch to daily check-in" : "Switch to auto next step", onSelect: () => act.mode(row, mode === "next_step" ? "check_in" : "next_step") },
           { label: "Move up (⌥↑)", disabled: at === 0, onSelect: () => move(item, -1) }, { label: "Move down (⌥↓)", disabled: at === pinnedIds.length - 1, onSelect: () => move(item, 1) }] : []),
         ...(row ? [{ label: "Mark done", onSelect: () => act.done(row, title) }] : [])];
@@ -95,13 +98,13 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     return h(React.Fragment, null,
       h(ui.Toolbar, { flush: true, trailing: h(ui.IconButton, { label: "Refresh Work", glyph: "refresh", onClick: () => { setProblem(null); void Promise.resolve(refreshReviews()).catch(() => {}); void goalsStore.loadGoals(businessId, { force: true }).catch(() => {}); void store.refresh(businessId); } }) },
-        ui.Caption(state.error ? `Couldn't update. ${state.error}` : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
+        ui.Caption(state.error ? `Couldn't update. ${state.error}` : state.unheard ? "Couldn't read some threads in Buzz. Trying again soon." : `Buzz and Reviews, updated ${workAgo(new Date(state.readAt).toISOString()) ?? "just now"}`)),
       h(ui.Toolbar, null,
         h(ui.FilterPills, { label: "Show", value: filter.status, onChange: (status) => set({ status }),
           items: [pill("all", "All"), pill("waiting", "Waiting"), pill("moving", "Moving"), ...(counts.proactive || filter.status === "proactive" ? [pill("proactive", "Proactive")] : [])] }),
         h(ui.Pill, { label: "Goal", value: filter.goal, options: [{ id: "", label: "All goals" }, ...shown.goals], onChange: (goal) => set({ goal }) }),
         h(ui.Pill, { label: "Job", value: filter.job, options: [{ id: "", label: "All jobs" }, ...shown.jobs], onChange: (job) => set({ job }) })),
-      h(ui.PanelBody, null, h(ui.Stack, { gap: 4 },
+      h(ui.PanelBody, { place: state.view.place }, h(ui.Stack, { gap: 4 },
         state.notice ? h(ui.Notice, { title: "That didn't save" }, state.notice) : null,
         state.undo ? h(ui.ContextBox, { label: "Done" }, ui.Note(`“${state.undo.title}” is done. It comes back only if something new happens.`),
           h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "outline", onClick: () => act.undo() }, "Undo"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => act.dismiss() }, "Dismiss"))) : null,

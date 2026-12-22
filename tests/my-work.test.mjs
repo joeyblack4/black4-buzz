@@ -31,8 +31,8 @@ test("a mention is kept after it is read, and nothing said in it goes to Black 4
 test("a direct message waits as one conversation; the person's own last word doesn't, and a muted channel shows only mentions", () => {
   const channels = new Map([["dm", { id: "dm", channelType: "dm" }]]);
   const dm = inboxItem({ channelId: "dm", rootId: undefined });
-  assert.deepEqual(myWorkMentions({ items: [dm] }, { origin, viewer, channels }).map((item) => [item.kind, item.thread.rootId]), [["reply", "dm"], ["reply", "dm"]]);
-  assert.deepEqual(myWorkMentions({ items: [{ ...dm, authorId: viewer }] }, { origin, viewer, channels }).map((item) => item.ref), [hex("1")]);
+  assert.deepEqual(myWorkMentions({ items: [dm] }, { origin, viewer, channels }).map((item) => [item.kind, item.ref, item.activity]), [["reply", "dm:dm", hex("2")]], "once, on its latest message");
+  assert.deepEqual(myWorkMentions({ items: [{ ...dm, authorId: viewer }] }, { origin, viewer, channels }), []);
   assert.deepEqual(myWorkMentions({ items: [inboxItem()] }, { origin, viewer, muted: new Set(["sales"]) }), []);
 });
 
@@ -57,6 +57,11 @@ test("two questions and a Review on one thread are one row with counts", () => {
   const one = row("r", { sources: [source("mention", hex("1")), source("mention", hex("2")), source("review", "rv/x"), source("mention", hex("3"), { open: false }), source("hubspot", "d", { open: false })] });
   assert.equal(myWorkCounts(one), "2 open · 1 review");
   assert.deepEqual(myWorkTools(one), ["HubSpot"]);
+});
+
+test("several Reviews on one thread aren't given one job's next step", () => {
+  const two = row("r", { sources: [source("review", "rv0/a"), source("review", "rv1/b")] });
+  assert.equal(myWorkLine(two, { job: { id: "j", kind: "project", status: "active", nextStep: { text: "Pick the cover photo", at } } }).split("Next: ")[1], "decide 2 Reviews");
 });
 
 test("the second line reads the thread first, then what a pulse said, then the job", () => {
@@ -144,8 +149,10 @@ function rig(rows, { fail = {}, session, reviews = null } = {}) {
 }
 const event = (id, pubkey, created_at, content, tags) => ({ kind: 9, id, pubkey, created_at, content, tags });
 const buzz = (events) => ({ unread: { inbox: () => ({ items: [inboxItem()] }) }, channels: { list: () => ({ channels: [] }), get: () => ({ name: "sales" }) }, profiles: { ensure: async () => {}, snapshot: () => new Map([[hex("b"), { name: "Sam" }]]) },
-  readRemote: async (filters) => events.filter((one) => filters.some((filter) => (!filter.ids || filter.ids.includes(one.id)) && (!filter.authors || filter.authors.includes(one.pubkey))
-    && (!filter["#e"] || one.tags.some((tag) => tag[0] === "e" && filter["#e"].includes(tag[1]))))) });
+  // As Buzz does: no more than 4 filters, and each brings its newest first, up to its limit.
+  readRemote: async (filters) => { assert.ok(filters.length >= 1 && filters.length <= 4, "A read needs 1–4 filters"); return [...new Set(filters.flatMap((filter) => events.filter((one) => (!filter.ids || filter.ids.includes(one.id)) && (!filter.authors || filter.authors.includes(one.pubkey))
+    && (!filter["#h"] || one.tags.some((tag) => tag[0] === "h" && filter["#h"].includes(tag[1]))) && (!filter.since || one.created_at >= filter.since)
+    && (!filter["#e"] || one.tags.some((tag) => tag[0] === "e" && filter["#e"].includes(tag[1])))).sort((a, b) => b.created_at - a.created_at).slice(0, filter.limit)))]; } });
 const inThread = [["h", "sales"], ["e", hex("a"), "", "root"]];
 
 test("Black 4 is told of each mention once, and that it was answered once the person writes back", async () => {
@@ -199,7 +206,7 @@ test("pinning a stalled job keeps the community its thread is in", async () => {
   const stalled = { unlinkedJobs: [job("quiet", { sourceThreadUrl: `buzz://message?channel=ops&id=${hex("c")}` })] };
   const { page } = screen(store, { originOf: () => "wss://brook.example", goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: stalled }) } });
   assert.match(await page.text(), /↗ Opens in Brook/);
-  const menu = (await page.settle()).find((node) => node.props?.role === "menuitem" && JSON.stringify(node.props.children).includes("Pin to top"));
+  const menu = (await page.settle()).find((node) => node.props?.role === "menuitem" && JSON.stringify(node.props.children).includes("Pin"));
   menu.props.onClick(); await tick();
   assert.deepEqual(named("change_my_work")[0].change.thread, { communityOrigin: "wss://brook.example", channelId: "ops", rootId: hex("c") });
 });
@@ -235,4 +242,69 @@ test("every row of the menu is a page and a side panel Buzz will open, and Work 
     scope?.dispose?.();
   }
   assert.ok(asked.includes("get_my_work") || asked.includes("sync_my_work"));
+});
+
+test("a long list still says what each thread is about, and clears the ones already answered", async () => {
+  const id = (n, kind) => `${kind}${n.toString(16).padStart(4, "0")}`.padEnd(64, "0"), many = Array.from({ length: 50 }, (_, n) => n);
+  const rows = many.map((n) => row(`r${n}`, { thread: thread(id(n, "a")), sources: [source("mention", id(n, "b"))] }));
+  const inIt = (n) => [["h", "sales"], ["e", id(n, "a"), "", "root"]];
+  const events = many.flatMap((n) => [event(id(n, "a"), hex("b"), seconds - 60, `Topic ${n}`, [["h", "sales"]]), event(id(n, "b"), hex("b"), seconds, `Question ${n}`, inIt(n)),
+    ...(n < 20 ? [event(id(n, "c"), viewer, seconds + 30, "Answered", inIt(n))] : [])]);
+  const session = buzz(events), reads = [], { store, named, run, follow, poke } = rig(rows, { session: { ...session, unread: { inbox: () => ({ items: [] }) }, readRemote: (filters) => { reads.push(filters); return session.readRemote(filters); } } });
+  follow(); await run(); await tick(200);
+  const state = store.stateOf("larkfield");
+  assert.equal(state.words.size, 50);
+  assert.deepEqual([...state.words.values()].map((words) => words.title), many.map((n) => `Topic ${n}`));
+  assert.equal(state.words.get(`sales:${id(30, "a")}`).live.text, "Question 30");
+  assert.equal(state.unheard, false);
+  assert.equal(named("sync_my_work").at(-1).closed.length, 20, "the 20 answered ones clear");
+  const before = reads.length;
+  events.push(event(id(30, "d"), viewer, now / 1000 + 5, "Done", inIt(30)));
+  poke(); await run(); await tick(60);
+  assert.equal(reads.length - before, 1, "after that, one read brings what is new in all of them");
+  assert.ok(named("sync_my_work").at(-1).closed.some((item) => item.ref === id(30, "b")));
+});
+
+test("when Buzz can't read the threads, the panel says so and asks again", async () => {
+  const events = [event(hex("a"), hex("b"), seconds - 60, "Spring prices", [["h", "sales"]])], session = buzz(events);
+  let down = true;
+  const { store, run, follow, poke } = rig([row("r")], { session: { ...session, readRemote: async (filters) => { if (down) throw new Error("Relay is disconnected"); return session.readRemote(filters); } } });
+  follow(); await run(); await tick();
+  assert.match(await screen(store).page.text(), /Couldn't read some threads in Buzz/);
+  down = false; poke(); await run(); await tick();
+  assert.match(await screen(store).page.text(), /Spring prices/);
+});
+
+test("a direct conversation says who it is with and what they last said, with no count of messages", async () => {
+  const dm = { communityOrigin: origin, channelId: "dm1", rootId: "dm1" }, sam = hex("b"), rows = [row("d", { thread: dm, sources: [source("reply", "dm:dm1"), source("reply", hex("7")), source("reply", hex("8"))] })];
+  const base = buzz([event(hex("9"), sam, seconds, "Can you send the deck?", [["h", "dm1"]])]);
+  const session = { ...base, unread: { inbox: () => ({ items: [] }) }, channels: { list: () => ({ channels: [] }), get: () => ({ channelType: "dm", participants: [viewer, sam] }) } };
+  const { store, named, run, follow } = rig(rows, { session });
+  follow(); await run(); await tick();
+  const text = await screen(store, { session: () => session, viewer: () => viewer }).page.text();
+  assert.match(text, /Direct message with Sam/);
+  assert.match(text, /Sam: Can you send the deck\? · Next: reply/);
+  assert.doesNotMatch(text, /\d open/);
+  assert.deepEqual(named("sync_my_work").at(-1).closed.map((item) => item.ref), [hex("7"), hex("8")], "the old one-by-one messages go");
+});
+
+test("a title Buzz couldn't bring is asked for again", async () => {
+  const events = [event(hex("a"), hex("b"), seconds - 60, "Spring prices", [["h", "sales"]]), event(hex("2"), hex("b"), seconds + 5, "Which price?", inThread)], session = buzz(events);
+  let down = true;
+  const { store, run, follow, poke } = rig([row("r")], { session: { ...session, readRemote: async (filters) => { if (down && filters[0].ids) throw new Error("busy"); return session.readRemote(filters); } } });
+  follow(); await run(); await tick();
+  down = false; poke(); await run(); await tick();
+  assert.equal([...store.stateOf("larkfield").words.values()][0].title, "Spring prices");
+});
+
+test("opening a thread draws the panel again with the same filter and place", async () => {
+  const { store } = rig([row("t", { title: "In a thread" })]);
+  await store.load("larkfield");
+  const first = screen(store).page;
+  const pill = (nodes) => nodes.find((node) => node.type === "button" && node.props["aria-pressed"] !== undefined && String(node.props.children).startsWith("Waiting"));
+  pill(await first.settle()).props.onClick();
+  store.stateOf("larkfield").view.place.top = 480;
+  const again = await screen(store).page.settle();
+  assert.equal(pill(again).props["aria-pressed"], true);
+  assert.equal(store.stateOf("larkfield").view.place.top, 480);
 });

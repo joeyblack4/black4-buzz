@@ -6,8 +6,12 @@ const MY_WORK_SETTLE_MS = 1500;
 const MY_WORK_GAP_MS = 15_000;
 /** An open panel reads the list again this often, for what was changed on another computer. */
 const MY_WORK_EVERY_MS = 60_000;
-/** How many threads this Buzz reads the words of at once. */
-const MY_WORK_READ = 40;
+/** How many threads one pass reads for the first time. The rest follow on the next. */
+const MY_WORK_READ = 60;
+/** Buzz refuses a read with more filters than this. */
+const MY_WORK_FILTERS = 4;
+/** The most messages one catch-up read brings; a full one may have missed some. */
+const MY_WORK_CATCH_UP = 500;
 
 function myWorkProblem(error) {
   const code = error?.serverCode ?? error?.code, text = workErrorText(error);
@@ -37,7 +41,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   const listeners = new Set(), states = new Map(), feeds = new Map(), queues = new Map();
   const emit = () => { revision += 1; for (const fn of [...listeners]) { try { fn(); } catch {} } };
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), places: new Map(), sent: new Map() });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), sent: new Map(), view: { filter: { status: "all", goal: "", job: "" }, place: { top: 0 } } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -112,25 +116,45 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     const events = await session.readRemote([{ kinds: [9], ids: missing, limit: missing.length }]);
     for (const event of events) { const at = place(event); if (at) state.places.set(event.id, { communityOrigin: origin, channelId: at.channel, rootId: at.root }); }
   };
-  /** The words of each open thread, and when the person last wrote in it. */
-  const readWords = async (state, session, origin, viewer) => {
-    const answered = new Map(), threads = (state.list?.rows ?? []).map((row) => row.thread).filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin)).slice(0, MY_WORK_READ);
-    if (!threads.length || !session?.readRemote) return answered;
-    const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
-    const roots = threads.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId);
-    const [opening, latest, own] = await Promise.all([roots.length ? session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }]) : [],
-      session.readRemote(threads.map((thread) => about(thread))), viewer ? session.readRemote(threads.map((thread) => about(thread, { authors: [viewer] }))) : []]);
-    await Promise.resolve(session.profiles?.ensure?.([...new Set([...latest, ...opening].map((event) => event.pubkey))])).catch(() => {});
-    const said = workLiveReplies([...latest], session), first = new Map(opening.map((event) => [event.id, event]));
-    for (const thread of threads) {
-      const key = myWorkKey(thread), inIt = (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
-        && (myWorkWhole(thread) || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId));
-      const reply = myWorkWhole(thread) ? workLiveReplies(latest.filter(inIt), session).values().next().value : said.get(key);
-      const opened = first.get(thread.rootId);
-      state.words.set(key, { title: jobsSanitizeLine(opened?.content, 100), live: reply ?? null });
-      for (const event of own) if (event.pubkey === viewer && inIt(event)) answered.set(key, Math.max(answered.get(key) ?? 0, event.created_at * 1000));
+  /** The words of each open thread, and when the person last wrote in it. A thread is read by itself once; after that one
+   * read brings everything new in all of them. What Buzz couldn't read is asked for again on the next pass. */
+  const readWords = async (state, session, origin, viewer, open) => {
+    const threads = (state.list?.rows ?? []).map((row) => row.thread).filter((thread) => thread && workspaceHost(thread.communityOrigin) === workspaceHost(origin));
+    if (!threads.length || !session?.readRemote) return;
+    let untitled = false;
+    const began = now(), inIt = (thread) => (event) => event.tags?.some((tag) => tag[0] === "h" && tag[1] === thread.channelId)
+      && (myWorkWhole(thread) || event.tags.some((tag) => tag[0] === "e" && tag[1] === thread.rootId));
+    const hear = async (some, events, titles = new Map()) => {
+      await Promise.resolve(session.profiles?.ensure?.([...new Set([...events.map((event) => event.pubkey), ...some.filter(myWorkWhole).flatMap((thread) => session.channels?.get?.(thread.channelId)?.participants ?? [])])])).catch(() => {});
+      for (const thread of some) {
+        const key = myWorkKey(thread), said = events.filter(inIt(thread)), was = state.words.get(key);
+        const last = said.reduce((best, event) => !best || event.created_at > best.created_at || (event.created_at === best.created_at && event.id > best.id) ? event : best, null);
+        const live = last ? workLiveReplies([last], session).values().next().value ?? null : null;
+        state.words.set(key, { title: titles.get(thread.rootId) ?? was?.title ?? "", live: live && !(was?.live?.at > live.at) ? live : was?.live ?? null, stale: untitled });
+        for (const event of said) if (viewer && event.pubkey === viewer) state.answered.set(key, Math.max(state.answered.get(key) ?? 0, event.created_at * 1000));
+      }
+    };
+    let failed = false, known = threads.filter((thread) => state.words.get(myWorkKey(thread))?.stale === false);
+    if (known.length) {
+      try {
+        const news = await session.readRemote([{ kinds: [9], "#h": [...new Set(known.map((thread) => thread.channelId))], since: Math.max(0, Math.floor(state.heardAt / 1000) - 60), limit: MY_WORK_CATCH_UP }]);
+        if (news.length >= MY_WORK_CATCH_UP) { for (const words of state.words.values()) words.stale = true; known = []; }
+        else { await hear(known, news); state.heardAt = began; }
+      } catch { failed = true; }
     }
-    return answered;
+    const first = threads.filter((thread) => !known.includes(thread)).slice(0, MY_WORK_READ), pairs = [];
+    if (!known.length) state.heardAt = began;
+    for (let at = 0; at < first.length; at += MY_WORK_FILTERS / 2) pairs.push(first.slice(at, at + MY_WORK_FILTERS / 2));
+    const roots = first.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), titles = new Map();
+    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, jobsSanitizeLine(event.content, 100)); } catch { failed = untitled = true; }
+    const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
+    for (let at = 0; at < pairs.length && open(); at += 3) {
+      await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {
+        try { await hear(pair, [...await session.readRemote(pair.flatMap((thread) => [about(thread), ...(viewer ? [about(thread, { authors: [viewer] })] : [])]))], titles); } catch { failed = true; }
+      }));
+      emit();
+    }
+    state.unheard = failed;
   };
   const collect = async (businessId, feed) => {
     const { session, origin, viewer } = feed.buzz(), state = stateOf(businessId);
@@ -147,9 +171,9 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
     }
     await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
-    const answered = session && origin ? await readWords(state, session, origin, viewer).catch(() => new Map()) : new Map();
+    if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
-    const closed = myWorkClosed(state.list.rows, { queue, businessId, answered, at });
+    const closed = myWorkClosed(state.list.rows, { queue, businessId, answered: state.answered, at });
     if (closed.length) await sync(businessId, [], closed); else emit();
   };
   /** Keeps a business's list fed while anything draws it. `buzz()` is the session on screen, `queue()` its Reviews,

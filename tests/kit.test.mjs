@@ -141,6 +141,10 @@ test("kit: AgentPortrait and Backdrop stay static poster images at rest (no idle
   const explicit = ui.AgentPortrait({ name: "Scout", picture: pack.url, animate: true });
   assert.equal(explicit.type, "video", "AgentPortrait animates only when explicitly requested");
   assert.equal(explicit.props.preload, "metadata");
+  assert.equal(explicit.props.className, undefined, "video sizing is independent of Buzz's private avatar classes");
+  assert.deepEqual(explicit.props.style, { width: "100%", height: "100%", objectFit: "contain" });
+  assert.equal(explicit.props.poster, atRest.props.src);
+  assert.ok(explicit.props.children.some((source) => source.props.src === pack.webm));
   const card = ui.AgentCard({ name: "Scout", picture: pack.url });
   const tree = JSON.stringify(card);
   assert.ok(!tree.includes('"type":"video"'), "AgentCard backdrop and portrait spawn zero <video> elements at rest");

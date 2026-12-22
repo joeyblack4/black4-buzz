@@ -1770,7 +1770,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
     }
     const sources = [h("source", { key: "webm", type: "video/webm", src: pack.webm })];
     if (pack.hevc) sources[appleWebKit() ? "unshift" : "push"](h("source", { key: "hevc", type: 'video/mp4; codecs="hvc1"', src: pack.hevc }));
-    return h("video", { className: "agent-packed-video", loop: true, playsInline: true, autoPlay: true, preload: "metadata", poster: pack.url,
+    return h("video", { loop: true, playsInline: true, autoPlay: true, preload: "metadata", poster: pack.url,
       "aria-label": pack.label, style: fit,
       ...(!animate ? { onPointerLeave: () => setHovered(false), onBlur: () => setHovered(false) } : {}),
       ref: (video) => { if (video) { video.muted = true; video.play?.()?.catch?.(() => {}); } } }, ...sources);

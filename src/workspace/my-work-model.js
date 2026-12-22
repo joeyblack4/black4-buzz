@@ -52,6 +52,9 @@ export function myWorkReviews(queue, { placeOf = () => null, at }) {
     kind: "review", ref: `${entry.assetId}/${entry.key}`, activity: `v${entry.version ?? 1}`, at }));
 }
 
+/** When each Review in the queue started waiting. Its row only knows when Work first saw it. */
+export const myWorkReviewTimes = (queue) => new Map((queue?.reviews ?? []).flatMap((review) => (review.items ?? []).map((item) => [`${review.assetId}/${item.key}`, item.waitingSince])));
+
 /** What no longer waits. A Review has left the queue; the person has written in that thread since, or wrote it themselves. `answered` maps a
  * thread to when they last did. The queue closes nothing unless it listed everything it counts. */
 export function myWorkClosed(rows, { queue = null, businessId, answered = new Map(), at }) {
@@ -84,7 +87,8 @@ export function myWorkLine(row, { live = null, job = null, now = Date.now() } = 
   // Several Reviews on one thread can belong to different jobs, so no one job's next step speaks for them.
   const reviews = row?.sources?.filter((source) => source.open && source.kind === "review").length ?? 0;
   const what = (reviews > 1 && !row?.nextStep ? `decide ${reviews} Reviews` : next) || (reviews ? "decide the Review" : row?.sources?.some((source) => source.open) ? "reply" : "");
-  return [stands, what ? `Next: ${what}` : ""].filter(Boolean).join(" · ") || MY_WORK_NO_NEXT;
+  // What a job waits on often already says what is next.
+  return [stands, what && !(what === next && !said && stands.includes(next)) ? `Next: ${what}` : ""].filter(Boolean).join(" · ") || MY_WORK_NO_NEXT;
 }
 
 /** The job a row is about: the one it names, else the one its thread started or belongs to. */
@@ -119,7 +123,10 @@ function myWorkStalled(jobs, now) {
   });
 }
 
-/** The three lists. A job with a row of its own is drawn there and nowhere else. `originOf(channelId)`: the community a
+/** The threads a job names: where it is being talked about now, and where it started. */
+const myWorkJobThreads = (job) => [job.nextStep?.threadUrl, job.sourceThreadUrl].map(workParseBuzzLink).filter((link) => link?.messageId).map((link) => myWorkKey({ channelId: link.channelId, rootId: link.messageId }));
+
+/** The three lists. A job with a row of its own, or whose thread has one, is drawn there and nowhere else. `originOf(channelId)`: the community a
  * job's thread is in, which its link doesn't say. */
 export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null, me = null }) {
   // `goals`: every goal an item moves, the one it names first; `goal`: the one drawn on it.
@@ -129,21 +136,33 @@ export function myWorkGroups({ rows = [], data = null, now = Date.now(), originO
     return { goals: unique, goal: unique[0] ?? null };
   };
   const items = rows.map((row) => { const job = myWorkJob(row, jobs); return { id: row.id, row, job, thread: row.thread, title: row.title, ...goalsOf(row.goalPath, job) }; });
-  const held = new Set(items.map((item) => item.job?.id).filter(Boolean));
+  const held = new Set(items.map((item) => item.job?.id).filter(Boolean)), byThread = new Map(items.filter((item) => item.thread).map((item) => [myWorkKey(item.thread), item]));
+  const rowOf = (job) => myWorkJobThreads(job).map((key) => byThread.get(key)).find(Boolean);
+  const asking = jobs.filter((job) => myWorkHeld(job, me, jobs)), loose = [];
+  for (const job of asking) {
+    const item = held.has(job.id) ? items.find((one) => one.job?.id === job.id) : rowOf(job);
+    if (!item) { loose.push(job); continue; }
+    item.waits = true;
+    // The thread's row says what this job needs, and counts for its goal too.
+    if (item.job?.id !== job.id && !item.asks) {
+      item.asks = job; item.job ??= job;
+      item.goals = [...new Map([...item.goals, ...goalsOf(null, job).goals].map((goal) => [goal.path, goal])).values()]; item.goal = item.goals[0] ?? null;
+    }
+  }
+  const moves = (item) => item.row.state === "moving" && !item.waits;
   const threadOf = (job) => { const link = workParseBuzzLink(job.nextStep?.threadUrl ?? job.sourceThreadUrl); const communityOrigin = link?.messageId ? originOf(link.channelId) : null; return communityOrigin ? { communityOrigin, channelId: link.channelId, rootId: link.messageId } : null; };
   const ofJob = (job, more) => ({ id: `job:${job.id}`, row: null, job, title: job.name, ...goalsOf(null, job), thread: threadOf(job), ...more });
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
-    waiting: [...items.filter((item) => item.row.pin === null && item.row.state !== "moving"),
-      ...jobs.filter((job) => !held.has(job.id) && myWorkHeld(job, me, jobs)).map((job) => ofJob(job, { waits: true }))],
-    moving: [...items.filter((item) => item.row.pin === null && item.row.state === "moving"), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id)).map((job) => ofJob(job))],
+    waiting: [...items.filter((item) => item.row.pin === null && !moves(item)), ...loose.map((job) => ofJob(job, { waits: true }))],
+    moving: [...items.filter((item) => item.row.pin === null && moves(item)), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id) && !rowOf(job)).map((job) => ofJob(job))],
   };
 }
 
 /** The rows a filter leaves, how many each status has within the goal and job picked, and the goals and jobs to pick from. */
 export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {}) {
   const all = [...groups.pinned, ...groups.waiting, ...groups.moving];
-  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job);
+  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job || item.asks?.id === job);
   // A pinned row is in both of its lists: it counts as waiting while something on it is open.
   const waits = (item) => item.waits === true || !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
   const proactive = (item) => item.row?.proactive === true;
@@ -152,12 +171,13 @@ export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {
   const fitting = all.filter(fits), choices = (of) => [...new Map(all.flatMap(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
   return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), moving: keep(groups.moving),
     counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
-    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => item.job && { id: item.job.id, label: item.job.name }) };
+    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => [item.job, item.asks].filter(Boolean).map((one) => ({ id: one.id, label: one.name }))) };
 }
 
-/** When something last happened on an item: the last message in its thread, what is open on it, or its job. */
-export function myWorkAt(item, live = null) {
-  const open = item.row?.sources.filter((source) => source.open).map((source) => source.at) ?? [];
+/** When something last happened on an item: the last message in its thread, what is open on it, or its job.
+ * `since` is myWorkReviewTimes: a Review it doesn't have adds no time, since its row's own is only when Work first saw it. */
+export function myWorkAt(item, live = null, since = new Map()) {
+  const open = item.row?.sources.filter((source) => source.open).map((source) => source.kind === "review" ? since.get(source.ref) : source.at) ?? [];
   const times = open.length || live?.at ? open : item.job ? [item.job.latestUpdate?.createdAt, item.job.nextStep?.at, item.job.updatedAt, item.job.createdAt] : [item.row?.updatedAt];
   return Math.max(live?.at ?? 0, ...times.map((at) => Date.parse(at) || 0));
 }

@@ -783,6 +783,7 @@ export function installWorkspace(ctx, options) {
   /** Keeps Work's list fed while the sidebar or the panel draws it. A community's mentions go to the business it belongs
    * to; Black 4's own shared community has none mapped, so there they go to Black 4's own list. */
   const myWorkFeeds = (s) => workspaceHost(s.origin) === "black4.communities.buzz.xyz" ? s.current.businessId === "business-black4" : workspaceThreadOrigin(s) === s.origin;
+  const myWorkMe = (s) => { const now = ctx.relay?.snapshot?.(), known = now?.session?.profiles?.snapshot?.()?.get?.(now.viewer); return { email: s.account?.email, names: known?.name && !known.nameIsFallback ? [known.name] : [] }; };
   function useMyWork(s) {
     const { businessId } = s.current, { myWork } = resources(s), sees = workspaceCanSee(s.account, businessId, "work");
     const reviewQueue = options.getReviews?.()?.store;
@@ -834,7 +835,8 @@ export function installWorkspace(ctx, options) {
       : 0) + (Array.isArray(dataState?.loading?.exportLinks)
       ? dataState.loading.exportLinks.filter((link) => link && dataExportTone(link) === "attention").length
       : 0);
-    const counts = { work: seesWork ? myWork.stateOf(businessId).list?.rows.filter((row) => row.sources.some((source) => source.open)).length || undefined : undefined,
+    const counts = { // The same number the Waiting filter shows.
+      work: seesWork && myWork.stateOf(businessId).list ? myWorkFilter(myWorkGroups({ rows: myWork.stateOf(businessId).list.rows, data, me: myWorkMe(s) })).counts.waiting || undefined : undefined,
       jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,
@@ -961,7 +963,7 @@ export function installWorkspace(ctx, options) {
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
         work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
           origin: s.origin, session, feedsHere: () => myWorkFeeds(s),
-          me: () => { const now = ctx.relay?.snapshot?.(), known = now?.session?.profiles?.snapshot?.()?.get?.(now.viewer); return { email: s.account?.email, names: known?.name && !known.nameIsFallback ? [known.name] : [] }; }, viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          me: () => myWorkMe(s), viewer: () => ctx.relay?.snapshot?.()?.viewer, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
           openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
           active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
           openThread: ({ communityOrigin, channelId, rootId }) => {

@@ -43,7 +43,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** The person's settings, with what they just changed on top until Black 4 has it. */
   const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), sent: new Map(), changing: null, saving: 0, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 } } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 } } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -195,6 +195,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       await readPlaces(state, session, origin, queue ? reviewListed(queue).map((entry) => entry.threadId).filter(Boolean) : []).catch(() => {});
     }
     await sync(businessId, [...mentions, ...(queue ? myWorkReviews(queue, { placeOf: (id) => state.places.get(id) ?? null, at }) : [])], []);
+    if (queue) state.since = myWorkReviewTimes(queue);
     if (session && origin) await readWords(state, session, origin, viewer, () => !feed.closed).catch(() => { state.unheard = true; });
     if (feed.closed) return;
     const closed = myWorkClosed(state.list.rows, { queue, businessId, answered: state.answered, at });

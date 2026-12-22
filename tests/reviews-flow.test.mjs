@@ -739,6 +739,44 @@ test("24 in one message, 19 with money or risk and five linked only through thei
   assert.deepEqual(g.sent().map(([key]) => key).sort(), [...keys].sort());
 });
 
+test("Select all leaves out a revised whole-review item when its only direct link has no version", async (t) => {
+  const base = "https://app.black4.ai/r/rv_bakery";
+  const old = base + "?v=1", bare = base + "?item=hero", price = base + "?v=2&item=price", current = base + "?v=2&item=hero";
+  for (const [label, links, both] of [
+    ["old whole review first", [old, bare, price], false],
+    ["unversioned item first", [bare, old, price], false],
+    ["price stays open", [price, old, bare], false],
+    ["current item explicitly linked", [old, bare, price, current], true],
+    ["only an unversioned item", [bare, price], true],
+  ]) await t.test(label, async (t) => {
+    const a = await app(t, { stateful: true, tool: noJobs });
+    a.reviews.review.version = 2;
+    for (const item of a.reviews.review.items) item.version = 2;
+    const draw = await cards(a, links.join(" "));
+    if (!both && links[0] !== price) assert.match(a.label(draw()), /Changed since this message/);
+    clock(t);
+    a.button(draw(), "Select all").props.onClick();
+    a.button(draw(), /^Approve [0-9]/).props.onClick();
+    await settled(draw);
+    await pass(t);
+    assert.deepEqual(decided(a).map(c => [c.args.itemKey, c.args.version]).sort(), both ? [["hero", 2], ["price", 2]] : [["price", 2]]);
+  });
+});
+
+test("the last ticked decision keeps its money warning while the other receipt is shown", async (t) => {
+  const g = await group(t, { keys: ["hero", "price"], set: (by) => {
+    by.price.card.stake = { kind: "money", text: "About $400." };
+  } }), { a, draw } = g;
+  clock(t);
+  assert.match(a.label(draw()), /2 \(money or risk\)/);
+  a.button(draw(), "Approve").props.onClick();
+  g.tick("price");
+  await pass(t);
+  assert.deepEqual(g.sent(), [["hero", "approved"]]);
+  assert.ok(a.button(draw(), "Approve 1"));
+  assert.match(a.label(draw()), /2 \(money or risk\)/);
+});
+
 test("a message keeps every decision linked in its first 12 reviews", async (t) => {
   const a = await app(t);
   const many = a.registered.accessory.component({ message: { content: Array.from({ length: 14 }, (_, n) => `https://app.black4.ai/r/rv_${n}?v=1&item=a https://app.black4.ai/r/rv_${n}?v=1&item=b`).join(" ") }, open: () => true });
@@ -2150,6 +2188,9 @@ test("Select all uses the version of the explicit item link", async (t) => {
     ["old item and one with no version", [price, LINK, LINK.replace("v=1&", "")], ["price"]],
     ["one with no version before the old item", [price, LINK.replace("v=1&", ""), LINK], ["price"]],
     ["one with no version and the current item", [price, LINK.replace("v=1&", ""), current, LINK], ["price", "hero"]],
+    ["old whole review and one with no version", [price, LINK.split("&")[0], LINK.replace("v=1&", "")], ["price"]],
+    ["one with no version before the old whole review", [price, LINK.replace("v=1&", ""), LINK.split("&")[0]], ["price"]],
+    ["current whole review and one with no version", [price, whole, LINK.replace("v=1&", "")], ["price", "hero"]],
     ["only one with no version", [price, LINK.replace("v=1&", "")], ["price", "hero"]],
   ]) await t.test(label, async (t) => {
     const a = await app(t, { stateful: true, tool: noJobs });

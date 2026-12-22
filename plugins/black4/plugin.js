@@ -13309,9 +13309,9 @@ function reviewsPart(ctx, bridge, services = {}) {
     // Select all takes every box here, money and risk too, which the card names before Approve. Only a newer version than the
     // message linked is left to be ticked by hand.
     const alone = (one) => reviewStandsAlone(one.item), revised = (one) => {
-      // By the newest version the message itself gives for it. A review linked as a whole beside it, or a link without a
-      // version, says nothing about which one was meant.
-      const own = linked.filter((link) => reviewIsPicked([link], one.entry)), newest = Math.max(0, ...(own.length ? own : [one.locator]).map((link) => link.version ?? 0));
+      // By the newest version the message itself gives for it. When none of its own links has one, by the version of the
+      // link it is shown from, which a review linked as a whole may give.
+      const own = linked.filter((link) => link.version && reviewIsPicked([link], one.entry)), newest = Math.max(0, ...(own.length ? own : [one.locator]).map((link) => link.version ?? 0));
       return newest > 0 && one.cached.version > newest;
     };
     const picks = usePicks(waiting.map((one) => one.entry), true, { all: true, linked: waiting.map(({ entry }) => ({ assetId: entry.assetId, itemKey: entry.key })), open: shown.entry, byHand: (entry) => !!of(entry).receipt || revised(of(entry)),
@@ -13339,7 +13339,8 @@ function reviewsPart(ctx, bridge, services = {}) {
     const clear = free.filter((one) => standing(one) === "clear"), takes = clear.some((one) => !revised(one));
     const left = [some(free.filter((one) => standing(one) === "blocked"), "open problem"), some(free.filter((one) => standing(one) === "unknown"), "couldn't be checked"), some(clear.filter(revised), "changed since this message")].filter(Boolean);
     // What to look at before approving them together, said before and after they are ticked.
-    const care = [some(clear.filter((one) => alone(one) && one.item.card?.stake?.kind), "money or risk"), some(clear.filter((one) => !one.item.card?.stake?.kind), "stake not stated")].filter(Boolean);
+    const careful = free.filter((one) => alone(one) && (standing(one) === "clear" || picks.live.has(one.id)));
+    const care = [some(careful.filter((one) => one.item.card?.stake?.kind), "money or risk"), some(careful.filter((one) => !one.item.card?.stake?.kind), "stake not stated")].filter(Boolean);
     const checking = free.some((one) => standing(one) === "checking"), notes = all.flatMap((one) => { const said = one.done || !one.id ? null : one.receipt?.state === "failed" ? "Didn't save. Open it to try again." : one.receipt?.state === "unknown" ? "Couldn't confirm it saved. Open it to check." : one.receipt?.state === "conflict" ? "Changed since you picked it. Open it to read the new version." : one.receipt ? null : picks.notes.get(one.id);
       return said ? [h(ui.MessageNote, { key: one.id }, `${one.n}: ${said}`)] : []; });
     const next = all.slice(shown.n).find((one) => !one.done) ?? all.find((one) => !one.done), togo = all.filter((one) => !one.done).length;
@@ -13352,7 +13353,7 @@ function reviewsPart(ctx, bridge, services = {}) {
           action: free.length > 1 && !picks.pending && (picks.every.ready || checking) ? h(ui.Button, { key: "every", size: "sm", variant: "outline", loading: checking, onClick: picks.pickAll }, "Select all") : null,
           tools: togo > 1 ? [h(ui.IconButton, { key: "together", label: "Open together beside the chat", glyph: "columns", onClick: () => openBeside(together, open) })] : null }),
         free.length > 1 && !checking && left.length ? h(ui.MessageNote, null, `${takes ? "Select all leaves out" : "Decide one at a time:"} ${left.join(", ")}.`) : null,
-        free.length > 1 && care.length ? h(ui.MessageNote, null, `Look at these before you approve: ${care.join(", ")}.`) : null,
+        careful.length ? h(ui.MessageNote, null, `Look at ${careful.length === 1 ? "this" : "these"} before you approve: ${care.join(", ")}.`) : null,
         ...notes,
         ...elsewhere.map((one) => h(ui.MessageRow, { key: `undo:${one.id}`, title: `${one.n}: ${reviewState(one.item, one.receipt).text} in ${Math.max(1, Math.ceil((one.receipt.deadline - Date.now()) / 1000))} s`, subtitle: one.name,
           actions: [h(ui.Button, { key: "undo", size: "sm", variant: "outline", onClick: () => store.undo(one.id) }, "Undo")] })),

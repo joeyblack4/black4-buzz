@@ -114,13 +114,20 @@ function workMissingSkills(job) {
   return (Array.isArray(job?.skills) ? job.skills : []).filter((skill) => skill?.state && skill.state !== "on");
 }
 
-/** The update a job is held up on: its newest one, when an agent asked something or hit a problem and nothing has
- * been said since. Null once it is resolved, once anything newer is logged, or when the job is paused or done.
- * Black 4 can't read the conversation itself, so a wait nobody logged isn't known here. */
+/** What a job is held up on: the person its saved next step waits on, or its newest update when an agent asked
+ * something or hit a problem. Whichever was said last wins, so a newer next step that waits on nobody clears an old
+ * question. Null when the job is paused or done.
+ * Black 4 can't read the conversation itself, so a wait nobody saved isn't known here. */
 function workHeldUpOn(job) {
-  const latest = job?.latestUpdate;
-  return latest?.body && ["question", "blocker"].includes(latest.kind) && !latest.resolvedAt && !["paused", "done"].includes(job.status) ? latest : null;
+  if (["paused", "done"].includes(job?.status)) return null;
+  const latest = job?.latestUpdate, step = job?.nextStep;
+  const asked = latest?.body && ["question", "blocker"].includes(latest.kind) && !latest.resolvedAt ? latest : null;
+  if (!step?.text || (asked && Date.parse(asked.createdAt) > Date.parse(step.at))) return asked;
+  return step.waitingOn ? { kind: "waiting", who: step.waitingOn, body: step.text, threadUrl: step.threadUrl, createdAt: step.at } : null;
 }
+
+/** How a hold reads in a few words: who it waits on when that was saved. */
+const workHeldUpLabel = (held) => held.kind === "waiting" ? `Waiting on ${held.who}` : held.kind === "question" ? "Waiting for a reply" : "Stuck";
 
 function workNeedsAttention(job) {
   return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;

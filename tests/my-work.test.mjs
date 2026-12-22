@@ -413,6 +413,9 @@ test("a job held up on this person waits on them, and one held up on someone els
   assert.equal(is(heldJob("a", "Alex", { mine: false })), false, "another Alex's job");
   assert.equal(is(heldJob("a", "Alex Reed", { mine: false })), true, "named in full");
   assert.equal(is(heldJob("a", "Lex", { assigneeEmail: me.email, assigneeName: "Lex Reed" }), { email: me.email, names: [] }), true, "the name Black 4 has for them");
+  const reed = { email: me.email, names: ["Reed"] };
+  assert.equal(is(heldJob("a", "Alex", { assigneeName: "Alex Reed" }), reed), true, "they go by their last name in Buzz, and the job has no email");
+  assert.equal(is(heldJob("a", "Sam", { assigneeName: "Sam Hill", assigneeEmail: "sam@larkfield.example" }), reed), false, "a teammate's job their agents worked on");
   const asked = (over) => job("q", { latestUpdate: { kind: "question", body: "Which?", createdAt: at }, ...over });
   assert.equal(is(asked()), true);
   assert.equal(is(asked({ assigneeEmail: "sam@larkfield.example" })), false, "asked of whoever has the job");

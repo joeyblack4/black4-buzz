@@ -39756,8 +39756,11 @@ export function myWorkHeld(job, me, jobs = [job]) {
   if (!held || !me) return false;
   const email = myWorkFold(me.email), assigned = (one) => !!email && myWorkFold(one.assigneeEmail) === email;
   if (held.kind !== "waiting") return assigned(job) || (job.mine === true && !job.assigneeEmail && !job.assigneeName);
-  const who = myWorkFold(held.who), names = [...(me.names ?? []), ...jobs.filter(assigned).map((one) => one.assigneeName)].map(myWorkFold).filter(Boolean);
-  return who === email || names.includes(who) || (job.mine === true && names.some((name) => (who.match(/[\p{L}\p{N}'-]+/gu) ?? []).includes(name.split(/\s+/)[0])));
+  const words = (text) => text.match(/[\p{L}\p{N}'-]+/gu) ?? [], known = (me.names ?? []).map(myWorkFold).filter(Boolean), here = new Set(known.flatMap(words));
+  // A job of theirs can be on a teammate, so its name counts as theirs only by their email or a name they go by here.
+  const theirs = (one) => assigned(one) || (one.mine === true && words(myWorkFold(one.assigneeName)).some((word) => here.has(word)));
+  const who = myWorkFold(held.who), names = [...known, ...jobs.filter(theirs).map((one) => myWorkFold(one.assigneeName)).filter(Boolean)];
+  return who === email || names.includes(who) || (job.mine === true && names.some((name) => words(who).includes(name.split(/\s+/)[0])));
 }
 
 /** Jobs of this person's that should be moving and aren't, and that wait on no one's answer. */

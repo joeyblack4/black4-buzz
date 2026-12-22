@@ -133,7 +133,12 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   };
   /** Turns one of the person's own tools on or off for Work. The first one on makes the private job that checks them; if
    * saving it then fails, the next try uses that same job. `stopped`: that job was paused or finished, so a new one is made. */
-  const saveTool = async (businessId, kind, on, stopped = null) => {
+  const saveTool = (businessId, kind, on, stopped) => saveCheck(businessId, on, stopped, ({ pulse }) => {
+    const tools = pulse.tools.filter((other) => other !== kind);
+    return { pulse: { ...pulse, tools: on ? [...tools, kind] : tools } };
+  });
+  /** Saves what that job does for the person, making it first when something is turned on. `sections` is given the settings as they are then. */
+  const saveCheck = async (businessId, on, stopped, sections) => {
     const state = stateOf(businessId), before = settingsOf(state);
     if (!before || state.toolBusy) return false;
     state.toolBusy = true; state.notice = null; emit();
@@ -141,15 +146,16 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       let jobId = [state.checkJob, before.runner?.jobId].find((id) => id && id !== stopped) ?? null;
       if (on && !jobId) {
         jobId = (await ask("create_standing_work", myWorkCheckJob(businessId)))?.job?.id;
-        if (!jobId) throw new Error("Black 4 couldn't make the job that checks your tools.");
+        if (!jobId) throw new Error("Black 4 couldn't make the job that does this for you.");
         state.checkJob = jobId;
       }
-      const pulse = settingsOf(state).pulse, tools = pulse.tools.filter((other) => other !== kind);
-      return await saveSettings(businessId, { pulse: { ...pulse, tools: on ? [...tools, kind] : tools }, ...(on && jobId !== before.runner?.jobId ? { runner: { jobId } } : {}) });
+      return await saveSettings(businessId, { ...sections(settingsOf(state)), ...(on && jobId !== before.runner?.jobId ? { runner: { jobId } } : {}) });
     } catch (error) { state.notice = myWorkProblem(error); return false; } finally { state.toolBusy = false; emit(); }
   };
   const actions = (businessId) => ({
     settings: (sections) => saveSettings(businessId, sections),
+    // The run judges by the saved goal order, so the one on screen is saved when the person never set their own.
+    prioritize: (on, stopped, paths = []) => saveCheck(businessId, on, stopped, ({ prioritize, goalOrder }) => ({ prioritize: { ...prioritize, on }, ...(on && goalOrder && !goalOrder.length && paths.length ? { goalOrder: paths.slice(0, 100) } : {}) })),
     tool: (kind, on, stopped) => saveTool(businessId, kind, on, stopped),
     done: (row, title) => change(businessId, { action: "done", id: row.id }, { guess: (rows) => rows.filter((other) => other.id !== row.id), done: { id: row.id, title } }),
     undo: () => { const last = stateOf(businessId).undo; return last ? change(businessId, { action: "undo", id: last.id }) : Promise.resolve(false); },

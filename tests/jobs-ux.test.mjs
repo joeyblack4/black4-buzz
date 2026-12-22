@@ -427,3 +427,22 @@ test("a job's page leads with what it waits for, and stops once that is resolved
   menu.latestUpdate.resolvedAt = "2026-12-11T00:00:00Z";
   assert.doesNotMatch(words(view.draw()), /Waiting for a reply/);
 });
+
+test("a saved next step says what happens now and who it waits on; whatever was said last wins", () => {
+  const step = (text, waitingOn = null, extra = {}) => ({ text, waitingOn, threadUrl: `buzz://message?channel=kitchen&id=${"b".repeat(64)}`, at: "2026-12-10T00:00:00Z", ...extra });
+  const asked = (createdAt) => ({ id: "u", kind: "question", body: "Which day?", agent: "Scout", threadUrl: null, resolvedAt: null, createdAt });
+  const line = (extra, kind = "project") => words(screen([job("one", kind, extra)]).draw());
+  assert.match(line({ nextStep: step("Pick the cover photo.", "Robin") }), /Needs attention 1 .*Waiting on Robin: Pick the cover photo/);
+  assert.match(line({ nextStep: step("Pick the cover photo.", "Robin") }, "recurring"), /Waiting on Robin: Pick the cover photo/);
+  const own = line({ nextStep: step("Draft the titles.") });
+  assert.match(own, /Next: Draft the titles/);
+  assert.doesNotMatch(own, /Needs attention/);
+  assert.doesNotMatch(line({ nextStep: step("Draft the titles."), latestUpdate: asked("2026-12-09T00:00:00Z") }), /Waiting for a reply/);
+  assert.match(line({ nextStep: step("Draft the titles.", "Robin"), latestUpdate: asked("2026-12-11T00:00:00Z") }), /Waiting for a reply: Which day\?/);
+  assert.doesNotMatch(line({ status: "paused", health: "paused", nextStep: step("Pick one.", "Robin") }), /Waiting on|Next:/);
+
+  const page = (extra) => { const one = job("one", "project", extra); return words(screen([one], { params: { job: one.id }, details: { one: { job: one, links: [], threads: [], updates: [], runs: [] } } }).draw()); };
+  assert.match(page({ nextStep: step("Pick the cover photo.", "Robin") }), /Waiting on Robin Pick the cover photo/);
+  assert.match(page({ nextStep: step("Draft the titles.") }), /Next step Draft the titles/);
+  assert.doesNotMatch(page({ status: "done", health: "done", nextStep: step("Draft the titles.") }), /Next step/);
+});

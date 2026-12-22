@@ -127,7 +127,7 @@ export function jobsWhyAttention(job, nowMs = Date.now()) {
   const held = workHeldUpOn(job);
   if (held) {
     const said = jobsSanitizeLine(held.body, 90);
-    const what = held.kind === "question" ? "Waiting for a reply" : "Stuck";
+    const what = workHeldUpLabel(held);
     return said ? `${what}: ${said}` : what;
   }
   if (job.status === "blocked" || job.health === "blocked") {
@@ -146,6 +146,8 @@ export function jobsListSubtitle(job, nowMs = Date.now()) {
   const why = jobsWhyAttention(job, nowMs);
   if (why) return why;
   if (!workIsProject(job)) return workResultText(job, nowMs);
+  const next = job?.status === "paused" ? "" : jobsSanitizeLine(job?.nextStep?.text, 100);
+  if (next) return `Next: ${next}`;
   return jobsSanitizeLine(job?.latestUpdate?.body, 110) || workBriefSummary(job, 110) || workResultText(job, nowMs);
 }
 /** When an on-demand job last moved. A recurring one's line already says. */
@@ -1158,9 +1160,10 @@ function jobsScreens(React, store, helpers = {}) {
     const heldUp = workHeldUpOn(job), heldThread = heldUp?.threadUrl ? workResolveThread(heldUp.threadUrl, session) : null;
     const facts = full ? h(ui.FactList, { label: "About this job", items: [
       // Where the work stopped, and the way to the conversation that moves it on.
-      heldUp ? { label: heldUp.kind === "question" ? "Waiting for a reply" : "Stuck", value: jobsSanitizeLine(heldUp.body, 200) || "Open the conversation to see why",
+      heldUp ? { label: workHeldUpLabel(heldUp), value: jobsSanitizeLine(heldUp.body, 200) || "Open the conversation to see why",
         note: [heldUp.agent, workAgo(heldUp.createdAt, now())].filter(Boolean).join(" · ") || undefined,
-        onOpen: heldThread?.messageId && (openChannel || openChannelBesidePanel) ? () => openChannelKeepJob(heldThread) : undefined } : null,
+        onOpen: heldThread?.messageId && (openChannel || openChannelBesidePanel) ? () => openChannelKeepJob(heldThread) : undefined }
+        : job.nextStep?.text && !done ? { label: "Next step", value: jobsSanitizeLine(job.nextStep.text, 200), note: workAgo(job.nextStep.at, now()) || undefined } : null,
       pending ? { label: "Open review", value: pending.title || "Untitled review",
         note: pending.pendingDecisions > 1 ? `${pending.pendingDecisions} decisions pending` : "Waiting for a decision",
         onOpen: () => openReview(pending) } : otherReview ? {

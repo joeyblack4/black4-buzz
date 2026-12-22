@@ -4,9 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { buildFleet, fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetTeamCounts, fleetView, fleetScreens } from "../plugins/staff/plugin.js";
-import { fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetMentionKey, fleetMentionsBeside, fleetModelName, fleetTypeProvider, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
-import { fleetReviewInput } from "../src/fleet/fixtures.js";
+import { fleetTeam, fleetTeamLabel, fleetTeamHeading, fleetAgentOwner, fleetSchnorrVerify, fleetTeamSession, fleetTeamDirectory, fleetTeamMarks, fleetMentionKey, fleetMentionsBeside, fleetModelName, fleetTypeProvider, fleetLocalModels, fleetModelMaker, fleetModelMark } from "../plugins/black4/plugin.js";
 
 const NOBLE = new URL("../bridge/black4-agent-mcp/node_modules/@noble/curves/secp256k1.js", import.meta.url);
 if (!existsSync(NOBLE)) throw new Error("Run  npm ci --prefix bridge/black4-agent-mcp  (signing test attestations needs @noble/curves)");
@@ -72,65 +70,6 @@ test("NIP-OA owners are checked by signature: a forged, borrowed or out-of-bound
     assert.equal(await fleetSchnorrVerify(sig, msg, owner.pubkey), true);
     assert.equal(await fleetSchnorrVerify(sig, randomBytes(32), owner.pubkey), false);
   }
-});
-
-test("Command Center: hosts and Black 4's checked links decide; a profile that claims a staff owner doesn't", () => {
-  const input = fleetReviewInput();
-  const A = input.communities[0].id;
-  const at = new Date(input.now - 60_000).toISOString();
-  const [CLOUD, MACHINE, SPOOF, LINKED, CHECKED] = ["c1", "c2", "c3", "c4", "c5"].map((c) => c.repeat(32));
-  const staffKey = "9".repeat(64);
-  input.members.push(
-    { communityId: A, pubkey: SPOOF, name: "Claims Staff", bot: true, owner: { pubkey: staffKey }, presence: "online" },
-    { communityId: A, pubkey: LINKED, name: "Linked Staff", bot: true, owner: { pubkey: staffKey }, presence: "online" },
-    { communityId: A, pubkey: CHECKED, name: "Customer Laptop", bot: true, presence: "online" },
-  );
-  input.hosts = [
-    { id: "north", label: "Northwind Cloud", kind: "cloud", businessId: "biz-north", healthy: true, checkedAt: at, agents: [{ pubkey: CLOUD, name: "North Ops", running: true, relays: [A] }] },
-    { id: "commerce", label: "Commerce Mac", kind: "hardware", healthy: true, checkedAt: at, agents: [{ pubkey: MACHINE, name: "Data God", running: true, relays: [A], businessId: "biz-north" }] },
-  ];
-  input.links = [{ ownerEmail: "staff@example.org", ownerKey: staffKey, linkId: "l1", staff: true, agents: [{ agentKey: LINKED, lastUsedAt: at }] }];
-  input.businessNames = new Map([["biz-north", "Northwind"], ["biz-bravo", "Bravo Goods"]]);
-  input.owners = new Map([[CHECKED, { staff: false, businessId: "biz-bravo" }]]);
-  const fleet = buildFleet(input);
-  const label = (name) => fleetTeamLabel(fleet.agents.find((a) => a.name === name).team);
-  assert.equal(label("North Ops"), "Northwind agent");
-  assert.equal(label("Data God"), "Black 4 staff", "a staff specialist on the Commerce Mac that serves a customer is still staff");
-  assert.equal(label("Claims Staff"), "Team unconfirmed", "the profile's owner field is a claim, not evidence");
-  assert.equal(label("Linked Staff"), "Black 4 staff", "Black 4 checked this key's owner when it linked");
-  assert.equal(label("Customer Laptop"), "Bravo Goods agent", "an owner verified by signature, known to Black 4 as a customer");
-
-  input.hosts[0].healthy = false;
-  assert.equal(fleetTeamLabel(buildFleet(input).agents.find((a) => a.name === "Linked Staff").team), "Team unconfirmed",
-    "with a customer host not answering, a staff owner alone doesn't place the agent");
-});
-
-test("Command Center groups by team by default, the customer's agents first, with the team beside every name", () => {
-  const input = fleetReviewInput();
-  const A = input.communities[0].id;
-  const at = new Date(input.now - 60_000).toISOString();
-  input.hosts = [{ id: "north", label: "Northwind Cloud", kind: "cloud", businessId: "biz-north", healthy: true, checkedAt: at, agents: [{ pubkey: "c1".repeat(32), name: "North Ops", running: true, relays: [A] }] }];
-  input.businessNames = new Map([["biz-north", "Northwind"]]);
-  const fleet = buildFleet(input);
-  const store = { snapshot: () => ({ snapshot: fleet, loading: false, error: null }), subscribe: () => () => {}, refresh() {} };
-  const react = { createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }), Fragment: "frag",
-    useState: (init) => [typeof init === "function" ? init() : init, () => {}], useEffect() {}, useLayoutEffect() {}, useId: () => "id", useMemo: (fn) => fn(), useRef: (v) => ({ current: v }), useCallback: (fn) => fn, Component: class {} };
-  const page = fleetScreens(react, store, { memory: { view: "agents" } }).CommandCenterPage({});
-  const find = (node, test) => {
-    if (node == null || typeof node !== "object") return null;
-    if (Array.isArray(node)) { for (const c of node) { const f = find(c, test); if (f) return f; } return null; }
-    if (test(node)) return node;
-    if (typeof node.type === "function") return find(node.type(node.props ?? {}), test);
-    return find(node.props?.children ?? [], test);
-  };
-  const table = find(page, (n) => n.props?.label === "Fleet agents");
-  assert.ok(table.props.groups, "grouped without anyone choosing it");
-  assert.equal(table.props.groups[0].label, "Northwind agents", "the customer's agents lead");
-  assert.ok(table.props.groups.some((g) => g.label === "Black 4 staff" || g.label === "Team unconfirmed"));
-  const text = (node) => { const out = []; const walk = (n) => { if (n == null || n === false) return; if (typeof n === "string" || typeof n === "number") return out.push(String(n)); if (Array.isArray(n)) return n.forEach(walk); if (typeof n.type === "function") return walk(n.type(n.props ?? {})); walk(n.props?.children); }; walk(node); return out.join(" "); };
-  const north = fleetView(fleet).agents.find((a) => a.name === "North Ops");
-  assert.match(text(table.props.columns.find((c) => c.key === "name").render({ agent: north })), /Northwind agent/);
-  assert.equal(fleetTeamCounts([north.team, north.team, { kind: "staff" }]), "2 Northwind agents · 1 Black 4 staff");
 });
 
 /** A directory over fakes: one customer cloud host, Black 4's audience, and profiles on the relay. */

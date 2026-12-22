@@ -423,7 +423,7 @@ test("compact and wide recurring job views show Last finished, Next run, clean r
       assert.ok(backBtn, "a labelled way back in compact mode");
       backBtn.props.onClick();
       tree = draw();
-      assert.match(words(tree), /All Ongoing Recurring.*Checkout polish.*Daily SEO watch/);
+      assert.match(words(tree), /All On-demand Recurring.*Checkout polish.*Daily SEO watch/);
     }
   }
 });

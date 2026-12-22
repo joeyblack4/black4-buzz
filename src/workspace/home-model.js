@@ -114,8 +114,23 @@ function workMissingSkills(job) {
   return (Array.isArray(job?.skills) ? job.skills : []).filter((skill) => skill?.state && skill.state !== "on");
 }
 
+/** What a job is held up on: the person its saved next step waits on, or its newest update when an agent asked
+ * something or hit a problem. Whichever was said last wins, so a newer next step that waits on nobody clears an old
+ * question. Null when the job is paused or done.
+ * Black 4 can't read the conversation itself, so a wait nobody saved isn't known here. */
+function workHeldUpOn(job) {
+  if (["paused", "done"].includes(job?.status)) return null;
+  const latest = job?.latestUpdate, step = job?.nextStep;
+  const asked = latest?.body && ["question", "blocker"].includes(latest.kind) && !latest.resolvedAt ? latest : null;
+  if (!step?.text || (asked && Date.parse(asked.createdAt) > Date.parse(step.at))) return asked;
+  return step.waitingOn ? { kind: "waiting", who: step.waitingOn, body: step.text, threadUrl: step.threadUrl, createdAt: step.at } : null;
+}
+
+/** How a hold reads in a few words: who it waits on when that was saved. */
+const workHeldUpLabel = (held) => held.kind === "waiting" ? `Waiting on ${held.who}` : held.kind === "question" ? "Waiting for a reply" : "Stuck";
+
 function workNeedsAttention(job) {
-  return job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
+  return job?.waitingReviews > 0 || Boolean(workHeldUpOn(job)) || job?.health === "late" || job?.health === "failing" || job?.health === "blocked" || job?.status === "blocked" || workMissingSkills(job).length > 0;
 }
 
 function workCounts(data) {
@@ -234,7 +249,7 @@ function workAttention(data) {
   return items;
 }
 
-/** A goal's job health in a few words ("2 ongoing · 3 on time · 1 late"). */
+/** A goal's job health in a few words ("2 on-demand · 3 on time · 1 late"). */
 function workGoalSummary(goal) {
   const jobs = Array.isArray(goal?.jobs) ? goal.jobs : [];
   const atWork = jobs.filter((job) => !["paused", "done"].includes(job.status)).length;
@@ -432,7 +447,7 @@ function workResolveChannel(job, session) {
 function workJobReviews(jobId, reviews = []) {
   if (!jobId || !Array.isArray(reviews)) return { total: 0, waiting: 0, items: [] };
   const matched = reviews.filter((review) => {
-    if (!review || review.voided) return false;
+    if (!review?.id || review.voided || review.kind === "report") return false;
     const producerJobId = review.producer?.job?.jobId ?? review.job?.id ?? review.job?.jobId ?? null;
     return producerJobId === jobId;
   });
@@ -442,8 +457,7 @@ function workJobReviews(jobId, reviews = []) {
     if (aWait !== bWait) return aWait - bWait;
     return (Date.parse(b.updatedAt ?? "") || 0) - (Date.parse(a.updatedAt ?? "") || 0);
   });
-  // Reports wait on nobody's decision: only reviews count as waiting.
-  const waiting = matched.reduce((sum, review) => sum + (review.kind === "report" ? 0 : Number(review.pendingDecisions ?? 0)), 0);
+  const waiting = matched.reduce((sum, review) => sum + Number(review.pendingDecisions ?? 0), 0);
   return { total: matched.length, waiting, items: matched };
 }
 
@@ -513,7 +527,7 @@ function workBriefSummary(job, max = 220) {
   return text.replace(/[\s,;:–—-]+$/, "").trim();
 }
 
-/** Jobs by kind, Ongoing then Recurring. The API still calls an ongoing job a "project". */
+/** Jobs by kind, On-demand then Recurring. The API calls an on-demand job a "project". */
 function workJobListGroups(data, filter = "all") {
   const all = workAllJobs(data);
   const keep = (job) => filter === "attention" ? workNeedsAttention(job)
@@ -544,7 +558,7 @@ function workJobListGroups(data, filter = "all") {
   const both = [...projects, ...recurring];
   return [
     { key: "attention", label: "Needs attention", jobs: both.filter(workNeedsAttention).sort(byHealth) },
-    { key: "projects", label: "Ongoing", jobs: projects.filter(working) },
+    { key: "projects", label: "On-demand", jobs: projects.filter(working) },
     { key: "recurring", label: "Recurring", jobs: recurring.filter(working) },
     { key: "rest", label: "Paused and finished", jobs: both.filter(atRest), folded: true },
   ].filter((group) => group.jobs.length);

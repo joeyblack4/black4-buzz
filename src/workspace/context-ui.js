@@ -1245,7 +1245,7 @@ function contextScreens(React, store, helpers = {}) {
           pickedGroup && openTab ? h(ui.ListGroup, null, h(ui.SelectRow, {
             avatar: h(ui.GlyphTile, { glyph: "clock", tone: "blue" }),
             title: "View jobs",
-            subtitle: "This topic lists saved documents. Find ongoing and recurring work in Jobs.",
+            subtitle: "This topic lists saved documents. Find on-demand and recurring work in Jobs.",
             onOpen: () => openTab("jobs", { businessId, params: { view: "list" } }),
           })) : null);
       } else if (useTopicsHome) {

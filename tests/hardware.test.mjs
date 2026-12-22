@@ -1,4 +1,4 @@
-import { STAFF_HOSTS } from "../plugins/staff/plugin.js";
+import { STAFF_HOSTS } from "./staff-client.mjs";
 // Black 4 hardware (the hosted agent type in plugins/black4) against a door
 // double, then the real door transport against fake MCP and door servers:
 // no machine, no network.

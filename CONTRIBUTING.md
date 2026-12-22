@@ -11,13 +11,13 @@ and the rebuilt plugin file.
 
 | Plugin | Installed folder | Edit here | Rebuild command |
 | --- | --- | --- | --- |
-| **Black 4** (`ai.black4`) | `plugins/black4/` | `src/`, `kit/`, `plugins/black4/plugin.js` | `npm run build` |
-| **Black 4 Staff** (`ai.black4.staff`) | `plugins/staff/` | `src/staff/`, `src/fleet/`, and the Roadmap source | `npm run build` |
+| **Black 4 Core** (`ai.black4`) | `plugins/black4/` | `src/`, `kit/`, `plugins/black4/plugin.js` | `npm run build` |
 | **Black 4 Plugin QA** (`ai.black4.plugin-qa`) | `plugins/plugin-qa/` | `src/plugin-qa/` | `npm run build` |
 | **Local AI Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions/` | `subscriptions/src/` | `npm run build --prefix subscriptions` |
 
 The provider-specific subscription folders are compatibility builds from those
-same sources. Roadmap is built into Staff. Existing Roadmap installations keep
+same sources. Black 4 Operations (`ai.black4.staff`) is staff-only and lives in
+private `joeyblack4/black4-buzz-staff`, not here. Roadmap is built into Core. Existing Roadmap installations keep
 their board and take precedence if both plugins are enabled.
 
 ## Local setup & verification

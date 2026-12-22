@@ -77,17 +77,17 @@ const press = (node, name) => { const hit = buttons(node).find((button) => words
 
 for (const compact of [true, false]) {
   const place = compact ? "side panel" : "full page";
-  const tabs = (view) => buttons(view.draw()).map(words).filter((name) => /^(All|Ongoing|Recurring)$/.test(name));
+  const tabs = (view) => buttons(view.draw()).map(words).filter((name) => /^(All|On-demand|Recurring)$/.test(name));
   test(`${place}: a business with one job has the same tabs as one with every kind`, () => {
     for (const jobs of [[job("a", "recurring")], [job("a", "recurring", { health: "late" }), job("b", "project"), job("c", "recurring", { status: "paused" })]]) {
-      assert.deepEqual(tabs(screen(jobs, { compact })), ["All", "Ongoing", "Recurring"]);
+      assert.deepEqual(tabs(screen(jobs, { compact })), ["All", "On-demand", "Recurring"]);
     }
   });
 
   test(`${place}: what needs a person comes first, what's over is folded, and nothing is lost`, () => {
     const view = screen([job("ok", "recurring"), job("over", "project", { status: "done", health: "done" }), job("late", "recurring", { health: "late" }), job("open", "project"), job("rest", "recurring", { status: "paused", health: "paused" })], { compact });
     const now = words(view.draw());
-    assert.match(now, /Needs attention 1 Job late.*Ongoing Job open.*Recurring Job ok.*Paused and finished \(2\)/);
+    assert.match(now, /Needs attention 1 Job late.*On-demand Job open.*Recurring Job ok.*Paused and finished \(2\)/);
     assert.doesNotMatch(now, /Job over|Job rest/, "folded");
     press(view.draw(), "Paused and finished (2)");
     assert.match(words(view.draw()), /Paused and finished \(2\).*Job (over|rest).*Job (over|rest)/);
@@ -95,10 +95,10 @@ for (const compact of [true, false]) {
 
   test(`${place}: a tab shows only its kind, and an empty one says so with a way back`, () => {
     const view = screen([job("a", "recurring", { health: "late" }), job("c", "recurring")], { compact });
-    press(view.draw(), "Ongoing");
+    press(view.draw(), "On-demand");
     const now = words(view.draw());
     assert.doesNotMatch(now, /Job a|Job c/);
-    assert.match(now, /No ongoing jobs/);
+    assert.match(now, /No on-demand jobs/);
     press(view.draw(), "Show all jobs");
     assert.match(words(view.draw()), /Job a.*Job c/);
   });
@@ -111,8 +111,8 @@ for (const compact of [true, false]) {
     assert.match(words(view.draw()), /My jobs · 1 Everyone's.*Job a/, "yours to start with");
     assert.doesNotMatch(words(view.draw()), /Job b|Job c/);
     assert.equal(jobsAttention(businessId, data), 0, "the sidebar counts what the list shows");
-    press(view.draw(), "Ongoing");
-    assert.match(words(view.draw()), /None of the ongoing jobs are yours Yours are the ones assigned to you/);
+    press(view.draw(), "On-demand");
+    assert.match(words(view.draw()), /None of the on-demand jobs are yours Yours are the ones assigned to you/);
     press(view.draw(), "Show all jobs");
     assert.match(words(view.draw()), /Job b.*Job c.*Job a/);
     assert.equal(jobsAttention(businessId, data), 1);
@@ -151,7 +151,7 @@ test("a job's long notes are one line each until opened, and its reviews are nam
   assert.doesNotMatch(now, /run_id|##|\*\*/, "no raw note on the page");
   // One closed line on the job: Reviews is where they are decided.
   assert.match(now, /Reviews 1 to decide · 1 not finished/);
-  assert.match(now, /Latest work Publish the menu Review, waiting for a decision/);
+  assert.match(now, /Open review Publish the menu Waiting for a decision/);
   assert.equal(now.match(/Publish the menu|Restore the redirect|Old titles/g).length, 1, "only the newest is named before Reviews is opened");
   press(view.draw(), "Reviews");
   now = words(view.draw());
@@ -334,4 +334,115 @@ test("a job says its review was partly sent back, not that it was approved, and 
   assert.match(words(view.draw()), /Win back phone orders.*Review, 1 approved, 1 sent back for changes/);
   await reviewsStore.readOutcome("biz-back", row);
   assert.deepEqual(asked, [["open_review", { businessId: "biz-back", assetId: "rv_1" }]]);
+});
+
+for (const compact of [true, false]) {
+  test(`Jobs counts a waiting job once and keeps its run status (${compact ? "panel" : "page"})`, () => {
+    const businessId = `bakery-${compact}`;
+    const jobs = [job("bread", "recurring"), job("menu", "project"), job("stock", "recurring", { health: "late" }), job("plain", "project")];
+    // Server counts include Reviews beyond the first page of cards.
+    const queue = { businessId, truncated: true, reviews: [], jobs: [{ id: "bread", reviews: 2 }, { id: "menu", reviews: 1 },
+      { id: "stock", reviews: 1 }, { id: "plain", reviews: 0 }] };
+    const reviewQueue = { subscribe: () => () => {}, scopedQueue: () => queue, readScoped: async () => queue };
+    const view = screen(jobs, { businessId, compact, helpers: { reviewQueue } });
+    const data = { goals: [{ jobs }], unlinkedJobs: [jobs[0]] };
+    assert.equal(jobsAttention(businessId, data, queue), 3);
+    assert.match(words(view.draw()), /Needs attention 3 .*Running late.*1 review pending.*Job menu.*1 review pending.*Job bread.*2 reviews pending.*On-demand Job plain/);
+    press(view.draw(), "Recurring");
+    assert.doesNotMatch(words(view.draw()), /Job menu/);
+    queue.jobs = [];
+    assert.equal(jobsAttention(businessId, data, queue), 1);
+    assert.match(words(view.draw()), /Needs attention 1 .*Recurring Job bread/);
+    queue.businessId = "elsewhere";
+    queue.jobs = [{ id: "bread", reviews: 2 }];
+    assert.doesNotMatch(words(view.draw()), /reviews pending/);
+    assert.equal(jobsAttention(businessId, data, queue), 1);
+  });
+}
+
+test("a waiting Review stays directly reachable above newer work and opens the right asset", () => {
+  const menu = job("menu", "project");
+  const review = (id, title, pendingDecisions, day) => ({ id, title, pendingDecisions, job: { id: menu.id }, updatedAt: `2026-12-${day}T00:00:00Z` });
+  const reviews = [review("a", "Confirm prices", 3, 10), review("b", "New packaging", 0, 11),
+    { ...review("c", "Old prices", 1, 12), voided: true }, { ...review("d", "Stock report", 1, 13), kind: "report" }];
+  const view = screen([menu], { params: { job: menu.id }, reviews, details: { menu: { job: menu, links: [], threads: [], updates: [], runs: [] } } });
+  assert.match(words(view.draw()), /Open review Confirm prices 3 decisions pending.*Latest work New packaging/);
+  press(view.draw(), "Confirm prices");
+  assert.deepEqual(view.opened, ["a"]);
+  reviews[0].pendingDecisions = 0;
+  assert.doesNotMatch(words(view.draw()), /Waiting for a decision|decisions pending/);
+});
+
+test("the direct link prioritizes a decision in this viewer's queue, and survives a newer report", () => {
+  const sweep = job("daily", "recurring");
+  const row = (id, title, pendingDecisions, day) => ({ id, title, pendingDecisions, job: { id: sweep.id }, updatedAt: `2026-12-${day}T00:00:00Z` });
+  const reviews = [row("other", "Holiday hours", 1, 15), row("mine", "Weekend prices", 1, 10)];
+  const report = { ...row("report", "Sales report", 0, 18), kind: "report" };
+  const view = screen([sweep], { businessId: "shop", params: { job: sweep.id }, reviews, details: { daily: { job: sweep } },
+    helpers: { reviewQueue: { subscribe: () => () => {}, scopedQueue: () => ({ businessId: "shop", reviews: [{ assetId: "mine" }] }), readScoped: async () => {} },
+      reportsStore: { subscribe: () => () => {}, load: async () => {}, stateOf: () => ({ loaded: true, reports: [report] }) } } });
+  assert.match(words(view.draw()), /Open review Weekend prices Waiting for a decision.*Latest work Sales report/);
+  for (const review of reviews) review.pendingDecisions = 0;
+  reviews[1].pendingExecution = 1;
+  assert.match(words(view.draw()), /Open review Weekend prices Decided and not finished.*Latest work Sales report/);
+  press(view.draw(), "Weekend prices");
+  assert.deepEqual(view.opened, ["mine"]);
+});
+
+test("a job held up on a reply or a problem needs attention and says why in one line", () => {
+  const thread = `buzz://message?channel=kitchen&id=${"a".repeat(64)}`;
+  const said = (kind, body, extra = {}) => ({ id: "u1", kind, body, agent: "Scout", threadUrl: thread, resolvedAt: null, createdAt: "2026-12-10T00:00:00Z", ...extra });
+  const jobs = [
+    job("ask", "recurring", { latestUpdate: said("question", "Which flour should we order?") }),
+    job("stuck", "project", { latestUpdate: said("blocker", "The supplier login stopped working.") }),
+    job("answered", "recurring", { latestUpdate: said("question", "Old question", { resolvedAt: "2026-12-11T00:00:00Z" }) }),
+    job("moving", "project", { latestUpdate: said("moving", "Titles drafted.") }),
+    job("finished", "project", { status: "done", health: "done", latestUpdate: said("question", "Never answered") }),
+    job("resting", "recurring", { status: "paused", health: "paused", latestUpdate: said("blocker", "Never fixed") }),
+  ];
+  const businessId = "held-up";
+  assert.equal(jobsAttention(businessId, { goals: [], unlinkedJobs: jobs }), 2);
+  const now = words(screen(jobs, { businessId }).draw());
+  assert.match(now, /Needs attention 2 /);
+  assert.match(now, /Waiting for a reply: Which flour should we order\?/);
+  assert.match(now, /Stuck: The supplier login stopped working/);
+  assert.match(now, /Paused and finished \(2\)/);
+  assert.doesNotMatch(now, /Old question|Never answered|Never fixed/);
+});
+
+test("why a job needs attention: what stops the work comes before a late run or a review", () => {
+  const line = (extra) => words(screen([job("one", "recurring", extra)]).draw());
+  const latestUpdate = { id: "u", kind: "question", body: "Which day?", createdAt: "2026-12-10T00:00:00Z" };
+  assert.match(line({ health: "failing", latestUpdate, lastResult: { state: "failed" } }), /Last run failed/);
+  assert.match(line({ skills: [{ name: "menu-check", state: "off" }], latestUpdate }), /Can't run until menu-check is on/);
+  assert.match(line({ health: "late", latestUpdate }), /Waiting for a reply: Which day\?/);
+  assert.match(line({ health: "late", lastResult: { state: "done" } }), /Missed its usual time\. Ran/);
+  assert.match(line({ status: "blocked", health: "blocked" }), /Marked as stuck, waiting on something/);
+});
+
+test("a job's page leads with what it waits for, and stops once that is resolved", () => {
+  const menu = job("menu", "recurring", { latestUpdate: { id: "u1", kind: "question", body: "Which cover photo?", agent: "Scout", resolvedAt: null, createdAt: "2026-12-10T00:00:00Z" } });
+  const view = screen([menu], { params: { job: menu.id }, details: { menu: { job: menu, links: [], threads: [], updates: [menu.latestUpdate], runs: [] } } });
+  assert.match(words(view.draw()), /Waiting for a reply Which cover photo\? Scout/);
+  menu.latestUpdate.resolvedAt = "2026-12-11T00:00:00Z";
+  assert.doesNotMatch(words(view.draw()), /Waiting for a reply/);
+});
+
+test("a saved next step says what happens now and who it waits on; whatever was said last wins", () => {
+  const step = (text, waitingOn = null, extra = {}) => ({ text, waitingOn, threadUrl: `buzz://message?channel=kitchen&id=${"b".repeat(64)}`, at: "2026-12-10T00:00:00Z", ...extra });
+  const asked = (createdAt) => ({ id: "u", kind: "question", body: "Which day?", agent: "Scout", threadUrl: null, resolvedAt: null, createdAt });
+  const line = (extra, kind = "project") => words(screen([job("one", kind, extra)]).draw());
+  assert.match(line({ nextStep: step("Pick the cover photo.", "Robin") }), /Needs attention 1 .*Waiting on Robin: Pick the cover photo/);
+  assert.match(line({ nextStep: step("Pick the cover photo.", "Robin") }, "recurring"), /Waiting on Robin: Pick the cover photo/);
+  const own = line({ nextStep: step("Draft the titles.") });
+  assert.match(own, /Next: Draft the titles/);
+  assert.doesNotMatch(own, /Needs attention/);
+  assert.doesNotMatch(line({ nextStep: step("Draft the titles."), latestUpdate: asked("2026-12-09T00:00:00Z") }), /Waiting for a reply/);
+  assert.match(line({ nextStep: step("Draft the titles.", "Robin"), latestUpdate: asked("2026-12-11T00:00:00Z") }), /Waiting for a reply: Which day\?/);
+  assert.doesNotMatch(line({ status: "paused", health: "paused", nextStep: step("Pick one.", "Robin") }), /Waiting on|Next:/);
+
+  const page = (extra) => { const one = job("one", "project", extra); return words(screen([one], { params: { job: one.id }, details: { one: { job: one, links: [], threads: [], updates: [], runs: [] } } }).draw()); };
+  assert.match(page({ nextStep: step("Pick the cover photo.", "Robin") }), /Waiting on Robin Pick the cover photo/);
+  assert.match(page({ nextStep: step("Draft the titles.") }), /Next step Draft the titles/);
+  assert.doesNotMatch(page({ status: "done", health: "done", nextStep: step("Draft the titles.") }), /Next step/);
 });

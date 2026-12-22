@@ -141,7 +141,7 @@ test("New job asks once what needs to get done, and the list line comes from it"
   const store = workStore(async (name, args) => { if (name === "create_standing_work") { sent.push(args); return { job: { id: "new" } }; } return goals("Sell more"); });
   const view = stage((React) => jobsScreens(React, store).JobForm, { businessId: "biz" });
   let tree = view.draw();
-  assert.match(words(tree), /New job Ongoing.*Recurring.*What needs to get done\?.*Why it exists.*Short name.*Goal/);
+  assert.match(words(tree), /New job On-demand.*Recurring.*What needs to get done\?.*Why it exists.*Short name.*Goal/);
   assert.equal(all(tree, "textarea").length + all(tree, "input").length, 3, "what, why and a name");
   const fields = [...all(tree, "input"), ...all(tree, "textarea")];
   const type = (like, value) => { const field = [...all(view.draw(), "input"), ...all(view.draw(), "textarea")].find((f) => like.test(f.props.placeholder)); field.props.onChange({ target: { value } }); };
@@ -229,7 +229,7 @@ test("a goal or job link card names what it is, and looks again for one just sav
   goal.draw(); await settle();
   assert.match(words(goal.draw()), /fresh Goal · No jobs yet/);
   const job = card(`${base}?zoom=jobs&item=${encodeURIComponent("job:sw_1")}`);
-  assert.match(words(job.draw()), /Holiday menu Ongoing job · Active/);
+  assert.match(words(job.draw()), /Holiday menu On-demand job · Active/);
   const gone = card(`${base}?zoom=jobs&item=${encodeURIComponent("job:sw_no")}`);
   gone.draw(); await settle();
   assert.match(words(gone.draw()), /This job isn't in the list/);

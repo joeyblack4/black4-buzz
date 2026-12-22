@@ -15,6 +15,11 @@ const MY_WORK_FILTERS = 4;
 const MY_WORK_TALK_MS = 10 * 60_000;
 /** How many times to go on waiting for a message Buzz is still sending. Each wait is about 15 seconds. */
 const MY_WORK_WAITS = 8;
+/** The threads a message is being sent to or dropped from now, across every business and sign-in, so two rows on one
+ * thread never both write to it. */
+const MY_WORK_POSTING = new Set();
+const myWorkPlace = (thread) => `${workspaceHost(thread.communityOrigin)}:${myWorkKey(thread)}`;
+const MY_WORK_BUSY = "Another message to this thread is still being sent. Try again in a moment.";
 /** Whether this Buzz lets a plugin post and hear how it went. */
 const myWorkCanPost = (session) => ["send", "retry", "recovery", "acknowledge", "dismiss", "snapshot"].every((name) => typeof session?.outbox?.[name] === "function") && session.outbox.supports?.(9) === true && typeof session.channelWrites?.delivered === "function";
 /** The most messages one catch-up read brings; a full one may have missed some. */
@@ -250,7 +255,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (!due.length) return;
     state.looking = true;
     try {
-      await Promise.resolve(session.profiles?.ensure?.([...new Set(due.flatMap((thread) => session.channels?.get?.(thread.channelId)?.members ?? []))])).catch(() => {});
+      await Promise.resolve(session.profiles?.ensure?.([...new Set(due.flatMap((thread) => myWorkMembers(session.channels?.get?.(thread.channelId))))])).catch(() => {});
       for (let at = 0; at < due.length; at += MY_WORK_FILTERS - 1) {
         const some = due.slice(at, at + MY_WORK_FILTERS - 1), roots = some.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), asOf = some.map(lastAt);
         let events = null;
@@ -290,6 +295,9 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (ids.some((id) => state.posts.get(id)?.state === "sending")) return false;
     let sending = { ...message, ids, eventId: message.eventId ?? null };
     const at = Math.floor(now() / 1000) * 1000, mark = (next) => { for (const id of ids) state.posts.set(id, { ...sending, at, error: null, ...next }); emit(); };
+    const place = myWorkPlace(message.thread);
+    if (MY_WORK_POSTING.has(place)) { mark({ state: "failed", error: MY_WORK_BUSY }); return false; }
+    MY_WORK_POSTING.add(place);
     mark({ state: "sending" });
     try {
       const session = postable(message.thread, here), { outbox } = session, recovery = { key: `black4-work:${myWorkKey(message.thread)}`, value: "" };
@@ -302,7 +310,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       else if (["failed", "unknown"].includes(heldIn(session, sending.eventId)?.delivery)) outbox.retry(sending.eventId);
       await settled(session, sending.eventId, here);
       await Promise.resolve(outbox.acknowledge(sending.eventId)).catch(() => {});
-    } catch (error) { mark({ state: "failed", error: workErrorText(error) }); return false; }
+    } catch (error) { mark({ state: "failed", error: workErrorText(error) }); return false; } finally { MY_WORK_POSTING.delete(place); }
     for (const id of ids) if (sending.draft && state.view.drafts.get(id) === sending.draft) state.view.drafts.delete(id);
     mark({ state: "sent" });
     feeds.get(businessId)?.poke(true);
@@ -315,6 +323,9 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (last?.state !== "failed") return;
     const mark = (next) => { for (const other of last.ids) { if (next) posts.set(other, { ...last, ...next }); else posts.delete(other); } emit(); };
     if (!last.eventId) return mark(null);
+    const place = myWorkPlace(last.thread);
+    if (MY_WORK_POSTING.has(place)) return mark({ error: MY_WORK_BUSY });
+    MY_WORK_POSTING.add(place);
     mark({ state: "sending" });
     try {
       const session = postable(last.thread, here), { outbox } = session;
@@ -325,7 +336,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       await outbox.dismiss(last.eventId, { key: `black4-work:${myWorkKey(last.thread)}`, value: "" });
       if (heldIn(session, last.eventId)) throw new Error("Buzz is still trying to send it. Try again in a moment.");
       mark(null);
-    } catch (error) { mark({ state: "failed", error: workErrorText(error) }); }
+    } catch (error) { mark({ state: "failed", error: workErrorText(error) }); } finally { MY_WORK_POSTING.delete(place); }
   };
   const refresh = async (businessId) => { const feed = feeds.get(businessId); await load(businessId); feed?.poke(true); };
   return { subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); }, version: () => revision, stateOf, settingsOf, load, sync, follow, refresh, actions, look, post, retryPost, dropPost };

@@ -705,3 +705,41 @@ test("a thread the person just wrote in isn't offered for a nudge", async () => 
   follow(); await run();
   assert.equal(checks(await page.settle()).length, 0);
 });
+
+test("two rows on one thread never both send to it, whichever business or sign-in they are drawn for", async () => {
+  const world = posting([]), here = () => ({ session: world.session, origin }), message = { kind: "push", thread: thread(hex("c")), text: "@Ada carry on", people: [ada] };
+  // Both ask Buzz for an earlier message before either has sent.
+  const first = rig([], { session: world.session }).store, second = rig([], { session: world.session }).store;
+  const results = await Promise.all([first.post("larkfield", ["one"], message, here), first.post("larkfield", ["two"], message, here), second.post("brook", ["three"], message, here)]);
+  assert.deepEqual(results, [true, false, false]); assert.equal(world.sent.length, 1);
+  assert.match(first.stateOf("larkfield").posts.get("two").error, /still being sent/);
+  assert.equal(await first.post("larkfield", ["four"], { ...message, thread: thread(hex("d")) }, here), true, "another thread doesn't wait, and nothing is left locked");
+  assert.equal(await second.retryPost("brook", "three", here), true);
+});
+
+test("a message isn't dropped while another row is sending to its thread", async () => {
+  const world = posting([], { fails: 1 }), here = () => ({ session: world.session, origin }), { store } = rig([], { session: world.session }), message = { kind: "push", thread: thread(hex("c")), text: "@Ada carry on", people: [ada] };
+  assert.equal(await store.post("larkfield", ["one"], message, here), false);
+  const retry = store.retryPost("larkfield", "one", here);
+  store.stateOf("larkfield").posts.set("two", { ...message, ids: ["two"], eventId: "m1", state: "failed" });
+  await store.dropPost("larkfield", "two", here);
+  assert.match(store.stateOf("larkfield").posts.get("two").error, /still being sent/);
+  assert.equal(await retry, true); assert.equal(world.sent.length, 1);
+});
+
+test("two jobs in one thread are asked about and sent as one message", async () => {
+  const world = posting([said("1", ada, 1, "c")]), link = `buzz://message?channel=sales&id=${hex("c")}`;
+  const goalsStore = { ...noJobs, goals: () => ({ data: { unlinkedJobs: [job("left", { sourceThreadUrl: link }), job("right", { sourceThreadUrl: link })] } }) };
+  const { page } = await list([], world, { goalsStore, originOf: () => origin });
+  for (const name of ["Pick Job left", "Pick Job right"]) checks(await page.settle()).find((box) => box["aria-label"] === name).onClick({ stopPropagation() {} });
+  assert.match(await page.text(), /2 selected/);
+  await page.click("Push forward →");
+  assert.match(await page.text(), /Nudge 1 agent \(@Ada\)\?/);
+  await page.click("Send"); await tick();
+  assert.equal(world.sent.length, 1);
+});
+
+test("an agent in a direct conversation is found when Buzz lists its people as participants", () => {
+  assert.deepEqual(myWorkAgentsIn({ participants: [ada, sam] }, agentProfiles).map((agent) => agent.name), ["Ada"]);
+  assert.deepEqual(myWorkAgentsIn({ members: [viewer, ada], participants: [ada] }, agentProfiles).map((agent) => agent.name), ["Ada"], "once");
+});

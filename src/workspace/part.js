@@ -2,7 +2,7 @@
 const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
 const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
-  ["work", "Work", "target"],
+  ["work", "Work", "circleCheck"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
@@ -1114,8 +1114,10 @@ export function installWorkspace(ctx, options) {
           onClick: () => navigate({ version: 1, kind: "page", pluginId: "ai.black4", pageId }) }, label)))));
   }
 
+  // Every row of the menu opens, plus two screens reached elsewhere. Buzz refuses a tab that isn't here.
   // "team" is what Tools was called until 2026-12: Buzz can still have it open, or in Back.
-  const route = { version: 1, validate: p => !!p && typeof p === "object" && ["team","tools","money-map","data","company","you","jobs","home","reports","context","reviews","roadmap","agents","guide"].includes(p.tab)
+  const openable = new Set([...WORKSPACE_ROWS.map(([id]) => id), "team", "agents", "guide"]);
+  const route = { version: 1, validate: p => !!p && typeof p === "object" && openable.has(p.tab)
     && Object.values(p).every(v => typeof v === "string" && v.length <= 1024) };
   ctx.pages.register({ id: "workspace", title: workspaceTitle, primary: false, placement: "dock", conversationNavigation: true, layout: "workspace", route, icon: ui.glyphImage("columns"), component: Workspace });
   // Links agents posted before documents were left to them. They open the Context list of the reader's workspace:

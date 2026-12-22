@@ -9,8 +9,8 @@ import { drawn } from "./drawn.mjs";
 import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
 
 const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
-writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens };`);
-const { myWorkStore, myWorkScreens } = await import(pathToFileURL(copy));
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens, WORKSPACE_ROWS };`);
+const { myWorkStore, myWorkScreens, installWorkspace, WORKSPACE_ROWS } = await import(pathToFileURL(copy));
 
 const hex = (c) => c.repeat(64), origin = "wss://larkfield.example", viewer = hex("f"), at = "2026-12-22T10:00:00.000Z", seconds = Date.parse(at) / 1000;
 const thread = (rootId = hex("a"), channelId = "sales") => ({ communityOrigin: origin, channelId, rootId });
@@ -208,4 +208,31 @@ test("before the server has Work, the panel says so in words", async () => {
   const { store } = rig([], { fail: { get_my_work: Object.assign(new Error("nope"), { serverCode: "unknown_tool" }) } });
   await store.load("larkfield");
   assert.match(await screen(store).page.text(), /isn't on Black 4's server yet/);
+});
+
+test("every row of the menu is a page and a side panel Buzz will open, and Work draws its rows in both", async () => {
+  const shared = "wss://black4.communities.buzz.xyz", own = { businessId: "business-black4", status: "active", name: "Internal" };
+  const asked = [], person = { kind: "staff" };
+  for (const compact of [false, true]) {
+    let page, panel, card, scope;
+    const screen = drawn((React) => {
+      const ctx = { react: React, effect() {}, relay: { snapshot: () => ({ origin: shared, viewer }), subscribe: () => () => {} }, reflect: { get: () => undefined },
+        pages: { register(p) { page = p; } }, panels: { register(p) { panel = p; } } };
+      scope = installWorkspace(ctx, { list: () => [own], account: () => person, listen: () => () => {}, lookup: () => undefined,
+        sections: { registerCard(c) { card = c; } },
+        call: async (name) => { asked.push(name); return name.endsWith("_my_work") ? { rows: [row("one", { title: "Renew the lease" })], more: false, settings } : { businesses: [own] }; } });
+      return compact ? () => panel.component({ target: "https://app.black4.ai/buzz-workspace?tab=work&business=business-black4" })
+        : () => page.component({ route: { params: { tab: "work", business: "business-black4" } } });
+    }, {});
+    for (const [id] of WORKSPACE_ROWS) {
+      assert.equal(page.route.validate({ tab: id, business: own.businessId }), true, `${id} opens as a page`);
+      assert.equal(panel.matches(`https://app.black4.ai/buzz-workspace?tab=${id}&business=${own.businessId}`), true, `${id} opens beside a chat`);
+    }
+    assert.equal(page.route.validate({ tab: "staff" }), false);
+    const text = await screen.text();
+    assert.match(text, /Renew the lease/, compact ? "beside a chat" : "as a page");
+    assert.match(text, /Waiting on you/);
+    scope?.dispose?.();
+  }
+  assert.ok(asked.includes("get_my_work") || asked.includes("sync_my_work"));
 });

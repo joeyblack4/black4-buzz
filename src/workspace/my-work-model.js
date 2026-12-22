@@ -76,6 +76,8 @@ export function myWorkCounts(row) {
 
 /** Where it stands and what's next. The thread itself first, then its job, then its Review. */
 export function myWorkLine(row, { live = null, job = null, now = Date.now() } = {}) {
+  // A job held up on someone already says what for.
+  if (!row && job && !live && workHeldUpOn(job)) return jobsWhyAttention(job, now);
   const next = jobsSanitizeLine(row?.nextStep || job?.nextStep?.text, 200);
   const said = live?.text ? `${live.name ? `${live.name}: ` : ""}${jobsSanitizeLine(live.text, 200)}` : "";
   const stands = said || jobsSanitizeLine(row?.statusLine, 200) || (job ? jobsWhyAttention(job, now) || jobsSanitizeLine(job.latestUpdate?.body, 200) : "");
@@ -92,6 +94,21 @@ function myWorkJob(row, jobs) {
   return jobs.find((job) => { const link = workParseBuzzLink(job.sourceThreadUrl); return link?.channelId === row.thread.channelId && link.messageId === row.thread.rootId; }) ?? null;
 }
 
+const myWorkFold = (text) => String(text ?? "").trim().toLowerCase();
+/** Whether a job is held up on this person: its next step names them, or it asked something and is theirs. A job says who
+ * by name only, so a first name counts just on a job of their own. `me`: their email, and their names here. */
+export function myWorkHeld(job, me, jobs = [job]) {
+  const held = workHeldUpOn(job);
+  if (!held || !me) return false;
+  const email = myWorkFold(me.email), assigned = (one) => !!email && myWorkFold(one.assigneeEmail) === email;
+  if (held.kind !== "waiting") return assigned(job) || (job.mine === true && !job.assigneeEmail && !job.assigneeName);
+  const words = (text) => text.match(/[\p{L}\p{N}'-]+/gu) ?? [], known = (me.names ?? []).map(myWorkFold).filter(Boolean), here = new Set(known.flatMap(words));
+  // A job of theirs can be on a teammate, so its name counts as theirs only by their email or a name they go by here.
+  const theirs = (one) => assigned(one) || (one.mine === true && words(myWorkFold(one.assigneeName)).some((word) => here.has(word)));
+  const who = myWorkFold(held.who), names = [...known, ...jobs.filter(theirs).map((one) => myWorkFold(one.assigneeName)).filter(Boolean)];
+  return who === email || names.includes(who) || (job.mine === true && names.some((name) => words(who).includes(name.split(/\s+/)[0])));
+}
+
 /** Jobs of this person's that should be moving and aren't, and that wait on no one's answer. */
 function myWorkStalled(jobs, now) {
   return jobs.filter((job) => {
@@ -104,35 +121,38 @@ function myWorkStalled(jobs, now) {
 
 /** The three lists. A job with a row of its own is drawn there and nowhere else. `originOf(channelId)`: the community a
  * job's thread is in, which its link doesn't say. */
-export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null }) {
-  const jobs = workAllJobs(data), goalOf = (path, job) => {
-    const goal = path ? workFindGoal(data, path) : null;
-    return goal ? { path: goal.path, title: goal.title } : (([first]) => first?.path ? { path: first.path, title: first.title } : null)(workGoalLabelsForJob(data, job));
+export function myWorkGroups({ rows = [], data = null, now = Date.now(), originOf = () => null, me = null }) {
+  // `goals`: every goal an item moves, the one it names first; `goal`: the one drawn on it.
+  const jobs = workAllJobs(data), goalsOf = (path, job) => {
+    const goals = [path ? workFindGoal(data, path) : null, ...workGoalLabelsForJob(data, job)].filter((goal) => goal?.path).map(({ path, title }) => ({ path, title }));
+    const unique = [...new Map(goals.map((goal) => [goal.path, goal])).values()];
+    return { goals: unique, goal: unique[0] ?? null };
   };
-  const items = rows.map((row) => { const job = myWorkJob(row, jobs); return { id: row.id, row, job, thread: row.thread, title: row.title, goal: goalOf(row.goalPath, job) }; });
+  const items = rows.map((row) => { const job = myWorkJob(row, jobs); return { id: row.id, row, job, thread: row.thread, title: row.title, ...goalsOf(row.goalPath, job) }; });
   const held = new Set(items.map((item) => item.job?.id).filter(Boolean));
   const threadOf = (job) => { const link = workParseBuzzLink(job.nextStep?.threadUrl ?? job.sourceThreadUrl); const communityOrigin = link?.messageId ? originOf(link.channelId) : null; return communityOrigin ? { communityOrigin, channelId: link.channelId, rootId: link.messageId } : null; };
+  const ofJob = (job, more) => ({ id: `job:${job.id}`, row: null, job, title: job.name, ...goalsOf(null, job), thread: threadOf(job), ...more });
   return {
     pinned: items.filter((item) => item.row.pin !== null).sort((a, b) => a.row.pin - b.row.pin),
-    waiting: items.filter((item) => item.row.pin === null && item.row.state !== "moving"),
-    moving: [...items.filter((item) => item.row.pin === null && item.row.state === "moving"), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id))
-      .map((job) => ({ id: `job:${job.id}`, row: null, job, title: job.name, goal: goalOf(null, job), thread: threadOf(job) }))],
+    waiting: [...items.filter((item) => item.row.pin === null && item.row.state !== "moving"),
+      ...jobs.filter((job) => !held.has(job.id) && myWorkHeld(job, me, jobs)).map((job) => ofJob(job, { waits: true }))],
+    moving: [...items.filter((item) => item.row.pin === null && item.row.state === "moving"), ...myWorkStalled(jobs, now).filter((job) => !held.has(job.id)).map((job) => ofJob(job))],
   };
 }
 
 /** The rows a filter leaves, how many each status has within the goal and job picked, and the goals and jobs to pick from. */
 export function myWorkFilter(groups, { status = "all", goal = "", job = "" } = {}) {
   const all = [...groups.pinned, ...groups.waiting, ...groups.moving];
-  const fits = (item) => (!goal || item.goal?.path === goal) && (!job || item.job?.id === job);
+  const fits = (item) => (!goal || item.goals.some((one) => one.path === goal)) && (!job || item.job?.id === job);
   // A pinned row is in both of its lists: it counts as waiting while something on it is open.
-  const waits = (item) => !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
+  const waits = (item) => item.waits === true || !!item.row && item.row.state !== "moving" && (item.row.pin === null || item.row.sources.some((source) => source.open));
   const proactive = (item) => item.row?.proactive === true;
   const within = { all: () => true, waiting: waits, moving: (item) => !waits(item), proactive }[status] ?? (() => true);
   const keep = (list) => list.filter((item) => fits(item) && within(item));
-  const fitting = all.filter(fits), choices = (of) => [...new Map(all.map(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
+  const fitting = all.filter(fits), choices = (of) => [...new Map(all.flatMap(of).filter(Boolean).map((choice) => [choice.id, choice])).values()].sort((a, b) => a.label.localeCompare(b.label));
   return { pinned: keep(groups.pinned), waiting: keep(groups.waiting), moving: keep(groups.moving),
-    counts: { all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
-    goals: choices((item) => item.goal && { id: item.goal.path, label: item.goal.title }), jobs: choices((item) => item.job && { id: item.job.id, label: item.job.name }) };
+    counts: { any: all.length, all: fitting.length, waiting: fitting.filter(waits).length, moving: fitting.filter((item) => !waits(item)).length, proactive: fitting.filter(proactive).length },
+    goals: choices((item) => item.goals.map((goal) => ({ id: goal.path, label: goal.title }))), jobs: choices((item) => item.job && { id: item.job.id, label: item.job.name }) };
 }
 
 /** When something last happened on an item: the last message in its thread, what is open on it, or its job. */
@@ -141,9 +161,21 @@ export function myWorkAt(item, live = null) {
   const times = open.length || live?.at ? open : item.job ? [item.job.latestUpdate?.createdAt, item.job.nextStep?.at, item.job.updatedAt, item.job.createdAt] : [item.row?.updatedAt];
   return Math.max(live?.at ?? 0, ...times.map((at) => Date.parse(at) || 0));
 }
-/** Waiting and Moving by when something last happened. Pinned keeps the person's own order. */
-export function myWorkSort(groups, sort, atOf) {
-  const way = sort === "oldest" ? 1 : -1, by = (list) => [...list].sort((a, b) => way * (atOf(a) - atOf(b)));
+/** The business's goals, the person's own order first and the rest as Black 4 lists them. */
+export function myWorkGoalOrder(data, order = []) {
+  const goals = (Array.isArray(data?.goals) ? data.goals : []).filter((goal) => goal?.path), place = (goal) => { const at = order.indexOf(goal.path); return at < 0 ? order.length : at; };
+  return goals.map(({ path, title }) => ({ path, title })).sort((a, b) => place(a) - place(b));
+}
+/** Within one goal: 0 unblocks something (a Review to decide, a job that needs attention), 1 is work on a job or goal, 2 is anything else. */
+const myWorkTier = (item) => item.row?.sources.some((source) => source.open && source.kind === "review") || (item.job && workNeedsAttention(item.job)) ? 0 : item.job || item.goals.length ? 1 : 2;
+/** Waiting and Moving, each in its own order. Pinned keeps the person's. "impact": the highest goal an item moves, then
+ * what it unblocks, then the newest; no goal comes last. `goals`: highest first. An item with no known time comes last. */
+export function myWorkSort(groups, sort, atOf, goals = []) {
+  const newest = (a, b, way = -1) => { const [x, y] = [atOf(a), atOf(b)]; return (!x || !y ? (x ? -1 : y ? 1 : 0) : way * (x - y)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); };
+  const rank = new Map(goals.map((goal, at) => [goal.path, at])), rankOf = (goal) => goal ? rank.get(goal.path) ?? goals.length : goals.length + 1;
+  // The goal that put it there is the one drawn on it.
+  const top = (item) => item.goals.length < 2 ? item : { ...item, goal: item.goals.reduce((best, goal) => rankOf(goal) < rankOf(best) ? goal : best) };
+  const by = (list) => sort === "impact" ? list.map(top).sort((a, b) => rankOf(a.goal) - rankOf(b.goal) || myWorkTier(a) - myWorkTier(b) || newest(a, b)) : [...list].sort((a, b) => newest(a, b, sort === "oldest" ? 1 : -1));
   return { ...groups, waiting: by(groups.waiting), moving: by(groups.moving) };
 }
 

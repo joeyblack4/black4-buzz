@@ -2,13 +2,14 @@
 const BLACK4_PANEL_ORIGIN = "https://app.black4.ai";
 const panelUnwrap = contextUnwrap;
 const WORKSPACE_ROWS = [
+  ["work", "Work", "target"],
   ["context", "Context", "bulb"], ["home", "Goals", "radar"], ["jobs", "Jobs", "clock"],
   ["reviews", "Reviews", "decisions"], ["reports", "Reports", "inbox"],
   ["money-map", "Money Map", "route"], ["tools", "Tools", "key"], ["data", "Data", "database"], ["company", "Company", "people"], ["roadmap", "Roadmap", "route"], ["you", "You", "user"],
 ];
 /** Screens only Black 4 staff see while they're being finished. Everyone gets the same build, so who is signed in decides.
  * Take one out of this list to give it to customers. */
-export const UNRELEASED_VIEWS = new Set(["tools", "team", "data", "company", "you"]);
+export const UNRELEASED_VIEWS = new Set(["work", "tools", "team", "data", "company", "you"]);
 function panelUrlFor({ tab, businessId, params = {} }) {
   return BLACK4_PANEL_ORIGIN + "/buzz-workspace?" + new URLSearchParams({ ...params, tab, business: businessId });
 }
@@ -49,9 +50,8 @@ function workspaceThreadOrigin(s) {
 
 // The inline conversation and its workspace belong to the same visit.
 // A second requestOpen would replace the visit and discard the reply composer.
-export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait = (ms) => new Promise((done) => setTimeout(done, ms)) } = {}) {
+export function workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, wait = (ms) => new Promise((done) => setTimeout(done, ms)), origin = workspaceThreadOrigin(s) } = {}) {
   let sequence = 0;
-  const origin = workspaceThreadOrigin(s);
   const currentVisit = () => {
     const t = nav?.snapshot?.()?.entry?.target;
     if (t?.kind !== "conversation" || !scope.valid(s)) return null;
@@ -607,6 +607,7 @@ export function installWorkspace(ctx, options) {
         invoke, sidebar, work, skills: skillsDetailStore(invoke, work), activity: activityStore(invoke), reports: reportsStore(invoke, { sync: scopedSync, changes }), reviews: reviewsTabStore(invoke, { sync: scopedSync, changes }),
         context, tools, apps: appsStore(invoke), company, companyAccess, brand: brandStore(invoke), billing: billingStore(invoke), details: companyDetailsStore(invoke), data: dataTabStore(invoke), numbers: numbersStore(invoke), explorer: explorerStore(invoke),
         you: youTabStore(invoke, { email: s.account?.email, keysChanged: options.keysChanged, pending: pendingSignIns(s) }),
+        myWork: myWorkStore(invoke),
         workLinkCard: () => (cachedWorkLinkCard ??= jobsScreens(React, work).WorkLinkCard),
         contextLinkCard: (businessName) => {
           if (!cachedContextLinkCard || cachedContextLinkName !== businessName) {
@@ -779,8 +780,30 @@ export function installWorkspace(ctx, options) {
       h(ui.ShortcutMenu, { key: "shortcuts", label: "All Features", rows, onChange: change,
         footer: row({ id: "guide", label: "How it works", glyph: "list" }) }));
   }
+  /** Keeps Work's list fed while the sidebar or the panel draws it. A community's mentions go to the business it belongs
+   * to; Black 4's own shared community has none mapped, so there they go to Black 4's own list. */
+  function useMyWork(s) {
+    const { businessId } = s.current, { myWork } = resources(s), sees = workspaceCanSee(s.account, businessId, "work");
+    const reviewQueue = options.getReviews?.()?.store;
+    const version = React.useSyncExternalStore(myWork.subscribe, myWork.version, myWork.version);
+    React.useEffect(() => {
+      if (!sees) return undefined;
+      const relay = () => ctx.relay?.snapshot?.();
+      const here = () => { const now = relay(); return scope.valid(s) && workspaceHost(now?.origin) === workspaceHost(s.origin) ? now : null; };
+      const home = workspaceHost(s.origin) === "black4.communities.buzz.xyz" ? "business-black4" : null;
+      if (reviewQueue && !reviewQueue.scopedQueue({ businessId })) void reviewQueue.readScoped({ businessId }).catch(() => {});
+      return myWork.follow(businessId, {
+        buzz: () => { const now = here(); return { session: now?.session, origin: now ? s.origin : null, viewer: now?.viewer }; },
+        queue: () => reviewQueue?.scopedQueue({ businessId }) ?? null,
+        pings: () => home ? businessId === home : workspaceThreadOrigin(s) === s.origin,
+        watch: (poke) => [myWorkInbox(() => here()?.session, ctx.relay?.subscribe, poke), reviewQueue?.subscribe(poke)],
+      });
+    }, [businessId, sees, s]);
+    return { myWork, version, sees };
+  }
   function BusinessRows({ s, conversation, open, showRoster }) {
     const { businessId } = s.current, { work, reports, tools, data: dataStore } = resources(s);
+    const { myWork, sees: seesWork } = useMyWork(s);
     const reviewQueue = options.getReviews?.()?.store;
     const [, tick] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
@@ -811,7 +834,8 @@ export function installWorkspace(ctx, options) {
       : 0) + (Array.isArray(dataState?.loading?.exportLinks)
       ? dataState.loading.exportLinks.filter((link) => link && dataExportTone(link) === "attention").length
       : 0);
-    const counts = { jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
+    const counts = { work: seesWork ? myWork.stateOf(businessId).list?.rows.filter((row) => row.sources.some((source) => source.open)).length || undefined : undefined,
+      jobs: data && jobsAttention(businessId, data, reviewQueue?.scopedQueue({ businessId })),
       reports: reports.unreadCount(businessId),
       tools: toolsAttention || undefined,
       data: dataAttention || undefined };
@@ -907,6 +931,8 @@ export function installWorkspace(ctx, options) {
     const views = React.useMemo(() => {
       const hostUi = ctx.conversation?.ui ?? {}, may = companyPermissions(s.account, businessId);
       const threads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown });
+      // A Work row says which community its thread is in, so one in this community opens here whatever the business's own is.
+      const workThreads = workspaceThreadNavigation(ctx, nav, scope, s, { panelShown, origin: s.origin });
       const openReportChannel = ({ channelId, messageId }, request = {}) => {
         if (request.businessId !== businessId) return { ok: false };
         return threads.openChannelBesidePanel({ channelId, messageId,
@@ -933,6 +959,18 @@ export function installWorkspace(ctx, options) {
           sourcePermissions: contextSourcePermissions(s.account, businessId),
         }).ContextWorkspace,
         reports: reportsScreens(React, reports, { ...helpers, openChannel: openReportChannel }).ReportsView,
+        work: myWorkScreens(React, resources(s).myWork, { goalsStore: work, useFeed: () => useMyWork(s), refreshReviews: () => options.getReviews?.()?.store?.readScoped({ businessId }),
+          origin: s.origin, session, originOf: (channelId) => threads.localJobChannel(channelId) ? s.origin : workspaceThreadOrigin(s), openReview: (ref) => { const [asset, ...item] = ref.split("/"); openTab("reviews", { params: { asset, item: item.join("/") } }); },
+          openJob: (job) => openTab("jobs", { params: { job } }), openExternal: external,
+          active: () => workThreads.activeConversation(), subscribeActive: workThreads.subscribeConversation,
+          openThread: ({ communityOrigin, channelId, rootId }) => {
+            const messageId = rootId === channelId ? undefined : rootId;
+            if (communityOrigin && workspaceHost(communityOrigin) !== workspaceHost(s.origin)) {
+              try { return Promise.resolve(nav.open(fleetOpenTarget({ communityId: communityOrigin, channelId, threadId: messageId }, ctx.relay?.snapshot?.()?.viewer))).then((r) => ({ ok: r === true || r?.status === "opened" })); }
+              catch { return Promise.resolve({ ok: false }); }
+            }
+            return workThreads.openChannelBesidePanel({ channelId, messageId, panelUrl: panelUrlFor({ tab: "work", businessId }) });
+          } }).MyWorkView,
         tools: toolsTabScreens(React, tools, { permissions: toolsPermissions(s.account, businessId),
           apps: appsScreens(React, apps, { canManage: toolsPermissions(s.account, businessId).manage }) }).ToolsView,
         "money-map": moneyMapScreen(React, resources(s).invoke, { access: moneyMapAccess(s.account, businessId),
@@ -998,7 +1036,7 @@ export function installWorkspace(ctx, options) {
     if (!compact) {
       const besideChat = last ? h(ui.Button, { size: "sm", variant: "subtle", onClick: moveWorkspace }, "Open beside chat") : null;
       // Goals, Jobs and Roadmap draw their own bar here too. The others keep theirs inside their panes.
-      return ["home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
+      return ["work", "home", "jobs", "roadmap", "tools", "data", "company", "you"].includes(tab) ? h(ui.PanelFrame, { header: bar(besideChat), trailing: besideChat, whose: s.choices.length > 1 ? workspaceHeading(s) : null }, screen, notice)
         : h(ui.Subview, { header: bar(besideChat) }, screen, notice, live);
     }
     const whose = s.choices.length > 1 ? workspaceHeading(s) : null;

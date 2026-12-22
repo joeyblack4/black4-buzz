@@ -1,0 +1,211 @@
+// Work in the workspace: what waits on this person, one row per Buzz thread, with done that stays done.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { drawn } from "./drawn.mjs";
+import { myWorkMentions, myWorkReviews, myWorkClosed, myWorkCounts, myWorkLine, myWorkGroups, myWorkFilter, myWorkMove, myWorkTools, myWorkInbox, workspaceCanSee, workspaceThreadNavigation } from "../plugins/black4/plugin.js";
+
+const copy = join(mkdtempSync(join(tmpdir(), "work-")), "plugin.mjs");
+writeFileSync(copy, `${readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8")}\nexport { myWorkStore, myWorkScreens };`);
+const { myWorkStore, myWorkScreens } = await import(pathToFileURL(copy));
+
+const hex = (c) => c.repeat(64), origin = "wss://larkfield.example", viewer = hex("f"), at = "2026-12-22T10:00:00.000Z", seconds = Date.parse(at) / 1000;
+const thread = (rootId = hex("a"), channelId = "sales") => ({ communityOrigin: origin, channelId, rootId });
+const source = (kind, ref, over = {}) => ({ kind, ref, at, open: true, private: false, url: null, ...over });
+const row = (id, over = {}) => ({ id, thread: thread(), title: null, goalPath: null, jobId: null, pin: null, pinnedMode: "default", statusLine: null, nextStep: null, state: "waiting", proactive: false, sources: [source("mention", hex("1"))], updatedAt: at, ...over });
+const settings = { buzz: { mutedChannels: [] }, pinned: { mode: "check_in" } };
+const inboxItem = (over = {}) => ({ id: "i", channelId: "sales", rootId: hex("a"), messageId: hex("1"), latestMessageId: hex("2"), authorId: hex("b"), unreadCount: 0,
+  messages: [{ id: hex("1"), createdAt: seconds, mentioned: true }, { id: hex("2"), createdAt: seconds + 5, mentioned: false }], ...over });
+const queue = (items, count = items.length) => ({ kind: "black4_review_queue", businesses: [{ businessId: "larkfield", decisions: count }],
+  reviews: items.map((item, i) => ({ businessId: "larkfield", assetId: `rv${i}`, title: "Spring offer", items: [{ key: "send", version: 1, title: "Send it", assignedToMe: true, ...item }] })) });
+
+test("a mention is kept after it is read, and nothing said in it goes to Black 4", () => {
+  const read = myWorkMentions({ items: [inboxItem({ preview: "Can you approve the secret price?" })] }, { origin, viewer });
+  assert.deepEqual(read.map((item) => [item.kind, item.ref, item.thread.rootId]), [["mention", hex("1"), hex("a")]], "only the message that names them");
+  assert.ok(!JSON.stringify(read).includes("secret"));
+});
+
+test("a direct message waits as one conversation; the person's own last word doesn't, and a muted channel shows only mentions", () => {
+  const channels = new Map([["dm", { id: "dm", channelType: "dm" }]]);
+  const dm = inboxItem({ channelId: "dm", rootId: undefined });
+  assert.deepEqual(myWorkMentions({ items: [dm] }, { origin, viewer, channels }).map((item) => [item.kind, item.thread.rootId]), [["reply", "dm"], ["reply", "dm"]]);
+  assert.deepEqual(myWorkMentions({ items: [{ ...dm, authorId: viewer }] }, { origin, viewer, channels }).map((item) => item.ref), [hex("1")]);
+  assert.deepEqual(myWorkMentions({ items: [inboxItem()] }, { origin, viewer, muted: new Set(["sales"]) }), []);
+});
+
+test("only Reviews asked of this person show, in the thread they came from when Buzz can read it", () => {
+  const list = queue([{ threadId: hex("a"), job: { id: "job1" } }, { assignedToMe: false }, {}]);
+  const found = myWorkReviews(list, { placeOf: (id) => id === hex("a") ? thread() : null, at });
+  assert.deepEqual(found.map((item) => [item.ref, item.thread?.rootId ?? null, item.jobId, item.activity]), [["rv0/send", hex("a"), "job1", "v1"], ["rv2/send", null, null, "v1"]]);
+});
+
+test("a row closes when the person answers or the Review is decided, never from a list that was cut short", () => {
+  const rows = [row("r", { sources: [source("mention", hex("1")), source("review", "rv9/send"), source("gmail", "m1", { private: true })] })];
+  const closed = (options) => myWorkClosed(rows, { businessId: "larkfield", at, ...options }).map((item) => item.kind);
+  assert.deepEqual(closed({ queue: queue([{}]) }), ["review"]);
+  assert.deepEqual(closed({ queue: queue([{}], 60) }), []);
+  assert.deepEqual(closed({ queue: null }), []);
+  assert.deepEqual(closed({ answered: new Map([[`sales:${hex("a")}`, Date.parse(at) + 1000]]) }), ["mention"]);
+  assert.deepEqual(closed({ answered: new Map([[`sales:${hex("a")}`, Date.parse(at) - 1000]]) }), [], "an answer from before they were asked");
+  assert.deepEqual(closed({ answered: new Map([[`sales:${hex("a")}`, Date.parse(at)]]) }), ["mention"], "their own message never waits on them");
+});
+
+test("two questions and a Review on one thread are one row with counts", () => {
+  const one = row("r", { sources: [source("mention", hex("1")), source("mention", hex("2")), source("review", "rv/x"), source("mention", hex("3"), { open: false }), source("hubspot", "d", { open: false })] });
+  assert.equal(myWorkCounts(one), "2 open · 1 review");
+  assert.deepEqual(myWorkTools(one), ["HubSpot"]);
+});
+
+test("the second line reads the thread first, then what a pulse said, then the job", () => {
+  const job = { id: "j", kind: "project", status: "active", nextStep: { text: "Send the draft", at }, latestUpdate: { body: "Draft ready", createdAt: at } };
+  assert.equal(myWorkLine(row("r"), { live: { name: "Sam", text: "Which price?" }, job }), "Sam: Which price? · Next: Send the draft");
+  assert.equal(myWorkLine(row("r", { statusLine: "Quiet for a week", nextStep: "Call back" })), "Quiet for a week · Next: Call back");
+  assert.match(myWorkLine(row("r", { sources: [] })), /^No next step recorded yet/);
+});
+
+const old = "2026-12-01T00:00:00Z", now = Date.parse(at);
+const job = (id, over = {}) => ({ id, name: `Job ${id}`, kind: "project", status: "active", health: "on_time", mine: true, updatedAt: old, createdAt: old, ...over });
+const data = { goals: [{ id: "g1", path: "goals/growth.md", title: "Growth", jobs: [job("quiet"), job("fresh", { updatedAt: at }), job("theirs", { mine: false }), job("done", { status: "done" }),
+  job("held", { sourceThreadUrl: `buzz://message?channel=sales&id=${hex("a")}` })] }], unlinkedJobs: [job("asked", { latestUpdate: { kind: "question", body: "Which?", createdAt: old } })] };
+
+test("a quiet job of theirs should be moving, unless its thread already has a row or it waits on an answer", () => {
+  const groups = myWorkGroups({ rows: [row("p2", { pin: 1, thread: thread(hex("c")) }), row("p1", { pin: 0, thread: thread(hex("d")), jobId: "gone" }), row("w"), row("m", { state: "moving", thread: null })], data, now });
+  assert.deepEqual([groups.pinned, groups.waiting, groups.moving].map((list) => list.map((item) => item.id)), [["p1", "p2"], ["w"], ["m", "job:quiet"]]);
+  assert.equal(groups.waiting[0].job.id, "held");
+  assert.equal(groups.waiting[0].goal.title, "Growth");
+});
+
+test("goal, job and status narrow the lists together, and the counts follow the goal and job", () => {
+  const groups = myWorkGroups({ rows: [row("w"), row("plain", { thread: thread(hex("e")), proactive: true }), row("p", { pin: 0, thread: thread(hex("d")), sources: [] })], data, now });
+  const by = (filter) => { const out = myWorkFilter(groups, filter); return [out.pinned, out.waiting, out.moving].map((list) => list.map((item) => item.id)); };
+  assert.deepEqual(by({}), [["p"], ["w", "plain"], ["job:quiet"]]);
+  assert.deepEqual(by({ status: "waiting" }), [[], ["w", "plain"], []]);
+  assert.deepEqual(by({ status: "moving" }), [["p"], [], ["job:quiet"]]);
+  assert.deepEqual(by({ status: "proactive" }), [[], ["plain"], []]);
+  assert.deepEqual(by({ goal: "goals/growth.md" }), [[], ["w"], ["job:quiet"]]);
+  assert.deepEqual(by({ goal: "goals/growth.md", job: "held" }), [[], ["w"], []]);
+  assert.deepEqual(myWorkFilter(groups, { job: "held" }).counts, { all: 1, waiting: 1, moving: 0, proactive: 0 });
+});
+
+test("a pinned row moves one step or to where it is dropped", () => {
+  const ids = ["a", "b", "c"];
+  assert.deepEqual(myWorkMove(ids, "b", -1), ["b", "a", "c"]);
+  assert.deepEqual(myWorkMove(ids, "b", 1), ["a", "c", "b"]);
+  assert.equal(myWorkMove(ids, "a", -1), null);
+  assert.equal(myWorkMove(ids, "c", 1), null);
+  assert.deepEqual(myWorkMove(ids, "c", "a"), ["c", "a", "b"]);
+  assert.deepEqual(myWorkMove(ids, "a", null), ["b", "c", "a"]);
+});
+
+test("the inbox is heard once Buzz connects, and moves to a new session", () => {
+  let session = null, changed, pokes = 0; const live = new Set(), made = (name) => ({ unread: { subscribeInbox: () => { live.add(name); return () => live.delete(name); } } });
+  const off = myWorkInbox(() => session, (fn) => { changed = fn; return () => { changed = null; }; }, () => { pokes += 1; });
+  assert.deepEqual([...live], []);
+  session = made("one"); changed(); changed();
+  assert.deepEqual([[...live], pokes], [["one"], 1]);
+  session = made("two"); changed();
+  assert.deepEqual([...live], ["two"]);
+  off();
+  assert.deepEqual([[...live], changed], [[], null]);
+});
+
+test("a thread in this community opens here, even for a business whose own community is another", async () => {
+  const s = { origin, staff: true, current: { businessId: "brook", buzzCommunity: { communityId: "relay:wss://brook.example" } } }, went = [];
+  let entry = null;
+  const nav = { open: async (target) => { went.push(target); entry = { target }; return { status: "opened" }; }, snapshot: () => ({ entry }) };
+  const ctx = { relay: { snapshot: () => ({ viewer, origin, session: {} }) } };
+  const open = (options) => workspaceThreadNavigation(ctx, nav, { valid: () => true }, s, options).openChannelBesidePanel({ channelId: "sales", messageId: hex("a"), panelUrl: "https://app.black4.ai/buzz-workspace?tab=work&business=brook" });
+  assert.deepEqual(await open({ origin }), { ok: true });
+  assert.equal(went[0].scope.communityOrigin, origin);
+  assert.ok(went[0].detail.target.includes("tab=work"), "with Work still beside it");
+  await open({});
+  assert.equal(went[1].scope.communityOrigin, "wss://brook.example", "other screens still go to the business's own");
+});
+
+test("customers don't have Work yet", () => {
+  assert.equal(workspaceCanSee({ kind: "staff" }, "larkfield", "work"), true);
+  assert.equal(workspaceCanSee({ kind: "customer", businesses: [{ businessId: "larkfield", admin: true }] }, "larkfield", "work"), false);
+});
+
+const tick = async (n = 12) => { for (let i = 0; i < n; i += 1) await new Promise((done) => setImmediate(done)); };
+function rig(rows, { fail = {}, session, reviews = null } = {}) {
+  const calls = [], timers = [], waits = [];
+  const answer = { rows, more: false, settings };
+  const store = myWorkStore(async (name, args) => { calls.push([name, structuredClone(args)]); if (fail[name]) throw fail[name];
+    if (args.change?.action === "done") answer.rows = answer.rows.filter((one) => one.id !== args.change.id);
+    return structuredClone(answer); }, { now: () => now, later: (fn, ms) => { timers.push(fn); waits.push(ms); return () => {}; } });
+  const run = async () => { while (timers.length) { timers.shift()(); await tick(); } };
+  let poke;
+  const follow = () => store.follow("larkfield", { buzz: () => ({ session, origin, viewer }), queue: () => reviews, pings: () => true, watch: (fn) => { poke = fn; return []; } });
+  return { store, calls, waits, run, follow, poke: () => poke(), named: (name) => calls.filter(([called]) => called === name).map(([, args]) => args) };
+}
+const event = (id, pubkey, created_at, content, tags) => ({ kind: 9, id, pubkey, created_at, content, tags });
+const buzz = (events) => ({ unread: { inbox: () => ({ items: [inboxItem()] }) }, channels: { list: () => ({ channels: [] }), get: () => ({ name: "sales" }) }, profiles: { ensure: async () => {}, snapshot: () => new Map([[hex("b"), { name: "Sam" }]]) },
+  readRemote: async (filters) => events.filter((one) => filters.some((filter) => (!filter.ids || filter.ids.includes(one.id)) && (!filter.authors || filter.authors.includes(one.pubkey))
+    && (!filter["#e"] || one.tags.some((tag) => tag[0] === "e" && filter["#e"].includes(tag[1]))))) });
+const inThread = [["h", "sales"], ["e", hex("a"), "", "root"]];
+
+test("Black 4 is told of each mention once, and that it was answered once the person writes back", async () => {
+  const events = [event(hex("a"), hex("b"), seconds - 60, "Spring prices", [["h", "sales"]]), event(hex("2"), hex("b"), seconds + 5, "Which price?", inThread)];
+  const { store, named, waits, run, follow, poke } = rig([row("r")], { session: buzz(events) });
+  const off = follow(); await run();
+  poke(); await run();
+  assert.deepEqual(named("sync_my_work").map((args) => [args.seen.length, args.closed.length]), [[1, 0]]);
+  assert.deepEqual(waits, [1500, 15_000], "a busy inbox doesn't read every thread again at once");
+  assert.deepEqual([...store.stateOf("larkfield").words.values()].map((words) => [words.title, words.live.name, words.live.text]), [["Spring prices", "Sam", "Which price?"]]);
+  events.push(event(hex("3"), viewer, seconds + 60, "The lower one", inThread));
+  poke(); await run();
+  assert.deepEqual(named("sync_my_work").at(-1).closed.map((item) => item.ref), [hex("1")]);
+  off(); poke(); await run();
+  assert.equal(named("sync_my_work").length, 2, "nothing runs once nobody draws it");
+});
+
+const screen = (store, over = {}) => { const opened = []; const page = drawn((React) => myWorkScreens(React, store, { origin, session: () => buzz([]), openExternal: () => {}, openReview: (ref) => opened.push(["review", ref]), openJob: (id) => opened.push(["job", id]),
+  openThread: async (where) => { opened.push(["thread", where.rootId]); return { ok: true }; }, goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data }) }, ...over }).MyWorkView, { businessId: "larkfield" }); return { page, opened }; };
+
+test("Done takes the row away at once and offers Undo; a refusal puts it back and says why", async () => {
+  const good = rig([row("r", { title: "Spring prices" })]);
+  await good.store.load("larkfield");
+  const { page } = screen(good.store);
+  await page.click("Mark Spring prices done"); await tick();
+  const text = await page.text();
+  assert.match(text, /“Spring prices” is done/); assert.match(text, /Undo/);
+  await page.click("Undo"); await tick();
+  assert.deepEqual(good.named("change_my_work").map((args) => args.change), [{ action: "done", id: "r" }, { action: "undo", id: "r" }]);
+  const bad = rig([row("r", { title: "Spring prices" })], { fail: { change_my_work: new Error("Black 4 is away") } });
+  await bad.store.load("larkfield");
+  const again = screen(bad.store).page;
+  await again.click("Mark Spring prices done"); await tick();
+  assert.match(await again.text(), /Black 4 is away/);
+  assert.equal(bad.store.stateOf("larkfield").list.rows.length, 1);
+});
+
+test("a row opens its thread, a Review with none opens in Reviews, and another community says so first", async () => {
+  const { store } = rig([row("t", { title: "In a thread" }), row("v", { title: "No thread", thread: null, sources: [source("review", "rv0/send")] }), row("x", { title: "Elsewhere", thread: { ...thread(hex("e")), communityOrigin: "wss://brook.example" } })]);
+  await store.load("larkfield");
+  const { page, opened } = screen(store);
+  const nodes = await page.settle(), press = (title) => nodes.find((node) => node.type === "button" && node.props.className === "navigation-item" && JSON.stringify(node.props.children).includes(`"${title}"`)).props.onClick();
+  await press("In a thread"); await press("No thread");
+  assert.deepEqual(opened, [["thread", hex("a")], ["review", "rv0/send"]]);
+  assert.match(await page.text(), /↗ Opens in Brook/);
+});
+
+test("pinning a stalled job keeps the community its thread is in", async () => {
+  const { store, named } = rig([]);
+  await store.load("larkfield");
+  const stalled = { unlinkedJobs: [job("quiet", { sourceThreadUrl: `buzz://message?channel=ops&id=${hex("c")}` })] };
+  const { page } = screen(store, { originOf: () => "wss://brook.example", goalsStore: { loadGoals: async () => {}, subscribe: () => () => {}, goals: () => ({ data: stalled }) } });
+  assert.match(await page.text(), /↗ Opens in Brook/);
+  const menu = (await page.settle()).find((node) => node.props?.role === "menuitem" && JSON.stringify(node.props.children).includes("Pin to top"));
+  menu.props.onClick(); await tick();
+  assert.deepEqual(named("change_my_work")[0].change.thread, { communityOrigin: "wss://brook.example", channelId: "ops", rootId: hex("c") });
+});
+
+test("before the server has Work, the panel says so in words", async () => {
+  const { store } = rig([], { fail: { get_my_work: Object.assign(new Error("nope"), { serverCode: "unknown_tool" }) } });
+  await store.load("larkfield");
+  assert.match(await screen(store).page.text(), /isn't on Black 4's server yet/);
+});

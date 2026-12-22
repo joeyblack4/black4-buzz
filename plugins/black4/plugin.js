@@ -3491,12 +3491,12 @@ export function apply(ctx) {
     const installPlugin = async (entry) => {
       if (isStockInstall && entry.pluginId === "ai.black4.subscriptions") { openInBrowser(STOCK_SUBSCRIPTIONS_PAGE); return; }
       if (route === "plugins" && entry.pluginId !== STAFF_PLUGIN.pluginId) { openPlugins(); return; }
+      // Black 4 Operations comes only from its private release, checksum-pinned, which needs a Buzz that takes URL installs.
+      const isStaffPlugin = entry.pluginId === STAFF_PLUGIN.pluginId;
+      if (isStaffPlugin && !installer?.sources?.includes?.("url")) { setError(`Update Buzz, then install ${entry.pluginName} here.`); return; }
       setBusy(entry.pluginId); setError("");
       try {
-        // Black 4 Staff installs from its private release, checksum-pinned, when this Buzz takes URL installs.
-        const source = entry.pluginId === STAFF_PLUGIN.pluginId && installer?.sources?.includes?.("url")
-          ? await staffRelease()
-          : entry.source;
+        const source = isStaffPlugin ? await staffRelease() : entry.source;
         const outcome = await installer.requestInstall(source);
         if (outcome === "unavailable") {
           setError(`Open Settings → Plugins to install ${entry.pluginName}.`);
@@ -3955,7 +3955,6 @@ const STAFF_PLUGIN = {
   pluginName: "Black 4 Operations",
   title: "Black 4 Operations",
   description: "Black 4 internal operations (staff only). Command Center, Black 4 Admin, Waiting on you, Subscriptions, and Black 4 machines.",
-  source: { repository: SUBSCRIPTION_PLUGINS_REPO, reference: SUBSCRIPTION_PLUGINS_REF, path: "plugins/staff" },
 };
 export const FIRST_AGENT_NAME = "Black 4 agent";
 export const FIRST_AGENT_INSTRUCTIONS = "You work with me on our business through the Black 4 tools. Start from our business context in Black 4, say what you are doing as you go, and ask before you change anything.";

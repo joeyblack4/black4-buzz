@@ -301,14 +301,10 @@ test("the screens draw with the kit only and never say binding, principal, seat 
   assert.ok(confirm.includes("When anyone other than Dana asks, it only uses what both of them can use."));
 });
 
-test("the fixtures stay out of the shipped plugins, and staff plugin carries no unused bindings code", () => {
-  for (const file of ["plugins/black4/plugin.js", "plugins/staff/plugin.js"]) {
-    const text = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-    assert.ok(!text.includes("Larkfield"), `${file} carries no fixture`);
-    assert.ok(!text.includes("fixtureBindingsCall"), `${file} carries no fixture client`);
-  }
-  const staffText = readFileSync(new URL("../plugins/staff/plugin.js", import.meta.url), "utf8");
-  assert.ok(!staffText.includes("function agentBuilderScreens"), "staff plugin should not ship unused bindings/builder code");
+test("the fixtures stay out of the shipped plugin", () => {
+  const text = readFileSync(new URL("../plugins/black4/plugin.js", import.meta.url), "utf8");
+  assert.ok(!text.includes("Larkfield"), "no fixture");
+  assert.ok(!text.includes("fixtureBindingsCall"), "no fixture client");
   assert.ok(typeof buzzUi === "function");
 });
 

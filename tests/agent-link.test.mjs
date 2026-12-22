@@ -7,7 +7,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { fakeAuthKit, fakeMcp, fakeDoor, https, freshPlugin, settle, until, AUTHKIT } from "./fakes.mjs";
 
-import { apply as applyStaff } from "../plugins/staff/plugin.js";
+import { applyStaff } from "./staff-client.mjs";
 
 const { readAnswer, linkLabel } = await freshPlugin();
 
@@ -119,7 +119,6 @@ async function harness(t, black4, { viewer = VIEWER, plugin = true, register, si
   if (plugin) {
     // A child scope, as cordis gives one: its registrations end with it.
     ctx.plugin = ({ name, apply: start, inject }) => {
-      if (name === "black4-staff-roadmap") return { dispose() {} };
       // Reviews runs in its own scope too; it injects only what it draws with.
       if (name === "black4-reviews") {
         assert.deepEqual(inject, ["react", "pages", "panels", "conversation"]);
@@ -1094,6 +1093,32 @@ test("Black 4 Operations moved: staff on the old Git copy get one card, and Upda
   t.after(() => bridge.dispose());
   await until(() => bridge.active(), { what: "staff bridge active" });
   assert.deepEqual({ ...(await bridge.staffPluginRelease()) }, { id: "ai.black4.staff", url: releaseUrl, sha256: sha });
+});
+
+test("Settings → Black 4 installs Black 4 Operations only from its private release, never from this repository", async (t) => {
+  const url = "https://api.black4.ai/api/v1/agent-hosts/buzz/staff-plugin/download/tok.sig/black4-staff.json";
+  const release = { id: "ai.black4.staff", url, sha256: "a".repeat(64) };
+  for (const [sources, expected] of [[["git", "url"], [release]], [["git"], []], [undefined, []]]) {
+    const installs = [];
+    const ui = await harness(t, server({ kind: "staff" }), {
+      staff: false,
+      services: { pluginInstaller: {
+        sources,
+        getInstallationSource: () => undefined,
+        getInstallationStatus: (id) => (id === "ai.black4.staff" ? "available" : "installed"),
+        subscribeInstallationStatus: () => () => {},
+        requestInstall: async (input) => { installs.push({ ...input }); return "installed"; },
+      } },
+      agents: { create() {}, types: () => [] },
+      hostRequest(input) {
+        if (input.url === "https://api.black4.ai/v1/agent-hosts/buzz/staff-plugin") return { status: 200, headers: {}, body: JSON.stringify(release) };
+      },
+    });
+    await until(() => /Status Connected/.test(ui.wholeText()), { what: "the sign-in" });
+    assert.match(ui.wholeText(), /Black 4 Operations/);
+    await ui.clickAnywhere("Install");
+    assert.deepEqual(installs, expected, `sources: ${sources}`);
+  }
 });
 
 // contracts/panel-tools.json is a byte-identical copy of the Black 4 side panel's tool contract

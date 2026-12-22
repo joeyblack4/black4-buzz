@@ -2,22 +2,23 @@
 
 Status: current  
 Owner: Black 4 platform  
-Updated: 2026-12-21
+Updated: 2026-12-22
 
 Black 4 runs its AI workforce in [Buzz](https://github.com/block/buzz-app).
 Buzz stays stock, so it can be updated at any time; everything Black 4 adds is
-a plugin in this repository, one folder each under `plugins/`:
+a plugin. All but the staff-only one live in this repository, one folder each
+under `plugins/`:
 
 | Plugin | Folder | Who needs it |
 | --- | --- | --- |
 | **Black 4 Core** (`ai.black4`) | `plugins/black4` | Everyone. Sign-in, Reviews, Black 4 tools, and your company’s agents. |
-| **Black 4 Operations** (`ai.black4.staff`, formerly *Black 4 Staff*) | `plugins/staff` | Black 4 internal operations (staff-only forever, never for customers). Command Center, Black 4 Admin, Subscriptions, Waiting on you, and Black 4 machines. Live releases ship from private `joeyblack4/black4-buzz-staff`. |
+| **Black 4 Operations** (`ai.black4.staff`, formerly *Black 4 Staff*) | Private `joeyblack4/black4-buzz-staff` | Black 4 internal operations (staff-only forever, never for customers). Command Center, Black 4 Admin, Subscriptions, Waiting on you, and Black 4 machines. |
 | **Black 4 Plugin QA** (`ai.black4.plugin-qa`) | `plugins/plugin-qa` | Black 4 staff only. Lets allowlisted agents test plugins and chats inside hard limits. Off by default; installed from this folder, not offered to customers. |
 | **Black 4 Local Subscriptions** (`ai.black4.subscriptions`) | `plugins/subscriptions` | Optional. Agents on your computer on your own Claude or ChatGPT subscription (Windows included), or Gemini or Grok on Mac and Linux. |
 
 There are no other Black 4 plugins. The old per-provider subscription plugins
 (Claude, Codex, Gemini, Grok Sub Plugin) and the standalone Roadmap are gone:
-Local Subscriptions carries every provider, and Roadmap is part of Black 4 Operations. Buzz
+Local Subscriptions carries every provider, and Roadmap is part of Black 4 Core. Buzz
 records the plugin on each agent, so move an agent made with an old plugin to
 the matching **· Local subscription** type before removing the old plugin.
 

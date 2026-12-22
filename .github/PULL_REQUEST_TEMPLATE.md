@@ -25,7 +25,6 @@
 ## Affected plugin(s)
 
 - [ ] `plugins/black4`
-- [ ] `plugins/staff`
 - [ ] `plugins/subscriptions`
 - [ ] Other (docs / CI / tooling)
 

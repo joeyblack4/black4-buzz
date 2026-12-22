@@ -1,6 +1,7 @@
 // ---- Black 4 Work: the panel that stays open beside the thread it opened ----
 
 const MY_WORK_MODES = { check_in: "Daily check-in", next_step: "Auto next step" };
+const MY_WORK_CHECKS = { slack: "Direct messages and mentions you haven't answered.", gmail: "Emails that ask you something and that you haven't answered." };
 const MY_WORK_MODE_TAGS = { check_in: "Daily", next_step: "Auto" };
 /** One line per item or the whole card: kept on this computer. */
 const MY_WORK_DENSITY = "ai.black4.work-density";
@@ -11,7 +12,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
   const h = React.createElement, ui = buzzUi(React);
 
   /** What feeds the list, how pinned work is followed, and when a row clears itself. Only what already does something is here. */
-  function MyWorkSettings({ businessId, state, pinned, goals, titleOf, close }) {
+  function MyWorkSettings({ businessId, state, pinned, goals, checkJob, titleOf, close }) {
     const [query, setQuery] = React.useState("");
     const act = store.actions(businessId), settings = store.settingsOf(state), muted = settings.buzz?.mutedChannels ?? [];
     let known = []; try { known = session()?.channels?.list?.()?.channels ?? []; } catch {}
@@ -38,6 +39,11 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
               channels.length > 8 ? h(ui.SearchField, { label: "Find a channel", placeholder: "Find a channel", value: query, onChange: setQuery }) : null,
               shown.length ? h(ui.Group, null, ...shown.map((channel) => h(ui.SwitchRow, { key: channel.id, label: channel.name, checked: channel.on, onCheckedChange: (on) => flip(channel.id, on) })))
                 : ui.Note("No channel by that name.")))),
+        settings.pulse && settings.runner ? h(ui.Section, { title: "Your own tools" },
+          h(ui.Group, null, ...MY_WORK_CHECKED.map((kind) => h(ui.SwitchRow, { key: kind, label: MY_WORK_TOOL_WORDS[kind], description: MY_WORK_CHECKS[kind], checked: settings.pulse.tools.includes(kind),
+            disabled: state.toolBusy === true, onCheckedChange: (on) => void act.tool(kind, on) }))),
+          ui.Note("Your own Claude reads these with your own sign-ins, and never sends anything. Black 4 keeps a short note and a link for each item, and only you see them in Work."),
+          settings.pulse.tools.length ? ui.Note(myWorkChecked(checkJob)) : null) : null,
         h(ui.Section, { title: "Pinned threads and jobs" },
           h(ui.ChoiceCards, { label: "What happens to pinned items", value: mode, onChange: (next) => act.settings({ pinned: { ...settings.pinned, mode: next } }),
             options: [{ id: "check_in", title: MY_WORK_MODES.check_in, description: "An agent asks where it stands in the thread." }, { id: "next_step", title: MY_WORK_MODES.next_step, description: "An agent does the next piece of work each day." }] }),
@@ -107,7 +113,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     if (!state.list) return h(ui.PanelBody, null, state.error
       ? h(ui.Failure, { message: state.error, retry: () => store.refresh(businessId) }) : h(ui.Skeleton, { layout: "list" }));
 
-    const data = goalsStore.goals(businessId)?.data, groups = myWorkGroups({ rows: state.list.rows, data, originOf, me: me() });
+    const data = goalsStore.goals(businessId)?.data, runner = store.settingsOf(state)?.runner?.jobId ?? null, groups = myWorkGroups({ rows: state.list.rows, data, originOf, me: me(), runner });
     const wordsOf = (item) => item.thread ? state.words.get(myWorkKey(item.thread)) : null, atOf = (item) => myWorkAt(item, wordsOf(item)?.live, state.since);
     const goals = myWorkGoalOrder(data, store.settingsOf(state)?.goalOrder), sorted = () => myWorkSort(groups, filter.sort, atOf, goals);
     let shown = myWorkFilter(sorted(), filter);
@@ -140,7 +146,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const toggle = (id) => { if (!state.view.more.delete(id)) state.view.more.add(id); tick(); };
     const move = (item, to) => { const ids = myWorkMove(pinnedIds, item.id, to); if (ids) void act.order(ids); };
     const here = active();
-    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
+    if (state.view.settings && store.settingsOf(state)) return h(MyWorkSettings, { businessId, state, pinned: groups.pinned, goals, checkJob: workAllJobs(data).find((job) => job.id === runner), titleOf, close: () => { state.view.settings = false; state.notice = null; tick(); } });
     const isOpen = (item) => here && item.thread ? myWorkKey(item.thread) === `${here.channelId}:${here.rootId ?? here.channelId}` : picked === item.id;
 
     // ---- Moving threads along ----
@@ -200,7 +206,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const line = myWorkLine(row, { live: wordsOf(item)?.live, job: item.asks ?? item.job });
       const reviews = row?.sources.filter((source) => source.open && source.kind === "review").length ?? 0, replying = roster && (wide || (!compact && isOpen(item)));
       const detail = chips.map((chip, index) => h(ui.Chip, { key: `${index}:${chip.label}`, ...chip }));
-      const quiet = said ? said.label : reviews ? h(ui.Chip, { label: `${reviews} ${reviews === 1 ? "review" : "reviews"}`, tone: "amber" }) : atOf(item) ? myWorkShortAgo(atOf(item), now) : null;
+      const quiet = said ? said.label : reviews ? h(ui.Chip, { label: [`${reviews} ${reviews === 1 ? "review" : "reviews"}`, atOf(item) ? myWorkShortAgo(atOf(item), now) : null].filter(Boolean).join(" · "), tone: "amber" }) : atOf(item) ? myWorkShortAgo(atOf(item), now) : null;
       const summary = problem?.id === item.id ? h(React.Fragment, null, line, " ", ui.Alert(problem.text)) : line;
       const below = [compact && wide ? h(React.Fragment, { key: "detail" }, ui.Note(line), h(ui.Actions, null, ...detail)) : null,
         compact && problem?.id === item.id ? h(React.Fragment, { key: "problem" }, ui.Alert(problem.text)) : null,

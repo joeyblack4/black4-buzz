@@ -197,13 +197,26 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
   const inspectDrafts = (businessId, connectionId, { force = false } = {}) => {
     const s = stateOf(businessId), held = s.drafts.get(connectionId);
-    if (held?.value && !force) return Promise.resolve();
+    const heldMatches = Boolean(
+      held?.value
+      && typeof held.value.businessId === "string" && held.value.businessId.trim() === businessId
+      && typeof held.value.connectionId === "string" && held.value.connectionId.trim() === connectionId,
+    );
+    if (heldMatches && !force) return Promise.resolve();
     return once(`drafts:${businessId}:${connectionId}`, force, async () => {
-      s.drafts.set(connectionId, { value: held?.value ?? null, loading: true, error: null }); emit();
+      s.drafts.set(connectionId, { value: heldMatches ? held.value : null, loading: true, error: null }); emit();
       try {
         const data = await ask("inspect_connection_drafts", { businessId, connectionId, live: true });
-        if (!data?.inspection) throw new Error("Black 4 couldn't inspect this tool's draft actions.");
-        s.drafts.set(connectionId, { value: data.inspection, loading: false, error: null });
+        const inspection = data?.inspection;
+        if (!inspection || typeof inspection !== "object") {
+          throw new Error("Black 4 couldn't inspect this tool's draft actions.");
+        }
+        const inspBiz = typeof inspection.businessId === "string" ? inspection.businessId.trim() : "";
+        const inspConn = typeof inspection.connectionId === "string" ? inspection.connectionId.trim() : "";
+        if (!inspBiz || !inspConn || inspBiz !== businessId || inspConn !== connectionId) {
+          throw new Error("Black 4 couldn't verify which connection these actions belong to. Try again.");
+        }
+        s.drafts.set(connectionId, { value: inspection, loading: false, error: null });
       } catch (error) { s.drafts.set(connectionId, { value: null, loading: false, error: toolsProblem(error) }); }
     });
   };
@@ -313,14 +326,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
           : !check.ok
             ? check.reason
             : "This tool action can't be switched directly here.";
-        s.notice = { tone: "problem", text: message };
         if ((check.shouldRefresh || callerStampMismatch) && connId) {
           await Promise.all([
             loadConnections(businessId, { force: true }),
             inspectDrafts(businessId, connId, { force: true }),
           ]);
         }
-        return;
+        throw new Error(message);
       }
       const nextTools = toolsNextDirectTools(check.access.toolsWithoutReview, name, enabled);
       try {

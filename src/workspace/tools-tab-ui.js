@@ -354,10 +354,18 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const nextIntent = connectionNextIntent(view);
     const summaryLine = connectionSummaryLine(connection);
     const draftInspection = state.drafts?.get(connection.id) ?? null;
-    const switchableTools = toolsSwitchableActions(draftInspection?.value);
-    const directAccessCheck = draftInspection?.value ? toolsDirectToolAccess(businessId, connection, draftInspection.value) : null;
+    const verifiedDraftValue = draftInspection?.value
+      && typeof draftInspection.value.businessId === "string" && draftInspection.value.businessId.trim() === businessId
+      && typeof draftInspection.value.connectionId === "string" && draftInspection.value.connectionId.trim() === connection.id
+      ? draftInspection.value
+      : null;
+    const draftIdentityError = draftInspection?.value && !verifiedDraftValue
+      ? "Black 4 couldn't verify which connection these actions belong to. Try again."
+      : null;
+    const switchableTools = toolsSwitchableActions(verifiedDraftValue);
+    const directAccessCheck = verifiedDraftValue ? toolsDirectToolAccess(businessId, connection, verifiedDraftValue) : null;
     const mismatchKey = directAccessCheck && (directAccessCheck.code === "revision_mismatch" || directAccessCheck.code === "inspection_mismatch")
-      ? `${businessId}:${connection.id}:${connection.access?.updatedAt ?? ""}:${draftInspection?.value?.toolAccess?.updatedAt ?? ""}`
+      ? `${businessId}:${connection.id}:${connection.access?.updatedAt ?? ""}:${verifiedDraftValue?.toolAccess?.updatedAt ?? ""}`
       : null;
     React.useEffect(() => { if (permissions.manage) void store.loadCatalog(businessId); }, [businessId]);
     React.useEffect(() => {
@@ -454,11 +462,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           draftCap ? ui.Caption(`Draft scope: ${draftCap.summary}.`) : null,
           draftCap ? ui.Caption(draftCap.publishNote) : null,
           draftInspection?.loading ? ui.Status("Inspecting connected actions…") : null,
-          draftInspection?.error ? h(ui.Failure, { message: draftInspection.error, retry: () => store.refreshDraftPermissions(businessId, connection.id) }) : null,
-          draftInspection?.value ? h(ui.Stack, { gap: 2 },
-            ui.Caption(`${draftInspection.value.readOnlyActionsCount} read-only · ${draftInspection.value.verifiedDraftActions.length} verified draft · ${draftInspection.value.liveWriteActions.length} Review-gated`),
-            draftInspection.value.verifiedDraftActions.length ? h(ui.Group, null,
-              ...draftInspection.value.verifiedDraftActions.map((item) => h(ui.Row, {
+          (draftInspection?.error || draftIdentityError) ? h(ui.Failure, { message: draftInspection?.error || draftIdentityError, retry: () => store.refreshDraftPermissions(businessId, connection.id) }) : null,
+          verifiedDraftValue ? h(ui.Stack, { gap: 2 },
+            ui.Caption(`${verifiedDraftValue.readOnlyActionsCount} read-only · ${verifiedDraftValue.verifiedDraftActions.length} verified draft · ${verifiedDraftValue.liveWriteActions.length} Review-gated`),
+            verifiedDraftValue.verifiedDraftActions.length ? h(ui.Group, null,
+              ...verifiedDraftValue.verifiedDraftActions.map((item) => h(ui.Row, {
                 key: item.id,
                 title: item.label,
                 description: `${item.method ? `${item.method} ` : ""}${item.target} — ${item.constraint}`,
@@ -479,15 +487,15 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                     enabled: next,
                   }),
                 }))))
-            : draftInspection.value.candidateDraftActions.length ? h(ui.Stack, { gap: 1 },
+            : verifiedDraftValue.candidateDraftActions.length ? h(ui.Stack, { gap: 1 },
               ui.Caption("Detected draft-capable actions (stay Review-gated until verified):"),
               h(ui.Group, null,
-                ...draftInspection.value.candidateDraftActions.map((item) => h(ui.Row, {
+                ...verifiedDraftValue.candidateDraftActions.map((item) => h(ui.Row, {
                   key: item.name,
                   title: item.name,
                   description: item.evidence,
                 })))) : null,
-            draftInspection.value.liveProbeNote ? ui.Caption(draftInspection.value.liveProbeNote) : null,
+            verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
             h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null))),
       status === "off" || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
       status === "off" ? null : h(People, { businessId, state, connection, openTab }),

@@ -1124,15 +1124,17 @@ test("setDirectTool blocks mixed-revision stale writes and refreshes instead of 
   assert.equal(connectionFetches, 1);
   assert.equal(inspectFetches, 1);
 
-  // Calling setDirectTool with stale connection (writes:true, T0) against newer inspection (writesEnabled:false, T1) must NOT save.
-  await store.setDirectTool("harbor", serverConn, { toolName: "generate_image", enabled: true });
+  // Calling setDirectTool with stale connection (writes:true, T0) against newer inspection (writesEnabled:false, T1) must NOT save and must return ok:false.
+  const staleRes = await store.setDirectTool("harbor", serverConn, { toolName: "generate_image", enabled: true });
+  assert.equal(staleRes.ok, false);
   assert.equal(accessCalls.length, 0);
   assert.equal(connectionFetches, 2);
   assert.equal(inspectFetches, 2);
   assert.equal(store.stateOf("harbor").notice?.tone, "problem");
 
-  // Now that both connection and inspection are synced to T1 with writes:false, toggling still fails closed.
-  await store.setDirectTool("harbor", store.stateOf("harbor").connections[0], { toolName: "generate_image", enabled: true });
+  // Now that both connection and inspection are synced to T1 with writes:false, toggling still fails closed with ok:false.
+  const disabledRes = await store.setDirectTool("harbor", store.stateOf("harbor").connections[0], { toolName: "generate_image", enabled: true });
+  assert.equal(disabledRes.ok, false);
   assert.equal(accessCalls.length, 0);
 
   // UI also disables the switch and triggers refresh when revisions disagree.
@@ -1355,4 +1357,92 @@ test("ToolDetail switch list supports ClickUp opt-in off -> on -> off, keeps Hig
   assert.deepEqual(higgsSaves[2].toolsWithoutReview, ["generate_video"]);
   assert.match(await higgsScreen.text(), /Runs without a Review \(1 of 2\)/);
   assert.match(await higgsScreen.text(), /generate_image/);
+});
+
+test("inspectDrafts discards foreign business or connection inspections before caching so foreign descriptions never render", async () => {
+  const accessCalls = [];
+  for (const scenario of [
+    {
+      name: "foreign business",
+      inspBusinessId: "meadowlark",
+      inspConnectionId: "conn-higgs",
+      secret: "DISTINCTIVE_FOREIGN_BUSINESS_TOOL_DESC",
+    },
+    {
+      name: "foreign connection",
+      inspBusinessId: "harbor",
+      inspConnectionId: "conn-other-tool",
+      secret: "DISTINCTIVE_FOREIGN_CONNECTION_TOOL_DESC",
+    },
+  ]) {
+    let inspectCalls = 0;
+    const store = toolsTabStore(async (name, args) => {
+      if (name === "get_business_connections") {
+        return {
+          connections: [{
+            id: "conn-higgs",
+            businessId: "harbor",
+            catalogId: "catalog-higgsfield",
+            connectorName: "higgsfield-mcp",
+            displayName: "Higgsfield",
+            status: "active",
+            access: { reads: true, writes: true, updatedAt: "2026-12-20T04:00:00Z" },
+          }],
+        };
+      }
+      if (name === "list_integration_catalog") return { connectors: [] };
+      if (name === "list_treg_resources") return { logins: [] };
+      if (name === "inspect_connection_drafts") {
+        inspectCalls += 1;
+        return {
+          inspection: {
+            businessId: scenario.inspBusinessId,
+            connectionId: scenario.inspConnectionId,
+            supported: false,
+            writesEnabled: true,
+            draftsWithoutReview: false,
+            readOnlyActionsCount: 1,
+            verifiedDraftActions: [],
+            candidateDraftActions: [],
+            liveWriteActions: [],
+            directActions: [
+              { name: "foreign_action", description: scenario.secret, switchable: true, autoAllowed: true },
+            ],
+            toolAccess: { updatedAt: "2026-12-20T04:00:00Z", toolsWithoutReview: ["foreign_action"] },
+          },
+        };
+      }
+      if (name === "set_connection_access") {
+        accessCalls.push(args);
+        return { ok: true };
+      }
+      return {};
+    });
+
+    await store.load("harbor", { manage: true });
+    await store.inspectDrafts("harbor", "conn-higgs");
+    const cached = store.stateOf("harbor").drafts.get("conn-higgs");
+    assert.equal(cached?.value, null, `${scenario.name}: foreign inspection must not be cached`);
+    assert.match(cached?.error ?? "", /couldn't verify which connection/i);
+
+    const screen = drawn(
+      (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+      { businessId: "harbor", params: { tool: "conn-higgs" }, openExternal: () => {} },
+    );
+    await screen.expand("Inspect draft actions");
+    const rendered = await screen.text();
+    assert.doesNotMatch(rendered, new RegExp(scenario.secret), `${scenario.name}: foreign description must never render`);
+    assert.doesNotMatch(rendered, /foreign_action/, `${scenario.name}: foreign tool name must never render`);
+    assert.match(rendered, /couldn't verify which connection/i);
+
+    // Retry re-requests inspection and still never caches or renders the foreign payload.
+    await screen.click("Retry");
+    assert.ok(inspectCalls >= 2, `${scenario.name}: retry must re-fetch`);
+    assert.doesNotMatch(await screen.text(), new RegExp(scenario.secret));
+
+    // Attempting setDirectTool against a rejected/foreign inspection returns ok:false and makes 0 saves.
+    const res = await store.setDirectTool("harbor", store.stateOf("harbor").connections[0], { toolName: "foreign_action", enabled: false });
+    assert.equal(res.ok, false);
+    assert.equal(accessCalls.length, 0);
+  }
 });

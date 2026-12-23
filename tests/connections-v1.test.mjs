@@ -394,3 +394,33 @@ test("YouView consumes disconnected profile.connectionViews.microsoft handoff an
   await screen.click("Copy message for IT");
   assert.equal(copied[0], byId["personal-consent"].nextAction.handoff.forwardableMessage);
 });
+
+test("YouView lists all six Google personal services and distinguishes provider permission from Black 4 switch", async () => {
+  const emptyProfile = {
+    email: "pat@meadowlark.example",
+    connections: [],
+    pendingConnections: [],
+    pendingCleanupProviders: [],
+    apps: [],
+  };
+  const accounts = youAccounts(emptyProfile);
+  assert.equal(accounts[0].what, "Gmail, Calendar, Drive, Docs, Sheets and Slides");
+  assert.equal(accounts[1].what, "Outlook mail, Calendar and OneDrive");
+
+  const store = youTabStore(async (name) => {
+    if (name === "whoami") return { email: "pat@meadowlark.example", name: "Pat Doe", kind: "customer", businesses: [] };
+    if (name === "get_my_profile") return emptyProfile;
+    if (name === "list_agent_owner_keys") return { links: [] };
+    if (name === "list_agent_bindings") return { bindings: [] };
+    return {};
+  }, { email: "pat@meadowlark.example" });
+  const screen = drawn(
+    (react) => youTabScreens(react, store).YouView,
+    { businessId: "meadowlark", params: { account: "google" }, openExternal: () => {}, copyText: async () => {} },
+  );
+  const rendered = await screen.text();
+  assert.match(rendered, /Gmail, Calendar, Drive, Docs, Sheets and Slides/);
+  assert.match(rendered, /Google asks for read and edit permissions up front/);
+  assert.match(rendered, /Black 4 starts read-only until you turn changes on here/);
+  assert.match(rendered, /does not connect company Google tools/);
+});

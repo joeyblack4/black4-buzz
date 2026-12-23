@@ -36794,8 +36794,18 @@ export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
 }
 
 const YOU_ACCOUNTS = Object.freeze([
-  { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
-  { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
+  {
+    provider: "google",
+    label: "Google",
+    what: "Gmail, Calendar, Drive, Docs, Sheets and Slides",
+    providerPermission: "For you only — does not connect company Google tools. Google asks for read and edit permissions up front across all six services, while Black 4 starts read-only until you turn changes on here.",
+  },
+  {
+    provider: "microsoft",
+    label: "Microsoft 365",
+    what: "Outlook mail, Calendar and OneDrive",
+    providerPermission: "For you only — does not connect company SharePoint. Microsoft asks for read-only permissions first, and only asks for edit and send permissions if you turn changes on here.",
+  },
 ]);
 /** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from.
  * Consumes additive `profile.connectionViews.google` / `.microsoft` when present (including when disconnected). */
@@ -37115,7 +37125,8 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
     const leftover = account.leftover ? h(ui.Notice, { title: "One step left to remove your old sign-in" }, h(ui.Stack, { gap: 2 }, ui.Line("Nothing can use it any more. Black 4 still has to delete the saved sign-in."),
       h(ui.Actions, null, small("Finish removing it", () => { void store.cleanUp(account); }, { loading: busy === `cleanup:${account.provider}`, disabled: !!busy })))) : null;
     if (account.status === "none") return h(ui.Stack, { gap: 4 }, leftover,
-      ui.Paragraph(`Connect ${account.label} and your AI apps and agents can read your ${account.what}. They can't change anything until you say so.`),
+      ui.Paragraph(`Connect ${account.label} so your approved AI apps and agents can read your ${account.what}. They can't change anything until you say so.`),
+      account.providerPermission ? ui.Line(account.providerPermission) : null,
       h(ui.TextField, { label: `Your ${account.label} email`, rows: 1, maxLength: 254, value: address, disabled: !!busy, placeholder: "name@company.com", onChange: setAddress, description: "Sign in with this same address on the next page." }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address); } }, `Continue to ${account.label}`)),
       h(Approval, { account, copyText, email: address }));
@@ -37131,8 +37142,9 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       }),
       h(ui.Stack, { gap: 2 }, h(ui.SectionTitle, { title: "What your AI apps and agents can do" }),
         h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
-          { id: "read", title: "Read only", description: "They can look things up and never change anything." },
-          { id: "edit", title: "Read and edit", description: account.canWrite ? "They can also draft, send and change things for you." : `They can also draft, send and change things for you. ${account.label} asks you to approve this.` }] })),
+          { id: "read", title: "Read only", description: "Black 4 blocks changes. Approved apps and agents can look things up only." },
+          { id: "edit", title: "Read and edit", description: account.canWrite ? "Approved apps and agents can draft, send mail, and edit files directly." : `Approved apps and agents can draft, send mail, and edit files directly. ${account.label} asks you to approve write permissions.` }] }),
+        account.providerPermission ? ui.Line(account.providerPermission) : null),
       h(Approval, { account, copyText, email: account.email }),
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
   }

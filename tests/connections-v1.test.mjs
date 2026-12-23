@@ -520,7 +520,8 @@ test("DataView PlaceDetail surfaces warehouse connectionView reasonMessage and D
   assert.equal(copied[0], "Hi DBA — please run ALTER USER BLACK4_SVC SET RSA_PUBLIC_KEY in Snowflake.");
 });
 
-test("ContextSourceView loads resumable SharePoint setup, resumes with setupVersion, and discards", async () => {
+test("ContextSourceView shows a saved SharePoint setup and continues it on the one folder screen, never linking from Buzz", async () => {
+  const opened = [];
   const calls = [];
   const copied = [];
   const targetUrl = "https://meadowlark.sharepoint.com/sites/Operations";
@@ -553,24 +554,20 @@ test("ContextSourceView loads resumable SharePoint setup, resumes with setupVers
           },
         };
       }
-      if (input.read === "link") {
-        return { step: "grant", grant: { siteUrl: targetUrl } };
-      }
-      return { step: "folder", read: { links: [] } };
+      throw new Error("Buzz only reads what is saved");
     },
     syncSource: async () => {},
   };
   const screen = drawn(
     (react) => contextSourceScreens(react, fakeStore).ContextSourceView,
-    { businessId: "meadowlark", businessName: "Meadowlark", permissions: { view: true, connect: true, sync: true }, onCopyLink: async (text) => { copied.push(text); } },
+    { businessId: "meadowlark", businessName: "Meadowlark", permissions: { view: true, connect: true, sync: true }, onCopyLink: async (text) => { copied.push(text); }, openExternal: (url) => opened.push(url) },
   );
   const rendered = await screen.text();
   assert.match(rendered, /Ask IT to grant the Operations site/);
   assert.match(rendered, /Your SharePoint Admin/);
   await screen.click("Copy message for IT");
   assert.equal(copied[0], "Please approve Black 4 on the Operations SharePoint site.");
-  await screen.click("Check again");
-  assert.ok(calls.some((c) => c.read === "link" && c.siteUrl === targetUrl && c.via === "app" && c.setupVersion === "sp-v9"));
-  await screen.click("Discard saved setup");
-  assert.ok(calls.some((c) => c.read === "discard" && c.setupVersion === "sp-v9"));
+  await screen.click("Continue");
+  assert.deepEqual(opened, ["https://app.black4.ai/businesses/meadowlark/context?inbox=sharepoint"]);
+  assert.deepEqual(calls, [{ read: "links" }]);
 });

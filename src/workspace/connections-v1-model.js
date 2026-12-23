@@ -18,7 +18,10 @@ const CONNECTION_V1_ROLES = Object.freeze({
   self: "You",
   business_admin: "A business admin",
   it_global_admin: "Your IT / Microsoft 365 Global Admin",
+  it_sharepoint_admin: "Your SharePoint Admin",
   sharepoint_admin: "Your SharePoint Admin",
+  folder_owner: "The SharePoint folder owner",
+  dba: "Your database administrator",
   black4_staff: "Black 4 staff",
 });
 
@@ -32,9 +35,9 @@ const CONNECTION_V1_STANDING_META = Object.freeze({
 });
 
 const CONNECTION_V1_DRAFT_LABELS = Object.freeze({
-  verified_drafts: "Drafts without review",
+  verified_drafts: "Supports drafts",
   read_only: "Read only",
-  not_applicable: "Review required for changes",
+  not_applicable: "No native drafts",
   unverified: "Draft support unverified",
 });
 
@@ -45,10 +48,13 @@ const CONNECTION_V1_SPEND_LABELS = Object.freeze({
 });
 
 const CONNECTION_V1_EFFECT_MODE_LABELS = Object.freeze({
+  allowed: { label: "Allowed", tone: "good" },
+  review: { label: "Ask first", tone: "attention" },
+  blocked: { label: "Blocked", tone: "attention" },
+  unknown: { label: "Unknown", tone: "off" },
   automatic: { label: "Allowed", tone: "good" },
   approval_required: { label: "Ask first", tone: "attention" },
   disabled: { label: "Off", tone: "off" },
-  blocked: { label: "Blocked", tone: "attention" },
 });
 
 /** Plain-English label for who can unblock or complete a connection step. */
@@ -136,9 +142,9 @@ export function connectionNextIntent(view) {
   };
 }
 
-/** Structured IT handoff view-model from `connectionView.nextAction.handoff` or `resumableSetup.handoff`. */
+/** Structured IT handoff view-model from `nextAction.handoff`, `resumableSetup.handoff`, or `setupSpec.setupGuide.handoff`. */
 export function connectionHandoff(view) {
-  const raw = view?.nextAction?.handoff ?? view?.resumableSetup?.handoff ?? null;
+  const raw = view?.nextAction?.handoff ?? view?.resumableSetup?.handoff ?? view?.setupSpec?.setupGuide?.handoff ?? null;
   if (!raw || typeof raw !== "object") return null;
   const steps = Array.isArray(raw.adminSteps) ? raw.adminSteps.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
   const headline = String(raw.plainHeadline ?? "").trim();
@@ -153,6 +159,7 @@ export function connectionHandoff(view) {
     explanation,
     forwardableMessage,
     adminSteps: steps,
+    requestedAccess: raw.requestedAccess ? String(raw.requestedAccess).trim() : null,
     technicalDetails: raw.technicalDetails ?? null,
     savedTarget: view?.resumableSetup?.savedTarget ?? null,
     chosenMethod: view?.resumableSetup?.chosenMethod ?? null,
@@ -178,14 +185,15 @@ export function connectionEffectsSummary(record) {
       label: String(item.label ?? item.id ?? "Action"),
       kind: item.kind ?? null,
       target: item.target ?? null,
-      mode: item.mode ?? "disabled",
+      mode: item.mode ?? "unknown",
       modeLabel: modeMeta.label,
-      modeTone: item.destructive && item.mode === "automatic" ? "attention" : modeMeta.tone,
+      modeTone: item.destructive && (item.mode === "allowed" || item.mode === "automatic") ? "attention" : modeMeta.tone,
       switchable: item.switchable === true,
       destructive: item.destructive === true,
       lockedReason: item.lockedReason ?? null,
       lockedMessage: item.lockedMessage ?? null,
       verifiedState: item.verifiedState ?? "unverified",
+      expectedUpdatedAt: item.expectedUpdatedAt ?? null,
       spendWarning: item.spendWarning ?? null,
       payer: item.payer ?? null,
     };
@@ -235,6 +243,7 @@ export function connectionUsageSummary(usage) {
   const total = connectionFormatUsdMicro(usage.totalUsdMicro);
   const activity = [
     typeof usage.calls === "number" ? `${usage.calls} ${usage.calls === 1 ? "call" : "calls"}` : null,
+    typeof usage.otherReceipts === "number" && usage.otherReceipts > 0 ? `${usage.otherReceipts} other ${usage.otherReceipts === 1 ? "receipt" : "receipts"}` : null,
     typeof usage.units === "number" ? `${usage.units}${usage.unit ? ` ${usage.unit}` : ""}` : null,
   ].filter(Boolean).join(" · ");
   let spendText;

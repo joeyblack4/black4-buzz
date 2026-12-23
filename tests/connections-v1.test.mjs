@@ -112,7 +112,61 @@ test("mixed-effects keeps destructive actions visible and unlink-blocked surface
   const byId = Object.fromEntries(FIXTURES.map((v) => [v.id, v]));
   const mixed = connectionEffectsSummary(byId["mixed-effects"]);
   assert.equal(mixed.hasDestructive, true);
-  assert.ok(mixed.buckets.some((b) => b.key === "destructiveActions" && b.items.length > 0));
+  const destructive = mixed.buckets.find((b) => b.key === "destructiveActions");
+  assert.ok(destructive && destructive.items.length > 0);
+  assert.equal(destructive.items[0].mode, "allowed");
+  assert.equal(destructive.items[0].modeLabel, "Allowed");
+  assert.equal(destructive.items[0].modeTone, "attention", "destructive allowed action must warn with attention tone");
+
+  const modeCheck = connectionEffectsSummary({
+    connectionView: {
+      version: 1,
+      allowedEffects: {
+        read: [{ id: "r1", label: "Read", mode: "allowed", verifiedState: "verified", expectedUpdatedAt: "2026-12-22T00:00:00Z" }],
+        reviewGatedActions: [{ id: "w1", label: "Publish", mode: "review", verifiedState: "verified", expectedUpdatedAt: "2026-12-22T00:00:00Z" }],
+        directOrPaidActions: [{ id: "p1", label: "Run ad", mode: "unknown", verifiedState: "unverified" }],
+        destructiveActions: [{ id: "d1", label: "Delete release", mode: "allowed", destructive: true, verifiedState: "verified" }],
+      },
+    },
+  });
+  assert.equal(modeCheck.buckets[0].items[0].expectedUpdatedAt, "2026-12-22T00:00:00Z");
+  assert.equal(modeCheck.buckets[1].items[0].modeLabel, "Unknown");
+  assert.equal(modeCheck.buckets[2].items[0].modeLabel, "Ask first");
+  assert.equal(modeCheck.buckets[3].items[0].modeTone, "attention");
+
+  assert.equal(connectionRoleLabel("it_sharepoint_admin"), "Your SharePoint Admin");
+  assert.equal(connectionRoleLabel("folder_owner"), "The SharePoint folder owner");
+  assert.equal(connectionRoleLabel("dba"), "Your database administrator");
+
+  assert.equal(catalogEntryCapabilities({ catalogCapabilitySummary: { draftStatus: "verified_drafts" } }).draftLabel, "Supports drafts");
+  assert.equal(catalogEntryCapabilities({ catalogCapabilitySummary: { draftStatus: "not_applicable" } }).draftLabel, "No native drafts");
+
+  const guideHandoff = connectionHandoff({
+    version: 1,
+    slot: "personal",
+    standing: "disconnected",
+    setupSpec: {
+      modes: ["oauth_redirect"],
+      setupGuide: {
+        whoCanCreate: "self",
+        steps: ["Sign in."],
+        handoff: {
+          responsibleRole: "it_global_admin",
+          failedStage: "consent",
+          plainHeadline: "Need IT approval for Microsoft 365?",
+          plainExplanation: "Corporate tenants often require Global Admin approval once.",
+          forwardableMessage: "Please approve Black 4 in Microsoft 365.",
+          adminSteps: ["Review requested scopes."],
+          requestedAccess: "Read-only mail and calendar",
+        },
+      },
+    },
+    nextAction: null,
+  });
+  assert.equal(guideHandoff?.headline, "Need IT approval for Microsoft 365?");
+  assert.equal(guideHandoff?.requestedAccess, "Read-only mail and calendar");
+
+  assert.match(connectionUsageSummary({ payer: "Black 4", calls: 5, otherReceipts: 2, coverage: "unknown" }).activity, /5 calls · 2 other receipts/);
 
   const guard = connectionDisconnectGuard(byId["unlink-blocked"]);
   assert.equal(guard.widensInheritedAccess, true);

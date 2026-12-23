@@ -574,3 +574,76 @@ test("ContextSourceView loads resumable SharePoint setup, resumes with setupVers
   await screen.click("Discard saved setup");
   assert.ok(calls.some((c) => c.read === "discard" && c.setupVersion === "sp-v9"));
 });
+
+test("YouView shows partial Google serviceAccess cleanly without saying stopped working", async () => {
+  const partialProfile = {
+    email: "pat@meadowlark.example",
+    connections: [{
+      provider: "google",
+      email: "pat@meadowlark.example",
+      writesEnabled: false,
+      writeScopesGranted: true,
+      needsReconnect: false,
+    }],
+    pendingConnections: [],
+    pendingCleanupProviders: [],
+    apps: [],
+    connectionViews: {
+      google: {
+        version: 1,
+        slot: "personal",
+        standing: "needs_attention",
+        state: "partial",
+        standingReason: "partial_consent",
+        reasonMessage: "Black 4 allows read-only access to Gmail, Drive. Reconnect to add other services.",
+        serviceAccess: [
+          { name: "gmail", label: "Gmail", granted: true },
+          { name: "drive", label: "Drive", granted: true },
+          { name: "docs", label: "Docs", granted: false },
+          { name: "sheets", label: "Sheets", granted: false },
+          { name: "slides", label: "Slides", granted: false },
+          { name: "calendar", label: "Calendar", granted: false },
+        ],
+        nextAction: {
+          label: "Choose Google services",
+          responsibleRole: "self",
+          handoff: null,
+          intent: { kind: "open_setup", action: "personal.reconnect" },
+        },
+      },
+    },
+  };
+  const accounts = youAccounts(partialProfile);
+  assert.equal(accounts[0].status, "partial");
+  assert.equal(accounts[0].partialConsent, true);
+  assert.equal(accounts[0].serviceAccess.length, 6);
+
+  const store = youTabStore(async (name) => {
+    if (name === "whoami") return { email: "pat@meadowlark.example", name: "Pat Doe", kind: "customer", businesses: [] };
+    if (name === "get_my_profile") return partialProfile;
+    if (name === "list_agent_owner_keys") return { links: [] };
+    if (name === "list_agent_bindings") return { bindings: [] };
+    return {};
+  }, { email: "pat@meadowlark.example" });
+
+  const overview = drawn(
+    (react) => youTabScreens(react, store).YouView,
+    { businessId: "meadowlark", params: {}, openExternal: () => {}, copyText: async () => {} },
+  );
+  const overviewText = await overview.text();
+  assert.match(overviewText, /Partial access/);
+  assert.doesNotMatch(overviewText, /stopped working|needs reconnecting/i);
+
+  const detail = drawn(
+    (react) => youTabScreens(react, store).YouView,
+    { businessId: "meadowlark", params: { account: "google" }, openExternal: () => {}, copyText: async () => {} },
+  );
+  const detailText = await detail.text();
+  assert.match(detailText, /Partial access/);
+  assert.match(detailText, /Choose Google services/);
+  assert.match(detailText, /Available Black 4 tools/);
+  assert.match(detailText, /Gmail.*Available/);
+  assert.match(detailText, /Docs.*Not granted/);
+  assert.match(detailText, /resets your access switch below to read-only/);
+  assert.doesNotMatch(detailText, /Stopped working/);
+});

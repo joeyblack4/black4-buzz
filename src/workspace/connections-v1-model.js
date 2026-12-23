@@ -46,6 +46,7 @@ const CONNECTION_V1_SPEND_LABELS = Object.freeze({
   credits: "Uses credits",
   per_call: "Pay per call",
   compute: "Uses compute",
+  unknown: "Pricing unknown",
 });
 
 const CONNECTION_V1_EFFECT_MODE_LABELS = Object.freeze({

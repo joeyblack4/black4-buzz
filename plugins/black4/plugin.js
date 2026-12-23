@@ -33307,6 +33307,7 @@ const CONNECTION_V1_SPEND_LABELS = Object.freeze({
   credits: "Uses credits",
   per_call: "Pay per call",
   compute: "Uses compute",
+  unknown: "Pricing unknown",
 });
 
 const CONNECTION_V1_EFFECT_MODE_LABELS = Object.freeze({
@@ -34457,11 +34458,24 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           trailing: h(ui.SignalPill, { tone: item.modeTone }, item.modeLabel),
         })))))));
   }
-  /** Honest usage & spend section: unknown/pending spend never shows as $0. */
-  function UsagePanel({ usage, fundingExplanation = null }) {
+  /** Honest usage & spend section: unknown/pending spend never shows as $0, and fundingExplanation renders independently of usage. */
+  function UsagePanel({ usage = null, fundingOwner = null, fundingExplanation = null, missingUsage = false }) {
     const info = connectionUsageSummary(usage);
-    if (!info) return null;
-    const explain = info.explanation ?? fundingExplanation;
+    if (!info && !fundingExplanation && !missingUsage) return null;
+    if (!info) {
+      const payerLabel = fundingOwner === "black4" ? "Black 4" : fundingOwner === "business" ? "Business" : "Payer unknown";
+      return h(ui.Stack, { gap: 2 },
+        h(ui.SectionTitle, { title: "Usage & billing" }),
+        h(ui.Group, null,
+          h(ui.Row, {
+            title: payerLabel,
+            trailing: missingUsage ? h(ui.SignalPill, { tone: "off" }, "Spend unknown") : undefined,
+          })),
+        h(ExplanationNote, { explanation: fundingExplanation, title: "Why" }));
+    }
+    const showSeparateFunding = Boolean(
+      fundingExplanation && (!info.explanation || fundingExplanation.reason !== info.explanation.reason),
+    );
     return h(ui.Stack, { gap: 2 },
       h(ui.SectionTitle, { title: "Usage & billing" }),
       h(ui.Group, null,
@@ -34470,7 +34484,13 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           description: [info.period, info.activity].filter(Boolean).join(" · ") || undefined,
           trailing: h(ui.SignalPill, { tone: info.tone }, info.spendText),
         })),
-      h(ExplanationNote, { explanation: explain, title: "Why spend is shown this way" }));
+      h(ExplanationNote, { explanation: info.explanation, title: "Why spend is shown this way" }),
+      showSeparateFunding
+        ? h(ExplanationNote, {
+            explanation: fundingExplanation,
+            title: info.explanation ? "Why payer is shown this way" : "Why spend is shown this way",
+          })
+        : null);
   }
   /** The sign-in the person is finishing in their browser, wherever in Tools they are. */
   function SignInCard({ businessId, signIn, openExternal }) {
@@ -34721,6 +34741,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const checked = connection.lastVerifiedAt ? `Last checked ${reviewsTabFormatAge(connection.lastVerifiedAt)}` : "Not checked yet";
     const detailTone = standing.authoritative ? standing.tone : status === "attention" ? "attention" : status === "off" ? "off" : access === "off" ? "off" : "good";
     const detailLabel = standing.authoritative ? standing.label : status === "attention" ? "Needs reconnect" : status === "off" ? "Disconnected" : toolsAccessWords(connection.access);
+    const fundingExplanation = connectionFundingExplanation(view);
+    const detailCaps = view?.catalogCapabilitySummary ? catalogEntryCapabilities({ catalogCapabilitySummary: view.catalogCapabilitySummary }) : null;
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
         mark: h(ui.Marked, { tone: detailTone, label: detailLabel }, mark(connection.id, label, connection.connectorName)),
@@ -34742,7 +34764,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             title: `${label} needs to be reconnected`,
             detail: summaryLine || `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`,
           }) : null,
-      view?.usage ? h(UsagePanel, { usage: view.usage, fundingExplanation: connectionFundingExplanation(view) }) : null,
+      view?.usage || fundingExplanation
+        ? h(UsagePanel, { usage: view?.usage ?? null, fundingOwner: view?.fundingOwner ?? null, fundingExplanation })
+        : null,
+      detailCaps?.spendLabel || detailCaps?.spendExplanation
+        ? h(ui.Stack, { gap: 2 },
+            detailCaps.spendLabel ? h(ui.Group, null, h(ui.Row, {
+              title: "Spend",
+              trailing: h(ui.SignalPill, { tone: detailCaps.spendModel === "unknown" ? "off" : "attention" }, detailCaps.spendLabel),
+            })) : null,
+            h(ExplanationNote, { explanation: detailCaps.spendExplanation, title: "Why spend is shown this way" }))
+        : null,
       effects ? h(EffectsPanel, { effects }) : null,
       status === "off" ? null : h(ui.Stack, { gap: 2 },
         h(ui.SectionTitle, { title: "What agents can do" }),

@@ -906,3 +906,99 @@ test("AddTool offers a one-click jump to You for personal Google/Microsoft tools
   await screen.click("Open your accounts");
   assert.deepEqual(opened, [["you", { businessId: "harbor" }]]);
 });
+
+test("ToolDetail renders fundingExplanation without connectionView.usage and AddTool shows Pricing unknown + Why for spendModel unknown", async () => {
+  const calledTools = [];
+  const conn = {
+    id: "conn-hubspot-harbor",
+    catalogId: "catalog-hubspot",
+    connectorName: "hubspot",
+    displayName: "HubSpot",
+    status: "active",
+    connectedAccountLabel: "Harbor CRM",
+    access: { reads: true, writes: false },
+    connectionView: {
+      version: 1,
+      slot: "business",
+      standing: "ready",
+      fundingOwner: "unknown",
+      fundingExplanation: {
+        code: "payer_unconfirmed",
+        reason: "The account type does not identify who pays the provider.",
+        responsibleRole: "business_admin",
+        nextStep: "Check the billing account with the provider before spending.",
+      },
+      catalogCapabilitySummary: {
+        draftStatus: "unverified",
+        spendModel: "unknown",
+        plainSummary: "Reads company CRM records.",
+        publishBoundary: "Changes require Review.",
+        spendExplanation: {
+          code: "pricing_unknown",
+          reason: "The catalog cannot confirm how this provider bills usage.",
+          responsibleRole: "business_admin",
+          nextStep: "Check the provider plan before running a billable action.",
+        },
+      },
+    },
+  };
+  const store = toolsTabStore(async (name) => {
+    calledTools.push(name);
+    if (name === "get_business_connections") return { connections: [conn] };
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "list_integration_catalog") {
+      return {
+        connectors: [{
+          catalogId: "catalog-airtable",
+          name: "airtable",
+          displayName: "Airtable",
+          category: "data",
+          authType: "oauth2",
+          providerConfigured: true,
+          catalogCapabilitySummary: {
+            draftStatus: "unverified",
+            spendModel: "unknown",
+            plainSummary: "Reads and updates Airtable bases.",
+            publishBoundary: "Changes require Review.",
+            spendExplanation: {
+              code: "pricing_unknown",
+              reason: "The catalog cannot confirm how this provider bills usage.",
+              responsibleRole: "business_admin",
+              nextStep: "Check the provider plan before running a billable action.",
+            },
+          },
+        }],
+      };
+    }
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  // Connected detail renders fundingExplanation without connectionView.usage and never calls staff-only get_tool_costs.
+  const detail = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-hubspot-harbor" }, openExternal: () => {} },
+  );
+  const detailText = await detail.text();
+  assert.match(detailText, /Payer unknown/);
+  assert.doesNotMatch(detailText, /\$0\.00/);
+  assert.match(detailText, /Pricing unknown/);
+  await detail.expand("Why");
+  assert.match(await detail.text(), /The account type does not identify who pays the provider\./);
+  await detail.expand("Why spend is shown this way");
+  assert.match(await detail.text(), /The catalog cannot confirm how this provider bills usage\./);
+  assert.equal(calledTools.includes("get_tool_costs"), false);
+
+  // Pre-connect AddTool renders Pricing unknown and keeps Why spend explanation available when spendModel is unknown.
+  const addScreen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { view: "add" }, openExternal: () => {} },
+  );
+  await addScreen.text();
+  await addScreen.click("Airtable");
+  const addText = await addScreen.text();
+  assert.match(addText, /Pricing unknown/);
+  assert.match(addText, /Why spend is shown this way/);
+  await addScreen.expand("Why spend is shown this way");
+  assert.match(await addScreen.text(), /The catalog cannot confirm how this provider bills usage\./);
+});

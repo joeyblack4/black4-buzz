@@ -160,8 +160,10 @@ test("tool changes stay on this business and say a person made them", async () =
   await assert.rejects(call("disable_connection", { businessId: "other", connectionId: "c" }), /Business changed/);
   await call("disable_connection", { businessId: "larkfield", connectionId: "c" });
   assert.deepEqual(calls[0][1], { businessId: "larkfield", connectionId: "c", agent: "Black 4 in Buzz", model: "Manual edit (no AI)", requestedBy: "Pat Doe" });
-  await call("list_integration_catalog", { anything: 1 });
-  assert.deepEqual(calls[1], ["list_integration_catalog", {}]);
+  await assert.rejects(call("list_integration_catalog", { businessId: "other" }), /Business changed/);
+  await assert.rejects(call("list_integration_catalog", { anything: 1 }), /Business changed/);
+  await call("list_integration_catalog", { businessId: "larkfield", anything: 1 });
+  assert.deepEqual(calls[1], ["list_integration_catalog", { businessId: "larkfield" }]);
   assert.match(toolsProblem(refuse("connection_access_denied")), /Ask an admin/);
 });
 

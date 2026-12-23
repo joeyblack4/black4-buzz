@@ -411,9 +411,10 @@ export function workspaceCall(scope, current, invoke) {
     if ((WORKSPACE_PERSONAL.has(name) && !(name === "set_agent_binding" && args.businessId !== undefined)) || (name === "list_agent_bindings" && args.personEmail !== undefined)) return personal(name, args);
     if (name === "list_businesses") return { businesses: [current.current] };
     if (/^(get|update)_money_map$/i.test(name)) requireMoneyMapAccess(current.account, businessId, name);
-    // Black 4's own list of connectors: it belongs to no business and takes no input.
+    // Scope the catalog to the business on screen so private MCP servers never bleed across businesses.
     if (name === "list_integration_catalog") {
-      const catalog = await invoke(name, {});
+      if (args.businessId !== businessId) throw stale();
+      const catalog = await invoke(name, { businessId });
       if (!scope.valid(current)) throw stale();
       return catalog;
     }

@@ -426,10 +426,12 @@ test("YouView lists all six Google personal services and distinguishes provider 
 });
 
 test("ToolsView AddTool shows For this business scope preview and setupSpec guide before sign-in", async () => {
-  const store = toolsTabStore(async (name) => {
+  const catalogBusinessIds = [];
+  const store = toolsTabStore(async (name, args) => {
     if (name === "get_business_connections") return { connections: [] };
     if (name === "list_treg_resources") return { logins: [] };
     if (name === "list_integration_catalog") {
+      catalogBusinessIds.push(args?.businessId ?? null);
       return {
         connectors: [{
           catalogId: "catalog-google-workspace",
@@ -469,6 +471,7 @@ test("ToolsView AddTool shows For this business scope preview and setupSpec guid
   assert.match(rendered, /Draft support unverified/);
   assert.match(rendered, /A business admin with Google Workspace access/);
   assert.match(rendered, /Sign in with the company Google account/);
+  assert.deepEqual(catalogBusinessIds, ["meadowlark"]);
 });
 
 test("DataView PlaceDetail surfaces warehouse connectionView reasonMessage and DBA handoff copy button", async () => {

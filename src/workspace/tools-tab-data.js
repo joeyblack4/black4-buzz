@@ -68,8 +68,8 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     return once(`catalog:${businessId}`, force, async () => {
       s.catalogError = null; emit();
       try {
-        // The catalog is Black 4's own and belongs to no business, so the call names none.
-        const data = await ask("list_integration_catalog", {});
+        // Scope the catalog to this business so private MCP servers for other businesses never appear.
+        const data = await ask("list_integration_catalog", { businessId });
         if (!Array.isArray(data?.connectors)) throw new Error("Black 4 couldn't read the list of tools.");
         s.catalog = data.connectors;
       } catch (error) { s.catalogError = toolsProblem(error); }

@@ -110,9 +110,10 @@ const TOOLS_DRAFT_FALLBACK = Object.freeze({
   webflow: { summary: "Unpublished CMS collection item drafts", publishNote: "Publishing live items or editing published content always requires an approved Review." },
 });
 
-/** Draft-staging capability for a connection, from Platform Control or the known fallback list. */
+/** Draft-staging capability for a connection, from Platform Control or the known fallback list.
+ * Never overrides an explicit server declaration that drafts are not supported. */
 export function toolsDraftCapability(connection) {
-  if (connection?.draftCapability?.supported) {
+  if (connection?.draftCapability?.supported === true) {
     return {
       supported: true,
       summary: connection.draftCapability.summary,
@@ -120,6 +121,9 @@ export function toolsDraftCapability(connection) {
       whyTooltip: connection.draftCapability.whyTooltip || TOOLS_DRAFT_TOOLTIP,
     };
   }
+  if (connection?.draftCapability?.supported === false) return null;
+  const declaredStatus = connection?.connectionView?.catalogCapabilitySummary?.draftStatus;
+  if (declaredStatus === "not_applicable" || declaredStatus === "read_only") return null;
   const key = String(connection?.connectorName ?? "").trim().toLowerCase();
   const fallback = TOOLS_DRAFT_FALLBACK[key === "google" ? "google-workspace" : key];
   return fallback ? { supported: true, ...fallback, whyTooltip: TOOLS_DRAFT_TOOLTIP } : null;
@@ -130,18 +134,25 @@ export function toolsDraftsWithoutReview(connection) {
   return toolsDraftCapability(connection) ? connection?.access?.draftsWithoutReview !== false : false;
 }
 
-/** active, attention or off. A connection nobody can use until it is signed in again needs attention. */
+/** active, attention or off. Prefers authoritative `connectionView.standing` when present. */
 export function toolsStatus(connection) {
+  if (connection?.connectionView?.standing) {
+    const standing = connectionStanding(connection);
+    return standing.group === "archived" ? "off" : standing.group;
+  }
   if (connection?.status === "disconnected") return "off";
   return connection?.authFailure || connection?.status !== "active" ? "attention" : "active";
 }
 
 /** A business's connections in reading order: what needs a person, what works, what is off.
+ * Staff-only Black 4 tool slots are kept out of customer business lists by default.
  * Google's four products sign in separately, so the connection that carries them is not a tool of its own. */
-export function toolsGroups(connections, { google = null } = {}) {
+export function toolsGroups(connections, { google = null, includeStaff = false } = {}) {
   const groups = { attention: [], active: [], off: [] };
   for (const connection of Array.isArray(connections) ? connections : []) {
     if (!connection?.id || ["planned", "archived"].includes(connection.status)) continue;
+    if (connection?.connectionView?.standing === "archived") continue;
+    if (!includeStaff && isStaffSlotConnection(connection)) continue;
     if (connection.connectorName === "google-marketing" && connection.transport === "treg" && google) continue;
     groups[toolsStatus(connection)].push(connection);
   }
@@ -195,15 +206,30 @@ export function toolsKeyProblem(setup, text) {
   return hint?.fix ? `${said} ${hint.fix}` : said;
 }
 
-/** The tools this business can add. Ones Black 4 can't connect yet are left out, not shown broken. */
+/** The tools this business can add. Ones Black 4 can't connect yet are left out, not shown broken.
+ * Black 4 staff-only slots never block a customer from connecting their own business account. */
 export function toolsAddable(catalog, connections = []) {
-  const active = new Set((connections ?? []).filter((c) => ["active", "warning"].includes(c.status)).map((c) => c.catalogId));
+  const active = new Set(
+    (connections ?? [])
+      .filter((c) => !isStaffSlotConnection(c) && ["active", "warning"].includes(c.status))
+      .map((c) => c.catalogId),
+  );
   return (Array.isArray(catalog) ? catalog : [])
     // A tool that takes a key can be ready before anyone has connected it, so Black 4 answers for those when asked.
     .filter((c) => c?.catalogId && c.status !== "planned" && (c.credentialEntry || (c.providerConfigured && !c.connectUnavailableReason))
       && c.catalogId !== "catalog-google-marketing" && /^(?:oauth[12]|api_key|basic)$/.test(c.authType ?? ""))
-    .filter((c) => !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId))
-    .map((c) => ({ ...c, label: toolsName(c.displayName), group: TOOLS_CATEGORIES[c.category] ?? "More", way: toolsConnectWay(c), another: active.has(c.catalogId) }))
+    .filter((c) => {
+      const caps = catalogEntryCapabilities(c);
+      return !active.has(c.catalogId) || TOOLS_BY_ACCOUNT.has(c.catalogId) || TOOLS_BY_SITE.has(c.catalogId) || caps.supportsMultiInstance;
+    })
+    .map((c) => ({
+      ...c,
+      label: toolsName(c.displayName),
+      group: TOOLS_CATEGORIES[c.category] ?? "More",
+      way: toolsConnectWay(c),
+      another: active.has(c.catalogId),
+      capabilities: catalogEntryCapabilities(c),
+    }))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 

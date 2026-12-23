@@ -60,15 +60,32 @@ const YOU_ACCOUNTS = Object.freeze([
   { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
   { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
 ]);
-/** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from. */
+/** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from.
+ * Consumes additive `profile.connectionViews.google` / `.microsoft` when present (including when disconnected). */
 export function youAccounts(profile) {
   const of = (list, provider) => (Array.isArray(list) ? list : []).find((c) => (c?.provider ?? c) === provider) ?? null;
+  const views = profile?.connectionViews && typeof profile.connectionViews === "object" ? profile.connectionViews : null;
   return YOU_ACCOUNTS.map((account) => {
     const held = of(profile?.connections, account.provider), unfinished = of(profile?.pendingConnections, account.provider);
-    return { ...account, email: held?.email ?? null, status: !held ? "none" : held.needsReconnect ? "attention" : "active",
-      writes: !!held?.writesEnabled, canWrite: !!held?.writeScopesGranted, access: held ? held.writesEnabled ? "Read and edit" : "Read only" : null,
+    const connectionView = views?.[account.provider] ?? null;
+    const standing = connectionView?.standing ?? null;
+    const status = standing === "needs_attention" ? "attention"
+      : standing === "ready" || standing === "paused" ? "active"
+      : !held ? "none" : held.needsReconnect ? "attention" : "active";
+    return {
+      ...account,
+      email: held?.email ?? connectionView?.account ?? null,
+      status,
+      writes: !!held?.writesEnabled,
+      canWrite: !!held?.writeScopesGranted,
+      access: held ? (held.writesEnabled ? "Read and edit" : "Read only") : (standing === "ready" ? "Connected" : null),
       unfinished: unfinished ? { id: unfinished.id, email: unfinished.email, requestWrites: !!unfinished.requestWrites } : null,
-      leftover: !!of(profile?.pendingCleanupProviders, account.provider), approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null };
+      leftover: !!of(profile?.pendingCleanupProviders, account.provider),
+      approval: account.provider === "microsoft" ? profile?.microsoftAdminConsent ?? null : null,
+      connectionView,
+      reasonMessage: connectionView?.reasonMessage ?? null,
+      handoff: typeof connectionHandoff === "function" ? connectionHandoff(connectionView) : null,
+    };
   });
 }
 

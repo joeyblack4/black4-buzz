@@ -158,23 +158,22 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     };
     const toolRow = (c) => {
       const label = toolsName(c.displayName), status = toolsStatus(c), standing = connectionStanding(c);
-      const summary = connectionSummaryLine(c);
       const markTone = standing.authoritative ? standing.tone : status === "attention" ? "attention" : status === "off" ? "off" : c.access?.reads === false ? "off" : "good";
       const markLabel = standing.authoritative ? standing.label : status === "attention" ? "Needs attention" : status === "off" ? "Disconnected" : "Connected";
-      const rowSubtitle = status === "attention" ? (summary || "Stopped working. Reconnect it to fix it.") : (summary || c.connectedAccountLabel || undefined);
+      const rowSubtitle = toolsRowSubtitle(c);
       return match(label, c.connectedAccountLabel, c.connectorName) ? { label, row: h(ui.SelectRow, { key: c.id,
         avatar: h(ui.Marked, { tone: markTone, label: markLabel }, mark(c.id, label, c.connectorName)), title: label,
         subtitle: rowSubtitle,
         meta: statusPill(c, status, standing), quiet: status === "off", selected: selectedTool === c.id,
-        trailing: status !== "active" && permissions.manage ? small("Reconnect", () => reconnect(c), { variant: status === "attention" ? "prominent" : "outline", disabled: !!state.busy, loading: state.busy === `connect:${c.catalogId}` }) : undefined,
         onOpen: () => open({ tool: c.id }) }) } : null;
     };
     const googleRow = (g) => {
       const tone = g.status === "attention" ? "attention" : g.status === "active" ? "good" : "off";
+      const pillLabel = g.status !== "attention" ? "Connected" : g.needsSelection ? "Choose account" : "Needs reconnect";
       return match(g.label, "google", g.summary) ? { label: g.label, row: h(ui.SelectRow, { key: g.provider,
         avatar: h(ui.Marked, { tone, label: g.status === "attention" ? "Needs attention" : "Connected" }, mark(g.provider, g.label, g.provider)),
         title: g.label, subtitle: g.summary || undefined,
-        meta: h(ui.SignalPill, { tone }, g.status === "attention" ? "Needs reconnect" : "Connected"),
+        meta: h(ui.SignalPill, { tone }, pillLabel),
         selected: selectedGoogle === g.provider, onOpen: () => open({ google: g.provider }) }) } : null;
     };
     const list = (tools, cards) => [...tools.map(toolRow), ...cards.map(googleRow)].filter(Boolean).sort((a, b) => a.label.localeCompare(b.label)).map((entry) => entry.row);
@@ -187,6 +186,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const activeCount = groups.active.length + activeGoogle.length;
     const offCount = groups.off.length;
     const total = attentionCount + activeCount + offCount;
+    const attentionBanner = toolsAttentionSummary(groups, google);
     if (!total) {
       return h(ui.EmptyState, { glyph: "key", title: "No tools connected yet", frame: "none",
         description: "Connect your store, ads, email or CRM so your agents can work with your real numbers.",
@@ -201,11 +201,11 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
           { tone: "off", label: "Disconnected", count: offCount },
         ],
       }) : null,
-      !wanted && attentionCount > 0 ? h(ui.Callout, {
+      !wanted && attentionBanner ? h(ui.Callout, {
         tone: "attention",
-        eyebrow: "Action needed",
-        title: attentionCount === 1 ? "1 tool stopped working" : `${attentionCount} tools stopped working`,
-        detail: "Reconnect below so agents and nightly data loads can keep running.",
+        eyebrow: attentionBanner.brokenCount > 0 ? "Action needed" : "Check status",
+        title: attentionBanner.title,
+        detail: attentionBanner.detail,
       }) : null,
       total > 5 ? h(ui.SearchField, { width: "100%", label: "Find a tool", placeholder: "Find a tool", value: query, onChange: setQuery }) : null,
       state.googleError ? ui.Line(`Google sign-ins couldn't be checked. ${state.googleError}`) : null,
@@ -403,16 +403,18 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
             : status === "attention" ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked),
         action: !permissions.manage ? undefined : nextIntent?.kind === "open_secure_web"
           ? small(nextIntent.label || "Open in browser", () => openExternal(toolsWebUrl(businessId, connection.catalogId, connection.id)), { variant: "prominent", disabled: busy })
-          : status === "active"
-            ? small("Check now", () => store.verify(businessId, connection), { disabled: busy, loading: state.busy === `verify:${connection.id}` })
+          : (status === "active" || standing.standing === "unknown")
+            ? small("Check now", () => store.verify(businessId, connection), { variant: standing.standing === "unknown" ? "prominent" : "outline", disabled: busy, loading: state.busy === `verify:${connection.id}` })
             : small("Reconnect", () => reconnect(connection), { variant: "prominent", disabled: busy, loading: state.busy === `connect:${connection.catalogId}` }),
       }),
       handoff
         ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage ? () => store.verify(businessId, connection) : null })
         : status === "attention" ? h(ui.Callout, {
             tone: "attention",
-            title: `${label} needs to be reconnected`,
-            detail: summaryLine || `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`,
+            title: standing.standing === "unknown" ? `${label} status hasn't been checked yet` : `${label} needs to be reconnected`,
+            detail: summaryLine || (standing.standing === "unknown"
+              ? `Run a quick check to confirm ${label} is ready before agents rely on it.`
+              : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
           }) : null,
       view?.usage || fundingExplanation
         ? h(UsagePanel, { usage: view?.usage ?? null, fundingOwner: view?.fundingOwner ?? null, fundingExplanation })
@@ -591,9 +593,16 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
       if (!entry || entry.credentialEntry || (toolsConnectWay(entry) === "web" && !toolsIsMultiAccount(entry ?? c))) return openExternal(toolsWebUrl(businessId, c.catalogId, c.id));
       return connect({ catalogId: c.catalogId, connectionId: c.id, label, setupSpec: entry?.setupSpec ?? c.connectionView?.setupSpec ?? null });
     };
-    const connection = place.tool ? state.connections?.find((c) => c.id === place.tool) : null;
-    const card = place.google ? toolsGoogleCards(state.google).find((g) => g.provider === place.google) : null;
     const inApps = Boolean(apps && place.section === "apps");
+    const googleCards = permissions.manage ? toolsGoogleCards(state.google) : [];
+    const groups = state.connections ? toolsGroups(state.connections, { google: state.google }) : null;
+    const defaultPick = !compact && !place.tool && !place.google && !place.view && !inApps && groups
+      ? toolsDefaultSelection(groups, googleCards)
+      : null;
+    const activeToolId = place.tool ?? defaultPick?.tool ?? null;
+    const activeGoogleProvider = place.google ?? defaultPick?.google ?? null;
+    const connection = activeToolId ? state.connections?.find((c) => c.id === activeToolId) : null;
+    const card = activeGoogleProvider ? googleCards.find((g) => g.provider === activeGoogleProvider) : null;
     const title = connection ? toolsName(connection.displayName) : card ? card.label : place.view === "add" ? "Add a tool" : "Tools";
     const inside = !!(place.tool || place.google || place.view);
     const shared = { businessId, state, open, show: setPlace, reconnect, signIn: (c, label) => connect({ catalogId: c.catalogId, connectionId: c.id, label }), connect, connectGoogle, openExternal, openTab, copyText };
@@ -605,11 +614,15 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         items: [{ value: "connections", label: "Connections" }, { value: "apps", label: "Business apps" }],
         onChange: (section) => open(section === "apps" ? { section } : {}),
       }));
-    const addAction = !inApps && permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : undefined;
+    const personalAction = openTab ? small("Your accounts", () => openTab("you", { businessId }), { variant: "ghost" }) : null;
+    const addButton = !inApps && permissions.manage && state.connections ? small("Add a tool", () => open({ view: "add" })) : null;
+    const headerActions = (personalAction || addButton)
+      ? h(ui.Actions, null, personalAction, addButton)
+      : undefined;
 
     if (inApps) {
       return h(React.Fragment, null,
-        h(ui.PanelHeader, { title: "Tools", glyph: "key" }),
+        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: personalAction || undefined }),
         sectionBar,
         compact
           ? h(ui.PanelBody, null, h(apps.AppsSection, { businessId, compact: true }))
@@ -617,21 +630,21 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     }
 
     // With nothing connected there is nothing to choose between: one column, one way in.
-    const none = Boolean(state.connections) && !state.connections.length && !toolsGoogleCards(state.google).some((g) => g.status !== "none");
+    const none = Boolean(state.connections) && !state.connections.length && !googleCards.some((g) => g.status !== "none");
     if (!compact && state.connections && !none && place.view !== "add") {
       return h(React.Fragment, null,
-        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: addAction }),
+        h(ui.PanelHeader, { title: "Tools", glyph: "key", actions: headerActions }),
         sectionBar,
         h(ui.PanelFrame, null,
           h(ui.Split, {
             label: "Connected tools",
-            showing: Boolean(connection || card),
+            showing: Boolean(place.tool || place.google),
             list: h(ui.Stack, { gap: 4 },
-              h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
+              h(Messages, { businessId, state, openExternal, onChoose: activeGoogleProvider ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),
               state.error ? h(ui.Failure, { message: state.error, retry: () => store.load(businessId, { manage: permissions.manage, force: true }) }) : null,
-              h(ToolList, { ...shared, selectedTool: place.tool ?? null, selectedGoogle: place.google ?? null })),
+              h(ToolList, { ...shared, selectedTool: activeToolId, selectedGoogle: activeGoogleProvider })),
             detail: (narrow) => {
-              const detailBody = (place.google && !state.google && !state.googleOff && !state.googleError)
+              const detailBody = (activeGoogleProvider && !state.google && !state.googleOff && !state.googleError)
                 ? h(ui.Skeleton, { layout: "list" })
                 : connection ? h(ToolDetail, { key: connection.id, ...shared, connection, entering: place.key === true })
                 : card && state.google ? h(GoogleDetail, { key: card.provider, ...shared, card })
@@ -647,7 +660,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
 
     return h(React.Fragment, null,
       h(ui.PanelHeader, inside ? { title, navigation: back("Tools", () => open({})) }
-        : { title, glyph: "key", actions: none ? undefined : addAction }),
+        : { title, glyph: "key", actions: none ? (personalAction || undefined) : headerActions }),
       sectionBar,
       h(ui.PanelBody, { narrow: true },
         h(Messages, { businessId, state, openExternal, onChoose: place.google ? null : (provider) => open({ google: provider }), onOpen: (id) => open({ tool: id }) }),

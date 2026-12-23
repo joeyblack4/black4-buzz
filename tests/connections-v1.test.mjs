@@ -24,6 +24,9 @@ import {
   toolsSwitchableActions,
   toolsDirectToolAccess,
   toolsNextDirectTools,
+  toolsRowSubtitle,
+  toolsAttentionSummary,
+  toolsDefaultSelection,
   toolsIsMultiAccount,
   toolsConnectWay,
   toolsTakesKey,
@@ -1445,4 +1448,109 @@ test("inspectDrafts discards foreign business or connection inspections before c
     assert.equal(res.ok, false);
     assert.equal(accessCalls.length, 0);
   }
+});
+
+test("ToolsView keeps list rows uncrushed, replaces generic connected boilerplate with real account labels, reports unknown/setup items honestly, auto-selects first tool on desktop, and links Your accounts", async () => {
+  const opened = [];
+  const connections = [
+    {
+      id: "conn-warehouse",
+      businessId: "harbor",
+      catalogId: "catalog-warehouse",
+      connectorName: "data-warehouse",
+      displayName: "Black 4 Data Warehouse",
+      status: "active",
+      connectedAccountLabel: "harbor-snowflake",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "unknown",
+        reasonMessage: "Check this sign-in before using the account.",
+      },
+    },
+    {
+      id: "conn-ahrefs",
+      businessId: "harbor",
+      catalogId: "catalog-ahrefs",
+      connectorName: "ahrefs",
+      displayName: "Ahrefs",
+      status: "active",
+      connectedAccountLabel: "harbor-seo.example",
+      access: { reads: true, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "ready",
+        reasonMessage: "This account is connected. Check access for each action.",
+      },
+    },
+    {
+      id: "conn-github",
+      businessId: "harbor",
+      catalogId: "catalog-github",
+      connectorName: "github",
+      displayName: "GitHub",
+      status: "active",
+      access: { reads: true, writes: true, updatedAt: "2026-12-20T00:00:00Z" },
+      connectionView: {
+        version: 1,
+        slot: "business",
+        standing: "ready",
+        reasonMessage: "This account is connected. Check access for each action.",
+      },
+    },
+  ];
+  const store = toolsTabStore(async (name) => {
+    if (name === "get_business_connections") return { connections };
+    if (name === "list_integration_catalog") return { connectors: [] };
+    if (name === "list_treg_resources") {
+      return {
+        logins: [
+          { connectionId: "gtm-1", provider: "google-tag-manager", health: "ok", pinned: [] },
+        ],
+      };
+    }
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  // Pure helper checks: real account label wins over generic boilerplate; generic boilerplate alone is omitted.
+  assert.equal(toolsRowSubtitle(connections[1]), "harbor-seo.example");
+  assert.equal(toolsRowSubtitle(connections[2]), undefined);
+  assert.equal(toolsRowSubtitle(connections[0]), "Check this sign-in before using the account.");
+
+  // Honest attention summary: 1 unknown + 1 Google awaiting account pick = 2 need a quick check, 0 stopped working.
+  const groups = toolsGroups(connections, { google: store.stateOf("harbor").google });
+  const summary = toolsAttentionSummary(groups, [
+    { provider: "google-tag-manager", label: "Tag Manager", status: "attention", needsSelection: true, logins: [{ health: "ok" }] },
+  ]);
+  assert.equal(summary.brokenCount, 0);
+  assert.equal(summary.checkCount, 2);
+  assert.equal(summary.title, "2 tools need a quick check");
+  assert.deepEqual(toolsDefaultSelection(groups, []), { tool: "conn-warehouse" });
+
+  // Desktop split view auto-selects first tool, never renders "Choose a tool", never says "stopped working",
+  // never shows inline Reconnect inside list rows, labels Tag Manager as "Choose account", and links "Your accounts".
+  const screen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: {}, openExternal: () => {}, openTab: (tab, opts) => opened.push([tab, opts]) },
+  );
+  const text = await screen.text();
+  assert.match(text, /2 tools need a quick check/);
+  assert.doesNotMatch(text, /stopped working/);
+  assert.match(text, /Choose account/);
+  assert.match(text, /harbor-seo\.example/);
+  assert.doesNotMatch(text, /This account is connected\. Check access for each action\./);
+  assert.doesNotMatch(text, /Choose a tool/);
+  assert.match(text, /Black 4 Data Warehouse status hasn't been checked yet/);
+  assert.match(text, /Check now/);
+
+  // No inline Reconnect button anywhere on this screen (unknown standing uses Check now in detail, not Reconnect in rail).
+  const nodes = await screen.settle();
+  const reconnectBtn = nodes.find((n) => n.type === "button" && n.props?.children?.includes?.("Reconnect"));
+  assert.equal(reconnectBtn, undefined);
+
+  await screen.click("Your accounts");
+  assert.deepEqual(opened, [["you", { businessId: "harbor" }]]);
 });

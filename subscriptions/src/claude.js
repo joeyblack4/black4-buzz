@@ -62,7 +62,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=stream?stream.result():JSON.parse(stdout);if(!result||result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
   usageStore.record(delivery.agent, spec.provider, result.usage);
   if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);
-  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim())await kit.reply(delivery.agent,conversation,result.result);
+  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim()&&result.result.trim()!=='[no reply]')await kit.reply(delivery.agent,conversation,result.result);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
  finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await close();}finally{await c?.server.close();}}
 });

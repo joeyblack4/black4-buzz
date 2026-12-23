@@ -3607,7 +3607,7 @@ async function context(delivery,conversation,runtime,settings){
  const text=limitReplyContext(prompt.text,settings.contextMessageLimit);
  const system=await kit.systemPrompt(delivery,{scope:settings.scope,cwd,tools:true,instructions:delivery.config?.instructions||''});
  let finalSent=false,onActivity;const handler=kit.tools(delivery.agent,conversation,{read:path=>host.readFile(path,{cwd})});
- const server=await host.serveMcp(async message=>{delivery.signal.throwIfAborted();onActivity?.();try{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&message.params?.arguments?.final===true&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;}finally{onActivity?.();}});
+ const server=await host.serveMcp(async message=>{delivery.signal.throwIfAborted();onActivity?.();try{const response=await handler(message);if(message?.method==='tools/call'&&['send','reply_in_subthread'].includes(message.params?.name)&&response?.result&&!response.result.isError&&!response.error)finalSent=true;return response;}finally{onActivity?.();}});
  const remember = id => {
   if (disposed || generation !== runtime.generation) return;
   runtime.sessions.set(key,{id,cursor:prompt.cursor,turns:(previous?.turns??0)+1});
@@ -3814,7 +3814,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   const result=stream?stream.result():JSON.parse(stdout);if(!result||result.is_error||!result.session_id)throw new Error('Claude did not complete successfully.');
   usageStore.record(delivery.agent, spec.provider, result.usage);
   if (!delivery.signal.aborted && delivery.current()) c.remember(result.session_id);
-  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim())await kit.reply(delivery.agent,conversation,result.result);
+  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&result.result?.trim()&&result.result.trim()!=='[no reply]')await kit.reply(delivery.agent,conversation,result.result);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
  finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await close();}finally{await c?.server.close();}}
 });
@@ -3854,7 +3854,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   if(result.stopReason!=='end_turn')throw new Error('Grok stopped: '+result.stopReason);
   usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
-  if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
+  if(!c.finalSent()&&text.trim()&&text.trim()!=='[no reply]')await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
  finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await client?.close();}finally{await c?.server.close();}}
 });
@@ -3897,7 +3897,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   if(result.stopReason!=='end_turn')throw new Error('Antigravity stopped: '+result.stopReason);
   usageStore.record(delivery.agent, spec.provider, result.usage);
   c.remember(id);
-  if(!c.finalSent()&&text.trim())await kit.reply(delivery.agent,conversation,text);
+  if(!c.finalSent()&&text.trim()&&text.trim()!=='[no reply]')await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
  finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await client?.close();}finally{await c?.server.close();}}
 });
@@ -3939,7 +3939,7 @@ register(async(delivery,conversation,runtime,settings)=>{
   if(!thread)throw new Error('Codex did not start a session.');
   usageStore.record(delivery.agent, spec.provider, usage);
   if(!delivery.signal.aborted&&delivery.current())c.remember(thread);
-  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&text.trim())await kit.reply(delivery.agent,conversation,text);
+  if(!c.finalSent()&&delivery.current()&&!delivery.signal.aborted&&text.trim()&&text.trim()!=='[no reply]')await kit.reply(delivery.agent,conversation,text);
  }catch(error){runtime.sessions.delete(conversation.key);if(!stopped)throw error;}
  finally{delivery.signal.removeEventListener('abort',stop);if(stopped)runtime.sessions.delete(conversation.key);if(c&&!consumed)c.prompt.restore();try{await close();}finally{await c?.server.close();}}
 });

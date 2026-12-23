@@ -224,7 +224,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (!known.length) state.heardAt = began;
     for (let at = 0; at < first.length; at += MY_WORK_FILTERS / 2) pairs.push(first.slice(at, at + MY_WORK_FILTERS / 2));
     const roots = first.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), titles = new Map();
-    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, jobsSanitizeLine(event.content, 100)); } catch { failed = untitled = true; }
+    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, myWorkTitle(event.content)); } catch { failed = untitled = true; }
     const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
     for (let at = 0; at < pairs.length && open(); at += 3) {
       await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {

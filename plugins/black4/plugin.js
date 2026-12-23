@@ -7389,7 +7389,7 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
    * 3-line summary, pill `meta`, and non-nested `trailing` action. `whole`: the
    * summary wraps in full. `lead`: a control before the title (a Checkbox).
    * `below`: more of the card under its row, outside its button, for controls of
-   * its own. `compact`: the title on two lines at most, `eyebrow` on one line under it,
+   * its own. `compact`: the title on two lines at most, `eyebrow` on one line above it,
    * `meta` beside them and no summary. `onKeyDown` hears keys pressed anywhere on the card. */
   const BoardCard = ({ title, eyebrow, summary, meta, trailing, lead, below, compact = false, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
     const isPrivate = variant === "private";
@@ -7413,8 +7413,9 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
               style: compact ? { padding: "var(--space-1h) var(--space-3)" } : { padding: "0.875rem 0.9375rem" } },
             h("span", { className: "navigation-item-label" },
               compact ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } },
-                h("span", { style: { flex: 1, minWidth: 0, display: "grid" } }, h("strong", { className: "text-label-sm text-standard", title: typeof title === "string" ? title : undefined, style: { minWidth: 0, fontWeight: 500, overflow: "hidden", overflowWrap: "anywhere", whiteSpace: "normal", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, title),
-                  eyebrow ? h("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, ...each(eyebrow)) : null),
+                h("span", { style: { flex: 1, minWidth: 0, display: "grid" } },
+                  eyebrow ? h("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, ...each(eyebrow)) : null,
+                  h("strong", { className: "text-label-sm text-standard", title: typeof title === "string" ? title : undefined, style: { minWidth: 0, fontWeight: 500, overflow: "hidden", overflowWrap: "anywhere", whiteSpace: "normal", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, title)),
                 meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "none", display: "flex", alignItems: "center", gap: "var(--space-2)", whiteSpace: "nowrap" } }, ...each(meta)) : null)
               : h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
                 eyebrow ? h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } }, ...each(eyebrow)) : null,
@@ -40290,6 +40291,9 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
   }));
 }
 
+/** A thread's title: its first message, without the names it opens by calling. */
+export const myWorkTitle = (content) => { const line = jobsSanitizeLine(content, 300); return jobsSanitizeLine(line.replace(/^(?:(?:@|nostr:)[^\s@]+[\s,:]*)+/, "") || line, 100); };
+
 /** "2 open · 1 review" */
 export function myWorkCounts(row) {
   // A direct conversation is one thing waiting, and its title already says so.
@@ -40732,7 +40736,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (!known.length) state.heardAt = began;
     for (let at = 0; at < first.length; at += MY_WORK_FILTERS / 2) pairs.push(first.slice(at, at + MY_WORK_FILTERS / 2));
     const roots = first.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), titles = new Map();
-    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, jobsSanitizeLine(event.content, 100)); } catch { failed = untitled = true; }
+    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, myWorkTitle(event.content)); } catch { failed = untitled = true; }
     const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
     for (let at = 0; at < pairs.length && open(); at += 3) {
       await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {

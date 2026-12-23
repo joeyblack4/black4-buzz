@@ -99,6 +99,9 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
   }));
 }
 
+/** A thread's title: its first message, without the names it opens by calling. */
+export const myWorkTitle = (content) => { const line = jobsSanitizeLine(content, 300); return jobsSanitizeLine(line.replace(/^(?:(?:@|nostr:)[^\s@]+[\s,:]*)+/, "") || line, 100); };
+
 /** "2 open · 1 review" */
 export function myWorkCounts(row) {
   // A direct conversation is one thing waiting, and its title already says so.

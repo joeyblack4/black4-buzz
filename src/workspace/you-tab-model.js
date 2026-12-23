@@ -57,8 +57,18 @@ export function youKeys(links, { viewer = null, nameOf = () => null } = {}) {
 }
 
 const YOU_ACCOUNTS = Object.freeze([
-  { provider: "google", label: "Google", what: "Gmail, Calendar and Drive" },
-  { provider: "microsoft", label: "Microsoft 365", what: "Outlook, Calendar and OneDrive" },
+  {
+    provider: "google",
+    label: "Google",
+    what: "Gmail, Calendar, Drive, Docs, Sheets and Slides",
+    providerPermission: "For you only — does not connect company Google tools. Google asks for read and edit permissions up front across all six services, while Black 4 starts read-only until you turn changes on here.",
+  },
+  {
+    provider: "microsoft",
+    label: "Microsoft 365",
+    what: "Outlook mail, Calendar and OneDrive",
+    providerPermission: "For you only — does not connect company SharePoint. Microsoft asks for read-only permissions first, and only asks for edit and send permissions if you turn changes on here.",
+  },
 ]);
 /** The person's own accounts, connected or not. `unfinished` is a sign-in they started and never came back from.
  * Consumes additive `profile.connectionViews.google` / `.microsoft` when present (including when disconnected). */

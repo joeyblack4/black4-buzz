@@ -63,6 +63,25 @@ export function connectionRoleLabel(role) {
   return CONNECTION_V1_ROLES[role] ?? "An administrator";
 }
 
+/** Optional backend explanation (`{ code, reason, responsibleRole, nextStep }`), normalized for on-demand display. */
+export function connectionExplanation(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const reason = String(raw.reason ?? "").trim();
+  const nextStep = String(raw.nextStep ?? "").trim() || null;
+  if (!reason && !nextStep) return null;
+  return {
+    code: typeof raw.code === "string" ? raw.code : null,
+    reason: reason || nextStep,
+    responsibleRole: raw.responsibleRole ?? null,
+    responsibleRoleLabel: raw.responsibleRole ? connectionRoleLabel(raw.responsibleRole) : null,
+    nextStep,
+  };
+}
+
+export function connectionFundingExplanation(view) {
+  return connectionExplanation(view?.fundingExplanation);
+}
+
 /** Whether a record is a Black 4 staff-only slot, preferring server `connectionView.slot`. */
 export function connectionSlot(record) {
   const viewSlot = record?.connectionView?.slot ?? record?.slot;
@@ -197,6 +216,7 @@ export function connectionEffectsSummary(record) {
       expectedUpdatedAt: item.expectedUpdatedAt ?? null,
       spendWarning: item.spendWarning ?? null,
       payer: item.payer ?? null,
+      explanation: connectionExplanation(item.explanation),
     };
   });
   const read = norm(effects.read);
@@ -271,6 +291,7 @@ export function connectionUsageSummary(usage) {
     totalText: total,
     spendText,
     tone,
+    explanation: connectionExplanation(usage.explanation),
   };
 }
 
@@ -309,6 +330,7 @@ export function connectionDisconnectGuard(view) {
     widensInheritedAccess: fx.widensInheritedAccess === true,
     wideningDetail: fx.wideningDetail ?? null,
     cleanupState: fx.cleanupState ?? "none",
+    explanation: connectionExplanation(fx.explanation),
   };
 }
 
@@ -326,7 +348,11 @@ export function catalogEntryCapabilities(entry) {
     spendLabel: spendModel ? (CONNECTION_V1_SPEND_LABELS[spendModel] ?? null) : null,
     plainSummary: summary?.plainSummary ?? null,
     publishBoundary: summary?.publishBoundary ?? null,
+    draftExplanation: connectionExplanation(summary?.draftExplanation),
+    spendExplanation: connectionExplanation(summary?.spendExplanation),
+    guideExplanation: connectionExplanation(spec?.setupGuide?.explanation),
     capacityKind,
+    modes: Array.isArray(spec?.modes) ? spec.modes : [],
     supportsMultiInstance: capacityKind === "multi_account" || capacityKind === "multi_site",
     supportsStaffSignIn: entry?.supportsStaffSignIn === true,
   };

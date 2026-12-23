@@ -195,6 +195,18 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
   const until = (at) => { const parsed = Date.parse(at ?? ""); return Number.isFinite(parsed) ? parsed : now() + TOOLS_SIGNIN_MS; };
   const secure = (link) => { if (!/^https:\/\//.test(link ?? "")) throw new Error("Black 4 couldn't open this sign-in. Try again."); return link; };
+  const inspectDrafts = (businessId, connectionId, { force = false } = {}) => {
+    const s = stateOf(businessId), held = s.drafts.get(connectionId);
+    if (held?.value && !force) return Promise.resolve();
+    return once(`drafts:${businessId}:${connectionId}`, force, async () => {
+      s.drafts.set(connectionId, { value: held?.value ?? null, loading: true, error: null }); emit();
+      try {
+        const data = await ask("inspect_connection_drafts", { businessId, connectionId, live: true });
+        if (!data?.inspection) throw new Error("Black 4 couldn't inspect this tool's draft actions.");
+        s.drafts.set(connectionId, { value: data.inspection, loading: false, error: null });
+      } catch (error) { s.drafts.set(connectionId, { value: null, loading: false, error: toolsProblem(error) }); }
+    });
+  };
 
   return {
     stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
@@ -227,12 +239,13 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
     get revision() { return revision; },
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     /** Starts a provider sign-in and gives the page to open. Nothing is connected until the person finishes there. */
-    connect: (businessId, { catalogId, connectionId, label, answer = null, worksAs = null }) => change(businessId, `connect:${catalogId}`, async () => {
-      const exact = connectionId && TOOLS_BY_ACCOUNT.has(catalogId) ? { connectionId } : {};
+    connect: (businessId, { catalogId, connectionId, label, answer = null, worksAs = null, setupSpec = null }) => change(businessId, `connect:${catalogId}`, async () => {
+      const multiAccount = toolsIsMultiAccount({ catalogId, setupSpec });
+      const exact = connectionId && multiAccount ? { connectionId } : {};
       // A reconnect keeps the site, repository or org it already has, so it carries no answer.
       const question = answer ? toolsQuestion(catalogId) : null, said = question ? { [question.key]: answer, ...(question.ways && worksAs ? { [question.ways.key]: worksAs } : {}) } : {};
       const started = await ask("start_connection", { businessId, catalogId, ...exact, ...(question?.at === "start" ? said : {}) });
-      return begin(businessId, { label, catalogId, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
+      return begin(businessId, { label, catalogId, multiAccount, ...exact, finish: question?.at === "finish" ? said : {}, externalConnectionId: started.externalConnectionId, link: secure(started.connectLink), until: until(started.expiresAt) });
     }),
     connectGoogle: (businessId, { provider, label }) => change(businessId, `google:${provider}`, async () => {
       const started = await ask("start_treg_connection", { businessId, provider });
@@ -248,26 +261,40 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
       s.notice = result?.status === "active" && !missing ? { tone: "done", text: `${name} is working.` }
         : { tone: "problem", text: missing ? `${name} works, but it's missing some permissions. Reconnect it to grant them.` : result?.detail || `${name} needs to be reconnected.` };
     }),
-    setAccess: (businessId, connection, { reads, writes, draftsWithoutReview }) => change(businessId, `access:${connection.id}`, async () => {
+    setAccess: (businessId, connection, { reads, writes, draftsWithoutReview, toolsWithoutReview, expectedUpdatedAt }) => change(businessId, `access:${connection.id}`, async () => {
+      const stamp = expectedUpdatedAt ?? connection.access?.updatedAt;
       try {
         await ask("set_connection_access", { businessId, connectionId: connection.id, reads, writes,
           ...(typeof draftsWithoutReview === "boolean" ? { draftsWithoutReview } : {}),
-          ...(connection.access?.updatedAt ? { expectedUpdatedAt: connection.access.updatedAt } : {}) });
+          ...(Array.isArray(toolsWithoutReview) ? { toolsWithoutReview } : {}),
+          ...(stamp ? { expectedUpdatedAt: stamp } : {}) });
       } finally { await loadConnections(businessId, { force: true }); }
     }),
+    /** Toggles one switchable MCP tool's "Runs without a Review" permission, matching Web BusinessAccessControl. */
+    setDirectTool: (businessId, connection, { toolName, enabled, currentToolsWithoutReview, expectedUpdatedAt }) => change(businessId, `direct:${connection.id}:${toolName}`, async (s) => {
+      const current = new Set(Array.isArray(currentToolsWithoutReview) ? currentToolsWithoutReview : []);
+      if (enabled) current.add(toolName);
+      else current.delete(toolName);
+      const stamp = expectedUpdatedAt ?? connection.access?.updatedAt;
+      try {
+        await ask("set_connection_access", {
+          businessId,
+          connectionId: connection.id,
+          reads: connection.access?.reads ?? true,
+          writes: connection.access?.writes ?? true,
+          ...(typeof connection.access?.draftsWithoutReview === "boolean" ? { draftsWithoutReview: connection.access.draftsWithoutReview } : {}),
+          toolsWithoutReview: [...current].sort(),
+          ...(stamp ? { expectedUpdatedAt: stamp } : {}),
+        });
+      } finally {
+        await Promise.all([
+          loadConnections(businessId, { force: true }),
+          s.drafts.has(connection.id) ? inspectDrafts(businessId, connection.id, { force: true }) : null,
+        ]);
+      }
+    }),
     /** Live inspection of which actions on one connection allow native draft staging vs. require Review. */
-    inspectDrafts: (businessId, connectionId, { force = false } = {}) => {
-      const s = stateOf(businessId), held = s.drafts.get(connectionId);
-      if (held?.value && !force) return Promise.resolve();
-      return once(`drafts:${businessId}:${connectionId}`, force, async () => {
-        s.drafts.set(connectionId, { value: held?.value ?? null, loading: true, error: null }); emit();
-        try {
-          const data = await ask("inspect_connection_drafts", { businessId, connectionId, live: true });
-          if (!data?.inspection) throw new Error("Black 4 couldn't inspect this tool's draft actions.");
-          s.drafts.set(connectionId, { value: data.inspection, loading: false, error: null });
-        } catch (error) { s.drafts.set(connectionId, { value: null, loading: false, error: toolsProblem(error) }); }
-      });
-    },
+    inspectDrafts: (...args) => inspectDrafts(...args),
     /** Saves one kind of setting: { social }, { websites } or { gitlabGroups }. What comes back is what is true now. */
     saveSettings: async (businessId, connection, settings, part = "") => {
       let problem = "Finish the other change first.";

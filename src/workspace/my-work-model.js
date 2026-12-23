@@ -99,6 +99,9 @@ export function myWorkClosed(rows, { queue = null, businessId, answered = new Ma
   }));
 }
 
+/** A thread's title: its first message, without the names it opens by calling. */
+export const myWorkTitle = (content) => { const line = jobsSanitizeLine(content, 300); return jobsSanitizeLine(line.replace(/^(?:(?:@|nostr:)[^\s@]+[\s,:]*)+/, "") || line, 100); };
+
 /** "2 open · 1 review" */
 export function myWorkCounts(row) {
   // A direct conversation is one thing waiting, and its title already says so.
@@ -267,6 +270,11 @@ export function myWorkAgentFor(item, agents, talk = null) {
 /** Whether an agent may be asked to carry on by itself: nothing on the thread waits for a decision, and its job is running. */
 export const myWorkPushable = (item) => !!item.thread && !item.row?.sources.some((source) => source.open && source.kind === "review")
   && [item.job, item.asks].filter(Boolean).every((job) => !["paused", "done"].includes(job.status) && !(job.waitingReviews > 0));
+/** Whether an item can be given its job: a thread that has none. A direct conversation is left alone: its place isn't the team's to see. */
+export const myWorkLinkable = (item) => !!item.row && !item.row.jobId && !item.job && !item.asks && !!item.thread && !myWorkWhole(item.thread);
+/** The jobs a thread can be linked to: this business's own, still open, and not one person's. `runner`: the job that checks their tools. */
+export const myWorkLinkJobs = (data, runner = null) => workAllJobs(data).filter((job) => job.id !== runner && job.status !== "done" && !job.shared && !job.private && !job.personal)
+  .sort((a, b) => String(a.name).localeCompare(String(b.name)));
 /** The people a message names with an @, so Buzz tells them. A name two people share tells neither. */
 export function myWorkNamed(text, people) {
   let rest = String(text).toLowerCase();

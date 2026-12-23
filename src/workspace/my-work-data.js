@@ -55,7 +55,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
   /** The person's settings, with what they just changed on top until Black 4 has it. */
   const settingsOf = (state) => state.list?.settings ? { ...state.list.settings, ...state.changing } : null;
   const stateOf = (businessId) => {
-    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), watched: new Map(), checkJob: null, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, ask: null } });
+    if (!states.has(businessId)) states.set(businessId, { list: null, error: null, notice: null, undo: null, busy: false, readAt: 0, words: new Map(), answered: new Map(), heardAt: 0, unheard: false, places: new Map(), since: new Map(), sent: new Map(), changing: null, saving: 0, talk: new Map(), posts: new Map(), watched: new Map(), checkJob: null, linking: false, view: { filter: { status: "all", goal: "", job: "", sort: "newest" }, place: { top: 0 }, picked: new Set(), more: new Set(), drafts: new Map(), confirm: false, linkTo: null, ask: null } });
     return states.get(businessId);
   };
   const ask = async (name, args) => contextUnwrap(await call(name, args));
@@ -152,6 +152,22 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
       return await saveSettings(businessId, { ...sections(settingsOf(state)), ...(on && jobId !== before.runner?.jobId ? { runner: { jobId } } : {}) });
     } catch (error) { state.notice = myWorkProblem(error); return false; } finally { state.toolBusy = false; emit(); }
   };
+  /** Saves each item's thread on the job, where the team and their agents see it too. Only the link goes: no words from Buzz.
+   * Answers the ids that were linked. */
+  const linkJob = async (businessId, items, job) => {
+    const state = stateOf(businessId), linked = [];
+    if (state.linking) return linked;
+    state.linking = true; state.notice = null; state.undo = null; emit();
+    try {
+      for (const { id, thread } of items) {
+        await ask("record_job_activity", { standingWorkId: job.id, threadUrl: `buzz://message?channel=${encodeURIComponent(thread.channelId)}&id=${encodeURIComponent(thread.rootId)}` });
+        linked.push(id);
+      }
+    } catch (error) { state.notice = `${linked.length ? `Linked ${linked.length} of ${items.length}. ` : ""}${myWorkProblem(error)}`; }
+    if (linked.length) await load(businessId);
+    state.linking = false; emit();
+    return linked;
+  };
   const actions = (businessId) => ({
     settings: (sections) => saveSettings(businessId, sections),
     // The run judges by the saved goal order, so the one on screen is saved when the person never set their own.
@@ -164,6 +180,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     unpin: (row) => change(businessId, { action: "unpin", id: row.id }),
     mode: (row, pinnedMode) => change(businessId, { action: "mode", id: row.id, pinnedMode }),
     pinJob: (job, thread, goalPath) => change(businessId, { action: "add", thread, title: String(job.name).slice(0, 300), goalPath, jobId: job.id }),
+    linkJob: (items, job) => linkJob(businessId, items, job),
     order: (ids) => change(businessId, { action: "order", ids }, { guess: (rows) => rows.map((row) => ids.includes(row.id) ? { ...row, pin: ids.indexOf(row.id) } : row) }),
   });
 
@@ -207,7 +224,7 @@ function myWorkStore(call, { now = () => Date.now(), settleMs = MY_WORK_SETTLE_M
     if (!known.length) state.heardAt = began;
     for (let at = 0; at < first.length; at += MY_WORK_FILTERS / 2) pairs.push(first.slice(at, at + MY_WORK_FILTERS / 2));
     const roots = first.filter((thread) => !myWorkWhole(thread)).map((thread) => thread.rootId), titles = new Map();
-    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, jobsSanitizeLine(event.content, 100)); } catch { failed = untitled = true; }
+    if (roots.length) try { for (const event of await session.readRemote([{ kinds: [9], ids: roots, limit: roots.length }])) titles.set(event.id, myWorkTitle(event.content)); } catch { failed = untitled = true; }
     const about = (thread, more) => ({ kinds: [9], "#h": [thread.channelId], ...(myWorkWhole(thread) ? {} : { "#e": [thread.rootId] }), limit: 1, ...more });
     for (let at = 0; at < pairs.length && open(); at += 3) {
       await Promise.all(pairs.slice(at, at + 3).map(async (pair) => {

@@ -1891,8 +1891,8 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
    * 3-line summary, pill `meta`, and non-nested `trailing` action. `whole`: the
    * summary wraps in full. `lead`: a control before the title (a Checkbox).
    * `below`: more of the card under its row, outside its button, for controls of
-   * its own. `compact`: the title alone, on two lines at most, with `meta` beside it
-   * and no summary. `onKeyDown` hears keys pressed anywhere on the card. */
+   * its own. `compact`: the title on two lines at most, `eyebrow` on one line above it,
+   * `meta` beside them and no summary. `onKeyDown` hears keys pressed anywhere on the card. */
   const BoardCard = ({ title, eyebrow, summary, meta, trailing, lead, below, compact = false, whole = false, onKeyDown, selected = false, variant = "default", onOpen, draggable = false, dropBefore = false, onDragStart, onDragEnd, onDragOver, onDragLeave, onDrop }) => {
     const isPrivate = variant === "private";
     const cardBorder = selected
@@ -1915,7 +1915,9 @@ ${end} [aria-expanded="false"] .text-caption { flex: 1 0 100%; overflow: hidden;
               style: compact ? { padding: "var(--space-1h) var(--space-3)" } : { padding: "0.875rem 0.9375rem" } },
             h("span", { className: "navigation-item-label" },
               compact ? h("span", { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } },
-                h("strong", { className: "text-label-sm text-standard", title: typeof title === "string" ? title : undefined, style: { flex: 1, minWidth: 0, fontWeight: 500, overflow: "hidden", overflowWrap: "anywhere", whiteSpace: "normal", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, title),
+                h("span", { style: { flex: 1, minWidth: 0, display: "grid" } },
+                  eyebrow ? h("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, ...each(eyebrow)) : null,
+                  h("strong", { className: "text-label-sm text-standard", title: typeof title === "string" ? title : undefined, style: { minWidth: 0, fontWeight: 500, overflow: "hidden", overflowWrap: "anywhere", whiteSpace: "normal", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" } }, title)),
                 meta ? h("span", { className: "text-caption text-subtle tabular-nums", style: { flex: "none", display: "flex", alignItems: "center", gap: "var(--space-2)", whiteSpace: "nowrap" } }, ...each(meta)) : null)
               : h("span", { style: { display: "flex", flexDirection: "column", gap: "0.4375rem", minWidth: 0, whiteSpace: "normal" } },
                 eyebrow ? h("span", { className: "flex items-center justify-between gap-2", style: { minWidth: 0 } }, ...each(eyebrow)) : null,

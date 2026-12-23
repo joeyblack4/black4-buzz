@@ -114,7 +114,7 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
 
     const state = store.stateOf(businessId), act = store.actions(businessId);
     // Opening a thread draws this panel again, so the filters and the place in the list are kept outside it.
-    let { filter } = state.view; const setFilter = (next) => { Object.assign(state.view, { filter: next, place: { top: 0 }, confirm: false }); tick(); };
+    let { filter } = state.view; const setFilter = (next) => { Object.assign(state.view, { filter: next, place: { top: 0 }, confirm: false, linkTo: null }); tick(); };
     // Every hook runs before the first return: what the last draw found to look up is read here.
     const lookup = React.useRef([]);
     React.useEffect(() => { if (lookup.current.length) void store.look(businessId, lookup.current, buzzNow); }, [businessId, version(), draws]);
@@ -182,11 +182,27 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
     const pushable = new Map(shown.moving.filter((item) => myWorkPushable(item) && !postOf(item) && !justAsked(item)).map((item) => [item.id, { item, agent: agentOf(item) }]).filter(([, { agent }]) => agent));
     lookup.current = canPost ? [...shown.moving.filter(myWorkPushable), ...[...groups.pinned, ...groups.waiting, ...groups.moving].filter((item) => isOpen(item) || state.view.more.has(item.id))].map((item) => item.thread).filter(Boolean) : [];
     // Only what is on screen and can still be pushed counts, so nothing hidden is ever sent.
-    const { picked: ticked, more } = state.view, chosen = [...pushable.values()].filter(({ item }) => ticked.has(item.id)).slice(0, MY_WORK_PUSH);
-    const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; tick(); };
+    const { picked: ticked, more } = state.view, linkJobs = myWorkLinkJobs(data, runner);
+    // Only a thread in a channel everyone can open is offered: the link shows on a job the whole team sees. Another says it has no job.
+    const untied = (item) => myWorkLinkable(item) && !away(item) && !!channelName(item.thread.channelId);
+    const linkable = new Map(linkJobs.length ? [...shown.pinned, ...shown.waiting, ...shown.moving].filter((item) => untied(item) && workspacePublicThread(session(), item.thread)).map((item) => [item.id, item]) : []);
+    const chosen = [...new Set([...pushable.keys(), ...linkable.keys()])].filter((id) => ticked.has(id)).slice(0, MY_WORK_PUSH);
+    const toPush = chosen.map((id) => pushable.get(id)).filter(Boolean), toLink = chosen.map((id) => linkable.get(id)).filter(Boolean);
+    const tickOne = (id, on) => { if (on) ticked.add(id); else ticked.delete(id); state.view.confirm = false; if (!ticked.size) state.view.linkTo = null; tick(); };
+    // `linkTo`: null until they ask to link, then the job picked ("" for none yet).
+    const linkOne = (id) => { ticked.clear(); ticked.add(id); Object.assign(state.view, { confirm: false, linkTo: "", linkAlone: true }); tick(); };
+    // Asked for from one item's menu, nothing had been picked, so nothing stays picked.
+    const linkCancel = () => { if (state.view.linkAlone) ticked.clear(); Object.assign(state.view, { linkTo: null, linkAlone: false }); tick(); };
+    const link = async (job) => {
+      const linked = await act.linkJob(toLink, job);
+      for (const id of linked) ticked.delete(id);
+      if (linked.length === toLink.length) state.view.linkTo = null;
+      void goalsStore.loadGoals(businessId, { force: true }).catch(() => {});
+      tick();
+    };
     // Two jobs in one thread get one message, to the agent of the first.
     const nudges = new Map();
-    for (const { item, agent } of chosen) { const key = myWorkKey(item.thread), nudge = nudges.get(key); if (nudge) nudge.ids.push(item.id); else nudges.set(key, { agent, thread: item.thread, ids: [item.id] }); }
+    for (const { item, agent } of toPush) { const key = myWorkKey(item.thread), nudge = nudges.get(key); if (nudge) nudge.ids.push(item.id); else nudges.set(key, { agent, thread: item.thread, ids: [item.id] }); }
     const push = () => {
       state.view.confirm = false; ticked.clear();
       for (const { agent, thread, ids } of nudges.values()) void store.post(businessId, ids, { kind: "push", thread, text: `@${agent.name} ${MY_WORK_NUDGE}`, people: [agent.pubkey] }, buzzNow);
@@ -198,11 +214,12 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
       const mode = row?.pinnedMode === "default" || !row ? store.settingsOf(state)?.pinned?.mode : row.pinnedMode;
       const ago = atOf(item) ? workAgo(new Date(atOf(item)).toISOString()) : null;
       const chips = [ago ? { label: ago, title: "Last activity" } : null, row && myWorkCounts(row) ? { label: myWorkCounts(row), tone: "amber" } : null, pinned ? { label: MY_WORK_MODES[mode] ?? MY_WORK_MODES.check_in } : null,
-        row?.impact === "high" ? { label: "High impact", title: row.impactReason ?? "Judged by your own Claude" } : null, row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null, item.job ? { label: "Job", title: (item.asks ?? item.job).name } : null,
+        row?.impact === "high" ? { label: "High impact", title: row.impactReason ?? "Judged by your own Claude" } : null, row?.proactive ? { label: "Proactive", tone: "purple" } : null, item.goal ? { label: item.goal.title } : null,
         ...(row ? myWorkTools(row).map((label) => ({ label })) : []), row && !item.thread && !myWorkTools(row).length ? { label: "No thread yet" } : null,
         away(item) ? { label: `↗ Opens in ${myWorkHostName(item.thread.communityOrigin)}`, title: "Opening this leaves this community and closes Work" } : null].filter(Boolean);
       const menu = [{ label: item.thread ? "Open thread" : "Open", onSelect: () => open(item) },
         ...(!compact && rosterOf(item) && !isOpen(item) ? [{ label: more.has(item.id) ? "Hide reply" : "Reply from here", onSelect: () => toggle(item.id) }] : []),
+        ...(linkable.has(item.id) ? [{ label: "Link to a job", onSelect: () => linkOne(item.id) }] : []),
         ...(item.job ? [{ label: "Open job", onSelect: () => openJob((item.asks ?? item.job).id) }] : []),
         ...(row ? [pinned ? { label: "Unpin", onSelect: () => act.unpin(row) } : { label: "Pin", onSelect: () => act.pin(row) }]
           : [{ label: "Pin", onSelect: () => act.pinJob(item.job, item.thread, item.goal?.path ?? null) }]),
@@ -221,8 +238,10 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
         post?.state === "failed" ? h(React.Fragment, { key: "failed" }, ui.Alert(`Not sent. ${post.error}`), h(ui.Actions, null,
           h(ui.Button, { size: "sm", variant: "outline", onClick: () => store.retryPost(businessId, item.id, buzzNow) }, "Retry"), h(ui.Button, { size: "sm", variant: "subtle", onClick: () => store.dropPost(businessId, item.id, buzzNow) }, "Dismiss"))) : null,
         replying ? h(MyWorkReply, { key: "reply", businessId, state, item, title, agents: roster.agents, agent: agentOf(item), people: roster.people, redraw: tick }) : null].filter(Boolean);
-      const one = pushable.get(item.id), on = chosen.some((other) => other.item.id === item.id);
-      return h(ui.BoardCard, { key: item.id, title, whole: true, compact, selected: !!isOpen(item), onOpen: () => open(item),
+      const one = pushable.has(item.id) || linkable.has(item.id), on = chosen.includes(item.id);
+      // A job with no thread is titled by its own name. One Black 4 names but this person can't open says nothing.
+      const jobLine = item.row && item.job ? `Job: ${(item.asks ?? item.job).name}` : data && untied(item) ? "No job yet" : null;
+      return h(ui.BoardCard, { key: item.id, title, eyebrow: jobLine ? ui.Caption(jobLine) : undefined, whole: true, compact, selected: !!isOpen(item), onOpen: () => open(item),
         lead: one ? h(ui.Checkbox, { size: "sm", checked: on, disabled: !on && chosen.length >= MY_WORK_PUSH, label: `Pick ${title}`, onCheckedChange: (next) => tickOne(item.id, next) }) : undefined,
         summary: compact ? undefined : summary, below: below.length ? below : undefined,
         meta: compact ? [pinned ? h(React.Fragment, { key: "mode" }, ui.Caption(MY_WORK_MODE_TAGS[mode] ?? MY_WORK_MODE_TAGS.check_in)) : null, quiet ? h(React.Fragment, { key: "quiet" }, quiet) : null] : detail,
@@ -270,10 +289,18 @@ function myWorkScreens(React, store, { goalsStore, useFeed = () => {}, refreshRe
           description: counts.any ? undefined : "Mentions, Reviews and stuck jobs show up here on their own.",
           action: filter.status !== "all" || filter.goal || filter.job ? h(ui.Button, { variant: "outline", size: "sm", onClick: () => set({ status: "all", goal: "", job: "" }) }, "Clear filters") : undefined }),
         state.list.more ? ui.Note("Only the newest 200 are shown.") : null)),
-      chosen.length ? state.view.confirm
-        ? h(ui.DecisionBar, { status: myWorkAsk([...nudges.values()].map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", onClick: push }, "Send"))
-        : h(ui.DecisionBar, { status: h(React.Fragment, null, `${chosen.length} selected`, chosen.length >= MY_WORK_PUSH ? h(React.Fragment, null, " ", ui.Caption(`Up to ${MY_WORK_PUSH} at a time`)) : null) },
-          h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { ticked.clear(); tick(); } }, "Clear"), h(ui.Button, { size: "sm", onClick: () => { state.view.confirm = true; tick(); } }, "Push forward →")) : null);
+      !chosen.length ? null
+        : state.view.confirm && nudges.size
+          ? h(ui.DecisionBar, { status: myWorkAsk([...nudges.values()].map(({ agent }) => agent)) }, h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { state.view.confirm = false; tick(); } }, "Cancel"), h(ui.Button, { size: "sm", onClick: push }, "Send"))
+        : state.view.linkTo !== null && toLink.length
+          ? h(ui.DecisionBar, { stacked: true, status: `Link ${toLink.length} ${toLink.length === 1 ? "item" : "items"} to a job. Your team and agents will see the link on the job.` },
+            h(ui.Popup, { label: "Job to link", value: state.view.linkTo, placeholder: "Choose a job", disabled: state.linking, options: linkJobs.map((job) => ({ id: job.id, label: job.name })), onChange: (id) => { state.view.linkTo = id; tick(); } }),
+            h(ui.Actions, null, h(ui.Button, { size: "sm", variant: "subtle", disabled: state.linking, onClick: linkCancel }, "Cancel"),
+              h(ui.Button, { size: "sm", disabled: state.linking || !linkJobs.some((job) => job.id === state.view.linkTo), onClick: () => link(linkJobs.find((job) => job.id === state.view.linkTo)) }, state.linking ? "Linking" : "Link")))
+          : h(ui.DecisionBar, { status: h(React.Fragment, null, `${chosen.length} selected`, chosen.length >= MY_WORK_PUSH ? h(React.Fragment, null, " ", ui.Caption(`Up to ${MY_WORK_PUSH} at a time`)) : null) },
+            h(ui.Button, { size: "sm", variant: "subtle", onClick: () => { ticked.clear(); tick(); } }, "Clear"),
+            toLink.length ? h(ui.Button, { size: "sm", variant: "outline", onClick: () => { Object.assign(state.view, { linkTo: "", linkAlone: false }); tick(); } }, toLink.length === chosen.length ? "Link to job" : `Link ${toLink.length} to job`) : null,
+            toPush.length ? h(ui.Button, { size: "sm", onClick: () => { state.view.confirm = true; tick(); } }, toPush.length === chosen.length ? "Push forward →" : `Push ${toPush.length} forward →`) : null));
   }
   return { MyWorkView };
 }

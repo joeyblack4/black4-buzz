@@ -325,10 +325,6 @@ const TOOLS_READ_ONLY_CONNECTORS = new Set([
   "openai",
   "mdw-warehouse",
   "microsoft-sharepoint",
-  "google-email-intake",
-  "microsoft-mail-intake",
-  "google-drive-intake",
-  "microsoft-drive-intake",
 ]);
 
 /** True for Black 4-managed runtime-native connections (e.g., Black 4 Data Warehouse, Work Ledger)

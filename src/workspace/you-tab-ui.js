@@ -27,7 +27,9 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
 
   function Accounts({ accounts, apps, open }) {
     const { profile, profileError, signIn } = store.state;
-    const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in" : a.status === "attention" ? `${a.email} stopped working. Sign in again to fix it.` : a.status === "active" ? a.email : a.what;
+    const says = (a) => signIn?.provider === a.provider || a.unfinished ? "Finish signing in"
+      : a.status === "attention" ? (a.reasonMessage || `${a.email ?? a.label} stopped working. Sign in again to fix it.`)
+      : a.status === "active" ? (a.email || a.what) : a.what;
     const asking = apps.filter((app) => app.state === "pending"), asked = apps.filter((app) => app.state !== "pending");
     const appPill = (app) => h(ui.SignalPill, { tone: app.state === "allowed" ? "good" : app.state === "pending" ? "attention" : "off" }, app.words);
     const appRow = (app) => h(ui.SelectRow, { key: app.id, avatar: appFace(app), title: app.name, meta: appPill(app), quiet: app.state === "revoked", onOpen: () => open({ app: app.id }) });
@@ -47,13 +49,28 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         asked.length ? h(ui.ListGroup, { label: "Who can use them" }, ...asked.map(appRow)) : asking.length ? null : ui.Line("No AI app or agent has used them yet. Each one that does shows here, and you can turn it off."))));
   }
 
-  function Approval({ account, copyText }) {
+  function Approval({ account, copyText, email }) {
     const [copied, setCopied] = React.useState(null);
-    if (!account.approval || !copyText) return null;
-    const copy = (label, id, link) => small(copied === id ? "Copied" : label, () => { void Promise.resolve(copyText(link)).then(() => setCopied(id)).catch(() => {}); });
-    return h(ui.Disclosure, { title: "Microsoft says you need admin approval?" }, h(ui.Stack, { gap: 2 },
-      ui.Paragraph("Send one of these links to whoever runs Microsoft 365 at your company. Once they approve, come back and connect your account."),
-      h(ui.Actions, null, copy("Copy link: read only", "read", account.approval.readOnlyUrl), copy("Copy link: read and edit", "write", account.approval.readWriteUrl))));
+    const handoff = account.handoff;
+    if (!handoff && (!account.approval || !copyText)) return null;
+    const copy = (label, id, text, variant = "outline") => small(copied === id ? "Copied" : label, () => { void Promise.resolve(copyText?.(text)).then(() => setCopied(id)).catch(() => {}); }, { variant });
+    const message = handoff?.forwardableMessage || (account.approval ? youMicrosoftHandoffMessage(account.approval, email || account.email) : "");
+    return h(ui.Stack, { gap: 2 },
+      handoff ? h(ui.Callout, {
+        tone: "attention",
+        eyebrow: `Who can help: ${handoff.whoCanHelp}`,
+        title: handoff.headline,
+        detail: handoff.explanation || undefined,
+        action: copyText && message ? copy("Copy message for IT", "handoff", message, "prominent") : undefined,
+      }) : null,
+      handoff?.adminSteps?.length ? h(ui.Disclosure, { title: "Steps for IT" }, h(ui.Stack, { gap: 2 },
+        ...handoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null,
+      account.approval && copyText ? h(ui.Disclosure, { title: "Microsoft says you need admin approval?" }, h(ui.Stack, { gap: 2 },
+        ui.Paragraph("Send a short note to whoever runs Microsoft 365 at your company, or share one of the direct approval links below. Once they approve, come back and connect your account."),
+        h(ui.Actions, null,
+          message ? copy("Copy message for IT", "note", message, "prominent") : null,
+          copy("Copy link: read only", "read", account.approval.readOnlyUrl),
+          copy("Copy link: read and edit", "write", account.approval.readWriteUrl)))) : null);
   }
 
   function AccountDetail({ account, openExternal, copyText, onDraft }) {
@@ -76,7 +93,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
       ui.Paragraph(`Connect ${account.label} and your AI apps and agents can read your ${account.what}. They can't change anything until you say so.`),
       h(ui.TextField, { label: `Your ${account.label} email`, rows: 1, maxLength: 254, value: address, disabled: !!busy, placeholder: "name@company.com", onChange: setAddress, description: "Sign in with this same address on the next page." }),
       h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: !!busy || !youEmailOk(address), loading: starting, onClick: () => { void connect(address); } }, `Continue to ${account.label}`)),
-      h(Approval, { account, copyText }));
+      h(Approval, { account, copyText, email: address }));
     const setWrites = (id) => { const writes = id === "edit"; if (writes && !account.canWrite) void connect(account.email, { requestWrites: true }); else void store.setWrites(account, writes); };
     const acctTone = account.status === "attention" ? "attention" : "good";
     return h(ui.Stack, { gap: 4 }, leftover,
@@ -91,7 +108,7 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
         h(ui.ChoiceCards, { label: "What they can do", value: account.writes ? "edit" : "read", disabled: !!busy, onChange: setWrites, options: [
           { id: "read", title: "Read only", description: "They can look things up and never change anything." },
           { id: "edit", title: "Read and edit", description: account.canWrite ? "They can also draft, send and change things for you." : `They can also draft, send and change things for you. ${account.label} asks you to approve this.` }] })),
-      h(Approval, { account, copyText }),
+      h(Approval, { account, copyText, email: account.email }),
       h(Confirm, { trigger: `Disconnect ${account.label}`, title: `Disconnect ${account.email}?`, action: "Disconnect", line: "Every AI app and agent loses it right away. You can connect it again.", onConfirm: () => { void store.disconnect(account); } }));
   }
 

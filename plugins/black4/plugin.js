@@ -28343,11 +28343,12 @@ function contextUrlFor({ businessId, doc, path, mode } = {}) {
 }
 
 /** Platform Control web URL for surfaces that intentionally stay on the web (Brand Kit, SharePoint source setup). */
-function contextPlatformUrl(businessId, { docId, brand = false, source = false } = {}) {
+function contextPlatformUrl(businessId, { docId, brand = false, source = false, folders = false } = {}) {
   if (!businessId) return CONTEXT_HOME;
   const base = `${CONTEXT_ORIGIN}/businesses/${encodeURIComponent(businessId)}/context`;
   if (brand) return `${base}/brand`;
   if (source) return `${base}?source=1`;
+  if (folders) return `${base}?inbox=sharepoint`;
   if (docId) return `${base}?doc=${encodeURIComponent(docId)}`;
   return base;
 }
@@ -29725,24 +29726,7 @@ function contextSourceScreens(React, store, helpers = {}) {
     const [connected, setConnected] = React.useState(null);
     const [busy, setBusy] = React.useState(null);
     const [errors, setErrors] = React.useState({});
-    const [resumable, setResumable] = React.useState(null);
     const siteUrlRef = React.useRef("");
-
-    React.useEffect(() => {
-      let alive = true;
-      void store.connectSharePoint(businessId, { read: "links" })
-        .then((res) => {
-          if (!alive) return;
-          const saved = res?.read?.resumableSetup ?? null;
-          setResumable(saved);
-          if (saved?.savedTarget && !siteUrlRef.current.trim()) {
-            siteUrlRef.current = saved.savedTarget;
-            setSiteUrl(saved.savedTarget);
-          }
-        })
-        .catch(() => {});
-      return () => { alive = false; };
-    }, [businessId]);
 
     const changeSiteUrl = (value) => {
       siteUrlRef.current = value;
@@ -29818,55 +29802,6 @@ function contextSourceScreens(React, store, helpers = {}) {
       }
     };
 
-    const runResume = async () => {
-      if (!resumable?.savedTarget) return;
-      setBusy("resume");
-      setErrors((prev) => ({ ...prev, check: null }));
-      try {
-        const res = await store.connectSharePoint(businessId, {
-          read: "link",
-          siteUrl: resumable.savedTarget,
-          via: resumable.chosenMethod || "app",
-          ...(resumable.version ? { setupVersion: resumable.version } : {}),
-        });
-        if (res?.step === "folder" || res?.step === "connected") {
-          setResumable(null);
-          setChecked({ url: resumable.savedTarget, result: res });
-        } else {
-          const refreshed = await store.connectSharePoint(businessId, { read: "links" }).catch(() => null);
-          if (refreshed?.read && "resumableSetup" in refreshed.read) {
-            setResumable(refreshed.read.resumableSetup ?? null);
-          }
-          setChecked({ url: resumable.savedTarget, result: res });
-        }
-      } catch (err) {
-        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
-      } finally {
-        setBusy(null);
-      }
-    };
-
-    const runDiscardResumable = async () => {
-      if (!resumable) return;
-      setBusy("discard");
-      setErrors((prev) => ({ ...prev, check: null }));
-      try {
-        await store.connectSharePoint(businessId, {
-          read: "discard",
-          ...(resumable.version ? { setupVersion: resumable.version } : {}),
-        });
-        setResumable(null);
-      } catch (err) {
-        setErrors((prev) => ({ ...prev, check: contextErrorText(err) }));
-      } finally {
-        setBusy(null);
-      }
-    };
-
-    const resumableHandoff = resumable?.handoff && typeof connectionHandoff === "function"
-      ? connectionHandoff({ resumableSetup: resumable })
-      : null;
-
     const pickedFolderLabel = review?.folderPath
       || folders.find((f) => f.name === folderPath.trim())?.path
       || folderPath.trim()
@@ -29874,26 +29809,9 @@ function contextSourceScreens(React, store, helpers = {}) {
 
     return h(ui.Stack, { gap: 4 },
       h(ui.SectionTitle, {
-        title: "Connect SharePoint",
+        title: "Move Context to SharePoint",
         subtitle: "Four steps. Two are done by your Microsoft 365 administrators; each step is safe to repeat.",
       }),
-      resumable ? h(ui.Stack, { gap: 2 },
-        h(ui.Callout, {
-          tone: "attention",
-          eyebrow: `Who can help: ${resumableHandoff?.whoCanHelp || "Your SharePoint Admin"}`,
-          title: resumableHandoff?.headline || "Saved SharePoint setup waiting on IT",
-          detail: [
-            resumableHandoff?.explanation || `Waiting on approval for ${resumable.savedTarget}.`,
-            resumable.savedTarget ? `Saved target: ${resumable.savedTarget}` : null,
-          ].filter(Boolean).join(" "),
-          action: h(ui.Actions, null,
-            resumableHandoff?.forwardableMessage ? h(CopyAction, { text: resumableHandoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null,
-            small("Check again", runResume, { variant: "prominent", loading: busy === "resume", disabled: Boolean(busy) }),
-            small("Discard saved setup", runDiscardResumable, { variant: "ghost", loading: busy === "discard", disabled: Boolean(busy) })),
-        }),
-        resumableHandoff?.adminSteps?.length ? h(ui.Disclosure, { title: "Technical steps for IT", defaultOpen: false },
-          h(ui.Stack, { gap: 2 },
-            ...resumableHandoff.adminSteps.map((step, idx) => h(React.Fragment, { key: idx }, ui.Paragraph(`${idx + 1}. ${step}`))))) : null) : null,
 
       // Step 1: Approve Black 4 in Microsoft
       h(ui.Group, null,
@@ -30015,6 +29933,39 @@ function contextSourceScreens(React, store, helpers = {}) {
       review ? h(SwitchNotice, { review, folder: pickedFolderLabel, businessId, onOpenReview, openExternal }) : null);
   }
 
+  /**
+   * Linking a folder is one screen, on Black 4's own page (Joey, 2026-12-22: it can't be two components doing two
+   * different things). Buzz opens it, and says who a saved setup is waiting on; it never links or discards one itself.
+   */
+  function LinkFolder({ businessId, openExternal, onCopy }) {
+    const [saved, setSaved] = React.useState(null);
+    React.useEffect(() => {
+      let alive = true;
+      setSaved(null);
+      void store.connectSharePoint(businessId, { read: "links" })
+        .then((res) => { if (alive) setSaved(res?.read?.resumableSetup ?? null); })
+        .catch(() => {});
+      return () => { alive = false; };
+    }, [businessId]);
+    const open = () => openExternal(contextPlatformUrl(businessId, { folders: true }));
+    const handoff = saved?.handoff && typeof connectionHandoff === "function" ? connectionHandoff({ resumableSetup: saved }) : null;
+    if (saved) return h(ui.Callout, {
+      tone: "attention",
+      eyebrow: `Who can help: ${handoff?.whoCanHelp || "Your SharePoint Admin"}`,
+      title: handoff?.headline || "Finish linking your SharePoint folder",
+      detail: [handoff?.explanation, saved.savedTarget ? `Saved folder: ${saved.savedTarget}` : null].filter(Boolean).join(" "),
+      action: h(ui.Actions, null,
+        small("Continue", open, { variant: "prominent" }),
+        handoff?.forwardableMessage ? h(CopyAction, { text: handoff.forwardableMessage, label: "Copy message for IT", onCopy }) : null),
+    });
+    return h(ui.Group, null,
+      h(ui.Row, {
+        title: "Link a SharePoint folder",
+        description: "Read only. Sign in with Microsoft or approve one site, then choose the folder. Opens Black 4 in your browser.",
+        trailing: small("Link a folder", open, { variant: "prominent" }),
+      }));
+  }
+
   function ContextSourceView({
     businessId,
     businessName = "this business",
@@ -30083,7 +30034,7 @@ function contextSourceScreens(React, store, helpers = {}) {
           mark: h(ui.GlyphTile, { glyph: standing.where === "sharepoint" ? "link" : "bulb", label: standing.title }),
           title: standing.title,
           detail: standing.where === "black4"
-            ? "Black 4 keeps your context by default. Connect SharePoint to keep editing Word, Excel, PowerPoint and PDF files where you already work."
+            ? "Black 4 keeps your context by default. To let agents read files you already have in SharePoint, link their folder."
             : standing.detail || undefined,
           status: h(ui.SignalPill, { tone: standingToneVal }, standing.word),
           action: m && permissions.sync ? small(syncing ? "Syncing…" : "Sync now", runSync, { variant: "prominent", loading: syncing, disabled: syncing }) : undefined,
@@ -30122,17 +30073,24 @@ function contextSourceScreens(React, store, helpers = {}) {
           ].filter(Boolean).join(" "),
         }) : null,
 
+        // Linking a folder is what most people came for.
+        permissions.connect && openExternal ? h(LinkFolder, { businessId, openExternal, onCopy: onCopyLink }) : null,
+
         standing.where === "sharepoint"
           ? h(ConnectedSteps, { source })
           : permissions.connect
-            ? h(ConnectSteps, {
+            ? h(ui.Disclosure, {
+                title: "Move Context to SharePoint instead",
+                summary: "Black 4 also writes to the folder",
+                defaultOpen: Boolean(source?.switch),
+              }, h(ConnectSteps, {
                 businessId,
                 source,
                 onConnected: setJustConnected,
                 onOpenReview,
                 openExternal,
                 onCopy: onCopyLink,
-              })
+              }))
             : h(ui.Stack, { gap: 2 },
                 source?.switch ? h(SwitchNotice, { review: source.switch, folder: source.switch.folderPath, businessId, onOpenReview, openExternal }) : null,
                 h(ui.Notice, { title: "Connect SharePoint" },

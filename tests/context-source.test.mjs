@@ -338,14 +338,36 @@ test("ContextSourceView renders connected SharePoint status, late writes, and ad
   assert.match(viewerText, /Black 4 \(the default\)/);
   assert.match(viewerText, /Connecting SharePoint is for an administrator of Alpine Bakery/);
 
-  const adminReact = makeReact();
-  const AdminView = contextSourceScreens(adminReact, defaultStore).ContextSourceView;
-  adminReact.reset();
-  const adminText = textOf(renderTree(AdminView({
-    businessId: "alpine",
-    businessName: "Alpine Bakery",
-    permissions: { view: true, connect: true, sync: true },
-  })));
+  // An admin is offered the folder link first, on Black 4's own screen; moving Context waits behind its own heading.
+  const draw = (openedBefore) => {
+    const adminReact = makeReact();
+    const AdminView = contextSourceScreens(adminReact, defaultStore).ContextSourceView;
+    adminReact.reset();
+    defaultStore.businessState("alpine").source.switch = openedBefore;
+    const opened = [];
+    const tree = renderTree(AdminView({
+      businessId: "alpine",
+      businessName: "Alpine Bakery",
+      permissions: { view: true, connect: true, sync: true },
+      openExternal: (url) => opened.push(url),
+    }));
+    return { tree, opened, text: textOf(tree) };
+  };
+  const first = draw(null);
+  assert.match(first.text, /Link a SharePoint folder/);
+  assert.doesNotMatch(first.text, /Approve Black 4 in Microsoft/);
+  const press = (node, label) => {
+    if (!node || typeof node !== "object") return false;
+    if (Array.isArray(node)) return node.some((entry) => press(entry, label));
+    if (typeof node.props?.onClick === "function" && textOf(node.children).trim() === label) { node.props.onClick(); return true; }
+    return press(node.children, label) || Object.values(node.props ?? {}).some((value) => value && typeof value === "object" && press(value, label));
+  };
+  assert.ok(press(first.tree, "Link a folder"));
+  assert.deepEqual(first.opened, ["https://app.black4.ai/businesses/alpine/context?inbox=sharepoint"]);
+  assert.doesNotMatch(viewerText, /Link a SharePoint folder/);
+
+  // A move already under way shows its steps straight away.
+  const { text: adminText } = draw({ state: "awaiting_decision", folderPath: "Documents/Context", documents: 2, stays: 0 });
   assert.match(adminText, /1\. Approve Black 4 in Microsoft/);
   assert.match(adminText, /2\. Enter your SharePoint site URL/);
   assert.match(adminText, /3\. Pick the folder/);

@@ -1,0 +1,17 @@
+name: website-line
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+jobs:
+  website-line:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/website-line.mjs
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}

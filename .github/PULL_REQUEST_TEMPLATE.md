@@ -2,6 +2,16 @@
 
 <!-- One plain sentence for people using Buzz: what looks or works differently after this update. It becomes the "what's new" line in the staging plugin update prompt, which links back to this PR. No file names or code terms. Write "Nothing you'll notice" for tests, CI, tooling and internal changes. -->
 
+## On the website
+
+<!-- What black4.ai's feature carousel shows once customers have this. Keep one of these forms:
+Website: reviews - One plain sentence customers will understand.
+Website: new notes "Notes" - What the new feature does, in one sentence.
+Website: none
+The feature names are in scripts/website-line.mjs. Add a new one there. -->
+
+Website:
+
 ## What changed and why
 
 <!-- Written for a teammate who isn't a developer, in a few sentences: what you built or changed, and the problem it solves. -->

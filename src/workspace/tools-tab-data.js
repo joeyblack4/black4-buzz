@@ -222,7 +222,7 @@ function toolsTabStore(call, { pending = new Map(), toolKey = null, now = () => 
   };
 
   return {
-    stateOf, load, loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
+    stateOf, load, refreshConnections: (businessId) => loadConnections(businessId, { force: true }), loadCatalog, loadPeople, loadResources, loadKeyForm, loadSettings, check,
     canTakeKeys: typeof toolKey === "function",
     keyForm: (businessId, catalogId, connectionId) => stateOf(businessId).keyForms.get(keyId(catalogId, connectionId)) ?? null,
     /** Connects a tool with what was typed. `values` is only passed on: it is in no state, notice or error here.

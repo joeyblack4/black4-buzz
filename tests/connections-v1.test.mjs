@@ -30,6 +30,7 @@ import {
   toolsIsManagedInternal,
   toolsCanWrite,
   toolsIsPaused,
+  toolsIsCleanupPending,
   toolsIsDisconnectedPause,
   toolsIsMultiAccount,
   toolsConnectWay,
@@ -1850,4 +1851,103 @@ test("ToolDetail hides Read and edit for read-only Warehouse/SharePoint, removes
   await activePauseScreen.pick("Read only");
   await activePauseScreen.settle();
   assert.ok(calls.some(([name, args]) => name === "set_connection_access" && args?.connectionId === "conn-active-pause" && args?.reads === true && args?.writes === false));
+});
+
+test("ToolDetail handles cleanup_pending ahead of disconnected pause: refreshes status only, blocks edits, omits pause notice, and allows Reconnect once removal finishes", async () => {
+  const calls = [];
+  let connectionReads = 0;
+  const pendingShopify = {
+    id: "conn-shopify-cleanup",
+    businessId: "harbor",
+    catalogId: "catalog-shopify",
+    connectorName: "shopify",
+    displayName: "Shopify",
+    status: "disconnected",
+    access: { reads: false, writes: false, updatedAt: "2026-12-20T00:00:00Z" },
+    connectionView: {
+      version: 1,
+      slot: "business",
+      standing: "needs_attention",
+      standingReason: "cleanup_pending",
+      reasonMessage: "Black 4 is still finishing disconnecting this Shopify account.",
+      nextAction: { label: "Check removal", responsibleRole: "business_admin", intent: { kind: "open_policy", id: "conn-shopify-cleanup" } },
+    },
+  };
+  const completedShopify = {
+    id: "conn-shopify-cleanup",
+    businessId: "harbor",
+    catalogId: "catalog-shopify",
+    connectorName: "shopify",
+    displayName: "Shopify",
+    status: "disconnected",
+    access: { reads: false, writes: false, updatedAt: "2026-12-20T00:02:00Z" },
+    connectionView: {
+      version: 1,
+      slot: "business",
+      standing: "disconnected",
+      standingReason: "disconnected",
+      reasonMessage: "Disconnected. Reconnect when ready.",
+      nextAction: { label: "Reconnect", responsibleRole: "business_admin", intent: { kind: "open_setup", id: "conn-shopify-cleanup" } },
+    },
+  };
+  assert.equal(toolsIsCleanupPending(pendingShopify), true);
+  assert.equal(toolsIsDisconnectedPause(pendingShopify), false);
+  assert.equal(toolsIsCleanupPending(completedShopify), false);
+
+  const store = toolsTabStore(async (name, args) => {
+    calls.push([name, args]);
+    if (name === "get_business_connections") {
+      connectionReads += 1;
+      // Reads 1 (initial load) and 2 (first Check removal click) remain pending; read 3 (second Check removal click) finishes removal.
+      return { connections: [connectionReads < 3 ? pendingShopify : completedShopify] };
+    }
+    if (name === "list_integration_catalog") {
+      return {
+        connectors: [
+          { catalogId: "catalog-shopify", connectorName: "shopify", displayName: "Shopify", authType: "oauth2" },
+        ],
+      };
+    }
+    if (name === "list_treg_resources") return { logins: [] };
+    if (name === "start_connection") {
+      return { externalConnectionId: "ext-shopify-2", connectLink: "https://connect.example.test/shopify", expiresAt: "2026-12-24T00:00:00Z" };
+    }
+    return {};
+  });
+  await store.load("harbor", { manage: true });
+
+  const screen = drawn(
+    (react) => toolsTabScreens(react, store, { permissions: { view: true, manage: true, people: false } }).ToolsView,
+    { businessId: "harbor", params: { tool: "conn-shopify-cleanup" }, openExternal: () => {} },
+  );
+  let text = await screen.text();
+  assert.match(text, /Shopify removal is still finishing/);
+  assert.match(text, /Check removal/);
+  assert.doesNotMatch(text, /Reconnect to turn access back on|What agents can do|Disconnect/);
+
+  // Click 1 while removal is still pending: refreshes get_business_connections only (0 start_connection / verify_connection / set_connection_access).
+  await screen.click("Check removal");
+  await screen.settle();
+  assert.equal(connectionReads, 2);
+  assert.equal(calls.some(([name]) => name === "start_connection"), false);
+  assert.equal(calls.some(([name]) => name === "verify_connection"), false);
+  assert.equal(calls.some(([name]) => name === "set_connection_access"), false);
+  text = await screen.text();
+  assert.match(text, /Check removal/);
+  assert.doesNotMatch(text, /Reconnect to turn access back on|What agents can do/);
+
+  // Click 2 when removal completes: refreshes status, transitions to Reconnect (still 0 start_connection).
+  await screen.click("Check removal");
+  await screen.settle();
+  assert.equal(connectionReads, 3);
+  assert.equal(calls.some(([name]) => name === "start_connection"), false);
+  text = await screen.text();
+  assert.match(text, /Reconnect/);
+  assert.doesNotMatch(text, /Check removal|Reconnect to turn access back on|What agents can do/);
+
+  // Click 3 (deliberate Reconnect after removal completes): starts connection cleanly.
+  await screen.click("Reconnect");
+  await screen.settle();
+  assert.equal(calls.filter(([name]) => name === "start_connection").length, 1);
+  assert.ok(calls.some(([name, args]) => name === "start_connection" && args?.catalogId === "catalog-shopify"));
 });

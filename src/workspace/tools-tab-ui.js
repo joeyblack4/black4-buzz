@@ -402,14 +402,17 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const managedInternal = toolsIsManagedInternal(connection);
     const isManagedWarehouse = managedInternal && (connection.connectorName === "mdw-warehouse" || connection.catalogId === "catalog-mdw-warehouse");
     const canWrite = toolsCanWrite(connection);
+    const cleanupPending = toolsIsCleanupPending(connection);
     const disconnectedPause = toolsIsDisconnectedPause(connection);
-    const accessEditable = status !== "off" && !disconnectedPause;
+    const accessEditable = status !== "off" && !cleanupPending && !disconnectedPause;
     const accessOptions = canWrite ? ACCESS : ACCESS.filter((choice) => !choice.writes);
-    const policyIssue = standing.reason === "reads_off" || standing.reason === "cleanup_pending" || nextIntent?.kind === "open_policy";
+    const policyIssue = standing.reason === "reads_off" || cleanupPending || nextIntent?.kind === "open_policy";
     const verifyIssue = standing.reason === "verification_failed" || standing.standing === "unknown" || nextIntent?.kind === "run_verify";
     const headerAction = !permissions.manage ? undefined
       : managedInternal
         ? (isManagedWarehouse && openTab ? small("Open Data", () => openTab("data", { businessId }), { disabled: busy }) : undefined)
+      : cleanupPending
+        ? small(nextIntent?.label || "Check removal", () => store.refreshConnections(businessId), { variant: "prominent", disabled: busy || state.loading, loading: state.loading })
       : nextIntent?.kind === "open_secure_web"
         ? small(nextIntent.label || "Open in browser", () => openExternal(toolsWebUrl(businessId, connection.catalogId, connection.id)), { variant: "prominent", disabled: busy })
       : nextIntent?.kind === "open_setup" || disconnectedPause
@@ -424,7 +427,8 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
     const detailLine = managedInternal
       ? (summaryLine && !/^check this sign-in\b/i.test(summaryLine) ? summaryLine : "Managed by Black 4.")
       : (summaryLine
-        || (status === "off" ? "Disconnected. Agents can't use it."
+        || (cleanupPending ? "Removal is still finishing. Agents can't use it."
+          : status === "off" ? "Disconnected. Agents can't use it."
           : status === "attention" && !policyIssue && !verifyIssue ? `Stopped working${connection.authFailure?.detectedAt ? ` ${reviewsTabFormatAge(connection.authFailure.detectedAt)}` : ""}. ${takesKey ? "Enter a new key" : "Sign in again"} to fix it.` : checked));
     return h(ui.Stack, { gap: 4 },
       h(ui.StatusHeader, {
@@ -435,21 +439,25 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         action: headerAction,
       }),
       handoff
-        ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage && !managedInternal ? () => store.verify(businessId, connection) : null })
+        ? h(HandoffCard, { handoff, copyText, busy, onVerify: permissions.manage && !managedInternal && !cleanupPending ? () => store.verify(businessId, connection) : null })
         : managedInternal
           ? h(ui.Notice, { title: `Managed by Black 4` }, ui.Line("Platform Control brokers access for this connection automatically — no separate sign-in or reconnect is needed."))
         : status === "attention" ? h(ui.Callout, {
             tone: "attention",
-            title: policyIssue
-              ? (standing.reason === "cleanup_pending" ? `${label} removal is still finishing` : `${label} access is turned off`)
-              : verifyIssue
-                ? (standing.standing === "unknown" ? `${label} status hasn't been checked yet` : `${label} check didn't pass`)
-                : `${label} needs to be reconnected`,
-            detail: summaryLine || (policyIssue
-              ? `Adjust what agents can do in ${label} below.`
-              : verifyIssue
-                ? `Run a check to confirm ${label} is working before reconnecting.`
-                : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
+            title: cleanupPending
+              ? `${label} removal is still finishing`
+              : policyIssue
+                ? `${label} access is turned off`
+                : verifyIssue
+                  ? (standing.standing === "unknown" ? `${label} status hasn't been checked yet` : `${label} check didn't pass`)
+                  : `${label} needs to be reconnected`,
+            detail: summaryLine || (cleanupPending
+              ? `Black 4 is finishing removing ${label}. Check removal again in a moment before reconnecting.`
+              : policyIssue
+                ? `Adjust what agents can do in ${label} below.`
+                : verifyIssue
+                  ? `Run a check to confirm ${label} is working before reconnecting.`
+                  : `Agents and scheduled jobs can't reach ${label} until someone ${takesKey ? "enters a new key" : "signs in again"}.`),
           }) : null,
       view?.usage || fundingExplanation
         ? h(UsagePanel, { usage: view?.usage ?? null, fundingOwner: view?.fundingOwner ?? null, fundingExplanation })
@@ -464,7 +472,7 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
         : null,
       effects ? h(EffectsPanel, { effects }) : null,
       !accessEditable
-        ? (disconnectedPause
+        ? (disconnectedPause && !cleanupPending && status !== "off"
           ? h(ui.Notice, { title: "Reconnect to turn access back on" }, ui.Line(`This ${label} account was disconnected when access was paused. Reconnect it before changing what agents can do.`))
           : null)
         : h(ui.Stack, { gap: 2 },
@@ -538,9 +546,9 @@ function toolsTabScreens(React, store, { permissions = { view: true, manage: fal
                 })))) : null,
             verifiedDraftValue.liveProbeNote ? ui.Caption(verifiedDraftValue.liveProbeNote) : null,
             h(ui.Actions, null, small("Refresh permissions", () => store.refreshDraftPermissions(businessId, connection.id), { disabled: busy }))) : null)) : null),
-      status === "off" || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
-      status === "off" || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
-      !permissions.manage || status === "off" || disconnectedPause || managedInternal ? null : leaving
+      status === "off" || cleanupPending || disconnectedPause || !permissions.manage ? null : h(ToolSettings, { businessId, state, connection }),
+      status === "off" || cleanupPending || disconnectedPause ? null : h(People, { businessId, state, connection, openTab }),
+      !permissions.manage || status === "off" || cleanupPending || disconnectedPause || managedInternal ? null : leaving
         ? h(ui.Notice, { title: `Disconnect ${label}?` }, h(ui.Stack, { gap: 2 },
             ui.Line(`Agents and jobs stop using it right away. Nothing in ${label} is deleted. To use it again, someone has to sign in again.`),
             ...(disconnectGuard?.warnings ?? []).map((warning, idx) => h(React.Fragment, { key: idx },

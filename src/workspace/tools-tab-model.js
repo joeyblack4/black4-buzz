@@ -359,10 +359,18 @@ export function toolsIsPaused(connection) {
   return Boolean(connection?.access && connection.access.reads === false && connection.access.writes === false);
 }
 
+/** True when a connection is finishing remote removal/cleanup and cannot be edited or reconnected yet. */
+export function toolsIsCleanupPending(connection) {
+  if (!connection) return false;
+  const standing = connectionStanding(connection);
+  return standing.reason === "cleanup_pending";
+}
+
 /** True when a paused/disabled connection is disconnected (or carries an open_setup reconnect intent)
- * and must be reconnected before business access can be changed. Ordinary signed-in pauses stay editable. */
+ * and must be reconnected before business access can be changed. Ordinary signed-in pauses stay editable;
+ * connections with pending cleanup are handled separately and cannot reconnect yet. */
 export function toolsIsDisconnectedPause(connection) {
-  if (!connection || toolsIsManagedInternal(connection)) return false;
+  if (!connection || toolsIsManagedInternal(connection) || toolsIsCleanupPending(connection)) return false;
   const standing = connectionStanding(connection);
   const nextIntent = connectionNextIntent(connection?.connectionView ?? null);
   return Boolean(
@@ -384,6 +392,9 @@ export function toolsRowSubtitle(connection) {
     return summary && !GENERIC_UNVERIFIED_SIGNIN.test(summary) && !GENERIC_CONNECTED_SUMMARY.test(summary)
       ? summary
       : "Managed by Black 4";
+  }
+  if (toolsIsCleanupPending(connection)) {
+    return summary || account || "Removal is still finishing.";
   }
   if (status === "attention") {
     return summary || account || "Stopped working. Open to reconnect.";

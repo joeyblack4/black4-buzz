@@ -36840,7 +36840,9 @@ export function youApps(profile, nameOf = () => null) {
   const order = ["pending", "allowed", "revoked"];
   return (Array.isArray(profile?.apps) ? profile.apps : []).filter((app) => app?.clientId && order.includes(app.state)).map((app) => {
     const agent = /^nostr:([0-9a-f]{64})$/i.exec(app.clientId)?.[1] ?? null;
-    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt };
+    return { id: app.clientId, agent, name: (agent && nameOf(agent)) || app.label || "AI app", state: app.state, words: YOU_APP_STATE[app.state], askedAt: app.requestedAt,
+      // Only an agent someone else set up has this second yes, and only once the person allowed it at all.
+      scheduled: app.state === "allowed" && typeof app.scheduled === "boolean" ? app.scheduled : null };
   }).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.name.localeCompare(b.name));
 }
 export const youAppOfAgent = (key) => `nostr:${key}`;
@@ -36990,6 +36992,10 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
       await ask("change_my_profile", { action: "app", clientId: app.id, allow });
       return allow ? `${app.name} can use your accounts.` : `${app.name} can't use your accounts any more.`;
     }, async () => { await Promise.all([loadProfile(true), loadAgents(true)]); }),
+    setAppSchedule: (app, scheduled) => change(`schedule:${app.id}`, async () => {
+      await ask("change_my_profile", { action: "app", clientId: app.id, allow: true, scheduled });
+      return scheduled ? `${app.name} can read your accounts in your scheduled jobs.` : `${app.name} can't open your accounts in scheduled jobs any more.`;
+    }, () => loadProfile(true)),
     setTitle: (title, businessId) => change("title", async () => {
       await ask("change_my_profile", { action: "jobTitle", jobTitle: title.trim() || null, ...(businessId ? { businessId } : {}) });
       return "Saved.";
@@ -37180,6 +37186,11 @@ function youTabScreens(React, store, { viewer = () => null, nameOf = () => null,
           })
         : h(React.Fragment, null,
             ui.Paragraph(summaryText),
+            app.scheduled === null ? null : h(ui.Stack, { gap: 2 },
+              h(ui.SectionTitle, { title: "In your scheduled jobs" }),
+              ui.Paragraph(app.scheduled ? "It can read your email, calendar and files in your own private jobs, even when you haven't asked. It can't send or change anything in them."
+                : "It can't open your accounts in a scheduled job yet. Allow it to read your email, calendar and files in jobs you make private to you. Someone else runs this agent, so allow it only if you trust them with that."),
+              h(ui.Actions, null, small(app.scheduled ? "Stop in scheduled jobs" : "Allow in scheduled jobs", () => { void store.setAppSchedule(app, !app.scheduled); }, { disabled: busy, loading: store.state.busy === `schedule:${app.id}` }))),
             app.state === "allowed" ? h(ui.Actions, null, small("Turn off", () => { void store.setApp(app, false); }, { variant: "destructive", disabled: busy, loading }))
               : h(ui.Actions, null, h(ui.Button, { variant: "prominent", disabled: busy, loading, onClick: () => { void store.setApp(app, true); } }, "Allow"))));
   }
@@ -41567,7 +41578,7 @@ export function workspaceCall(scope, current, invoke) {
       change_my_profile: () => ({
         start: () => only("action", "provider", "email", "requestWrites"), finish: () => only("action", "provider", "id"), cancel: () => only("action", "provider", "id"),
         disconnect: () => only("action", "provider"), retry_cleanup: () => only("action", "provider"), access: () => only("action", "provider", "writesEnabled"),
-        app: () => only("action", "clientId", "allow") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
+        app: () => only("action", "clientId", "allow", "scheduled") && own.apps.has(args.clientId), jobTitle: () => only("action", "jobTitle", "businessId"),
       })[args.action]?.() === true,
     }[name] ?? (() => !fields.length))();
     if (!ok) throw new Error("That isn't yours to change here.");

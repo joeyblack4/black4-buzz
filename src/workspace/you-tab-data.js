@@ -127,6 +127,10 @@ function youTabStore(call, { email = null, keysChanged = () => {}, pending = new
       await ask("change_my_profile", { action: "app", clientId: app.id, allow });
       return allow ? `${app.name} can use your accounts.` : `${app.name} can't use your accounts any more.`;
     }, async () => { await Promise.all([loadProfile(true), loadAgents(true)]); }),
+    setAppSchedule: (app, scheduled) => change(`schedule:${app.id}`, async () => {
+      await ask("change_my_profile", { action: "app", clientId: app.id, allow: true, scheduled });
+      return scheduled ? `${app.name} can read your accounts in your scheduled jobs.` : `${app.name} can't open your accounts in scheduled jobs any more.`;
+    }, () => loadProfile(true)),
     setTitle: (title, businessId) => change("title", async () => {
       await ask("change_my_profile", { action: "jobTitle", jobTitle: title.trim() || null, ...(businessId ? { businessId } : {}) });
       return "Saved.";
